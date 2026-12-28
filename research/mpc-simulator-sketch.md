@@ -207,8 +207,9 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
-- **`low_round.rs`** — the degree-`t` masked openings of the comparisons with few rounds and of
-  `text_match.rs`. `pipeline::run_federated_with` reaches them when its caller asks for them.
+- **`low_round.rs`** — the degree-`t` masked openings of the low-round comparisons.
+  `pipeline::run_federated_with` can select these comparisons. The standalone text tests in
+  `text_match.rs` and `text_regex.rs` also use masked openings.
 - **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 

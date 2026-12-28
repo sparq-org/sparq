@@ -221,7 +221,7 @@ regime (this is the "what it fundamentally requires" the directive asks for):
 | **MINUS / anti-join** | P6 + P4 | sort-merge, emit left rows whose match bit is 0 |
 | **FILTER (=, ≠)** | P2 | equality-to-zero; `≠` is its complement |
 | **FILTER (<, ≤, >, BETWEEN)** | **P5** | order comparison over a prime field; bit-decomposition / edaBits |
-| **FILTER (regex, string fns)** | P5 + Boolean circuit | char-wise comparison → GMW/garbled Boolean; worst case for SS |
+| **FILTER (regex, string fns)** | P5 + Boolean circuit | char-wise comparison → GMW/garbled Boolean; worst case for SS. For a public pattern: an automaton over Shamir shares (`text_regex.rs`) |
 | **FILTER (IN, logical AND/OR/NOT)** | P4 | AND = product of bits (chaining), OR = De Morgan, NOT = `1−b` |
 | **BIND / expression eval** | P0–P4 by op | `+`/`−`/`×const` free; `×var` needs P1/P4; comparisons need P5 |
 | **COUNT / SUM** | **P0 (free)** | linear over shares — the genuine sweet spot |
@@ -426,8 +426,9 @@ in the trusted-dealer model and without external review
 | `× var` (single) | **BUILT** | one product | `mul_shares_raw` |
 | `× var` (chained), comparisons | **[RECONCILED 2026-06-16] BUILT** | degree reduction (P4) for products; comparisons P5 | `degree_reduce` (`sq-dvuc` CLOSED) + `compare.rs` (`sq-rrz4` CLOSED) |
 | `/` (secure division) | **OPEN** | secure division via Newton/Goldschmidt over shares (composes the BUILT P4 mult-chain) | composable over the landed `degree_reduce`; the division operator itself not yet wired |
-| `STRSTARTS` / equality of a secret text, public pattern | **BUILT** (semi-honest, dealer masks) | packed differences, one equality test in two rounds | `text_match.rs` |
-| other string ops, hashing, regex | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
+| `STRSTARTS` / `STRENDS` / `CONTAINS` / equality of a secret text, public pattern | **BUILT** (semi-honest, dealer masks) | batched equality tests on packed differences. `CONTAINS` also tests the match count when several positions are possible | `text_match.rs` |
+| `REGEX` of a secret text, public pattern, a subset of the syntax, no flags | **BUILT** (semi-honest, dealer masks) | product of the shared transition matrices of a byte automaton, along the text or as a tree | `text_regex.rs` |
+| other string ops, hashing, a secret pattern | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
 
 #### AVG
 
@@ -715,7 +716,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
 9. **WAN-tier protocol selection (constant-round comparison; BMR for Boolean/regex).** The
    round-per-depth family is wrong for WAN; needs a constant-round comparison and a Boolean
    backend for string ops. The comparison and the selection are in `low_round.rs` and `wan.rs`, with
-   prefix and equality tests for secret texts in `text_match.rs`. A Boolean backend is still open.
+   tests of secret texts against public fixed strings in `text_match.rs` and against a subset of
+   regular expressions in `text_regex.rs`. A Boolean backend is still open.
 10. **Composition / UC design record** (the equality mid-pipeline open; coZK 2025/1026 witness
     validation). **Not beaded.** → **FILED below.**
 11. **`BackendInfo.requires_preprocessing` cost field** so federations can budget the

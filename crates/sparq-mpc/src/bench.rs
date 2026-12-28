@@ -23,10 +23,8 @@
 //! bound), and `multiplications` — counted analytically from the protocol
 //! structure via [`crate::metrics::CommCounter`], reproducible run-to-run.
 //!
-//! Every cost cell co-runs the REAL primitive (the cumulative-sum aggregate, the
-//! hidden-value equality join, the oblivious shuffle/sort) so a fast-but-wrong
-//! cell is caught — correctness gates cost (design record §5.4). The cost itself
-//! is the modelled count, NOT the simulation's wall-clock.
+//! [`run_matrix`] computes estimates only. With `insecure-test-rng` and without `--json`,
+//! the example also runs correctness checks for the sum, join, shuffle and sort.
 //!
 //! ## The matrix axes (design record §5.1)
 //!
@@ -42,11 +40,12 @@
 //! - **AXIS 2 — number of parties `N`:** `{2, 3, 5, 7}` (the bead's set), with
 //!   `t = ⌊(n−1)/2⌋`. Even `N` (here 2) exercises the abort-vs-robust boundary at
 //!   degree `2t`; odd `N` the semi-honest-only equality boundary.
-//! - **AXIS 3 — query class:** the representative operations —
-//!   [`QueryClass::CumulativeSumAggregate`] (the £100k case — zero-round linear
-//!   baseline), [`QueryClass::HiddenValueEquiJoin`] (the cost center —
-//!   `|L|·|R|` equalities), and the oblivious
-//!   [`QueryClass::ObliviousShuffle`] / [`QueryClass::ObliviousSort`] substrate.
+//! - **AXIS 3 — query class.** The unchecked sum adds shares locally and opens the
+//!   result in one round. The hidden join tests every pair of keys. Both operations
+//!   also have checked variants. The other classes are shuffle, sort and bounded path.
+//! - **Network condition.** [`MatrixResults::networks`] defaults to [`DEFAULT_NETWORKS`].
+//!   For each profile, [`MatrixCell::modelled_network_time`] estimates times for the sum
+//!   and join from their counters. The matrix contains no network measurements.
 //!
 //! ## Output schema
 //!
@@ -55,7 +54,7 @@
 //! (hand-written, no `serde` dependency — the crate stays dependency-minimal) via
 //! [`MatrixResults::to_json`], so downstream tooling consumes the generated data
 //! rather than any hard-coded figure. The example binary
-//! (`examples/mpc_bench_matrix.rs`) prints both the JSON and a human table.
+//! (`examples/mpc_bench_matrix.rs`) prints a table and JSON by default and only JSON with `--json`.
 
 use crate::auth_join::{checks_to_open_equalities, open_equalities};
 use crate::authenticated::{auth_sub, auth_sum};
@@ -63,9 +62,12 @@ use crate::backend::{MaliciousSecurity, MpcBackend, OperatorClass, Preprocessing
 use crate::field::Fp;
 use crate::join::{HiddenKeyedRows, HiddenValueJoin};
 use crate::metrics::CommCounter;
+use crate::netprofiles::NetemProfile;
 use crate::oblivious::{shuffle, sort_with_keys, SecretColumn};
 use crate::partial::{HolderId, MpcError};
 use crate::shamir::{MacSession, ShamirBackend, ShamirDealer};
+use crate::wan::network_time_for_rounds;
+use std::time::Duration;
 
 /// The representative SPARQL/MPC operation a matrix row benchmarks (AXIS 3).
 /// Each maps to a real primitive in the crate so correctness co-gates the cost.
@@ -235,7 +237,43 @@ pub struct MatrixCell {
     pub declared_preprocessing: PreprocessingCost,
 }
 
+/// Network time estimates for two schedules under the model in [`crate::wan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelledNetworkTime {
+    /// With [`MatrixCell::rounds_batched`]: independent operations share their rounds.
+    pub batched: Duration,
+    /// With [`MatrixCell::rounds_sequential`]: one operation after the other.
+    pub sequential: Duration,
+}
+
 impl MatrixCell {
+    /// Add the one-way delay for each round to the time to send one party's bytes at the
+    /// profile rate. A zero rate adds no sending time. Input sharing counts towards
+    /// bytes only. Each join equality counts a product round and an opening round.
+    /// Checked cells also count the rounds of the batched checks.
+    ///
+    /// Returns `None` if both delay and rate are zero. Shuffle, sort and bounded path
+    /// also return `None` because their counters omit re-sharings.
+    pub fn modelled_network_time(
+        self,
+        network: &NetemProfile,
+    ) -> Result<Option<ModelledNetworkTime>, MpcError> {
+        let has_estimate = match self.query_class {
+            QueryClass::CumulativeSumAggregate | QueryClass::HiddenValueEquiJoin => true,
+            QueryClass::ObliviousShuffle
+            | QueryClass::ObliviousSort
+            | QueryClass::HiddenBoundedPath => false,
+        };
+        if !has_estimate || (network.delay_ms == 0 && network.rate_kbit == 0) {
+            return Ok(None);
+        }
+        let time = |rounds| network_time_for_rounds(&self.comm, rounds, network);
+        Ok(Some(ModelledNetworkTime {
+            batched: time(self.rounds_batched()?)?,
+            sequential: time(self.rounds_sequential()?)?,
+        }))
+    }
+
     /// Modelled bytes per party (the cross-`N`-comparable on-wire cost).
     ///
     /// Fallible for the same reason the counter's own totals are: the figure is a
@@ -274,6 +312,8 @@ impl MatrixCell {
 pub struct MatrixResults {
     /// The party counts (AXIS 2) the matrix swept.
     pub party_counts: Vec<usize>,
+    /// The networks to model a time for, in [`Self::to_json`] and [`Self::to_table`].
+    pub networks: Vec<NetemProfile>,
     /// One cell per (query class × N × scale) combination.
     pub cells: Vec<MatrixCell>,
 }
@@ -286,6 +326,7 @@ impl MatrixResults {
     ///   "note": "single-process simulation; network cost MODELLED not measured",
     ///   "field_bytes": 8,
     ///   "party_counts": [2,3,5,7],
+    ///   "networks": [{"id": "lan", "one_way_delay_ms": D, "rate_kbit": K}],
     ///   "cells": [
     ///     {"query_class": "...", "parties": N, "threshold": t, "scale": s,
     ///      "security": "honest-majority/semi-honest-only",
@@ -297,7 +338,9 @@ impl MatrixResults {
     ///      "field_elements_shared": S, "field_elements_reshared": RS,
     ///      "coin_tosses": C, "offline_bytes": OB,
     ///      "declared_preprocessing": {"basis": "declared-model",
-    ///        "items": I, "bytes_per_party": PB}}
+    ///        "items": I, "bytes_per_party": PB},
+    ///      "modelled_network_time": [{"basis": "modelled", "network": "lan",
+    ///        "batched_us": TB, "sequential_us": TS}]}
     ///   ]
     /// }
     /// ```
@@ -311,6 +354,10 @@ impl MatrixResults {
     /// costs or overflowing estimates give JSON `null`. `offline_bytes` is the
     /// legacy total-byte projection (declared bytes per party times parties),
     /// also `null` when unknown or overflowing.
+    ///
+    /// `modelled_network_time` has one entry per network, in microseconds rounded down, from
+    /// [`MatrixCell::modelled_network_time`]. It is not a measurement. Where that gives `None`,
+    /// both times are `null`.
     pub fn to_json(&self) -> Result<String, MpcError> {
         let mut s = String::new();
         s.push_str("{\n");
@@ -330,6 +377,17 @@ impl MatrixResults {
             s.push_str(&n.to_string());
         }
         s.push_str("],\n");
+        let networks: Vec<String> = self
+            .networks
+            .iter()
+            .map(|network| {
+                format!(
+                    "{{\"id\": \"{}\", \"one_way_delay_ms\": {}, \"rate_kbit\": {}}}",
+                    json_network_id(network.id), network.delay_ms, network.rate_kbit
+                )
+            })
+            .collect();
+        s.push_str(&format!("  \"networks\": [{}],\n", networks.join(", ")));
         s.push_str("  \"cells\": [\n");
         for (i, c) in self.cells.iter().enumerate() {
             let comma = if i + 1 < self.cells.len() { "," } else { "" };
@@ -340,6 +398,23 @@ impl MatrixResults {
                 .declared_preprocessing
                 .estimate_bytes_per_party(c.multiplications(), c.comparisons());
             let offline_bytes = bytes_per_party.and_then(|b| b.checked_mul(c.parties as u64));
+            let times = self
+                .networks
+                .iter()
+                .map(|network| {
+                    let time = c.modelled_network_time(network)?;
+                    let micros = |time: Option<Duration>| {
+                        time.map_or_else(|| "null".to_string(), |time| time.as_micros().to_string())
+                    };
+                    Ok(format!(
+                        "{{\"basis\": \"modelled\", \"network\": \"{}\", \"batched_us\": {}, \
+                         \"sequential_us\": {}}}",
+                        json_network_id(network.id),
+                        micros(time.map(|time| time.batched)),
+                        micros(time.map(|time| time.sequential)),
+                    ))
+                })
+                .collect::<Result<Vec<_>, MpcError>>()?;
             s.push_str(&format!(
                 "    {{\"query_class\": \"{}\", \"parties\": {}, \"threshold\": {}, \
                  \"scale\": {}, \"security\": \"{}\", \"integrity\": \"{}\", \
@@ -350,7 +425,8 @@ impl MatrixResults {
                  \"field_elements_shared\": {}, \"field_elements_reshared\": {}, \
                  \"coin_tosses\": {}, \"offline_bytes\": {}, \
                  \"declared_preprocessing\": {{\"basis\": \"declared-model\", \
-                 \"items\": {}, \"bytes_per_party\": {}}}}}{}\n",
+                 \"items\": {}, \"bytes_per_party\": {}}}, \
+                 \"modelled_network_time\": [{}]}}{}\n",
                 c.query_class.id(),
                 c.parties,
                 c.threshold,
@@ -371,6 +447,7 @@ impl MatrixResults {
                 json_estimate(offline_bytes),
                 json_estimate(items),
                 json_estimate(bytes_per_party),
+                times.join(", "),
                 comma,
             ));
         }
@@ -415,8 +492,56 @@ impl MatrixResults {
                 c.security.label(),
             ));
         }
+        for network in &self.networks {
+            s.push_str(&self.modelled_time_table(network)?);
+        }
         Ok(s)
     }
+
+    /// The cells with a modelled time on `network`, in a table of their own.
+    fn modelled_time_table(&self, network: &NetemProfile) -> Result<String, MpcError> {
+        let mut s = format!(
+            "\nMODELLED network time (from the counters above, nothing was timed): {}.\n\n\
+             {:<26} {:>3} {:>7}  {:<27} {:>16} {:>19}\n{}\n",
+            network.label,
+            "query_class",
+            "N",
+            "scale",
+            "integrity",
+            "batched time",
+            "sequential time",
+            "-".repeat(103),
+        );
+        for c in &self.cells {
+            if let Some(time) = c.modelled_network_time(network)? {
+                s.push_str(&format!(
+                    "{:<26} {:>3} {:>7}  {:<27} {:>13.3} ms {:>16.3} ms\n",
+                    c.query_class.id(),
+                    c.parties,
+                    c.scale,
+                    c.integrity.id(),
+                    time.batched.as_secs_f64() * 1e3,
+                    time.sequential.as_secs_f64() * 1e3,
+                ));
+            }
+        }
+        Ok(s)
+    }
+}
+
+// Unlike the other identifiers, a network id can be supplied by the caller.
+fn json_network_id(id: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\0'..='\u{1f}' => write!(escaped, "\\u{:04x}", c as u32).unwrap(),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 fn json_estimate(value: Option<u64>) -> String {
@@ -808,6 +933,9 @@ fn multiset_eq(a: &[Fp], b: &[Fp]) -> bool {
 /// The party counts the bead asks for (AXIS 2): `{2, 3, 5, 7}`.
 pub const DEFAULT_PARTIES: &[usize] = &[2, 3, 5, 7];
 
+/// The default network profiles for [`run_matrix`].
+pub const DEFAULT_NETWORKS: [NetemProfile; 2] = [NetemProfile::lan(), NetemProfile::wan()];
+
 /// Build ONE matrix cell of the semi-honest protocols: read the actual security off the backend, model the
 /// cost analytically, and (for the aggregate / join) record nothing that needs
 /// RNG — the cost is pure structure. The seeded backend is used by the SEPARATE
@@ -871,7 +999,7 @@ fn build_cell(
 }
 
 /// Run the full matrix over the given party counts and per-class scales, emitting
-/// every cell. Scales are CAPPED small (the in-process counting tier; the heavy
+/// every cell, with [`DEFAULT_NETWORKS`]. Scales are CAPPED small (the in-process counting tier; the heavy
 /// scale-out is the EC2 bead sq-hoaj). The hidden join uses `scale²` equalities,
 /// so its scale is deliberately the smallest.
 ///
@@ -910,6 +1038,7 @@ pub fn run_matrix(
     }
     Ok(MatrixResults {
         party_counts: party_counts.to_vec(),
+        networks: DEFAULT_NETWORKS.to_vec(),
         cells,
     })
 }
@@ -1264,6 +1393,110 @@ mod tests {
         assert_eq!(json.matches("\"coin_tosses\": 1,").count(), 2);
     }
 
+    /// The aggregate and the join, against the time model written out: a delay per round, and the
+    /// bytes of one party at the rate. One kbit/s is one bit per millisecond.
+    #[test]
+    fn the_modelled_time_is_the_delay_of_the_rounds_and_the_sending_of_the_bytes() {
+        let network = NetemProfile {
+            delay_ms: 7,
+            rate_kbit: 8,
+            ..NetemProfile::wan()
+        };
+        let matrix = run_matrix(DEFAULT_PARTIES, 4, 8).unwrap();
+        let mut modelled = 0;
+        for c in &matrix.cells {
+            let complete = matches!(
+                c.query_class,
+                QueryClass::CumulativeSumAggregate | QueryClass::HiddenValueEquiJoin
+            );
+            let time = c.modelled_network_time(&network).unwrap();
+            assert_eq!(time.is_some(), complete, "{c:?}");
+            let Some(time) = time else { continue };
+            modelled += 1;
+            let sending = c.bytes_per_party().unwrap();
+            let millis = |rounds| Duration::from_millis(7 * rounds + sending);
+            assert_eq!(time.batched, millis(c.rounds_batched().unwrap()));
+            assert_eq!(time.sequential, millis(c.rounds_sequential().unwrap()));
+            let nothing = c.modelled_network_time(&NetemProfile::loopback());
+            assert_eq!(nothing.unwrap(), None);
+        }
+        assert_eq!(modelled, 4 * DEFAULT_PARTIES.len());
+        // Sixteen equality tests: two rounds side by side, or 32 one after the other.
+        let join = cell(QueryClass::HiddenValueEquiJoin, 3, 4).unwrap();
+        let time = join.modelled_network_time(&network).unwrap().unwrap();
+        assert_eq!(
+            time.sequential - time.batched,
+            Duration::from_millis(7 * 30)
+        );
+    }
+
+    #[test]
+    fn custom_network_ids_are_escaped_in_profiles_and_cell_times() {
+        let mut matrix = run_matrix(&[3], 2, 4).unwrap();
+        matrix.networks = vec![NetemProfile {
+            id: "a\"b\\c\n",
+            ..NetemProfile::lan()
+        }];
+        let json = matrix.to_json().unwrap();
+        let escaped = r#""a\"b\\c\u000a""#;
+        assert!(json.contains(&format!("\"id\": {escaped},")));
+        let entry = format!("\"network\": {escaped},");
+        assert_eq!(json.matches(&entry).count(), matrix.cells.len());
+    }
+
+    #[test]
+    fn delay_and_rate_can_each_be_modelled_alone() {
+        let cell = cell(QueryClass::CumulativeSumAggregate, 3, 1).unwrap();
+        let mut profile = NetemProfile::loopback();
+        profile.delay_ms = 7;
+        let delay = cell.modelled_network_time(&profile).unwrap().unwrap();
+        assert_eq!(delay.batched, Duration::from_millis(7));
+        profile.delay_ms = 0;
+        profile.rate_kbit = 8;
+        let sending = cell.modelled_network_time(&profile).unwrap().unwrap();
+        // Three input deals and one opening, each one field element per party.
+        let bytes = 4 * crate::metrics::FIELD_BYTES as u64;
+        assert_eq!(sending.batched, Duration::from_millis(bytes));
+    }
+
+    /// The modelled times stand under a name of their own, one entry per network.
+    #[test]
+    fn the_output_names_every_modelled_time_as_modelled() {
+        let mut matrix = run_matrix(&[3], 2, 4).unwrap();
+        matrix.networks = vec![NetemProfile::wan()];
+        let time = matrix.cells[0]
+            .modelled_network_time(&NetemProfile::wan())
+            .unwrap()
+            .unwrap();
+        let json = matrix.to_json().unwrap();
+        assert!(json.contains(
+            "\"networks\": [{\"id\": \"wan\", \"one_way_delay_ms\": 50, \"rate_kbit\": 100000}]"
+        ));
+        let entry = "\"modelled_network_time\": [{\"basis\": \"modelled\", \"network\": \"wan\", ";
+        assert_eq!(json.matches(entry).count(), matrix.cells.len());
+        assert!(json.contains(&format!(
+            "{entry}\"batched_us\": {}, \"sequential_us\": {}}}]}}",
+            time.batched.as_micros(),
+            time.sequential.as_micros()
+        )));
+        let unknown = format!("{entry}\"batched_us\": null, \"sequential_us\": null}}]}}");
+        assert_eq!(json.matches(&unknown).count(), 3);
+
+        let table = matrix.to_table().unwrap();
+        let (_, modelled) = table.split_once("MODELLED network time").unwrap();
+        assert!(modelled.contains("nothing was timed): WAN"));
+        assert!(modelled.contains("batched time"));
+        assert!(modelled.contains("sequential time"));
+        // Four of the seven cells.
+        assert_eq!(modelled.matches(" ms\n").count(), 4);
+
+        matrix.networks.clear();
+        assert!(matrix
+            .to_json()
+            .unwrap()
+            .contains("\"modelled_network_time\": []"));
+    }
+
     #[test]
     fn matrix_rows_declare_zero_preprocessing_for_current_backends() {
         // Shamir is currently the only concrete backend; cover every matrix cell.
@@ -1301,6 +1534,7 @@ mod tests {
             c.declared_preprocessing = cost;
             let json = MatrixResults {
                 party_counts: vec![3],
+                networks: Vec::new(),
                 cells: vec![c],
             }
             .to_json()
@@ -1327,6 +1561,7 @@ mod tests {
             };
             let json = MatrixResults {
                 party_counts: vec![3],
+                networks: Vec::new(),
                 cells: vec![c],
             }
             .to_json()

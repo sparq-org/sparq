@@ -1,23 +1,41 @@
-//! Prefix and equality tests of a secret-shared text against a public pattern.
+//! Fixed strings in a secret-shared text: prefix, suffix, substring and equality tests against
+//! a public pattern.
 //!
-//! This is what `STRSTARTS(?secret, "pattern")` and `?secret = "pattern"` need. General
-//! regular expressions, `CONTAINS`, and a secret pattern are not offered.
+//! This is what `STRSTARTS`, `STRENDS` and `CONTAINS` need for `(?secret, "pattern")`, and what
+//! `?secret = "pattern"` needs. [`crate::text_regex`] has regular expressions. A secret pattern
+//! is not offered.
+//!
+//! The comparison is one of UTF-8 bytes. SPARQL 1.1 defines the three functions on characters.
+//! The answers are the same, because no character's bytes occur inside those of another. Only
+//! the characters are compared: language tags and datatypes are not looked at, and neither case
+//! nor Unicode normalisation is folded.
 //!
 //! ## Encoding
 //!
 //! A [`SharedText`] has a public *capacity*: a number of UTF-8 bytes. Each byte is shared as
 //! one field element, and the places after the end hold [`PAD`], which is no byte. The
-//! capacity is all that the shape of the shares shows about the length. In UTF-8 a text starts
-//! with a pattern exactly when its bytes do.
+//! capacity is all that the shape of the shares shows about the length.
 //!
 //! ## Protocol
 //!
 //! [`CHUNK`] places are packed into one field element: the difference to the pattern,
 //! `Σ_i (x_i − p_i)·512^i`. Every `x_i − p_i` lies in `[−256, 256]`, so the sum is zero only
 //! if all of them are: the lowest one that is not zero would have to be a multiple of 512. The
-//! packing is linear and costs nothing online. All packed values are then tested for zero at
-//! once, which takes two rounds whatever the length ([`crate::low_round`], "Equality"). The
-//! answer is exact. It stays shared, and every opened value is uniform.
+//! packing is local. A batch tests all packed values in two rounds ([`crate::low_round`],
+//! "Equality"). It takes zero rounds if there are no packed values. For example, an empty
+//! prefix always matches. Equality still compares a padded empty pattern at positive capacity.
+//!
+//! **Substring.** A nonempty pattern of `m` bytes has `max(0, capacity − m + 1)` candidate
+//! positions. All positions are tested in parallel. A byte cannot match [`PAD`]. The sum of
+//! the match bits stays shared. Testing this sum for zero adds one round if any text has
+//! several candidate positions. Otherwise the sum is already a bit.
+//!
+//! **Suffix.** Append [`PAD`] to the nonempty pattern and a public [`PAD`] after the capacity.
+//! This keeps the same candidate positions. Only the position ending at the last byte of
+//! the text can match, so the sum needs no further test.
+//!
+//! An empty substring or suffix always matches and takes zero rounds. Costs exclude sharing
+//! the texts and opening the answers.
 //!
 //! ## Security model
 //!
@@ -25,7 +43,7 @@
 //! review. A holder that shares something other than a byte or [`PAD`] is not caught.
 
 use crate::field::Fp;
-use crate::low_round::Session;
+use crate::low_round::{not, Session};
 use crate::metrics::CommCounter;
 use crate::partial::MpcError;
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
@@ -36,10 +54,14 @@ pub const PAD: u64 = 256;
 /// Places packed into one field element. Nine bits each stay clear of the modulus.
 pub const CHUNK: usize = 6;
 
+/// The most packed values that one call of [`contains`] or [`ends_with`] tests. A text takes
+/// `⌈m / CHUNK⌉` per candidate position. Here `m` includes the trailing [`PAD`] for a nonempty suffix.
+pub const MAX_PACKED_VALUES: usize = 1 << 13;
+
 /// A secret text of public capacity.
 #[derive(Debug, Clone)]
 pub struct SharedText {
-    symbols: Vec<Vec<Share>>,
+    pub(crate) symbols: Vec<Vec<Share>>,
 }
 
 impl SharedText {
@@ -99,6 +121,92 @@ pub fn equals(
     })
 }
 
+/// `CONTAINS(text, pattern)` for every text. An empty pattern is in every text.
+pub fn contains(
+    backend: &ShamirBackend,
+    texts: &[SharedText],
+    pattern: &str,
+) -> Result<TextMatches, MpcError> {
+    let wanted: Vec<u64> = pattern.bytes().map(u64::from).collect();
+    let mut session = Session::new(backend)?;
+    let counts = occurrences(&mut session, texts, &wanted, 0)?;
+    let (absent, _) = session.zero_tests(&counts, &[])?;
+    Ok(TextMatches {
+        verdicts: absent.iter().map(|bit| not(bit)).collect(),
+        cost: session.cost(),
+    })
+}
+
+/// `STRENDS(text, pattern)` for every text. An empty pattern ends every text.
+pub fn ends_with(
+    backend: &ShamirBackend,
+    texts: &[SharedText],
+    pattern: &str,
+) -> Result<TextMatches, MpcError> {
+    let mut wanted: Vec<u64> = pattern.bytes().map(u64::from).collect();
+    if !wanted.is_empty() {
+        wanted.push(PAD);
+    }
+    let mut session = Session::new(backend)?;
+    let counts = occurrences(&mut session, texts, &wanted, 1)?;
+    Ok(TextMatches {
+        verdicts: counts.into_iter().map(|(count, _)| count).collect(),
+        cost: session.cost(),
+    })
+}
+
+/// For every text, at how many places `wanted` starts, and the largest number possible. `pads`
+/// public paddings are added after the capacity. An empty `wanted` counts once.
+fn occurrences(
+    session: &mut Session<'_>,
+    texts: &[SharedText],
+    wanted: &[u64],
+    pads: usize,
+) -> Result<Vec<(Vec<Share>, usize)>, MpcError> {
+    let places = |text: &SharedText| (text.capacity() + pads + 1).saturating_sub(wanted.len());
+    let packed = texts
+        .iter()
+        .try_fold(0usize, |sum, text| {
+            places(text)
+                .checked_mul(wanted.len().div_ceil(CHUNK))
+                .and_then(|values| sum.checked_add(values))
+        })
+        .filter(|&packed| packed <= MAX_PACKED_VALUES);
+    if packed.is_none() {
+        return Err(MpcError::Protocol(format!(
+            "text match: more than MAX_PACKED_VALUES = {MAX_PACKED_VALUES} packed values"
+        )));
+    }
+    let mut groups = Vec::new();
+    for text in texts {
+        for symbol in &text.symbols {
+            session.check_input(symbol)?;
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        let mut symbols = text.symbols.clone();
+        symbols.resize(text.capacity() + pads, session.constant(Fp::new(PAD)));
+        for place in 0..places(text) {
+            groups.push(packed_differences(session, &symbols[place..], wanted)?);
+        }
+    }
+    let mut tested = session.all_zero(&groups)?.into_iter();
+    texts
+        .iter()
+        .map(|text| {
+            if wanted.is_empty() {
+                return Ok((session.constant(Fp::one()), 1));
+            }
+            let mut count = session.constant(Fp::zero());
+            for hit in tested.by_ref().take(places(text)) {
+                count = shamir::add_shares(&count, &hit)?;
+            }
+            Ok((count, places(text)))
+        })
+        .collect()
+}
+
 /// Do the first places of every text hold `wanted(capacity)`?
 fn matches(
     backend: &ShamirBackend,
@@ -116,13 +224,7 @@ fn matches(
         let wanted = wanted(text.capacity());
         fits.push(wanted.len() <= text.capacity());
         if wanted.len() <= text.capacity() {
-            groups.push(
-                text.symbols
-                    .chunks(CHUNK)
-                    .zip(wanted.chunks(CHUNK))
-                    .map(|(symbols, wanted)| packed_difference(&session, symbols, wanted))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            groups.push(packed_differences(&session, &text.symbols, &wanted)?);
         }
     }
     let mut tested = session.all_zero(&groups)?.into_iter();
@@ -140,6 +242,19 @@ fn matches(
         verdicts,
         cost: session.cost(),
     })
+}
+
+/// The packed values that are all zero exactly when `symbols` starts with `wanted`.
+fn packed_differences(
+    session: &Session<'_>,
+    symbols: &[Vec<Share>],
+    wanted: &[u64],
+) -> Result<Vec<Vec<Share>>, MpcError> {
+    symbols
+        .chunks(CHUNK)
+        .zip(wanted.chunks(CHUNK))
+        .map(|(symbols, wanted)| packed_difference(session, symbols, wanted))
+        .collect()
 }
 
 /// `Σ_i (x_i − p_i)·512^i` over the places that the pattern covers.
@@ -212,6 +327,105 @@ mod tests {
         }
     }
 
+    #[test]
+    fn substrings_and_suffixes_agree_with_the_plaintext() {
+        const TEXTS: [&str; 14] = [
+            "",
+            "a",
+            "ab",
+            "aba",
+            "aaaaaaaaaa",
+            "abababa",
+            "bbbabab",
+            "abcdefgabc",
+            "xabcdefg",
+            "\0",
+            "\0\0a",
+            "żółć",
+            "ółż",
+            "0123456789",
+        ];
+        for n in [3, 5] {
+            let backend = ShamirBackend::new_seeded(n, 15).unwrap();
+            let mut dealer = backend.dealer();
+            // The longest texts fill the capacity.
+            let shared = TEXTS.map(|t| SharedText::share(&mut dealer, t, 10).unwrap());
+            for pattern in TEXTS.iter().copied().chain([
+                "ba",
+                "bab",
+                "g",
+                "789",
+                "ó",
+                "abcdefg",
+                "bcdefga",
+                "9\0",
+                "01234567890",
+            ]) {
+                let found = contains(&backend, &shared, pattern).unwrap();
+                assert_eq!(
+                    answers(&backend, &found),
+                    TEXTS.map(|t| t.contains(pattern)),
+                    "contains {pattern:?}"
+                );
+                let found = ends_with(&backend, &shared, pattern).unwrap();
+                assert_eq!(
+                    answers(&backend, &found),
+                    TEXTS.map(|t| t.ends_with(pattern)),
+                    "ends with {pattern:?}"
+                );
+            }
+        }
+    }
+
+    /// The rounds are fixed, and what is sent depends on the capacity and the pattern only.
+    #[test]
+    fn the_cost_of_a_search_depends_on_public_sizes_only() {
+        let backend = ShamirBackend::new_seeded(3, 16).unwrap();
+        for pattern in ["a", "aaaaaa", "aaaaaaa"] {
+            for (find, rounds, extra) in
+                [(contains as fn(&_, &_, &_) -> _, 3, 0), (ends_with, 2, 1)]
+            {
+                let costs = ["", "a", "aaaaaaaaa", "bbbbbbbbb"].map(|text| {
+                    let shared = SharedText::share(&mut backend.dealer(), text, 9).unwrap();
+                    find(&backend, &[shared], pattern).unwrap().cost
+                });
+                assert!(costs.iter().all(|cost| *cost == costs[0]), "{pattern}");
+                assert_eq!(costs[0].total_rounds().unwrap(), rounds, "{pattern}");
+                // One opening per packed value, one per place, and one for the final test.
+                let places = 10 - pattern.len();
+                let packed = (pattern.len() + extra).div_ceil(CHUNK);
+                assert_eq!(
+                    costs[0].field_elements_opened,
+                    (places * (packed + 1) + 1 - extra) as u64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_of_mixed_capacities_is_searched_in_one_run() {
+        let backend = ShamirBackend::new_seeded(3, 17).unwrap();
+        let mut dealer = backend.dealer();
+        let texts = [("", 0), ("a", 1), ("ab", 2), ("cab", 8), ("abc", 3)]
+            .map(|(text, capacity)| SharedText::share(&mut dealer, text, capacity).unwrap());
+        let found = contains(&backend, &texts, "ab").unwrap();
+        assert_eq!(answers(&backend, &found), [false, false, true, true, true]);
+        let found = ends_with(&backend, &texts, "ab").unwrap();
+        assert_eq!(answers(&backend, &found), [false, false, true, true, false]);
+    }
+
+    #[test]
+    fn a_search_over_the_limit_is_refused() {
+        let backend = ShamirBackend::new_seeded(3, 18).unwrap();
+        let text = SharedText::share(&mut backend.dealer(), "", 128).unwrap();
+        // 128 places each.
+        let texts = vec![text; MAX_PACKED_VALUES / 128 + 1];
+        for find in [contains, ends_with] {
+            let refusal = find(&backend, &texts, "a").unwrap_err().to_string();
+            assert!(refusal.contains("MAX_PACKED_VALUES"), "{refusal}");
+        }
+    }
+
     /// Differences in different places must not cancel, in one packed element or across two.
     #[test]
     fn differences_do_not_cancel() {
@@ -263,6 +477,90 @@ mod tests {
         }
     }
 
+    // The pattern cannot fit. No arithmetic on this symbol can mask a missing input check.
+    fn check_out_of_range_point(
+        find: impl Fn(&ShamirBackend, &[SharedText], &str) -> Result<TextMatches, MpcError>,
+    ) {
+        let backend = ShamirBackend::new_seeded(3, 19).unwrap();
+        let mut text = SharedText::share(&mut backend.dealer(), "a", 2).unwrap();
+        text.symbols[1][2].x = 4;
+        let refusal = find(&backend, &[text], "abc").unwrap_err();
+        assert!(matches!(refusal, MpcError::Protocol(ref msg) if msg.contains("1..=3")));
+    }
+
+    #[test]
+    fn starts_with_refuses_an_out_of_range_point() {
+        check_out_of_range_point(starts_with);
+    }
+
+    #[test]
+    fn equals_refuses_an_out_of_range_point() {
+        check_out_of_range_point(equals);
+    }
+
+    #[test]
+    fn contains_refuses_an_out_of_range_point() {
+        check_out_of_range_point(contains);
+    }
+
+    #[test]
+    fn ends_with_refuses_an_out_of_range_point() {
+        check_out_of_range_point(ends_with);
+    }
+
+    #[test]
+    fn byte_capacity_never_truncates_a_character() {
+        let backend = ShamirBackend::new_seeded(3, 20).unwrap();
+        let mut dealer = backend.dealer();
+        for text in ["aé", "a€", "a😀"] {
+            for capacity in 1..text.len() {
+                let error = SharedText::share(&mut dealer, text, capacity).unwrap_err();
+                assert!(error.to_string().contains("does not fit"), "{error}");
+            }
+            let texts = [text.len(), text.len() + 1]
+                .map(|capacity| SharedText::share(&mut dealer, text, capacity).unwrap());
+            for find in [starts_with, equals, contains, ends_with] {
+                let result = find(&backend, &texts, text).unwrap();
+                assert_eq!(answers(&backend, &result), [true, true]);
+                let result = find(&backend, &texts, &format!("{text}\0")).unwrap();
+                assert_eq!(answers(&backend, &result), [false, false]);
+            }
+            for find in [contains, ends_with] {
+                let result = find(&backend, &texts, &text[1..]).unwrap();
+                assert_eq!(answers(&backend, &result), [true, true]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_nonempty_comparisons_and_multiple_candidates_cost_rounds() {
+        let backend = ShamirBackend::new_seeded(3, 21).unwrap();
+        let mut dealer = backend.dealer();
+        let empty = SharedText::share(&mut dealer, "", 0).unwrap();
+        let full = SharedText::share(&mut dealer, "ab", 2).unwrap();
+        for find in [starts_with, equals, contains, ends_with] {
+            for (text, pattern, answer, rounds) in [
+                (&empty, "", true, 0),
+                (&empty, "a", false, 0),
+                (&full, "abc", false, 0),
+                (&full, "ab", true, 2),
+            ] {
+                let found = find(&backend, std::slice::from_ref(text), pattern).unwrap();
+                assert_eq!(answers(&backend, &found), [answer]);
+                assert_eq!(found.cost.total_rounds().unwrap(), rounds);
+            }
+        }
+        for find in [starts_with, contains, ends_with] {
+            let found = find(&backend, std::slice::from_ref(&full), "").unwrap();
+            assert_eq!(answers(&backend, &found), [true]);
+            assert_eq!(found.cost.total_rounds().unwrap(), 0);
+        }
+        // Equality still compares the padding when the public pattern is empty.
+        let found = equals(&backend, &[full], "").unwrap();
+        assert_eq!(answers(&backend, &found), [false]);
+        assert_eq!(found.cost.total_rounds().unwrap(), 2);
+    }
+
     #[test]
     fn bad_texts_are_refused() {
         let backend = ShamirBackend::new_seeded(3, 8).unwrap();
@@ -272,6 +570,8 @@ mod tests {
         let mut text = SharedText::share(&mut dealer, "żó", 4).unwrap();
         assert_eq!(text.capacity(), 4);
         text.symbols[3].pop();
-        assert!(starts_with(&backend, &[text], "a").is_err());
+        for find in [starts_with, equals, contains, ends_with] {
+            assert!(find(&backend, std::slice::from_ref(&text), "a").is_err());
+        }
     }
 }

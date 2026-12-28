@@ -99,7 +99,8 @@
 //! - [`signed_outcome`] — each holder signs a commitment to its private inputs before
 //!   the run, and all holders sign the outcome. Evidence for an audit, not a proof.
 //! - [`wan`] — picks a comparison protocol by network. [`low_round`] has the ones with few
-//!   rounds, and [`text_match`] uses them for prefix and equality tests of a secret text.
+//!   rounds, and [`text_match`] and [`text_regex`] use them to search a secret text for fixed
+//!   strings and regular expressions.
 //! - [`partial`] — shared value types crossing module boundaries
 //!   ([`PartialResult`], [`HolderId`], [`MpcError`]). No crypto.
 //!
@@ -319,6 +320,7 @@ pub mod three_party;
 // Comparisons in few rounds, the choice between them by network, and text tests on top.
 pub mod low_round;
 pub mod text_match;
+pub mod text_regex;
 pub mod wan;
 
 // sq-nuok: adversarial-share negative suite + 'no fake crypto' stub
@@ -371,7 +373,7 @@ pub use batched::{per_row_sum, BatchedAuthShares, BatchedShares, RowBinding};
 // sq-sxm: the benchmark-matrix harness surface (in-process counting tier).
 pub use bench::{
     cell, run_matrix, tamper_evident_cell, CellSecurity, Integrity, MatrixCell, MatrixResults,
-    QueryClass, DEFAULT_PARTIES,
+    ModelledNetworkTime, QueryClass, DEFAULT_NETWORKS, DEFAULT_PARTIES,
 };
 // sq-py8h.1: the disclosed-key bounded property-path surface.
 pub use bounded_path::{

@@ -308,15 +308,12 @@ disclosed (architecture §4.3 step 3).
 (the deterministic communication / round / multiplication counter `CommCounter`)
 + `src/bench.rs` (the matrix harness: query classes × N ∈ {2,3,5,7} × the ACTUAL
 per-operator security read off `ShamirBackend::operator_descriptor`) + the
-runnable `examples/mpc_bench_matrix.rs`. Because the crate is an in-process
-simulation, the load-bearing metric is the **deterministic modelled
-communication** (bytes/party, rounds, multiplications) — NOT a single-process
-wall-clock, which is not an MPC latency. Each cost cell co-runs the real
-primitive so correctness gates cost. The SUM aggregate and the hidden equi-join
-also have cells for their form with IT-MACs (`bench::Integrity`, sq-km34.9). The
-harness emits the numbers (a structured
-JSON schema + a table); per the no-hard-coded-perf rule they are not baked into
-any doc.
+runnable `examples/mpc_bench_matrix.rs`. The matrix reports modelled bytes per party, rounds
+and multiplications. The SUM aggregate and hidden equi-join also have cells with
+IT-MACs (`bench::Integrity`, sq-km34.9). For these two operations,
+`MatrixCell::modelled_network_time` estimates time from the counters for each
+network profile. The example emits a table and JSON. With `insecure-test-rng`
+it also checks the aggregate, join, shuffle and sort unless run with `--json`.
 
 **Network tiers (still open, beaded):** the real multi-process transport +
 `tc`/`netem` LAN/WAN emulation (Tier 2/3) is **bead sq-tg6b**; the EC2 scale-out
