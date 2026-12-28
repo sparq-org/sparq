@@ -2846,8 +2846,9 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
                     &audience,
                     &store,
                     || NOW,
-                    |keys| {
-                        assert_eq!(keys, [data[0].issuer, data[1].issuer]);
+                    |signers| {
+                        let members = [0, 1].map(|i| data[i].trust_member().unwrap());
+                        assert_eq!(signers, members);
                         expected.expect("unverified keys must never reach the verifier decision")
                     },
                 )

@@ -74,6 +74,17 @@ pub(crate) enum Source {
     Record,
 }
 
+/// Refuse a verification method with two issuers or two keys.
+pub(crate) fn check_methods<K: PartialEq>(members: &[Authorized<'_, K>]) -> Result<(), Error> {
+    let mut methods = std::collections::HashMap::new();
+    for (issuer, method, key) in members {
+        if *methods.entry(method).or_insert((issuer, key)) != (issuer, key) {
+            return Err(Error::Invalid("ambiguous verification method".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve every record's issuer from its trusted source. A record whose
 /// suite, verification method, key or issuer disagrees with it is refused.
 pub(crate) fn resolve_issuers<'a, K: PartialEq>(
@@ -86,6 +97,7 @@ pub(crate) fn resolve_issuers<'a, K: PartialEq>(
     if source == Source::Record && members.len() != records.len() {
         return Err(Error::Invalid("open issuer disclosure".into()));
     }
+    check_methods(&members)?;
     records
         .iter()
         .enumerate()
@@ -102,15 +114,12 @@ pub(crate) fn resolve_issuers<'a, K: PartialEq>(
                     if record.issuer.is_some() {
                         return Err(Error::Invalid("revealed record issuer".into()));
                     }
-                    let mut entries = members
+                    let (issuer, _, authorized) = members
                         .iter()
-                        .filter(|(_, method, _)| *method == &record.verification_method);
-                    let (issuer, _, authorized) = entries.next().ok_or_else(|| {
-                        Error::Invalid("revealed verification method is untrusted".into())
-                    })?;
-                    if entries.any(|(i, _, k)| i != issuer || k != authorized) {
-                        return Err(Error::Invalid("ambiguous verification method".into()));
-                    }
+                        .find(|(_, method, _)| *method == &record.verification_method)
+                        .ok_or_else(|| {
+                            Error::Invalid("revealed verification method is untrusted".into())
+                        })?;
                     if authorized != key {
                         return Err(Error::Invalid("revealed issuer key is untrusted".into()));
                     }
@@ -123,12 +132,6 @@ pub(crate) fn resolve_issuers<'a, K: PartialEq>(
                         || key != evidence
                     {
                         return Err(Error::Invalid("open issuer disclosure".into()));
-                    }
-                    if members[..slot]
-                        .iter()
-                        .any(|(i, m, k)| m == method && (i != issuer || k != evidence))
-                    {
-                        return Err(Error::Invalid("ambiguous verification method".into()));
                     }
                     Ok((*issuer).clone())
                 }

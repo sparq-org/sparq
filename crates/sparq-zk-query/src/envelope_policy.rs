@@ -48,7 +48,7 @@ pub fn snapshot_digest(
 }
 
 /// An issuer, its assertion verification method and the authorized suite key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustMember {
     pub issuer: NamedNode,
     pub verification_method: NamedNode,
@@ -243,6 +243,9 @@ impl PublicPolicy {
 /// Derive roots, depths, flags and canonical zero values from stored policy input.
 /// This function does not accept roots or flags chosen by a presentation.
 pub fn derive(input: &PolicyInput) -> Result<PublicPolicy, Error> {
+    let members = input.trust_members.iter();
+    let members = members.map(|m| (&m.issuer, &m.verification_method, m.key));
+    crate::revealed::check_methods(&members.collect::<Vec<_>>())?;
     let trust = input
         .trust_members
         .iter()
@@ -764,6 +767,7 @@ mod tests {
         let mut a = input();
         a.trust_members.push(TrustMember {
             issuer: iri("urn:test:second"),
+            verification_method: iri("urn:test:second#key"),
             ..member()
         });
         a.accepted_snapshots = Some(snapshots(&[1, 2], false));
@@ -774,6 +778,21 @@ mod tests {
         assert_eq!(public_words(&a).unwrap(), public_words(&b).unwrap());
         assert_eq!(derive(&a).unwrap().issuer_depth, 1);
         assert_eq!(derive(&a).unwrap().snapshot_depth, 1);
+    }
+
+    #[test]
+    fn a_verification_method_has_one_issuer_and_one_key() {
+        for change in [
+            |m: &mut TrustMember| m.issuer = iri("urn:test:second"),
+            |m: &mut TrustMember| m.key = sig::SecretKey(2u64.into()).public_key(),
+        ] {
+            let mut a = input();
+            let mut other = member();
+            change(&mut other);
+            a.trust_members.push(other);
+            let refused = Error::Invalid("ambiguous verification method".into());
+            assert_eq!(derive(&a), Err(refused));
+        }
     }
 
     #[test]
