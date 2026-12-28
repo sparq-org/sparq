@@ -365,6 +365,14 @@ jobs:
       - name: Self-test raw commitment signer inventory
         run: python3 scripts/tests/test_raw_commitment_signers.py
 
+      # Machine-readable data of the ZK SPARQL specifications (site/public/ns/vcq). The
+      # requirement list and the proof method declarations must match the Typst sources.
+      # Standard library only, no Typst, no network.
+      - name: vcq requirement list is current — GATING
+        run: python3 site/scripts/gen-vcq-requirements.py --check
+      - name: vcq proof method declarations match the specifications — GATING
+        run: python3 site/scripts/check-vcq-methods.py
+
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
       # (sq-9jw5) cleared the backlog — sq-inzv (#751) brought 20 publish=true crate READMEs to
@@ -823,9 +831,9 @@ jobs:
       # sq-gum8.13 (epic sq-gum8, paper factory F1): the fail-closed EVIDENCE-BINDING
       # verifier (scripts/verify-paper-evidence.py) upgrades every paper-evidence number's
       # source-trace from ASSERTED to MACHINE-VERIFIED — a canonical record's value must still
-      # MATCH its committed source (json-pointer / rust-anchor / doc-anchor) or sit on the
-      # shrink-only allowlist, else the paper build aborts (a ratchet rise or a rename can no
-      # longer silently republish a stale headline). The verifier is also wired into the paper
+      # MATCH its committed source through its `binding` (this self-test also requires the
+      # shrink-only allowlist to be empty), else the paper build aborts (a ratchet rise or a rename can no longer
+      # silently republish a stale headline). The verifier is also wired into the paper
       # build boundary (site/scripts/build-papers.mjs). Its --self-test is NON-VACUOUS: a
       # value-DRIFT fixture and a MISSING/renamed-anchor fixture each exit non-zero while the real
       # evidence file passes; it also proves the shrink-only ratchet (allowlist-grew / stale-entry)
