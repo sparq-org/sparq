@@ -46,15 +46,15 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
+| `full-disclosure:v4` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
 | `zkrdf:v3` | `ZkRdfAskV3` | `zkrdf-bbs-sha256-v2` | Disclosed, single-witness ASK |
 | `zkrdf-matches:typed-v1` | `ZkRdfTypedMatches` | `zkrdf-matches-bbs-sha256-typed-v1` | Hidden, matches with typed casts |
 | `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v6` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
-| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
-| `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
+| `disclosed-reevaluation:v2` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, credential graphs and issuer graph, re-evaluated by the verifier |
+| `tee-attestation:v2` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, credential graphs and issuer graph |
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For
@@ -165,8 +165,7 @@ before compiling a key.
 These methods accept one to four credentials. They check the count before
 processing credential contents and apply the V5 canonicalization work limits.
 They authenticate each credential before local evaluation. Full disclosure
-requires a `cred:credentialSubject` on the credential root, except for ECDSA SD,
-whose proof covers a view. SELECT rows follow the specification's canonical row
+requires a `cred:credentialSubject` on the credential root. SELECT rows follow the specification's canonical row
 order: unbound, blank nodes, IRIs, then literals, each kind by N-Triples text.
 P-256 issuer and proof-scoped keys must be valid compressed SEC1 points
 with prefix `02` or `03`.

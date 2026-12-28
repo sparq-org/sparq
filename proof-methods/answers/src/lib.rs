@@ -101,7 +101,6 @@ pub enum Disclosure {
 #[serde(rename_all = "camelCase")]
 pub enum QueryProfile {
     CredentialGraphs,
-    DefaultGraph,
     PositiveDisclosed,
 }
 

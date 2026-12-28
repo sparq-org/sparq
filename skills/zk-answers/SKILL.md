@@ -43,7 +43,7 @@ method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
 [VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
 only once per request, and `Request::digest` refuses a repeated IRI with
 `Rejection::InvalidRequest`. Offer `FullDisclosure` and
-`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v4`.
 A request with an agreed `commitment` may offer only `ResultKind::Exact`
 methods and is refused the same way otherwise.
 
@@ -87,12 +87,12 @@ evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
-   `cred:credentialSubject` on the credential root for every suite but ECDSA SD,
+   `cred:credentialSubject` on the credential root for every suite,
    and orders SELECT rows by the specification's canonical row order. `GRAPH`
    reads the credential graphs, whose names are blank nodes, and
    `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
-- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
-  (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
+- `DisclosedReevaluation` (`disclosed-reevaluation:v2`) and `TeeAttestation`
+  (`tee-attestation:v2`) default to `Wallet::ed25519`. Like `ZkVm`, both
   support all seven V5 suites and use `request.digest()?` as the V5 nonce.
   Use `DisclosedReevaluation.with_suite(suite)` for public evidence and
   `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or

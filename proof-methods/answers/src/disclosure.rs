@@ -297,9 +297,7 @@ fn evaluate(
                 .into_iter()
                 .map(|quads| {
                     let doc: Vec<_> = quads.into_iter().map(Triple::from).collect();
-                    // An ECDSA SD proof authenticates a view. Every other
-                    // suite covers the whole credential.
-                    view(&doc, suite != VmSuite::EcdsaSd2023, |_| Ok(None))
+                    view(&doc, true, |_| Ok(None))
                 })
                 .collect::<Outcome<_>>()?;
             (entries, Some(commitment))
@@ -599,7 +597,7 @@ impl ProofMethod for Reevaluation {
     fn declaration(&self) -> Declaration {
         let (iri, suite, disclosure) = match self {
             Self::Full(suite) => (
-                "urn:sparq:vcq:method:full-disclosure:v1",
+                "urn:sparq:vcq:method:full-disclosure:v4",
                 suite.name(),
                 Disclosure::Credentials,
             ),

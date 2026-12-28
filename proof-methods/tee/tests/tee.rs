@@ -99,7 +99,7 @@ fn statement_digest_uses_the_journal_tag_of_the_method_specification() {
     assert_eq!(sparq_vcq_tee::statement_digest(&statement), expected);
     assert_eq!(
         sparq_vcq_tee::METHOD_ID,
-        "urn:sparq:vcq:method:tee-attestation:v1"
+        "urn:sparq:vcq:method:tee-attestation:v2"
     );
 }
 
@@ -241,12 +241,12 @@ fn rejections() {
     );
 
     // Version, platform and signature mode.
-    let v2 = TeeProof {
-        version: 2,
+    let previous = TeeProof {
+        version: sparq_vcq_tee::METHOD_VERSION - 1,
         ..proof.clone()
     };
     assert_eq!(
-        reject(&statement, &v2, &policy, now),
+        reject(&statement, &previous, &policy, now),
         "unsupported TEE proof version"
     );
     let sev = TeeProof {

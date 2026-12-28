@@ -479,12 +479,12 @@ fn rejections() {
 
     // Version, platform and signature mode; neither platform's verifier
     // accepts the other's proof.
-    let v2 = TeeProof {
-        version: 2,
+    let previous = TeeProof {
+        version: sparq_vcq_tee::METHOD_VERSION - 1,
         ..accepted.clone()
     };
     assert_eq!(
-        cs::verify(&request, &statement, &v2, &policy, now)
+        cs::verify(&request, &statement, &previous, &policy, now)
             .unwrap_err()
             .0,
         "unsupported TEE proof version"

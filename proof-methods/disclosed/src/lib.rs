@@ -1,4 +1,4 @@
-//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation:v1`.
+//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation:v2`.
 //!
 //! The evidence is the credentials themselves. The holder sends every
 //! credential in the input dataset together with the salt of the dataset
@@ -54,9 +54,9 @@ pub mod fixtures;
 pub use admission::MAX_PROOF_JSON_BYTES;
 
 /// Proof-method identifier, with its version.
-pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v1";
+pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v2";
 /// Proof-method version.
-pub const METHOD_VERSION: u32 = 1;
+pub const METHOD_VERSION: u32 = 2;
 /// Kind of evidence, as named in the answer specification.
 pub const EVIDENCE_KIND: &str = "disclosed credentials";
 /// Signature mode this method uses.

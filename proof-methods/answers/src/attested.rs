@@ -16,7 +16,7 @@ use sparq_vcq_tee::confidential_space as cs;
 pub use sparq_vcq_tee::protocol::{EnclaveRequest, EnclaveResponse};
 pub use sparq_vcq_tee::{TeeProof, TrustPolicy as NitroPolicy};
 
-/// For `disclosed-reevaluation:v1` the holder sends public credentials and the
+/// For `disclosed-reevaluation:v2` the holder sends public credentials and the
 /// commitment salt. The verifier checks the proofs and evaluates the query.
 /// BBS derived proofs bind the request digest. Other disclosed credentials
 /// can be reused to answer a new request. The verifier consumes each challenge
@@ -47,7 +47,7 @@ impl ProofMethod for DisclosedReevaluation {
             mode: Mode::Disclosed,
             disclosure: Disclosure::Credentials,
             result_kind: vm::result_kind(self.suite),
-            profile: QueryProfile::DefaultGraph,
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key: Vec::new(),
             parameters: BTreeMap::new(),
@@ -97,7 +97,7 @@ pub trait Enclave {
     fn run(&self, input: &EnclaveRequest) -> Outcome<EnclaveResponse>;
 }
 
-/// The platform of a `tee-attestation:v1` entry and the verifier's trust in it.
+/// The platform of a `tee-attestation:v2` entry and the verifier's trust in it.
 #[derive(Clone, Debug)]
 pub enum TeePlatform {
     /// `aws-nitro`: the pinned root, one accepted PCR0 and the largest age.
@@ -107,7 +107,7 @@ pub enum TeePlatform {
     ConfidentialSpace(cs::TrustPolicy),
 }
 
-/// For `tee-attestation:v1` the holder's enclave evaluates the query over
+/// For `tee-attestation:v2` the holder's enclave evaluates the query over
 /// private credentials and attests the statement digest with the
 /// envelope digest as its nonce. Hidden mode only.
 ///
@@ -238,7 +238,7 @@ impl ProofMethod for TeeAttestation {
             mode: Mode::Hidden,
             disclosure: Disclosure::OnlyResult,
             result_kind: vm::result_kind(self.suite),
-            profile: QueryProfile::DefaultGraph,
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key,
             parameters,

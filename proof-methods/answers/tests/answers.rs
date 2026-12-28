@@ -788,9 +788,10 @@ _:x <urn:record> <urn:item{i}> .
         });
         wallet.ed25519.push(credential(&doc, &key, &vm));
     }
-    // The zkVM relation builds the same dataset shape as full disclosure.
+    // The zkVM relation, which re-evaluation shares, builds the same dataset
+    // shape as full disclosure.
     let vm = ZkVm::development();
-    let methods: [&dyn ProofMethod; 2] = [&FullDisclosure, &vm];
+    let methods: [&dyn ProofMethod; 3] = [&FullDisclosure, &vm, &DisclosedReevaluation];
     for method in methods {
         let eval = |q: &str| {
             let req = request(q, &keys, &[method]);
@@ -1066,8 +1067,8 @@ fn full_disclosure_requires_a_subject_on_the_credential_root() {
         for (method, whole) in [
             (FullDisclosure, true),
             (FullDisclosureBbs, true),
-            // These authenticate a view, which can omit the subject.
-            (FullDisclosureEcdsaSd, false),
+            (FullDisclosureEcdsaSd, true),
+            // These disclose a view, which can omit the subject.
             (SelectiveDisclosure, false),
             (SelectiveDisclosureBbs, false),
         ] {
