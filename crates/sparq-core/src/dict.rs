@@ -2174,9 +2174,9 @@ pub(crate) fn write_str(w: &mut impl std::io::Write, s: &str) -> std::io::Result
     w.write_all(s.as_bytes())
 }
 
-#[cfg(any(test, feature = "mmap"))]
 /// Writes one compact term record (the format `parse_stored_ref_checked` reads) and returns the
 /// number of bytes written — for building the mmap term blob + its offset index.
+#[cfg(any(test, feature = "mmap"))]
 pub(crate) fn write_record(w: &mut impl std::io::Write, t: &StoredRef) -> std::io::Result<u64> {
     Ok(match t {
         StoredRef::Iri { prefix, suffix } => {

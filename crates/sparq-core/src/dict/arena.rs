@@ -31,6 +31,9 @@ const MIN_CHUNK: usize = 256;
 const CHUNK: usize = 32 << 10;
 const MANY: usize = 1024;
 const MAX_CHUNK: usize = 8 << 20;
+/// A longer string gets a chunk of its exact size. It then leaves no shared chunk partly
+/// unused, and the allocator gives back more memory after a load.
+const MAX_SHARED_LEN: usize = CHUNK / 64;
 
 /// One term. `index` is the prefix id of an IRI, the datatype id of a plain literal, the
 /// `langs` index of a language-tagged one, or the subject id of a triple term.
@@ -72,6 +75,10 @@ pub(super) struct Renumber<'a> {
 pub(super) struct TermArena {
     slots: Vec<Slot>,
     chunks: Vec<Vec<u8>>,
+    /// The shared chunk that takes the next string, if it has room.
+    open: usize,
+    /// Bytes in shared chunks.
+    shared: usize,
     langs: Langs,
 }
 
@@ -106,10 +113,9 @@ impl TermArena {
         self.shrink_text();
     }
 
-    /// Only the last chunk can have room left for more text.
     fn shrink_text(&mut self) {
-        if let Some(last) = self.chunks.last_mut() {
-            last.shrink_to_fit();
+        if let Some(open) = self.chunks.get_mut(self.open) {
+            open.shrink_to_fit();
         }
         self.chunks.shrink_to_fit();
     }
@@ -165,13 +171,23 @@ impl TermArena {
 
     #[inline]
     fn push_text(&mut self, text: &str) -> (u32, u32) {
-        let room = |c: &Vec<u8>| c.capacity().min(MAX_CHUNK).saturating_sub(c.len());
-        if self.chunks.last().is_none_or(|c| room(c) < text.len()) {
-            let stored: usize = self.chunks.iter().map(Vec::len).sum();
-            let size = stored.clamp(MIN_CHUNK, (stored / MANY).clamp(CHUNK, MAX_CHUNK));
-            self.chunks.push(Vec::with_capacity(size.max(text.len())));
-        }
-        let id = self.chunks.len() - 1;
+        let id = if text.len() > MAX_SHARED_LEN {
+            self.chunks.push(Vec::with_capacity(text.len()));
+            self.chunks.len() - 1
+        } else {
+            let room = self
+                .chunks
+                .get(self.open)
+                .map_or(0, |c| c.capacity().min(MAX_CHUNK).saturating_sub(c.len()));
+            if room < text.len() {
+                let most = (self.shared / MANY).clamp(CHUNK, MAX_CHUNK);
+                let size = self.shared.clamp(MIN_CHUNK, most).max(text.len());
+                self.open = self.chunks.len();
+                self.chunks.push(Vec::with_capacity(size));
+            }
+            self.shared += text.len();
+            self.open
+        };
         let chunk = &mut self.chunks[id];
         let offset = chunk.len();
         // A chunk with room left is at most MAX_CHUNK long, so the offset fits three bytes.
@@ -236,6 +252,7 @@ impl TermArena {
         renumber: &[Renumber],
         component: impl Fn(Id) -> Id + Sync,
     ) -> TermArena {
+        assert_eq!(parts.len(), renumber.len());
         let total = parts.iter().map(TermArena::len).sum();
         let mut merged = TermArena::with_capacity(total);
         let mut jobs = Vec::with_capacity(parts.len());
@@ -252,6 +269,7 @@ impl TermArena {
             let first_chunk =
                 u32::try_from(merged.chunks.len()).expect("too many dictionary text chunks");
             merged.chunks.append(&mut part.chunks);
+            merged.shared += part.shared;
             jobs.push((part.slots, ids, langs, first_chunk));
         }
         let move_slot = |slot: &Slot, ids: &Renumber, langs: &[u32], first_chunk: u32| {
@@ -374,7 +392,8 @@ mod tests {
     /// Every kind of string term at every length around the inline limit and chunk sizes.
     fn terms() -> Vec<String> {
         (0..=40)
-            .chain([MIN_CHUNK, 3 * MIN_CHUNK, CHUNK - 1, CHUNK, CHUNK + 1, 1, 50])
+            .chain([MIN_CHUNK, 3 * MIN_CHUNK, MAX_SHARED_LEN, 1])
+            .chain([MAX_SHARED_LEN + 1, CHUNK, CHUNK + 1, 50])
             .map(text)
             .collect()
     }
@@ -468,14 +487,14 @@ mod tests {
     #[cfg_attr(miri, ignore = "tens of megabytes of text")]
     fn growing_never_copies_stored_text_and_bounds_the_chunk_table() {
         let mut arena = TermArena::default();
-        let term = text(CHUNK / 4);
+        let term = text(MAX_SHARED_LEN);
         arena.push(&StoredRef::Blank(&term));
         let first = arena.chunks[0].as_ptr();
-        for _ in 1..4 * MANY {
+        for _ in 1..64 * MANY {
             arena.push(&StoredRef::Blank(&term));
         }
         assert!(arena.chunks.iter().all(|c| c.capacity() <= CHUNK));
-        for _ in 0..4 * MANY {
+        for _ in 0..64 * MANY {
             arena.push(&StoredRef::Blank(&term));
         }
         assert!(arena.chunks.len() < 2 * MANY);
@@ -483,18 +502,89 @@ mod tests {
     }
 
     #[test]
-    fn a_string_longer_than_any_chunk_gets_its_own() {
+    fn a_long_string_gets_its_own_chunk_and_leaves_the_shared_one_open() {
         let mut arena = TermArena::default();
         let long = "x".repeat(MAX_CHUNK + 1);
         for t in ["before the long one", &long, "after the long one"] {
             arena.push(&StoredRef::Blank(t));
         }
-        assert_eq!(arena.chunks.len(), 3);
-        assert!(matches!(arena.read(&arena.slots[1]), StoredRef::Blank(t) if t == long));
-        assert!(matches!(
-            arena.read(&arena.slots[2]),
-            StoredRef::Blank("after the long one")
-        ));
+        assert_eq!(arena.chunks.len(), 2);
+        arena.shrink_to_fit();
+        assert!(arena.chunks.iter().all(|c| c.capacity() == c.len()));
+        for (i, text) in ["before the long one", &long, "after the long one"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(matches!(arena.read(&arena.slots[i]), StoredRef::Blank(t) if t == text));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tens of megabytes of text")]
+    fn mixed_string_lengths_leave_little_of_the_chunks_unused() {
+        let lengths = [
+            400,
+            MAX_SHARED_LEN,
+            MAX_SHARED_LEN + 1,
+            1 << 10,
+            4 << 10,
+            17 << 10,
+            33 << 10,
+        ];
+        for long in lengths.map(text) {
+            let mut arena = TermArena::default();
+            let mut stored = 0;
+            for i in 0..1000 {
+                let short = format!("a suffix that does not fit the slot {i}");
+                stored += short.len() + long.len();
+                arena.push(&StoredRef::Blank(&short));
+                arena.push(&StoredRef::Blank(&long));
+            }
+            arena.shrink_to_fit();
+            let used = arena.heap_bytes() - arena.slots.capacity() * size_of::<Slot>();
+            assert!(
+                used <= stored + stored / 15,
+                "{} byte strings: {used} bytes for {stored}",
+                long.len()
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "megabytes of text")]
+    fn strings_at_the_end_of_the_largest_chunk_read_back() {
+        let mut arena = TermArena {
+            shared: MANY * MAX_CHUNK,
+            ..Default::default()
+        };
+        let label = |i: usize| format!("{i:0MAX_SHARED_LEN$}");
+        let n = MAX_CHUNK / MAX_SHARED_LEN;
+        for i in 0..n {
+            arena.push(&StoredRef::Blank(&label(i)));
+        }
+        assert_eq!(arena.chunks.len(), 1);
+        assert_eq!(arena.chunks[0].len(), MAX_CHUNK);
+        for i in [0, 1, n / 8, n / 4, n / 2, n - 1] {
+            assert!(matches!(arena.read(&arena.slots[i]), StoredRef::Blank(l) if l == label(i)));
+        }
+    }
+
+    #[test]
+    fn one_language_tag_keeps_apart_the_datatypes_it_is_used_with() {
+        let mut arena = TermArena::default();
+        // Enough pairs that some share the hash bits the table compares first.
+        let n = 2000;
+        for datatype in (0..n).chain(0..n) {
+            arena.push(&StoredRef::Lit {
+                value: "a",
+                datatype,
+                lang: Some("en"),
+            });
+        }
+        assert_eq!(arena.langs.entries.len(), n as usize);
+        for (slot, id) in arena.slots.iter().zip((0..n).chain(0..n)) {
+            assert!(matches!(arena.read(slot), StoredRef::Lit { datatype, .. } if datatype == id));
+        }
     }
 
     #[test]
@@ -514,6 +604,7 @@ mod tests {
         fill(&mut parts[0], &texts);
         fill(&mut parts[2], &short);
         let moved = parts[2].chunks[0].as_ptr();
+        let shared = parts[0].shared + parts[2].shared;
         let ids: Vec<Vec<u32>> = [100, 0, 100]
             .iter()
             .map(|add| (0..texts.len() as u32).map(|i| i + add).collect())
@@ -531,5 +622,6 @@ mod tests {
         check(&merged, 5 * texts.len(), &short, |id| id.wrapping_add(100));
         assert_eq!(merged.langs.entries.len(), 3);
         assert!(merged.chunks.iter().any(|c| c.as_ptr() == moved));
+        assert_eq!(merged.shared, shared, "the next chunk is sized by it");
     }
 }
