@@ -95,7 +95,7 @@
 #intro-section("abstract", "Abstract")[
   This section is non-normative.
 
-  For its registered suites, `urn:sparq:vcq:method:tee-attestation:v1` proves exact SELECT,
+  For its registered suites, `urn:sparq:vcq:method:tee-attestation:v2` proves exact SELECT,
   ASK and CONSTRUCT answers in #cite("ZKSPARQL-ANSWERS") presentations. Hardware isolates a program that runs the
   zero-knowledge virtual machine (zkVM) checks #cite("ZKSPARQL-ZKVM") natively.
   The verifier receives the result, a credential commitment and an attestation binding the
@@ -245,10 +245,8 @@ Apply those rules with this method’s IRI and entry, `parameters.cryptosuite`,
 #table(
   columns: (auto, 1fr),
   table.header([*zkVM rule*], [*Only parts that apply*]),
-  [#zreq("ZKVM-4")], [Everything except the admission of `GRAPH`, which this method rejects],
   [#zreq("ZKVM-6")], [The paragraphs on ordered SELECT and the starting instant of an `xsd:date`],
   [#zreq("ZKVM-7")], [The numbered cases],
-  [#zreq("ZKVM-15")], [All steps, with `hashed-canonical-default-graph-union:per-credential-blank-scope` as the string of step 3],
   [#zreq("ZKVM-24")], [The predicates G1–G12 on the input and journal],
 )
 
@@ -323,10 +321,10 @@ only when the vector supplies the EP reply.
 #table(
   columns: (auto, 23%, 1fr),
   table.header([*Row*], [*Item*], [*Value*]),
-  [#decl("1")], [IRI], [`urn:sparq:vcq:method:tee-attestation:v1`],
+  [#decl("1")], [IRI], [`urn:sparq:vcq:method:tee-attestation:v2`],
   [#decl("2")], [Kind], [MP is the entry platform’s attestation document.],
   [#decl("3")], [Verification], [Anyone with the request, x, MP and platform anchor can verify while the age check (`Verify` 5, @sec-tee-verify) and platform time checks hold. Nitro requires C2 and C5 (@sec-tee-nitro). Google requires K3, K4 and R0 (@sec-tee-gcp). The holder produces MP with an enclave independently of the verifier.],
-  [#decl("4")], [Queries], [The method supports SPARQL 1.2 #cite("SPARQL12-QUERY") SELECT, ASK and CONSTRUCT over the default graph with simple entailment (@sec-tee-queries).],
+  [#decl("4")], [Queries], [The method supports SPARQL 1.2 #cite("SPARQL12-QUERY") SELECT, ASK and CONSTRUCT over the input dataset including `GRAPH`, with simple entailment (@sec-tee-queries).],
   [#decl("5")], [Result kind], [Exact answer (#rref("TEE-4"))],
   [#decl("6")], [Trust], [@sec-tee-trust and @sec-tee-pq],
   [#decl("7")], [Disclosures], [Only the query answer conveys credential claims. See @sec-tee-learns and @sec-tee-link for document contents, proof length and response timing.],
@@ -651,12 +649,11 @@ issuer records. It returns k (32 bytes) or failure.
 Obtain the presentation salt under #zreq("ZKVM-28").
 
 Use the dataset text, input dataset and issuance link of #zsec("sec-zkvm-dataset").
-Queries read only its default graph.
 #zsec("sec-zkvm-commit") specifies the committed data and omissions (#mreq("VCQ-STM-3")).
 Identical credentials, salt, suite, authorization table, limits and effective hash
-give the same k. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives this k under the conditions of its
+give the same k here and in the zkVM method’s hidden mode. One agreed request
+restricted to hidden mode can list both. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives the same k under the conditions of its
 #link("../zksparql-disclosure-methods/#sec-disc-commit")[`Commit`] and needs a request that allows revealed mode.
-The zkVM method frames another string at #zreq("ZKVM-15") step 3, so its k differs.
 
 Under #mreq("VCQ-MTH-10"), `EncodeResult` errors cause `RESULT_NOT_PROVABLE_ERROR`
 at `Evaluate` 5 and failure at `Verify` 3. At `Prove` 2 they cause refusal during
@@ -689,8 +686,8 @@ optional k, or report refusal (`RESULT_NOT_PROVABLE_ERROR`) or failure
   and T pass G3–G5, G7, G8, G10 and the G6 signature check. For G7, parse each proof
   configuration’s verification method URL without a base. Any parse failure or
   validation error fails G7.
-+ Run #rref("TEE-5") locally on the graph of C’s dataset text with the entry’s
-  limits to obtain R. Refuse for #zreq("ZKVM-7") cases 2–9 or absence of a canonical
++ Run #rref("TEE-5") locally on the input dataset of C with the entry’s
+  limits to obtain R. Refuse for #zreq("ZKVM-7") cases 2–10 or absence of a canonical
   result. Fail on other evaluation errors.
 + Choose a canonical form f₀ for R (#msec("sec-canonical-result")). Preserve
   procedure order on canonical row ties. Let r₀ be the bytes of f₀.
@@ -1442,7 +1439,9 @@ This section is non-normative.
 - *15 December.* Revisions covered contexts, local evaluation, remote protection, result form, precedence and signature access.
 - *16 December.* Revisions covered module references, #zreq("ZKVM-35") and #zreq("ZKVM-36"), the G7 URL check, key lifetime, TE1–TE11, disclosure inventory, replacement, #mreq("VCQ-MTH-11") and vectors.
 
-Earlier algorithm drafts remained unpublished. The identifier retains v1. The inherited #zreq("ZKVM-21")
+- *28 December.* `v2` replaced `urn:sparq:vcq:method:tee-attestation:v1`, whose queries read only the default graph and whose policy digest framed another string at #zreq("ZKVM-15") step 3. The v1 IRI is reserved and defined by this document at commit `94b00a51ed7b1296ee57d8d57a18b98eba30e943`.
+
+Earlier algorithm drafts remained unpublished. The inherited #zreq("ZKVM-21")
 Merkle literal exclusion cites MRK-62 for suites outside this method.
 
 = References <sec-tee-refs>

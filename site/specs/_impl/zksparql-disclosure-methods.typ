@@ -85,7 +85,7 @@ See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing
   [Local offers], [The adapter uses v1 method IRIs, one offer per method and suite, and distinct verification method IRIs.
     The digest binds each issuer key to its suite and covers `disclosure`, `mode`, `parameters`,
     `profile`, `resultKind` and `suite`. Verification compares the presentation’s kind with
-    the declaration. The v3 #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
+    the declaration. The #link("../zksparql-disclosure-methods/#req-disc-9")[DISC-9] format has five required fields.],
   [#link("../zksparql-disclosure-methods/#sec-disc-proof")[Credentials and frame]], [The outer fields are `request_digest` and `dataset`. The dataset contains `credentials` and `salt`. The digest and salt are 32-byte arrays.
     Each credential has two strings, `document` and `proof_config`, and a `signature` byte array.
     For RDF, `document` holds document or view N-Quads and `proof_config` holds configuration N-Quads.
@@ -118,3 +118,7 @@ At sparq revision `941bc2de2`:
 - #link("../zksparql-disclosure-methods/#req-disc-21")[DISC-21]: the `bbs-2023` code (`zk/sparql-evaluator/model`, module
   `authenticated_rdf::sd`) uses the BBS module of `sparq-zkrdf`, which follows
   draft-irtf-cfrg-bbs-signatures-15.
+
+At `ae013b892` (pull request 7565, not merged) full disclosure frames the dataset string of
+#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The code does not yet use the identifier
+`urn:sparq:vcq:method:full-disclosure:v4`. It names version 1.

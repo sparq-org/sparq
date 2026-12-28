@@ -3,15 +3,15 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "92570aab5119f7d633c01d3b49c15d6a9b1d4a47666606b20f2a40d9d5733595"
+      "sha256": "47e7dc342d771737b7b9dc9c79eb71aab234141ac057e033d5a673f1f786ecf3"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "19499aea18d94766ac979c94bc3cce334e2101ff452bdecfe08c7272f81c929d"
+      "sha256": "c74ae5a2d5c8d2b29220c09a173538230ca954b38a83b0e1062a4d12e38994f7"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",
-      "sha256": "1f498d4286ff5698c23b6ef2d73e86a0093c031a55bc9edd7deb40953933f0c5"
+      "sha256": "be3d60c24a2e3e6e82fa72941813b90194c1232b3726531f07d8d760af38a69f"
     }
   },
   "shapes": [
@@ -1700,6 +1700,28 @@
           "requiredWhen": null,
           "label": "signature value",
           "comment": "The signature bytes alone, without other values the cryptosuite proof value carries."
+        },
+        {
+          "member": "publicKey",
+          "path": "vcq:publicKey",
+          "order": 8,
+          "minCount": null,
+          "maxCount": 1,
+          "maxCountPerObject": null,
+          "datatype": "sec:multibase",
+          "class": null,
+          "nodeKind": null,
+          "in": null,
+          "hasValue": null,
+          "node": null,
+          "pattern": null,
+          "flags": null,
+          "minLength": null,
+          "description": "The raw key, present if the Multikey holds only its digest (VCQ-PRE-5).",
+          "seeAlso": null,
+          "requiredWhen": null,
+          "label": "public key",
+          "comment": "The raw public key of a revealed signature whose Multikey holds only a digest of the key."
         }
       ]
     },

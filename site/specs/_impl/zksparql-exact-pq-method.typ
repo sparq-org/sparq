@@ -15,10 +15,9 @@ request that is still compiling when it runs keeps its shape afterwards.
 
 - The prototype names the securing mechanism `urn:sparq:vcq:issuance:columns:v1`. The
   specification uses the term `Columns`.
-- For MIN, MAX and a Slice with LIMIT 1 and no OFFSET the prototype compares each row with a
-  running extreme. With more than one credential slot and more than 25 rows it also bounds the
-  compared values. #link("../zksparql-exact-method/#req-exact-34")[EXACT-34] compares each row
-  with the selected row.
+- For MIN, MAX and a Slice with LIMIT 1 and no OFFSET the matrices of
+  #link("../zksparql-exact-pq-method/#req-pqx-15")[PQX-15] select the extreme by another
+  construction than #link("../zksparql-exact-method/#req-exact-34")[EXACT-34].
 - The prototype reports one refusal for all failures of the holder, including the key digest and
   admission. The specification maps them to the errors of
   #link("../zksparql-exact-pq-method/#req-pqx-29")[PQX-29].

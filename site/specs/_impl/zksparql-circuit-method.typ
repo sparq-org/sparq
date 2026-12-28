@@ -14,9 +14,8 @@ compares them with the circuit method and #link("../zksparql-circuit-method/#ref
 === Configuration K5
 
 The code implements K5 since `9e28048d8` (E7 below). Its local revealed record carries the
-1312-byte raw key in `publicKey`. A record of
-#link("../zksparql-answers/#req-vcq-pre-5")[VCQ-PRE-5] has no such member, so under
-#link("../zksparql-circuit-method/#req-circ-49")[CIRC-49] the verifier service holds the raw key.
+raw key in `publicKey` as unpadded base64url without the multibase prefix of
+#link("../zksparql-answers/#req-vcq-pre-5")[VCQ-PRE-5].
 
 === Repository tests
 

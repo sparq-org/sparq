@@ -154,7 +154,7 @@ Each label of ENC #link("../zk-term-encodings/#tab-domains")[Table 4] (#enc("ENC
 
 #rid("EXACT-9") Implementations MUST compile Q under Answers Definition 2 with simple entailment. A #dfn[public pattern] reads neither credential data nor GRAPH, except in outermost filters whose whole condition, after joining the FILTERs of a group, is one EXISTS over a basic graph pattern without variables.
 
-+ Allow only ASK, CONSTRUCT and SELECT without dataset clauses. Reject SERVICE, triple terms, ADJUST, a `VERSION` that #mreq("VCQ-REQ-4") does not permit, codepoint escapes outside strings and IRIs, more than 96 nested levels of algebra, expressions, paths or brackets, and a GROUP BY alias that equals another alias or a listed grouping variable.
++ Allow only ASK, CONSTRUCT and SELECT without dataset clauses. Reject SERVICE, triple terms, ADJUST, a `VERSION` that #mreq("VCQ-REQ-4") does not permit, codepoint escapes outside strings and IRIs, more than 96 nested levels of algebra, expressions, paths or brackets, a pattern that lies, also through EXISTS, inside more than 16 algebra nodes that are a Slice or a Group with MIN or MAX, and a GROUP BY alias that equals another alias or a listed grouping variable.
 + Try #rref("EXACT-10") first, then the algebra of #rref("EXACT-11")–#rref("EXACT-15"). Reject unlisted forms.
 + Require `minCredentials≥1` if the program, including nested queries, contains OPTIONAL, MINUS, grouping, Slice, IF, NOT, `!=`, NOT IN or NOT EXISTS, or EXISTS, AND or OR other than as a FILTER condition or an operand of AND or OR within one.
 + Reject variable-predicate scans and negated property sets anywhere alongside `< <= > >=`, ORDER BY, MIN or MAX.
@@ -919,7 +919,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules. Version 2 (profile `algebra-bn254-v13`, 24 December 2026) adds public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E, and #rref("EXACT-51") keeps version 1. On 28 December 2026 version 2 took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case and a snapshot digest of one permutation. Version 1 now refuses every `VERSION`, since its relation follows SPARQL 1.1 only where SPARQL 1.2 agrees. Later that day version 2 took the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row (#rref("EXACT-34")) and shared coefficients in #rref("EXACT-19").
+The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules. Version 2 (profile `algebra-bn254-v13`, 24 December 2026) adds public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E, and #rref("EXACT-51") keeps version 1. On 28 December 2026 version 2 took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case and a snapshot digest of one permutation. Version 1 now refuses every `VERSION`, since its relation follows SPARQL 1.1 only where SPARQL 1.2 agrees. Later that day version 2 took the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19").
 
 = Appendix E. Version 2 status snapshots <sec-exact-snapshot>
 
@@ -956,5 +956,5 @@ This appendix is normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revisions `3d82779b9` (version 2, in an unmerged pull request) and `143ff5606` (version 1).]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revisions `7c92042e2` (version 2, in an unmerged pull request) and `143ff5606` (version 1).]),
 ))

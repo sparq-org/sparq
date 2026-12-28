@@ -231,7 +231,7 @@
       "specification": "https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-revisions"
     },
     {
-      "iri": "urn:sparq:vcq:method:tee-attestation:v1",
+      "iri": "urn:sparq:vcq:method:tee-attestation:v2",
       "label": "Trusted Execution Proof Method",
       "status": "current",
       "specification": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-declaration",
@@ -274,7 +274,7 @@
       "inProofHashes": [
         "urn:sparq:vcq:hash:sha-256"
       ],
-      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v1.schema.json",
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v2.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-pq",
       "unmet": [
         {
@@ -285,8 +285,17 @@
       "vectors": "none"
     },
     {
-      "iri": "urn:sparq:vcq:method:full-disclosure:v3",
-      "label": "Full Disclosure Proof Method, version 3",
+      "iri": "urn:sparq:vcq:method:tee-attestation:v1",
+      "label": "Trusted Execution Proof Method, version 1",
+      "status": "superseded",
+      "supersededBy": [
+        "urn:sparq:vcq:method:tee-attestation:v2"
+      ],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-revisions"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:full-disclosure:v4",
+      "label": "Full Disclosure Proof Method, version 4",
       "status": "current",
       "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration",
       "resultKinds": [
@@ -328,7 +337,7 @@
         "urn:sparq:vcq:hash:sha-256",
         "urn:sparq:vcq:hash:poseidon2-bn254"
       ],
-      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/full-disclosure-v3.schema.json",
+      "parametersSchema": "https://w3id.org/sparq/vcq/parameters/full-disclosure-v4.schema.json",
       "assurance": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-sec-table",
       "unmet": [
         {
@@ -391,6 +400,15 @@
         }
       ],
       "vectors": "none"
+    },
+    {
+      "iri": "urn:sparq:vcq:method:full-disclosure:v3",
+      "label": "Full Disclosure Proof Method, version 3",
+      "status": "superseded",
+      "supersededBy": [
+        "urn:sparq:vcq:method:full-disclosure:v4"
+      ],
+      "specification": "https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions"
     },
     {
       "iri": "urn:sparq:vcq:method:full-disclosure:v2",

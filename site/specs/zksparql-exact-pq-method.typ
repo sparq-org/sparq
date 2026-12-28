@@ -83,6 +83,7 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
   [#exact("EXACT-24"), #exact("EXACT-25"), #exact("EXACT-50")],[Signature, times, scopes],[Amended],[#rref("PQX-24")],
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
+  [#exact("EXACT-34")],[Selection by MIN, MAX and LIMIT 1],[Amended],[#rref("PQX-15")],
   [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
   [#exact("EXACT-44"), #exact("EXACT-45")],[Verify, errors],[Amended],[#rref("PQX-28"), #rref("PQX-29")],
@@ -136,7 +137,7 @@ Issuer and wallet exchange these parts, registry states and paths through a loca
   [Others],[0],
 )
 
-A page of capacity c has as root the chain of its #dfn[page words]: `⌈c/36⌉` words of kinds, word j holding `Σᵢ kinds(row 36j+i)·128ⁱ` for `i<36`, then `id(s),id(o),V(o)` of each #col("COL-10") row, with `id(p)` on page 0, then the #col("COL-49") subject and quantity keys. `kinds` is 0 for an all-zero row, else `2F(s)−1+4F(o)` for `F(o)<16` and `2F(s)+63` otherwise. A name view (#col("COL-51")) has the root `chain(data)`, a directory leaf (#col("COL-50")) lists rows as `id(s),id(o),kinds,V(o),id(p)`, and references keep #col("COL-52").
+A page of capacity c has as root the chain of its #dfn[page words]: `⌈c/36⌉` words of kinds, word j holding `Σᵢ kinds(row 36j+i)·128ⁱ` for `i<36`, then `id(s),id(o),V(o)` of each #col("COL-10") row, followed on page 0 by its `id(p)`, then the #col("COL-49") subject and quantity keys. `kinds` is 0 for an all-zero row, else `2F(s)−1+4F(o)` for `F(o)<16` and `2F(s)+63` otherwise. A name view (#col("COL-51")) has the root `chain(data)`, a directory leaf (#col("COL-50")) lists rows as `id(s),id(o),kinds,V(o),id(p)`, and references keep #col("COL-52").
 
 I MUST compute pages, keys and views from `document` and sign identity, kind and value of one term in each cell. Joins and NOT EXISTS compare identities, while computed terms such as `STR(?n)` follow the value of the cell. With several credentials, ORDER BY over subjects follows the #col("COL-49") subject keys, and each listed issuer MUST sign subject keys that match the subjects of their rows.
 
@@ -247,7 +248,7 @@ The argument is a zero-knowledge sumcheck for the rows of a compiled constraint 
 
 == Constraint system <sec-pqx-constraints>
 
-#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`.
+#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`. For MIN, MAX and a Slice with LIMIT 1 and no OFFSET the matrices select the extreme as `pq_template` does, in place of the direct comparison of #exact("EXACT-34").
 
 == Compiled system <sec-pqx-compiled>
 
@@ -549,7 +550,7 @@ With one fixed entry, fresh k and published states, presentations are unlinkable
 
 This section is non-normative.
 
-Inputs: COL A.2 with the salt of 32 bytes 0x05, no proof instants, issuer `urn:authority:1` and method `urn:key:1`; the ML-DSA-44 seed of 32 bytes 0x01 (`ML-DSA.KeyGen_internal`) and deterministic signatures; the leaves 100, 101, 102 and m at epoch 1; the request, Q and synthetic values of EXACT Appendix A with `maxPresentationBytes=1048576`; b=1; the holder seed of 32 bytes 0x09, in no credential.
+Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added triple `<urn:driver> <https://licensing.example/vocab#ageOver18> "true"^^xsd:boolean` (n=9), the salt of 32 bytes 0x05, no proof instants, issuer `urn:authority:1` and method `urn:key:1`; the ML-DSA-44 seed of 32 bytes 0x01 (`ML-DSA.KeyGen_internal`) and deterministic signatures; the leaves 100, 101, 102 and m at epoch 1; the request, Q and synthetic values of EXACT Appendix A with `maxPresentationBytes=1048576`; b=1; the holder seed of 32 bytes 0x09, in no credential.
 
 #block[
 #set text(size: 8pt)

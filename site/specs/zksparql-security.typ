@@ -167,7 +167,7 @@ A public literal’s key reveals the comparison value for classes `0x01`–`0x05
 
 In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 member (Ed25519 E) prefixes quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI, hash-based PL and ML-DSA-44 ML) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
 
-Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E, PS and ML accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
+Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E, PS, PL and ML accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
 
 The member, count and salt fix shape and padding. Keys feed terms, quads, leaves, roots and signed messages. Substitution requires a collision or forgery. Singleton trees skip parents. Strict key checking (KCS) adds ENC-5 enforcement to method soundness. ENC-6/7 applicability remains separate.
 
@@ -270,11 +270,11 @@ Privacy covers openings, selected rows, directory groups, holder keys and status
 
 = Post-quantum exact method <sec-sec-pqx>
 
-#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the version 2 relation (profile `algebra-bn254-v13`) of the exact method (@sec-sec-exact) and replaces the issuer signature, the holder key, the commitment, the issuer rows and the argument. All steps are assumed.
+#cite("ZKSPARQL-EXACT-PQ-METHOD") keeps the version 2 relation (profile `algebra-bn254-v13`) of the exact method (@sec-sec-exact) except as its Table 1 states and replaces the issuer signature, the holder key, the commitment, the issuer rows and the argument. All steps are assumed.
 
 == Issuer registry <sec-sec-pqx-registry>
 
-ML-DSA-44 signs each registry state over a framed digest of suite, method, schema, epoch, size and root (PQX-7). Under MLD and CR-SHA256 the accepted state comes from the holder of the listed key. The argument opens a path from the message m to the root of a public issuer row that V built itself. Every path has 10 levels, so a leaf never stands for a node, and the leaves are outputs of P under `REGMSG01`. CR-P2 is assumed to cover node, the first word of one permutation plus its first input, as it covers P. The key word binds the issuer identity and the key halves inside m to the chosen row under CR-P2 and CR-SHA256. S1 then assumes that the issuer appends only messages of credentials that it issued, in addition to CA1. Here CA1 also covers the pages, views, directories and subject keys of PQX-3 and the agreement of identity, kind and value in each signed cell. With one credential slot S1–S4 for its cells rest on CA1 alone. With several, the scoped identities of PQX-24 keep the cells of one issuer apart from those of the others as in @sec-sec-exact, with d of PQX-25 under RF-P2.
+ML-DSA-44 signs each registry state over a framed digest of suite, method, schema, epoch, size and root (PQX-7). Under MLD and CR-SHA256 the accepted state comes from the holder of the listed key. The argument opens a path from the message m to the root of a public issuer row that V built itself. Every path has 10 levels, so a leaf never stands for a node, and the leaves are outputs of P under `REGMSG01`. CR-P2 is assumed to cover node, the first word of one permutation plus its first input, as it covers P. The key word binds the issuer identity and the key halves inside m to the chosen row under CR-P2 and CR-SHA256. S1 then assumes that the issuer appends only messages of credentials that it issued, in addition to CA1. Here CA1 also covers the pages, views, directories and subject keys of PQX-3 and the agreement of identity, kind and value in each signed cell. With one credential slot the signed cells rest on CA1, and minted blanks and dead rows on εscope as in @sec-sec-exact. With several, the scoped identities of PQX-24 keep the cells of one issuer apart from those of the others as in @sec-sec-exact, with d of PQX-25 under RF-P2, assumed to cover node as it covers P.
 
 *Freshness.* S1 states membership at the listed epoch. Withdrawal needs the status check. Comparison of published states exposes conflicting histories.
 
@@ -303,7 +303,7 @@ Quantum collision costs of about 2⁸⁴ for P (@sec-sec-hash) and 2⁸⁰ for t
   table.header([Property], [C], [Q]),
   [S1], [`+` MLD, CR-P2, CR-SHA256, CA1, honest registry and extraction (assumed)], [`+` Same premises at quantum margins, extraction in the QROM (assumed)],
   [S2], [`+` CR-P2 binds ordered C and the extracted opening (assumed).], [`+` CR-P2 at the quantum margin, extraction in the QROM (assumed)],
-  [S3, S4], [`+` Same relation as version 2 of the exact method, with extraction (assumed)], [`+` Extraction in the QROM (assumed)],
+  [S3, S4], [`+` The relation of PQX-24, with extraction (assumed) and the selection of extremes of PQX-15 (assumed)], [`+` Extraction in the QROM (assumed)],
   [Request binding], [`+` CR-SHA256, CR-P2 and the transcript], [`+` Same premises],
   [Possession], [`+` Extraction (assumed) gives an opening of m and, for covered slots, the holder secret under PRE-P2.], [`+` Extraction in the QROM (assumed), PRE-P2 at a key search cost of 2¹²⁷],
   [Replay], [`+` STORE with request binding], [`+` Same premises],
@@ -412,7 +412,7 @@ CIRC-38 fixes the strategy in the plan hash independently of data. Acceptance im
 
 Distinct tags, fixed order, typed widths, lengths, counts, presence indicators and suite-specific key lengths make #cite("ZKSPARQL-ZKVM") encodings injective (ZKVM-14–17, ZKVM-22). Equal digests for different encodings require a SHA-256 collision. The optional mode frame cannot match the first capacity. Sorting by unique verification method IRI removes dependence on guest row order.
 
-Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. Full disclosure and the TEE method frame one dataset string and give the same k under the five conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence. The zkVM method frames another string, so its k differs.
+Under CR-SHA256, k binds the tagged policy, salt, count and ordered document and configuration digests. Canonical bytes bind issuer IRIs and graphs modulo blank renaming. Merkle messages follow @sec-sec-merkle. Signatures and JSON spelling remain free. The zkVM method, the TEE method and full disclosure give the same k under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (`sec-disc-commit`), independently of execution evidence.
 
 For a fixed request and entry, normal results (ZKVM-24 G12) decode uniquely modulo blank labels. RDFC-1.0 canonicalizes labels before unordered sorting. `t:index` preserves ordered positions. Under ZV1 or TE6, re-encoding preserves bytes and repeated decoding preserves results.
 

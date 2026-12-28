@@ -143,7 +143,7 @@ For each method IRI and configuration, conformance requires the class condition 
 #show figure.where(kind:table): set block(breakable:true)
 #figure(table(columns:(auto,auto,1fr,1fr),
   table.header([Row],[Item],[FD],[SD]),
-  [#decl("1")],[Method IRI],both[FD `urn:sparq:vcq:method:full-disclosure:v3` \
+  [#decl("1")],[Method IRI],both[FD `urn:sparq:vcq:method:full-disclosure:v4` \
     SD `urn:sparq:vcq:method:selective-disclosure:v3`],
   [#decl("2")],[Proof],[`Verify` recomputes the statement from whole credentials and a salt.],[The proof carries derived credentials and a salt.],
   [#decl("3")],[Verifier],both[Anyone with the stored request, the statement, the method proof and the fixed context copies],
@@ -182,7 +182,7 @@ For each method IRI and configuration, conformance requires the class condition 
     #cite("VC-DI-ECDSA")],[SD],[`vcq:DataIntegritySd` P-256 `zDna…`],[The derived proof’s `proofScopedPublicKey` (`0x80 0x24` followed by the 33-byte compressed point) identifies the base proof. The proof lacks request binding.],
   [`bbs-2023` \
     #cite("VC-DI-BBS")],[SD],[`vcq:DataIntegritySd` BLS12-381 G2 header `0xeb01`],[This row supports only the baseline feature option with the BLS12-381-SHA-256 ciphersuite #cite("CFRG-BBS"). Without a base-proof identity, #rref("DISC-12") permits one credential per issuer. The presentation header binds `h` (#rref("DISC-18")).],
-),caption:[Registered v3 suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3")).]) <tab-suites>
+),caption:[Registered suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3")).]) <tab-suites>
 ]
 
 A registration adds a complete row with a new `suite` value to @tab-suites. It gives an assurance level under #mreq("VCQ-MTH-6") for each applicable property.
@@ -274,7 +274,7 @@ Queries can read signed status, validity periods and holder identifiers. The ver
   [`parameters`],both[`{}`],[Fixed limits],
   [`profile`],[`"credentialGraphs"`],[`"positiveDisclosed"`],[@tab-grammar column],
   [`suite`],[FD suite string],[SD suite string],[@tab-suites identifier],
-),caption:[v3 entry parameters]) <tab-parameters>
+),caption:[Entry parameters]) <tab-parameters>
 
 #figure(table(columns:(auto,1fr,auto),
   table.header([Row],[Quantity per method proof unless stated],[Limit]),
@@ -440,8 +440,8 @@ Here `H` denotes the effective hash. Each `for each` clause concatenates items i
 *FD*
 
 + Compute `policyDigest` by applying `H` to the concatenation in #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] #cite("ZKSPARQL-ZKVM").
-  Use the policy string for `cfg` (@tab-suites) and the ordered FD key table. Encode issuer and verification method IRIs in UTF-8 and keys as in @tab-suites. For compatibility with existing commitments, omit `frame(signature-mode:revealed)` at step 4.
-  At step 3 frame `hashed-canonical-default-graph-union:per-credential-blank-scope` instead. Use the fourteen fixed capacities in zkVM Table 9 and `EVALUATION`, the #link("../zksparql-zkvm-method/#sec-zkvm-entry")[zkVM limits text] with all Table 8 values at their maxima.
+  Use the policy string for `cfg` (@tab-suites) and the ordered FD key table. Encode issuer and verification method IRIs in UTF-8 and keys as in @tab-suites. Omit `frame(signature-mode:revealed)` at step 4.
+  Use the fourteen fixed capacities in zkVM Table 9 and `EVALUATION`, the #link("../zksparql-zkvm-method/#sec-zkvm-entry")[zkVM limits text] with all Table 8 values at their maxima.
   Capacities 10–12 and `EVALUATION` apply only to this digest.
 + Return the following digest as `k`, retaining the literal domain even for `ecdsa-rdfc-2019`.
 
@@ -453,11 +453,12 @@ Here `H` denotes the effective hash. Each `for each` clause concatenates items i
 
 FD commits to ordered canonical documents and canonical proof configurations (#mreq("VCQ-STM-3")), excluding signatures, JSON spelling and accepted profile sets in trust requirements.
 
-For inputs both methods admit, FD and the trusted execution method #cite("ZKSPARQL-TEE") produce byte-identical `policyDigest` and `k` under these five conditions. The zkVM method frames another string at step 3, so its digests differ.
+For inputs that both admit, FD and each of the zkVM method and the trusted execution method #cite("ZKSPARQL-TEE") produce byte-identical `policyDigest` (#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15]) and `k` (#link("../zksparql-zkvm-method/#req-zkvm-22")[ZKVM-22]) under these six conditions.
 
-- The FD effective hash is SHA-256, which the trusted execution method fixes.
-- The trusted execution entry names the `cfg` suite.
-- The trusted execution entry omits `limits` or sets every zkVM Table 8 member to its maximum.
+- The FD effective hash is SHA-256, which the other two methods fix.
+- The entry of the other method names the `cfg` suite.
+- A zkVM presentation uses hidden mode.
+- The entry of the other method omits `limits` or sets every zkVM Table 8 member to its maximum.
 - The derived key tables match. It suffices that every trust requirement listing a key of the `cfg` type names `vcq:DataIntegrityRdfc`.
 - The salt, ordered canonical documents and canonical proof configurations match.
 
@@ -660,7 +661,7 @@ The holder-service operator sees credentials, proofs and whole derivation inputs
 = Test vectors <sec-disc-vectors>
 This section is non-normative.
 
-#cite("ZKSPARQL-IMPL") gives per-configuration plans, publication status (#mreq("VCQ-MTH-7")), repository tests and a comparison of the implementation with v3.
+#cite("ZKSPARQL-IMPL") gives per-configuration plans, publication status (#mreq("VCQ-MTH-7")), repository tests and a comparison of the implementation with this document.
 
 = Requirement index <sec-disc-req-index>
 
@@ -692,7 +693,7 @@ DISC-6, DISC-7 and DISC-14 remain reserved after retirement. DISC-16 remains res
 = Revision history <sec-disc-revisions>
 This section is non-normative.
 
-The first standalone draft appeared on 14 December 2026. On 16 December 2026 `v2` replaced `urn:sparq:vcq:method:full-disclosure:v1` and `urn:sparq:vcq:method:selective-disclosure:v1` because verifier checks changed (#mreq("VCQ-MTH-1"), @tab-limits rows 12–13, #rref("DISC-21")–#rref("DISC-23")). On 24 December 2026 `v3` replaced `v2` because the `disclosed` signature mode was retired. The `v1` and `v2` IRIs are reserved.
+The first standalone draft appeared on 14 December 2026. On 16 December 2026 `v2` replaced `urn:sparq:vcq:method:full-disclosure:v1` and `urn:sparq:vcq:method:selective-disclosure:v1` because verifier checks changed (#mreq("VCQ-MTH-1"), @tab-limits rows 12–13, #rref("DISC-21")–#rref("DISC-23")). On 24 December 2026 `v3` replaced `v2` because the `disclosed` signature mode was retired. On 28 December 2026 `urn:sparq:vcq:method:full-disclosure:v4` replaced `v3`, whose `policyDigest` framed another dataset string at ZKVM-15 step 3. Selective disclosure stays at `v3`. The replaced IRIs are reserved, and commit `94b00a51ed7b1296ee57d8d57a18b98eba30e943` of this document defines `urn:sparq:vcq:method:full-disclosure:v3`.
 
 The 16 December revision also changed reference counts (#rref("DISC-10")), datatype handling (#mreq("VCQ-ANS-7")), SD exclusions (@sec-disc-queries), Ed25519 verification (#enc("ENC-13")), context copies (@tab-declaration row 8a), vectors (@sec-disc-vectors), columnar compatibility (@tab-compat e), assumptions DA1–DA6 (@sec-disc-security), observation classes (@sec-disc-priv-link) and assurances (@tab-security).
 

@@ -171,7 +171,7 @@ Replacing a private-use prefix (Schnorr, ML-DSA-44 or hash-based) with a registe
 
 #rid("MRK-3") Processors and openings MUST apply the member's key validity rule in Table 3 and reject every failing key.
 
-#rid("MRK-65") The #dfn[raw key] of ML is the ML-DSA-44 public key of exactly 1312 bytes #cite("FIPS204"). Its #dfn[key digest] is `B(MS26MLDK, raw key)`. Whoever checks an ML signature MUST receive the raw key besides the Multikey and MUST reject it unless its key digest equals the one in the Multikey. In the algorithms below, `publicKey` of ML is the raw key.
+#rid("MRK-65") The #dfn[raw key] of ML is the ML-DSA-44 public key of exactly 1312 bytes #cite("FIPS204"). Its #dfn[key digest] is `B(MS26MLDK, raw key)`. A Multikey of ML is valid if it decodes to exactly 36 bytes that begin with `0x84 0x80 0xc0 0x01` and whose last 32 bytes, read big-endian, are below r. Whoever checks an ML signature MUST obtain the raw key besides the Multikey and MUST reject it unless its key digest equals the one in the Multikey. A revealed signature record carries the raw key (#mreq("VCQ-PRE-5")). In the algorithms below, `publicKey` of ML is the raw key.
 
 == Proof representations <sec-mrk-proof>
 
@@ -314,7 +314,7 @@ m = P(MS26MESG, suite, sigma, n,
 + Perform steps 4–11. Raise `PROOF_TRANSFORMATION_ERROR` for a Transformation error or any failure of #rref("MRK-47") step 4. For any other failure, including errors from called algorithms, return `verified` false with the other fields null.
 + Require `proof` to satisfy #rref("MRK-39") for this member and `proof.proofValue` to meet the character limit in #rref("MRK-28").
 + Decode `proof.proofValue` as base58-btc multibase. Require the decoded bytes to satisfy #rref("MRK-4") and, where applicable, #rref("MRK-5"). Split them into `signature` and `salt` according to Table 4.
-+ If `publicKey` is absent, run Retrieve Verification Method (#cite("CID") §3.3) with `proofOptions.verificationMethod`, the relationship `assertionMethod` and the processor's dereferencing options. Require a Multikey and decode `publicKeyMultibase` into `publicKey` per Table 3. For ML take `publicKey` from the caller and apply #rref("MRK-65").
++ If `publicKey` is absent or the member is ML, run Retrieve Verification Method (#cite("CID") §3.3) with `proofOptions.verificationMethod`, the relationship `assertionMethod` and the processor's dereferencing options. Require a Multikey. For ML require `publicKey` from the caller and apply #rref("MRK-65") to it and this Multikey. For the other members decode `publicKeyMultibase` into `publicKey` per Table 3.
 + Require `publicKey` to match the member's signature algorithm and pass #rref("MRK-3").
 + Run Transformation on `unsecuredDocument` and `proofOptions` to obtain `quads`.
 + Run Proof Configuration on those maps to obtain `config`.

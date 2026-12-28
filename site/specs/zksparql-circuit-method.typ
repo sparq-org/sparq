@@ -591,9 +591,8 @@ or `validityTime` as `credential check`. It MUST refuse with the reason
 `other` if the request uses a trust-list reference or open issuers, or if
 `signatureMode` omits revealed mode. `ResultKind` MUST return an error for hidden
 mode. C1 MUST require the #rref("CIRC-25") signature-mode word to equal 0.
-A verifier service MUST list K5 only if it holds the raw key (#mrk("MRK-65")) of every
-listed key that admits this suite. It MUST verify `signatureValue` with that raw key
-under #mrk("MRK-49").
+A verifier service MUST verify `signatureValue` under #mrk("MRK-49") with the raw key
+that the record carries (#mreq("VCQ-PRE-5")).
 
 == Proof method entry <sec-circ-entry>
 
@@ -1539,7 +1538,7 @@ are request-determined under CR-SHA256.
 
 In revealed mode, the holder chooses the record count, order
 and `credentialIndex` values. These choices recur, as do `signedMessage`,
-`signatureValue`, the `verificationMethod` IRI and the corresponding item 10 values.
+`signatureValue`, any `publicKey`, the `verificationMethod` IRI and the corresponding item 10 values.
 #rref("CIRC-33") makes `securingMechanism` and `cryptosuite`
 request-determined. T and L omit `issuer` (#msec("sec-alg-records") step 2).
 Under O, `issuer`, the Multikey and the derived root and depth also recur. The Multikey includes `id`,

@@ -215,7 +215,7 @@ Integer and decimal division return exact `xsd:decimal` through 18 fractional di
 
 SELECT is ordered exactly when its algebra root reaches `ORDER BY` through nothing but at most one projection and any number of `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` or `BIND` operators. Otherwise only solutions and multiplicities matter.
 
-An `xsd:date` starts at the `xsd:dateTime` for local midnight (`00:00:00`), with zone `Z` by default. `ORDER BY` follows the value and tie-breaking rules of #msec("sec-canonical-result"). Evaluation leaves the relative order of two rows unspecified if they tie on every `ORDER BY` key or both have a blank node at the first key on which they differ, even if other cells differ. `LIMIT` and `OFFSET` can keep either row.
+An `xsd:date` starts at the `xsd:dateTime` for local midnight (`00:00:00`), with zone `Z` by default. `ORDER BY` compares values by the value order of #msec("sec-canonical-result"). Evaluation leaves the relative order of two rows unspecified if they tie on every `ORDER BY` key, even if other cells differ, and `LIMIT` and `OFFSET` can keep either row.
 
 Numeric comparisons use #cite("SPARQL12-QUERY") § 17.3 promotion and XPath arithmetic for the promoted type. For example, `9007199254740993 = 9007199254740992e0` is true after promotion to double, yet the latter sorts first in ascending order. Comparison alone, including sorting, never triggers #rref("ZKVM-7") cases 3 and 4.
 
@@ -622,7 +622,7 @@ G5, G6 and G11 use the same complete set of credential quads for the signed mess
 
 The #dfn[committed data] (#mreq("VCQ-STM-3")) are whole graphs (inputs to d) and proof configurations (inputs to c) in C order. They fix m, the issuer via `cred:issuer` and the method via the proof configuration. The policy digest covers the key. Commit excludes signatures and source JSON. It reads only the resolved policy and entry parameters from the request. Agreement fixes the mode, suite, limits, rows and entry Hash (#mreq("VCQ-REQ-20")).
 
-Full disclosure (#cite("ZKSPARQL-DISCLOSURE"), #link("../zksparql-disclosure-methods/#sec-disc-commit")[FD Commit]) and #cite("ZKSPARQL-TEE") frame another string at #rref("ZKVM-15") step 3. The same credentials and salt therefore give them another commitment.
+Full disclosure and #cite("ZKSPARQL-TEE") give the same k under the conditions of #cite("ZKSPARQL-DISCLOSURE") (#link("../zksparql-disclosure-methods/#sec-disc-commit")[FD Commit]).
 
 == EncodeResult, DecodeResult and the expected journal <sec-zkvm-statement>
 

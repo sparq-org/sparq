@@ -396,7 +396,7 @@ A #dfn[proof method entry] fixes the method, parameters and public #dfn[verifica
 
 === Revealed signature records <sec-revealed-records>
 
-#rid("VCQ-PRE-5") A #dfn[revealed signature record] projects the signature, signed message and checking identifiers from an issuer record (@sec-issuance-model). In revealed mode AP MUST carry n records unless method Verify checks the signatures directly under #rref("VCQ-MOD-2"). Records MUST conform to `vcqsh:RevealedSignatureRecordShape` with the values in @sec-shapes. Their `signedMessage` values MUST differ pairwise. Each `credentialIndex` from 0 through n−1 MUST occur once, with i describing cᵢ.
+#rid("VCQ-PRE-5") A #dfn[revealed signature record] projects the signature, signed message and checking identifiers from an issuer record (@sec-issuance-model). In revealed mode AP MUST carry n records unless method Verify checks the signatures directly under #rref("VCQ-MOD-2"). Records MUST conform to `vcqsh:RevealedSignatureRecordShape` with the values in @sec-shapes. If the Multikey of a verification method holds only a digest of its key, the record MUST carry the raw key in `publicKey`, and V MUST check it against that digest (#cite("ZK-MERKLE-CRYPTOSUITE") MRK-65) and verify with it. Other records MUST omit `publicKey`. The `signedMessage` values MUST differ pairwise. Each `credentialIndex` from 0 through n−1 MUST occur once, with i describing cᵢ.
 
 #rid("VCQ-PRE-6") Under open issuers, records MUST include `issuer` and a Multikey `verificationMethod`. Its `id` MUST match the issuer record’s `verificationMethod`, `publicKeyMultibase` MUST encode its `publicKey` and `controller` MUST match H’s declaration. Equal `verificationMethod.id` values MUST imply equal keys and issuers.
 
@@ -513,7 +513,7 @@ A #dfn[view dataset] follows Definition 1 with secured views. D′ #dfn[contains
 
 == Answers <sec-answers>
 
-*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). A cast of an `xsd:date` to `xsd:dateTime`, which #cite("SPARQL12-QUERY") §17.5 does not define, raises an error. Only the following cast, the following comparison and the extensions declared under #rref("VCQ-ANS-7") change SPARQL 1.2. The cast of an `xsd:double` to `xsd:float` is the conversion of #cite("IEEE754") from binary64 to binary32 that rounds to nearest, ties to even. The result keeps the sign of the operand, and magnitudes from 2¹²⁸ − 2¹⁰³ give an infinity. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
+*Definition 2.* An #dfn[answer] is any R that SPARQL 1.2 permits for Q on the active dataset after solution modifiers, ignoring blank-node labels. Evaluation uses implicit timezone `Z` (UTC) and #rref("VCQ-ANS-7"). Of the casts that #cite("SPARQL12-QUERY") §17.5 does not define, that of an `xsd:date` to `xsd:dateTime` raises an error, and `xsd:string` returns the lexical form of any literal whose datatype is neither in the casting table of §17.5 nor derived from `xsd:integer`, such as an `xsd:date` or a language-tagged string. Only the following cast, the following comparison and the extensions declared under #rref("VCQ-ANS-7") change SPARQL 1.2. The cast of an `xsd:double` to `xsd:float` is the conversion of #cite("IEEE754") from binary64 to binary32 that rounds to nearest, ties to even. The result keeps the sign of the operand, and magnitudes from 2¹²⁸ − 2¹⁰³ give an infinity. Pairs of `xsd:date` values compare for `= != < > <= >=` and `ORDER BY` by `op:date-equal` and `op:date-less-than` (#cite("XPATH-FUNCTIONS-31")).
 
 #rid("VCQ-ANS-7") H, V and methods evaluating Q or specifying evaluation MUST recognize exactly `rdf:langString`, `xsd:string`, `xsd:boolean`, `xsd:decimal`, `xsd:integer` and its built-in derivatives (#cite("XMLSCHEMA11-2")), `xsd:float`, `xsd:double`, `xsd:dateTime` and `xsd:date`. All others, including `rdf:dirLangString` and `xsd:dateTimeStamp`, are unrecognized. M MAY declare two further extensions of Definition 2. In the operators `= != < > <= >=`, but not in `ORDER BY`, an `xsd:dateTimeStamp` literal compares as the `xsd:dateTime` literal with the same lexical form. A filter constant MAY be an `xsd:date` cast of a literal (#cite("XPATH-FUNCTIONS-31")).
 
@@ -629,7 +629,7 @@ BGP is a basic graph pattern, t is an IRI or variable and v is the bound variabl
   [`inputCommitment`],[AP],[k],
   [`result`],[AP],[Bytes of R’s canonical encoding (the #dfn[canonical result]) (@sec-canonical-result)],
   [`signatureMode`],[AP],[Selected mode],
-  [`revealedRecords`],[AP],[The records in index order, each without `signatureValue` and `controller`, or an empty sequence when AP omits `revealedSignature`],
+  [`revealedRecords`],[AP],[The records in index order, each without `signatureValue`, `publicKey` and `controller`, or an empty sequence when AP omits `revealedSignature`],
   [`resultKind`],[Entry, mode],[ResultKind output],
 )
 
@@ -908,7 +908,7 @@ Digest, Validate, Admit, Policy, Build, Create, Result, Records and Verify denot
 
 + In `Records(request,entry,policy,presentation)`, the default error is `REVEALED_SIGNATURE_ERROR`. In hidden mode or when M declares that `entry` uses direct checks under #rref("VCQ-MOD-2"), require `revealedSignature` to be absent and return an empty sequence.
 + If `revealedSignature` is absent, return an empty sequence. Extra record or Multikey members or a record’s `issuer` with an authorization set raise `MALFORMED_PRESENTATION_ERROR`. Check records and nested Multikeys for shape, members, kinds, spellings and distinct messages per #rref("VCQ-DOC-13") and #rref("VCQ-PRE-5"). Under open issuers also check #rref("VCQ-PRE-6"), including `Multikey` spelling and consistency per `id`. For m records require each index from 0 through m−1 once, then sort by index.
-+ For each record require an implemented `securingMechanism` named by a trust requirement and supporting revealed records with defined `signedMessage` and `signatureValue`. Require `cryptosuite` to identify a suite or algorithm of that profile and, for suite names, to appear in QR’s `cryptosuite`. With an authorization set, require an entry authorizing the `verificationMethod` IRI for that profile and use its key. Under open issuers, use the Multikey’s key. Require `signatureValue` to verify over `signedMessage` with that key, the identifier’s algorithm and the profile’s key checks. For Merkle and Columns use Signature Verification from #cite("ZK-MERKLE-CRYPTOSUITE") MRK-49 and #cite("ZK-COLUMNAR-CREDENTIALS") COL-24 respectively.
++ For each record require an implemented `securingMechanism` named by a trust requirement and supporting revealed records with defined `signedMessage` and `signatureValue`. Require `cryptosuite` to identify a suite or algorithm of that profile and, for suite names, to appear in QR’s `cryptosuite`. With an authorization set, require an entry authorizing the `verificationMethod` IRI for that profile and use its key. Under open issuers, use the Multikey’s key. Apply #rref("VCQ-PRE-5") to `publicKey`. Require `signatureValue` to verify over `signedMessage` with that key, the identifier’s algorithm and the profile’s key checks. For Merkle and Columns use Signature Verification from #cite("ZK-MERKLE-CRYPTOSUITE") MRK-49 and #cite("ZK-COLUMNAR-CREDENTIALS") COL-24 respectively.
 + Return the ordered records.
 
 == Verify Answer Presentation <sec-alg-verify>
@@ -1104,7 +1104,7 @@ The `vcq:` vocabulary defines every Table 9 term in RDF. The QR context maps the
   set text(size: 8pt)
   table(columns: (1fr,),
     table.header[Context URL and SHA-256],
-    [`https://w3id.org/sparq/vcq/v1` \ `1f498d4286ff5698c23b6ef2d73e86a0093c031a55bc9edd7deb40953933f0c5`],
+    [`https://w3id.org/sparq/vcq/v1` \ `be3d60c24a2e3e6e82fa72941813b90194c1232b3726531f07d8d760af38a69f`],
     [`https://www.w3.org/ns/credentials/v2` \ `59955ced6697d61e03f2b2556febe5308ab16842846f5b586d7f1f7adec92734`],
   )
 }
@@ -1173,7 +1173,7 @@ Retry can succeed after `BACKEND_UNAVAILABLE_ERROR` or an early `VALIDITY_WINDOW
   [Issuance profiles],[DataIntegrityRdfc, DataIntegrityJcs, DataIntegritySd, JoseCose, MerkleRoot, Columns, reserved VcSdJwt and SdJwtVc],
   [Trust frameworks],[reserved TrustedList, FederationTrustAnchor, RecognitionCredential and TrustFramework],
   [Request properties],[query, trustedIssuers, securingMechanism, issuer, trustListUrl, trustListDigest, registryRoot, registryEpoch, registrySize, registrySignature, signatureMode, reuseMode, proofMethod, method, verificationKey, parameters, maxPresentationBytes, maxResultSize, inputCommitment, holderBinding, statusPolicy, acceptedSnapshot, allowMissingStatus, validityTime, earliestCreated],
-  [Presentation properties],[requestDigest, inputCommitment, signatureMode, reuseMode, revealedSignature, credentialIndex, securingMechanism, issuer, signedMessage, signatureValue, trustListContent, result, resultGraph, proofMethod],
+  [Presentation properties],[requestDigest, inputCommitment, signatureMode, reuseMode, revealedSignature, credentialIndex, securingMechanism, issuer, signedMessage, signatureValue, publicKey, trustListContent, result, resultGraph, proofMethod],
   [Input dataset],[verifiedIssuers, verifiedIssuer],
   [Error types],[Table 8 except DI errors (@sec-errors)],
 )
@@ -1488,7 +1488,7 @@ The 14 December 2026 rewrite supersedes the 10 October draft and incorporates th
 
 The 24 December 2026 revision retired the `disclosed` signature mode, allowed direct signature checks in revealed mode (#rref("VCQ-MOD-2")) and added authenticated matches (Definition 4a). The context URL stays the same because `revealed` still means that V checks the issuer signatures itself. Only methods that declare direct checks omit the records, and a request selects such a method by its IRI.
 
-It also added the issuer key types of #rref("VCQ-REQ-10") under the same context URL, since no term changed meaning and the URL is not registered before this revision. Services that pin the older context bytes refuse the new terms.
+It also added the issuer key types of #rref("VCQ-REQ-10") under the same context URL, since no term changed meaning and the URL is not registered before this revision. On 28 December 2026 `publicKey` (#rref("VCQ-PRE-5")) joined that context for the same reason. Services that pin the older context bytes refuse the new terms.
 
 = Proof of the monotonicity lemma <sec-lemma-proof>
 

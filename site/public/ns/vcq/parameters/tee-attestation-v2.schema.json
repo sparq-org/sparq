@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v1.schema.json",
-  "title": "Parameters of urn:sparq:vcq:method:tee-attestation:v1",
+  "$id": "https://w3id.org/sparq/vcq/parameters/tee-attestation-v2.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:tee-attestation:v2",
   "$comment": "TEE-8: audience has at most 512 UTF-8 bytes, and is a URI if it contains a colon. ZKVM-12 defines limits.",
   "type": "object",
   "required": ["platform", "cryptosuite", "maxAge"],

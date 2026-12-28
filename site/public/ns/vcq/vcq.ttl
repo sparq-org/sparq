@@ -215,6 +215,9 @@ vcq:signedMessage a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "signed
 vcq:signatureValue a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "signature value"@en ;
   rdfs:comment "The signature bytes alone, without other values the cryptosuite proof value carries."@en ;
   rdfs:isDefinedBy spec:sec-revealed-records .
+vcq:publicKey a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "public key"@en ;
+  rdfs:comment "The raw public key of a revealed signature whose Multikey holds only a digest of the key."@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records .
 vcq:result a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range rdf:JSON ; rdfs:label "result"@en ;
   rdfs:comment "A SELECT or ASK result as a SPARQL 1.2 Query Results JSON document."@en ;
   rdfs:isDefinedBy spec:sec-result .
@@ -377,6 +380,10 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
   owl:deprecated true ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
 <urn:sparq:vcq:method:full-disclosure:v3> rdfs:label "Full Disclosure Proof Method, version 3"@en ;
+  rdfs:comment "Superseded by version 4. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-revisions> .
+<urn:sparq:vcq:method:full-disclosure:v4> rdfs:label "Full Disclosure Proof Method, version 4"@en ;
   rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
 <urn:sparq:vcq:method:selective-disclosure:v1> rdfs:label "Selective Disclosure Proof Method, version 1"@en ;
@@ -390,7 +397,11 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:selective-disclosure:v3> rdfs:label "Selective Disclosure Proof Method, version 3"@en ;
   rdfs:comment "The method proof carries credentials derived under a selective-disclosure cryptosuite; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
-<urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method"@en ;
+<urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method, version 1"@en ;
+  rdfs:comment "Superseded by version 2. The IRI is reserved."@en ;
+  owl:deprecated true ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-revisions> .
+<urn:sparq:vcq:method:tee-attestation:v2> rdfs:label "Trusted Execution Proof Method"@en ;
   rdfs:comment "One measured program, run inside an isolated execution environment, obtains a signed attestation document carrying a digest of the statement; the verifier checks that document."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-declaration> .
 

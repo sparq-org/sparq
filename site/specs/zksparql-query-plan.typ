@@ -429,7 +429,7 @@ Use no extension of SPARQL §17.6, with these choices.
 - Comparisons follow Table 8, also for `xsd:dateTimeStamp` as a dateTime. IN with an empty list is always false.
 - IRI of a relative reference without a base IRI, STRDT with `rdf:langString` or `rdf:dirLangString` and REPLACE with a pattern that matches the empty string are errors.
 - Codes 40–48 use the value (`24:00:00` is midnight of the next day) and give an error for `xsd:dateTimeStamp`. TZ and the cast to `xsd:dateTime` keep the lexical form.
-- Casts have the sources of SPARQL §17.5. A cast of any other term, such as an `xsd:date` or a language-tagged string, and of an invalid literal is an error. The cast to `xsd:string` follows #cite("XPATH-FUNCTIONS-31") §19.1.1 from the value, with the digits of the canonical form for floats and doubles.
+- Casts have the sources of SPARQL §17.5, and the cast to `xsd:string` also those of Definition 2 of #cite("ZKSPARQL-ANSWERS"), for which it returns the lexical form. A cast of any other term and of an invalid literal of a datatype in §17.5 is an error. From the sources of §17.5, the cast to `xsd:string` follows #cite("XPATH-FUNCTIONS-31") §19.1.1 from the value, with the digits of the canonical form for floats and doubles.
 - Functions on strings and GROUP_CONCAT take the lexical form of any `xsd:string`, also of an invalid one.
 - From the exact value of an `xsd:float` or `xsd:double`, the cast to `xsd:decimal` gives the closest decimal of at most 18 fractional digits, on ties the one closer to zero, and the cast to `xsd:integer` discards the fraction. The cast of an `xsd:double` to `xsd:float` follows Definition 2 of #cite("ZKSPARQL-ANSWERS").
 
