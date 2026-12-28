@@ -2,7 +2,7 @@
 //! an unanchored DFA. REPLACE needs leftmost-first endpoints at each
 //! character boundary and uses an anchored automaton.
 use crate::{
-    lexical::constant,
+    lexical::{constant, constants},
     plan::{Expr, Plan, TermOp},
     Error,
 };
@@ -24,11 +24,6 @@ fn arguments<'a>(op: TermOp, args: &[&'a str]) -> Option<Arguments<'a>> {
     let (&pattern, rest) = args.split_first()?;
     let (replacement, flags) = if replace {
         let (&replacement, flags) = rest.split_first()?;
-        // Capturing substitutions need submatch registers. A literal
-        // replacement needs just the full match span.
-        if replacement.contains('$') {
-            return None;
-        }
         (replacement, flags)
     } else {
         ("", rest)
@@ -188,29 +183,27 @@ impl Program {
 /// pattern and the flags as folded terms, and [`generate`] writes the automaton
 /// of those terms into the program as constants.
 pub(crate) fn check(op: TermOp, args: &[Term]) -> Result<(), Error> {
-    let text = args
-        .iter()
-        .map(|term| match term {
-            Term::Literal(l) => Some(l.value()),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::Unsupported("regular expression literal".into()))?;
+    let args: Vec<_> = args.iter().collect();
+    let text =
+        texts(&args).ok_or_else(|| Error::Unsupported("regular expression literal".into()))?;
     let args = arguments(op, &text)
+        // Capturing substitutions need submatch registers. A literal
+        // replacement needs just the full match span.
+        .filter(|args| !args.replacement.contains('$'))
         .ok_or_else(|| Error::Unsupported("regular expression arguments".into()))?;
     Program::compile(op, args.regex.as_ref()).map(drop)
 }
 
+fn texts<'a>(args: &[&'a Term]) -> Option<Vec<&'a str>> {
+    let text = |term: &&'a Term| match term {
+        Term::Literal(l) => Some(l.value()),
+        _ => None,
+    };
+    args.iter().map(text).collect()
+}
+
 fn fixed<'a>(op: TermOp, extra: &[Expr], plan: &'a Plan) -> Arguments<'a> {
-    let text = extra
-        .iter()
-        .map(|arg| {
-            let Term::Literal(l) = constant(arg, plan) else {
-                unreachable!("literal regex operand")
-            };
-            l.value()
-        })
-        .collect::<Vec<_>>();
+    let text = texts(&constants(extra, plan)).expect("literal regex operand");
     arguments(op, &text).expect("lowered regex arguments")
 }
 
@@ -239,9 +232,9 @@ pub(crate) fn generate(op: TermOp, input: &str, extra: &[Expr], plan: &Plan) -> 
     }
 }
 
-pub(crate) fn evaluate(op: TermOp, input: &Term, extra: &[Expr], plan: &Plan) -> Option<Term> {
+pub(crate) fn evaluate(op: TermOp, input: &Term, extra: &[&Term]) -> Option<Term> {
     let text = crate::lexical::text_literal(input)?;
-    let args = fixed(op, extra, plan);
+    let args = arguments(op, &texts(extra)?)?;
     let regex = args.regex?;
     if op == TermOp::Regex {
         Some(Literal::from(regex.is_match(text.value())).into())

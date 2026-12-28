@@ -319,16 +319,16 @@ impl Builder {
                 }
                 Predicate::Exists(rights)
             }
-            E::Not(a) if has_exists(a) || super::closed_arith::has_arithmetic(a) => {
+            E::Not(a) if has_exists(a) || super::closed_arith::has_exact_comparison(a) => {
                 Predicate::Not(Box::new(self.closed_predicate(a, input, context, graph)?))
             }
-            E::And(a, b) if has_exists(e) || super::closed_arith::has_arithmetic(e) => {
+            E::And(a, b) if has_exists(e) || super::closed_arith::has_exact_comparison(e) => {
                 Predicate::And(
                     Box::new(self.closed_predicate(a, input, context, graph)?),
                     Box::new(self.closed_predicate(b, input, context, graph)?),
                 )
             }
-            E::Or(a, b) if has_exists(e) || super::closed_arith::has_arithmetic(e) => {
+            E::Or(a, b) if has_exists(e) || super::closed_arith::has_exact_comparison(e) => {
                 Predicate::Or(
                     Box::new(self.closed_predicate(a, input, context, graph)?),
                     Box::new(self.closed_predicate(b, input, context, graph)?),
@@ -337,7 +337,7 @@ impl Builder {
             _ if has_exists(e) => {
                 return Err(Error::Unsupported("EXISTS in a value expression".into()))
             }
-            _ if super::closed_arith::has_arithmetic(e) => {
+            _ if super::closed_arith::has_exact_comparison(e) => {
                 // The public fallback only knows local columns. A read of
                 // the outer row anywhere in a remaining tree is not UNDEF.
                 if let Some(outer) = context {

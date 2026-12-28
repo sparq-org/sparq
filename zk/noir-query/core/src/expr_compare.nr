@@ -13,20 +13,13 @@ pub global LE: u8 = 2;
 pub global GT: u8 = 3;
 pub global GE: u8 = 4;
 
-// A local clock denotes the closed interval of all timezone offsets
-// from -14h through +14h. Equal endpoints are still indeterminate.
-// The extra width preserves the upper endpoint across the u64 boundary.
+// The order of two instants, each a UTC second and the fraction after it.
 pub(crate) fn time_relation(
-    x: u64, y: u64, same_fraction: bool, earlier_fraction: bool,
-    mixed: bool, window: u64, op: u8,
+    x: u64, y: u64, same_fraction: bool, earlier_fraction: bool, op: u8,
 ) -> (Lane<bool>, bool) {
-    let delta: u128 = if mixed { window as u128 } else { 0 };
-    let a = x as u128;
-    let b = y as u128;
-    let lt = (a + delta < b) | ((a + delta == b) & earlier_fraction);
-    let gt = (a > b + delta) | ((a == b + delta) & !same_fraction & !earlier_fraction);
-    let error = mixed & !lt & !gt;
-    crate::expr_core::truth(relation(!mixed & (x == y) & same_fraction, lt, gt, op), error)
+    let equal = (x == y) & same_fraction;
+    let before = (x < y) | ((x == y) & earlier_fraction);
+    crate::expr_core::truth(relation(equal, before, !equal & !before, op), false)
 }
 
 pub(crate) fn relation(eq: bool, lt: bool, gt: bool, op: u8) -> bool {
@@ -189,27 +182,21 @@ pub fn value_compare<let L: u32>(
         error = error | !x.valid | !y.valid;
         x.temporal.key.assert_max_bit_size::<64>();
         y.temporal.key.assert_max_bit_size::<64>();
-        let (order, ambiguous) = time_relation(
-            x.temporal.key as u64, y.temporal.key as u64, true, false,
-            x.temporal.key_class != y.temporal.key_class, 50400000, op,
+        let (order, _) = time_relation(
+            x.temporal.key as u64, y.temporal.key as u64, true, false, op,
         );
         value = order.value;
-        error = error | ambiguous;
     } else if op == EQ {
         let identical = identity(x.term, y.term);
         // Specific datatype mappings above take precedence, including NaN and
         // invalid lexical forms. Only the RDF-term fallback uses identity.
         value = identical;
-        // Mixed typed literals without a common comparison raise an
-        // expression error. Negation and membership must preserve it.
+        // Values of two datatypes differ. A literal without a value has no
+        // comparison with another one, and negation and membership must
+        // preserve that error.
         let literals = (x.term.kind() == 3) & (y.term.kind() == 3);
-        let unsupported = (x.tag == TERM) | (y.tag == TERM);
-        let temporal = ((x.tag == DATE) | (x.tag == DATETIME))
-            & ((y.tag == DATE) | (y.tag == DATETIME));
-        let distinct = temporal
-            | identity_only(x.term.kind(), (x.tag == STRING) & (x.string.lang != 0))
-            | identity_only(y.term.kind(), (y.tag == STRING) & (y.string.lang != 0));
-        error = error | (literals & !identical & (unsupported | !x.valid | !y.valid | !distinct));
+        let unvalued = (x.tag == TERM) | (y.tag == TERM) | !x.valid | !y.valid;
+        error = error | (literals & !identical & unvalued);
     } else {
         error = true;
     }

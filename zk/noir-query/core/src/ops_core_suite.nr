@@ -278,7 +278,7 @@ fn literal_profile<let L:u32,let D:u32,let G:u32>(cell:crate::term::TermCell,raw
 /// Reopen a literal through the suite's fixed-datatype constructors.
 /// The caller binds the returned cell to its authenticated input table.
 pub fn checked_bounded_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>) -> TermCell {
-    checked_profiled_literal(cell, raw, READ_ALL)
+    checked_profiled_literal(cell, raw, READ_ALL).0
 }
 /// Value-read datatype profile bits; the compiler derives one per read column from its
 /// consumers (crates/sparq-zk-query codegen::read_profiles). Keep the values equal.
@@ -308,10 +308,17 @@ pub(crate) fn numeric_class_opening<let L: u32, let D: u32, let G: u32>(raw: Bou
 /// the lexical form determines whether a literal is ill-typed. Plain strings
 /// can use authenticated identity at identity-only sites. A datatype
 /// outside the requested family does not need a value-key interpretation.
-pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,profile:u32) -> TermCell {
+/// The second result marks a literal whose key alone does not tell whether it
+/// has a value: a string without one, and a dateTimeStamp with one.
+pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,profile:u32) -> (TermCell, bool) {
     let mut checked=cell;
+    let mut marked=false;
+    let text=BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len);
     if (profile & READ_STRING)!=0 {
-        if cell.dt==DT_STRING {checked=table_cell(crate::term::open_key_checked(raw,0,DT_STRING).cell());}
+        if cell.dt==DT_STRING {
+            checked=table_cell(crate::term::open_key_checked(raw,0,DT_STRING).cell());
+            marked=crate::ops_text::ill_typed(text);
+        }
     }
     if (profile & (READ_ALL-READ_STRING))!=0 {
         if cell.dt!=DT_STRING {
@@ -327,7 +334,6 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
                 if integer | (cell.dt == DT_DECIMAL) | ieee {
                     let actual = table_cell(opened.cell());
                     assert(actual.dt == cell.dt, "datatype specialization differs");
-                    let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
                     let key = if ieee {
                         let (valid, nan, bits) = crate::term_float::parse(text, single);
                         crate::term_key::float_key(valid, nan, bits).1
@@ -340,19 +346,22 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
             }
             if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATE).cell());}}
             if (profile & READ_DATETIME) != 0 {
-                if cell.dt == DT_DATETIME {
-                    checked = table_cell(crate::term::check_literal_key_for(opened, DT_DATETIME).cell());
-                }
                 // Stamps have no compact comparison key. Bind the lexical
                 // opening to the row before the temporal comparison uses it.
-                if cell.dt == crate::suite_constants::DT_DATETIMESTAMP {
-                    checked = table_cell(opened.cell());
+                let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
+                if stamp | (cell.dt == DT_DATETIME) {
+                    let actual = table_cell(opened.cell());
+                    let parts = crate::term_key::calendar(text, false);
+                    assert(actual.dt == cell.dt, "datatype specialization differs");
+                    assert(stamp | (actual.key == parts.key), "key disagrees with lexical form");
+                    marked = stamp & (parts.class != 0) & parts.zoned;
+                    checked = actual;
                 }
             }
             if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {checked=table_cell(crate::term::check_literal_key_for(opened,DT_BOOLEAN).cell());}}
         }
     }
-    checked
+    (checked, marked)
 }
 /// The complete bounded suite opening is shared with the envelope consumer.
 pub fn authenticate_bounded<let N:u32,let R:u32,let L:u32>(

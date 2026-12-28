@@ -230,9 +230,15 @@ pub(super) fn evaluate(
                         .collect();
                     if compatible {
                         let (eval_vars, eval_row) = context_row(*context, vars, &merged);
-                        let (pass, error) =
-                            eval(condition, &eval_vars, &eval_row, params, &plan.parameters)?
-                                .ebv()?;
+                        let (pass, error) = eval(
+                            condition,
+                            &eval_vars,
+                            &eval_row,
+                            params,
+                            &plan.parameters,
+                            Some(lexical),
+                        )?
+                        .ebv(Some(lexical))?;
                         if pass && !error {
                             matched = true;
                             output.push(merged);
@@ -261,7 +267,7 @@ pub(super) fn evaluate(
                             |v| lookup(source, row, v),
                         )?
                     } else {
-                        eval(expr, source, row, params, &plan.parameters)?.cell()?
+                        eval(expr, source, row, params, &plan.parameters, Some(lexical))?.cell()?
                     };
                 }
                 output.push(result);
@@ -417,8 +423,7 @@ pub(super) fn evaluate(
                     params,
                     tables,
                     plan,
-                    // A substituted row has no opening of its own.
-                    terms: context.is_none().then_some(&*lexical),
+                    terms: Some(lexical),
                 }
                 .boolean(predicate, i, &eval_vars, &eval_row)?;
                 output.push(
@@ -447,8 +452,7 @@ pub(super) fn evaluate(
                     params,
                     tables,
                     plan,
-                    // A substituted row has no opening of its own.
-                    terms: context.is_none().then_some(&*lexical),
+                    terms: Some(lexical),
                 }
                 .value(predicate, i, &vars, &row)?;
                 if v && !e {
@@ -497,9 +501,9 @@ impl Predicates<'_> {
             terms,
         } = *self;
         Ok(match p {
-            Predicate::Arithmetic(e) => e.evaluate(vars, row, params)?,
+            Predicate::Arithmetic(e) => e.evaluate(vars, row, params, terms)?,
             Predicate::Expression(e) => {
-                eval_opened(e, vars, row, params, &plan.parameters, terms)?.ebv()?
+                eval(e, vars, row, params, &plan.parameters, terms)?.ebv(terms)?
             }
             Predicate::Exists(ids) => (!tables[ids[index] as usize].rows.is_empty(), false),
             Predicate::Membership {

@@ -1,18 +1,18 @@
-//! Exact values of public numeric expressions.
+//! The SPARQL value of an expression over public terms.
 //!
-//! The engine evaluates an expression over public terms, but it rounds an
-//! integer that leaves 64 bits. Replace every such operation by its result
-//! in the prover's own tower first, or refuse the query, so that a public
-//! operand has the same value as a private one. The same holds for a date
-//! or dateTime outside the engine's timeline.
-use super::Builder;
+//! The planner folds constants and compiles an expression once per tuple of a
+//! public domain. Both take the value from here. Every operation is the one
+//! that the holder's evaluator applies to a private term.
+use super::{scalar::comparison, Builder};
 use crate::{
-    numeric::{beyond, direct, evaluate, plain, result, Number, Source},
+    lexical,
+    numeric::{beyond, plain, result, Number},
     plan::{Compare, TermOp},
     temporal::place,
+    value::{self, logical},
     Error,
 };
-use oxrdf::{vocab::xsd, Literal, Term, Variable};
+use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression as E, Function as F, GraphPattern as G,
 };
@@ -20,235 +20,225 @@ use spargebra::term::GroundTerm;
 use sparq_core::Graph;
 use sparq_substrate::numeric::ArithOp;
 
-/// The operation of a numeric expression and its operands.
-fn operation(e: &E) -> Option<(TermOp, Vec<&E>)> {
-    Some(match e {
-        E::Add(a, b) => (TermOp::Add, vec![a, b]),
-        E::Subtract(a, b) => (TermOp::Sub, vec![a, b]),
-        E::Multiply(a, b) => (TermOp::Mul, vec![a, b]),
-        E::Divide(a, b) => (TermOp::Div, vec![a, b]),
-        E::UnaryMinus(a) => (TermOp::Negative, vec![a]),
-        E::UnaryPlus(a) => (TermOp::Positive, vec![a]),
-        E::FunctionCall(function, args) => {
-            let [arg] = args.as_slice() else { return None };
-            let op = match function {
-                F::Abs => TermOp::Abs,
-                F::Round => TermOp::Round,
-                F::Ceil => TermOp::Ceil,
-                F::Floor => TermOp::Floor,
-                F::Custom(iri) => match iri.as_ref() {
-                    xsd::INTEGER => TermOp::CastInteger,
-                    xsd::DECIMAL => TermOp::CastDecimal,
-                    xsd::FLOAT => TermOp::CastFloat,
-                    xsd::DOUBLE => TermOp::CastDouble,
-                    xsd::BOOLEAN => TermOp::CastBoolean,
-                    _ => return None,
-                },
+/// The operation of a function on RDF terms.
+pub(super) fn function(function: &F) -> Option<TermOp> {
+    Some(match function {
+        F::Abs => TermOp::Abs,
+        F::Round => TermOp::Round,
+        F::Ceil => TermOp::Ceil,
+        F::Floor => TermOp::Floor,
+        F::Str => TermOp::Str,
+        F::Lang => TermOp::Lang,
+        F::Datatype => TermOp::Datatype,
+        F::StrLen => TermOp::StrLen,
+        F::EncodeForUri => TermOp::EncodeForUri,
+        F::Iri => TermOp::MakeIri,
+        F::UCase => TermOp::UCase,
+        F::LCase => TermOp::LCase,
+        F::Regex => TermOp::Regex,
+        F::Replace => TermOp::Replace,
+        F::StrStarts => TermOp::StrStarts,
+        F::StrEnds => TermOp::StrEnds,
+        F::Contains => TermOp::Contains,
+        F::StrBefore => TermOp::StrBefore,
+        F::StrAfter => TermOp::StrAfter,
+        F::Concat => TermOp::Concat,
+        F::LangMatches => TermOp::LangMatches,
+        F::StrLang => TermOp::StrLang,
+        F::StrDt => TermOp::StrDt,
+        F::SubStr => TermOp::SubStr,
+        F::Sha256 => TermOp::Sha256,
+        F::Sha384 => TermOp::Sha384,
+        F::Sha512 => TermOp::Sha512,
+        F::Year => TermOp::Year,
+        F::Month => TermOp::Month,
+        F::Day => TermOp::Day,
+        F::Hours => TermOp::Hours,
+        F::Minutes => TermOp::Minutes,
+        F::Seconds => TermOp::Seconds,
+        F::Tz => TermOp::Tz,
+        F::Timezone => TermOp::Timezone,
+        F::Custom(iri) => {
+            use oxrdf::vocab::xsd;
+            match iri.as_ref() {
+                xsd::INTEGER => TermOp::CastInteger,
+                xsd::DECIMAL => TermOp::CastDecimal,
+                xsd::FLOAT => TermOp::CastFloat,
+                xsd::DOUBLE => TermOp::CastDouble,
+                xsd::BOOLEAN => TermOp::CastBoolean,
+                xsd::STRING => TermOp::CastString,
+                xsd::DATE_TIME => TermOp::DateTime,
                 _ => return None,
-            };
-            (op, vec![arg])
+            }
         }
         _ => return None,
     })
 }
 
-/// The two operands of a value comparison.
-fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
-    Some(match e {
-        E::Equal(a, b) => (Compare::Equal, a, b),
-        E::Less(a, b) => (Compare::Less, a, b),
-        E::LessOrEqual(a, b) => (Compare::LessOrEqual, a, b),
-        E::Greater(a, b) => (Compare::Greater, a, b),
-        E::GreaterOrEqual(a, b) => (Compare::GreaterOrEqual, a, b),
-        _ => return None,
-    })
-}
-
-/// Refuse a calendar function of a value without an instant.
-fn check_calendar(e: &E, operand: &Term) -> Result<(), Error> {
-    let E::FunctionCall(function, _) = e else {
-        return Ok(());
-    };
-    let cast = matches!(function, F::Custom(iri) if *iri == xsd::DATE_TIME);
-    let accessor = matches!(
-        function,
-        F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds | F::Timezone | F::Tz
-    );
-    let Term::Literal(l) = operand else {
-        return Ok(());
-    };
-    let (text, dt) = if cast && l.datatype() == xsd::STRING {
-        let text = l.value().trim_matches([' ', '\t', '\r', '\n']);
-        (text, xsd::DATE_TIME)
-    } else {
-        (l.value(), l.datatype())
-    };
-    if (cast || accessor) && dt != xsd::DATE {
-        place(text, dt.as_str())?;
-    }
-    Ok(())
-}
-
-/// Whether the engine reads this valid literal as malformed.
-fn far(term: &Term) -> bool {
-    matches!(term, Term::Literal(l) if place(l.value(), l.datatype().as_str()).is_err())
-}
-
-/// Whether the engine reads this term as something other than an integer.
-fn wide(term: &Term) -> bool {
-    let Term::Literal(l) = term else { return false };
-    Number::of(l).map_or_else(|| plain(l), Number::wide)
-}
-
-fn expression(term: Term) -> Option<E> {
-    match term {
-        Term::Literal(l) => Some(E::Literal(l)),
-        Term::NamedNode(n) => Some(E::NamedNode(n)),
-        _ => None,
-    }
-}
-
-/// One solution of a VALUES block.
+/// One solution of a public domain.
 #[derive(Clone, Copy)]
 pub(super) struct Row<'a> {
-    pub(super) graph: &'a Graph,
     pub(super) variables: &'a [Variable],
     pub(super) values: &'a [Option<GroundTerm>],
+    /// The base IRI of the query, or an empty string.
+    pub(super) base: &'a str,
+}
+
+impl Row<'_> {
+    fn variable(&self, v: &Variable) -> Option<Term> {
+        let column = self.variables.iter().position(|x| x == v)?;
+        self.values[column].clone().map(Term::from)
+    }
+
+    fn call(&self, op: TermOp, args: &[&E]) -> Result<Option<Term>, Error> {
+        let mut terms = Vec::with_capacity(args.len());
+        for arg in args {
+            let Some(term) = self.value(arg)? else {
+                return Ok(None);
+            };
+            terms.push(term);
+        }
+        lexical::call(op, &terms.iter().collect::<Vec<_>>())
+    }
+
+    /// The value of a pure expression, or `None` for a SPARQL error. A
+    /// conditional evaluates only the branch that it selects, so an unused
+    /// branch cannot refuse the query.
+    pub(super) fn value(&self, e: &E) -> Result<Option<Term>, Error> {
+        let boolean = |b: bool| Term::from(Literal::from(b));
+        if let Some((op, a, b)) = comparison(e) {
+            return Ok(self.compare(op, self.value(a)?, b)?.map(boolean));
+        }
+        Ok(match e {
+            E::Literal(l) => Some(l.clone().into()),
+            E::NamedNode(n) => Some(n.clone().into()),
+            E::Variable(v) => self.variable(v),
+            E::Bound(v) => Some(boolean(self.variable(v).is_some())),
+            E::Not(a) => self.boolean(a)?.map(|b| boolean(!b)),
+            E::And(a, b) | E::Or(a, b) => {
+                let decisive = matches!(e, E::Or(..));
+                any(
+                    [a, b].map(|x| move || self.boolean(x)).into_iter(),
+                    decisive,
+                )?
+                .map(boolean)
+            }
+            // A match decides a list whatever the other members are.
+            E::In(a, list) => {
+                let a = if list.is_empty() {
+                    None
+                } else {
+                    self.value(a)?
+                };
+                any(
+                    list.iter()
+                        .map(|b| || self.compare(Compare::Equal, a.clone(), b)),
+                    true,
+                )?
+                .map(boolean)
+            }
+            E::If(c, yes, no) => match self.boolean(c)? {
+                Some(true) => self.value(yes)?,
+                Some(false) => self.value(no)?,
+                None => None,
+            },
+            E::Coalesce(args) => {
+                for arg in args {
+                    if let Some(term) = self.value(arg)? {
+                        return Ok(Some(term));
+                    }
+                }
+                None
+            }
+            E::SameTerm(a, b) => {
+                let pair = self.value(a)?.zip(self.value(b)?);
+                pair.map(|(a, b)| boolean(a == b))
+            }
+            E::Add(a, b) => self.call(TermOp::Add, &[a, b])?,
+            E::Subtract(a, b) => self.call(TermOp::Sub, &[a, b])?,
+            E::Multiply(a, b) => self.call(TermOp::Mul, &[a, b])?,
+            E::Divide(a, b) => self.call(TermOp::Div, &[a, b])?,
+            E::UnaryMinus(a) => self.call(TermOp::Negative, &[a])?,
+            E::UnaryPlus(a) => self.call(TermOp::Positive, &[a])?,
+            E::FunctionCall(f, args) => self.function(f, args)?,
+            E::Exists(_) => return Err(Error::Unsupported("EXISTS in a public value".into())),
+            _ => unreachable!("comparison"),
+        })
+    }
+
+    fn function(&self, f: &F, args: &[E]) -> Result<Option<Term>, Error> {
+        let kind = |test: fn(&Term) -> bool| {
+            Ok(self
+                .value(&args[0])?
+                .map(|t| Literal::from(test(&t)).into()))
+        };
+        match f {
+            F::IsIri => kind(|t| matches!(t, Term::NamedNode(_))),
+            F::IsBlank => kind(|t| matches!(t, Term::BlankNode(_))),
+            F::IsLiteral => kind(|t| matches!(t, Term::Literal(_))),
+            F::IsNumeric => kind(|t| matches!(t, Term::Literal(l) if value::is_number(l))),
+            F::Concat => {
+                let mut terms = Vec::with_capacity(args.len());
+                for arg in args {
+                    let term = self.value(arg)?;
+                    let Some(term) = term.filter(|t| lexical::text_literal(t).is_some()) else {
+                        return Ok(None);
+                    };
+                    terms.push(term);
+                }
+                let Some(first) = terms.first().cloned() else {
+                    return Ok(Some(Literal::new_simple_literal("").into()));
+                };
+                terms[1..].iter().try_fold(Some(first), |text, next| {
+                    let text = text.expect("concatenation of strings");
+                    lexical::call(TermOp::Concat, &[&text, next])
+                })
+            }
+            _ => {
+                let op = function(f).ok_or_else(|| Error::Unsupported(f.to_string()))?;
+                let base = E::Literal(Literal::new_simple_literal(self.base));
+                let mut args: Vec<_> = args.iter().collect();
+                if op == TermOp::MakeIri {
+                    args.push(&base);
+                }
+                self.call(op, &args)
+            }
+        }
+    }
+
+    fn compare(&self, op: Compare, a: Option<Term>, b: &E) -> Result<Option<bool>, Error> {
+        let Some((a, b)) = a.zip(self.value(b)?) else {
+            return Ok(None);
+        };
+        value::compare(op, (&a).into(), (&b).into())
+    }
+
+    fn boolean(&self, e: &E) -> Result<Option<bool>, Error> {
+        let term = self.value(e)?;
+        Ok(term.and_then(|t| value::effective_boolean((&t).into())))
+    }
+}
+
+/// `||` over the arms, or `&&` if false is decisive. A decisive arm gives the
+/// value even if another arm is outside the supported range.
+fn any<A: FnOnce() -> Result<Option<bool>, Error>>(
+    arms: impl Iterator<Item = A>,
+    decisive: bool,
+) -> Result<Option<bool>, Error> {
+    let mut result = Ok(Some(!decisive));
+    for arm in arms {
+        let arm = arm();
+        if matches!(arm, Ok(Some(b)) if b == decisive) {
+            return arm;
+        }
+        result = result.and_then(|r| Ok(logical(r, arm?, decisive)));
+    }
+    result
 }
 
 impl Builder {
-    fn engine_value(&self, e: &E, row: Row<'_>) -> Result<Option<Term>, Error> {
-        match e {
-            E::Literal(l) => return Ok(Some(l.clone().into())),
-            E::NamedNode(n) => return Ok(Some(n.clone().into())),
-            E::Variable(v) => {
-                let column = row.variables.iter().position(|x| x == v);
-                return Ok(column.and_then(|i| row.values[i].clone().map(Term::from)));
-            }
-            _ => (),
-        }
-        let target = Variable::new_unchecked("#scalar-result");
-        let mut rows = self.public_rows(
-            row.graph,
-            vec![target.clone()],
-            G::Extend {
-                variable: target,
-                expression: e.clone(),
-                inner: Box::new(G::Values {
-                    variables: row.variables.to_vec(),
-                    bindings: vec![row.values.to_vec()],
-                }),
-            },
-        )?;
-        if rows.len() != 1 || rows[0].len() != 1 {
-            return Err(Error::Invalid("public expression shape".into()));
-        }
-        Ok(rows.remove(0).remove(0))
-    }
-
-    /// The value of a pure expression, or `None` for a SPARQL error.
-    pub(super) fn exact_value(&self, e: &E, row: Row<'_>) -> Result<Option<Term>, Error> {
-        self.engine_value(&self.exact(e, row)?, row)
-    }
-
-    // Conditionals evaluate only the branch that they select. An unused
-    // branch cannot refuse the query.
-    fn exact(&self, e: &E, row: Row<'_>) -> Result<E, Error> {
-        let child = |a: &E| self.exact(a, row).map(Box::new);
-        let children = |args: &[E]| -> Result<Vec<E>, Error> {
-            args.iter().map(|a| self.exact(a, row)).collect()
-        };
-        let node = match e {
-            E::Variable(_) | E::Literal(_) | E::NamedNode(_) | E::Bound(_) | E::Exists(_) => {
-                return Ok(e.clone())
-            }
-            E::If(c, yes, no) => {
-                let c = child(c)?;
-                let test = |b: bool| Box::new(E::Literal(Literal::from(b)));
-                let chosen = self.engine_value(&E::If(c.clone(), test(true), test(false)), row)?;
-                return if chosen == Some(Literal::from(true).into()) {
-                    Ok(E::If(c, child(yes)?, no.clone()))
-                } else if chosen.is_some() {
-                    Ok(E::If(c, yes.clone(), child(no)?))
-                } else {
-                    Ok(E::If(c, yes.clone(), no.clone()))
-                };
-            }
-            E::Coalesce(args) => {
-                let mut out = args.clone();
-                for arg in &mut out {
-                    *arg = self.exact(arg, row)?;
-                    if self.engine_value(arg, row)?.is_some() {
-                        break;
-                    }
-                }
-                return Ok(E::Coalesce(out));
-            }
-            E::Not(a) => E::Not(child(a)?),
-            E::UnaryMinus(a) => E::UnaryMinus(child(a)?),
-            E::UnaryPlus(a) => E::UnaryPlus(child(a)?),
-            E::And(a, b) => E::And(child(a)?, child(b)?),
-            E::Or(a, b) => E::Or(child(a)?, child(b)?),
-            E::Equal(a, b) => E::Equal(child(a)?, child(b)?),
-            E::SameTerm(a, b) => E::SameTerm(child(a)?, child(b)?),
-            E::Less(a, b) => E::Less(child(a)?, child(b)?),
-            E::LessOrEqual(a, b) => E::LessOrEqual(child(a)?, child(b)?),
-            E::Greater(a, b) => E::Greater(child(a)?, child(b)?),
-            E::GreaterOrEqual(a, b) => E::GreaterOrEqual(child(a)?, child(b)?),
-            E::Add(a, b) => E::Add(child(a)?, child(b)?),
-            E::Subtract(a, b) => E::Subtract(child(a)?, child(b)?),
-            E::Multiply(a, b) => E::Multiply(child(a)?, child(b)?),
-            E::Divide(a, b) => E::Divide(child(a)?, child(b)?),
-            E::In(a, list) => E::In(child(a)?, children(list)?),
-            E::FunctionCall(f, args) => E::FunctionCall(f.clone(), children(args)?),
-        };
-        if let E::In(a, list) = &node {
-            let value = |e| self.engine_value(e, row);
-            let mut members = std::iter::once(&**a).chain(list);
-            if members.try_fold(false, |any, e| Ok(any | value(e)?.is_some_and(|t| far(&t))))? {
-                let equal = |b: &E| E::Equal(a.clone(), Box::new(b.clone()));
-                let test = list
-                    .iter()
-                    .map(equal)
-                    .reduce(|a, b| E::Or(a.into(), b.into()));
-                return self.exact(&test.expect("nonempty list"), row);
-            }
-            return Ok(node);
-        }
-        if let Some((op, a, b)) = comparison(&node) {
-            let pair = self.engine_value(a, row)?.zip(self.engine_value(b, row)?);
-            let Some((x, y)) = pair.filter(|(x, y)| far(x) || far(y)) else {
-                return Ok(node);
-            };
-            let source = |term| Source {
-                term: Some(term),
-                blank: None,
-            };
-            let value = direct(op, source(&x), source(&y))?;
-            return Ok(value.map_or(node, |v| E::Literal(v.into())));
-        }
-        let Some((op, args)) = operation(&node) else {
-            if let E::FunctionCall(_, args) = &node {
-                if let [arg] = args.as_slice() {
-                    if let Some(term) = self.engine_value(arg, row)? {
-                        check_calendar(&node, &term)?;
-                    }
-                }
-            }
-            return Ok(node);
-        };
-        let mut operands = Vec::with_capacity(args.len());
-        for arg in args {
-            let Some(term) = self.engine_value(arg, row)? else {
-                return Ok(node);
-            };
-            operands.push(term);
-        }
-        let value = evaluate(op, &operands[0], operands.get(1))?;
-        // The engine agrees on every other operation, and its own result
-        // keeps the documented spelling.
-        let exact = value.filter(|v| wide(v) || operands.iter().any(wide));
-        Ok(exact.and_then(expression).unwrap_or(node))
+    pub(super) fn base(&self) -> &str {
+        self.scalar_query.base_iri().map_or("", |iri| iri.as_str())
     }
 
     /// The rows of a GROUP over a literal VALUES block. `names` lists its
@@ -286,23 +276,16 @@ impl Builder {
                 continue;
             }
             let mut members = Vec::with_capacity(source.1.len());
-            let mut rounded = false;
             for values in &source.1 {
                 let row = Row {
-                    graph,
                     variables: &source.0,
                     values,
+                    base: self.base(),
                 };
-                let exact = self.exact(expr, row)?;
-                rounded |= exact != *expr;
-                members.push(self.engine_value(&exact, row)?);
-            }
-            if !rounded {
-                continue;
+                members.push(row.value(expr)?);
             }
             let total = matches!(name, AggregateFunction::Sum | AggregateFunction::Avg);
-            let unbound = matches!(expr, E::Coalesce(_) | E::If(..));
-            let failed = (total && !unbound).then(|| Literal::new_simple_literal("").into());
+            let failed = total.then(|| Literal::new_simple_literal("").into());
             let column = Variable::new_unchecked(format!("#member-{i}"));
             columns.push(column.clone());
             for (row, member) in bindings.iter_mut().zip(members) {
@@ -340,14 +323,12 @@ impl Builder {
                     if !key.eq(row[..variables.len()].iter().cloned()) {
                         continue;
                     }
-                    let value = self.engine_value(
-                        expr,
-                        Row {
-                            graph,
-                            variables: &columns,
-                            values,
-                        },
-                    )?;
+                    let row = Row {
+                        variables: &columns,
+                        values,
+                        base: self.base(),
+                    };
+                    let value = row.value(expr)?;
                     if value.is_some() && !(*distinct && members.contains(&value)) {
                         members.push(value);
                     }

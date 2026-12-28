@@ -38,6 +38,7 @@ pub mod revealed;
 pub mod statement;
 mod temporal;
 mod unicode;
+mod value;
 pub mod witness;
 pub mod witness_closed;
 

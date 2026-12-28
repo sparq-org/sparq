@@ -209,6 +209,11 @@ pub(crate) fn pin_dimensions(plan: &mut Plan) {
             plan.folded_terms.push(id);
         }
     }
+    for id in plan.marked_terms() {
+        if !plan.folded_terms.contains(&id) {
+            plan.folded_terms.push(id);
+        }
+    }
 }
 
 // A public ceiling on any one computed lexical, datatype or language.
@@ -444,14 +449,14 @@ impl Terms {
         self.source.get(&c.enc).or_else(|| self.derived.get(&c.enc))
     }
 
-    fn source(&self, c: Cell) -> crate::numeric::Source<'_> {
-        crate::numeric::Source {
+    fn source(&self, c: Cell) -> crate::value::Source<'_> {
+        crate::value::Source {
             term: self.get(c),
             blank: (c.kind == 2).then_some(c),
         }
     }
 
-    pub(crate) fn required_source(&self, c: Cell) -> Result<crate::numeric::Source<'_>, Error> {
+    pub(crate) fn required_source(&self, c: Cell) -> Result<crate::value::Source<'_>, Error> {
         let source = self.source(c);
         if c.bound && source.blank.is_none() && source.term.is_none() {
             return Err(Error::Invalid("missing RDF vocabulary".into()));
@@ -482,8 +487,7 @@ impl Terms {
         if op == TermOp::LiteralComparison {
             let (cmp, literal) = comparison(extra, plan);
             self.recover(cell)?;
-            let value =
-                crate::numeric::against_literal(cmp, self.get(cell), cell.identity_only(), literal);
+            let value = crate::value::compare(cmp, self.source(cell), literal.into())?;
             return self.store(value.map(|v| Literal::from(v).into()));
         }
         if op == TermOp::NumericPredicate {
@@ -492,18 +496,12 @@ impl Terms {
             for c in operands {
                 self.recover(c)?;
             }
-            let value = crate::numeric::predicate(&extra[0], &|slot| {
-                use crate::numeric::Source;
-                match slot {
-                    Slot::Variable(v) => self.source(column(*v)),
-                    Slot::Parameter(p) => match &plan.parameters[*p as usize] {
-                        Parameter::Term(term) => Source {
-                            term: Some(term),
-                            blank: None,
-                        },
-                        _ => unreachable!("numeric constant"),
-                    },
-                }
+            let value = crate::numeric::predicate(&extra[0], &|slot| match slot {
+                Slot::Variable(v) => self.source(column(*v)),
+                Slot::Parameter(p) => match &plan.parameters[*p as usize] {
+                    Parameter::Term(term) => term.into(),
+                    _ => unreachable!("numeric constant"),
+                },
             })?;
             return self.store(value.map(|v| Literal::from(v).into()));
         }
@@ -516,24 +514,18 @@ impl Terms {
                 self.recover(column(*v))?;
             }
         }
-        let input = self.get(cell).expect("recovered RDF operand");
-        let right = || match &extra[0] {
-            Expr::Term(Slot::Variable(v)) => self.get(column(*v)),
-            parameter => Some(constant(parameter, plan)),
-        };
-        let result = if op.number() {
-            crate::numeric::evaluate(op, input, op.binary_number().then(right).flatten())?
-        } else if op.text_pair() {
-            right().and_then(|right| pair(op, input, right))
-        } else if op == TermOp::SubStr {
-            substring(input, slice(extra, plan))
-        } else if op == TermOp::MakeIri {
-            resolve_iri(input, base_iri(extra, plan))
-        } else if op.pattern() {
-            crate::pattern::evaluate(op, input, extra, plan)
-        } else {
-            apply(op, input)?
-        };
+        let mut args = vec![self.get(cell).expect("recovered RDF operand")];
+        for arg in extra {
+            let value = match arg {
+                Expr::Term(Slot::Variable(v)) => self.get(column(*v)),
+                parameter => Some(constant(parameter, plan)),
+            };
+            let Some(value) = value else {
+                return Ok(Cell::default());
+            };
+            args.push(value);
+        }
+        let result = call(op, &args)?;
         self.store(result)
     }
 
@@ -604,6 +596,25 @@ pub(crate) fn base_iri<'a>(args: &[Expr], plan: &'a Plan) -> &'a str {
         unreachable!("IRI base parameter")
     };
     base.value()
+}
+
+/// The value of an operation on bound RDF terms, or `None` for an error.
+pub(crate) fn call(op: TermOp, args: &[&Term]) -> Result<Option<Term>, Error> {
+    let (input, extra) = args.split_first().expect("operand");
+    Ok(if op.number() {
+        crate::numeric::evaluate(op, input, extra.first().copied())?
+    } else if op.text_pair() {
+        pair(op, input, extra[0])
+    } else if op == TermOp::SubStr {
+        substring(input, slice(extra))
+    } else if op == TermOp::MakeIri {
+        let base = text_literal(extra[0]).expect("IRI base");
+        resolve_iri(input, base.value())
+    } else if op.pattern() {
+        crate::pattern::evaluate(op, input, extra)
+    } else {
+        apply(op, input)?
+    })
 }
 
 fn resolve_iri(input: &Term, base: &str) -> Option<Term> {
@@ -689,17 +700,11 @@ fn apply_total(op: TermOp, term: &Term) -> Option<Term> {
     }
 }
 
-pub(crate) fn comparison<'a>(
-    extra: &[Expr],
-    plan: &'a Plan,
-) -> (crate::plan::Compare, &'a Literal) {
+pub(crate) fn comparison<'a>(extra: &[Expr], plan: &'a Plan) -> (crate::plan::Compare, &'a Term) {
     let Expr::Compare(op, _, arg) = &extra[0] else {
         unreachable!()
     };
-    let Term::Literal(l) = constant(arg, plan) else {
-        unreachable!()
-    };
-    (*op, l)
+    (*op, constant(arg, plan))
 }
 
 pub(crate) fn constant<'a>(expr: &Expr, plan: &'a Plan) -> &'a Term {
@@ -712,16 +717,20 @@ pub(crate) fn constant<'a>(expr: &Expr, plan: &'a Plan) -> &'a Term {
     value
 }
 
+pub(crate) fn constants<'a>(args: &[Expr], plan: &'a Plan) -> Vec<&'a Term> {
+    args.iter().map(|arg| constant(arg, plan)).collect()
+}
+
 /// Lower constant XPath positions once. Clamp the end after adding the
 /// signed length so that a start before position one cannot extend a slice.
-pub(crate) fn slice(args: &[Expr], plan: &Plan) -> Option<(u32, u32)> {
-    let integer = |arg: &Expr| {
-        let Term::Literal(l) = constant(arg, plan) else {
+pub(crate) fn slice(args: &[&Term]) -> Option<(u32, u32)> {
+    let integer = |arg: &Term| {
+        let Term::Literal(l) = arg else {
             return None;
         };
         integer_argument(l)
     };
-    let start = integer(&args[0])?;
+    let start = integer(args[0])?;
     let end = match args.get(1) {
         Some(len) => start.saturating_add(integer(len)?.max(0)),
         None => i128::MAX,
