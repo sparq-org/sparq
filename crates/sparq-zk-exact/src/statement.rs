@@ -391,7 +391,7 @@ impl Statement {
         let signed_lists = if let Some(policy) = &req.checks.signed_status {
             // Include the complete policy even for local proof calls with
             // a caller-supplied request digest.
-            h.update(b"EXACTSL1");
+            h.update(b"EXACTSX1");
             frame(&mut h, &crate::compact_json(&policy.json()));
             policy.inputs()
         } else {

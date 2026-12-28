@@ -95,6 +95,7 @@ pub struct Slot {
     pub status_digest: Fr,
     pub status_list: usize,
     pub status_root: usize,
+    pub status_rest: usize,
     pub paths: [Path; MAX_ENTRIES],
 }
 
@@ -123,6 +124,7 @@ impl Slot {
             status_digest: Default::default(),
             status_list: 0,
             status_root: 0,
+            status_rest: 0,
             paths: Default::default(),
         }
     }

@@ -126,6 +126,16 @@ impl Snapshot {
     pub fn digest(&self) -> Digest {
         self.digest
     }
+    /// The number of clear entries. A presentation hides its holder among the
+    /// issued ones. The list does not show which entries were issued, so this
+    /// is an upper bound.
+    pub fn clear(&self) -> u64 {
+        let set = self.levels[0].iter().map(|leaf| {
+            let words = leaf.into_bigint().0;
+            u64::from(words.iter().map(|w| w.count_ones()).sum::<u32>())
+        });
+        (self.levels[0].len() * LEAF) as u64 - set.sum::<u64>()
+    }
     pub(crate) fn path(&self, e: &Entry) -> Option<Path> {
         let index = e.index as usize;
         if e.url != self.url
@@ -228,6 +238,8 @@ pub(crate) fn check(
 ) -> Synthesis<Wire> {
     let mut words = vec![constant(STATUS_DOMAIN), constant(0)];
     let mut prev = live.clone();
+    // One while no entry has the revocation purpose. Used with signed lists.
+    let mut unnamed = Wire::from(live.clone());
     let zero = constant(0);
     let private = |v: Fr| Wire::new_witness(cs.clone(), || Ok(v));
     let bit = |v: bool| Bit::new_witness(cs.clone(), || Ok(v));
@@ -253,6 +265,9 @@ pub(crate) fn check(
             let covered = bit(path.purposes & p != 0)?;
             own.conditional_enforce_equal(&covered, &own)?;
             purpose += Wire::from(own.clone()) * Fr::from(p);
+            if issuer.is_some() && p == Purpose::Revocation as u8 {
+                unnamed *= Wire::from(!&own);
+            }
             mask += Wire::from(covered) * Fr::from(p);
             named += Wire::from(own);
         }
@@ -289,6 +304,9 @@ pub(crate) fn check(
             }
         }
         product.enforce_equal(&zero)?;
+    }
+    if issuer.is_some() {
+        unnamed.enforce_equal(&zero)?;
     }
     sponge(&words)
 }

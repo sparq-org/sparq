@@ -2,15 +2,22 @@
 //! credential. List layout changes only the public inputs.
 use super::*;
 
-const ROW: usize = 5; // issuer position plus the column sponge state
-const LIGHT_WORDS: usize = 1 + ROW * LIGHT_LISTS + ROOTS;
+const ROW: usize = 5; // owner and range, then the column sponge state
+const LIGHT_WORDS: usize = ROW * LIGHT_LISTS + ROOTS;
+const ROOT_BITS: usize = ROOTS.ilog2() as usize + 1;
 
-const SPAN: usize = ARITY.pow((LEVELS - DEPTH) as u32);
-
-// A one-hot list position and the high trits bound the tag to SPAN * LIGHT_LISTS
-// possibilities. A different opening needs a sponge preimage for one of at
-// most ROOTS * SPAN * LIGHT_LISTS targets fixed by the public words.
-const K: u64 = u64::from_be_bytes(*b"EXACTSW1");
+// The first word of a row is issuer + RADIX * first + RADIX^2 * last. Issuer
+// positions and the subtree ordinals of the list both count from one. The
+// roots themselves are whatever the issuer signed, so only this range decides
+// which of them a list may use.
+const RADIX: u64 = 256;
+// A subtree number has LEVELS - DEPTH trits. In the relation first ranges over
+// ordinal - number and last over ordinal plus ROOT_BITS bits. Both spans are
+// below the radix, so equal words have equal parts.
+const _: () = assert!(
+    ROOTS + ARITY.pow((LEVELS - DEPTH) as u32) < RADIX as usize
+        && ROOTS + (1 << ROOT_BITS) < RADIX as usize
+);
 
 pub(crate) fn blank(shape: &crate::admission::Shape) -> Vec<Fr> {
     let n = if !shape.signed {
@@ -34,9 +41,9 @@ impl SignedStatus {
             return words;
         }
         let mut words = vec![Fr::zero(); LIGHT_WORDS];
-        let (rows, roots) = words[1..].split_at_mut(ROW * LIGHT_LISTS);
+        let (rows, roots) = words.split_at_mut(ROW * LIGHT_LISTS);
         let mut offset = 0;
-        for (i, (out, list)) in rows.chunks_exact_mut(ROW).zip(&self.lists).enumerate() {
+        for (out, list) in rows.chunks_exact_mut(ROW).zip(&self.lists) {
             let cert = &list.snapshot;
             let [a, b] = url_id(&cert.url).expect("checked list URL");
             // columns::entries_digest starts with [domain, count, url_hi].
@@ -50,15 +57,13 @@ impl SignedStatus {
             ]);
             state[0] += b;
             state[1] += Fr::from(Purpose::Revocation as u8);
-            out[0] = Fr::from((list.issuer + 1) as u64);
+            let end = offset + cert.roots.len();
+            let [issuer, first, last] = [list.issuer + 1, offset + 1, end].map(|n| n as u64);
+            out[0] = Fr::from(issuer + RADIX * first + RADIX * RADIX * last);
             out[1..].copy_from_slice(&state);
-            for (j, root) in cert.roots.iter().enumerate() {
-                let tag = (i + 1) * SPAN + j;
-                roots[offset] = *root + Fr::from(K) * Fr::from(tag as u64);
-                offset += 1;
-            }
+            roots[offset..end].copy_from_slice(&cert.roots);
+            offset = end;
         }
-        words[0] = Fr::from(offset as u64);
         words
     }
 }
@@ -82,7 +87,7 @@ pub(crate) fn check(
             Some(issuer),
         );
     }
-    let (rows, roots) = inputs[1..].split_at(ROW * LIGHT_LISTS);
+    let (rows, roots) = inputs.split_at(ROW * LIGHT_LISTS);
     let enabled = Wire::from(live.clone());
     let mut chosen = constant(0);
     let mut count = constant(0);
@@ -96,28 +101,22 @@ pub(crate) fn check(
         ordinal += bit * Fr::from((i + 1) as u64);
     }
     count.enforce_equal(&enabled)?;
-    // The one-based ordinal (zero for padding) cannot exceed the verifier's
-    // live count. Range-check the difference even if a padded word is copied.
-    let _ = (&inputs[0] - ordinal).to_bits_le_with_top_bits_zero(ROOTS.ilog2() as usize + 1)?;
 
     let mut row: [Wire; ROW] = std::array::from_fn(|_| constant(0));
     let mut count = constant(0);
-    let mut list = constant(0);
     for (i, words) in rows.chunks_exact(ROW).enumerate() {
         let bit = Wire::from(Bit::new_witness(cs.clone(), || {
             Ok(slot.selected && slot.status_list == i)
         })?);
         count += &bit;
-        list += &bit * Fr::from((i + 1) as u64);
         for (v, w) in row.iter_mut().zip(words) {
             *v += &bit * w;
         }
     }
     count.enforce_equal(&enabled)?;
     let [owner, a, b, c, d] = row;
-    owner.enforce_equal(issuer)?;
 
-    // Use the same digits in the signed index and the tagged subtree opening.
+    // Use the same digits in the signed index and the subtree opening.
     let index = slot.entries[0].map_or(0, |e| e.index);
     let (position, digits) = digits(cs, index, LEVELS)?;
     let (path, high) = digits.split_at(DIGITS + DEPTH);
@@ -125,8 +124,19 @@ pub(crate) fn check(
         n * Fr::from(ARITY as u64) + digit.value()
     });
     let node = super::super::open(cs, path, &slot.paths[0], live)?;
-    let tag = list * Fr::from(SPAN as u64) + j;
-    (node + tag * Fr::from(K)).conditional_enforce_equal(&chosen, live)?;
+    node.conditional_enforce_equal(&chosen, live)?;
+
+    // The chosen root is number j of the chosen list, which has at least that
+    // many, and the list belongs to the credential's issuer. All parts are
+    // zero for padding.
+    let mut rest = constant(0);
+    for i in 0..ROOT_BITS {
+        let bit = Bit::new_witness(cs.clone(), || Ok(slot.status_rest >> i & 1 == 1))?;
+        rest += Wire::from(bit) * Fr::from(1u64 << i);
+    }
+    let first = &ordinal - j;
+    let last = ordinal + rest;
+    (issuer + (first + last * Fr::from(RADIX)) * Fr::from(RADIX)).enforce_equal(&owner)?;
 
     // The last occupied subtree is filled with set bits after the end.
     // Finish the index block and all the column digest's zero padding.

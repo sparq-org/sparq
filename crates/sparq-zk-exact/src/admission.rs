@@ -553,10 +553,36 @@ impl Request {
     /// A single checked licence with one credential subject and one date on that subject.
     /// The issuer attests this association. Key possession can be delegated.
     pub fn subject_age(
-        mut self,
+        self,
         cutoff: &str,
         validity_time: i64,
         accepted: Vec<Digest>,
+    ) -> Result<Self> {
+        self.subject_checks(cutoff, validity_time, |checks| {
+            checks.status = Some(StatusPolicy {
+                accepted,
+                allow_missing: false,
+            });
+        })
+    }
+
+    /// The same checked licence with issuer-signed status lists.
+    pub fn subject_age_signed(
+        self,
+        cutoff: &str,
+        validity_time: i64,
+        lists: crate::SignedStatus,
+    ) -> Result<Self> {
+        self.subject_checks(cutoff, validity_time, |checks| {
+            checks.signed_status = Some(lists);
+        })
+    }
+
+    fn subject_checks(
+        mut self,
+        cutoff: &str,
+        validity_time: i64,
+        status: impl FnOnce(&mut Checks),
     ) -> Result<Self> {
         let literal = oxrdf::Literal::new_typed_literal(cutoff, oxrdf::vocab::xsd::DATE);
         columns::date_code(&literal).map_err(|_| Error::InvalidRequest)?;
@@ -565,10 +591,9 @@ impl Request {
         self.max_credentials = 1;
         self.max_results = 1;
         self.checks.validity_time = Some(validity_time);
-        self.checks.status = Some(StatusPolicy {
-            accepted,
-            allow_missing: false,
-        });
+        self.checks.status = None;
+        self.checks.signed_status = None;
+        status(&mut self.checks);
         if self.checks.pseudonym.is_none() {
             self.checks.holder_binding = Some(vec![]);
         }
