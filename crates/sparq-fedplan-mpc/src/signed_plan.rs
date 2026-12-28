@@ -263,8 +263,8 @@ pub struct QueryPlan {
 ///   for a pattern with the private input, or from a phase. The run reads that input from every
 ///   holder on the roster, so a holder without it has to leave the roster.
 /// - [`SeamError::RunRoutedDifferently`] if the plan does not route the operators as the run
-///   does, if a hidden operator does not read the private input of the run and nothing else, or
-///   if a disclosed operator reads it.
+///   does, if an operator names no operand, if a hidden operator does not read the private input
+///   of the run and nothing else, or if a disclosed operator reads it.
 /// - [`SeamError::OperandOutsideBgp`] if an operator names a predicate that the BGP cannot bind:
 ///   the policy of a source that holds it might not have been asked.
 pub fn plan_query(inputs: &PlanInputs<'_>) -> Result<QueryPlan, SeamError> {
@@ -309,12 +309,10 @@ pub fn plan_query(inputs: &PlanInputs<'_>) -> Result<QueryPlan, SeamError> {
         .take_while(|((planned, operator), run)| {
             let mut reads = operator.operands.iter().map(Operand::predicate);
             let reads_as_run = match planned.routing {
-                Routing::Hidden(_) => {
-                    !operator.operands.is_empty() && reads.all(|p| p == run_private_input)
-                }
+                Routing::Hidden(_) => reads.all(|p| p == run_private_input),
                 Routing::Disclosed => reads.all(|p| p != run_private_input),
             };
-            planned == run && reads_as_run
+            planned == run && reads_as_run && !operator.operands.is_empty()
         })
         .count();
     if same != planned.len().max(run_routing.len()) {
@@ -344,7 +342,9 @@ pub enum PlanParty<'a> {
     },
     /// The verifier.
     Verifier {
-        /// The most distinct predicates that the plan may disclose; `None` for any number.
+        /// The most distinct predicates that the plan may disclose; `None` for any number. The
+        /// count is over what the plan declares: nothing compares it with what a holder's
+        /// fragment discloses in the run.
         max_disclosed_operands: Option<usize>,
     },
 }

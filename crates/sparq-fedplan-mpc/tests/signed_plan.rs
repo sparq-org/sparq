@@ -573,7 +573,7 @@ fn a_plan_that_a_disclosure_policy_forbids_is_refused() {
 #[test]
 fn a_plan_that_does_not_describe_the_run_is_refused() {
     type Change = fn(&mut View);
-    let changes: [(Change, usize); 9] = [
+    let changes: [(Change, usize); 10] = [
         (|v| v.run_routing[1].routing = Routing::Disclosed, 1),
         (
             |v| v.run_routing[1].routing = Routing::Hidden(OperatorClass::Comparison),
@@ -600,6 +600,8 @@ fn a_plan_that_does_not_describe_the_run_is_refused() {
             2,
         ),
         (|v| v.operators[1].operands.clear(), 1),
+        // A plan cannot leave out what the join discloses.
+        (|v| v.operators[0].operands.clear(), 0),
         // The run does not disclose a salary, whatever the holders allow.
         (
             |v| {

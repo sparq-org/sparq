@@ -340,6 +340,9 @@ fn a_join_that_outgrows_the_budget_on_the_way_is_refused_before_any_step() {
     table.lanes.resize(ROWS, Vec::new());
     c.check_size(1, 1 + 2 * WIDE).unwrap();
     c.check_size(2 * ROWS, WIDE).unwrap();
+    // Without this check, the calls below would run a very long merge.
+    c.check_join_size(&table, &table, 1, 1 + 2 * WIDE)
+        .unwrap_err();
     let steps = c.steps().len();
     let refused = [
         c.join_on_unique_key(&table, &table, 1),
