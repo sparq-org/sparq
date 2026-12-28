@@ -498,6 +498,10 @@ pub(super) fn eval_bgp_dp(
         BgpOutput::General(_) => None,
     };
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
+    // A plain SELECT that exhausts the enumeration budget keeps the greedy plan.
+    if plain_select.is_some() && budget::keep_ordinary_plan() {
+        return None;
+    }
     let result = if let DpAccess::Indexed(cost) = access {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
@@ -1318,22 +1322,22 @@ fn large_shared_run(left: &Bindings, right: &Bindings, key: &Variable) -> bool {
 #[cfg(feature = "dp-planner")]
 fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
     budget::check(0)?;
+    let limited = budget::working_set_limited();
+    let _width = limited.then(|| {
+        let extra = other
+            .vars
+            .iter()
+            .filter(|v| driver.col(v).is_none())
+            .count();
+        budget::row_width(driver.vars.len() + extra)
+    });
     // Compact indexes can decline a requested scan order.
     let out = match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => {
             // Size a common key's matches before building them. Hash probing
             // checks the limit after each probe row in a large run.
-            if budget::working_set_limited() && large_shared_run(&driver, &other, key) {
-                let width = driver.vars.len()
-                    + other
-                        .vars
-                        .iter()
-                        .filter(|v| driver.col(v).is_none())
-                        .count();
-                let previous = budget::set_width(width);
-                let joined = hash_join_with_parallelism(&driver, &other, false);
-                budget::restore_width(previous);
-                joined
+            if limited && large_shared_run(&driver, &other, key) {
+                hash_join_with_parallelism(&driver, &other, false)
             } else {
                 merge_join_ref(&driver, &other, key)
             }
@@ -1473,4 +1477,4 @@ pub(super) fn pattern_components(
 
 #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
 #[path = "planning_limits_tests.rs"]
-mod limits_tests;
+pub(super) mod limits_tests;

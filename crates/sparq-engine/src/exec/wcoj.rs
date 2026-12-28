@@ -1603,7 +1603,7 @@ fn can_project_scans() -> bool {
 fn project_sibling_subjects(keys: &[Row], data: &[[Id; 3]]) -> Option<Vec<Row>> {
     let runs = bind_runs(keys, data, 1);
     let total = runs.last().map_or(0, |&(end, _)| end);
-    if budget::exhausted(0) {
+    if budget::check_with_width(total, 2).is_err() {
         return Some(Vec::new());
     }
     let rows = if total >= PAR_THRESHOLD {
@@ -2080,10 +2080,18 @@ fn project_unique_chain(
     if budget::exhausted(0) {
         return Some(Bindings::unsorted(vars, Vec::new()));
     }
-    if defer {
-        rows.reserve(selected.unwrap_or(data.len()));
+    let estimate = if defer {
+        selected.unwrap_or(data.len())
     } else {
-        rows.reserve(probe.est);
+        probe.est
+    };
+    {
+        let _width = budget::row_width(vars.len());
+        rows.reserve(budget::cap_alloc(estimate));
+    }
+    #[cfg(test)]
+    wcoj_tests::CHAIN_CAPACITY.set(rows.capacity());
+    if !defer {
         runs = restrict(&mut data, &table, &mut rows);
     }
     // bind_runs gives cumulative match counts and exclusive source ends.
@@ -2223,7 +2231,7 @@ fn project_subject_runs(postings: &[&Row], k: usize, mut data: &[[Id; 3]]) -> Op
             data = &data[len..];
         }
     }
-    if budget::exhausted(0) {
+    if budget::check_with_width(total, postings[0].len() + 2).is_err() {
         return Some(Vec::new());
     }
     let mut rows = Vec::new();
@@ -3282,6 +3290,56 @@ pub(super) mod indexed_probe_tests {
                         "query budget exceeded (cancelled)"
                     );
                 });
+            });
+        }
+    }
+
+    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+    #[test]
+    fn counted_projections_check_the_full_width_before_building_rows() {
+        fn check(n: usize, width: usize, project: impl Fn() -> (Vec<Row>, bool)) {
+            let (expected, built) = project();
+            assert!(built);
+            assert_eq!(expected.len(), n);
+            assert!(expected.iter().all(|row| row.len() == width));
+            planning::limits_tests::check_boundaries(
+                n,
+                n * width * size_of::<Id>(),
+                project,
+                |(rows, built), fits| {
+                    assert_eq!(built, fits);
+                    if fits {
+                        assert!(rows == expected);
+                    } else {
+                        assert!(rows.is_empty());
+                    }
+                },
+            );
+        }
+
+        for n in [3, PAR_THRESHOLD] {
+            let data: Vec<_> = (0..2 * n)
+                .map(|i| [1, 2 + (i / n) as Id, i as Id + 4])
+                .collect();
+            let keys = [Row::from_slice(&[2])];
+            check(n, 2, || {
+                wcoj_tests::SIBLING_ROWS.take();
+                let out = project_sibling_subjects(&keys, &data).unwrap();
+                (out, wcoj_tests::SIBLING_ROWS.take().is_some())
+            });
+        }
+
+        let data: Vec<_> = (1..=PROBE_BATCH as Id).map(|s| [s, 1, 2]).collect();
+        for width in [2, 3] {
+            let keys: Vec<_> = data
+                .iter()
+                .map(|row| Row::from_slice(&row[..width]))
+                .collect();
+            let postings: Vec<_> = keys.iter().collect();
+            check(data.len(), width + 2, || {
+                SUBJECT_RUNS.take();
+                let out = project_subject_runs(&postings, 0, &data).unwrap();
+                (out, SUBJECT_RUNS.take())
             });
         }
     }
@@ -4509,6 +4567,7 @@ pub(super) fn try_project_scans(
     }
     #[cfg(test)]
     wcoj_tests::MERGED_SCANS.set(wcoj_tests::MERGED_SCANS.get() + 1);
+    let _width = budget::working_set_limited().then(|| budget::row_width(vars.len()));
     let (mut l, mut r) = (lhs.rows.as_ref(), rhs.rows.as_ref());
     let mut rows = Vec::new();
     // Keep the neighbour-first search for merges with a unique key list.

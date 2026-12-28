@@ -628,14 +628,14 @@ pub(super) fn try_string_scan(
     let scan = store.scan(&pat);
     let n = scan.rows.len();
     let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
-    if budget::working_set_limited() && (!trial || budget::keep_ordinary_plan()) {
-        return Ok(None);
-    }
-    if trial
+    let strings = trial
         && string_sample(&scan.rows, |row| {
             graph.dict().plain_string_value(row[2]).is_some()
-        })
-    {
+        });
+    if budget::working_set_limited() && (!strings || budget::keep_ordinary_plan()) {
+        return Ok(None);
+    }
+    if strings {
         let rows = if desc {
             string_rows(
                 graph,

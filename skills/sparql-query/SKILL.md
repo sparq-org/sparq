@@ -1374,9 +1374,12 @@ SPARQL Update `USING` identity behavior.
   Other connected inputs use a merge or hash join.
 
   A deadline, cancellation flag or row or byte limit allows indexed joins.
-  The executor checks each completed intermediate at its own width, including
-  merged scan pairs. With a row or byte cap, an indexed bind sizes the matches
-  for each key against the remaining allowance before copying them. For two
+  With a row or byte cap, the executor checks known projection counts before
+  copying rows and limits speculative reservations for chain probes. Merge and
+  hash joins in the indexed plan and direct merges of scan pairs check growing
+  results at their output width. The executor also checks each completed
+  intermediate at its own width. An indexed bind sizes the matches for each
+  key against the remaining allowance before copying them. For two
   materialized inputs sorted on the same key, the indexed plan checks the
   matching runs first. A large candidate product switches the join to hash
   probing, which checks the limit for each probe row. Extra shared columns
@@ -1394,12 +1397,19 @@ SPARQL Update `USING` identity behavior.
   checks the budget before choosing a fallback and before projection.
   A worker that observes cancellation during parallel hash probing or
   JSON serialization reports it even if the flag is
-  later cleared. Evaluation-capacity checks,
-  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. There, merge and bind joins check row and byte limits at
+  later cleared.
+
+  Evaluation-capacity checks, tracing and modifiers such as `LIMIT` or
+  `OFFSET` exclude the plain root SELECT plan. A projection directly over
+  a connected conjunction of at least three patterns can still use a fast
+  projected join under a cap. It can select up to four variables. After
+  scan filters are pushed down, each remaining `FILTER` must use only
+  projected variables. A filter that needs another column or contains
+  `EXISTS` keeps the ordinary join. Projection expressions, `VALUES` and
+  modifiers between the projection and the join also keep the ordinary
+  join. On that path, merge and bind joins check row and byte limits at
   group boundaries. At each check a row or byte failure takes priority
-  over a concurrent interruption. Nested groups and tracing also keep their
-  existing plans. A declined optimization leaves the original generic DP
+  over a concurrent interruption. A declined optimization leaves the generic DP
   executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders

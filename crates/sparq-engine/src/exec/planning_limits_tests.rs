@@ -3,7 +3,10 @@ use super::*;
 use crate::dp::JoinTree::{Join, Leaf};
 use crate::{BudgetExceeded, EbvSemantics, QueryBudget, QueryFailure};
 
-fn first_attempt<T>(limits: &QueryBudget, run: impl Fn() -> T) -> (T, Option<QueryFailure>) {
+pub(in crate::exec) fn first_attempt<T>(
+    limits: &QueryBudget,
+    run: impl Fn() -> T,
+) -> (T, Option<QueryFailure>) {
     let mut observed = None;
     budget::with_query_budget(limits, EbvSemantics::Rec2013, true, || {
         if !budget::keep_ordinary_plan() {
@@ -74,6 +77,70 @@ fn common_object_checks_each_probe_and_preserves_extra_keys() {
 fn prepared_bgp(g: &Graph, body: &str) -> Vec<Prepared> {
     let patterns = wcoj_tests::bgp(&format!("PREFIX : <urn:> SELECT * {{ {body} }}"));
     prepare_bgp(g, &patterns).unwrap()
+}
+
+fn check_four_column_join(limit: usize, step: usize, join: impl Fn() -> Bindings) {
+    let expected = join();
+    assert_eq!(expected.vars.len(), 4);
+    assert!(expected.rows.len() > limit + step);
+    for rows in [limit, expected.rows.len()] {
+        let cap = QueryBudget {
+            max_bytes: Some(rows * 4 * size_of::<Id>()),
+            ..Default::default()
+        };
+        let (out, error) = first_attempt(&cap, || {
+            budget::set_width(2);
+            let out = join();
+            assert_eq!(budget::set_width(1), 2 * size_of::<Id>());
+            out
+        });
+        if rows == limit {
+            assert_eq!(error, Some(QueryFailure::Budget(BudgetExceeded::Bytes)));
+            assert!((limit + 1..=limit + step).contains(&out.rows.len()));
+            assert_eq!(out.rows, expected.rows[..out.rows.len()]);
+        } else {
+            assert_eq!(error, None);
+            assert_eq!(out.rows, expected.rows);
+        }
+    }
+}
+
+#[test]
+fn merge_and_hash_poll_at_join_width() {
+    for sorted in [true, false] {
+        // A single match per key makes each group or probe step one row.
+        let input = |names: &[&str]| {
+            let vars = names
+                .iter()
+                .map(|name| Variable::new(*name).unwrap())
+                .collect();
+            let rows = (1..=64)
+                .map(|k| Row::from_slice(&[k, 2, 3][..names.len()]))
+                .collect();
+            Bindings::new(vars, rows, sorted.then(|| Variable::new("k").unwrap()))
+        };
+        check_four_column_join(8, 1, || {
+            join_dp_inputs(input(&["k", "a"]), input(&["k", "b", "c"])).unwrap()
+        });
+    }
+}
+
+#[test]
+fn paired_scans_poll_at_join_width() {
+    use std::fmt::Write;
+    let mut ttl = String::from("@prefix : <urn:> .");
+    for i in 0..128 {
+        writeln!(ttl, ":k :wide {i} .").unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    if !g.store().has_perm(sparq_core::store::Perm::Pso) {
+        return;
+    }
+    let prepared = prepared_bgp(&g, "?k :wide ?v . ?k ?p ?o");
+    let tree = Join(Box::new(Leaf(0)), Box::new(Leaf(1)));
+    check_four_column_join(3200, 4096, || {
+        try_project_scans(&g, &prepared, &tree, &[], Some(true), None).unwrap()
+    });
 }
 
 #[test]
@@ -172,7 +239,12 @@ fn merged_leaves_charge_the_full_output_width() {
 }
 
 #[cfg(feature = "parallel")]
-fn check_boundaries<T>(rows: usize, bytes: usize, run: impl Fn() -> T, check: impl Fn(T, bool)) {
+pub(in crate::exec) fn check_boundaries<T>(
+    rows: usize,
+    bytes: usize,
+    run: impl Fn() -> T,
+    check: impl Fn(T, bool),
+) {
     for (mut limit, cause) in limits(rows, bytes) {
         let (out, error) = first_attempt(&limit, &run);
         assert_eq!(error, None);
@@ -189,7 +261,7 @@ fn check_boundaries<T>(rows: usize, bytes: usize, run: impl Fn() -> T, check: im
 #[test]
 fn large_projection_and_chain_charge_the_range_and_lookup() {
     use std::fmt::Write;
-    use wcoj_tests::{CHAIN_BUILD, PROBED_SCANS};
+    use wcoj_tests::{CHAIN_BUILD, CHAIN_CAPACITY, PROBED_SCANS};
     if !sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
         return;
     }
@@ -228,6 +300,7 @@ fn large_projection_and_chain_charge_the_range_and_lookup() {
     check_boundaries(3, slots * size_of::<Id>(), run, |out, fits| {
         if fits {
             assert_eq!(out.rows, expected.rows);
+            assert!((4..=slots / 3 + 1).contains(&CHAIN_CAPACITY.take()));
         }
     });
 }

@@ -104,7 +104,7 @@ fn select_bindings(
                 && (!budget::active() || !graph.store().has_overlay())
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
-                && !budget::keep_ordinary_plan()
+                && !budget::ordinary_plan_required()
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
@@ -409,6 +409,7 @@ pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)
+        && (!budget::working_set_limited() || pattern_components(patterns, |_| false).1 == 1)
 }
 
 #[cfg(feature = "dp-planner")]

@@ -818,6 +818,7 @@ std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_BUILD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static CHAIN_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1103,6 +1104,22 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {
                 assert_eq!(probes, scan, "{left} {edge} {predicate}");
+            }
+            if left == "?x :pick ?s" && edge == "edge" && predicate == "all" && prune {
+                // The deferred reserve includes a short prefix from the sibling.
+                let limit = crate::QueryBudget {
+                    max_rows: Some(2000),
+                    ..Default::default()
+                };
+                CHAIN_CAPACITY.take();
+                let (_, error) = planning::limits_tests::first_attempt(&limit, || {
+                    eval_join_tree(&graph, &prepared, &tree, &[], projection)
+                });
+                assert_eq!(
+                    error,
+                    Some(crate::QueryFailure::Budget(crate::BudgetExceeded::Rows))
+                );
+                assert!((2001..=2048).contains(&CHAIN_CAPACITY.take()));
             }
         } else {
             assert_eq!(probes, 0);

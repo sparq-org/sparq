@@ -805,7 +805,7 @@ pub(crate) fn literal_seed_plan<'a>(
         }
     }
     plan.ids.retain(|id| *id != NO_ID);
-    if budget::keep_ordinary_plan() {
+    if budget::ordinary_plan_required() {
         return Ok(None);
     }
     Ok(Some(plan))
@@ -840,6 +840,9 @@ pub(super) fn try_literal_seed(
         }
     }
 
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
     record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);

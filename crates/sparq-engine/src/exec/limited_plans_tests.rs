@@ -802,22 +802,54 @@ fn grouped_scan_charges_members_and_keeps_streaming_folds() {
 
 #[test]
 fn declined_plans_do_not_retry() {
+    use super::bind_join_run_grouping::RANGE_CHECKED;
+    let check = |g: &Graph, text: &str, rows, bytes| {
+        let q = prepare(text);
+        for limit in [capped(Cap::Rows, rows), capped(Cap::Bytes, bytes)] {
+            let expected = ordinary(g, &q, &limit);
+            assert!(expected.is_err(), "{text}");
+            assert_eq!(run(g, &q, &limit), expected, "{text}");
+            assert_eq!(RESTARTS.take(), 0, "{text}");
+        }
+    };
     let g = load(":a :p 1,2,3,4 ; :q 3,4,5,6 . :b :p 5 ; :q 7 .".to_owned());
+    RANGE_CHECKED.take();
     for (q, rows, bytes) in [
         ("SELECT * { ?a :p ?x . ?b :q ?y FILTER(?x < ?y) }", 6, 48),
         ("SELECT * { ?a :p ?x . ?b :q ?y }", 6, 48),
         ("SELECT * { ?a :p ?x FILTER(?x > 1) }", 2, 8),
         ("SELECT * { ?a :p ?x } ORDER BY ?x LIMIT 1", 2, 8),
         ("SELECT * { ?a :p ?x . ?b ?p ?y FILTER(?p = :q) }", 2, 8),
+        ("SELECT ?x ?y { ?s :p ?x . ?s :q ?y }", 6, 48),
+        ("SELECT * { ?a :p ?x . ?b :q ?y . ?c :p ?z }", 6, 48),
     ] {
-        let q = prepare(q);
-        for limit in [capped(Cap::Rows, rows), capped(Cap::Bytes, bytes)] {
-            let expected = ordinary(&g, &q, &limit);
-            assert!(expected.is_err(), "{q:?}");
-            assert_eq!(run(&g, &q, &limit), expected, "{q:?}");
-            assert_eq!(RESTARTS.take(), 0, "{q:?}");
-        }
+        check(&g, q, rows, bytes);
     }
+    assert!(!RANGE_CHECKED.take());
+
+    // The decimal rounds in the float tier, so the equality stays residual.
+    let mut ttl = String::new();
+    for i in 1..=9 {
+        writeln!(
+            ttl,
+            ":s :p '1.10000000{i}'^^<{}> .",
+            oxrdf::vocab::xsd::FLOAT.as_str()
+        )
+        .unwrap();
+    }
+    check(&load(ttl), "SELECT * { ?s :p ?v FILTER(?v = 1.1) }", 2, 8);
+
+    #[cfg(feature = "parallel")]
+    check(
+        &numbers(super::PAR_THRESHOLD, 0),
+        "SELECT * { ?s :p ?o } ORDER BY ?o LIMIT 1",
+        2,
+        8,
+    );
+
+    crate::with_dp_planner_budget(1, || {
+        check(&g, "SELECT * { ?s :p ?x ; :q ?y ; :p ?z }", 6, 48);
+    });
 }
 
 #[test]

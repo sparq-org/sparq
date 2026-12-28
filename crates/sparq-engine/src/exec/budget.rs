@@ -528,13 +528,26 @@ pub(super) fn fits(rows: usize, width_in_ids: usize) -> bool {
     })
 }
 
+/// Price this operator's rows until the guard leaves scope.
+#[must_use]
+pub(super) struct RowWidth(usize);
+
+impl Drop for RowWidth {
+    fn drop(&mut self) {
+        restore_width(self.0);
+    }
+}
+
+#[inline]
+pub(super) fn row_width(width_in_ids: usize) -> RowWidth {
+    RowWidth(set_width(width_in_ids))
+}
+
 /// Checks materialized rows at their own width and restores the caller's width.
 #[inline]
 pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), String> {
-    let previous = set_width(width_in_ids);
-    let result = check(rows);
-    restore_width(previous);
-    result
+    let _width = row_width(width_in_ids);
+    check(rows)
 }
 
 // Read before Guard restores the parent frame. Only actual emitters
@@ -874,9 +887,9 @@ pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::
         || crate::algebra_walk::all_pattern(pattern, &mut Repeatable)
 }
 
-/// Avoid opening index ranges to test a projection that cannot be used.
+/// Avoid opening index ranges for a plan that cannot be used.
 /// This read leaves the choice of plan to the executor.
-#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[cfg(any(feature = "dp-planner", feature = "value-join"))]
 pub(super) fn ordinary_plan_required() -> bool {
     ACTIVE.with(|a| {
         let limits = a.get();
@@ -1056,12 +1069,12 @@ mod nested_budget_tests {
             let mut plans = Vec::new();
             let result = with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
                 let ordinary = keep_ordinary_plan();
-                #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+                #[cfg(any(feature = "dp-planner", feature = "value-join"))]
                 assert_eq!(ordinary_plan_required(), ordinary);
                 plans.push(ordinary);
                 if commit {
                     commit_output();
-                    #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+                    #[cfg(any(feature = "dp-planner", feature = "value-join"))]
                     assert_eq!(ordinary_plan_required(), working_set_limited());
                     assert_eq!(keep_ordinary_plan(), working_set_limited());
                 }

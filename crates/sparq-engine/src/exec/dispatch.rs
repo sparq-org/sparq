@@ -3009,9 +3009,9 @@ fn eval_project_input(
 /// A residual filter must be evaluable using only projected variables.
 #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
 fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
-    if vars.len() > Row::new().inline_size()
+    if (budget::working_set_limited() && patterns.len() < 3)
+        || vars.len() > Row::new().inline_size()
         || !flat_dp_candidate(patterns)
-        || (budget::working_set_limited() && pattern_components(patterns, |_| false).1 != 1)
     {
         return false;
     }
