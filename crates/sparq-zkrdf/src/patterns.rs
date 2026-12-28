@@ -528,13 +528,13 @@ fn whole_bgp(mut left: Pattern, right: Pattern) -> (Pattern, Pattern) {
     let Pattern::Bgp { patterns } = right else {
         return (left, right);
     };
-    let mut parts = vec![patterns];
+    let mut parts = vec![&patterns];
     let mut rest = &left;
     while let Pattern::Join { left, right } = rest {
         let Pattern::Bgp { patterns } = &**right else {
             break;
         };
-        parts.push(patterns.clone());
+        parts.push(patterns);
         rest = left;
     }
     let mut seen = HashSet::new();
@@ -549,13 +549,91 @@ fn whole_bgp(mut left: Pattern, right: Pattern) -> (Pattern, Pattern) {
             .collect();
         labels.into_iter().any(|label| !seen.insert(label))
     });
-    if shared {
-        left = rest.clone();
-        parts.reverse();
-        parts = vec![parts.concat()];
+    if !shared {
+        return (left, Pattern::Bgp { patterns });
     }
-    let patterns = parts.swap_remove(0);
+    let patterns = parts.into_iter().rev().flatten().cloned().collect();
+    left = rest.clone();
     (left, Pattern::Bgp { patterns })
+}
+
+/// The deepest algebra that a plan can have. The parser limits brackets, but
+/// each BIND, VALUES, OPTIONAL, FILTER or operator of a flat list also adds a
+/// level, and the code that walks the algebra is recursive.
+const MAX_LEVELS: usize = 128;
+
+pub(crate) fn check_levels(pattern: &Pattern) -> Result<()> {
+    let mut patterns = vec![(pattern, 1)];
+    let mut exprs = vec![];
+    while let Some((pattern, level)) = patterns.pop() {
+        if level > MAX_LEVELS {
+            return Err(Error::Capacity);
+        }
+        match pattern {
+            Pattern::Join { left, right }
+            | Pattern::Union { left, right }
+            | Pattern::Minus { left, right } => {
+                patterns.extend([(&**left, level + 1), (&**right, level + 1)]);
+            }
+            Pattern::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                patterns.extend([(&**left, level + 1), (&**right, level + 1)]);
+                exprs.extend(expression.iter().map(|e| (e, level + 1)));
+            }
+            Pattern::Filter { expr, inner } => {
+                patterns.push((inner, level + 1));
+                exprs.push((expr, level + 1));
+            }
+            Pattern::Extend {
+                inner, expression, ..
+            } => {
+                patterns.push((inner, level + 1));
+                exprs.push((expression, level + 1));
+            }
+            Pattern::Graph { inner, .. }
+            | Pattern::OrderBy { inner, .. }
+            | Pattern::Project { inner, .. }
+            | Pattern::Distinct { inner }
+            | Pattern::Reduced { inner }
+            | Pattern::Slice { inner, .. }
+            | Pattern::Group { inner, .. }
+            | Pattern::Service { inner, .. } => patterns.push((inner, level + 1)),
+            _ => {}
+        }
+    }
+    while let Some((expr, level)) = exprs.pop() {
+        if level > MAX_LEVELS {
+            return Err(Error::Capacity);
+        }
+        match expr {
+            Expr::Or(a, b)
+            | Expr::And(a, b)
+            | Expr::Equal(a, b)
+            | Expr::SameTerm(a, b)
+            | Expr::Greater(a, b)
+            | Expr::GreaterOrEqual(a, b)
+            | Expr::Less(a, b)
+            | Expr::LessOrEqual(a, b)
+            | Expr::Add(a, b)
+            | Expr::Subtract(a, b)
+            | Expr::Multiply(a, b)
+            | Expr::Divide(a, b) => exprs.extend([(&**a, level + 1), (&**b, level + 1)]),
+            Expr::UnaryPlus(a) | Expr::UnaryMinus(a) | Expr::Not(a) => exprs.push((a, level + 1)),
+            Expr::If(a, b, c) => exprs.extend([a, b, c].map(|e| (&**e, level + 1))),
+            Expr::In(a, items) => {
+                exprs.push((a, level + 1));
+                exprs.extend(items.iter().map(|e| (e, level + 1)));
+            }
+            Expr::Coalesce(items) | Expr::FunctionCall(_, items) => {
+                exprs.extend(items.iter().map(|e| (e, level + 1)));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // Whether a pattern binds a variable in every solution. If triples do not

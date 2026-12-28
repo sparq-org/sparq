@@ -449,6 +449,8 @@ groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
 columns distinguishes all the tuples. Each such column must use one
 common credential or fully visible facts throughout the group.
 Exceeding the allowance returns `Capacity` at verification.
+A query whose algebra has more than 128 levels returns `Capacity` at admission.
+Each BIND, VALUES, OPTIONAL, FILTER or operator of a flat list adds a level.
 A failed holder self-check can instead yield `ResultNotProvable`.
 
 Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the

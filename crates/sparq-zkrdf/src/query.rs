@@ -2,7 +2,7 @@
 //! then apply FILTER and the requested projection. On the verifier
 //! side a hidden FILTER is a lookup in the verified range relation.
 use crate::filters::{filters, satisfies};
-use crate::patterns::Patterns;
+use crate::patterns::{check_levels, Patterns};
 use crate::range::Bounds;
 use crate::{Answer, Error, Fact, Profile, Result, Selection, View};
 use oxrdf::{BlankNode, Literal, Term, Variable};
@@ -185,6 +185,7 @@ impl Plan {
             } if !v1 && !template.is_empty() => (pattern, Some(template), false),
             _ => return Err(Error::UnsupportedQuery),
         };
+        check_levels(&pattern)?;
         // Check the legacy contract on the original algebra. Once the
         // modifiers or join structure have been removed it is too late.
         let mut legacy = BTreeMap::new();
