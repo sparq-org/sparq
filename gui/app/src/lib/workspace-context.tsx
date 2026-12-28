@@ -117,10 +117,9 @@ export interface WorkspaceContextValue {
    */
   setInference: (mode: WorkspaceInferenceMode) => Promise<void>;
   /**
-   * [FABLE-5] sq-ixc3.14 — the active workspace's persisted FEDERATION egress allowlist: the
-   * only SPARQL endpoints a SERVICE clause may dial when the desktop app evaluates the query
-   * natively. FAIL-CLOSED: empty means every SERVICE endpoint is refused. The federation
-   * bridge pushes this into the engine so the two stay in lockstep.
+   * [FABLE-5] sq-ixc3.14 — the active workspace's persisted FEDERATION egress allowlist of
+   * SPARQL endpoints, for SERVICE queries the desktop app evaluates natively. Empty by default.
+   * The federation bridge pushes this into the engine so the two stay in lockstep.
    */
   serviceAllowlist: string[];
   /**

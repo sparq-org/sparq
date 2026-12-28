@@ -647,7 +647,7 @@ function ResultBody({
 export const QUERY_TOOL_OVERRIDE: ToolOverride = {
   blurb:
     "Run SPARQL 1.1/1.2 over the live store — SELECT/ASK/CONSTRUCT/DESCRIBE/UPDATE, plus " +
-    "federated SERVICE on the desktop's native engine (allowlist-gated, fail-closed).",
+    "federated SERVICE on the desktop's native engine (with the workspace's allowlist).",
 };
 
 export function QueryWorkbench() {
@@ -840,8 +840,8 @@ export function QueryWorkbench() {
           {/* [OPUS-4.8] sq-tp1m — the per-workspace inference regime (queries run with the chosen
               RDFS / OWL 2 RL entailment applied by the engine). */}
           <InferenceControl className="ml-2" />
-          {/* [FABLE-5] sq-ixc3.14 — the per-workspace federation egress allowlist (fail-closed:
-              SERVICE may dial ONLY these endpoints, enforced by the native engine). */}
+          {/* [FABLE-5] sq-ixc3.14 — the per-workspace federation egress allowlist,
+              handed to the native engine with each SERVICE run. */}
           <FederationControl className="ml-1" />
           <div className="ml-auto flex items-center gap-1.5">
             <Button
@@ -878,7 +878,9 @@ export function QueryWorkbench() {
               variant="destructive"
               size="sm"
               onClick={onStop}
-              disabled={!running}
+              // Not `disabled`: the pressed button would drop the keyboard focus.
+              aria-disabled={!running}
+              className="aria-disabled:cursor-default aria-disabled:opacity-50"
               title="Stop the current run"
             >
               <Square className="size-3.5" />

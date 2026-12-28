@@ -112,7 +112,9 @@ export function GraphViewTool() {
             variant="destructive"
             size="sm"
             onClick={() => abortRef.current?.abort()}
-            disabled={!running}
+            // Not `disabled`: the pressed button would drop the keyboard focus.
+            aria-disabled={!running}
+            className="aria-disabled:cursor-default aria-disabled:opacity-50"
             title="Stop the current run"
           >
             <Square className="size-3.5" />

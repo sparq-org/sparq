@@ -65,11 +65,10 @@ pub fn run() {
             // sq-ixc3.14 — the ONE deliberate native QUERY command (the reviewed exception to
             // the removed pre-wired surface above): evaluate a SERVICE-bearing SELECT / ASK /
             // CONSTRUCT / DESCRIBE over a snapshot of the live workspace store, because the
-            // in-tab WASM engine cannot dial remote SPARQL endpoints. Every call installs the
-            // engine's STRICT fail-closed egress allowlist (the per-workspace federation
-            // setting); the capability is gated behind the non-default `federation` cargo
-            // feature and a lean build registers a stub that fails loudly with a rebuild hint
-            // (federation.rs). `cancel_service_query` only flags a run this process started.
+            // in-tab WASM engine cannot dial remote SPARQL endpoints. Every call sets the
+            // engine's egress policy from the per-workspace federation setting; the capability is
+            // gated behind the non-default `federation` cargo feature and a lean build registers a stub
+            // that fails loudly with a rebuild hint (federation.rs). `cancel_service_query` only flags a run this process started.
             federation::query_service,
             federation::cancel_service_query,
             // [FABLE-5] sq-ixc3.19 — the plan explorer's ONE native command (the second
