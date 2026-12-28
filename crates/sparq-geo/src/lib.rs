@@ -21,6 +21,7 @@
 )]
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
+mod crossings;
 pub mod geof;
 pub mod gml; // sq-zy0: GML-SF geometry parser (geo:gmlLiteral)
 pub mod index;

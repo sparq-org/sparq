@@ -93,6 +93,27 @@ jobs:
             exit 1
           fi
 
+      - name: Key-provider policies grant only what the server calls
+        run: |
+          set -euo pipefail
+          # `ForAllValues` alone also matches a request with no encryption context.
+          for policy in deploy/aws/crypt-kms-task-policy.json deploy/aws/crypt-kms-key-policy.json; do
+            jq -e '
+              [.Statement[] | select(.Effect == "Allow" and (.Action | index("kms:Decrypt")))]
+              | length == 1 and (.[0]
+                | .Action == ["kms:GenerateDataKey", "kms:Decrypt"]
+                and .Condition["ForAllValues:StringEquals"]["kms:EncryptionContextKeys"] == ["pod", "scheme"]
+                and .Condition.Null["kms:EncryptionContextKeys"] == "false")
+            ' "${policy}" >/dev/null || { echo "ERROR: ${policy} has unexpected grants." >&2; exit 1; }
+          done
+          # Key Vault Crypto Service Encryption User, not the broader Crypto User.
+          bicep=deploy/azure/crypt-key-vault-access.bicep
+          grep -q 'e147488a-f6f5-4113-8e2d-b22465e65bf6' "${bicep}"
+          if grep -q '12338af0-0e69-4776-bea7-57ae8d297424' "${bicep}"; then
+            echo "ERROR: ${bicep} must not assign the broader Crypto User role." >&2
+            exit 1
+          fi
+
       - name: Helm lint
         run: |
           set -euo pipefail

@@ -435,8 +435,8 @@ python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a mem
 cargo publish --workspace --dry-run --allow-dirty  # all 13 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
-cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
 cargo publish --allow-dirty -p sparq-hdt
@@ -502,7 +502,7 @@ docker run --rm -p 3030:3030 -v "$PWD/data:/data:ro" sparq-server --format turtl
 curl 'http://localhost:3030/sparql?query=SELECT%20*%20WHERE%20%7B%3Fs%20%3Fp%20%3Fo%7D%20LIMIT%201'
 ```
 
-Image: multi-stage (`rust:1.87-slim-bookworm` builder → distroless `cc-debian12:nonroot`
+Image: multi-stage (`rust:1.87-slim-bookworm` builder → distroless `cc-debian13:nonroot`
 runtime), `--locked` release build, binds `0.0.0.0:3030` (flags appended as CMD args
 override the entrypoint defaults — the server's arg parser is last-wins).
 

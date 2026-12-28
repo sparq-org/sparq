@@ -1,0 +1,76 @@
+{
+  "id": "origin-evaluator/several-operations",
+  "families": ["several operations in one request"],
+  "requirements": ["CRDT-UPD-BATCH-1"],
+  "why": "Each operation sees what those before it did, and the request is one envelope with their net effect. t is added and then deleted, so it does not appear. u, visible before, is deleted and added again, so its old dot goes and it has a fresh one. The counter reads 0, then 1, then 2.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :n :p 0 . :u :p 1 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/n> <http://e/p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d1}}"
+            },
+            {
+              "quad": "<http://e/u> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "base"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :t :p 1 } ; DELETE { :n :p ?i } INSERT { :n :p ?j } WHERE { :n :p ?i . :t :p 1 BIND(?i + 1 AS ?j) } ; DELETE { :n :p ?i } INSERT { :n :p ?j } WHERE { :n :p ?i BIND(?i + 1 AS ?j) } ; DELETE DATA { :t :p 1 . :u :p 1 } ; INSERT DATA { :u :p 1 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/n> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d3}}"
+            },
+            {
+              "quad": "<http://e/u> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d4}}"
+            }
+          ],
+          "removes": [
+            {
+              "quad": "<http://e/n> <http://e/p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d1}}"]
+            },
+            {
+              "quad": "<http://e/u> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d2}}"]
+            }
+          ]
+        },
+        "as": "change"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "change", "outcome": "applied"}},
+    {"receive": {"at": "B", "envelope": "base", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["A", "B"],
+        "store": {
+          "<http://e/n> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d3}}"
+          ],
+          "<http://e/u> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            "{{d4}}"
+          ]
+        }
+      }
+    }
+  ]
+}

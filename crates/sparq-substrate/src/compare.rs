@@ -86,8 +86,7 @@ pub enum LiteralKind {
     /// A numeric literal (or computed numeric) with a lenient `f64` view — orders by
     /// exact numeric value, `NaN` first (see [`compare_terms`]).
     Numeric = 0,
-    /// An `xsd:boolean` literal or computed boolean — `false < true`; ill-formed
-    /// boolean lexicals order lexically (consistently: `"false" < "true"`).
+    /// A well-formed `xsd:boolean` literal or computed boolean — `false < true`.
     Boolean = 1,
     /// A well-formed `xsd:dateTime` / `xsd:dateTimeStamp` — orders by timeline.
     DateTime = 2,
@@ -99,7 +98,7 @@ pub enum LiteralKind {
     /// cross-tag pairs by the same lexical value via the string fallback).
     Lang = 5,
     /// Everything else — other XSD datatypes, unknown datatypes, and ILL-FORMED
-    /// numeric/temporal lexicals (which must not sit in a value-ordered kind: mixing a
+    /// numeric/boolean/temporal lexicals (which must not sit in a value-ordered kind: mixing a
     /// value order with a lexical fallback inside one kind is exactly the
     /// intransitivity this rank exists to remove) — orders lexically.
     Other = 6,
@@ -129,10 +128,11 @@ pub trait CompareTerm: Sized {
     ///   0.0/1.0 classifies as [`Boolean`](LiteralKind::Boolean) (the numeric arm is
     ///   gated on the KIND, so booleans still order `false < true` via
     ///   [`strict_cmp`](Self::strict_cmp)).
-    /// - An ILL-FORMED numeric / temporal lexical must classify as
+    /// - An ILL-FORMED numeric / boolean / temporal lexical must classify as
     ///   [`Other`](LiteralKind::Other), not into its value-ordered kind: a kind that
     ///   mixes value-ordered pairs with lexical-fallback pairs is intransitive (the
-    ///   sq-wjl8i witnesses).
+    ///   sq-wjl8i witnesses). For booleans, `"1"` equals `"true"` by value while an
+    ///   ill-formed `"maybe"` is lexically between them.
     /// - Within each kind, the arms the algorithm applies ([`strict_cmp`](Self::strict_cmp)
     ///   where it decides, else the lexical [`value_str`](Self::value_str) fallback)
     ///   must agree wherever both decide a pair.

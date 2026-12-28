@@ -138,7 +138,7 @@ jobs:
       # third-party action to SHA-pin. Best-effort + guarded — absent paths no-op. See
       # scripts/ci-free-disk.sh.
       - name: Free runner disk before build + archive
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -338,7 +338,7 @@ jobs:
       # step below) and write per-test diagnostics, on a runner that starts with only
       # ~14 GB free. Same in-repo, SHA-pin-free, best-effort step as build-archive.
       - name: Free runner disk before download + test
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
@@ -449,7 +449,7 @@ jobs:
             echo "::warning::shard '${{ matrix.name }}' attempt $attempt failed (exit $rc) — reclaiming disk and retrying once (sq-c76x transient self-heal)."
             # Reclaim disk again in case the first attempt was a `No space left` race
             # that left partial extraction/diagnostics behind; the script is best-effort.
-            ./scripts/ci-free-disk.sh || true
+            ./scripts/ci-free-disk.sh --always || true
             attempt=$((attempt + 1))
           done
 
@@ -1259,7 +1259,7 @@ jobs:
         # job has the pinned fixtures and enforces every language-stage census.
         run: |
           set -euo pipefail
-          test -f crates/sparq-shacl/tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl/syntax/manifest.ttl
+          test -f crates/sparq-shacl/tests/shacl/data-shapes/shacl12-test-suite/tests/sparql-rl/syntax/manifest.ttl
           cargo test -p sparq-shacl --features sparql-rl --test w3c_sparql_rl_shacl12 -- --nocapture \
             | tee -a shacl-conformance.out
       - name: Enforce ratchet (pass counts must not regress)
@@ -2437,8 +2437,8 @@ jobs:
         # time optimized compile of sparq-reason-dl + the dl_suite harness is amortized
         # by the Swatinem release cache (the `Run inference suites` step above already
         # warms the release-fast profile via `cargo run --profile release-fast`). COVERAGE IS UNCHANGED:
-        # same test target, same `dl-direct` feature, same EXACT `==` pins (68 profile /
-        # 184 direct) asserted in-runner and re-grepped from source — only the codegen
+        # same test target, same `dl-direct` feature, same EXACT `==` pins asserted
+        # in-runner and re-grepped from source — only the codegen
         # optimization level changes, never the assertions or the fail-closed behavior.
         run: |
           set -uo pipefail
@@ -2588,7 +2588,7 @@ jobs:
       # load-aware test lane. Same in-repo, SHA-pin-free, best-effort step (absent paths
       # no-op). See scripts/ci-free-disk.sh.
       - name: Free runner disk before build + instrumented test
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: llvm-tools-preview
@@ -2747,7 +2747,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Free runner disk before instrumented build
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: llvm-tools-preview
@@ -2816,7 +2816,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Free runner disk before instrumented build
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: llvm-tools-preview
@@ -3007,7 +3007,7 @@ jobs:
       # the load-aware test lane). Same in-repo, SHA-pin-free, best-effort step (absent paths
       # no-op). See scripts/ci-free-disk.sh.
       - name: Free runner disk before build + instrumented test
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           components: llvm-tools-preview
@@ -3433,7 +3433,7 @@ jobs:
       - name: Free runner disk before mutation build
         # cargo-mutants builds the workspace many times (one rebuild per mutant); reclaim
         # space first like coverage-nightly. Best-effort, no-ops on absent paths.
-        run: ./scripts/ci-free-disk.sh
+        run: ./scripts/ci-free-disk.sh --always
       - name: Rust (preinstalled stable)
         # CI-economy (2026-07-18 directive): the ubuntu runner image
         # ships a rustup stable toolchain; the SHA-pinned action's `rustup
