@@ -104,6 +104,10 @@ impl Imported {
     pub(crate) fn commits_to(&self, other: &Self) -> bool {
         self.message == other.message && self.table().roots == other.table().roots
     }
+    /// Change the rows and keep the signature.
+    pub(crate) fn alter(&mut self, edit: impl FnOnce(&mut columns::table::Table)) {
+        edit(&mut self.opening.table);
+    }
     /// Sign tables that no regular credential has.
     pub(crate) fn forge(
         &self,

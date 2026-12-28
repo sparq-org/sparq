@@ -3,8 +3,8 @@ use crate::{
     tests::bags::{payments, req},
     HolderCache, Setup,
 };
+use std::sync::LazyLock;
 
-const LINKED: &str = "ASK { ?s :account ?a . ?t :account ?a . ?t :amount ?v FILTER(?v > 1300) }";
 const SUM: &str = "SELECT (SUM(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }";
 
 fn approve(q: &str, slots: u8) -> (Request, Approved) {
@@ -40,31 +40,52 @@ fn run(
     })
 }
 
-fn agree(q: &str, slots: u8, wallet: &[Imported]) -> Evidence {
-    let (r, key) = approve(q, slots);
-    let inputs = Inputs::default();
-    let all = |_: &Request| Some((0..wallet.len()).collect());
-    let single = key
-        .prove_many(&r, &r.domain, wallet, &inputs, all, |_, _| true)
-        .unwrap();
-    let session = key.joint(&r, &r.domain).unwrap();
+
+type Pieces = [Zeroizing<Vec<u8>>; 3];
+
+fn split(session: &Session<'_>, wallet: &[Imported]) -> (Vec<Digest>, Vec<Pieces>) {
     let digests: Vec<_> = wallet.iter().map(Imported::digest).collect();
-    let pieces: Vec<_> = wallet
+    let pieces = wallet
         .iter()
         .enumerate()
         .map(|(i, c)| session.contribute(&digests, i, c).unwrap())
         .collect();
-    let start = std::time::Instant::now();
-    let [a, b, c] = run(&session, &digests, &pieces, Local::trio()).map(Result::unwrap);
-    println!("{q}: {:?} {:?}", a.1, start.elapsed());
-    for (e, _) in [&a, &b, &c] {
-        assert_eq!(e.proof, a.0.proof);
+    (digests, pieces)
+}
+
+/// The joint evidence, after comparing it with that of one holder who has
+/// all credentials.
+fn agree((r, key): &(Request, Approved), wallet: &[Imported]) -> Evidence {
+    let all = |_: &Request| Some((0..wallet.len()).collect());
+    let single = key
+        .prove_many(r, &r.domain, wallet, &Inputs::default(), all, |_, _| true)
+        .unwrap();
+    let session = key.joint(r, &r.domain).unwrap();
+    let (digests, pieces) = split(&session, wallet);
+    let results = run(&session, &digests, &pieces, Local::trio()).map(Result::unwrap);
+    for (e, _) in &results {
+        assert_eq!(e.proof, results[0].0.proof);
         assert_eq!(e.answer, single.answer);
         assert_eq!(e.select, single.select);
+        // Each has its own blinder.
         assert_ne!(e.commitment, single.commitment);
-        key.verifier.verify(&r, e).unwrap();
+        assert_eq!(e.proof.len(), single.proof.len());
+        key.verifier.verify(r, e).unwrap();
+        let mut other = r.clone();
+        other.challenge[0] ^= 1;
+        assert!(key.verifier.verify(&other, e).is_err());
+        let mut wrong = e.clone();
+        wrong.answer ^= true;
+        assert!(key.verifier.verify(r, &wrong).is_err());
     }
-    a.0
+    let [(e, _), ..] = results;
+    e
+}
+
+fn cell(e: &Evidence) -> String {
+    let rows = &e.select.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    rows[0][0].as_ref().unwrap().to_string()
 }
 
 fn wallet(masks: &[u8]) -> Vec<Imported> {
@@ -74,12 +95,262 @@ fn wallet(masks: &[u8]) -> Vec<Imported> {
         .collect()
 }
 
+static SUMS: LazyLock<(Request, Approved)> = LazyLock::new(|| approve(SUM, 3));
+
 #[test]
-fn three_holders_get_the_sum_of_a_single_holder() {
-    let e = agree(SUM, 3, &wallet(&[1, 2, 4]));
-    assert_eq!(e.select.unwrap().rows[0][0].as_ref().unwrap().to_string(), "x");
+fn a_sum_over_three_holders() {
+    let first = agree(&SUMS, &wallet(&[1, 2, 4]));
+    assert_eq!(cell(&first), decimal("3810.5"));
+    // Two holders may leave the third slot empty.
+    let second = agree(&SUMS, &wallet(&[3, 4]));
+    assert_eq!(first.select, second.select);
+    assert_ne!(first.proof, second.proof);
 }
+
+#[test]
+fn a_threshold_on_the_total_of_four_holders() {
+    let q = "ASK { { SELECT (SUM(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } } } FILTER(?t > 5000) }";
+    let key = approve(q, 4);
+    assert!(agree(&key, &wallet(&[1, 2, 4, 2])).answer);
+    assert!(!agree(&key, &wallet(&[1, 2, 4])).answer);
+}
+
+/// A credential of issuer `i` with these triples in the payments vocabulary.
+fn statements(i: u8, triples: &str) -> Imported {
+    use crate::tests::{issuer, licence};
+    use sparq_merkle_suite::{columns, poseidon::keypair_from_seed};
+    let mut doc = licence(i, &[], false).document;
+    for line in triples.lines() {
+        let [s, p, o] = line.trim().splitn(3, ' ').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        doc += &format!("<urn:{s}> <urn:payments:{p}> {o} .\n");
+    }
+    let key = keypair_from_seed(&[i; 32]);
+    let c = columns::issue(&doc, &issuer(i).method, &key, [i; 32]).unwrap();
+    Imported::import(&c).unwrap()
+}
+fn decimal(v: &str) -> String {
+    format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#decimal>")
+}
+
 #[test]
 fn a_join_across_holders() {
-    assert!(agree(LINKED, 3, &wallet(&[1, 2, 4])).answer);
+    // The first holder knows the categories, the others know the amounts.
+    let groups = "s0 category <urn:payments:g0>
+        s1 category <urn:payments:g0>
+        s2 category <urn:payments:g1>";
+    let amounts = [("s0", "1250.0"), ("s2", "1310.5"), ("s1", "20.25")]
+        .map(|(s, v)| format!("{s} amount {}", decimal(v)));
+    let wallet = [
+        statements(1, groups),
+        statements(2, &amounts[..2].join("\n")),
+        statements(3, &amounts[2]),
+    ];
+    let key = approve(
+        "SELECT (SUM(?v) AS ?t) { ?s :category :g0 . ?s :amount ?v }",
+        3,
+    );
+    assert_eq!(cell(&agree(&key, &wallet)), decimal("1270.25"));
+}
+
+#[test]
+fn a_count_of_subjects_that_two_holders_share() {
+    let q = "SELECT (COUNT(DISTINCT ?s) AS ?n) { GRAPH ?g { ?s :amount ?v } }";
+    let key = approve(q, 2);
+    let e = agree(&key, &wallet(&[3, 6]));
+    assert_eq!(cell(&e), r#""3"^^<http://www.w3.org/2001/XMLSchema#integer>"#);
+}
+
+#[test]
+fn unsupported_requests_are_refused_before_any_contribution() {
+    // The approval of another query is enough to reach the refusals here.
+    let (r, key) = &*SUMS;
+    assert_eq!(
+        key.joint(r, "https://other.example").err(),
+        Some(Error::Refused)
+    );
+    let mut other = r.clone();
+    other.input_commitment = Some(encode(&ark_ed_on_bn254::EdwardsAffine::generator()).try_into().unwrap());
+    assert_eq!(key.joint(&other, &r.domain).err(), Some(Error::UnsupportedChecks));
+    for (q, slots) in [
+        // Which row is live, or a term that only its holder knows.
+        ("SELECT ?v { ?s :amount ?v }", 2),
+        // The quotient is a choice of the prover.
+        ("SELECT (AVG(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }", 2),
+        (SUM, 1),
+    ] {
+        let (r, key) = approve(q, slots);
+        assert_eq!(
+            key.joint(&r, &r.domain).err(),
+            Some(Error::UnsupportedQuery),
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let all = wallet(&[1, 2, 4]);
+    let digests: Vec<_> = all.iter().map(Imported::digest).collect();
+    let err = |d: &[Digest], i, c| session.contribute(d, i, c).err();
+    assert_eq!(err(&digests, 1, &all[0]), Some(Error::Commitment));
+    assert_eq!(err(&digests, 3, &all[0]), Some(Error::Commitment));
+    let twice = [digests[0], digests[0]];
+    assert_eq!(err(&twice, 0, &all[0]), Some(Error::Credential));
+    assert_eq!(err(&[], 0, &all[0]), Some(Error::Capacity));
+    assert_eq!(err(&[[255; 32]], 0, &all[0]), Some(Error::Encoding));
+    // Signed by a key that the request does not accept.
+    let stranger = Imported::import(&payments(9, 1)).unwrap();
+    assert_eq!(
+        err(&[stranger.digest()], 0, &stranger),
+        Some(Error::Issuer)
+    );
+    // Rows changed after signing.
+    let mut changed = all[0].clone();
+    changed.alter(|t| {
+        for page in &mut t.pages {
+            if let Some(cell) = page.iter_mut().flatten().find(|c| **c != Fr::ZERO) {
+                *cell += Fr::ONE;
+            }
+        }
+    });
+    assert_eq!(
+        err(&digests, 0, &changed),
+        Some(Error::Credential)
+    );
+}
+
+/// A link that counts messages and may change one of them.
+struct Tap {
+    inner: Local,
+    sent: Vec<usize>,
+    change: Option<usize>,
+}
+impl Tap {
+    fn trio(change: Option<(usize, usize)>) -> [Self; 3] {
+        let mut id = 0;
+        Local::trio().map(|inner| {
+            id += 1;
+            Self {
+                inner,
+                sent: vec![],
+                change: change.filter(|c| c.0 == id - 1).map(|c| c.1),
+            }
+        })
+    }
+}
+impl Link for Tap {
+    fn send(&mut self, to: usize, mut message: Vec<u8>) -> Result<()> {
+        if self.change == Some(self.sent.len()) {
+            let middle = message.len() / 64 * 32;
+            message[middle] ^= 1;
+        }
+        self.sent.push(message.len());
+        self.inner.send(to, message)
+    }
+    fn receive(&mut self, from: usize) -> Result<Vec<u8>> {
+        self.inner.receive(from)
+    }
+}
+impl Link for &mut Tap {
+    fn send(&mut self, to: usize, message: Vec<u8>) -> Result<()> {
+        (**self).send(to, message)
+    }
+    fn receive(&mut self, from: usize) -> Result<Vec<u8>> {
+        (**self).receive(from)
+    }
+}
+
+#[test]
+fn a_wrong_contribution_stops_before_anything_is_open() {
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let (digests, pieces) = split(&session, &wallet(&[1, 2, 4]));
+    let mut good = Tap::trio(None);
+    for r in run(&session, &digests, &pieces, good.each_mut()) {
+        r.unwrap();
+    }
+    let wires = session.contributed(1).count();
+    for at in [0, 1, wires / 3, wires / 2, wires - 1] {
+        let mut bad = pieces.clone();
+        // Component 2 follows the tag and the seed for party 1, and the tag
+        // for party 2. Add one to the same wire in both copies.
+        for (party, start) in [(1, 64), (2, 32)] {
+            let bytes = &mut bad[1][party][start + 32 * at..][..32];
+            let v: Fr = decode(bytes).unwrap();
+            bytes.copy_from_slice(&encode(&(v + Fr::ONE)));
+        }
+        let mut taps = Tap::trio(None);
+        for r in run(&session, &digests, &bad, taps.each_mut()) {
+            assert_eq!(r.err(), Some(Error::Proof), "{at}");
+        }
+        for (bad, good) in taps.iter().zip(&good) {
+            // The check of the first constraints was the last exchange. The
+            // answer, its value, the second check and the proof follow it.
+            let rest = &good.sent[bad.sent.len()..];
+            assert!(good.sent.starts_with(&bad.sent));
+            assert_eq!(rest[..2], [32, 64], "answer, then kind and value");
+        }
+    }
+    // Pieces for another party, slot, order or request.
+    let mut swapped = pieces.clone();
+    swapped[0].swap(0, 1);
+    let order = [digests[1], digests[0], digests[2]];
+    let mut later = r.clone();
+    later.challenge[0] ^= 1;
+    let other = key.joint(&later, &r.domain).unwrap();
+    for results in [
+        run(&session, &digests, &swapped, Local::trio()),
+        run(&session, &order, &pieces, Local::trio()),
+        run(&other, &digests, &pieces, Local::trio()),
+        run(&session, &digests, &pieces[..2], Local::trio()),
+    ] {
+        assert!(results.iter().all(Result::is_err));
+    }
+}
+
+#[test]
+fn one_credential_does_not_count_twice() {
+    // The same graph under two salts gives two digests.
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let c = &wallet(&[1])[0];
+    let key = sparq_merkle_suite::poseidon::keypair_from_seed(&[1; 32]);
+    let again = c.forge(&key, [77; 32], |_| {});
+    assert_ne!(c.digest(), again.digest());
+    let (digests, pieces) = split(&session, &[c.clone(), again]);
+    for r in run(&session, &digests, &pieces, Local::trio()) {
+        assert_eq!(r.err(), Some(Error::Proof));
+    }
+}
+
+#[test]
+fn a_party_that_sends_wrong_messages_gets_no_false_evidence() {
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let all = wallet(&[1, 2, 4]);
+    let (digests, pieces) = split(&session, &all);
+    let mut good = Tap::trio(None);
+    let [(honest, _), ..] =
+        run(&session, &digests, &pieces, good.each_mut()).map(Result::unwrap);
+    let mut stopped = 0;
+    let total: usize = good.iter().map(|t| t.sent.len()).sum();
+    println!("{total} messages");
+    for (id, tap) in good.iter().enumerate() {
+        for at in (4 * id..tap.sent.len()).step_by(12) {
+            for result in run(&session, &digests, &pieces, Tap::trio(Some((id, at)))) {
+                match result {
+                    Err(_) => stopped += 1,
+                    Ok((e, _)) => {
+                        key.verifier.verify(r, &e).unwrap();
+                        assert_eq!(e.select, honest.select);
+                    }
+                }
+            }
+        }
+    }
+    assert!(stopped > 0);
 }

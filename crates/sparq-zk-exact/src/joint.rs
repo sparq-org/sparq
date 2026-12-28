@@ -248,13 +248,11 @@ impl Session<'_> {
             )?;
             slot.authorization = statement.keys[slot.index];
         }
-        let mut agreed = messages.to_vec();
-        agreed.resize(slots.len(), Fr::ZERO);
         let relation = Relation {
             statement: statement.clone(),
             slots,
             blinder,
-            agreed: Some(agreed),
+            agreed: Some(messages.to_vec()),
         };
         let (native, parts) = relation.assign_parts()?;
         let mut z = Zeroizing::new(vec![Fr::ZERO; t.variables]);

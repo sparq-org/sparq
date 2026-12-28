@@ -453,9 +453,9 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(subject_date);
             signed.extend(roots);
             let mut message = sponge(&signed)?;
-            if let (Some(agreed), Wire::Var(own)) = (&self.agreed, &message) {
-                let value = agreed.get(prior.len()).copied();
-                message = Wire::Var(AllocatedFp::new(value, own.variable, own.cs.clone()));
+            let agreed = self.agreed.as_ref().and_then(|a| a.get(prior.len()));
+            if let (Some(&value), Wire::Var(own)) = (agreed, &message) {
+                message = Wire::Var(AllocatedFp::new(Some(value), own.variable, own.cs.clone()));
             }
             if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
