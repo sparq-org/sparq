@@ -223,7 +223,7 @@ az keyvault role assignment create --hsm-name <HSM> --scope /keys/blob-kek \
 
 **Rotation.** A new key version in the vault applies to new data keys at once. Existing records
 keep the version that wrapped them, which must stay enabled until POST `/admin/crypt/rewrap`
-answers 204, or the server log says `key rewrap complete` if the request times out first: that
+answers 204, or, if it times out first, the server log says `key rewrap complete` for it: that
 wraps each data key again under the current version. Give the server the
 versionless key URL, or the pinned version keeps being used.
 

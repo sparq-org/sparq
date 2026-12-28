@@ -139,7 +139,7 @@ maintenance requests return 409 while one job is in progress.
 | POST path | Effect |
 | --- | --- |
 | `/admin/crypt/rotate-dek?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 204 means subsequent seals use a new DEK. Old bodies stay readable. Repeating rotation creates another key. |
-| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. If the request ends first, by the request timeout or a closed connection, the work goes on: see step 2 below. |
+| `/admin/crypt/rewrap` | A 204 means every current and retired DEK is wrapped under the active KEK. No resource blob is read or rewritten by the key operation. A 500 means it stopped at a record it could not move: the log names the cause, that record is unchanged, and a repeat continues. A shutdown also answers 500. If the request ends first, by the request timeout or a closed connection, the work goes on: see step 2 below. |
 | `/admin/crypt/reencrypt?pod=https%3A%2F%2Fpods.example%2Falice%2F` | A 202 accepts a background pass. The server log says when it starts and whether it ended complete or incomplete. |
 
 Supply exactly one `pod` field for the two per-pod operations. Use the first
@@ -164,7 +164,7 @@ Whether a KEK change needs a rewrap depends on the provider:
 | --- | --- |
 | `local`: a new KEK file | The procedure below. |
 | `aws-kms`: automatic or on-demand rotation of the key | Nothing. The key and its earlier material stay, and KMS picks the right one. A rewrap only checks the records. |
-| `azure-kv`: a new version of the key | POST the rewrap, with no setting changed. Each record moves to the version the vault uses now. Keep older versions enabled until the 204. |
+| `azure-kv`: a new version of the key | POST the rewrap, with no setting changed. Each record moves to the version the vault uses now. Keep older versions enabled until it has succeeded, as in step 2 below. |
 | `aws-kms`, `azure-kv`: another key | The procedure below. It needs extra grants: see `deploy/aws/README.md` and `deploy/azure/README.md`. |
 
 1. Back up both local KEKs separately from the data. Set the provider's key setting to the
@@ -178,10 +178,12 @@ Whether a KEK change needs a rewrap depends on the provider:
    replacement. Work scales with the number of stored DEKs, including
    retired keys, with one or more service calls for each under a cloud provider. With
    many keys that can take longer than `SOLID_SERVER_REQUEST_TIMEOUT_SECS`, which answers
-   504 but does not stop the work. The server log then has the result: `key rewrap
-   complete` stands for the 204, and after `key rewrap incomplete` repeat the request. A
-   repeat answers 409 while the work goes on. Shutdown ends it before the next key.
-3. After 204 or `key rewrap complete`, unset the previous key and restart. Retain the necessary KEKs
+   504 but does not stop the work. The server log then has the result. After the `key
+   rewrap started` line of your own request, `key rewrap complete` stands for the 204, and
+   after `key rewrap incomplete`, or when the process stopped with neither line, repeat the
+   request. An earlier line says nothing about this change. A 409 means that other key
+   maintenance is running and yours has not started: repeat the request when it has ended.
+3. Once the rewrap has succeeded, unset the previous key and restart. Retain the necessary KEKs
    for each backup and each retained [online snapshot](native-storage.md#online-snapshots).
    A rewrap changes only the live index. A snapshot taken before it keeps the old
    wraps, so restoring that snapshot needs the previous KEK, and one taken midway

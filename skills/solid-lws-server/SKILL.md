@@ -595,7 +595,7 @@ with [no stored data](references/blob-encryption.md#rotation-and-recovery). Nati
 index and each pass retry pending reclaims even with history off. Startup limits
 the time it spends on them.
 To move to another KEK, restart with the new key and the provider's previous-key
-setting, POST `/admin/crypt/rewrap`, then remove the previous setting after a 204.
+setting, POST `/admin/crypt/rewrap`, then remove the previous setting once it has succeeded.
 KMS key rotation needs none of this. A new Azure key version needs only the POST.
 Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
 for retry behavior, holds and the Rust maintenance API.

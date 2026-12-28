@@ -223,8 +223,8 @@ they need no configuration change and no rewrap. To move to a different key in t
 2. Set `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` to the value that
    `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` had, spelled the same, set the latter to the new key ARN,
    and restart.
-3. POST `/admin/crypt/rewrap` and wait for a 204, or for `key rewrap complete` in the server
-   log if the request times out first. Then unset the previous key, restart, and
+3. POST `/admin/crypt/rewrap` and wait for a 204, or, if it times out first, for its
+   `key rewrap complete` line in the server log. Then unset the previous key, restart, and
    take the extra grants away. Keep the previous key enabled for as long as a backup or online
    snapshot from before the rewrap may be restored.
 
