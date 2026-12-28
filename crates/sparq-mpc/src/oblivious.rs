@@ -107,10 +107,12 @@
 //! ## Communication / round complexity (MODELLED — the crate is an in-process
 //! ## simulation; these are counted, NOT measured)
 //!
-//! [`ShuffleCost`] / [`SortCost`] report the cost a REAL deployment would pay, per
-//! the design record §5.2 metric triple (rounds, bytes/party, switch/compare
-//! count). The simulation runs in one process so wall-clock here is NOT an MPC
-//! latency; only these counts are load-bearing:
+//! [`ShuffleCost`] / [`SortCost`] model the switches (or comparators) of the
+//! DEPLOYED network, per the design record §5.2 metric triple (rounds, bytes/party,
+//! switch/compare count). They leave out the input sharings, the degree reduction of
+//! each switch multiplication, the multiplications inside each sort comparison, and
+//! agreeing on the secret control bits. The simulation runs in one process so
+//! wall-clock here is NOT an MPC latency; only these counts are load-bearing:
 //!
 //! - **Shuffle (Waksman/Beneš, `n` items):** `O(n log n)` conditional swaps;
 //!   network **depth** `2·⌈log₂ n⌉ − 1` layers → that many communication rounds
@@ -483,12 +485,12 @@ struct WaksmanLevel {
 ///
 /// - **Input switch `k`** (`k < half`) carries inputs `2k` (low) and `2k+1`
 ///   (high). Its two outputs are TOP slot `k` and BOTTOM slot `k`. When it PASSES,
-///   low→TOP[k], high→BOTTOM[k]; when it SWAPS, low→BOTTOM[k], high→TOP[k].
+///   low→`TOP[k]`, high→`BOTTOM[k]`; when it SWAPS, low→`BOTTOM[k]`, high→`TOP[k]`.
 /// - **Odd trailing input** `m-1` (only when `odd`) has no switch: it is TOP slot
 ///   `half` (= TOP slot `top_len-1`).
 /// - **Output switch `k`** (`0 <= k < half`) serves outputs `2k` (low) and `2k+1`
-///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, TOP[k]→low,
-///   BOTTOM[k]→high; when it SWAPS, the reverse.
+///   (high), fed by TOP slot `k` and BOTTOM slot `k`. When it PASSES, `TOP[k]`→low,
+///   `BOTTOM[k]`→high; when it SWAPS, the reverse.
 /// - **Odd trailing output** `m-1` (only when `odd`) is fed by TOP slot `half`.
 ///
 /// ## Algorithm (alternating-path / "looping")
@@ -689,7 +691,8 @@ fn solve_waksman_level(
 
 /// MODELLED communication / round cost of one [`shuffle`] over `n` items, for a
 /// REAL deployment (the in-process simulation does not pay it). Counted, never
-/// measured — see the module cost note. No hard-coded numbers: derived from `n`.
+/// measured — see the module cost note, which also lists what it leaves out. No
+/// hard-coded numbers: derived from `n`.
 ///
 /// This is also what [`crate::randomness::DistributedRandomness::oblivious_shuffle`]
 /// reports, and a source that shuffles by some other construction fills it in
@@ -1169,7 +1172,8 @@ fn uniform_below(dealer: &mut ShamirDealer, bound: u64) -> Result<u64, MpcError>
 // =====================================================================
 
 /// MODELLED cost of one [`sort_by`] over `n` items (Batcher odd-even mergesort).
-/// Counted, not measured. No hard-coded numbers: derived from `n`.
+/// Counted, not measured — see the module cost note, which also lists what it leaves
+/// out. No hard-coded numbers: derived from `n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortCost {
     /// Items sorted.
