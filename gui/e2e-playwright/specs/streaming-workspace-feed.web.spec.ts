@@ -168,7 +168,7 @@ test.describe("streaming-tool workspace feed", () => {
     await closeStreamingTab(page);
     await chip.getByRole("button", { name: "Stop the workspace stream" }).click();
     await expect(chip).toHaveCount(0);
-    await expect(page.getByRole("contentinfo", { name: "Status bar" })).toBeFocused();
+    await expect(page.getByRole("region", { name: "Status bar" })).toBeFocused();
     // Stopped for good: the next visit starts from a fresh query.
     await page.locator('[data-tool="streaming"]').click();
     await expect(page.locator("[data-rsp-feed-toggle]")).toHaveAttribute("aria-pressed", "false");

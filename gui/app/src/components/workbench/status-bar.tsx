@@ -78,6 +78,7 @@ export function StatusBar() {
     // Focusable by script: the stream chip hands its focus over when it goes. Items that may get
     // long shrink, so that the figures at the right edge stay in view.
     <footer
+      role="region"
       tabIndex={-1}
       aria-label="Status bar"
       className="sq-statusbar flex h-7 shrink-0 items-center gap-4 whitespace-nowrap border-t px-3 font-mono text-[11px] text-muted-foreground"
