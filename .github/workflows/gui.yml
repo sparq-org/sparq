@@ -43,24 +43,13 @@
 name: gui
 
 on:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
     # The `site build + typecheck` job here consumes `site/` (its static export +
     # the bundle-wasm-esm script) and `js/` (the @sparq-org/sparq source it bundles), and resolves
     # workspace deps from the root lockfile — so changes to ANY of those can break it. They were
     # previously omitted, so a `site/`+lockfile regression (an unresolved `fzstd` in the ESM
-    # bundle) slipped onto `main` undetected and only surfaced on a PR whose `gate` re-scans the
-    # merge ref. List every input the jobs read.
-    paths:
-      - "gui/**"
-      - "packages/sparq-client/**"
-      - "site/**"
-      - "js/**"
-      - "package-lock.json"
-      - ".github/workflows/gui.yml"
-  push:
-    branches: [main]
+    # bundle) slipped onto `main` undetected. List every input the jobs read.
     paths:
       - "gui/**"
       - "packages/sparq-client/**"
@@ -86,13 +75,11 @@ permissions:
 # One in-flight run per PR/branch; cancel a superseded run (the per-platform Tauri build is
 # expensive — the design calls out cancel-in-progress for exactly this reason).
 concurrency:
-  group: gui-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: gui-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   site-with-shared-client:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: site build + typecheck (consuming @sparq/client)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -196,8 +183,6 @@ jobs:
   # #3773 — the three grep gates run first. They need no toolchain or install, and they must stay
   # out of the advisory `tauri-e2e` job, where they could not fail anything.
   gui-app:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "operational GUI frontend (build, lint, typecheck, mocked-IPC e2e)"
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -340,8 +325,6 @@ jobs:
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI build + clippy (${{ matrix.label }}, advisory)"
     runs-on: ${{ matrix.os }}
     continue-on-error: true
@@ -350,13 +333,15 @@ jobs:
       # Do not let one platform's failure cancel the others — each row is independent
       # diagnostic signal while the leg is advisory.
       fail-fast: false
-      # A pull request builds the x64 Linux row only; the macOS, Windows and arm64 rows run on
-      # the push to main (and on dispatch). They are advisory, so a PR never waited on them, and
-      # they were most of this workflow's runner time.
+      # Every row runs on the push to main and on dispatch. This lane no longer runs on pull
+      # requests at all, so the former PR-only x64-Linux subset is gone with the trigger.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request'
-          && '[{"os":"ubuntu-latest","label":"x64-linux"}]'
-          || '[{"os":"macos-14","label":"arm64-darwin"},{"os":"macos-15-intel","label":"x64-darwin"},{"os":"ubuntu-latest","label":"x64-linux"},{"os":"ubuntu-24.04-arm","label":"arm64-linux"},{"os":"windows-latest","label":"win-x64"}]') }}
+        include:
+          - { os: macos-14, label: arm64-darwin }
+          - { os: macos-15-intel, label: x64-darwin }
+          - { os: ubuntu-latest, label: x64-linux }
+          - { os: ubuntu-24.04-arm, label: arm64-linux }
+          - { os: windows-latest, label: win-x64 }
     defaults:
       run:
         working-directory: gui/src-tauri
@@ -496,8 +481,6 @@ jobs:
   # DELETING the registry entry. #3773: only the environment-coupled webview work is
   # legitimately advisory here — the two hermetic guards were hoisted out.
   tauri-e2e:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI tauri-driver e2e (Linux, advisory)"
     runs-on: ubuntu-latest
     continue-on-error: true

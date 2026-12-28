@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Keep one open issue per scheduled workflow that has failed on main.
+"""Keep one open issue per workflow that has failed on main.
 
-Run by .github/workflows/nightly-alerts.yml after each scheduled run completes.
+Run by .github/workflows/nightly-alerts.yml after a SCHEDULED run or a PUSH-to-main run of a
+watched workflow completes. One issue per workflow, whichever of the two events failed: the
+record is keyed by the workflow's file name, and a later run of either event closes the
+episode. A run that was replaced while it waited concludes `cancelled` with no failed job
+and records nothing (see handle's "superseded or stopped" branch).
 
 The description is status only and is rewritten each time: the jobs that failed and have not
 passed since, with the latest error text. A job leaves that list only by passing; one that
@@ -15,8 +19,9 @@ was skipped stays, marked as not run since. Comments are for news:
     as that job here: which shard draws the failing test changes from night to night. A job
     that passes and fails again while others stay red is silent by design.
 
-Runs can finish out of order (the weekly sweep outlasts the next nightly runs). A job that a
-newer completed run also ran is judged by that run, not by this one.
+Runs can finish out of order (the weekly sweep outlasts the next nightly runs, and a push run
+outlasts the push that replaced it). A job that a newer completed run of EITHER event also ran
+is judged by that run, not by this one.
 
 GitHub reports a job timeout as `cancelled`, so the job's annotations tell a timeout from a
 run that was superseded or stopped by a person, which is not a failure.
@@ -36,6 +41,8 @@ from lib.bot_issues import BOT, api, api_pages, fence, open_bot_issues
 
 # Lanes that try new inputs every night.
 MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.yml"}
+# The events .github/workflows/nightly-alerts.yml starts this script for.
+WATCHED_EVENTS = ("schedule", "push")
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
@@ -95,10 +102,16 @@ def read_run(run: dict) -> tuple[dict, dict]:
 
 
 def newer_runs(run: dict) -> list[dict]:
-    """Completed scheduled runs of the same workflow that started after this one."""
-    runs = api_pages(f"actions/workflows/{run['workflow_id']}/runs?event=schedule&branch=main"
+    """Completed runs of the same workflow on main that started after this one.
+
+    Both watched events count: a lane that runs nightly AND on every merge keeps one issue,
+    so a passing push run must be able to clear a job a nightly run left red, and the other
+    way round. The REST filter takes one event at a time, so the filtering is done here.
+    """
+    runs = api_pages(f"actions/workflows/{run['workflow_id']}/runs?branch=main"
                      f"&status=completed&created=%3E%3D{run['created_at']}", "workflow_runs")
-    return sorted((r for r in runs if r["id"] > run["id"] and r["conclusion"] in VERDICTS),
+    return sorted((r for r in runs if r["id"] > run["id"] and r["conclusion"] in VERDICTS
+                   and r["event"] in WATCHED_EVENTS),
                   key=lambda r: r["id"])
 
 
@@ -126,22 +139,23 @@ def open_jobs(jobs: dict) -> dict:
 def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) -> str:
     failing = open_jobs(state["jobs"])
     if failing and latest["conclusion"] == "success":
-        status = (f"The latest scheduled run of `{lane}` on `main` passed, but without every "
+        status = (f"The latest run of `{lane}` on `main` passed, but without every "
                   f"job that had failed.")
     elif failing:
-        status = f"The scheduled run of `{lane}` on `main` is failing."
+        status = f"`{lane}` is failing on `main`."
     elif lane in MOVING:
         status = f"`{lane}`: a later window passed" + (
             "; the findings below still need a replay." if findings else ".")
     else:
-        status = f"The scheduled run of `{lane}` on `main` passes again."
+        status = f"The run of `{lane}` on `main` passes again."
     # `>` is escaped so that no job name can end the HTML comment early.
     packed = json.dumps(state, ensure_ascii=False).replace(">", "\\u003e")
     lines = [
         "> 🤖 Kept current by `.github/workflows/nightly-alerts.yml`, which overwrites this "
         "description. Close the issue when the lane is healthy and its findings are settled.",
         f"<!-- nightly-alert {packed} -->", "", status, "",
-        f"- **Latest run:** {link(latest)}, `{latest['conclusion']}`, commit {latest['head_sha']}",
+        f"- **Latest run:** {link(latest)}, `{latest['conclusion']}`, on `{latest['event']}`, "
+        f"commit {latest['head_sha']}",
         f"- **Failing since:** {state['since']}",
     ]
     if findings:

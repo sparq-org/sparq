@@ -34,10 +34,11 @@ GUARDS = (
 )
 
 # What the guards of each workflow scan or drive: a change there must start the workflow.
+# Both lanes are post-merge now, so the leg that must list the tree is `push` to main, and the
+# jobs carry NO event condition at all — every event that starts the workflow must run them.
 TREES = {"site-e2e.yml": "site/**", "gui.yml": "gui/**"}
-DRAFT_CONDITION = "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
 
-# Every line that selects specs in the configuration a pull-request run uses.
+# Every line that selects specs in the configuration the main-push run uses.
 SELECTION = {
     "site": [
         'testDir: "./e2e",',
@@ -74,7 +75,7 @@ class TestGuardWiring(unittest.TestCase):
                 job = jobs[(workflow, job_id)]
                 self.assertNotIn(job["name"], registry)
                 self.assertNotIn("continue-on-error", job)
-                self.assertEqual(job["if"], DRAFT_CONDITION)
+                self.assertNotIn("if", job)
                 default = job.get("defaults", {}).get("run", {}).get("working-directory", ".")
                 steps = [
                     step
@@ -91,10 +92,10 @@ class TestGuardWiring(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 # PyYAML reads the key `on` as True.
                 event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
-                self.assertIn(tree, event["pull_request"]["paths"])
-                self.assertFalse(
-                    [p for p in event["pull_request"]["paths"] if p.startswith("!")]
-                )
+                self.assertNotIn("pull_request", event)
+                self.assertEqual(event["push"]["branches"], ["main"])
+                self.assertIn(tree, event["push"]["paths"])
+                self.assertFalse([p for p in event["push"]["paths"] if p.startswith("!")])
 
     def test_playwright_selects_the_guard_specs(self) -> None:
         """`npm run test:e2e` proves nothing if the configuration leaves the ratchet out."""

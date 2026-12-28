@@ -155,7 +155,9 @@ permissions:
 
 concurrency:
   group: docs-quality-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request supersedes its run; a run already going on main is never
+  # cancelled, so a burst of merges cannot leave main's last word unspoken.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # ----------------------------- HARD GATES -----------------------------
@@ -172,6 +174,32 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      # Which EXPENSIVE checker suites this pull request can still change the verdict of.
+      # This is a cost filter, never a gate relaxation: the step runs ONLY on a pull request,
+      # so on a push to main and on a merge_group every suite below runs regardless (the
+      # outputs are empty there and the `if:` disjunct is satisfied by the event name).
+      # The gates themselves — markdownlint, typos, links, privacy-claims, terminology,
+      # no-perf-numbers, readme-template and the rest — stay unconditional.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: changes
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            zk_gate:
+              - 'crates/sparq-zk/**'
+              - 'crates/sparq-zk-*/**'
+              - 'crates/sparq-merkle-suite/**'
+              - 'zk/**'
+              - 'js/zk-query/**'
+              - 'js/zk-shared/**'
+              - 'scripts/check-zk-toolchain-gate.py'
+              - 'scripts/zk_query_ci.py'
+              - 'scripts/tests/test_zk_toolchain_gate.py'
+              - 'scripts/tests/test_zk_query_ci.py'
+              - 'scripts/tests/test_zk_query_package_ci.py'
+              - '.github/workflows/zk-toolchain.yml'
+              - '.github/requirements/docs-quality.txt'
+              - '.github/workflows/docs-quality.yml'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -427,11 +455,21 @@ jobs:
       # into a COPY of the real tree and asserts the check goes red. Both must stay
       # BARE COMMANDS on their own line — appending `|| true` leaves the step green
       # while the check can no longer fail.
+      #
+      # COST, NOT COVERAGE: planting each evasion class into a copy of the real tree takes
+      # minutes, and it was paid on every pull request, including the ones that touch no ZK
+      # file and no checker. The three steps below now run on a pull request only when the
+      # `zk_gate` filter above matches — every file these checks read — and they run
+      # unconditionally on a push to main and on a merge_group, where `steps.changes` is
+      # empty and the event-name disjunct is true.
       - name: Self-test the zk-toolchain live-gate checks (pure logic)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/check-zk-toolchain-gate.py --self-test
       - name: zk-toolchain live-gate — checker tests — GATING
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/tests/test_zk_toolchain_gate.py
       - name: Query package execution contracts
+        if: github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'
         run: python3 scripts/tests/test_zk_query_package_ci.py
 
       # ---- inference-conformance report drift (sq-t099c + sq-1d528 / issue #3171) ----
@@ -717,7 +755,7 @@ jobs:
       - name: Test bounded dashboard publication recovery (local Git)
         run: python3 scripts/tests/test_bench_dashboard_publish.py
       # issue #5022: the SAME silent-drop class for the mdBook guide. GitHub Pages has
-      # one deploy slot, so the guide has no workflow of its own — docs.yml VALIDATES it on PRs
+      # one deploy slot, so the guide has no workflow of its own — docs.yml VALIDATES it on main
       # and pages.yml BUILDS + OVERLAYS it into the single Pages artifact at out/guide/. Three
       # things must hold for that to work and each fails silently: both lanes must build through
       # the shared scripts/build-guide.sh (where the mdBook#1094 "[ERROR]" teeth live) with the
@@ -938,6 +976,17 @@ jobs:
         run: python3 scripts/tests/test_ci_fast_scope.py
       - name: ci-fast replaces superseded runs without waiting for them
         run: python3 scripts/tests/test_ci_fast_concurrency.py
+      # The post-merge policy: which workflows may start on a pull request, that every lane
+      # that moved still runs on main and by hand, that main's paths filter is a superset of
+      # the pull-request one, and that this lane's own cost filter narrows only self-tests.
+      - name: Pull-request trigger policy (the queue cannot grow back unnoticed)
+        run: python3 scripts/tests/test_pr_trigger_policy.py
+      # Is main green, and may this commit be released? The report the merge script reads and
+      # the gate both release paths run, with a hermetic forge in place of `gh`.
+      - name: Main health report + release coverage (unknown is never green)
+        run: python3 scripts/tests/test_main_health.py
+      - name: A release tag is cut only from a green commit (structural, both entry points)
+        run: python3 scripts/tests/test_release_green_main.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s

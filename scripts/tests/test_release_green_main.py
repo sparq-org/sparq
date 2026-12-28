@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""A release tag may only be cut from a commit whose full suites on main are green.
+
+Only `ci-fast` gates a merge, so the heavy suites run after it. The tag is the last place
+the full suites can still be insisted on, and there are exactly two places a release can
+start: release-plz.yml's tag job and release.yml's `setup` job (a hand-pushed `v*` tag).
+Both must run scripts/main_health.py --commit, unconditionally.
+
+This file parses the two workflows STRUCTURALLY, so `if: false`, `continue-on-error: true`,
+`|| true` and a move past the step that acts on the answer each fail here — a substring
+assertion would pass all four. The gate's own decisions are unit-tested with fixtures in
+scripts/tests/test_main_health.py.
+
+Run: python3 scripts/tests/test_release_green_main.py
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
+import main_health  # noqa: E402
+from _yaml_seam import yaml_or_local_skip  # noqa: E402
+
+yaml = yaml_or_local_skip()
+WORKFLOWS = ROOT / ".github" / "workflows"
+GATE = "python3 scripts/main_health.py --commit"
+# (workflow, job id, the step whose side effect the gate must precede)
+ENTRY_POINTS = (
+    ("release-plz.yml", "release-plz-release", "Run release-plz (create v<version> tag"),
+    ("release.yml", "setup", None),
+)
+
+
+def job_of(workflow: str, job_id: str) -> dict:
+    doc = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
+    return doc["jobs"][job_id]
+
+
+class ReleaseGate(unittest.TestCase):
+    def test_both_release_entry_points_run_the_gate_unconditionally(self):
+        for workflow, job_id, _ in ENTRY_POINTS:
+            with self.subTest(workflow=workflow):
+                job = job_of(workflow, job_id)
+                steps = [s for s in job["steps"] if GATE in str(s.get("run", ""))]
+                self.assertEqual(len(steps), 1, f"{workflow} {job_id} must run the gate once")
+                step = steps[0]
+                # No escape hatch: a skipped or tolerated gate is no gate.
+                self.assertNotIn("if", step, workflow)
+                self.assertNotIn("continue-on-error", step, workflow)
+                self.assertNotIn("continue-on-error", job, workflow)
+                self.assertNotIn("||", step["run"], workflow)
+                self.assertNotIn("|| true", str(job), workflow)
+                # The job itself may be repository-scoped, never event- or input-scoped.
+                self.assertIn(job.get("if", "github.repository == 'sparq-org/sparq'"),
+                              ("github.repository == 'sparq-org/sparq'",), workflow)
+
+    def test_the_gate_runs_before_the_step_that_cuts_the_tag(self):
+        for workflow, job_id, side_effect in ENTRY_POINTS:
+            if side_effect is None:
+                continue
+            with self.subTest(workflow=workflow):
+                names = [str(s.get("name", s.get("uses", ""))) for s in job_of(workflow, job_id)["steps"]]
+                runs = [str(s.get("run", "")) for s in job_of(workflow, job_id)["steps"]]
+                gate = next(i for i, run in enumerate(runs) if GATE in run)
+                acts = next(i for i, name in enumerate(names) if name.startswith(side_effect))
+                self.assertLess(gate, acts, f"{workflow}: the gate must precede {side_effect!r}")
+
+    def test_every_other_release_job_waits_on_the_gate(self):
+        # release.yml puts the gate in `setup` precisely because every other job needs it,
+        # directly or transitively: a separate job would SKIP its dependents instead.
+        doc = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+        jobs = doc["jobs"]
+        self.assertIn(GATE, str(jobs["setup"]))
+        reaching = {"setup"}
+        for _ in range(len(jobs)):
+            for name, job in jobs.items():
+                needs = job.get("needs", [])
+                needs = [needs] if isinstance(needs, str) else needs
+                if reaching & set(needs):
+                    reaching.add(name)
+        self.assertEqual(set(jobs) - reaching, set(), "a release job that the gate cannot stop")
+
+    def test_the_gate_reads_the_actions_api_with_a_token(self):
+        for workflow, job_id, _ in ENTRY_POINTS:
+            with self.subTest(workflow=workflow):
+                job = job_of(workflow, job_id)
+                self.assertEqual(job["permissions"].get("actions"), "read", workflow)
+                step = next(s for s in job["steps"] if GATE in str(s.get("run", "")))
+                self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+
+    def test_the_gate_covers_every_suite_by_default(self):
+        # No --workflow narrowing at either entry point: the default is every suite.
+        for workflow, job_id, _ in ENTRY_POINTS:
+            with self.subTest(workflow=workflow):
+                step = next(s for s in job_of(workflow, job_id)["steps"]
+                            if GATE in str(s.get("run", "")))
+                self.assertNotIn("--workflow", step["run"], workflow)
+        self.assertIn("zk-toolchain.yml", main_health.SUITES)
+        self.assertIn("zk-exact-evaluator.yml", main_health.SUITES)
+        self.assertIn("ci-fast.yml", main_health.SUITES)
+
+
+if __name__ == "__main__":
+    unittest.main()

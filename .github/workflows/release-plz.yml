@@ -329,6 +329,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # create + push the v<version> git tag
+      actions: read # scripts/main_health.py reads this repository's workflow runs
       # [OPUS-4.8] sq-v286.11 — crates.io TRUSTED-PUBLISHING FLIP (step b of release-plz.toml's
       # `publish` note). UNCOMMENT the next line together with the auth-action step + the
       # CARGO_REGISTRY_TOKEN env below, and set `publish = true` in release-plz.toml:
@@ -401,6 +402,21 @@ jobs:
       # tag list is not authoritative and the guard refuses rather than guessing.
       - name: "Publish-cadence guard (fail-closed minimum release interval, #1135)"
         run: python3 scripts/release-interval-guard.py --enforce --repo-root .
+      # THE GREEN-MAIN GATE. LOAD-BEARING, and the reason the heavy suites may run after the
+      # merge instead of before it: only `ci-fast` gates a merge, so a release tag is the
+      # last place the full suites can still be insisted on. scripts/main_health.py asks,
+      # for EACH suite, whether the newest run at or before this commit on main passed and
+      # whether any later commit up to it touched that workflow's inputs. It FAILS CLOSED:
+      # a red run, no finished run, a filter it cannot read, or a truncated answer all exit
+      # non-zero, and the message names the workflow to dispatch on main.
+      #
+      # DO NOT add an `if:`, do not set `continue-on-error`, and do not append `|| true`.
+      # scripts/tests/test_release_green_main.py parses THIS FILE structurally and fails on
+      # each of those mutations — a substring assertion would not catch `if: false`.
+      - name: "Require green full suites on main at the tag target (fail closed)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_health.py --commit "$(git rev-parse HEAD)"
       # [OPUS-4.8] sq-v286.11 — crates.io TRUSTED-PUBLISHING FLIP (continued). When flipping
       # `publish = true`, release-plz runs `cargo publish` BEFORE tagging and needs a crates.io
       # credential in CARGO_REGISTRY_TOKEN. crates.io Trusted Publishing (GA 2025-07, RFC 3691)

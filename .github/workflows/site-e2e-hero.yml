@@ -18,14 +18,6 @@
 name: site-e2e-hero
 
 on:
-  pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e-hero.yml"
   push:
     branches: [main]
     paths:
@@ -33,6 +25,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/site-e2e-hero.yml"
+  workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
 permissions:
@@ -40,13 +33,11 @@ permissions:
 
 # One in-flight run per PR/branch; cancel a superseded run.
 concurrency:
-  group: site-e2e-hero-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: site-e2e-hero-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   site-e2e-hero:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: home hero-runner journeys (advisory)
     runs-on: ubuntu-latest
     timeout-minutes: 25
