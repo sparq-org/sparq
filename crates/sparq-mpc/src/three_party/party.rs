@@ -1,14 +1,16 @@
-//! One computing party: its shares, its links to the other two, and the linear steps, products and
-//! reorderings on shares. The zero tests and comparisons are in [`super::tables`].
+//! One computing party: its shares, its links to the other two, and the linear steps on shares.
+//! The zero tests and comparisons are in [`super::tables`].
 //!
 //! A value is split into three parts. Party `i` holds parts `i` and `i + 1`, modulo 3, as `a` and
 //! `b`. The seed of part `i` is known to the two parties that hold that part.
 //!
-//! A sum of three numbers, one at each party, is the other form in which a value occurs. A party
-//! hides its *summand* before it sends it, with numbers that add up to zero over the three.
+//! A value may also be a sum of three numbers, one per party.
+//! Before resharing or opening, a party adds masks that cancel across
+//! parties. One observer is missing the mask shared by its neighbours.
+//! The masked summands therefore reveal only the sum at an opening.
 //!
-//! In some steps the parties have different roles. The rows are then cut in three ranges, and the
-//! roles change with the range, so all three send equally much.
+//! Roles rotate over thirds or whole fact holders. The one-round reorderings
+//! use summands held by a pair of parties. See [`super::reorder`].
 
 use std::ops::Range;
 
@@ -32,15 +34,6 @@ impl Field {
             a: vec![0; len],
             b: vec![0; len],
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.a.len()
-    }
-
-    pub(crate) fn append(&mut self, mut other: Field) {
-        self.a.append(&mut other.a);
-        self.b.append(&mut other.b);
     }
 
     pub(crate) fn part(&self, range: Range<usize>) -> Field {
@@ -226,9 +219,7 @@ impl Party {
         self.comparison = Some((super::plan::words(&hash.finalize()), otherwise));
     }
 
-    /// The roles of this party for `len` rows.
-    pub(crate) fn roles(&self, len: usize) -> Roles {
-        let ranges = thirds(len);
+    pub(crate) fn roles(&self, ranges: [Range<usize>; 3]) -> Roles {
         let [dealer, second, first] = [0, 1, 2].map(|k| ranges[(self.id + k) % 3].clone());
         Roles {
             dealer,
@@ -271,13 +262,6 @@ impl Party {
         summand
     }
 
-    /// Turns summands into shares of the sums, in a round of its own.
-    pub(crate) fn reshare(&mut self, summand: Vec<u64>) -> Result<Field, MpcError> {
-        let mut round = Round::default();
-        let a = self.start_reshare(summand, &mut round);
-        Ok(finish_reshare(a, &mut self.exchange(round)?))
-    }
-
     /// Makes the sums public, with [`finish_open`].
     pub(crate) fn start_open(&mut self, mut summand: Vec<u64>, round: &mut Round) -> Vec<u64> {
         self.hide(&mut summand);
@@ -286,119 +270,6 @@ impl Party {
         round.from_next += summand.len();
         round.from_previous += summand.len();
         summand
-    }
-
-    /// The products of the elements of `x` and `y`.
-    pub(crate) fn multiply(&mut self, x: &Field, y: &Field) -> Result<Field, MpcError> {
-        let products = (0..x.len())
-            .into_par_iter()
-            .with_min_len(CHUNK)
-            .map(|i| cross((x.a[i], x.b[i]), (y.a[i], y.b[i])))
-            .collect();
-        self.reshare(products)
-    }
-
-    /// The product of the fields of each list, by a tree. All lists go in the same rounds. No list
-    /// is empty, and the fields of one list have one length.
-    pub(crate) fn multiply_all(
-        &mut self,
-        mut lists: Vec<Vec<Field>>,
-    ) -> Result<Vec<Field>, MpcError> {
-        while lists.iter().any(|list| list.len() > 1) {
-            let (mut left, mut right) = (Field::default(), Field::default());
-            let mut lengths = vec![];
-            for list in &mut lists {
-                let pairs = list.len() / 2;
-                lengths.push(vec![list[0].len(); pairs]);
-                let mut factors = list.drain(..2 * pairs);
-                while let (Some(x), Some(y)) = (factors.next(), factors.next()) {
-                    left.append(x);
-                    right.append(y);
-                }
-            }
-            let products = self.multiply(&left, &right)?;
-            let mut at = 0;
-            for (list, lengths) in lists.iter_mut().zip(lengths) {
-                for len in lengths {
-                    list.push(products.part(at..at + len));
-                    at += len;
-                }
-            }
-        }
-        Ok(lists.into_iter().flatten().collect())
-    }
-
-    /// Reorders shared columns by maps that no single party knows, all in the same three rounds.
-    /// Element `j` of the result is element `map[j]` of the column.
-    pub(crate) fn reorder(
-        &mut self,
-        columns: Vec<Field>,
-        maps: &[&SplitMap],
-    ) -> Result<Vec<Field>, MpcError> {
-        let mut columns = columns;
-        for (stage, part) in [1, 2, 0].into_iter().enumerate() {
-            // Parties `part − 1` and `part` know this stage and hold all three parts.
-            let lens: Vec<usize> = maps.iter().map(|m| m.lens[stage]).collect();
-            let total: usize = lens.iter().sum();
-            let role = (self.id + 4 - part) % 3; // 0: `part − 1`, 1: `part`, 2: the third party.
-            self.rounds += 1;
-            let mut out = Field::zeros(total);
-            if role == 2 {
-                out.a = self.own.field(total);
-                out.b = self.after.field(total);
-            } else {
-                // The new parts `part − 1` and `part + 1` come from seeds. The new part `part` is
-                // the old sum, reordered, minus these two.
-                let mut summand = Vec::with_capacity(total);
-                for (column, map) in columns.iter().zip(maps) {
-                    let map = map.stages[stage]
-                        .as_ref()
-                        .expect("this party knows the stage");
-                    summand.par_extend(map.par_iter().with_min_len(CHUNK).map(|&from| {
-                        let from = from as usize;
-                        if role == 0 {
-                            add(column.a[from], column.b[from])
-                        } else {
-                            column.b[from]
-                        }
-                    }));
-                }
-                let random = if role == 0 {
-                    self.own.field(total)
-                } else {
-                    self.after.field(total)
-                };
-                summand
-                    .par_iter_mut()
-                    .zip(&random)
-                    .for_each(|(s, &r)| *s = sub(*s, r));
-                let link = if role == 0 {
-                    &mut self.next
-                } else {
-                    &mut self.previous
-                };
-                link.send(summand.clone())?;
-                let theirs = link.receive(total)?;
-                summand
-                    .par_iter_mut()
-                    .zip(&theirs)
-                    .for_each(|(s, &t)| *s = add(*s, t));
-                (out.a, out.b) = if role == 0 {
-                    (random, summand)
-                } else {
-                    (summand, random)
-                };
-            }
-            let mut at = 0;
-            columns = lens
-                .into_iter()
-                .map(|len| {
-                    at += len;
-                    out.part(at - len..at)
-                })
-                .collect();
-        }
-        Ok(columns)
     }
 }
 
@@ -416,20 +287,6 @@ pub(crate) fn finish_open(summand: Vec<u64>, heard: &mut Heard) -> Vec<u64> {
         .zip(next.iter().zip(&previous))
         .map(|(&a, (&b, &c))| add(add(a, b), c))
         .collect()
-}
-
-/// A reordering in three stages. Each party knows two of them.
-///
-/// Element `j` of the result of a stage is element `stage[j]` of its input.
-pub(crate) struct SplitMap {
-    pub(crate) stages: [Option<Vec<u32>>; 3],
-    pub(crate) lens: [usize; 3],
-}
-
-/// This party's summand of `x · y`, from its two parts of each.
-#[inline(always)]
-pub(crate) fn cross(x: (u64, u64), y: (u64, u64)) -> u64 {
-    super::math::reduce(u128::from(x.0) * u128::from(y.0 + y.1) + u128::from(x.1) * u128::from(y.0))
 }
 
 pub(crate) fn random_seed() -> Result<[u64; 4], MpcError> {

@@ -126,20 +126,25 @@ impl Sent {
             .collect()
     }
 
-    fn reordering(&mut self, from: usize, len: usize) -> Vec<usize> {
-        let first = self.streams[1].permutation(from);
-        let second = self.streams[2].permutation(from);
-        let words = self.messages[0].pop_front().unwrap();
-        assert_eq!(self.messages[2].pop_front(), Some(words.clone()));
+    fn reordering(&mut self, [a, b, c]: [usize; 3], from: usize, len: usize) -> Vec<usize> {
+        let part = |x: usize, y: usize| if (x + 1) % 3 == y { y } else { x };
+        let first = self.streams[part(a, b)].permutation(from);
+        let second = self.streams[part(b, c)].permutation(from);
+        let words = self.messages[a].pop_front().unwrap();
+        assert_eq!(self.messages[c].pop_front(), Some(words.clone()));
+        assert_eq!(words.len(), len.div_ceil(2));
+        if len % 2 == 1 {
+            assert_eq!(words.last().unwrap() >> 32, 0);
+        }
         let packed = |map: &[u32]| -> Vec<u64> {
             let place = |i: usize| map.get(i).map_or(0, |&m| u64::from(m));
             (0..map.len().div_ceil(2))
                 .map(|w| place(2 * w) + (place(2 * w + 1) << 32))
                 .collect()
         };
-        update(&mut self.hashes[0], &words);
-        update(&mut self.hashes[1], &packed(&first));
-        update(&mut self.hashes[2], &packed(&second));
+        update(&mut self.hashes[part(a, c)], &words);
+        update(&mut self.hashes[part(a, b)], &packed(&first));
+        update(&mut self.hashes[part(b, c)], &packed(&second));
         let all: Vec<usize> = (0..len)
             .map(|j| words[j / 2] >> (32 * (j % 2)) & 0xffff_ffff)
             .map(|s2| first[second[s2 as usize] as usize] as usize)
@@ -303,40 +308,57 @@ fn check_fact(sent: &mut Sent, plan: &Plan, rows: &[(Vec<u64>, usize, u64)]) {
     let wide = limit + if groups > 1 { groups } else { 0 };
     let mut v = sent.column(if shows { 2 * wide } else { wide }, false);
     let exists = v.split_off(wide);
-    // For each join, the bin that each place of `last` gets its weight from, or `None`. Weight
-    // `b + 1` of bin `b` goes through the reorderings as in a run.
+    let holders = plan
+        .query
+        .fact_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n > 0)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    let f = holders
+        .iter()
+        .position(|&h| h == sent.holder as usize)
+        .unwrap();
+    let t = 3 * f / holders.len();
+    let distinct: std::collections::HashSet<_> =
+        rows.iter().map(|(keys, g, _)| (keys, g)).collect();
     let mut from = vec![];
     for (join, sizes) in plan.sizes.iter().enumerate() {
-        let kept = sizes.bins.min(limit);
-        let first = sent.reordering(sizes.bins, kept);
-        let second = sent.reordering(kept + limit, limit);
-        // Only occupied bins can supply a difference, even for padding rows.
-        let used = places[join].len();
-        assert!(places[join].values().all(|b| first[..used].contains(b)));
-        assert!(second.iter().all(|&i| i < used || i >= kept));
-        let third = if join > 0 || groups > 1 {
-            sent.reordering(wide, wide)
+        let c = (t + join) % 3;
+        let (p, q) = ((c + 1) % 3, (c + 2) % 3);
+        let (first, last) = if t == c {
+            ([p, q, c], [p, c, q])
+        } else if t == p {
+            ([p, q, c], [c, p, q])
         } else {
-            (0..wide).collect()
+            ([q, p, c], [c, q, p])
         };
-        let ordered: Vec<i64> = first.iter().map(|&b| b as i64 + 1).collect();
-        let mut steps: Vec<i64> = (0..kept)
-            .map(|i| ordered[i] - if i > 0 { ordered[i - 1] } else { 0 })
-            .collect();
-        steps.resize(kept + limit, 0);
-        let mut sum = 0;
-        let mut weights: Vec<i64> = second
+        let spread = (sizes.bins + limit).max(wide);
+        let map = sent.reordering(first, spread, spread);
+        let order = sent.reordering(last, spread, wide);
+        let mut count = vec![0usize; sizes.bins];
+        for (keys, _) in &distinct {
+            count[places[join][&keys[join]]] += 1;
+        }
+        // Each bin starts with its own difference. Trace its number to
+        // exactly the occupied places. Unused places have no source row.
+        let mut bins = vec![0i64; spread];
+        let mut at = 0;
+        for (b, n) in count.into_iter().enumerate() {
+            assert_eq!(map[at], b);
+            bins[at..at + n].fill(b as i64 + 1);
+            at += n.max(1);
+        }
+        assert!(map
             .iter()
-            .map(|&at| {
-                sum += steps[at];
-                sum
-            })
-            .collect();
-        weights.resize(wide, 0);
-        from.push(third.iter().map(|&at| weights[at]).collect::<Vec<_>>());
+            .copied()
+            .filter(|&i| i >= sizes.bins)
+            .eq(sizes.bins..spread));
+        from.push(order.into_iter().map(|i| bins[i]).collect::<Vec<_>>());
     }
     let ends = if groups > 1 {
-        sent.reordering(wide, groups)
+        sent.reordering([(t + 1) % 3, (t + 2) % 3, t], wide, groups)
     } else {
         vec![wide - 1]
     };
@@ -347,21 +369,21 @@ fn check_fact(sent: &mut Sent, plan: &Plan, rows: &[(Vec<u64>, usize, u64)]) {
     }
     let mut at = 0;
     for (group, end) in ends.into_iter().enumerate() {
-        for place in at..=end {
-            let weights: Vec<i64> = from.iter().map(|f| f[place]).collect();
-            match merged.remove(&(weights, group)) {
-                Some(value) => {
-                    assert_eq!(v[place], value);
-                    assert!(place < end || groups == 1);
-                    assert!(!shows || exists[place] == 1);
-                }
-                None => {
-                    assert_eq!(v[place], 0);
-                    assert!(!shows || exists[place] == 0);
-                }
-            }
+        let size = distinct.iter().filter(|(_, g)| **g == group).count();
+        if groups > 1 {
+            assert_eq!(end, at + size);
         }
-        at = end + 1;
+        for place in at..at + size {
+            let weights: Vec<i64> = from.iter().map(|f| f[place]).collect();
+            assert_eq!(merged.remove(&(weights, group)), Some(v[place]));
+            assert!(!shows || exists[place] == 1);
+        }
+        at += size;
+        if groups > 1 {
+            assert_eq!(v[at], 0);
+            assert!(!shows || exists[at] == 0);
+            at += 1;
+        }
     }
     assert!(merged.is_empty());
     assert!(v[at..]
@@ -379,13 +401,14 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
         (vec![Weight::Once], MAX_COLUMN_GROUPS + 1),
         (vec![Weight::Once, PAIRS], 1),
         (vec![Weight::Once, PAIRS], 3),
+        (vec![Weight::Once, PAIRS, Weight::Once], 3),
     ] {
         let registers = vec![&[7usize, 0, 30][..]; weights.len()];
         let tables = random_tables(&mut stream, &[4, 5, 20], &registers, 12, groups);
         for output in [Output::Total, Output::Above(3)] {
             let query = tables.query(&weights, groups, output);
             let plan = Plan::new(query, [21; 32]).unwrap();
-            let mut text = format!("sparq-mpc/three-party-plan/2\0{}", plan.to_text());
+            let mut text = format!("sparq-mpc/three-party-plan/3\0{}", plan.to_text());
             for sizes in &plan.sizes {
                 let steps = sizes.steps.iter().map(|(h, step)| format!(" {h}:{step}"));
                 let (steps, bins) = (steps.collect::<String>(), sizes.bins);

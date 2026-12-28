@@ -280,7 +280,7 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
     let (plan, rows) = plan_with_everything();
     let messages = std::sync::atomic::AtomicUsize::new(0);
     let good = run_with_changes(&plan, &rows, &|link, number, _| {
-        if link == (4, 2) {
+        if link.0 == 4 {
             messages.fetch_max(number + 1, std::sync::atomic::Ordering::SeqCst);
         }
     });
@@ -289,7 +289,7 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
     assert!(messages > 10);
     for number in 0..messages {
         for party in 0..3 {
-            // Party 1 gets no reorderings, so it has fewer messages.
+            // The number of maps depends on the roles of the receiving party.
             let changed = std::sync::atomic::AtomicBool::new(false);
             let results = run_with_changes(&plan, &rows, &|link, n, message| {
                 if link == (4, party) && n == number && !message.is_empty() {
@@ -313,7 +313,7 @@ fn a_word_that_is_no_element_or_place_is_refused() {
     let (plan, rows) = plan_with_everything();
     let mut refused = std::collections::HashSet::new();
     // The first five columns are XOR words. Every bit pattern is valid.
-    for number in 6..12 {
+    for number in 6..8 {
         let results = run_with_changes(&plan, &rows, &|link, n, message| {
             if link == (4, 2) && n == number {
                 // Some columns are empty.
@@ -415,7 +415,12 @@ fn what_a_party_receives_looks_random() {
     let n: usize = 6400;
     with_shares(&[], |party, _| {
         let mut round = Round::default();
-        let mut tests = party.start_zero_tests(vec![0; 3 * n], tables::Kind::Xor, &mut round);
+        let mut tests = party.start_zero_tests(
+            vec![0; 3 * n],
+            tables::Kind::Xor,
+            party::thirds(3 * n),
+            &mut round,
+        );
         let mut amounts =
             party.start_amounts(&tests, vec![0; 3 * n], 13, 2, |_, _| (0, 0), &mut round);
         let m = &round.to_next;
@@ -831,7 +836,12 @@ fn comparisons_are_right_for_every_split_of_a_number() {
             for opened in [true, false] {
                 let zero = with_shares(&rows, |party, x| {
                     let mut round = Round::default();
-                    let mut tests = party.start_zero_tests(x.a, tables::Kind::Field, &mut round);
+                    let mut tests = party.start_zero_tests(
+                        x.a,
+                        tables::Kind::Field,
+                        party::thirds(len),
+                        &mut round,
+                    );
                     let (mut heard, mut round) = (party.exchange(round)?, Round::default());
                     tests.count(&mut heard, &mut round);
                     let (mut heard, mut round) = (party.exchange(round)?, Round::default());
@@ -990,7 +1000,7 @@ fn check_wire_cost(plan: &Plan, outcomes: &[Outcome; 3], products: u64) {
     // a header, one message per column and the commitment list
     // to each party. The parties send six headers per test or
     // product round, three for resharing and six hashes once.
-    let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18);
+    let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18, 0);
     let registers = plan.sizes()[0].steps.len();
     let headers = 3
         * (plan.holders() * (14 + 1)
@@ -1013,9 +1023,9 @@ fn rounds_for_rows_products_and_openings() {
         (1, 1, 1, Output::Total, 4),
         (1, 1, 4, Output::Above(1), 7),
         (1, 1, 5, Output::Total, 6),
-        (1, 33, 1, Output::Total, 20),
-        (2, 1, 1, Output::Total, 15),
-        (3, 2, 1, Output::Above(5), 22),
+        (1, 33, 1, Output::Total, 10),
+        (2, 1, 1, Output::Total, 7),
+        (3, 2, 1, Output::Above(5), 10),
     ] {
         let mut stream = Stream::for_test(100);
         let rows = vec![5; holders];
@@ -1081,7 +1091,12 @@ fn binary_tests_count_up_to_63_differences() {
     let rows: Vec<_> = (0..192).map(|i| [(1u64 << (i % 64)) - 1, 0, 0]).collect();
     let result = with_shares(&rows, |party, x| {
         let mut round = Round::default();
-        let mut tests = party.start_zero_tests(x.a, tables::Kind::Xor, &mut round);
+        let mut tests = party.start_zero_tests(
+            x.a,
+            tables::Kind::Xor,
+            party::thirds(rows.len()),
+            &mut round,
+        );
         let (mut heard, mut round) = (party.exchange(round)?, Round::default());
         tests.count(&mut heard, &mut round);
         let (mut heard, mut round) = (party.exchange(round)?, Round::default());
@@ -1092,5 +1107,268 @@ fn binary_tests_count_up_to_63_differences() {
     for i in 0..rows.len() {
         let bit = result.iter().fold(0, |v, r| math::add(v, r[i]));
         assert_eq!(bit, u64::from(i % 64 == 0));
+    }
+}
+
+#[test]
+fn invalid_map_places_are_refused_before_use() {
+    let (plan, rows) = plan_with_everything();
+    // Holder 1 sends the first spread map to party 2 after six columns.
+    for (duplicate, reason) in [(true, "same place twice"), (false, "outside its table")] {
+        let results = run_with_changes(&plan, &rows, &|link, i, message| {
+            if link == (4, 2) && i == 7 {
+                let first = message[0] as u32;
+                let second = if duplicate {
+                    first
+                } else {
+                    plan.spread(0) as u32
+                };
+                message[0] = u64::from(first) | (u64::from(second) << 32);
+            }
+        });
+        let err = results[2].as_ref().unwrap_err().to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+}
+
+#[test]
+fn row_products_with_one_to_nine_weights() {
+    use math::{add, mul, sub};
+    for count in 1..=9 {
+        for (outputs, sum) in [(1, false), (2, false), (1, true)] {
+            let n = 7;
+            let value = |f: usize, k: usize, i: usize| ((1 + f + 3 * k + 2 * i) % 17) as u64;
+            let parts = with_shares(&[], |party, _| {
+                let mut rng = Stream::for_test(415);
+                let rows = (0..7)
+                    .map(|f| {
+                        let dealer = 3 * f / 7;
+                        let mut weights: Vec<_> = (0..count + outputs)
+                            .map(|k| {
+                                let mut x = rng.field(n);
+                                for (i, v) in x.iter_mut().enumerate() {
+                                    *v = match (party.id + 3 - dealer) % 3 {
+                                        1 => *v,
+                                        2 => sub(value(f, k, i), *v),
+                                        _ => 0,
+                                    };
+                                }
+                                x
+                            })
+                            .collect();
+                        let values = weights.split_off(count);
+                        tables::RowFactors {
+                            dealer,
+                            weights,
+                            values,
+                        }
+                    })
+                    .collect();
+                let result = party.multiply_rows(rows, sum)?;
+                assert_eq!(party.traffic().rounds, if count <= 3 { 1 } else { 2 });
+                Ok(result)
+            });
+            let mut expected = [0; 3];
+            let mut actual = [0; 3];
+            for f in 0..7 {
+                let t = 3 * f / 7;
+                for col in 0..outputs {
+                    let clear = |i| {
+                        (0..count).fold(value(f, count + col, i), |v, k| mul(v, value(f, k, i)))
+                    };
+                    let result = |i| parts.iter().fold(0, |s, p| add(s, p[f][col][i]));
+                    assert!(parts[t][f][col].iter().all(|&v| v == 0));
+                    if sum {
+                        expected[t] = (0..n).map(clear).fold(expected[t], add);
+                        actual[t] = add(actual[t], result(0));
+                    } else {
+                        for i in 0..n {
+                            assert_eq!(result(i), clear(i));
+                        }
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+/// Payload words on each directed link in a round. Every nonempty entry
+/// also costs one length word.
+type Links = [[usize; 3]; 3];
+
+fn map_words(out: &mut Links, [a, b, c]: [usize; 3], len: usize) {
+    out[a][c] += len;
+    out[b][c] += len;
+    out[b][a] += len;
+}
+
+/// One register holder per join. The output is one total or three
+/// group totals with presence bits. The middle join counts pairs.
+fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
+    let facts = plan.fact_holders.len();
+    let joins = plan.sizes.len();
+    let groups = plan.query.groups;
+    let grouped = groups > 1;
+    let wide = plan.rows + if grouped { groups } else { 0 };
+    let sums = if grouped { 2 } else { 1 };
+    let mut rounds = vec![[[0; 3]; 3]; if grouped { 10 } else { 7 }];
+    // Header and commitments including lengths. Only holder zero has registers.
+    let mut inputs = vec![[14 + 13; 3]; facts];
+    let column = |out: &mut [usize; 3], n: usize| {
+        for (i, len) in out.iter_mut().enumerate() {
+            *len += 1 + n - ((i + 1) * n / 3 - i * n / 3);
+        }
+    };
+    for (p, q) in [(0, 1), (1, 2), (2, 0), (0, 2), (1, 0), (2, 1)] {
+        rounds[0][p][q] = 4; // commitment hash
+        if grouped {
+            // One group per dealer. Each direction carries a summand,
+            // a packed count and two shares of public bits.
+            rounds[7][p][q] = 3 + 1 + 8 * usize::from(q == (p + 1) % 3);
+            rounds[8][p][q] = 1;
+            rounds[9][p][q] = 2;
+        } else {
+            rounds[6][p][q] = 1;
+        }
+    }
+    let mut blocks = [0usize; 3];
+    for (f, input) in inputs.iter_mut().enumerate() {
+        let t = 3 * f / facts;
+        blocks[t] += 1;
+        column(input, sums * wide);
+        let p = (t + 1) % 3;
+        let q = (t + 2) % 3;
+        let shared = (1 << joins) - 1 - joins;
+        let per_value = (1 << joins) - 1;
+        rounds[5][p][q] += (joins + sums) * wide;
+        rounds[5][q][p] += (joins + sums) * wide;
+        rounds[5][t][q] += (shared + sums * per_value - usize::from(!grouped)) * wide;
+        if grouped {
+            map_words(&mut rounds[6], [p, q, t], sums * wide);
+            input[p] += 1 + groups.div_ceil(2);
+            input[t] += 1 + groups.div_ceil(2);
+        }
+    }
+    if !grouped {
+        for (t, &holders) in blocks.iter().enumerate() {
+            rounds[5][t][(t + 2) % 3] += usize::from(holders > 0);
+        }
+    }
+    for (j, size) in plan.sizes.iter().enumerate() {
+        let b = size.bins;
+        let spread = (b + plan.rows).max(wide);
+        let len = 4 * ((b - 1) * size.steps[0].1 / 64) + 128;
+        for w in &mut inputs[0] {
+            *w += 12;
+        }
+        column(&mut inputs[0], len);
+        let bits = plan.query.joins[j].bits(0);
+        let mut variable = 2 * len + facts * (4 * b + 2 * spread.div_ceil(2) + 6 * spread);
+        if let Some(l) = bits {
+            let packed = len.div_ceil(64 / l);
+            column(&mut inputs[0], packed);
+            variable += 2 * packed;
+        }
+        for (t, &holders) in blocks.iter().enumerate() {
+            let c = (t + j) % 3;
+            let p = (c + 1) % 3;
+            let q = (c + 2) % 3;
+            let n = holders * b;
+            let dealer = n * (8 + bits.map_or(0, |l| 2 + (l * (l + 3)).div_ceil(128)));
+            rounds[0][c][p] += dealer;
+            variable += dealer;
+            let side = [
+                n + bits.map_or(0, |l| n.div_ceil(64 / l)),
+                n.div_ceil(10) + if bits.is_some() { n.div_ceil(64) } else { 0 },
+                n.div_ceil(64) + if bits.is_some() { n } else { 0 },
+            ];
+            for (round, words) in rounds.iter_mut().zip(side) {
+                round[p][q] += words;
+                round[q][p] += words;
+                variable += 2 * words;
+            }
+        }
+        assert_eq!(
+            plan::cost(size, &plan.query.joins[j], facts, 0, spread),
+            (variable, false)
+        );
+        for (f, input) in inputs.iter_mut().enumerate() {
+            column(input, 2 * b);
+            let t = 3 * f / facts;
+            let p = (t + 1) % 3;
+            let q = (t + 2) % 3;
+            let (first, last) = match j {
+                0 => ([p, q, t], [p, t, q]),
+                1 => ([t, q, p], [p, t, q]),
+                _ => ([t, p, q], [q, t, p]),
+            };
+            for (r, roles, count) in [(3, first, spread), (4, last, wide)] {
+                map_words(&mut rounds[r], roles, spread);
+                for end in [roles[0], roles[2]] {
+                    input[end] += 1 + count.div_ceil(2);
+                }
+            }
+        }
+    }
+    (rounds, inputs)
+}
+
+#[test]
+fn row_plans_match_every_link() {
+    use std::sync::Mutex;
+    let mut rng = Stream::for_test(73);
+    for facts in [1, 2, 3, 4, 7] {
+        for joins in [2, 3] {
+            for groups in [1, 3] {
+                let mut register = vec![0; facts];
+                register[0] = 8;
+                let tables = random_tables(
+                    &mut rng,
+                    &vec![11; facts],
+                    &vec![register.as_slice(); joins],
+                    5,
+                    groups,
+                );
+                let query = tables.query(
+                    &[Weight::Once, PAIRS, Weight::Once][..joins],
+                    groups,
+                    Output::Total,
+                );
+                let answer = Answer::Totals(tables.totals(&query));
+                let plan = Plan::new(query, [82; 32]).unwrap();
+                let (rounds, inputs) = expected_links(&plan);
+                let actual = Mutex::new(vec![[vec![], vec![], vec![]]; facts + 3]);
+                let results = run_with_changes(&plan, &tables.rows(), &|(from, to), index, m| {
+                    if from >= 3 || index > 0 {
+                        actual.lock().unwrap()[from][to].push(1 + m.len());
+                    }
+                });
+                let actual = actual.into_inner().unwrap();
+                for (p, result) in results.into_iter().enumerate() {
+                    let outcome = result.unwrap();
+                    assert_eq!(outcome.answer, answer);
+                    assert_eq!(
+                        outcome.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
+                        rounds.len() as u64
+                    );
+                    for q in 0..3 {
+                        let expected: Vec<_> = rounds
+                            .iter()
+                            .map(|r| r[p][q])
+                            .filter(|&n| n != 0)
+                            .map(|n| n + 1)
+                            .collect();
+                        assert_eq!(
+                            actual[p][q], expected,
+                            "{facts} holders, {joins} joins, {groups} groups, {p} to {q}"
+                        );
+                    }
+                    for (f, input) in inputs.iter().enumerate() {
+                        assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
+                    }
+                }
+            }
+        }
     }
 }

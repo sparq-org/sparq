@@ -110,7 +110,9 @@ an empty bin's weight to a row.
 
 ## Three-round tests
 
-Split a batch into thirds. In range `o`, party `o` is the dealer, party `o+1` is first
+Use thirds for the three ranges except for match tests and amounts that feed
+individual rows. Those ranges follow the fact holders as described below.
+In range `o`, party `o` is the dealer, party `o+1` is first
 and party `o+2` is second. Every exchange of input summands uses fresh cancelling masks.
 The dealer shares a number by giving second a random share from their seed and sending
 first the complementary share. Every table is used once.
@@ -179,21 +181,117 @@ private.
 - **Multiple joins or more groups.** The holder knows the order that puts rows in groups.
   The parties apply that order without seeing it, take running sums and pick the group ends.
 
-**Hidden reordering.** A map selects distinct input places in a new order.
-The holder splits it into three stages. The first two are random permutations.
-The last selects the required places after those permutations. The holder gives
-the stages to pairs of parties in order, first 0 and 1, then 1 and 2, then 2 and 0.
-Each pair applies its stage and shares the result afresh [5]. The two parties
-exchange one masked summand per output place. The third obtains both of its parts
-from seeds. Each stage takes one round. Each party misses a stage.
+**Hidden reordering.** A holder chooses `len` distinct places from `0..from`.
+Its map `M` gives `y[j] = x[M[j]]`. Write `x∘s` for the vector with entries `x[s[i]]`.
+The holder chooses independent random permutations `s1` and `s2` of all `from`
+places and solves `M[j] = s1[s2[s3[j]]]`. Parties A and B know `s1`, B and C
+know `s2`, A and C know `s3`. Each party misses one stage. Its two stages
+alone have the same distribution for any map of these dimensions.
 
-**One key, several rows.** If a person has rows in several groups, the weight of their bin has to reach
-all of these rows. The holder orders the used bins, the parties take differences of neighbours, a
-second reordering puts each difference at the first row of its key, and running sums restore the
-weight on every row. The same step carries the two match weights of a chain to the rows of `S`.
-Used bins come first. No difference at an empty bin is selected. Repeated keys
-and padding get a zero difference from a separate block. A running sum can
-therefore reach padding, where both the value and the row indicator are zero.
+A and B hold summands `xA` and `xB` of `x`. They draw fresh field vectors
+`ρ` and `z` in that order from their shared seed. B and C draw `m` from
+theirs. All vectors have length `from`. In one round they send
+
+| Link | Words |
+|---|---|
+| A to C | `xA∘s1 − ρ + z` |
+| B to C | `xB∘s1 − z` |
+| B to A | `ρ∘s2 − m` |
+
+A selects places `s3` of its message. C adds its messages to get
+`d = x∘s1 − ρ` and takes `d[s2[s3[j]]] + m[s3[j]]`. The masks cancel
+in the sum of the two outputs, leaving `y[j]`. C lacks both `ρ` and `z`,
+so it sees a uniform sum and a uniform split of that sum. A lacks `m`.
+B receives nothing. Even the holder does not know the seeds between parties.
+
+**One key, several rows.** Write `N` for the largest fact row limit.
+Without groups `wide = N`. With groups `wide = N+G`, including one marker
+per group. For a join with `B` bins put `spread = max(B+N, wide)`.
+Form differences in bin order, starting with `d[0] = w[0]` and continuing
+with `d[b] = w[b] − w[b−1]`. Append zeros to length `spread`.
+
+The first map puts each bin's difference at the start of its run. The run
+has one place for the bin and one extra place for each further row of
+its key. Extra and trailing places take zeros. Running sums restore the
+weight throughout each run. Even an empty bin has one place. The next
+difference cancels its weight. The last map brings the rows into one order
+of length `wide` for all joins. Each unused row takes its own spare place.
+Its weight has no effect because its value and indicator are zero.
+Both maps apply to every join, including the first without groups.
+
+**Roles.** Number fact holders with positive limits from zero in plan order.
+For holder `f` of `F` let `t = floor(3f/F)` be its block and `c = (t+J) mod 3`
+its dealer in join `J`, starting at zero. Each test covers the bins of
+all fact holders in order. Block `t` starts at holder `ceil(tF/3)` and
+ends before `ceil((t+1)F/3)`. A dealer can have an empty range. The same
+ranges apply to the amounts. The dealer contributes zero to each weight.
+The other two already have a split, so no resharing round is needed.
+
+| `(t−c) mod 3` | Spread (A, B, C) | Last (A, B, C) |
+|---|---|---|
+| 0 | `(c+1,c+2,c)` | `(c+1,c,c+2)` |
+| 1 | `(c+1,c+2,c)` | `(c,c+1,c+2)` |
+| 2 | `(c+2,c+1,c)` | `(c,c+2,c+1)` |
+
+All party numbers wrap modulo three. C of the first map is `c`.
+B of the second is `t`. All weights now have summands at `P=t+1` and
+`Q=t+2`. For a value or indicator, P adds its replicated parts `P,Q`
+and Q takes the remaining part `t`.
+
+**Row products.** Dealer `t` knows both parts of each fresh mask
+`a = a_P + a_Q`. P draws `a_P` from its seed with `t`. Q draws `a_Q`
+from its own seed with `t`. In one round they exchange `x_P − a_P`
+and `x_Q − a_Q` per factor and row. Neither knows the other mask part.
+The dealer receives neither message. For each needed subset of at least
+two factors, P draws a new share from its seed with the dealer. The dealer
+subtracts this share from the product of the subset's masks and sends
+the result to Q. That share hides the product from Q.
+
+Both sides expand `∏((x−a)+a)` locally. Each multiplies its share of a mask
+product by the public differences of the complementary factors. P supplies
+the term with no masks. Only P and Q see these differences. The weight
+factors and their mask products are shared once across value and indicator.
+No product contains both value and indicator.
+
+While more than three weights remain, multiply them in `ceil(count/4)`
+evenly filled groups per level. Intermediate products stay per row.
+The final level includes the value or indicator. Without groups, only
+the term containing all masks has constant coefficient one in every
+row of the final sum. For that term the dealer shares one sum over
+all rows of all holders in its block. An empty block sends nothing.
+
+With groups the parties take local running sums of each product column.
+The marker map selects the `G` group ends from `wide` places with roles
+`(t+1,t+2,t)`. Each column uses new masks. Neighbour differences give
+the group sums. Each party adds its summands over holders. The opening
+step masks the resulting three summands as usual.
+
+**Message and draw order.** Each nonempty directed link carries one
+message per computing round. The first such round also carries the
+commitment comparison at the front of every link. Process joins in plan
+order, then fact holders in order, factors in order and rows in order.
+A pair consumes its seed in the same order on both sides. For a test
+the holder ranges are contiguous. The zero test precedes its amount
+step in each round. For pairs take register holders in plan order.
+For a row plan, each seed `k_j` between parties `j−1` and `j` has
+the following draw order in a match test. A zero length still uses a draw.
+
+1. Draw the cancelling XOR mask for all bins. Draw the second party's
+   table shares and shift words for dealer `j`, then the first party's
+   shift words for dealer `j−1`. Draw the second party's field shares
+   of `κ` for dealer `j`.
+2. For amounts draw a separate cancelling XOR mask for all bins.
+   For dealer `j` draw the second party's bit shares, field product
+   shares, packed `ρ₂` and field mask `μ₂`, in order. For dealer `j−1`
+   draw the first party's packed `ρ₁` and field mask `μ₁`.
+
+For each map column draw `ρ`, `z` and `m` as above. For each row product
+group draw one vector per factor, weights first and then the value and
+any indicator. Use increasing subset numbers for the product shares,
+with bit zero for the first factor. Skip singleton sets and sets with
+both final columns. In the ungrouped final level draw the single share
+of the full product sum at the last holder in the block. Process marker
+columns in value then indicator order.
 
 ## From SPARQL to a run
 
@@ -337,33 +435,53 @@ Count 64-bit words over all links. Each shared column costs two copies. Write `D
 for the length of a register store and `r = floor(64/l)`. Each register holder sends
 `2D` words and, for pairs, `2 ceil(D/r)` more. A fact holder sends `4B` words per join.
 For one join with few groups it sends another `2BC`, with `C` value columns including
-any group indicators. With reorderings the values have fixed length and the first
-two stages of the first reordering cost another `4B` words between parties.
+any group indicators. For individual rows the map and value costs are below.
 
-Put `N = FB` and let `P(k)` be twice the sum of `ceil(range length/k)` over the three
-ranges of `N` rows. The following costs count all three computing parties together.
+In the next table put `U = FB`. Let `P(k)` be twice the sum of
+`ceil(range length/k)` over the three ranges of `U` bins. Use the dealer
+ranges of the test, including empty ranges. The following costs count
+all three computing parties together.
 They omit headers, commitments and other costs independent of the choice.
 
 | Step | Rounds | Words |
 |---|---|---|
 | Local evaluation | 0 | 0 |
-| Product group of `d` factors, 2 through 4 | 1 per level | `N(2^d−1+2d)` per group |
-| Zero tests | 3 | `10N + P(10) + P(64)` |
-| Amounts per register holder | same 3 | `N(ceil(l(l+3)/128)+4) + P(r) + P(64)` |
-| Sum during tests, once | same 3 | `NC` |
-| Sum during tests, pairs | same 3 | `3NC` per register holder |
-| Reshare weights first | 1 more | `3N` |
+| Binary product group of `d` factors, 2 through 4 | 1 per level | `U(2^d−1+2d)` per group |
+| Zero tests | 3 | `10U + P(10) + P(64)` |
+| Amounts per register holder | same 3 | `U(ceil(l(l+3)/128)+4) + P(r) + P(64)` |
+| Sum during tests, once | same 3 | `UC` |
+| Sum during tests, pairs | same 3 | `3UC` per register holder |
+| Reshare weights first | 1 more | `3U` |
 
 Each level splits the factors evenly into `ceil(count/4)` groups. The product takes
 `ceil(log₄ R)` rounds for `R` holders counting once. Pair counting skips the product
 and runs a zero test for each holder. Joins share rounds. The planner uses the same
 word cost for bin selection and for choosing when to sum. One saved round is worth
-`2^17` words. Plans needing individual rows always reshare.
+`2^17` words. Summing bins directly takes no further rounds.
 
-For rows, each reordering costs three rounds. The first two reorderings are required.
-The third is needed with groups or multiple joins. Combining weights for `J` joins
-takes `ceil(log₂ J)` rounds. Grouped rows add one round for products with values and
-three for the group ends. Summing bins directly takes no further rounds.
+For individual rows write `W = wide`, `S_J = spread` for join `J` and `H`
+for the number of columns per row, one for the value and possibly one for
+the indicator. A map of length `m` costs the holder `2 ceil(m/2)` words.
+The planner includes the spread map and both computing rounds when
+choosing bins. The other row costs are independent of the bin count.
+
+| Step | Rounds | Words over all links |
+|---|---|---|
+| Fact values and maps | input | `2F(HW + Σ_J (ceil(S_J/2) + ceil(W/2)))` |
+| Marker maps with groups | input | `2F ceil(G/2)` |
+| Spread | 1 | `3F Σ_J S_J` |
+| Last order | 1 | `3F Σ_J S_J` |
+| Intermediate product of `d` weights | 1 per level | `FW(2d + 2^d−1−d)` per product |
+| Final products with `d` weights | 1 | `FW(2(d+H) + 2^d−1−d + H(2^d−1))` before summing |
+| Marker selection with groups | 1 | `3FHW` |
+
+In the final product count the shared weight subsets once. Without groups
+subtract `FW` and add `min(F,3)` for the full mask product sums. Each map
+uses three messages of its input length before batching. Each product has
+two directions between P and Q for factors and one from the dealer to Q
+for mask products. All joins and holders share the rounds. After any
+binary products, the tests take three rounds, the two maps take two, and
+up to three joins take one product round. Groups add one marker round.
 Opening one total takes one round. Opening totals with group presence or opening
 threshold bits takes three. Input and connection setup are outside the round count.
 Commitment comparison shares the first computing round.
@@ -390,7 +508,7 @@ the SPARQL source is
 Use UTF-8. The word `m` counts the supplied terms, in order, before any padding.
 It is zero without groups. The source is independent of the run identifier.
 
-**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/2`,
+**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/3`,
 the bytes of `Plan::to_text()`, then one line `sizes B h:q ...` per join with the
 participating register holders in order. The sizes are decimal. Each line ends
 with a newline. If present, `source` followed by a space and 64 lowercase hex
@@ -412,7 +530,8 @@ present. For each table it takes a salt of four words as the next draw of each s
 
 - A register table has the XOR column `S`, then for pair counting the packed XOR column `T`.
 - A fact table has one XOR column per join in order, then the field column `v`.
-  If needed the reorderings follow in join order, then the map for group ends.
+  For individual rows, each join in order contributes the spread map then
+  the last map. A single marker map follows if there are groups.
 
 Cut each column of `n` words at `floor(n/3)` and `floor(2n/3)`. In range `o`, parts
 `o` and `o+1` are draws from those two seeds. For XOR columns draw full words and
@@ -421,11 +540,13 @@ both parts from the value. Send part `o+2` to the two parties that hold it, in r
 order in one message per column. Even an empty column uses up
 its two draws of each seed. Each empty range still takes its two prescribed draws.
 
-- A *reordering* `M`, a list of different places in a list of `n` elements, is given as
-  `M[j] = s_0[s_1[s_2[j]]]`. The permutations `s_0` and `s_1` are draws of `k_1` and `k_2`. The holder sends
-  `s_2` to `P0` and `P2`. For the commitment, `s_2` is part 0, `s_0` part 1 and `s_1` part 2. In
-  the message and in the commitment a word has two places, the first in the low half, and an unused
-  half is 0.
+For each map use the roles above. The holder draws `s1` from its seed
+shared with A and B and `s2` from the one shared with B and C. It sends
+`s3` to A and C. The receivers reject any place outside `0..from` or used
+twice. A stage known to parties `X` and `X+1` goes into commitment part
+`X+1` at the position of this map in the item order. The message and the
+commitment pack two places per word, low half first, with an unused high
+half set to zero.
 
 **Commitments.** The commitment to part `j` of table `T` is
 `c_j = H("sparq-mpc/three-party-commitment/1" ‖ D ‖ holder ‖ T ‖ j ‖ salt_j ‖ words)`, with the words of
@@ -477,19 +598,23 @@ example with both stores and two fact lookups.
   rows, `G · B` more elements say with 1 or 0 whether there is such a row.
   In every group the zero row of an empty bin forces both its value in `v`
   and its row indicator to be zero.
-- *Otherwise* let the rows be `r_0, …, r_{m−1}`, where rows with equal keys and group may be merged, and
-  `N` the largest row limit. There is an order `last` of the rows, and for each join an order of the
-  rows in which equal keys are neighbours, with the different keys `k_0, k_1, …` in that order.
-  - The first reordering starts with `β(k_0), β(k_1), …`.
-  - The second gives place `i` to the first row of `k_i`, and a place that holds zero, which are those
-    from `min(B, N)` on, to every other row. No place assigned to an empty bin
-    in the first reordering may appear in the second.
-  - The third goes from the order of the join to `last`. It is left out for the first join of a query
-    without groups, whose order is `last`.
-  - `v` has the values in the order `last`, and 0 in all places without a row. With groups, `last` has
-    the rows of group 0, one place without a row, the rows of group 1, and so on. A last reordering
-    picks those `G` places. If the plan opens which groups have rows, a second list as long as `v`
-    has 1 for each row and 0 elsewhere.
+- *Otherwise* merge equal keys and group. Without groups use the order
+  after merging. With groups put the rows in group order and append a
+  marker after each group, even an empty one. Pad at the end to `wide`.
+  Column `v` contains values in that order. When presence is needed,
+  append an indicator column in the same order with one per real row.
+  Markers and padding have zero in both columns.
+  - For each join the spread map is a permutation of `0..spread`.
+    In increasing bin order take place `b` once and then one zero place
+    per additional row assigned to that bin. Fill the tail with zero
+    places. Take all zero places in increasing order starting at `B`.
+  - The last map selects distinct places from that spread order. A real
+    row takes its place from the run of its key's bin. No real row can
+    select an empty bin or the tail. Markers and padding use only spare
+    places. Check these conditions for every join against the same rows.
+  - The marker map selects exactly the marker positions in group order.
+    Check all maps by composing `s1[s2[s3[j]]]` with the prescribed
+    seed draws and checking the commitment part of each stage.
 
 An input proof must establish the whole relation, including the prescribed
 free columns and every word of all three parts. The key equations alone allow
@@ -507,8 +632,14 @@ costs no message because both the store and the rows are shared bit by bit.
 
 The three-round zero test looks up a masked index in a one-time truth table, a technique of Ishai et
 al. [10]. Couteau shrinks an equality test step by step in a related way [11]. That the third party
-deals the correlated randomness follows SecureNN [12]. Here each party deals for a third of the rows, so
-the load is even.
+deals the correlated randomness follows SecureNN [12]. Here the parties rotate the dealer
+over thirds or blocks of whole fact holders.
+
+Chase, Ghosh and Poburinnaya [13] use one-time correlations for a
+permutation known to one side. Laur, Willemson and Zhang [5] and Asharov
+et al. [14] use resharing for three-party shuffles. Here the map belongs
+to an input holder in a separate role from the computing parties. Each
+computing party misses one stage.
 
 - **LINQ** [6] has the same trust model, three parties of which one may be corrupt, and evaluates
   join-aggregate queries at linear cost. An owner hashes and sorts its table before sharing it, and the
@@ -522,7 +653,7 @@ the load is even.
 ## Later
 
 - **Oblivious sort** for keys that no holder knows, and for hidden group keys: shuffle with three
-  random permutations as above, then sort in the open by comparison bits.
+  random permutations, then sort in the open by comparison bits.
 - **Input that proves itself** and **active security**: out of scope here, see
   [`mpc-malicious-security-design.md`](./mpc-malicious-security-design.md).
 
@@ -554,3 +685,7 @@ The numbered references cover sharing, binning, reordering and related systems.
     <https://doi.org/10.1007/978-3-319-93387-0_16>
 12. Wagh, Gupta, Chandran. SecureNN: 3-Party Secure Computation for Neural Network Training. PoPETs 2019.
     <https://doi.org/10.2478/popets-2019-0035>
+13. Chase, Ghosh, Poburinnaya. Secret-Shared Shuffle. ASIACRYPT.
+    <https://doi.org/10.1007/978-3-030-64840-4_12>
+14. Asharov et al. Efficient Secure Three-Party Sorting with Applications to Data Analysis and Heavy Hitters.
+    CCS. <https://doi.org/10.1145/3548606.3560691>

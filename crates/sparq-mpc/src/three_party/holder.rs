@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256, Sha512};
 use super::math::{add, sub, Stream, CHUNK};
 use super::net::Link;
 use super::party::{random_seed, thirds};
-use super::plan::{words, Plan, Weight, CHOICES};
+use super::plan::{stage_parts, words, Plan, Weight, CHOICES};
 use super::store::{self, encode_store, store_key, StoreKey};
 use crate::partial::MpcError;
 
@@ -143,6 +143,7 @@ pub struct HolderRows {
 /// A reordering that only the holder knows: element `j` of the result is element `take[j]` of an
 /// input with `from` elements.
 struct Reorder {
+    roles: [usize; 3],
     from: usize,
     take: Vec<u32>,
 }
@@ -306,19 +307,16 @@ fn share(
                 }
                 Item::Reorder(reorder) => {
                     let stages = split_reorder(&reorder, &mut streams).map(|stage| pack(&stage));
-                    // Stage 0 belongs to part 1, stage 1 to part 2 and stage 2 to part 0.
-                    commits
-                        .par_iter_mut()
-                        .enumerate()
-                        .for_each(|(part, c)| c.words(&stages[(part + 2) % 3]));
-                    if let Some(kept) = &mut kept {
-                        for (part, all) in kept.parts.iter_mut().enumerate() {
-                            all.extend_from_slice(&stages[(part + 2) % 3]);
+                    for (stage, part) in stages.iter().zip(stage_parts(reorder.roles)) {
+                        commits[part].words(stage);
+                        if let Some(kept) = &mut kept {
+                            kept.parts[part].extend_from_slice(stage);
                         }
                     }
+                    let [a, _, c] = reorder.roles;
                     let [_, _, last] = stages;
-                    links[2].send(last.clone())?;
-                    links[0].send(last)?;
+                    links[a].send(last.clone())?;
+                    links[c].send(last)?;
                 }
             }
         }
@@ -373,8 +371,9 @@ fn split_reorder(reorder: &Reorder, streams: &mut [Stream; 3]) -> [Vec<u32>; 3] 
         }
         out
     };
-    let first = streams[1].permutation(reorder.from);
-    let second = streams[2].permutation(reorder.from);
+    let [ab, bc, _] = stage_parts(reorder.roles);
+    let first = streams[ab].permutation(reorder.from);
+    let second = streams[bc].permutation(reorder.from);
     let (back, back_again) = (inverse(&first), inverse(&second));
     let last = reorder
         .take
@@ -427,7 +426,11 @@ fn prepare(
     }
     if query.fact_rows[holder] > 0 {
         let mut items = vec![];
-        prepare_fact(plan, &rows.fact, &mut items)?;
+        let f = plan
+            .fact_holders
+            .binary_search(&holder)
+            .expect("positive limit");
+        prepare_fact(plan, f, &rows.fact, &mut items)?;
         tables.push((query.joins.len(), items));
     }
     Ok(tables)
@@ -480,7 +483,12 @@ fn prepare_register(
     Ok(())
 }
 
-fn prepare_fact(plan: &Plan, rows: &[FactRow], items: &mut Vec<Item>) -> Result<(), MpcError> {
+fn prepare_fact(
+    plan: &Plan,
+    f: usize,
+    rows: &[FactRow],
+    items: &mut Vec<Item>,
+) -> Result<(), MpcError> {
     let query = plan.query();
     let mut merged: HashMap<(&[JoinKey], usize), u64> = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -546,7 +554,7 @@ fn prepare_fact(plan: &Plan, rows: &[FactRow], items: &mut Vec<Item>) -> Result<
         items.push(Item::Column(values));
         return Ok(());
     }
-    reorder_rows(plan, &rows, &placed, items);
+    reorder_rows(plan, f, &rows, &placed, items);
     Ok(())
 }
 
@@ -561,16 +569,11 @@ struct Fact<'a> {
 /// The order in which a party applies them is described at [`super::query`].
 fn reorder_rows(
     plan: &Plan,
+    f: usize,
     rows: &[Fact],
     placed: &[(Vec<usize>, Vec<usize>)],
     items: &mut Vec<Item>,
 ) {
-    let limit = plan.rows;
-    let by_key = |join: usize| {
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by_key(|&r| placed[join].1[r]);
-        order
-    };
     // The last order: with groups, the rows of each group and then one marker row for it. After
     // that come rows that are not used.
     let mut last: Vec<Option<usize>> = vec![];
@@ -587,79 +590,106 @@ fn reorder_rows(
             last.push(None);
         }
     } else {
-        last.extend(by_key(0).into_iter().map(Some));
+        last.extend((0..rows.len()).map(Some));
     }
+    last.resize(plan.wide_rows(), None);
     let mut values: Vec<u64> = last
         .iter()
         .map(|r| r.map_or(0, |r| rows[r].value))
         .collect();
-    values.resize(plan.wide_rows(), 0);
     if plan.shows_groups() {
         values.extend(last.iter().map(|r| u64::from(r.is_some())));
-        values.resize(2 * plan.wide_rows(), 0);
     }
     items.push(Item::Column(values));
 
     for (join, (bins, key_of_row)) in placed.iter().enumerate() {
-        // 1. The used bins in the order of their keys, then others.
-        let total = plan.sizes[join].bins;
-        let kept = total.min(limit);
-        let mut used = vec![false; total];
-        bins.iter().for_each(|&b| used[b] = true);
-        let spare = (0..total).filter(|&b| !used[b]);
-        let take = bins
-            .iter()
-            .copied()
-            .chain(spare)
-            .take(kept)
-            .map(|b| b as u32)
-            .collect();
-        items.push(Item::Reorder(Reorder { from: total, take }));
-
-        // 2. Key `k` goes to its first row. The other rows get zeros, which start at `kept`.
-        let order = by_key(join);
-        let mut zeros = kept as u32..;
-        let mut zero = || zeros.next().expect("an endless range");
-        let mut take = Vec::with_capacity(limit);
-        for at in 0..limit {
-            let first =
-                at < order.len() && (at == 0 || key_of_row[order[at]] != key_of_row[order[at - 1]]);
-            take.push(if first {
-                key_of_row[order[at]] as u32
-            } else {
-                zero()
-            });
-        }
+        let from = plan.spread(join);
+        let [spread, order] = plan.maps(f, join);
+        let [first, second] = spread_maps(plan.sizes[join].bins, from, bins, key_of_row, &last);
         items.push(Item::Reorder(Reorder {
-            from: kept + limit,
-            take,
+            roles: spread,
+            from,
+            take: first,
         }));
-
-        // 3. From the order by key to the last order.
-        if join > 0 || plan.sorts_groups() {
-            let mut at = vec![0u32; rows.len()];
-            order
-                .iter()
-                .enumerate()
-                .for_each(|(position, &r)| at[r] = position as u32);
-            let mut marker = limit as u32..;
-            let mut unused = rows.len() as u32..;
-            let mut take: Vec<u32> = last
-                .iter()
-                .map(|r| r.map_or_else(|| marker.next().expect("endless"), |r| at[r]))
-                .collect();
-            take.extend(unused.by_ref().take(plan.wide_rows() - last.len()));
-            items.push(Item::Reorder(Reorder {
-                from: plan.wide_rows(),
-                take,
-            }));
-        }
+        items.push(Item::Reorder(Reorder {
+            roles: order,
+            from,
+            take: second,
+        }));
     }
-    // 4. The marker of each group.
     if plan.sorts_groups() {
         items.push(Item::Reorder(Reorder {
+            roles: plan.markers(f),
             from: plan.wide_rows(),
             take: markers,
         }));
+    }
+}
+
+/// Each bin starts with its difference. Extra copies and trailing places take
+/// zeros from the end of the input. The last map uses a distinct place even
+/// for a marker or padding, where the value and indicator are both zero.
+fn spread_maps(
+    bins: usize,
+    spread: usize,
+    placed: &[usize],
+    keys: &[usize],
+    last: &[Option<usize>],
+) -> [Vec<u32>; 2] {
+    let mut next = vec![0; bins];
+    for &key in keys {
+        next[placed[key]] += 1;
+    }
+    let mut first = Vec::with_capacity(spread);
+    let mut zeros = bins as u32..spread as u32;
+    for (bin, count) in next.iter_mut().enumerate() {
+        let copies = (*count).max(1) - 1;
+        *count = first.len();
+        first.push(bin as u32);
+        first.extend(zeros.by_ref().take(copies));
+    }
+    first.extend(zeros);
+    let mut used = vec![false; spread];
+    let positions: Vec<_> = keys
+        .iter()
+        .map(|&key| {
+            let at = &mut next[placed[key]];
+            let place = *at;
+            used[place] = true;
+            *at += 1;
+            place as u32
+        })
+        .collect();
+    let mut spare = (0..spread).filter(|&i| !used[i]);
+    let second = last
+        .iter()
+        .map(|row| match row {
+            Some(r) => positions[*r],
+            None => spare.next().expect("spread covers all rows") as u32,
+        })
+        .collect();
+    [first, second]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spread_covers_empty_bins_copies_and_padding() {
+        // The row limit can exceed the number of bins in this map.
+        // Even more groups than bins may make the last order as long as the spread.
+        let empty = [None; 11];
+        let [map, order] = spread_maps(3, 11, &[], &[], &empty);
+        assert!(map.into_iter().eq(0..11));
+        assert!(order.into_iter().eq(0..11));
+
+        let mut last = empty;
+        for (i, r) in [2, 0, 3, 1, 4].into_iter().enumerate() {
+            last[2 * i] = Some(r);
+        }
+        let [map, order] = spread_maps(3, 11, &[1], &[0; 5], &last);
+        assert_eq!(map, [0, 1, 3, 4, 5, 6, 2, 7, 8, 9, 10]);
+        assert_eq!(order, [3, 0, 1, 6, 4, 7, 2, 8, 5, 9, 10]);
     }
 }

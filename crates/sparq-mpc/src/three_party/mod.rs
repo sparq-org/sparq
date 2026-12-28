@@ -33,6 +33,25 @@
 //! Holders are trusted to share well-formed rows. The links must be private and
 //! authenticated, and [`Link`] does not provide that. There has been no external review.
 //!
+//! A holder sends each party two parts. The missing seed hides the original
+//! column, and a secret salt hides the missing part in the commitment list.
+//! Each party knows only two of the three map stages. The missing permutation
+//! or selection leaves the map hidden. Parties compare only a hash of the
+//! commitments they already have.
+//!
+//! For a hidden reordering, A and B mask their two inputs with a random
+//! split and a random mask on the sum. C knows neither. B sends A a permuted
+//! mask hidden by a fresh field vector shared with C. B receives nothing.
+//! A and C now hold the output. This takes one round per map. Two maps
+//! bring bin weights to individual rows. Groups need one more for the ends.
+//!
+//! In a row product, each side sends each factor hidden by a mask it
+//! shares with the dealer. The dealer receives no factors and sends only
+//! shares of mask products hidden by fresh random shares at the other side.
+//! Test messages use masked summands, split lookup tables, random shifts
+//! and fresh bit masks. Before opening, cancelling masks hide individual
+//! summands. Only the requested result survives their cancellation.
+//!
 //! The protocol, its costs, and the probability that a holder has to give up are in
 //! `research/mpc-three-party-engine.md`.
 
@@ -42,6 +61,7 @@ mod net;
 mod party;
 mod plan;
 mod query;
+mod reorder;
 pub mod sparql;
 mod store;
 mod tables;

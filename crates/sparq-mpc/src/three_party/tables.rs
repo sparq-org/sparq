@@ -1,6 +1,6 @@
 //! Zero tests and thresholds in three rounds, with tables that are used once.
 //!
-//! Roles rotate over thirds of the rows. The dealer keeps a summand s.
+//! Roles rotate over thirds or whole fact holders. The dealer keeps a summand s.
 //! First and second exchange theirs to get t. Addition is either XOR
 //! (exclusive or) or field addition. In each exchange a fresh mask shared
 //! with the dealer hides the sender's summand from its peer. The three
@@ -21,13 +21,19 @@
 //! masks are independently shared, so they give no extra information.
 //! Unused packing bits are zero or independent random bits. These
 //! arguments assume one semi-honest computing party observes the run.
+//!
+//! Row products use two summands. Each side masks each factor with
+//! fresh randomness shared with the dealer, unknown to the other side.
+//! The dealer sees neither message. Every product of masks it sends
+//! to Q has a fresh random share known only to P and the dealer.
+//! This includes the single sum sent for an ungrouped block.
 
 use std::ops::Range;
 
 use rayon::prelude::*;
 
 use super::math::{add, binary_mul, mul, reduce, sub, Stream, CHUNK, MASK, P};
-use super::party::{Heard, Party, Roles, Round};
+use super::party::{thirds, Heard, Party, Roles, Round};
 use super::plan::{factors, share_words};
 use super::store;
 use crate::partial::MpcError;
@@ -197,13 +203,14 @@ impl Party {
         &mut self,
         mut summand: Vec<u64>,
         kind: Kind,
+        ranges: [Range<usize>; 3],
         round: &mut Round,
     ) -> ZeroTests {
         match kind {
             Kind::Field => self.hide(&mut summand),
             Kind::Xor => self.hide_xor(&mut summand, MASK),
         }
-        let roles = self.roles(summand.len());
+        let roles = self.roles(ranges);
         let (sides, [tables, of_second, of_first]) = self.sides(&roles, &summand, [ZERO_TABLES, 1]);
         let hidden_numbers = self.own.field(roles.dealer.len());
         let second_numbers = self.after.field(roles.second.len());
@@ -539,7 +546,7 @@ impl Party {
         round: &mut Round,
     ) -> Thresholds {
         self.hide(&mut summand);
-        let roles = self.roles(summand.len());
+        let roles = self.roles(thirds(summand.len()));
         let (sides, [tables, of_second, of_first]) =
             self.sides(&roles, &summand, [2 * BAR, 2 * COUNTS]);
         let mut message = vec![0; 2 * BAR * roles.dealer.len()];
@@ -703,7 +710,7 @@ impl Party {
             return Product { factors, second };
         }
         factors.iter_mut().for_each(|f| self.hide_xor(f, MASK));
-        let roles = self.roles(factors[0].len());
+        let roles = self.roles(thirds(factors[0].len()));
         let terms = (1 << factors.len()) - 1;
         let mut message = self.own.bits(terms * roles.dealer.len());
         let mut second = self.after.bits(terms * roles.second.len());
@@ -744,7 +751,7 @@ impl Party {
         if count == 1 {
             return factors.pop().expect("there is one");
         }
-        let roles = self.roles(factors[0].len());
+        let roles = self.roles(thirds(factors[0].len()));
         let terms = (1 << count) - 1;
         let first = heard.previous(terms * roles.first.len());
         let of_second = heard.next(count * roles.first.len());
@@ -774,6 +781,245 @@ impl Party {
                 });
         }
         out
+    }
+}
+
+/// One holder's columns, split over P and Q. The dealer has zero summands.
+pub(crate) struct RowFactors {
+    pub(crate) dealer: usize,
+    pub(crate) weights: Vec<Vec<u64>>,
+    pub(crate) values: Vec<Vec<u64>>,
+}
+
+/// One product, or two with the same weights and different last factors.
+/// A bit set in a subset stands for one factor. No subset uses both
+/// the value and the indicator.
+struct RowProduct {
+    role: usize,
+    masked: Vec<Vec<u64>>,
+    shares: Vec<Vec<u64>>,
+    outputs: usize,
+    sum: bool,
+    last: bool,
+}
+
+impl Party {
+    /// Reduce weights in groups of at most four. Only the last level
+    /// includes the value and any indicator. All holders share each round.
+    pub(crate) fn multiply_rows(
+        &mut self,
+        mut rows: Vec<RowFactors>,
+        sum: bool,
+    ) -> Result<Vec<Vec<Vec<u64>>>, MpcError> {
+        while rows[0].weights.len() > 3 {
+            let mut round = Round::default();
+            let mut level = vec![];
+            let per = rows[0].weights.len().div_ceil(4);
+            for row in &mut rows {
+                let count = row.weights.len();
+                let mut inputs = std::mem::take(&mut row.weights).into_iter();
+                for size in factors(count) {
+                    let group = inputs.by_ref().take(size).collect();
+                    level.push(self.start_rows(row.dealer, group, 1, None, false, &mut round));
+                }
+            }
+            let mut heard = self.exchange(round)?;
+            let mut level = level.into_iter();
+            for row in &mut rows {
+                row.weights = level
+                    .by_ref()
+                    .take(per)
+                    .flat_map(|p| p.finish(&mut heard))
+                    .collect();
+            }
+        }
+        let mut round = Round::default();
+        let mut level = vec![];
+        let mut block = 0;
+        let mut rows = rows.into_iter().peekable();
+        while let Some(mut row) = rows.next() {
+            let last = rows.peek().is_none_or(|next| next.dealer != row.dealer);
+            let outputs = row.values.len();
+            row.weights.extend(row.values);
+            level.push(self.start_rows(
+                row.dealer,
+                row.weights,
+                outputs,
+                sum.then_some(&mut block),
+                last,
+                &mut round,
+            ));
+        }
+        let mut heard = self.exchange(round)?;
+        Ok(level.into_iter().map(|p| p.finish(&mut heard)).collect())
+    }
+
+    fn start_rows(
+        &mut self,
+        dealer: usize,
+        mut factors: Vec<Vec<u64>>,
+        outputs: usize,
+        block: Option<&mut u64>,
+        last: bool,
+        round: &mut Round,
+    ) -> RowProduct {
+        let role = (self.id + 3 - dealer) % 3; // dealer, P, Q
+        let n = factors[0].len();
+        // Each subset contains the shared weights it needs and at most
+        // one of the final factors. Their bits are above all weight bits.
+        let weights = factors.len() - outputs;
+        let mut shares = vec![vec![]; (outputs + 1) << weights];
+        for (i, x) in factors.iter_mut().enumerate() {
+            let a = &mut shares[1 << i];
+            match role {
+                0 => {
+                    *a = self.after.field(n);
+                    for (v, q) in a.iter_mut().zip(self.own.field(n)) {
+                        *v = add(*v, q);
+                    }
+                }
+                1 => {
+                    *a = self.own.field(n);
+                    for (v, &mask) in x.iter_mut().zip(a.iter()) {
+                        *v = sub(*v, mask);
+                    }
+                    round.to_next.extend_from_slice(x);
+                    round.from_next += n;
+                }
+                _ => {
+                    *a = self.after.field(n);
+                    for (v, &mask) in x.iter_mut().zip(a.iter()) {
+                        *v = sub(*v, mask);
+                    }
+                    round.to_previous.extend_from_slice(x);
+                    round.from_previous += n;
+                }
+            }
+        }
+        let sum = block.is_some();
+        let full = shares.len() - 1;
+        for set in 1..=full {
+            if set.is_power_of_two() {
+                continue;
+            }
+            let total = sum && set == full;
+            let words = if total { usize::from(last) } else { n };
+            match role {
+                0 => {
+                    let rest = set & (set - 1);
+                    let products = shares[rest]
+                        .iter()
+                        .zip(&shares[set - rest])
+                        .map(|(&x, &y)| mul(x, y));
+                    if total {
+                        let acc = block.expect("ungrouped sum");
+                        *acc = products.fold(*acc, add);
+                        if last {
+                            round.to_previous.push(sub(*acc, self.after.field(1)[0]));
+                            *acc = 0;
+                        }
+                        break;
+                    }
+                    let product: Vec<_> = products.collect();
+                    round.to_previous.extend(
+                        product
+                            .iter()
+                            .zip(self.after.field(n))
+                            .map(|(&x, p)| sub(x, p)),
+                    );
+                    shares[set] = product;
+                }
+                1 => {
+                    if words > 0 {
+                        shares[set] = self.own.field(words);
+                    }
+                }
+                _ => round.from_next += words,
+            }
+        }
+        if role == 0 {
+            shares.clear();
+        }
+        RowProduct {
+            role,
+            masked: factors,
+            shares,
+            outputs,
+            sum,
+            last,
+        }
+    }
+}
+
+impl RowProduct {
+    fn finish(mut self, heard: &mut Heard) -> Vec<Vec<u64>> {
+        let n = self.masked[0].len();
+        if self.role == 0 {
+            return vec![vec![0; if self.sum { 1 } else { n }]; self.outputs];
+        }
+        for x in &mut self.masked {
+            let peer = if self.role == 1 {
+                heard.next(n)
+            } else {
+                heard.previous(n)
+            };
+            for (v, other) in x.iter_mut().zip(peer) {
+                *v = add(*v, other);
+            }
+        }
+        let weights = self.masked.len() - self.outputs;
+        let common = (1 << weights) - 1;
+        let end = self.shares.len();
+        if self.role == 2 {
+            for set in 1usize..end {
+                if !set.is_power_of_two() {
+                    let words = if self.sum && set == end - 1 {
+                        usize::from(self.last)
+                    } else {
+                        n
+                    };
+                    self.shares[set] = heard.next(words);
+                }
+            }
+        }
+        (0..self.outputs)
+            .map(|column| {
+                let last = 1 << (weights + column);
+                let full = last | common;
+                // Expand the last factor first. For each remaining subset
+                // combine the terms with and without the next mask.
+                let row = |i: usize| {
+                    let mut terms = [0; 1 << (FACTORS - 1)];
+                    for (set, term) in terms.iter_mut().enumerate().take(common + 1) {
+                        let a = if set == 0 {
+                            u64::from(self.role == 1)
+                        } else {
+                            self.shares[set][i]
+                        };
+                        let b = if self.sum && set == common {
+                            0
+                        } else {
+                            self.shares[set | last][i]
+                        };
+                        *term = add(mul(a, self.masked[weights + column][i]), b);
+                    }
+                    for j in (0..weights).rev() {
+                        for set in 0..1 << j {
+                            terms[set] =
+                                add(mul(terms[set], self.masked[j][i]), terms[set | (1 << j)]);
+                        }
+                    }
+                    terms[0]
+                };
+                let products = (0..n).into_par_iter().with_min_len(GRAIN).map(row);
+                if self.sum {
+                    let all = self.shares[full].first().copied().unwrap_or(0);
+                    vec![add(products.reduce(|| 0, add), all)]
+                } else {
+                    products.collect()
+                }
+            })
+            .collect()
     }
 }
 
@@ -1128,7 +1374,7 @@ mod tests {
             let mut round = Round::default();
             let n = 60;
             party.start_product(vec![vec![0; n]; 4], &mut round);
-            let roles = party.roles(n);
+            let roles = party.roles(thirds(n));
             let mut factors = vec![];
             for j in 0..4 {
                 let masks: Vec<_> = own
@@ -1157,5 +1403,124 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Replay the seed draws independently. Even a missing mask that cancels
+    /// in the result, or leaves a uniform marginal, must change this transcript.
+    #[test]
+    fn every_row_message_uses_fresh_masks() {
+        use super::super::{reorder::SplitMap, tests::with_shares};
+        with_shares(&[], |party, _| {
+            let n = 3;
+            let mut seeds = [101, 102, 103].map(Stream::for_test);
+            let id = party.id;
+            party.own = seeds[id].clone();
+            party.after = seeds[(id + 1) % 3].clone();
+            let map = SplitMap {
+                roles: [0, 1, 2],
+                from: n,
+                len: n,
+                stages: [(); 3].map(|_| vec![0, 1, 2]),
+            };
+            let mut ones = vec![];
+            let trials = 128;
+            for trial in 0..=trials {
+                let x = if trial == trials { 9 } else { 0 };
+                let mut expected: [[Vec<u64>; 3]; 3] = Default::default();
+                let mut received = vec![];
+                // A = 0, B = 1, C = 2. Identity stages leave the masks in draw order.
+                let mut round = Round::default();
+                let _step = party.start_reorder(&[x; 3], &map, &mut round);
+                let rho = seeds[1].field(n);
+                let z = seeds[1].field(n);
+                let m = seeds[2].field(n);
+                for i in 0..n {
+                    expected[0][2].push(add(sub(x, rho[i]), z[i]));
+                    expected[1][2].push(sub(x, z[i]));
+                    expected[1][0].push(sub(rho[i], m[i]));
+                }
+                receive(party, round, &expected, &mut received)?;
+                // Dealer 0, P = 1, Q = 2. Two weights, then the value
+                // and, for groups, the indicator.
+                for outputs in [1, 2] {
+                    let mut round = Round::default();
+                    let total = outputs == 1;
+                    let count = 2 + outputs;
+                    let mut sum = 0;
+                    party.start_rows(
+                        0,
+                        vec![vec![x; n]; count],
+                        outputs,
+                        total.then_some(&mut sum),
+                        true,
+                        &mut round,
+                    );
+                    expected = Default::default();
+                    let mut masks = vec![];
+                    for _ in 0..count {
+                        let (p, q) = (seeds[1].field(n), seeds[0].field(n));
+                        expected[1][2].extend(p.iter().map(|&a| sub(x, a)));
+                        expected[2][1].extend(q.iter().map(|&a| sub(x, a)));
+                        masks.push((0..n).map(|i| add(p[i], q[i])).collect::<Vec<_>>());
+                    }
+                    for set in [3, 5, 6, 7, 9, 10, 11]
+                        .into_iter()
+                        .take(if total { 4 } else { 7 })
+                    {
+                        let product = |i: usize| {
+                            (0..count)
+                                .filter(|&k| set & (1 << k) != 0)
+                                .fold(1, |v, k| mul(v, masks[k][i]))
+                        };
+                        if total && set == 7 {
+                            expected[0][2]
+                                .push(sub((0..n).map(product).fold(0, add), seeds[1].field(1)[0]));
+                        } else {
+                            expected[0][2].extend(
+                                seeds[1]
+                                    .field(n)
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, p)| sub(product(i), p)),
+                            );
+                        }
+                    }
+                    receive(party, round, &expected, &mut received)?;
+                }
+                if trial == 0 {
+                    ones.resize(received.len(), 0);
+                }
+                assert_eq!(received.len(), ones.len());
+                if trial < trials {
+                    for (bits, word) in ones.iter_mut().zip(received) {
+                        *bits += word.count_ones();
+                    }
+                }
+            }
+            for bits in ones {
+                let fraction = bits as f64 / (61 * trials) as f64;
+                assert!((0.46..0.54).contains(&fraction));
+            }
+            Ok(())
+        });
+
+        fn receive(
+            party: &mut Party,
+            round: Round,
+            sent: &[[Vec<u64>; 3]; 3],
+            received: &mut Vec<u64>,
+        ) -> Result<(), MpcError> {
+            let (next, prev) = (round.from_next, round.from_previous);
+            let mut heard = party.exchange(round)?;
+            let id = party.id;
+            for (i, words) in [heard.next(next), heard.previous(prev)]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(words, sent[(id + i + 1) % 3][id]);
+                received.extend(words);
+            }
+            Ok(())
+        }
     }
 }

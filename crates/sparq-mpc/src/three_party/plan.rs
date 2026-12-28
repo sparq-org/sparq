@@ -4,6 +4,8 @@
 //! number of bins and the step of each binary store.
 //! [`placement_bound`] and [`store_bound`] give the probability that a holder's keys do not fit.
 
+use std::ops::Range;
+
 use sha2::{Digest, Sha256};
 
 use super::math::P;
@@ -179,7 +181,15 @@ impl Plan {
         let sizes: Vec<_> = query
             .joins
             .iter()
-            .map(|join| join_sizes(join, rows, fact_holders.len(), query.columns()))
+            .map(|join| {
+                join_sizes(
+                    join,
+                    rows,
+                    fact_holders.len(),
+                    query.columns(),
+                    query.groups,
+                )
+            })
             .collect();
         let tests = sizes.iter().try_fold(0u64, |total, size| {
             let bins = (fact_holders.len() as u64).checked_mul(size.bins as u64)?;
@@ -243,16 +253,17 @@ impl Plan {
         self.query.columns() == 0
     }
 
-    /// Whether the sums are computed together with the zero tests. If not, the parties first compute
-    /// the weight of each bin, which takes one more round.
+    /// Whether the sums are computed together with the zero tests.
     pub(crate) fn sums_with_tests(&self) -> bool {
-        cost(
-            &self.sizes[0],
-            &self.query.joins[0],
-            self.fact_holders.len(),
-            self.query.columns(),
-        )
-        .1
+        !self.needs_rows()
+            && cost(
+                &self.sizes[0],
+                &self.query.joins[0],
+                self.fact_holders.len(),
+                self.query.columns(),
+                0,
+            )
+            .1
     }
 
     /// Whether the rows are put in groups by a hidden reordering.
@@ -280,11 +291,48 @@ impl Plan {
             }
     }
 
+    pub(crate) fn spread(&self, join: usize) -> usize {
+        spread_len(self.rows, self.query.groups, self.sizes[join].bins)
+    }
+
+    /// The party missing the row weights of fact holder number f.
+    pub(crate) fn block(&self, f: usize) -> usize {
+        3 * f / self.fact_holders.len()
+    }
+
+    /// The roles A, B, C for spreading and then bringing the rows into their last order.
+    pub(crate) fn maps(&self, f: usize, join: usize) -> [[usize; 3]; 2] {
+        let t = self.block(f);
+        let c = (t + join) % 3;
+        let (first, second) = ((c + 1) % 3, (c + 2) % 3);
+        match (t + 3 - c) % 3 {
+            0 => [[first, second, c], [first, c, second]],
+            1 => [[first, second, c], [c, first, second]],
+            _ => [[second, first, c], [c, second, first]],
+        }
+    }
+
+    pub(crate) fn markers(&self, f: usize) -> [usize; 3] {
+        let t = self.block(f);
+        [(t + 1) % 3, (t + 2) % 3, t]
+    }
+
+    pub(crate) fn test_ranges(&self, join: usize) -> [Range<usize>; 3] {
+        let bins = self.sizes[join].bins;
+        let facts = self.fact_holders.len();
+        if !self.needs_rows() {
+            return super::party::thirds(bins * facts);
+        }
+        let mut ranges = blocks(facts, bins);
+        ranges.rotate_right(join % 3);
+        ranges
+    }
+
     /// Programs compare this SHA-256 digest before they start. It covers the version tag,
     /// [`Plan::to_text`] including the run and any source, and one line per join with
     /// the bin count and register holders and their steps.
     pub fn digest(&self) -> [u64; 4] {
-        let mut text = format!("sparq-mpc/three-party-plan/2\0{}", self.to_text());
+        let mut text = format!("sparq-mpc/three-party-plan/3\0{}", self.to_text());
         for sizes in &self.sizes {
             text += &format!("sizes {}", sizes.bins);
             for (holder, step) in &sizes.steps {
@@ -446,21 +494,52 @@ pub(crate) fn factors(count: usize) -> impl Iterator<Item = usize> {
     (0..groups).map(move |i| (i + 1) * count / groups - i * count / groups)
 }
 
+/// There is space both for a difference per bin and for all group markers.
+/// With no groups, the single nominal group fits within the bins.
+fn spread_len(rows: usize, groups: usize, bins: usize) -> usize {
+    rows + bins.max(groups)
+}
+
+/// Invert floor(3f/F) to find each block of whole fact holders.
+fn blocks(facts: usize, bins: usize) -> [Range<usize>; 3] {
+    let start = |t: usize| (t * facts).div_ceil(3) * bins;
+    std::array::from_fn(|t| start(t)..start(t + 1))
+}
+
+/// Each stage belongs to the part shared by the two parties that know it.
+/// The party missing part j is j+1.
+pub(crate) fn stage_parts([a, b, c]: [usize; 3]) -> [usize; 3] {
+    [c, a, b].map(|missing| (missing + 2) % 3)
+}
+
 /// Words sent by all holders and parties that vary with the bins or the choice of
 /// when to sum. The second result says whether to sum during the tests.
-pub(super) fn cost(sizes: &Sizes, join: &Join, facts: usize, columns: usize) -> (usize, bool) {
+pub(super) fn cost(
+    sizes: &Sizes,
+    join: &Join,
+    facts: usize,
+    columns: usize,
+    spread: usize,
+) -> (usize, bool) {
     let n = sizes.bins * facts;
+    // Rotating the three ranges does not change the total cost.
+    let ranges = if columns == 0 {
+        blocks(facts, sizes.bins)
+    } else {
+        super::party::thirds(n)
+    };
     let packed = |per: usize| {
-        (0..3)
-            .map(|i| {
-                let rows = (i + 1) * n / 3 - i * n / 3;
-                2 * rows.div_ceil(per)
-            })
+        ranges
+            .iter()
+            .map(|r| 2 * r.len().div_ceil(per))
             .sum::<usize>()
     };
-    // Two copies of the fact rows and values. With reorderings only
-    // the first two stages of the first map depend on the bin count.
-    let mut words = n * (4 + if columns == 0 { 4 } else { 2 * columns });
+    let mut words = n * (4 + 2 * columns);
+    if columns == 0 {
+        // Two copies of the packed spread map and two full reorderings.
+        // The last map, values, products and markers have fixed lengths.
+        words += facts * (2 * spread.div_ceil(2) + 6 * spread);
+    }
     let mut with = 0;
     for &(holder, step) in &sizes.steps {
         let len = super::store::length(sizes.bins, step);
@@ -488,12 +567,15 @@ pub(super) fn cost(sizes: &Sizes, join: &Join, facts: usize, columns: usize) -> 
     }
     // Seven table words, kappa, two summands, counts and hidden bits.
     words += count * (10 * n + packed(10) + packed(64));
+    if columns == 0 {
+        return (words, false);
+    }
     let without = 3 * n + ROUND;
-    let together = columns != 0 && with <= without;
+    let together = with <= without;
     (words + if together { with } else { without }, together)
 }
 
-fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize) -> Sizes {
+fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize, groups: usize) -> Sizes {
     let mut bins = bins_for(fact_rows);
     let mut best = None;
     let mut least = usize::MAX;
@@ -507,7 +589,8 @@ fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize) -> Si
             .collect();
         if let Some(steps) = steps {
             let sizes = Sizes { bins, steps };
-            let words = cost(&sizes, join, facts, columns).0;
+            let spread = spread_len(fact_rows, groups, bins);
+            let words = cost(&sizes, join, facts, columns, spread).0;
             if words >= least {
                 return best.expect("the previous size fit");
             }
@@ -886,7 +969,7 @@ mod tests {
                 register_rows: vec![register, 0, 1],
                 weight: Weight::Once,
             };
-            join_sizes(&join, fact, 1, 1)
+            join_sizes(&join, fact, 1, 1, 1)
         };
         let (same, large) = (sizes(5000, 5000), sizes(10, 1 << 20));
         assert_eq!(same.bins, bins_for(5000));
