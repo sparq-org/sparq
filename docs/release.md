@@ -139,6 +139,12 @@ Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` (Keep-a-Changelog form
 Added / Changed / Fixed / Removed). Performance claims go in only with a pointer to the
 measurement (e.g. `bench/qlever-baselines.md`). Add the compare/tag link at the bottom.
 
+### v0.1.10
+
+Same pipeline as v0.1.9, outside the 24-hour interval. The Python source package needs the
+patched vendored crates, so check that the sdist build is green before dispatching
+`publish.yml`. npm has no 0.1.9, so publish all three npm packages again.
+
 ### v0.1.9
 
 Same pipeline as v0.1.8, well outside the 24-hour interval, so no cadence exception. Confirm
@@ -574,7 +580,10 @@ The bare `sparq` distribution name is taken (see §0a), so `[project].name` is `
 
 [`publish.yml`](../.github/workflows/publish.yml) builds manylinux x86_64/aarch64,
 macOS arm64/x64, and Windows x64 wheels plus an sdist, then publishes through PyPI OIDC
-Trusted Publishing with native PEP-740 attestations. The only remaining prerequisite is
+Trusted Publishing with native PEP-740 attestations. The upload waits for the sdist, so
+`python.yml` builds and installs it on pull requests too. The sdist carries `vendor/`
+except `vendor/zk-sdk`, so a new `[patch.crates-io]` entry in the root `Cargo.toml` needs
+nothing more if its crate lives elsewhere in `vendor/`. The only remaining prerequisite is
 the pending publisher registration in §8b; no manual PyPI bootstrap upload is needed.
 
 <!-- [OPUS-4.8] sq-v286.11 (maintainer #758): CI publishing via OIDC trusted publishing. -->
