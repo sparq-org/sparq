@@ -742,6 +742,22 @@ fn nested_cuts_are_limited() {
         assert!(too_deep(&above));
         refuse_live(&above);
     }
+    let offset: fn(String) -> String = |q| format!("SELECT ?x {{ {{ {q} }} }} OFFSET 1");
+    let exists: fn(String) -> String =
+        |q| format!("SELECT ?x {{ ?s <urn:p> ?x FILTER EXISTS {{ {{ {q} LIMIT 1 }} }} }}");
+    for wrap in [offset, exists] {
+        assert!(!too_deep(&nest(CUTS, wrap)));
+        assert!(too_deep(&nest(CUTS + 1, wrap)));
+    }
+    // Different cuts share one limit. Siblings do not add up.
+    let half = nest(CUTS / 2, least);
+    let mixed = |n| (0..n).fold(half.clone(), |q, _| page(q));
+    assert!(!too_deep(&mixed(CUTS / 2)));
+    assert!(too_deep(&mixed(CUTS / 2 + 1)));
+    let full = nest(CUTS, page);
+    assert!(!too_deep(&format!(
+        "SELECT ?x {{ {{ {full} }} {{ {full} }} UNION {{ {full} }} }}"
+    )));
     let same: fn(String) -> String = |q| format!("SELECT ?x {{ {{ {q} }} FILTER(?x != 1) }}");
     assert!(!too_deep(&nest(CUTS + 1, same)));
 }

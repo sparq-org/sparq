@@ -4,7 +4,10 @@
 //! fails here or behaves like some row that the issuer could have signed. The
 //! relations between the three words of one cell (identity, kind and value)
 //! and the preimages of hashed terms stay the statement of the issuer. They
-//! describe its own rows only. [`Sort`] keeps them from reaching others.
+//! describe its own rows only. [`Sort`] keeps them from reaching others, and
+//! `order::key` ties the identity of a sorted short string to its value. The
+//! numeric profile also signs separate sort words for quantities and subjects.
+//! There the issuer states that equal terms have equal words.
 use super::*;
 use ark_ff::Field;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};

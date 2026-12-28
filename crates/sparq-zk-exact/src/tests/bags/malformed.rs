@@ -396,3 +396,48 @@ fn a_signed_literal_is_never_a_fresh_blank_node() {
         assert!(!valid(&t, p));
     }
 }
+
+#[test]
+fn two_names_with_one_value_cannot_hide_a_third_party_row() {
+    let name = "<https://schema.org/name>";
+    let honest = Imported::import(&credential(1, &format!("<urn:9> {name} \"a\" .\n"))).unwrap();
+    let facts = ["<urn:1>", "<urn:2>"]
+        .map(|s| format!("{s} {name} \"a\" .\n{s} {name} \"b\" .\n"))
+        .concat();
+    let word = |s: &str| encode(&Literal::new_simple_literal(s).into()).unwrap();
+    // Everyone but the first name of each subject drops out. With real terms
+    // the smaller of the two names is first both times and stays.
+    let rest = |s: &str| {
+        format!("{{ {{ {s} {name} ?x }} MINUS {{ SELECT ?x {{ {s} {name} ?x }} ORDER BY ?x LIMIT 1 }} }}")
+    };
+    let q = format!(
+        "ASK {{ <urn:9> {name} ?x MINUS {} MINUS {} }}",
+        rest("<urn:1>"),
+        rest("<urn:2>")
+    );
+    let regular = Imported::import(&credential(2, &facts)).unwrap();
+    assert!(answer(&q, &[&honest, &regular]));
+    // Another identity with the value of "a", first in one group only.
+    let odd = forge(2, &facts, |t| {
+        let subject =
+            |i: u8| encode(&NamedNode::new_unchecked(format!("urn:{i}")).into()).unwrap()[0];
+        let page = &mut t.pages[NAME];
+        page.sort_by_key(|row| {
+            let first = if row[0] == subject(1) { "b" } else { "a" };
+            (
+                row[0] == Fr::from(0),
+                row[0] != subject(1),
+                row[3] != word(first)[0],
+            )
+        });
+        for row in page.iter_mut().filter(|row| row[3] == word("b")[0]) {
+            row[5] = word("a")[2];
+        }
+    });
+    let r = req(&q, 2);
+    let plan = r.admit(r.verification_key).unwrap();
+    let p = Relation::select(&r, &plan, &[&honest, &odd], &Inputs::default());
+    let hidden =
+        p.is_ok_and(|p| valid(&local(r.shape().unwrap()), p.clone()) && !p.statement.answer);
+    assert!(!hidden);
+}
