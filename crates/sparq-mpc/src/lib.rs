@@ -300,6 +300,8 @@ pub mod oblivious_join;
 // wasm-exclusion invariant is preserved (only std::net / std::io / std::process).
 pub mod netprofiles;
 pub mod transport;
+// The dealer-free three-party engine for sums over joins; see its module documentation.
+pub mod three_party;
 
 // sq-nuok: adversarial-share negative suite + 'no fake crypto' stub
 // gate. Test-only; compiled only under `cfg(test)` so it can drive the seedable

@@ -87,6 +87,7 @@ ground truth. Verified by reading the files:
 | **Oblivious sort** network (Batcher) | "ABSENT" | **substrate BUILT** (network + access-pattern obliviousness real); **secure key-comparison NOT built** — `sort_with_keys` uses *disclosed* keys; the secret comparator (`SimulatedSecretComparator`) is INSECURE and cfg-gated test-only | `oblivious.rs:761,927,955`; gated on **sq-rrz4** |
 | Result-size protection / match-bit aggregation | gap (L1/L2) | **BUILT** — bead **sq-jnkm CLOSED** (oblivious result-size protection, output L1/L2) + **sq-xhaw CLOSED** (secret-shared match bit `secure_equal_to_bit`, never opened per-pair → decision-time L2 closed; `fully_oblivious_batched_join` / `oblivious_set_output_hidden_keys`) | beads sq-jnkm, sq-xhaw |
 | CSPRNG masking | gap | **BUILT** (ChaCha20; insecure PRNG cfg-gated) | `rng.rs`; **sq-1vt CLOSED** |
+| Hidden-key join and `SUM`/`COUNT` without a dealer, as separate programs | gap | **BUILT** for one query class (sum or count over a fact table and registers; three computing parties, semi-honest, one corruption) | `three_party/`; `research/mpc-three-party-engine.md` |
 
 **Single most important correction:** the parent record names *"the entire oblivious
 shuffle+sort foundation is ABSENT"* as the highest-leverage gap. **The shuffle is now BUILT

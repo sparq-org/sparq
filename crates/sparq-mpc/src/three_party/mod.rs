@@ -1,0 +1,108 @@
+//! Three computing parties, any number of holders: sums, counts and thresholds over joins.
+//!
+//! Each holder shares its rows with three computing parties and then leaves. The parties compute
+//! `SUM(weight · value)` over a fact table, where the weight of a row comes from joins with register
+//! tables. All tables may be split over any number of holders. The parties open the total or only
+//! whether it is above a threshold, for each group if there are groups. With the totals of several
+//! groups they also open which groups have a row that counts. Nothing else is opened.
+//!
+//! - [`sparql::SumQuery`] goes from a SPARQL query to a plan and the rows of a holder.
+//! - [`Plan`] is the public description of a run. Every program reads the same one.
+//! - [`share_rows`] is all that a holder does.
+//! - [`Party::connect`] and [`run`] are what a computing party does.
+//! - [`run_in_process`] runs everything in threads of one process, for tests.
+//!
+//! The example `three_party` is one program of a real run, over TCP.
+//!
+//! # Security model
+//!
+//! Semi-honest: every program follows the protocol. One computing party may be corrupt, together
+//! with any number of holders, and learns nothing but the plan and the answer. Two corrupt parties
+//! learn everything. Holders are trusted to share well-formed rows. The links must be private and
+//! authenticated, and [`Link`] does not provide that. There has been no external review.
+//!
+//! The protocol, its costs, and the probability that a holder has to give up are in
+//! `research/mpc-three-party-engine.md`.
+
+mod holder;
+mod math;
+mod net;
+mod party;
+mod plan;
+mod query;
+pub mod sparql;
+#[cfg(test)]
+mod tests;
+
+pub use holder::{
+    share_rows, share_rows_with_openings, Commitment, FactRow, HolderRows, JoinKey, Opening,
+    RegisterRow, TableCommitment,
+};
+pub use net::{connect_holder, connect_party, Link, PartyLinks};
+pub use party::{Party, Traffic};
+pub use plan::{
+    load_bound, placement_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
+    MAX_COLUMN_GROUPS,
+};
+pub use query::{run, Answer, Outcome, Phase};
+
+use crate::partial::MpcError;
+
+/// Runs a plan with every holder and party as a thread of this process. Returns the outcome at each
+/// party.
+pub fn run_in_process(plan: &Plan, holders: &[HolderRows]) -> Result<[Outcome; 3], MpcError> {
+    if holders.len() != plan.holders() {
+        return Err(MpcError::Protocol(
+            "the plan has another number of holders".into(),
+        ));
+    }
+    let digest = plan.digest();
+    let [(next0, previous1), (next1, previous2), (next2, previous0)] =
+        std::array::from_fn(|_| Link::pair());
+    let ring = [(next0, previous0), (next1, previous1), (next2, previous2)];
+    let mut party_links: [Vec<Link>; 3] = Default::default();
+    let mut holder_links = vec![];
+    for _ in holders {
+        holder_links.push(std::array::from_fn(|party| {
+            let (holder, end) = Link::pair();
+            party_links[party].push(end);
+            holder
+        }));
+    }
+    let lost = || MpcError::Protocol("a thread of the run panicked".into());
+    std::thread::scope(|scope| {
+        let sending: Vec<_> = holders
+            .iter()
+            .zip(holder_links)
+            .enumerate()
+            .map(|(h, (rows, mut links))| {
+                scope.spawn(move || share_rows(plan, h, rows, &mut links))
+            })
+            .collect();
+        let computing: Vec<_> = ring
+            .into_iter()
+            .zip(party_links)
+            .enumerate()
+            .map(|(id, ((next, previous), mut links))| {
+                scope.spawn(move || {
+                    let mut party = Party::connect(id, next, previous, digest)?;
+                    run(&mut party, plan, &mut links)
+                })
+            })
+            .collect();
+        // The error of a holder says more than the lost link that a party sees.
+        for thread in sending {
+            thread.join().map_err(|_| lost())??;
+        }
+        let mut outcomes = vec![];
+        for thread in computing {
+            outcomes.push(thread.join().map_err(|_| lost())??);
+        }
+        if outcomes.iter().any(|o| o.answer != outcomes[0].answer) {
+            return Err(MpcError::Protocol(
+                "the parties got different answers".into(),
+            ));
+        }
+        Ok(outcomes.try_into().expect("three parties"))
+    })
+}

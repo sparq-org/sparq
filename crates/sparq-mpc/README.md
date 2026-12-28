@@ -1,13 +1,14 @@
 <!-- sq-inzv: internal-stub README for a publish=false crate; full posture lives in skills/mpc/SKILL.md + PLAN.md. -->
 # sparq-mpc
 
-Honest-majority Shamir MPC over federated SPARQL (research question RQ2) provides
-secret sharing, authenticated MAC shares, hidden-value joins, robust reconstruction,
-and transports. The fully oblivious join and hidden-key DISTINCT accept every
-canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output.
-For disclosed-key sorts, `Coordinator::sort` sends each party one
-`Message::SwapLayer` frame per comparator layer and reports the network depth in
-rounds.
+Honest-majority Shamir MPC over federated SPARQL (research question RQ2) provides secret sharing, authenticated
+MAC shares, hidden-value joins, robust reconstruction, and transports. The fully oblivious join and hidden-key
+DISTINCT accept every canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output. For
+disclosed-key sorts, `Coordinator::sort` sends each party one `Message::SwapLayer` frame per comparator layer and
+reports the network depth in rounds.
+
+`three_party` is a separate engine for sums, counts and thresholds over joins: three computing parties as separate
+programs over TCP, any number of data holders, no dealer. `examples/three_party.rs` runs it from a SPARQL query.
 
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**
@@ -20,9 +21,8 @@ rounds.
 Per-protocol trust-model annotations (opt-in `secprop-annotations`):
 [`ontologies/secprop-mpc-methods.ttl`](./ontologies/secprop-mpc-methods.ttl).
 
-Plan: [`PLAN.md`](./PLAN.md).
-How-to: [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md).
-Design: [`research/mpc-zkp-research-and-architecture.md`](../../research/mpc-zkp-research-and-architecture.md).
+Plan: [`PLAN.md`](./PLAN.md). How-to: [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md).
+Design: [`research/mpc-zkp-research-and-architecture.md`](../../research/mpc-zkp-research-and-architecture.md); three-party engine: [`research/mpc-three-party-engine.md`](../../research/mpc-three-party-engine.md).
 Contributing: [`AGENTS.md`](../../AGENTS.md).
 
 ## License

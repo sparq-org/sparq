@@ -1,0 +1,355 @@
+//! One program of a run with three computing parties (`sparq_mpc::three_party`).
+//!
+//! ```text
+//! three_party run-id PLAN                        prints the plan with a new random identifier
+//! three_party party ID PLAN LISTEN NEXT          one computing party, ID is 0, 1 or 2
+//! three_party holder H PLAN FOLDER P0 P1 P2      one holder
+//! three_party local PLAN FOLDER                  every program as a process on this machine
+//!
+//! three_party sparql-plan QUERY LIMITS                      prints the plan of a SPARQL query
+//! three_party sparql-holder H PLAN QUERY LIMITS DATA P0 P1 P2    one holder with RDF data
+//! three_party sparql QUERY LIMITS DATA…                     everything in this process
+//! ```
+//!
+//! `PLAN` is a file, see `Plan::from_text`. `run-id` is for tests: in a real run the identifier comes
+//! from random numbers of all programs, see `Plan::new`.
+//! `LISTEN`, `NEXT`, `P0`, `P1` and `P2` are addresses like `127.0.0.1:7000`. The connections are
+//! neither encrypted nor authenticated: use this program on a trusted network or inside a tunnel.
+//!
+//! A holder's folder has tab-separated files without a header. A missing file is an empty table.
+//!
+//! - `fact.tsv`: one key for each join, the group number, the value.
+//! - `register-0.tsv`, `register-1.tsv`, …: the key and the amount.
+//!
+//! A key is an RDF term as N-Triples writes it. For `local`, `FOLDER` has one folder `holder-H` for
+//! each holder.
+//!
+//! A party prints one line of JSON with the answer and the cost of each phase.
+//!
+//! For `sparql`, `QUERY` is a file with a query of the class in `sparq_mpc::three_party::sparql`,
+//! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
+//! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
+//! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+
+use std::error::Error;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use sparq_core::Graph;
+use sparq_mpc::three_party::sparql::{Limits, SumQuery};
+use sparq_mpc::three_party::{
+    connect_holder, connect_party, run, run_in_process, share_rows, Answer, FactRow, HolderRows,
+    JoinKey, Outcome, Party, Plan, RegisterRow,
+};
+
+/// How long a program waits for the others to start. A holder first reads and checks its data.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(error) = command(&args) {
+        eprintln!("three_party {}: {error}", args.first().unwrap_or(&""));
+        std::process::exit(1);
+    }
+}
+
+fn command(args: &[&str]) -> Result<()> {
+    match args[..] {
+        ["run-id", plan] => run_id(plan),
+        ["party", id, plan, listen, next] => party(id, plan, listen, next),
+        ["holder", holder, plan, folder, p0, p1, p2] => {
+            share(holder, plan, Path::new(folder), [p0, p1, p2])
+        }
+        ["local", plan, folder] => local(plan, Path::new(folder)),
+        ["sparql-plan", query, limits] => sparql_plan(query, limits),
+        ["sparql-holder", holder, plan, query, limits, data, p0, p1, p2] => {
+            let (query, limits) = (read_query(query)?, read_limits(limits)?);
+            send(
+                holder,
+                plan,
+                query.rows(&read_graph(data)?, &limits)?,
+                [p0, p1, p2],
+            )
+        }
+        ["sparql", query, limits, ref data @ ..] => sparql(query, limits, data),
+        _ => Err("see the comment at the top of the source for the arguments".into()),
+    }
+}
+
+fn read_plan(path: &str) -> Result<Plan> {
+    Ok(Plan::from_text(&std::fs::read_to_string(path)?)?)
+}
+
+fn run_id(plan: &str) -> Result<()> {
+    let text = std::fs::read_to_string(plan)?;
+    let query: String = text
+        .lines()
+        .filter(|l| !l.trim().starts_with("run "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let run = random_id()?;
+    let hex: String = run.iter().map(|b| format!("{b:02x}")).collect();
+    let text = format!("{query}run {hex}\n");
+    Plan::from_text(&text)?;
+    print!("{text}");
+    Ok(())
+}
+
+fn random_id() -> Result<[u8; 32]> {
+    let mut run = [0; 32];
+    getrandom::fill(&mut run)?;
+    Ok(run)
+}
+
+fn party(id: &str, plan: &str, listen: &str, next: &str) -> Result<()> {
+    let (id, plan) = (id.parse()?, read_plan(plan)?);
+    let listener = TcpListener::bind(listen)?;
+    let mut links = connect_party(id, &listener, next, plan.holders(), PATIENCE)?;
+    let begin = Instant::now();
+    let mut party = Party::connect(id, links.next, links.previous, plan.digest())?;
+    let outcome = run(&mut party, &plan, &mut links.holders)?;
+    let seconds = begin.elapsed().as_secs_f64();
+    party.finish()?;
+    println!("{}", json(id, &outcome, seconds));
+    Ok(())
+}
+
+fn json(id: usize, outcome: &Outcome, seconds: f64) -> String {
+    let answer = match &outcome.answer {
+        Answer::Totals(totals) => {
+            let total = |t: &Option<u64>| t.map_or("null".into(), |t| t.to_string());
+            format!(
+                "[{}]",
+                totals.iter().map(total).collect::<Vec<_>>().join(",")
+            )
+        }
+        Answer::Above(above) => format!("{above:?}"),
+    };
+    let phases: Vec<String> = outcome
+        .phases
+        .iter()
+        .map(|p| {
+            format!(
+                "{{\"name\":\"{}\",\"seconds\":{:.6},\"rounds\":{},\"sent_bytes\":{},\"input_bytes\":{}}}",
+                p.name,
+                p.time.as_secs_f64(),
+                p.traffic.rounds,
+                p.traffic.sent_bytes,
+                p.traffic.input_bytes
+            )
+        })
+        .collect();
+    let phases = phases.join(",");
+    let peak = peak_memory().map_or("null".into(), |bytes| bytes.to_string());
+    format!(
+        "{{\"party\":{id},\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
+    )
+}
+
+/// The most memory that this process has had. Linux only.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)
+}
+
+fn share(holder: &str, plan: &str, folder: &Path, parties: [&str; 3]) -> Result<()> {
+    let joins = read_plan(plan)?.query().joins.len();
+    send(holder, plan, read_rows(folder, joins)?, parties)
+}
+
+fn send(holder: &str, plan: &str, rows: HolderRows, parties: [&str; 3]) -> Result<()> {
+    let (holder, plan) = (holder.parse()?, read_plan(plan)?);
+    let mut links = connect_holder(holder, parties, PATIENCE)?;
+    share_rows(&plan, holder, &rows, &mut links)?;
+    for link in links {
+        link.finish()?;
+    }
+    Ok(())
+}
+
+fn read_rows(folder: &Path, joins: usize) -> Result<HolderRows> {
+    let lines = |name: String, columns: usize| -> Result<Vec<Vec<String>>> {
+        let path = folder.join(&name);
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let text = std::fs::read_to_string(path)?;
+        let mut rows = vec![];
+        for (at, line) in text.lines().enumerate() {
+            let cells: Vec<String> = line.split('\t').map(str::to_string).collect();
+            if cells.len() != columns {
+                return Err(format!("{name}, line {}: not {columns} columns", at + 1).into());
+            }
+            rows.push(cells);
+        }
+        Ok(rows)
+    };
+    let mut fact = vec![];
+    for cells in lines("fact.tsv".into(), joins + 2)? {
+        fact.push(FactRow {
+            keys: cells[..joins].iter().map(|k| JoinKey::of_term(k)).collect(),
+            group: cells[joins].parse()?,
+            value: cells[joins + 1].parse()?,
+        });
+    }
+    let mut registers = vec![];
+    for join in 0..joins {
+        let mut register = vec![];
+        for cells in lines(format!("register-{join}.tsv"), 2)? {
+            register.push(RegisterRow {
+                key: JoinKey::of_term(&cells[0]),
+                amount: cells[1].parse()?,
+            });
+        }
+        registers.push(register);
+    }
+    Ok(HolderRows { fact, registers })
+}
+
+fn local(plan_file: &str, folder: &Path) -> Result<()> {
+    let plan = read_plan(plan_file)?;
+    // Take three free ports. Another program could take one before the parties do. The run then
+    // fails, and can be started again.
+    let free = [0; 3].map(|_| TcpListener::bind("127.0.0.1:0"));
+    let mut ports = vec![];
+    for listener in &free {
+        let listener = listener.as_ref().map_err(|e| e.to_string())?;
+        ports.push(listener.local_addr()?.to_string());
+    }
+    drop(free);
+    let program = std::env::current_exe()?;
+    let start = |args: &[&str]| {
+        Command::new(&program)
+            .args(args)
+            .stdin(Stdio::null())
+            .spawn()
+    };
+    let mut children = vec![];
+    for id in 0..3 {
+        let next = &ports[(id + 1) % 3];
+        children.push(start(&[
+            "party",
+            &id.to_string(),
+            plan_file,
+            &ports[id],
+            next,
+        ])?);
+    }
+    for holder in 0..plan.holders() {
+        let rows = folder.join(format!("holder-{holder}"));
+        let rows = rows.to_str().ok_or("the folder name is not UTF-8")?;
+        let number = holder.to_string();
+        let args = [
+            "holder", &number, plan_file, rows, &ports[0], &ports[1], &ports[2],
+        ];
+        children.push(start(&args)?);
+    }
+    // If one program fails, the others would wait for it.
+    let mut failed = false;
+    while !children.is_empty() && !failed {
+        let mut running = vec![];
+        for mut child in children {
+            match child.try_wait()? {
+                Some(status) => failed |= !status.success(),
+                None => running.push(child),
+            }
+        }
+        children = running;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for mut child in children {
+        // An error means that it has ended by itself.
+        let _ = child.kill();
+        child.wait()?;
+    }
+    if failed {
+        return Err("a program of the run failed".into());
+    }
+    Ok(())
+}
+
+fn read_query(path: &str) -> Result<SumQuery> {
+    Ok(SumQuery::parse(&std::fs::read_to_string(path)?)?)
+}
+
+fn read_graph(path: &str) -> Result<Graph> {
+    Ok(Graph::load_dataset(
+        &std::fs::read_to_string(path)?,
+        "nquads",
+    )?)
+}
+
+fn read_limits(path: &str) -> Result<Limits> {
+    let mut limits = Limits {
+        fact_rows: vec![],
+        register_rows: vec![],
+        max_value: 1,
+        groups: vec![],
+    };
+    for line in std::fs::read_to_string(path)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
+        let (name, values) = line
+            .trim()
+            .split_once(' ')
+            .ok_or(format!("no value: {line}"))?;
+        let rows = || {
+            values
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<std::result::Result<_, _>>()
+        };
+        match name {
+            "fact" => limits.fact_rows = rows()?,
+            "register" => limits.register_rows.push(rows()?),
+            "max-value" => limits.max_value = values.parse()?,
+            "group" => limits.groups.push(values.parse()?),
+            _ => return Err(format!("an unknown limit: {line}").into()),
+        }
+    }
+    Ok(limits)
+}
+
+fn sparql_plan(query: &str, limits: &str) -> Result<()> {
+    print!(
+        "{}",
+        read_query(query)?
+            .plan(&read_limits(limits)?, random_id()?)?
+            .to_text()
+    );
+    Ok(())
+}
+
+fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
+    let (query, limits) = (read_query(query)?, read_limits(limits)?);
+    let plan = query.plan(&limits, random_id()?)?;
+    let mut holders = vec![];
+    for path in data {
+        holders.push(query.rows(&read_graph(path)?, &limits)?);
+    }
+    let [outcome, ..] = run_in_process(&plan, &holders)?;
+    let solutions = query.solutions(&outcome.answer, &limits)?;
+    println!(
+        "{}",
+        solutions
+            .vars
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\t")
+    );
+    for row in solutions.rows {
+        let cells = row
+            .iter()
+            .map(|t| t.as_ref().map_or(String::new(), |t| t.to_string()));
+        println!("{}", cells.collect::<Vec<_>>().join("\t"));
+    }
+    Ok(())
+}
