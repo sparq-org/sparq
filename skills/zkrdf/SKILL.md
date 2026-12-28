@@ -254,10 +254,15 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   Variables, nested calls, fractional inputs and cross-family casts
   are refused. Send the original query at both ends. Use the same
   selection functions and limits as for `Profile::Matches`.
-- For expressions over shown terms, issue with
+- For expressions over shown terms and shorter range proofs, issue with
   `Profile::CompactMatches.issue(&issuer, triples)?`, set the request profile
-  to `Profile::CompactMatches` and pin `compact_matches_iri()`. See
-  [expressions over shown terms](#expressions-over-shown-terms).
+  to `Profile::CompactMatches` and pin `compact_matches_iri()`. It accepts the
+  queries of `Profile::TypedMatches` too. See
+  [expressions over shown terms](#expressions-over-shown-terms). One proof
+  covers all ranges, and its size grows slowly with their number. The sum of
+  the widths of all ranges in bits is at most 32768, otherwise `prove` and
+  `verify` return `Error::Capacity`. Bounds on both sides of a value make a
+  range narrow and the proof smaller and faster.
 - The [profile](../../crates/sparq-zkrdf/README.md) lists operators and limits.
   Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into

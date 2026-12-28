@@ -2306,7 +2306,8 @@ fn check_matches_at_control_size(
     let graph = sparq_core::Graph::load_str(&doc, "nt").unwrap();
     let masks = ZkRdfMatches.separate_masks();
     let typed_masks = ZkRdfTypedMatches.separate_masks();
-    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+    let compact_masks = ZkRdfCompactMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 3] = [
         (
             &ZkRdfMatches,
             &masks,
@@ -2318,6 +2319,12 @@ fn check_matches_at_control_size(
             &typed_masks,
             sparq_zkrdf::Profile::TypedMatches,
             Key::BbsTypedMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfCompactMatches,
+            &compact_masks,
+            sparq_zkrdf::Profile::CompactMatches,
+            Key::BbsCompactMatches(secret.public_key()),
         ),
     ];
     for (method, masks, profile, key) in methods {
@@ -2527,7 +2534,8 @@ fn issuer_choices_retain_a_fitting_detached_slice() {
     };
     let masks = ZkRdfMatches.separate_masks();
     let typed_masks = ZkRdfTypedMatches.separate_masks();
-    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+    let compact_masks = ZkRdfCompactMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 3] = [
         (
             &ZkRdfMatches,
             &masks,
@@ -2539,6 +2547,12 @@ fn issuer_choices_retain_a_fitting_detached_slice() {
             &typed_masks,
             sparq_zkrdf::Profile::TypedMatches,
             Key::BbsTypedMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfCompactMatches,
+            &compact_masks,
+            sparq_zkrdf::Profile::CompactMatches,
+            Key::BbsCompactMatches(secret.public_key()),
         ),
     ];
     let answer = |last: &str| Answer::Select {
@@ -2624,22 +2638,28 @@ fn detached_wallet_fallback_uses_the_preferred_slice_of_one_issuer() {
     };
     let masks = ZkRdfMatches.separate_masks();
     let typed_masks = ZkRdfTypedMatches.separate_masks();
-    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _); 2] = [
+    let compact_masks = ZkRdfCompactMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _); 3] = [
         (&ZkRdfMatches, &masks, sparq_zkrdf::Profile::Matches),
         (
             &ZkRdfTypedMatches,
             &typed_masks,
             sparq_zkrdf::Profile::TypedMatches,
         ),
+        (
+            &ZkRdfCompactMatches,
+            &compact_masks,
+            sparq_zkrdf::Profile::CompactMatches,
+        ),
     ];
     for (method, holder, profile) in methods {
         let keys = [0, 1].map(|i| IssuerKey {
             issuer: format!("urn:issuer:{i}"),
             verification_method: format!("urn:issuer:{i}#key"),
-            key: if profile == sparq_zkrdf::Profile::Matches {
-                Key::BbsMatches(secrets[i].public_key())
-            } else {
-                Key::BbsTypedMatches(secrets[i].public_key())
+            key: match profile {
+                sparq_zkrdf::Profile::Matches => Key::BbsMatches(secrets[i].public_key()),
+                sparq_zkrdf::Profile::TypedMatches => Key::BbsTypedMatches(secrets[i].public_key()),
+                _ => Key::BbsCompactMatches(secrets[i].public_key()),
             },
         });
         let mut wallet = Wallet {
@@ -3003,6 +3023,89 @@ fn zk_unavailable_issuer_cannot_change_a_fixed_offer() {
             p.proof.clear();
             assert_eq!(p, expected);
         }
+    }
+}
+
+#[test]
+fn compact_matches_evaluate_shown_terms_and_hide_the_filtered_amount() {
+    let (mut wallet, mut keys) = bank_with_matches();
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let compact = sparq_zkrdf::Profile::CompactMatches;
+    wallet.zkrdf.push(compact.issue(&key, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:compact".into(),
+        key: Key::BbsCompactMatches(key.public_key()),
+    });
+    let declaration = ZkRdfCompactMatches.declaration();
+    assert_eq!(
+        declaration.iri,
+        "urn:sparq:vcq:method:zkrdf-matches:compact-v1"
+    );
+    assert_eq!(declaration.suite, "zkrdf-matches-bbs-sha256-compact-v1");
+    assert_eq!(declaration.mode, Mode::Hidden);
+    let methods: [&dyn ProofMethod; 2] = [&ZkRdfMatches, &ZkRdfCompactMatches];
+    let query = "SELECT ?i ?host {
+        ?s <https://bank.example/vocab#amount> ?n FILTER(?n >= 1300)
+        ?c <https://www.w3.org/2018/credentials#issuer> ?i
+        FILTER(isIRI(?i) && STRSTARTS(STR(?i), 'https:'))
+        BIND(STRBEFORE(STRAFTER(STR(?i), '//'), '/') AS ?host)
+    }";
+    let req = request(query, &keys, &methods);
+    assert!(matches!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(_))
+    ));
+    let mut missing = req.clone();
+    missing.keys.pop();
+    assert_eq!(
+        prove(&ZkRdfCompactMatches, &missing, &wallet, &options()),
+        Err(Rejection::Issuer)
+    );
+    let available = ZkRdfCompactMatches.available();
+    let separate = ZkRdfCompactMatches.separate_masks();
+    let holders: [&dyn ProofMethod; 3] = [&ZkRdfCompactMatches, &available, &separate];
+    for holder in holders {
+        let p = prove(holder, &req, &wallet, &options()).unwrap();
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["i".into(), "host".into()],
+                rows: vec![vec![
+                    Some("<https://bank.example/>".into()),
+                    Some("\"bank.example\"".into())
+                ]],
+            }
+        );
+        let store = Store::default();
+        let v = verifier(&store);
+        let refused = |bad: &AnswerPresentation, error| {
+            assert_eq!(
+                verify(&ZkRdfCompactMatches, &req, &bad.encode(), &v),
+                Err(error)
+            );
+        };
+        let mut bad = p.clone();
+        edit_proof(&mut bad, |proof| {
+            let proof = proof.as_object_mut().unwrap();
+            assert!(proof.remove("range_proof").is_some());
+        });
+        refused(&bad, Rejection::InvalidProof);
+        let mut bad = p.clone();
+        let Answer::Select { rows, .. } = &mut bad.result else {
+            unreachable!()
+        };
+        rows[0][1] = Some("\"other.example\"".into());
+        refused(&bad, Rejection::ResultMismatch);
+        let mut bad = p.clone();
+        bad.method = ZkRdfMatches.declaration().iri.into();
+        assert!(verify(&ZkRdfMatches, &req, &bad.encode(), &v).is_err());
+        assert!(!String::from_utf8(p.encode()).unwrap().contains("1310"));
+        assert_eq!(
+            verify(&ZkRdfCompactMatches, &req, &p.encode(), &v),
+            Ok(p.clone())
+        );
+        refused(&p, Rejection::Replay);
     }
 }
 
@@ -3435,7 +3538,8 @@ fn detached_wallet_answer_has_priority_while_its_envelope_fits() {
     };
     let masks = ZkRdfMatches.separate_masks();
     let typed_masks = ZkRdfTypedMatches.separate_masks();
-    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 2] = [
+    let compact_masks = ZkRdfCompactMatches.separate_masks();
+    let methods: [(&dyn ProofMethod, &dyn ProofMethod, _, _); 3] = [
         (
             &ZkRdfMatches,
             &masks,
@@ -3447,6 +3551,12 @@ fn detached_wallet_answer_has_priority_while_its_envelope_fits() {
             &typed_masks,
             sparq_zkrdf::Profile::TypedMatches,
             Key::BbsTypedMatches(secret.public_key()),
+        ),
+        (
+            &ZkRdfCompactMatches,
+            &compact_masks,
+            sparq_zkrdf::Profile::CompactMatches,
+            Key::BbsCompactMatches(secret.public_key()),
         ),
     ];
     let answer = |last: &str| Answer::Select {
