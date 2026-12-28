@@ -939,8 +939,9 @@ mod tests {
         for (first, second) in lines
             .iter()
             .flat_map(|first| lines.iter().map(move |second| (first, second)))
-            // A step that shares no factor with the line count varies both lines.
-            .step_by(if cfg!(miri) { 53 } else { 1 })
+            // Under Miri, each step moves the first line by two and the second by one, so the
+            // second lines come from the start of the list, where the accepted ones are.
+            .step_by(if cfg!(miri) { 2 * lines.len() + 1 } else { 1 })
         {
             for newline in ["\n", "\r\n", "\r"] {
                 let source = format!("{first}{newline}{second}{newline}<urn:z> <urn:p> <urn:o> .");

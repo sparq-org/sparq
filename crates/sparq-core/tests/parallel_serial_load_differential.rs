@@ -273,8 +273,16 @@ fn ntriples_load_matches_reference() {
 fn turtle_load_matches_reference() {
     let (ttl, reference) = synthetic_turtle();
     assert!(ttl.len() > 8192, "one chunk would skip the parallel loader");
-    let g = Graph::load_str(&ttl, "turtle").expect("Turtle loads");
-    assert_loaded_matches_reference(&g, &reference, "load_str turtle");
+    #[cfg(not(feature = "parallel"))]
+    let g = Graph::load_str(&ttl, "turtle");
+    // Miri reports one CPU, and the loader is serial on one thread.
+    #[cfg(feature = "parallel")]
+    let g = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| Graph::load_str(&ttl, "turtle"));
+    assert_loaded_matches_reference(&g.expect("Turtle loads"), &reference, "load_str turtle");
 }
 
 /// `load_reader` (serial streaming) and `load_reader_parallel` (the pipelined parallel reader,

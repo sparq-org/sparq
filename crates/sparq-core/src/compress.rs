@@ -1802,13 +1802,15 @@ mod tests {
 
         // Reference count: the length of the materialised range (itself proven correct above).
         let want = |lo: [Id; 3], hi: [Id; 3]| -> usize { c.range(lo, hi).len() };
+        let [s, p, _] = rows[rows.len() / 3];
+        assert!(want([s, p, Id::MIN], [s, p, Id::MAX]) > 0);
 
         let cases: &[([Id; 3], [Id; 3])] = &[
             // Whole permutation: spans every block (first + many interior + last).
             ([Id::MIN; 3], [Id::MAX; 3]),
             // A bound-subject prefix and a bound subject+predicate prefix.
             ([100, Id::MIN, Id::MIN], [100, Id::MAX, Id::MAX]),
-            ([200, 5, Id::MIN], [200, 5, Id::MAX]),
+            ([s, p, Id::MIN], [s, p, Id::MAX]),
             // A subject that does not exist → empty count.
             ([99999999, Id::MIN, Id::MIN], [99999999, Id::MAX, Id::MAX]),
             // Exact single-row ranges at the start, middle, and end.

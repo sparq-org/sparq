@@ -2807,7 +2807,7 @@ mod tests {
     /// and the id-space boundaries.
     #[test]
     fn derived_perms_match_radix_all_build() {
-        // Under Miri, only `from_triples_perms_match_reference_sort` builds at this limit.
+        // Under Miri, `from_triples_perms_match_reference_sort` builds at this limit.
         let boundary: &[usize] = if cfg!(miri) { &[] } else { &[SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] };
         for &n in boundary {
             let triples: Vec<[Id; 3]> = (0..n as Id)
@@ -3299,6 +3299,7 @@ mod tests {
         for _ in 0..if cfg!(miri) { 600 } else { 40_000 } {
             triples.push([1 + rng() % 800, 1 + rng() % 12, 1 + rng() % 5000]);
         }
+        let object = triples[triples.len() / 2][2];
         let raw = TripleStore::from_triples(triples.clone());
         let cmp = TripleStore::from_triples_compressed(triples);
         assert_eq!(raw.len(), cmp.len());
@@ -3313,7 +3314,7 @@ mod tests {
         // Probe values: present ids, absent ids, and the id-space boundaries.
         let svals = [None, Some(1), Some(400), Some(801), Some(Id::MAX)];
         let pvals = [None, Some(1), Some(6), Some(13)];
-        let ovals = [None, Some(1), Some(2500), Some(5001)];
+        let ovals = [None, Some(1), Some(object), Some(5001)];
         for &s in &svals {
             for &p in &pvals {
                 for &o in &ovals {

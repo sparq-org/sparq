@@ -11167,6 +11167,13 @@ pub(crate) const fn miri_n(full: usize) -> usize {
     }
 }
 
+/// Runs `f` with two threads. Miri reports one CPU, and the loaders are serial on one thread.
+#[cfg(all(test, feature = "parallel"))]
+fn on_two_threads<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.install(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11792,7 +11799,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    #[cfg_attr(miri, ignore = "half a MiB to scan byte by byte, no unsafe on the path")]
+    #[cfg_attr(miri, ignore = "half a MiB to scan byte by byte; the sharded tests run the merge")]
     fn parallel_turtle_scan_retries_incomplete_blocks() {
         // The first newline past the midpoint cuts through each construct.
         let padding = " ".repeat(540_000);
@@ -12327,8 +12334,10 @@ mod tests {
         assert!(large.len() > 8192);
         assert!(turtle_chunks(large.as_bytes(), 4).is_none());
         assert!(trig_chunks(large.as_bytes(), 4).is_none());
-        assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
-        assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
+        on_two_threads(|| {
+            assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), n);
+            assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), n);
+        });
     }
 
     /// Regression for review 1398: a PN_LOCAL_ESC `\#` in a prefixed-name local
@@ -12893,7 +12902,8 @@ mod tests {
         }
         trig.push_str("GRAPH :g1 { _:shared :c :d . }\n");
         assert!(trig.len() > 8192, "one chunk would skip the parallel loader");
-        let pub_g = Graph::load_dataset(&trig, "trig").unwrap();
+        assert!(trig_chunks(trig.as_bytes(), 2).is_some_and(|chunks| chunks.len() > 1));
+        let pub_g = on_two_threads(|| Graph::load_dataset(&trig, "trig")).unwrap();
         let ser = Graph::load_dataset_serial(&trig, "trig").unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");

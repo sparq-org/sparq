@@ -48,6 +48,10 @@ import sys
 
 TIMEOUT_REASON = "time limit exceeded"
 
+# nextest exits 0 when every test passed and 100 when one failed or timed out. Any other code
+# means that the run did not finish: a build error, a crash, or `timeout` (124, or 137).
+FINISHED_EXIT_CODES = (0, 100)
+
 
 def classify(lines: list[str]) -> tuple[list[str], list[str], int]:
     """-> (timed_out_names, failed_names, n_ok). A failure whose reason is the
@@ -76,6 +80,23 @@ def classify(lines: list[str]) -> tuple[list[str], list[str], int]:
             else:
                 failed.append(name)
     return timed_out, failed, n_ok
+
+
+def incomplete(lines: list[str]) -> str | None:
+    """Why this event stream is not the record of a finished run, or None if it is one. Each
+    suite (one per test binary) opens with `started` and closes with `ok` or `failed`."""
+    open_suites = 0
+    for raw in lines:
+        raw = raw.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            e = json.loads(raw)
+        except json.JSONDecodeError:
+            return "an event line is cut off or malformed"
+        if e.get("type") == "suite":
+            open_suites += 1 if e.get("event") == "started" else -1
+    return "a test binary has no closing event" if open_suites else None
 
 
 def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int) -> int:
@@ -132,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Classify one Miri nextest shard's verdict.")
     p.add_argument("--shard", default="?", help="shard label for annotations/summary")
     p.add_argument("--events", help="read the JSON event stream from FILE instead of stdin")
+    p.add_argument("--exit-code", type=int, default=0, help="exit code of the nextest run")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)
 
@@ -165,7 +187,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(msg)
         return 1
-    return _emit(args.shard, timed_out, failed, n_ok)
+    verdict = _emit(args.shard, timed_out, failed, n_ok)
+    # The tests that a cut-off run never reported may include a real failure.
+    if args.exit_code not in FINISHED_EXIT_CODES:
+        why = f"nextest ended with exit code {args.exit_code}"
+    else:
+        why = incomplete(lines)
+    if why:
+        print(f"::error title=Miri shard did not finish (shard {args.shard})::{why}. Some tests "
+              "have no verdict, so the shard fails.")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as fh:
+                fh.write(f"\n**Verdict: ❌ FAIL** — the run did not finish: {why}.\n")
+        return 1
+    return verdict
 
 
 # --------------------------------------------------------------------------- #
@@ -229,6 +265,23 @@ def _self_test() -> int:
             fh.write(json.dumps({"type": "test", "event": "ok", "name": "a::x"}) + "\n")
         ck(main(["--shard", "Z", "--events", good]) == 0, "a real pass via main => exit 0")
 
+        # 6b. a run that did not finish => FATAL, whatever its reported tests say.
+        def verdict(stream: list[str], code: int) -> int:
+            path = os.path.join(td, "run.jsonl")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(stream))
+            return main(["--shard", "Z", "--events", path, "--exit-code", str(code)])
+
+        started = json.dumps({"type": "suite", "event": "started", "test_count": 75})
+        closed = json.dumps({"type": "suite", "event": "failed", "passed": 2, "failed": 1})
+        full = [started, *_FIX, closed]
+        ck(verdict(full, 100) == 0, "a finished run with timeouts only => exit 0")
+        ck(verdict([started, *_FIX_REAL, closed], 100) == 1, "a finished run with UB => exit 1")
+        ck(verdict(full[:-1], 100) == 1, "a suite without its closing event => exit 1")
+        ck(verdict([*full, '{"type":"test","event":"fai'], 100) == 1, "a cut line => exit 1")
+        for code in (101, 124, 137):
+            ck(verdict(full, code) == 1, f"nextest exit code {code} => exit 1")
+
     # 7. The workflow must keep every partition label and command in sync, so that the
     # shards together run the whole test list (sq-hytab, sq-0s15k).
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/miri.yml").read_text(
@@ -239,6 +292,7 @@ def _self_test() -> int:
         re.findall(r"\$\{\{ matrix\.shard \}\}/(\d+)", workflow) == ["4"] * 4,
         "workflow consistently labels, partitions, and classifies 4 shards",
     )
+    ck("--exit-code" in workflow, "workflow passes nextest's exit code to the classifier")
 
     if fails:
         for x in fails:

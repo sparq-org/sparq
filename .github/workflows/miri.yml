@@ -142,11 +142,11 @@ jobs:
   miri:
     name: miri (sparq-core unsafe surface, UB, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Backstop only: each shard's real ceiling is the 40-min per-test terminate cap in
-    # .config/nextest.toml [profile.default-miri] — a hung/pathological test reds its shard
-    # BY NAME long before this fires. (The old single job hit its ceiling every night and
-    # produced nothing; see the post-mortem in the header.) 100 = the 40-min cap + setup
-    # (checkout/toolchain/sysroot) + the rest of the shard, with margin.
+    # Backstop only: each shard's real ceilings are the 40-min per-test terminate cap in
+    # .config/nextest.toml [profile.default-miri], which names a hung/pathological test, and
+    # the 80-min `timeout` on the test step, after which the classifier still runs. (The old single job hit its ceiling every night and
+    # produced nothing; see the post-mortem in the header.) 100 = those 80 minutes + setup
+    # (checkout/toolchain/sysroot), with margin.
     timeout-minutes: 100
     strategy:
       # A pathological test in one shard must not cancel the other shards' verdicts.
@@ -223,21 +223,25 @@ jobs:
       # code cannot tell those apart, so the whole `miri` workflow concluded `failure` EVERY night on pre-existing, already-tracked
       # cost debt — a permanent red masking whether
       # Miri actually found UB. Fix: emit nextest's machine-readable `libtest-json-plus` event
-      # stream to a file (nextest's own non-zero exit is absorbed by `|| true`), then let
+      # stream to a file (nextest's own exit code is kept for the classifier), then let
       # scripts/miri_classify_verdict.py decide the shard verdict — it reds the shard the instant
       # a GENUINE (non-timeout) failure appears (full UB guarantee preserved), but tolerates
       # timeout-only shards so a healthy night produces a real UB verdict. Every timed-out +
       # failed test is written to the step summary + annotations, so cost debt stays LOUD. With
-      # no timeouts the classifier is a transparent pass-through.
+      # no timeouts the classifier is a transparent pass-through. A run that did not finish
+      # (`timeout` stopped it, or the event stream is cut off) fails the shard.
       - name: cargo miri nextest run (shard ${{ matrix.shard }}/4)
         env:
           NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1"
-        run: >-
-          cargo +nightly-2026-06-11 miri nextest run -p sparq-core
-          --partition count:${{ matrix.shard }}/4 --no-fail-fast
-          --message-format libtest-json-plus --message-format-version 0.1
-          > "miri-shard-${{ matrix.shard }}.jsonl" 2> "miri-shard-${{ matrix.shard }}.stderr"
-          || true
+        run: |
+          code=0
+          timeout --kill-after=2m 80m \
+            cargo +nightly-2026-06-11 miri nextest run -p sparq-core \
+            --partition count:${{ matrix.shard }}/4 --no-fail-fast \
+            --message-format libtest-json-plus --message-format-version 0.1 \
+            > "miri-shard-${{ matrix.shard }}.jsonl" 2> "miri-shard-${{ matrix.shard }}.stderr" \
+            || code=$?
+          echo "NEXTEST_EXIT_CODE=$code" >> "$GITHUB_ENV"
       # Classify: a genuine UB/assertion failure reds the shard (exit 1); timeout-only debt is
       # tolerated (exit 0). This step's exit code IS the shard verdict, so a real UB regression
       # still reds the workflow and re-fires the no-verdict alarm.
@@ -246,7 +250,8 @@ jobs:
           cat "miri-shard-${{ matrix.shard }}.stderr" || true
           python3 scripts/miri_classify_verdict.py \
             --shard "${{ matrix.shard }}/4" \
-            --events "miri-shard-${{ matrix.shard }}.jsonl"
+            --events "miri-shard-${{ matrix.shard }}.jsonl" \
+            --exit-code "$NEXTEST_EXIT_CODE"
 
   # nextest does not execute doctests; keep them covered so this lane's coverage stays
   # identical to the original `cargo miri test -p sparq-core` (which ran them last —

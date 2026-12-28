@@ -36,8 +36,8 @@ final-status-level = "flaky"
 # The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job
 # ceiling 22 nights running with NO verdict. Under this profile a test that exceeds
 # 8 × 300s = 40 minutes of interpretation is TERMINATED (SIGTERM, then SIGKILL after the
-# grace period) and reported as a NAMED failure — a pathological test now produces a loud,
-# attributable red verdict instead of silently eating the whole shard's ceiling.
+# grace period) and reported by NAME. scripts/miri_classify_verdict.py lists it as a warning and
+# does not fail the shard for it: a timeout is a cost problem, not undefined behaviour.
 #
 # Cap calibration (sq-63ups, sq-0s15k): most of sparq-core's tests interpret in ms..seconds,
 # and the heavy end-to-end tests shrink their inputs under cfg(miri) to stay well below the

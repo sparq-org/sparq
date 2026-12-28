@@ -204,8 +204,8 @@ fn removal_preserves_duplicate_order_and_term_identity() {
 #[test]
 fn exact_lookup_work_is_bounded() {
     use named_index::COMPARISONS;
-    // A scan of 128 names already exceeds every bound below.
-    let counts: &[usize] = if cfg!(miri) { &[128] } else { &[256, 4096, 16384] };
+    // A scan of 256 names already exceeds every bound below.
+    let counts: &[usize] = if cfg!(miri) { &[256] } else { &[256, 4096, 16384] };
     for &count in counts {
         let mut graph = Graph::new();
         for i in 0..count {
