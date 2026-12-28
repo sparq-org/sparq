@@ -29,7 +29,7 @@
 #
 # HONESTY RULES APPLIED HERE.
 #   1. NO sparq-mpc protocol is annotated `secx:Malicious`. The IT-MAC-hardened
-#      modules (`auth_compare`, `auth_disclose`) verify both operands of every
+#      modules (`auth_compare`, `auth_disclose`, `auth_join`) verify both operands of every
 #      multiplication and every opened value, but only in the trusted-dealer model and
 #      without external review (their module docs, "Security tier", and skills/mpc). The
 #      AXIS-1 level for every protocol here therefore stays `secx:SemiHonest`. The
@@ -134,6 +134,25 @@ mpc:auth-compare-v1
 
 mpc:auth-disclose-threshold-v1
   rdfs:comment "EXPERIMENTAL tamper-evident-with-abort threshold disclosure. Every multiplication gate and every opened value are MAC-checked before the open, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest: do NOT deploy it as the integrity tier against a malicious party. The input sum is taken as given."@en-GB ;
+  secx:hasProperty
+    [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:SemiHonest ] ,
+    [ secx:property secx:CorruptionThreshold ; secx:level secx:HonestMajority ;
+      secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
+      secx:assumption secx:HonestMajority ] ,
+    [ secx:property secx:AssuranceLevel ; secx:level secx:Claimed ;
+      secx:auditStatus secx:ExternalSignOffPending ] .
+
+# ════════════════════════════════════════════════════════════════════════════
+# mpc:auth-join-v1 — the IT-MAC equality test and hidden-value joins (src/auth_join.rs
+# experimental_tamper_evident_equal / experimental_tamper_evident_batched_join /
+# experimental_tamper_evident_fully_oblivious_batched_join). Same model and same caveats as
+# mpc:auth-compare-v1; the dealer also shuffles, and the holders' inputs are taken as given.
+# ════════════════════════════════════════════════════════════════════════════
+
+mpc:auth-join-v1
+  rdfs:comment "EXPERIMENTAL tamper-evident-with-abort equality test and hidden-value joins. Every multiplication gate and every opened value are MAC-checked before the open, in the trusted-dealer model and without external review, so AXIS-1 stays SemiHonest. The inputs, the masks and the shuffle are the dealer's. Selective abort, never identifiable abort, never guaranteed output."@en-GB ;
   secx:hasProperty
     [ secx:property secx:AdversaryModel ; secx:level secx:SemiHonest ;
       secx:assurance secx:Claimed ; secx:auditStatus secx:ExternalSignOffPending ;
