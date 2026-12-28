@@ -128,12 +128,14 @@ gate.
 | Hidden-value join (secret-shared equality) | **DONE** | `join.rs`, `oblivious_join.rs` |
 | Secure comparison opening only the verdict bit (the £100k `>`) | **DONE** | `compare.rs` |
 | Bounded-length property paths | **DONE** | `bounded_path.rs`; design `mpc-bounded-property-path-design.md` |
-| Robust reconstruct (Berlekamp–Welch) / oblivious shuffle / CSPRNG masking | **DONE** | `robust.rs`, `oblivious.rs`, `chacha.rs`; `sq-1vt` ✓ |
+| Robust reconstruct (Berlekamp–Welch) / oblivious shuffle / CSPRNG masking | **DONE** | `robust.rs`, `oblivious.rs`, `rng.rs`; `sq-1vt` ✓ |
 | 3-axis configurable security model (AdversaryModel × OutputGuarantee × CorruptionThreshold) | **DONE** | `backend.rs` |
 | Tier-1 benchmark harness (modelled counters + loopback + netem profiles) | **DONE** | `bench.rs`, `metrics.rs`, `netprofiles.rs` |
 | IT-MAC authenticated sharing foundation | **DONE** | `authenticated.rs`; design `mpc-malicious-security-design.md` |
 | Witness-validation-before-proving test obligation (coZK 2025/1026) | **DONE** | `witness_validation_tests.rs`; bead `sq-7leq` ✓ |
-| Full IT-MAC malicious-with-abort (MAC-mult, batched check, registry wiring) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN |
+| IT-MAC gate verification, batched check, checked comparison, threshold disclosure and equality join (trusted-dealer model) | **DONE** | `shamir::MacSession`, `auth_compare.rs`, `auth_disclose.rs`, `auth_join.rs` |
+| Full IT-MAC malicious-with-abort (registry wiring, no trusted dealer) | **DESIGNED** | `mpc-malicious-security-design.md`; `sq-km34.*` OPEN; dealer: `sq-yyro` |
+| Verified shuffle, needed once no trusted dealer shuffles | **OPEN** | no design yet |
 | ORQ-style O(n log n) sort-merge / linear circuit-PSI join | **DESIGNED** | beads `sq-ujz8` / `sq-t21` / `sq-h99` OPEN |
 | **Collaborative ZK proof over secret-shared witness (`prove`/`verify`)** | **STUB** | `proof.rs` returns `MpcError::NotYetImplemented` — verified |
 
@@ -229,9 +231,9 @@ is already implemented; it stands, and this navigator endorses it.
 | Sub-component | Verdict | Honest basis |
 |---|---|---|
 | **MPC correctness (B), honest-majority semi-honest, LAN, ≤10³–10⁴ triples/party, few-pattern BGP, verifier-recomputed aggregates** | **FEASIBLE — and substantially BUILT** | M0–M3 + degree-reduction + secure-compare + bounded paths are on `main` and tested; aligns with the published sub-second-for-≤10³-triples single-prover anchor |
-| **MPC malicious-with-abort (D), honest-majority IT-MAC** | **FEASIBLE — designed + foundation built, finish in flight** | `authenticated.rs` lands; `sq-km34.*` enumerates the remaining MAC-mult/batched-check work; no ZK gate (pure MPC layer) |
+| **MPC malicious-with-abort (D), honest-majority IT-MAC** | **FEASIBLE — designed + foundation built, finish in flight** | gate verification, the batched check, the checked comparison, threshold disclosure and equality join are built in the trusted-dealer model; `sq-km34.*` covers the remaining registry wiring; no ZK gate (pure MPC layer) |
 | **Verifier-side attestation (C, federated, the M4-v1 interim)** | **FEASIBLE-BUT-UNBUILT — the buildable next step** | single-prover binding exists (`bind_issuer_attestations`); needs the federated layout + freshness binding (`sq-34ml`) then the gate assembly (`sq-f7bu`); checks the sig *out-of-circuit*, so it **gives up source-unlinkability and a single succinct sig↔witness proof** |
-| **In-circuit distributed signature over secret-shared witness (C, source-unlinkable, the thesis novelty)** | **RESEARCH-GRADE, UNSOLVED — correctly DEFERRED** | "the join nobody has built" — no published system verifies an issuer signature over a *secret-shared* witness inside a collaborative proof; held as spike `sq-bjl`; budget as research risk, **never** "seconds" |
+| **In-circuit distributed signature over secret-shared witness (C, source-unlinkable, the thesis novelty)** | **RESEARCH-GRADE, NO KNOWN PUBLISHED CONSTRUCTION — DEFERRED** | "the join nobody has built" — no published system verifies an issuer signature over a *secret-shared* witness inside a collaborative proof; held as spike `sq-bjl`; budget as research risk, **never** "seconds" |
 | **Confidentiality routing (A), disclosed/hidden split + leakage envelope** | **FEASIBLE — BUILT** | `sparq-fedplan-mpc` routing + envelope + dual ratification on `main` and differentially tested |
 | **Dishonest-majority malicious correctness for ANY SPARQL operator, WAN** | **NOT ACHIEVED IN THE LITERATURE — deliberately scoped out** | no published system delivers it; the registry **fail-closes** rather than downgrading; carried as future research (`sq-j5ok`/`sq-38zk`), not capability |
 | **Any production soundness/attestation/privacy CLAIM (all of the above)** | **HARD-GATED — EXTERNAL sign-off PENDING** | the entire ZK soundness rests on *internal, single-model (Opus 4.8)* audits; the external accredited-cryptographer audit `sq-qhy4` (P0) has **not** run; SECURITY.md correctly publishes the conservative "treat as untrusted" posture until it does |
@@ -296,7 +298,7 @@ as the one OPEN buildable next step gated by `sq-34ml`.
    ship behind the loud "research, unaudited collaborative path" label. Build them deliberately with
    the witness-validation obligation (`sq-7leq`, ✓) honoured.
 3. **Keep `sq-bjl` deferred.** The in-circuit distributed signature over a secret-shared witness is
-   the thesis novelty and is unsolved in the literature; it is two research steps out and must never
+   the thesis novelty and has no published construction that we know of; it is two research steps out and must never
    be presented with a performance number.
 4. **Treat `sq-qhy4` as the master gate on every claim.** Until the external cryptographer signs off,
    no soundness/attestation/privacy property is production-claimable; the live privacy-claims CI gate
@@ -319,8 +321,8 @@ is the value. Each is opt-in, touches neither the lean core nor the audit postur
    negative e2e tests (forged source / replayed manifest / out-of-`K` key all REJECT). Ship behind
    the opt-in, "research, unaudited" label. **Not production-claimable until `sq-qhy4`.**
 3. **`sq-km34.*`** *(OPEN, P2, no ZK gate)* — finish honest-majority IT-MAC malicious-with-abort
-   (MAC-carrying mult, batched MAC-check, malicious equality/comparison, registry wiring, adversarial
-   catch-tests, the AXIS-1 bench lift). Internally actionable now.
+   (the registry wiring and the AXIS-1 bench lift; gate verification, the batched check,
+   comparison, threshold disclosure and the equality join are built). Internally actionable now.
 4. **`sq-ujz8` / `sq-t21` / `sq-h99`** *(OPEN)* — replace the all-pairs hidden join with the
    ORQ-style O(n log n) sort-merge / linear circuit-PSI join; differentially tested against the
    all-pairs oracle. Internally actionable now.
@@ -328,7 +330,8 @@ is the value. Each is opt-in, touches neither the lean core nor the audit postur
    consuming the vendored `sec-prop:`/`sig-impl:` graphs. Wires the maintainer's ontology into the
    admission path.
 6. **`sq-wj4k`** *(DONE)* / **`sq-aaop`** *(OPEN)* — the composition / UC posture design records
-   (justify the mid-pipeline `secure_equal` open; honest-majority-UC-without-setup; carry the coZK
+   (justify the mid-pipeline `secure_equal` open; honest-majority UC without a CRS/PKI, given ideal
+   authenticated/private channels and broadcast where required; carry the coZK
    2025/1026 caveat). `sq-wj4k` is recorded in
    [`mpc-composition-uc-posture.md`](./mpc-composition-uc-posture.md) (posture + per-stage
    obligations); `sq-aaop`, if retained, is the formal simulator-sketch/paper-grade write-up. Gate

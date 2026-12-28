@@ -1379,7 +1379,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 229,
+        ratchet_floor: 529,
         floor_basis: "definitive expected verdicts through the L4 dispatch, EXACT-pinned \
                       (sparq EXTENSION over the scoped fragment — NOT full OWL 2 DL); \
                       re-pinned by sq-pbz04.4.11 (M1 named-composite fix, net +8); \
@@ -1404,10 +1404,13 @@ pub const SUITES: &[Suite] = &[
                       (bottom properties decided as empty roles: +2, 227 -> 229; composition \
                       136+19+72+2 — New-Feature-BottomObjectProperty-001 and \
                       New-Feature-BottomDataProperty-001 move from abstention to a correct \
-                      Inconsistent; the top properties stay refused; fail set unchanged at 5)",
+                      Inconsistent; fail set unchanged at 5); re-pinned by #7682 (every abstention \
+                      is asked of the OWL 2 DL hypertableau, top properties included: +300, \
+                      229 -> 529, nine of them from #7515; composition 268+96+156+9; fail set \
+                      unchanged at 5)",
         note: "EXTENSION ratchet — the DIRECT-arm consistency / inconsistency / positive- / \
                negative-entailment tests decided by the REAL sparq-reason-dl L4 dispatch \
-               (RL guarded / EL guarded / QL deferred / ALCH tableau) under a pinned \
+               (RL guarded / EL guarded / QL deferred / ALCH tableau / OWL 2 DL hypertableau) under a pinned \
                deterministic count budget; fail-closed abstentions are reported, never \
                passes, and all 5 remaining wrong-verdict divergences are pinned by name \
                with audited mechanisms (M1 FIXED sq-pbz04.4.11; M4 FIXED sq-pbz04.4.12; \

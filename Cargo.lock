@@ -898,6 +898,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5779,10 +5780,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
  "proptest",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -5876,6 +5880,8 @@ dependencies = [
 name = "sparq-mpc"
 version = "0.1.9"
 dependencies = [
+ "chacha20 0.10.2",
+ "ed25519-dalek",
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "sha2 0.11.0",

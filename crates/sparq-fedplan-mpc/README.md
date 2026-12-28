@@ -15,16 +15,15 @@ the resulting plan (Phase 5 — canonicalisation only):
 ```rust
 // behind `--features fedplan-mpc`
 let selected = sparq_fedplan_mpc::select_private_sources(&bgp, &descriptors, &privacy)?;
-// Phase 6 — result-aware combination prune: is any full-BGP combination feasible?
-let combos = sparq_fedplan_mpc::prune_source_combinations(&bgp, &descriptors, &selected)?;
-if combos.is_bgp_dead() {
-    // no conjunct has a live source — skip the MPC path entirely
-}
-// ...and skip the individual combinations Rule C2 proved dead (one source index per pattern)
-let live = combinations.filter(|assignment| !combos.combination_is_dead(assignment));
-let routing = sparq_fedplan_mpc::route_operators(
-    &selected, &privacy, &operators, RoutingPolicy::Default,
+// Phases 6 and 3 — skip the source combinations proved dead, route the operators for the rest
+let plan = sparq_fedplan_mpc::route_live_combinations(
+    &bgp, &descriptors, &selected, &privacy, &operators, RoutingPolicy::Default, max_combinations,
 )?;
+let Some(routing) = plan.routing else {
+    return Ok(no_solutions); // no combination is live, so nothing runs (an aggregate still gives its value over no rows, e.g. COUNT = 0)
+};
+let selected = plan.selected; // only the candidates that a live combination uses
+// plan.live — the combinations to evaluate, one source index per pattern
 // routing.routing — Vec<OperatorRouting> the sparq-mpc pipeline consumes
 let envelope = sparq_fedplan_mpc::assemble_leakage_envelope(&routing, &operators, &selected)?;
 // dual ratification: each holder fail-closed + the verifier's budget; `holders` = one descriptor per participating source, no others
@@ -77,6 +76,7 @@ assert!(sparq_fedplan_mpc::bind_plan_to_proof(&claimed, &statement).is_err()); /
   declined** — not recall-safely expressible from the public summary (single-IRI `may_hold_authority`, no authority-set enumerator) — so a future
   contributor does not build an unsound prune. Pattern ids that are not a permutation of the BGP's, an out-of-range candidate index, and a `source_id`
   mismatched to its descriptor all fail closed (`DescriptorMismatch`/`SourceCombination`).
+- **`route_live_combinations`** (Phase 6 into Phase 3) — acts on that report: it enumerates the combinations not proved dead (up to a limit, else `SeamError::TooManyCombinations`), narrows the selection to the candidates they use, and runs `route_operators` on it. No source leaves the plan while a combination is live, so the same policies decide the routing. The `live` list is what an executor has to evaluate; `sparq-mpc`'s pipeline does not take such a list yet, so **no MPC cost is saved until an executor uses it**. Pass only patterns that every answer must match (no `OPTIONAL` patterns), and only operators that read those patterns: one that names another predicate is refused (`SeamError::OperandOutsideBgp`), because the policy of a source outside this selection would not count. Route such an operator with `route_operators` over a selection for all its patterns.
 - **`commit_plan` + `revalidate_plan`** (Phase 5, sq-1fo4) — the **untrusted-plan binding seam**, and **only its canonicalisation half**. `commit_plan`
   reduces the produced plan (Phase-2 per-pattern source assignment + Phase-3 disclosed/hidden route + Phase-4 participation set) to a deterministic,
   domain-separated `PlanCommitment` whose `plan_digest()` is one `sparq_mpc::FieldWord` — shaped to become a public input once a proof exists to carry it.

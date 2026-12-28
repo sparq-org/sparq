@@ -1,0 +1,4 @@
+{
+  "_comment": "seed_count is missing — MUST fail.",
+  "keys": ["demo.unmigrated"]
+}
