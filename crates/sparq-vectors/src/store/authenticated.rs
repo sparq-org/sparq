@@ -8,7 +8,7 @@
 //! metadata, vectors and index. The MAC key is derived from the caller's key under
 //! [`KEY_CONTEXT`], so a tag made here is valid for no other use of the same key.
 
-use super::{open_backing, write_atomically, Backing, VectorStore};
+use super::{write_atomically, AlignedBytes, Backing, Bytes, VectorStore};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +52,28 @@ fn read_tag(path: &Path) -> Result<[u8; TAG_LEN], String> {
     })
 }
 
+/// Reads a whole file into aligned owned memory, without mapping it. A length that cannot be
+/// allocated and a file whose length changes during the read are errors.
+fn read_store(path: &Path) -> Result<Bytes, String> {
+    let read = || -> std::io::Result<AlignedBytes> {
+        let mut file = std::fs::File::open(path)?;
+        let len = usize::try_from(file.metadata()?.len())
+            .map_err(|_| std::io::ErrorKind::FileTooLarge)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(len.div_ceil(4))?;
+        words.resize(len.div_ceil(4), 0u32);
+        let mut bytes = AlignedBytes { words, len };
+        file.read_exact(bytes.as_bytes_mut())?;
+        if file.take(1).read_to_end(&mut Vec::new())? != 0 {
+            return Err(std::io::Error::other("the file grew while it was read"));
+        }
+        Ok(bytes)
+    };
+    read()
+        .map(Bytes::Owned)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
 impl VectorStore {
     /// Tags this finalized store under `key`: writes the 32-byte tag to `<store path>.tag`, which
     /// [`open_authenticated`](Self::open_authenticated) checks, and returns it for a caller that
@@ -59,9 +81,16 @@ impl VectorStore {
     /// ([`open_from_bytes_authenticated`](Self::open_from_bytes_authenticated)).
     ///
     /// Call it on the handle that built the store (`finalize`, [`StreamingWriter`], an import or
-    /// `compact`), once per build: rewriting the file leaves the old tag not matching. **It vouches
-    /// for whatever the handle holds**, so never call it on a store opened from a source you do not
-    /// trust. The `.spqv` itself is not changed.
+    /// `compact`), once per build. The `.spqv` itself is not changed.
+    ///
+    /// **It vouches for the file as it is on disk now**, not as it was built: a finalized store is
+    /// read back from its file. So build and tag where nobody else can write, and only then move the
+    /// store and its tag to the storage you do not trust. Never call it on a store you did not build.
+    ///
+    /// Rebuilding a file in place leaves its old tag not matching, so
+    /// [`open_authenticated`](Self::open_authenticated) refuses the store until it is tagged again,
+    /// also after a crash between the two steps. Give each build of a store that is in use a new file
+    /// name.
     ///
     /// Reads the whole file. Errors on a store not yet finalized, one opened from bytes (it has no
     /// path), and one with a pending delta (the tag covers the file, which the delta is not in).
@@ -94,12 +123,20 @@ impl VectorStore {
     ///
     /// **Cost.** Unlike [`open`](Self::open), this reads the whole file and holds it in memory
     /// rather than mapping it: what was checked is what is served, also when the file is changed
-    /// afterwards.
+    /// afterwards. A file too large to allocate is an `Err`. One that just fits is read in full before
+    /// it can be refused, so check its size first if whoever can write it might exhaust memory.
     ///
-    /// **What it does not say.** Anyone holding `key` can write a tag. An older store tagged under
-    /// the same key still opens, and so does a store for another graph: call
-    /// [`check_graph`](Self::check_graph) as usual, and use a new key to retire old files. Only the
-    /// `.spqv` is covered, not a `.spqg` index or a `.spqd` delta beside it.
+    /// **What it does not say.** Anyone holding `key` can write a tag, so it does not help against an
+    /// author you do not trust, only against whoever can change a trusted author's file on its way.
+    /// Nor does it say *which* store this is. Every store tagged under the same key opens:
+    ///
+    /// - an older build: use a new key to retire old files;
+    /// - one for another graph: call [`check_graph`](Self::check_graph) as usual;
+    /// - another one for the same graph, such as one from another embedding model with the same
+    ///   dimension: `check_graph` accepts it, so call [`check_provenance`](Self::check_provenance)
+    ///   or use a key for each store.
+    ///
+    /// Only the `.spqv` is covered, not a `.spqg` index or a `.spqd` delta beside it.
     pub fn open_authenticated<P: AsRef<Path>>(
         path: P,
         key: &[u8; 32],
@@ -107,8 +144,7 @@ impl VectorStore {
         let path = path.as_ref();
         let origin = path.display().to_string();
         let tag = read_tag(&tag_path(path))?;
-        // An empty swap range: a plain copy of the map into owned memory.
-        let bytes = open_backing(path)?.into_owned_swapped(0, 0);
+        let bytes = read_store(path)?;
         verify(&bytes, key, tag, &origin)?;
         Self::open_validated(bytes, path.to_path_buf(), &origin)
     }

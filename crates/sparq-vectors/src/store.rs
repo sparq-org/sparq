@@ -207,16 +207,19 @@ impl AlignedBytes {
         // ceil(len / 4) words; the final word is zero-padded.
         let words = vec![0u32; len.div_ceil(4)];
         let mut ab = AlignedBytes { words, len };
-        // SAFETY: `words` holds at least `len` bytes (rounded up to a word) and is u32-aligned
-        // (≥ align(u8)); the destination region is exclusively owned here.
-        let dst =
-            unsafe { std::slice::from_raw_parts_mut(ab.words.as_mut_ptr() as *mut u8, len) };
-        dst.copy_from_slice(bytes);
+        ab.as_bytes_mut().copy_from_slice(bytes);
         ab
     }
 
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `words` holds at least `len` initialized bytes (rounded up to a word) and is
+        // u32-aligned (≥ align(u8)); `&mut self` borrows the region exclusively, and every bit
+        // pattern written through it is a valid u32.
+        unsafe { std::slice::from_raw_parts_mut(self.words.as_mut_ptr() as *mut u8, self.len) }
+    }
+
     fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `words` is u32-aligned and holds ≥ `len` initialized bytes (the copy above);
+        // SAFETY: `words` is u32-aligned and holds ≥ `len` initialized bytes (zeroed when allocated);
         // f32/u8 reads of this region are in bounds. The base is 4-byte aligned by construction.
         unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
     }
@@ -450,8 +453,9 @@ impl VectorStore {
     ///
     /// **A successful open says the file is well-formed, not who wrote it.** Every byte is the
     /// author's choice, the vectors and the graph fingerprint alike, so a store written to mislead
-    /// opens and passes [`check_graph`](Self::check_graph). Open only files from a source you
-    /// trust, or use `open_authenticated` (the `authenticated` feature).
+    /// opens and passes [`check_graph`](Self::check_graph). Open only files whose author you
+    /// trust. Where someone else can write to the storage or network a trusted author's file comes
+    /// through, use `open_authenticated` (the `authenticated` feature).
     pub fn open<P: AsRef<Path>>(path: P) -> Result<VectorStore, String> {
         let path = path.as_ref();
         let backing = open_backing(path)?;

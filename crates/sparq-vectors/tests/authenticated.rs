@@ -131,10 +131,10 @@ fn every_changed_byte_and_every_other_length_is_refused() {
     let good = std::fs::read(&path).unwrap();
     let check = |bytes: &[u8], case: &str| {
         std::fs::write(&path, bytes).unwrap();
-        // An empty file cannot be mapped on every platform, so only the bytes entry names why.
-        assert!(
-            VectorStore::open_authenticated(&path, &KEY).is_err(),
-            "{case}"
+        refused(
+            VectorStore::open_authenticated(&path, &KEY),
+            "authentication failed",
+            case,
         );
         refused(
             VectorStore::open_from_bytes_authenticated(bytes.to_vec(), &tag, &KEY),
@@ -153,6 +153,28 @@ fn every_changed_byte_and_every_other_length_is_refused() {
     }
     std::fs::write(&path, &good).unwrap();
     VectorStore::open_authenticated(&path, &KEY).unwrap();
+}
+
+/// A length no memory can hold is an error like any other.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_file_too_large_for_memory_is_refused() {
+    // Under this setting the kernel grants any allocation, and the test would fill memory.
+    if std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let dir = Dir::new("sparse");
+    let path = dir.path("s.spqv");
+    build(&path, &VECTORS)
+        .write_authentication_tag(&KEY)
+        .unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(8 << 40).unwrap();
+    refused(
+        VectorStore::open_authenticated(&path, &KEY),
+        "out of memory",
+        "8 TiB",
+    );
 }
 
 #[test]
