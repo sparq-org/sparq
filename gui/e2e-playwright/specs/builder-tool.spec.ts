@@ -50,11 +50,18 @@ test("a newer preview replaces a slow one, whose late answer is dropped", async 
   await run.click();
   const rows = panel.locator("[data-builder-preview] tbody tr");
   await expect(rows).toHaveText(['"Alice"']);
-  await page.evaluate(async () => {
+  // Nothing may change, not even for the moment it takes to run the newer query again.
+  const changes = await panel.evaluate(async (element) => {
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => seen.push(element.textContent ?? ""));
+    observer.observe(element, { childList: true, characterData: true, subtree: true });
     (window as unknown as { answerService: () => void }).answerService();
     // Two frames: the answer has been handled and drawn if it was going to be.
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    observer.disconnect();
+    return seen;
   });
+  expect(changes).toEqual([]);
   await expect(rows).toHaveText(['"Alice"']);
   await expect(status).toContainText("1 row in");
   await expect(panel.locator("[data-builder-preview]").getByRole("alert")).toHaveCount(0);
