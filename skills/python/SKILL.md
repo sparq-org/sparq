@@ -1,6 +1,6 @@
 ---
 name: python
-description: "Use the sparq RDF + SPARQL engine from Python (PyPI distribution `sparq-rdf`; `import sparq`). Reach for this when an agent or developer needs to load RDF (Turtle/N-Triples/N-Quads/TriG/JSON-LD), run SPARQL 1.1 SELECT/ASK/CONSTRUCT/DESCRIBE, apply SPARQL Update, do opt-in RDFS/OWL-RL/Notation3 reasoning + OWL inconsistency checks, run BM25 full-text search (text: magic predicates), or persist/memory-map a triplestore — all via the pyo3 sparq.Graph class."
+description: "Use the sparq RDF + SPARQL engine from Python (PyPI distribution `sparq-rdf`; `import sparq`). Reach for this when an agent or developer needs to load RDF (Turtle/N-Triples/N-Quads/TriG/JSON-LD), run SPARQL 1.1 SELECT/ASK/CONSTRUCT/DESCRIBE, apply SPARQL Update, do opt-in RDFS/OWL-RL/Notation3 reasoning + OWL inconsistency checks, run BM25 full-text search (text: magic predicates), persist/memory-map a triplestore, or run SPARQL in a Jupyter notebook (%%sparq magic) — all via the pyo3 sparq.Graph class."
 ---
 
 # sparq (Python)
@@ -73,7 +73,7 @@ All on the `sparq.Graph` class (the only entry point). Constructors are static m
 
 `QueryResult`: `.vars: list[str]`, `.rows: list[dict[str, Term]]`, plus `len(res)`, `res[i]` (negative indices/slices ok), and iteration.
 
-`Term` (frozen, value-based `==`/`hash`): `.kind` ∈ `"uri"` | `"literal"` | `"bnode"` | `"triple"` (RDF 1.2 triple term); `.value` (IRI / lexical form / bnode label); `.language` (literals only — the bare BCP-47 tag, else `None`); `.datatype` (literals only — always set: plain → `xsd:string`, lang-tagged → `rdf:langString`, directional → `rdf:dirLangString`; else `None`); `.direction` (RDF 1.2 base direction `"ltr"` / `"rtl"` of a directional language string — the SPARQL 1.2 `its:dir`; `None` otherwise). `str(term)` → bare `.value`; `repr(term)` → N-Triples-ish (e.g. `Term("Bob"@en)`, `Term("hi"@en--ltr)`).
+`Term` (frozen, value-based `==`/`hash`): `.kind` ∈ `"uri"` | `"literal"` | `"bnode"` | `"triple"` (RDF 1.2 triple term); `.value` (IRI / lexical form / bnode label); `.language` (literals only — the bare BCP-47 tag, else `None`); `.datatype` (literals only — always set: plain → `xsd:string`, lang-tagged → `rdf:langString`, directional → `rdf:dirLangString`; else `None`); `.direction` (RDF 1.2 base direction `"ltr"` / `"rtl"` of a directional language string — the SPARQL 1.2 `its:dir`; `None` otherwise). `str(term)` → bare `.value`; `term.n3()` → N-Triples syntax (e.g. `"Bob"@en`, `"hi"@en--ltr`, `<<( … )>>` for a triple term); `repr(term)` → the same inside `Term(…)`.
 
 `sparq.__version__` is the package version string.
 
@@ -116,6 +116,32 @@ g.update('INSERT DATA { GRAPH <http://ex/g1> { <http://ex/a> <http://ex/p> <http
 g.ask('ASK { GRAPH <http://ex/g1> { ?s ?p ?o } }')                  # True
 g.update('DROP GRAPH <http://ex/g1>')
 ```
+
+### Notebooks
+
+`%load_ext sparq` adds a `%%sparq` magic for IPython and Jupyter (`pip install sparq-rdf[notebook]`; any Jupyter kernel already has what it needs). Without the magic, `import sparq` does not need IPython.
+
+```
+%load_ext sparq
+import sparq
+g = sparq.Graph.load("people.ttl")
+endpoint = "http://127.0.0.1:3030/sparql"
+```
+
+```
+%%sparq g -o people
+PREFIX ex: <http://ex/>
+SELECT ?s ?age WHERE { ?s ex:age ?age }
+```
+
+- The target is a variable that holds a `sparq.Graph` or an endpoint URL, or the URL itself: `%%sparq endpoint`.
+- `-o NAME` also keeps the result in a variable. The result is the same for a graph and an endpoint: SELECT gives a `QueryResult`, ASK a `bool`, CONSTRUCT and DESCRIBE a `str` that `Graph.load` reads.
+- Every `QueryResult` shows as a table once the extension is loaded, also one from `g.query(...)`. The table stops after 100 rows and says so; the variable has them all.
+- Updates need `--update`: `%%sparq g --update`. Without it, only queries run.
+- For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit. Redirects are reported and not followed.
+- One line, options first: `people = %sparq g SELECT ?s { ?s ?p ?o }`.
+
+For graph-explorer and graph-notebook on a `sparq-server`, see [the recipes](../http-server/references/graph-explorer-and-notebook.md).
 
 Reasoning (RDFS / OWL-RL / N3) and consistency:
 

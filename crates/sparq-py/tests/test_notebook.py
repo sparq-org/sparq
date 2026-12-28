@@ -126,7 +126,7 @@ def test_select_shows_a_table(ip):
     res = run(ip, "%%sparq g\nPREFIX ex: <http://ex/>\nSELECT ?s ?age ?n WHERE { ?s ex:name ?n OPTIONAL { ?s ex:age ?age } } ORDER BY ?s")
     assert [r["s"].value for r in res] == ["http://ex/alice", "http://ex/bob"]
     table = html(ip, res)
-    assert "<th scope='col'>?age</th>" in table
+    assert ">?age</th>" in table
     assert "&lt;http://ex/alice&gt;" in table
     assert "30" in table and "^^xsd:integer" in table and "@en" in table
     assert "2 solutions" in table
@@ -173,7 +173,7 @@ def test_long_results_are_cut_and_say_so(ip):
 def test_an_empty_string_does_not_look_unbound(ip):
     ip.user_ns["e"] = sparq.Graph.load('<http://ex/s> <http://ex/p> "" .')
     table = html(ip, run(ip, "%%sparq e\nSELECT ?o ?none { ?s ?p ?o }"))
-    assert "<td dir='auto'>&quot;&quot;</td><td></td>" in table
+    assert ">&quot;&quot;</td><td></td>" in table
 
 
 def test_ask_is_a_boolean(ip):

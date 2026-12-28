@@ -48,7 +48,7 @@ test = ["pytest>=8.4.2"]
 # import path (a `pyarrow.Table` built from a stream capsule) this binding relies on.
 arrow = ["pyarrow>=14"]
 # The `%%sparq` notebook magic (`%load_ext sparq`). Any Jupyter kernel already has IPython.
-notebook = ["ipython>=7.3"]
+notebook = ["ipython>=7.34"]
 
 [tool.maturin]
 # sq-8slf: pin the IMPORT/module name to `sparq` independently of the

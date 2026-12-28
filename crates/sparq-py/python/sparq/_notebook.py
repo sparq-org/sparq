@@ -266,9 +266,9 @@ def _to_html(result):
         if term is None:
             return "<td></td>"
         value, tag = map(html.escape, _cell(term))
-        return f"<td dir='auto'>{value}{f'<small>{tag}</small>' if tag else ''}</td>"
+        return f"<td dir='auto' style='text-align:start'>{value}{f'<small>{tag}</small>' if tag else ''}</td>"
 
-    head = "".join(f"<th scope='col'>?{html.escape(name)}</th>" for name in result.vars)
+    head = "".join(f"<th scope='col' style='text-align:start'>?{html.escape(name)}</th>" for name in result.vars)
     rows = "".join(
         f"<tr>{''.join(cell(row.get(name)) for name in result.vars)}</tr>" for row in result[:SHOWN_ROWS]
     )
