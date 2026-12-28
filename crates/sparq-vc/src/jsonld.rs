@@ -14,8 +14,9 @@ use std::cell::RefCell;
 
 use serde_json::Value;
 use sparq_jsonld::{
-    context::ActiveContext, loader::RemoteDocument, DocumentLoader, Json, JsonLdError,
-    JsonLdErrorCode, JsonLdOptions,
+    context::{ActiveContext, TermDefinition},
+    loader::RemoteDocument,
+    DocumentLoader, Json, JsonLdError, JsonLdErrorCode, JsonLdOptions,
 };
 
 /// The deepest nesting of arrays and objects [`check`] accepts.
@@ -102,10 +103,11 @@ impl DocumentLoader for Supplied<'_> {
 /// limits. `contexts` holds the `(url, document)` pairs of the remote contexts. Nothing
 /// is fetched, and a URL which is not held is refused by name.
 ///
-/// Language, index and id maps are read by their container. `@index` values and index map
-/// keys do not reach RDF, so they are refused. `@direction` does not reach RDF either, but
-/// is accepted because the VC data model uses it. `@propagate`, `@nest` and type maps are
-/// refused, because this check does not follow them.
+/// The check follows the JSON-LD that credential contexts use and refuses the rest, even
+/// where expansion would keep it: the keywords `@included`, `@index`, `@list`,
+/// `@nest`, `@reverse`, `@set` and `@propagate` in place of a term, index, id and type
+/// maps, and a property-scoped context that redefines a protected term. `@direction` does
+/// not reach RDF, but is accepted because the VC data model uses it.
 ///
 /// ```
 /// use serde_json::json;
@@ -146,7 +148,17 @@ pub(crate) fn check_with(
     let expanded = sparq_jsonld::expand::expand(&parse(document)?, &options, loader)
         .map_err(|e| JsonLdRefusal::Expansion(e.to_string()))?;
     check_expanded(&expanded)?;
-    check_terms(document, &ActiveContext::new(None), loader)
+    if has_null(document) {
+        return Err(dropped("null JSON-LD value", "document"));
+    }
+    let empty = ActiveContext::new(None);
+    let place = Place {
+        typed: &empty,
+        nested: &empty,
+        property: None,
+        graph: true,
+    };
+    check_terms(document, &place, loader)
 }
 
 fn parse(value: &Value) -> Result<Json, JsonLdRefusal> {
@@ -237,21 +249,37 @@ fn check_expanded(value: &Json) -> Result<(), JsonLdRefusal> {
     Ok(())
 }
 
+/// Where [`check_terms`] found a value.
+struct Place<'a> {
+    /// The context of the parent node with its type-scoped terms.
+    typed: &'a ActiveContext,
+    /// The context of the parent node without them. A nested node starts from this one.
+    nested: &'a ActiveContext,
+    property: Option<&'a TermDefinition>,
+    /// The document itself or a member of a graph, where only a node reaches RDF.
+    graph: bool,
+}
+
 /// Refuse members with no mapping of their own in the source document, which includes
-/// terms that a context maps to `null`. Processes local, type-scoped and property-scoped
-/// contexts. `inherited` never holds a type-scoped context, which ends at the next node.
+/// terms that a context maps to `null`, and values that expansion leaves out. Processes
+/// local, type-scoped and property-scoped contexts in the order of JSON-LD expansion.
 fn check_terms(
     value: &Value,
-    inherited: &ActiveContext,
+    place: &Place<'_>,
     loader: &dyn DocumentLoader,
 ) -> Result<(), JsonLdRefusal> {
     let object = match value {
         Value::Object(object) => object,
         Value::Array(items) => {
-            for item in items {
-                check_terms(item, inherited, loader)?;
-            }
-            return Ok(());
+            return items
+                .iter()
+                .try_for_each(|item| check_terms(item, place, loader));
+        }
+        _ if place.graph => {
+            return Err(dropped(
+                "JSON-LD graph item is not a node",
+                &value.to_string(),
+            ));
         }
         _ => return Ok(()),
     };
@@ -260,7 +288,21 @@ fn check_terms(
             .process(local, None, loader, &JsonLdOptions::default())
             .map_err(|e| JsonLdRefusal::Expansion(e.to_string()))
     };
-    let mut nested = Cow::Borrowed(inherited);
+    // Only a value object or a bare reference keeps the type-scoped terms of its parent.
+    let is = |key: &String, keyword: &str| {
+        place.typed.expand_iri(key, false, true).as_deref() == Some(keyword)
+    };
+    let bare = object.len() == 1 && object.keys().any(|key| is(key, "@id"));
+    let base = if bare || object.keys().any(|key| is(key, "@value")) {
+        place.typed
+    } else {
+        place.nested
+    };
+    let mut nested = match place.property.and_then(|d| d.context()) {
+        Some(Json::Raw(raw)) if raw == "null" => Cow::Owned(ActiveContext::new(None)),
+        Some(context) => Cow::Owned(process(base, context)?),
+        None => Cow::Borrowed(base),
+    };
     if let Some(context) = object.get("@context") {
         nested = Cow::Owned(process(&nested, &parse(context)?)?);
     }
@@ -271,6 +313,9 @@ fn check_terms(
         let mut terms: Vec<_> = types.iter().filter_map(Value::as_str).collect();
         terms.sort_unstable();
         for term in terms {
+            if nested.expand_iri(term, true, true).is_none() {
+                return Err(dropped("unmapped JSON-LD type", term));
+            }
             if let Some(context) = nested.term_definition(term).and_then(|d| d.context()) {
                 active = Cow::Owned(process(&active, context)?);
             }
@@ -279,78 +324,69 @@ fn check_terms(
             return Err(dropped("ambiguous JSON-LD type", "@type"));
         }
     }
+    let (mut has_value, mut has_language, mut states) = (false, false, false);
     for (key, child) in object {
         if key == "@context" {
             continue;
         }
-        let keyword = matches!(
-            key.as_str(),
-            "@id"
-                | "@type"
-                | "@graph"
-                | "@included"
-                | "@value"
-                | "@language"
-                | "@direction"
-                | "@list"
-                | "@set"
-                | "@index"
-                | "@reverse"
-        );
-        let definition = active.term_definition(key);
-        let mapped = match definition {
-            Some(definition) => definition.iri().is_some(),
-            None => active.vocabulary_mapping().is_some() || oxrdf::NamedNode::new(key).is_ok(),
-        };
-        if !keyword && !mapped {
-            return Err(dropped("unmapped JSON-LD property", key));
+        let expanded = active.expand_iri(key, false, true);
+        match expanded.as_deref() {
+            Some("@id") => (),
+            Some("@type" | "@graph") => states = true,
+            Some("@value") => has_value = true,
+            Some("@language" | "@direction") => has_language = true,
+            Some(keyword) if keyword.starts_with('@') => {
+                return Err(dropped("JSON-LD keyword is not followed", key));
+            }
+            Some(iri) if iri.contains(':') => states = true,
+            _ => return Err(dropped("unmapped JSON-LD property", key)),
         }
-        let expanded = definition.and_then(|d| d.iri()).unwrap_or(key);
-        let type_map = definition.is_some_and(|d| d.container().iter().any(|c| c == "@type"));
-        if expanded == "@nest" || type_map {
-            return Err(dropped("JSON-LD nesting is not followed", key));
-        }
+        let graph = expanded.as_deref() == Some("@graph");
+        let keyword = expanded.is_some_and(|name| name.starts_with('@'));
+        let definition = active.term_definition(key).filter(|_| !keyword);
+        let container = definition.map_or(&[][..], |d| d.container());
+        let known =
+            |name: &String| matches!(name.as_str(), "@graph" | "@language" | "@list" | "@set");
         // A JSON literal keeps its content whole.
-        if key == "@value" && !child.is_null()
-            || definition.is_some_and(|d| d.type_mapping() == Some("@json"))
-        {
+        let json = definition.is_some_and(|d| d.type_mapping() == Some("@json"));
+        if !container.iter().all(known) || json && !container.is_empty() {
+            return Err(dropped("JSON-LD container is not followed", key));
+        }
+        if json {
             continue;
         }
         if has_null(child) {
             return Err(dropped("null JSON-LD value", key));
         }
-        // Expansion removes scalars that stand beside the nodes of a graph.
-        let items = child.as_array().map_or(std::slice::from_ref(child), |a| a);
-        if expanded == "@graph" && items.iter().any(|item| !item.is_object()) {
-            return Err(dropped("JSON-LD graph item is not a node", key));
+        if keyword && !graph {
+            continue;
         }
-        let container = |name: &str| {
-            definition.is_some_and(|d| d.container().iter().any(|c| c.as_str() == name))
-        };
-        // An index map keeps the context of its node, type-scoped terms included.
-        let base = if container("@index") && child.is_object() {
-            &active
-        } else {
-            &nested
-        };
-        let scoped = match definition.and_then(|d| d.context()) {
-            Some(Json::Raw(raw)) if raw == "null" => Cow::Owned(ActiveContext::new(None)),
-            Some(context) => Cow::Owned(process(base, context)?),
-            None => Cow::Borrowed(&**base),
-        };
-        let keyed = ["@language", "@index", "@id"].into_iter().any(container);
+        let holds = |name: &str| container.iter().any(|c| c == name);
         match child {
-            // The keys of these maps are data, not terms.
-            Value::Object(map) if keyed => {
-                for (entry, value) in map {
-                    if has_null(value) {
-                        return Err(dropped("null JSON-LD value", entry));
-                    }
-                    check_terms(value, &scoped, loader)?;
+            // The keys of a language map are data, and expansion refuses other values
+            // than strings.
+            Value::Object(map) if holds("@language") => {
+                if let Some((entry, _)) = map.iter().find(|(_, value)| has_null(value)) {
+                    return Err(dropped("null JSON-LD value", entry));
                 }
             }
-            _ => check_terms(child, &scoped, loader)?,
+            _ => check_terms(
+                child,
+                &Place {
+                    typed: &active,
+                    nested: &nested,
+                    property: definition,
+                    graph: graph || holds("@graph"),
+                },
+                loader,
+            )?,
         }
+    }
+    if has_language && !has_value {
+        return Err(dropped("JSON-LD language without a value", "@language"));
+    }
+    if place.graph && (has_value || !states) {
+        return Err(dropped("JSON-LD node states nothing", &value.to_string()));
     }
     Ok(())
 }
@@ -361,7 +397,7 @@ fn type_key<'a>(
     active: &ActiveContext,
 ) -> Result<Option<&'a String>, JsonLdRefusal> {
     let is_type = |key: &&String| {
-        *key == "@type" || active.term_definition(key).and_then(|d| d.iri()) == Some("@type")
+        *key != "@context" && active.expand_iri(key, false, true).as_deref() == Some("@type")
     };
     let mut keys = object.keys().filter(is_type);
     match (keys.next(), keys.next()) {
@@ -408,6 +444,8 @@ mod tests {
             json!({"label": {"en": "a", "fr": ["b"]}}),
             json!({"parts": {"name": "a"}}),
             json!({"urn:full": [], "@graph": [{"id": "_:b", "name": "a"}]}),
+            json!({"name": {"@value": "a", "@language": "en", "@direction": "ltr"}}),
+            json!({"link": {"id": "urn:b"}, "parts": [{"id": "urn:c", "type": "Kind"}]}),
         ] {
             assert_eq!(
                 check(&document(json!({}), members.clone()), &[]),
@@ -436,6 +474,18 @@ mod tests {
             json!({"label": {"en": ["a", null]}}),
             json!({"type": "Kind", "@type": "Kind"}),
             json!({"@nest": {"name": "a"}}),
+            json!({"type": ["Kind", "@Other"]}),
+            json!({"link": {"type": "@Other"}}),
+            json!({"name": {"@value": "a", "@type": "@Other"}}),
+            json!({"name": {"@language": "en"}}),
+            json!({"id": "urn:a"}),
+            json!({"@value": "a"}),
+            json!({"parts": {"id": "urn:a"}}),
+            json!({"parts": [{"name": "a"}, {"@value": "a"}]}),
+            json!({"@graph": [{"name": "a"}, {"id": "urn:a"}]}),
+            json!({"@graph": [{"@value": "a"}]}),
+            json!({"@graph": [{"@list": ["a"]}]}),
+            json!({"name": "a", "@included": [{"id": "urn:a"}]}),
             json!({"name": {"@value": null}}),
             json!({"label": {"en": null}}),
             json!({"type": "Other"}),
@@ -476,7 +526,8 @@ mod tests {
             "Kind": {"@id": "ex:Kind", "@context": {"scoped": "ex:scoped"}},
             "Hides": {"@id": "ex:Hides", "@context": {"name": null}},
             "byType": {"@id": "ex:byType", "@container": "@type"},
-            "nest": "@nest"
+            "nest": "@nest", "none": "@none", "Gone": null,
+            "both": {"@id": "ex:both", "@type": "@json", "@container": "@language"}
         });
         let check = |members: Value| check(&document(context.clone(), members), &[]);
         for members in [
@@ -494,12 +545,46 @@ mod tests {
             json!({"kind": "Hides", "name": "a"}),
             json!({"byType": {"Hides": {"name": "a"}}}),
             json!({"nest": {"name": "a"}}),
+            json!({"type": "Hides", "link": {"@value": "b", "name": "a"}}),
+            json!({"name": "a", "type": "Gone"}),
+            json!({"name": "a", "none": "b"}),
+            json!({"both": null}),
         ] {
             assert!(
                 matches!(check(members.clone()), Err(JsonLdRefusal::Dropped(_))),
                 "{members}"
             );
         }
+    }
+
+    // With a vocabulary every other name has a mapping, except one shaped like a keyword.
+    #[test]
+    fn keyword_shaped_names_are_refused_under_a_vocabulary() {
+        let check =
+            |members: Value| check(&document(json!({"@vocab": "urn:vocab:"}), members), &[]);
+        assert_eq!(
+            check(json!({"link": {"admin": true, "type": "Admin"}})),
+            Ok(())
+        );
+        for members in [
+            json!({"link": {"@admin": true}}),
+            json!({"link": {"@default": true}}),
+            json!({"link": {"type": "@Admin"}}),
+        ] {
+            assert!(
+                matches!(check(members.clone()), Err(JsonLdRefusal::Dropped(_))),
+                "{members}"
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_refuses_a_blank_node_datatype() {
+        let members = json!({"name": {"@value": "a", "@type": "_:b"}});
+        assert!(matches!(
+            check(&document(json!({}), members), &[]),
+            Err(JsonLdRefusal::Expansion(_))
+        ));
     }
 
     #[test]

@@ -224,7 +224,9 @@ authorized for the purpose. `resolve_str(method)` is the same for `assertionMeth
   (`JsonLdRefusal::Dropped`) and those over its size and depth limits, and fetches nothing.
   The signature covers the RDF, not the member names. Also compare the `@context` values
   at every level with those you expect, because another context can give a name another
-  meaning. The check refuses `@propagate`, `@nest` and type maps, and accepts empty arrays.
+  meaning. The check follows the JSON-LD that credential contexts use and refuses the rest
+  (such as `@included`, index maps and `@propagate`). It accepts
+  empty arrays.
 - **W3C proof-config mapping (breaking).** `created` is hashed as
   `dcterms:created` and `cryptosuite` as a `sec:cryptosuiteString`-typed literal, per
   the published [vc-di-eddsa test vectors](https://www.w3.org/TR/vc-di-eddsa/#test-vectors)
