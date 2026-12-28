@@ -140,8 +140,8 @@ name: docs-quality
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts run this lane too, so ready_for_review would only repeat it for the same head.
+    types: [opened, synchronize, reopened]
   # Merge queue (if enabled): docs-quality also runs on the queue's merge_group ref. The concurrency group below uses
   # `github.event.pull_request.number || github.ref`, which falls back to the unique
   # merge_group ref — no cross-event collision.
@@ -227,6 +227,11 @@ jobs:
       # job so an allow-list over- or under-reach also fails it.
       - name: Self-test the typos allow-list (both directions)
         run: bash scripts/tests/test_typos_allowlist.sh
+
+      # The site's unit tests only run on site changes, but renaming a skill or a crate is what
+      # breaks these links. Needs no npm install.
+      - name: Site links to files in this repository
+        run: node --test site/test/repo-links.test.mjs
 
       # ---- former job: internal-links (lychee --offline) ----
       - name: "internal-links (lychee --offline: relative links + anchors)"
@@ -640,6 +645,11 @@ jobs:
           python3 scripts/tests/test_release_publish_guard.py
           python3 scripts/tests/test_release_source.py
           python3 scripts/tests/test_release_gui_staging.py
+      # Also fails when a crate starts publishing without a row in the guide's crate table.
+      - name: Self-test publish-strip + published-crate documentation
+        run: |
+          python3 -m pip install --quiet --require-hashes -r .github/requirements/publish-strip.txt
+          python3 scripts/tests/test_publish_strip.py
       # sq-ur7o: every SHA-pinned `taiki-e/install-action` step MUST carry an
       # explicit `with: tool:`. install-action picks the tool from its @<tool> git ref; the
       # code-scanning=0 SHA-pin policy DROPS that selector, so without `with: tool:` the
@@ -909,8 +919,8 @@ jobs:
         run: bash scripts/tests/test_js_sbom_external_devdep.sh
       - name: Self-test native composition fail-closed input selection
         run: python3 scripts/tests/test_ci_native_composition_paths.py
-      # The change-based test-selection stack (scripts/ci_select.py, still used by
-      # codeql.yml's change detection and fv_select.py) and its ownership map:
+      # The change-based test-selection stack (scripts/ci_select.py, used by ci-fast.yml
+      # through ci_fast_scope.py, codeql.yml and fv_select.py) and its ownership map:
       #   * test_ci_select.py       — the affected-set selector (sq-fmx4u.1):
       #     closure math, §4.1 full-run triggers, fail-closed error paths, the
       #     shadow/filterset wiring hooks. Hermetic (synthetic metadata; the one
@@ -921,6 +931,10 @@ jobs:
         run: python3 scripts/tests/test_ci_select.py
       - name: Self-test path-ownership map + out-of-crate-input audit (sq-fmx4u.2)
         run: python3 scripts/tests/test_path_ownership.py
+      - name: ci-fast crate selection (fail-closed scope + workflow wiring)
+        run: python3 scripts/tests/test_ci_fast_scope.py
+      - name: ci-fast replaces superseded runs without waiting for them
+        run: python3 scripts/tests/test_ci_fast_concurrency.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s
