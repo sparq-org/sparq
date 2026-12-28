@@ -2,7 +2,7 @@
 
 === From Appendix B (Implementation status)
 
-The table lists the local entry points at sparq revision `8292d3155`, which has not merged, for the five methods in Table 2 of the
+The table lists the local entry points at sparq revision `b7061cd9a`, which has not merged, for the five methods in Table 2 of the
 #link("../zksparql-zkrdf-method/#sec-zkrdf-config")[specification]. The main branch has ASK v1, ASK v3 and ordered matches since
 `73fa7e891`, typed matches since `ef5fde405`, and no compact matches.
 
@@ -58,7 +58,8 @@ and intermediate values.
 The implementation's own limits under #link("../zksparql-zkrdf-method/#req-zkrdf-43")[ZKRDF-43], each reported as `RESOURCE_LIMIT_ERROR`:
 
 - 100,000 working rows and 2^28 bytes of working rows.
-- 128 levels of algebra, tested at admission. Each BIND, VALUES or OPTIONAL of a group and each arithmetic operator of a flat list adds one level. Long lists of FILTER conditions, `&&`, `||` and UNION arms do not.
+- 128 levels of algebra, tested at admission. Each BIND, VALUES or OPTIONAL of a group and each arithmetic operator of a flat list adds one level. A list of n joined groups or UNION arms adds n−1. Lists of FILTER conditions, `&&` and `||` add none.
+- 64 arms in one list of UNIONs and 128 UNION operators in a query, tested at admission.
 - For compact matches, 1024 bytes for the pattern of a REGEX, tested at admission, because the memory of a compiled pattern can grow with the square of its length.
 - For compact matches with visible expressions of work w, floor(2^27/(w·max(L,128))) working rows and matching view statements per triple pattern, or the integer square root of this number if the condition of an OPTIONAL contains a visible expression. L is defined in #link("../zksparql-zkrdf-method/#req-zkrdf-43")[ZKRDF-43]. Statements in rows that a FILTER removes count.
 

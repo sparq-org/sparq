@@ -569,7 +569,7 @@ span    ::= plain "-" plain
   #dfn[range comparison].
 - An `Extend` of an IRI or a literal binds this constant. Every other expression of an `Extend` is a visible expression. Admit has to succeed for it with
   R={S} or with R={}. If only the second succeeds, the `Extend` is #dfn[numeric].
-- A query with a visible expression has no `HAVING` clause, and each `VERSION` that it declares is `"1.2"` or `"1.2-basic"`.
+- A query with a visible expression has no `HAVING` clause.
 
 A query IRI, or a query literal, whose IRI or lexical form has n bytes has the #dfn[size] `1+floor(n/128)`. A variable has the greatest
 size of its values from `Values` cells, taking a term form of n bytes as above and `UNDEF` as 1, and from `Extend` expressions, or 1 if
@@ -577,7 +577,7 @@ there is none. `IF` has the greater size of its branches. `STR`, `LANG`, `DATATY
 `SUBSTR` have the size of their first argument, `CONCAT` 1 plus the sum of the sizes of its arguments, `ENCODE_FOR_URI(e)` three times
 the size of e, and `REPLACE(e,p,l)` the size of e times the larger of 1 and the byte length of l. Every other expression has size 1. The
 #dfn[work] of a query is the sum of the sizes of its visible expressions and all their subexpressions, except the literals p and l of
-`REGEX`, `REPLACE` and `LANGMATCHES`, plus for each `REGEX(e,p)` the size of e times the byte length of p.
+`REGEX`, `REPLACE` and `LANGMATCHES`, plus for each `REGEX(e,p)` the size of e times the byte length of p. Here `a != b` stands for `!(a = b)` and `NOT IN` for the negation of `IN`.
 
 Compute Intervals and range keys take only range comparisons. In the other sections a compared variable of compact matches is the
 variable of a range comparison.
@@ -1454,7 +1454,7 @@ precedes `frame(gdst)`.
 = Appendix B. Implementation status <sec-zkrdf-status>
 
 This section is non-normative. The crate `crates/sparq-zkrdf` and the adapter `proof-methods/answers` of the sparq repository
-implement the methods of Table 2 that are not superseded at sparq revision `8292d3155`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
+implement the methods of Table 2 that are not superseded at sparq revision `b7061cd9a`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
 
 = Appendix C. Requirement index <sec-zkrdf-req-index>
 
