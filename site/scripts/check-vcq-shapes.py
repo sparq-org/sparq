@@ -335,6 +335,35 @@ POSITIVE = {
     ),
 }
 
+listed = req["trustedIssuers"][0]
+raw_key = {
+    "id": listed["verificationMethod"][0]["id"],
+    "type": "NativeIssuerKey",
+    "controller": listed["verificationMethod"][0]["controller"],
+    "publicKeyMultibase": "uAAEC",
+}
+registry_key = dict(
+    raw_key,
+    type="RegistryIssuerKey",
+    registryRoot="uAAEC",
+    registryEpoch=1,
+    registrySize=4,
+    registrySignature="uAAEC",
+)
+
+
+def with_key(key, *more):
+    """The Example 1 request with other keys in its listed-keys requirement (VCQ-REQ-10)."""
+    return merged(req, trustedIssuers=[dict(listed, verificationMethod=[key, *more])])
+
+
+def without(key, member):
+    return {k: v for k, v in key.items() if k != member}
+
+
+POSITIVE["derived: listed NativeIssuerKey (VCQ-REQ-10)"] = with_key(raw_key)
+POSITIVE["derived: listed RegistryIssuerKey (VCQ-REQ-10)"] = with_key(registry_key)
+
 entry = req["proofMethod"][0]
 record = ex["ex3-open-issuers-record-fragment.json"]["revealedSignature"][0]
 NEGATIVE = {
@@ -406,6 +435,40 @@ NEGATIVE = {
                 ],
             )
         ],
+    ),
+    "Multikey with registry members (VCQ-REQ-10)": with_key(
+        dict(registry_key, type="Multikey")
+    ),
+    "issuer key of type NativeIssuerKey with a registry member": with_key(
+        dict(raw_key, registryRoot="uAAEC")
+    ),
+    "issuer key of type NativeIssuerKey without controller": with_key(
+        without(raw_key, "controller")
+    ),
+    **{
+        f"issuer key of type RegistryIssuerKey without {m}": with_key(
+            without(registry_key, m)
+        )
+        for m in ("publicKeyMultibase", "registryRoot", "registryEpoch", "registrySize",
+                  "registrySignature")
+    },
+    "issuer key of type RegistryIssuerKey with a negative epoch": with_key(
+        dict(registry_key, registryEpoch=-1)
+    ),
+    "issuer key of type RegistryIssuerKey with a string size": with_key(
+        dict(registry_key, registrySize="many")
+    ),
+    "issuer key of type RegistryIssuerKey with an extra defined member (issuer)": with_key(
+        dict(registry_key, issuer="https://www.mcw.gov.cy/mcw/rtd/")
+    ),
+    "issuer key of two types": with_key(
+        dict(raw_key, type=["Multikey", "NativeIssuerKey"])
+    ),
+    "issuer key with one id and two registry states": with_key(
+        registry_key, dict(registry_key, registryEpoch=2)
+    ),
+    "issuer key with one id and two types": with_key(
+        raw_key, dict(raw_key, type="Multikey")
     ),
     "trust requirement with an extra defined member (query)": merged(
         req, trustedIssuers=[dict(req["trustedIssuers"][0], query="ASK {}")]
@@ -550,7 +613,7 @@ STEP3 = [n for n in NEGATIVE if n.startswith("request")]
 STEP5_STRUCTURE = [
     n
     for n in NEGATIVE
-    if n.startswith(("listed keys", "trust requirement", "trust-list", "Multikey"))
+    if n.startswith(("listed keys", "trust requirement", "trust-list", "Multikey", "issuer key"))
 ]
 
 # ---- 2. and 3. expansion ------------------------------------------------------------------------
@@ -764,7 +827,12 @@ NESTED = {
     "statusPolicy": "vcqsh:StatusPolicyShape",
     "revealedSignature": "vcqsh:RevealedSignatureRecordShape",
     "proof": "vcqsh:QueryAnswerProofShape",
-    "verificationMethod": "vcqsh:MultikeyShape",
+}
+# The issuer key types of a listed-keys requirement (VCQ-REQ-10). An object of another type is
+# measured as a Multikey, whose `type` it then lacks.
+KEY_TYPES = {
+    "NativeIssuerKey": "vcqsh:NativeIssuerKeyShape",
+    "RegistryIssuerKey": "vcqsh:RegistryIssuerKeyShape",
 }
 
 
@@ -887,6 +955,9 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False)
                     sub = FORMS.get(t) if isinstance(t, str) else None
                     if sub is None:
                         errs.append(f"{where}.{m}: type {t!r} is not one term of Table 2")
+                elif m == "verificationMethod":
+                    t = x.get("type")
+                    sub = KEY_TYPES.get(t if isinstance(t, str) else None, "vcqsh:MultikeyShape")
                 else:
                     sub = NESTED.get(m)
                 if sub:
@@ -1174,6 +1245,8 @@ for name, (doc, want) in SINGLE.items():
 # Requests that the baseline accepts: Validate Query Request returns them.
 for name in (SAME_ID, "derived: open-issuers request with an absolute HTTPS id",
              "Example 1 request (listed keys)",
+             "derived: listed NativeIssuerKey (VCQ-REQ-10)",
+             "derived: listed RegistryIssuerKey (VCQ-REQ-10)",
              "Example 3 request fragment in Example 1 (open issuers)",
              "Example 4 request fragment in Example 1 (trust list, checks)"):
     got = validate_error(POSITIVE[name])

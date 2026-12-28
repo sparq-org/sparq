@@ -288,8 +288,22 @@ fn bind_http3_endpoint(
     Ok(quinn::Endpoint::server(quic, udp_addr)?)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// The stack of each worker and blocking thread, and of those that a large query is spread over.
+/// Reading RDF and answering SPARQL recurse once per level of nesting, which the parsers limit. This
+/// leaves more room for that than the default of 2 MiB, as `sparq-server` does.
+const THREAD_STACK: usize = 8 << 20;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "embedded-sparq")]
+    sparq_engine::set_worker_stack_size(THREAD_STACK);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure the rustls process-wide crypto provider (aws-lc-rs) is installed before any TLS use.
     // The SSRF-guarded fetcher uses rustls for HTTPS to the IdP/WebID; installing it here is honest.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

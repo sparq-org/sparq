@@ -1733,18 +1733,18 @@ fn content_types(uri: &str, content_type: &str, body: &[u8]) -> Result<Vec<Strin
     }
     // Repeats are found with a set: a representation may state tens of thousands of types.
     let mut seen = std::collections::HashSet::new();
+    let too_large = || {
+        problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Some("the representation's terms expand past what the server reads"),
+        )
+    };
+    sparq_jsonld::rdf_text::check_turtle(body, uri.len()).map_err(|_| too_large())?;
     let mut budget = super::expansion_budget(body.len());
     if let Ok(parser) = oxttl::TurtleParser::new().with_base_iri(uri) {
-        for t in parser.for_slice(body).flatten() {
-            budget = match budget.checked_sub(super::triple_bytes(&t)) {
-                Some(left) => left,
-                None => {
-                    return Err(problem(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        Some("the representation's terms expand past what the server reads"),
-                    ))
-                }
-            };
+        // Stop at the first error: past it, the parser could read what the check took for a string.
+        for t in parser.for_slice(body).map_while(Result::ok) {
+            budget = budget.checked_sub(super::triple_bytes(&t)).ok_or_else(too_large)?;
             if let (oxrdf::NamedOrBlankNode::NamedNode(s), oxrdf::Term::NamedNode(o)) =
                 (&t.subject, &t.object)
             {
