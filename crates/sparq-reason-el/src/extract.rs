@@ -90,8 +90,7 @@ pub struct AboxExtras {
 /// saturation concept, so "a is derivably in the key class" is the membership test `class ∈ S({a})`)
 /// and the key PROPERTIES, each as `(role, property dict id)`. Both key kinds are matched on a
 /// SHARED value: an object key on a shared nominal successor (asserted or derived), a data key on a
-/// shared literal TERM (sound — identical terms denote identical values; value-equal-but-lexically-
-/// distinct literals are an honest incompleteness pending the `cdomain` numeric tower).
+/// shared literal TERM or, with `cdomain`, a shared data value (see `data_value.rs`).
 #[cfg(feature = "abox")]
 pub struct AboxKey {
     pub class: Concept,
@@ -313,6 +312,7 @@ struct Idx {
     inter_head: FxHashMap<Id, Id>, // class node -> intersectionOf list head
     first: FxHashMap<Id, Id>,      // rdf:first edges
     rest: FxHashMap<Id, Id>,       // rdf:rest edges
+    ambiguous_cell: FxHashSet<Id>, // cells with two different rdf:first or rdf:rest objects
     is_restriction: FxHashSet<Id>, // nodes typed owl:Restriction
     non_el_node: FxHashSet<Id>,    // nodes carrying a non-EL marker predicate
     // [FABLE-5] sq-pbz04.2.1 — safe nominals (CR6):
@@ -401,22 +401,7 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
     // Decode every subClassOf / equivalentClass / disjointWith axiom into Expr -> Expr and
     // hand each to the normalizer. `add_class_axiom` resolves both class nodes into an `Expr`,
     // returning false (so the caller bumps the skip count) when either is a non-EL construct.
-    for &(a, b) in &idx.sub_class {
-        if !add_class_axiom(a, b, false, &idx, &v, &mut norm) {
-            report.skipped_axioms += 1;
-        }
-    }
-    for &(a, b) in &idx.equiv_class {
-        if !add_class_axiom(a, b, true, &idx, &v, &mut norm) {
-            report.skipped_axioms += 1;
-        }
-    }
-    // disjointWith(C, D)  ⇒  C ⊓ D ⊑ ⊥.
-    for &(a, b) in &idx.disjoint {
-        if !add_disjoint_axiom(a, b, &idx, &v, &mut norm) {
-            report.skipped_axioms += 1;
-        }
-    }
+    report.skipped_axioms = add_class_axioms(&idx, &v, &mut norm);
 
     // [OPUS-4.8] sq-pbz04.2.5 (`abox`): internalize ABox assertions as safe-nominal axioms over
     // the SAME normalizer + name table, so nominal + role ids stay consistent with the TBox
@@ -471,6 +456,7 @@ pub fn extract(dict: &Dict, triples: &[[Id; 3]], opts: ExtractOpts) -> Extracted
     #[cfg(feature = "rbox")]
     let role_axioms = {
         let (role_axioms, regular) = normalize_rbox(&idx, &v, &mut names);
+        report.skipped_axioms += malformed_chains(&idx, &v);
         report.rbox_non_regular = !regular;
         role_axioms
     };
@@ -511,9 +497,13 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
         } else if p == v.intersection_of {
             idx.inter_head.insert(s, o);
         } else if p == v.rdf_first {
-            idx.first.insert(s, o);
+            if idx.first.insert(s, o).is_some_and(|old| old != o) {
+                idx.ambiguous_cell.insert(s);
+            }
         } else if p == v.rdf_rest {
-            idx.rest.insert(s, o);
+            if idx.rest.insert(s, o).is_some_and(|old| old != o) {
+                idx.ambiguous_cell.insert(s);
+            }
         } else if p == v.ty && o == v.restriction {
             idx.is_restriction.insert(s);
         } else if p == v.one_of {
@@ -578,7 +568,7 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
         .one_of_head
         .iter()
         .map(|(&node, &head)| {
-            let members = decode_list(head, &idx, v);
+            let members = decode_list(head, &idx, v).unwrap_or_default();
             // [FABLE-5] sq-pbz04.2.2: a singleton NON-individual member (third slot) is
             // DataOneOf — a concrete-domain point range, resolvable under `cdomain` when
             // it is a supported exact-numeric literal; it stays a skip otherwise.
@@ -599,6 +589,22 @@ fn build_idx(dict: &Dict, triples: &[[Id; 3]], v: &Vocab) -> Idx {
     }
 
     idx
+}
+
+/// Decodes every class axiom of the graph through `norm`, returning how many were skipped.
+fn add_class_axioms(idx: &Idx, v: &Vocab, norm: &mut Normalizer) -> usize {
+    let mut skipped = 0;
+    for &(a, b) in &idx.sub_class {
+        skipped += usize::from(!add_class_axiom(a, b, false, idx, v, norm));
+    }
+    for &(a, b) in &idx.equiv_class {
+        skipped += usize::from(!add_class_axiom(a, b, true, idx, v, norm));
+    }
+    // disjointWith(C, D)  ⇒  C ⊓ D ⊑ ⊥.
+    for &(a, b) in &idx.disjoint {
+        skipped += usize::from(!add_disjoint_axiom(a, b, idx, v, norm));
+    }
+    skipped
 }
 
 /// [SONNET-4.6] sq-clsv6: decodes ONE top-level class axiom `a ⊑ b` (or, when `equiv`, the two
@@ -637,17 +643,73 @@ fn add_disjoint_axiom(a: Id, b: Id, idx: &Idx, v: &Vocab, norm: &mut Normalizer)
     }
 }
 
-/// [SONNET-4.6] sq-clsv6 (Phase E5, `incremental`): the class axioms carried by an ADDED triple
-/// batch, normalized into the CALLER'S existing [`Names`] so concept ids stay stable across the
-/// edit (the whole basis of resuming a saturation instead of rebuilding it).
+/// sq-clsv6 (Phase E5, `incremental`): class axioms normalized into the CALLER'S existing
+/// [`Names`] so concept ids stay stable across the edit (the whole basis of resuming a saturation
+/// instead of rebuilding it).
 #[cfg(feature = "incremental")]
-pub(crate) struct AddedAxioms {
-    /// The normal-form axioms the added triples contribute.
+pub(crate) struct ClassAxioms {
     pub axioms: Vec<Normal>,
-    /// Added class axioms outside the recognised fragment — folded into the running
-    /// `Report::skipped_axioms`, which then equals a from-scratch extraction's count because every
-    /// class-axiom triple is decoded exactly once over the graph's lifetime.
+    /// Axioms not applied, as `Report::skipped_axioms` counts them.
     pub skipped: usize,
+}
+
+/// Re-extracts ALL class axioms of the post-edit graph into the EXISTING `names`, so that two
+/// extractions differ exactly in the axioms the edit in between changed: every name the normalizer
+/// mints is keyed by the structure it stands for. `names` then names exactly the classes this
+/// graph mentions.
+///
+/// `None` if `changed`, the triples the edit added or removed, touches a role axiom, which would
+/// change the closure of every existing link. The graph must carry no concrete-domain vocabulary.
+#[cfg(feature = "incremental")]
+pub(crate) fn re_extract(
+    dict: &Dict,
+    triples: &[[Id; 3]],
+    changed: &[[Id; 3]],
+    names: &mut Names,
+) -> Option<ClassAxioms> {
+    let v = Vocab::intern(dict);
+    let idx = build_idx(dict, triples, &v);
+    #[cfg(feature = "rbox")]
+    if touches_role_axiom(&idx, &v, changed) {
+        return None;
+    }
+    #[cfg(not(feature = "rbox"))]
+    let _ = changed; // role axioms are not applied
+    names.begin_re_extraction();
+    let mut norm = Normalizer::new(names);
+    let skipped = add_class_axioms(&idx, &v, &mut norm);
+    #[cfg(feature = "rbox")]
+    let skipped = skipped + malformed_chains(&idx, &v);
+    Some(ClassAxioms {
+        axioms: norm.finish(),
+        skipped,
+    })
+}
+
+/// Whether `changed` can alter a role axiom of the post-edit graph `idx`: it carries one, or edits
+/// a list cell of a property chain. The walk along a chain meets the first cell in which it differs
+/// from the pre-edit one, so looking at the post-edit graph is enough.
+#[cfg(all(feature = "incremental", feature = "rbox"))]
+fn touches_role_axiom(idx: &Idx, v: &Vocab, changed: &[[Id; 3]]) -> bool {
+    let mut cells: FxHashSet<Id> = FxHashSet::default();
+    for &[s, p, o] in changed {
+        if is_term(p, v.sub_property_of)
+            || is_term(p, v.property_chain_axiom)
+            || (is_term(p, v.ty) && is_term(o, v.transitive_property))
+        {
+            return true;
+        }
+        if is_term(p, v.rdf_first) || is_term(p, v.rdf_rest) {
+            cells.insert(s);
+        }
+    }
+    !cells.is_empty()
+        && idx.chain_head.values().any(|&head| {
+            let mut seen = FxHashSet::default();
+            std::iter::successors(Some(head), |cell| idx.rest.get(cell).copied())
+                .take_while(|&cell| seen.insert(cell))
+                .any(|cell| cells.contains(&cell))
+        })
 }
 
 /// [SONNET-4.6] sq-clsv6 (Phase E5, `incremental`): extracts and normalizes ONLY the class axioms
@@ -670,7 +732,7 @@ pub(crate) fn extract_added(
     all_triples: &[[Id; 3]],
     added: &[[Id; 3]],
     names: &mut Names,
-) -> AddedAxioms {
+) -> ClassAxioms {
     let v = Vocab::intern(dict);
     let idx = build_idx(dict, all_triples, &v);
     let mut skipped = 0usize;
@@ -689,33 +751,16 @@ pub(crate) fn extract_added(
             skipped += 1;
         }
     }
-    AddedAxioms {
+    ClassAxioms {
         axioms: norm.finish(),
         skipped,
     }
 }
 
-/// [SONNET-4.6] sq-clsv6 (Phase E5, `incremental`): why an added-triple batch is NOT safe to fold
-/// into an existing saturation. Returned by [`addition_is_incrementally_safe`]; the classifier
-/// surfaces it as the honest reason a full re-classification was run instead.
-#[cfg(feature = "incremental")]
-pub(crate) enum AdditionBlocker {
-    /// A triple attaches structure to a node the graph ALREADY mentions, so it can CHANGE what an
-    /// existing axiom means rather than only adding axioms (a second `owl:someValuesFrom` on a live
-    /// restriction; an `owl:unionOf` that turns an in-fragment axiom into a skip; the first
-    /// structure on a node an existing axiom currently reads as an opaque class atom). The retained
-    /// closure could then hold a subsumption the post-edit TBox no longer entails — non-monotone.
-    ExistingNode,
-    /// A triple carries vocabulary whose effect is not delta-local: RBox role axioms (they change
-    /// the role automaton every EXISTING link is closed under) or concrete-domain facets (resolved
-    /// in a whole-graph pre-pass that mints datatype concepts).
-    Vocabulary,
-}
-
 /// [SONNET-4.6] sq-clsv6 (Phase E5, `incremental`): decides whether `added` is a MONOTONE
 /// EXTENSION of the graph whose terms are `pre_mentioned` (every id occurring in ANY position) —
-/// i.e. whether folding it into an existing saturation via `crate::classify::resaturate` yields
-/// exactly what a from-scratch classification of the post-edit graph would.
+/// i.e. whether [`extract_added`] sees every axiom it changes. Otherwise the caller re-extracts the
+/// whole graph ([`re_extract`]).
 ///
 /// Two shapes are safe, and ONLY these two:
 ///
@@ -731,8 +776,8 @@ pub(crate) enum AdditionBlocker {
 ///    so far appears only as an OBJECT (`:A rdfs:subClassOf _:b`) decodes as an opaque class atom
 ///    until it gains structure, and gaining it CHANGES that existing axiom rather than adding one.
 ///
-/// Everything else is rejected — conservatively, so a `Vocabulary` / `ExistingNode` verdict on a
-/// technically-harmless triple costs a full re-classification, never correctness. Under `cdomain`
+/// Everything else is rejected — conservatively, so a `false` on a technically-harmless triple
+/// costs a re-extraction, never correctness. Under `cdomain`
 /// the literal-valued `owl:hasValue` / `rdf:first` forms (`DataHasValue` / `DataOneOf` points) are
 /// rejected too: they are rescued by the whole-graph `resolve_cdomain` pre-pass the delta path
 /// does not run.
@@ -741,20 +786,20 @@ pub(crate) fn addition_is_incrementally_safe(
     dict: &Dict,
     pre_mentioned: &FxHashSet<Id>,
     added: &[[Id; 3]],
-) -> Result<(), AdditionBlocker> {
+) -> bool {
     let v = Vocab::intern(dict);
-    for &[s, p, o] in added {
+    added.iter().all(|&[s, p, o]| {
         if is_term(p, v.sub_class_of) || is_term(p, v.equivalent_class) || is_term(p, v.disjoint_with)
         {
-            continue; // (1) a top-level class axiom — always additive.
+            return true; // (1) a top-level class axiom — always additive.
         }
         if pre_mentioned.contains(&s) {
-            return Err(AdditionBlocker::ExistingNode);
+            return false;
         }
         // (2) a class-expression edge on a brand-new node. `owl:hasValue` / `rdf:first` carry an
         // object-vs-literal distinction that decides the CR6-nominal / concrete-domain split, so
         // under `cdomain` only the OBJECT form (which needs no whole-graph resolution) is safe.
-        let structural = is_term(p, v.on_property)
+        is_term(p, v.on_property)
             || is_term(p, v.some_values_from)
             || is_term(p, v.has_self)
             || is_term(p, v.intersection_of)
@@ -763,12 +808,8 @@ pub(crate) fn addition_is_incrementally_safe(
             || (is_term(p, v.ty) && is_term(o, v.restriction))
             || is_delta_safe_marker(&v, p)
             || ((is_term(p, v.has_value) || is_term(p, v.rdf_first))
-                && is_delta_safe_value(dict, o));
-        if !structural {
-            return Err(AdditionBlocker::Vocabulary);
-        }
-    }
-    Ok(())
+                && is_delta_safe_value(dict, o))
+    })
 }
 
 /// Whether `id` IS the vocabulary term `term`. A term ABSENT from the dict interns to
@@ -920,7 +961,7 @@ fn resolve_cdomain(
         &points,
         &exists_points,
         abox_lits,
-        |h| decode_list(h, idx, v),
+        |h| decode_list(h, idx, v).unwrap_or_default(),
     );
     idx.cd_range = out.node_range;
     idx.cd_exists = out.node_exists;
@@ -948,6 +989,15 @@ fn extract_rbox_triple(idx: &mut Idx, v: &Vocab, s: Id, p: Id, o: Id) {
     }
 }
 
+/// How many `owl:propertyChainAxiom`s [`normalize_rbox`] drops because their list is malformed.
+#[cfg(feature = "rbox")]
+fn malformed_chains(idx: &Idx, v: &Vocab) -> usize {
+    let lists = idx.chain_head.values();
+    lists
+        .filter(|&&head| decode_list(head, idx, v).is_none())
+        .count()
+}
+
 /// Builds the normalized [`RoleAxiom`] list from the RBox structural index, minting role ids
 /// through the shared [`Names`] table. A property chain of length `n` is left-folded into `n-1`
 /// binary compositions over fresh intermediate roles; a transitive property `r` becomes the
@@ -971,7 +1021,9 @@ fn normalize_rbox(idx: &Idx, v: &Vocab, names: &mut Names) -> (Vec<RoleAxiom>, b
     }
     // owl:propertyChainAxiom: r1 ∘ … ∘ rn ⊑ super.
     for (&super_prop, &head) in &idx.chain_head {
-        let members = decode_list(head, idx, v);
+        let Some(members) = decode_list(head, idx, v) else {
+            continue; // counted by `malformed_chains`
+        };
         let chain: Vec<Role> = members.iter().map(|&m| names.role(m)).collect();
         let sup = names.role(super_prop);
         match chain[..] {
@@ -1141,7 +1193,8 @@ fn decode(
 
     // An intersection node: decode the RDF list, recursively decoding each member.
     if let Some(&head) = idx.inter_head.get(&node) {
-        let members_ids = decode_list(head, idx, v);
+        // A malformed list has no members here, like rdf:nil: the node is not a class expression.
+        let members_ids = decode_list(head, idx, v).unwrap_or_default();
         let mut parts = Vec::with_capacity(members_ids.len());
         for m in members_ids {
             match decode(m, idx, v, names, cache, depth + 1) {
@@ -1497,7 +1550,7 @@ fn decode_abox_e4(
                 continue;
             }
         };
-        let members = decode_list(head, idx, v);
+        let members = decode_list(head, idx, v).unwrap_or_default();
         if members.is_empty() || members.iter().any(|&m| !is_named_iri(dict, m)) {
             *skipped += 1;
             continue;
@@ -1573,21 +1626,20 @@ fn decode_abox_e4(
     extras
 }
 
-/// Walks an `rdf:first`/`rdf:rest` list from `head`, returning member node ids. Bounded by
-/// the number of list cells seen (guards a malformed self-referential `rdf:rest`).
-fn decode_list(head: Id, idx: &Idx, v: &Vocab) -> Vec<Id> {
+/// The members of the RDF list at `head`, or `None` if it is malformed: a cell without exactly one
+/// `rdf:first` and one `rdf:rest`, or a walk that does not reach `rdf:nil`. A shorter reading would
+/// strengthen the axiom that owns the list (a key on fewer properties, a weaker premise), so the
+/// caller must drop that axiom.
+fn decode_list(head: Id, idx: &Idx, v: &Vocab) -> Option<Vec<Id>> {
     let mut out = Vec::new();
     let mut cur = head;
     let mut seen = FxHashSet::default();
-    while cur != v.rdf_nil && seen.insert(cur) {
-        match idx.first.get(&cur) {
-            Some(&m) => out.push(m),
-            None => break,
+    while cur != v.rdf_nil {
+        if !seen.insert(cur) || idx.ambiguous_cell.contains(&cur) {
+            return None;
         }
-        match idx.rest.get(&cur) {
-            Some(&n) => cur = n,
-            None => break,
-        }
+        out.push(*idx.first.get(&cur)?);
+        cur = *idx.rest.get(&cur)?;
     }
-    out
+    Some(out)
 }

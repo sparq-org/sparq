@@ -2,7 +2,7 @@
 // [SONNET-4.6] sq-250si: trap recovery — catch WebAssembly.RuntimeError and recycle the instance.
 import { readFile } from 'node:fs/promises';
 
-import initWasm, { SolidServer } from '../wasm/sparq_lws_wasm.js';
+import { initSync, SolidServer } from '../wasm/sparq_lws_wasm.js';
 import { createOidcAuthenticator } from './auth.js';
 import { createPodDispatcher } from './dispatch.js';
 import { attachTrapRecoveryHandler, isWasmTrap } from './trap-recovery.js';
@@ -30,7 +30,9 @@ async function init() {
   if (!wasmReady) {
     wasmReady = (async () => {
       const bytes = await readFile(new URL('../wasm/sparq_lws_wasm_bg.wasm', import.meta.url));
-      await initWasm({ module_or_path: bytes });
+      // The async init reads the `Request`/`Response` globals, which makes Node load its
+      // `fetch` stack.
+      initSync({ module: await WebAssembly.compile(bytes) });
     })();
     wasmReady.catch(() => {
       wasmReady = undefined;
