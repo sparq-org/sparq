@@ -62,8 +62,9 @@ use crate::admission::{Shape, MAX_KEYS};
 use sparq_merkle_suite::columns::time_code;
 pub const AUTH: u64 = u64::from_be_bytes(*b"EXACTAU2");
 pub const HOLDER: u64 = u64::from_be_bytes(*b"EXACTHL1");
-const PUBLIC: u64 = u64::from_be_bytes(*b"EXACTPI1");
-/// Shapes with more words than this fold them all into one public input.
+const PUBLIC: u64 = u64::from_be_bytes(*b"EXACTPI2");
+/// Shapes with more words than this fold the words past this many, less one,
+/// into one last public input.
 pub const MAX_INPUTS: usize = 256;
 
 /// The words of the statement that the relation reads, in the order of the
@@ -98,7 +99,8 @@ pub const MAX_INPUTS: usize = 256;
 /// permutation, while the verifier adds one scaled key point, and none for
 /// padding. Words that the relation does not read would save nothing, so they
 /// share `binding`. Only very wide results exceed [`MAX_INPUTS`]. There the
-/// verifier's sum would dominate, and one input holds a sponge over this list.
+/// verifier's sum would dominate. The first `MAX_INPUTS - 1` words stay inputs
+/// of their own, and the last input holds a sponge over the remaining words.
 #[derive(Clone, Debug)]
 pub struct Inputs<T> {
     pub binding: T,
@@ -168,36 +170,47 @@ impl<T> Inputs<T> {
     }
 }
 
-// A relation whose proof system takes a single input selects this layout.
-fn folds(words: usize) -> bool {
-    words > MAX_INPUTS
+// The number of words that stay inputs of their own. A longer list keeps
+// this prefix and folds its tail into one last input.
+fn direct(words: usize) -> usize {
+    if words > MAX_INPUTS {
+        MAX_INPUTS - 1
+    } else {
+        words
+    }
 }
 
 impl Inputs<Fr> {
     /// The instance without its leading constant.
     fn instance(self) -> Vec<Fr> {
-        let words = self.into_words();
-        if folds(words.len()) {
-            vec![fold(&words)]
-        } else {
-            words
+        let mut words = self.into_words();
+        let tail = words.split_off(direct(words.len()));
+        if !tail.is_empty() {
+            words.push(fold(&tail));
         }
+        words
     }
 
-    /// Allocate the instance first. In the folded layout the words are
-    /// private wires and their sponge must equal the only input.
+    /// Allocate the instance first. In the folded layout the words past the
+    /// prefix are private wires and their sponge must equal the last input.
     pub fn allocate(self, cs: &Cs) -> Synthesis<Inputs<Wire>> {
         let words = self.clone().into_words();
-        if !folds(words.len()) {
+        let prefix = direct(words.len());
+        if prefix == words.len() {
             return self.try_map(|w| Wire::new_input(cs.clone(), || Ok(w)));
         }
-        let input = Wire::new_input(cs.clone(), || Ok(fold(&words)))?;
         let mut wires = vec![constant(PUBLIC)];
+        let mut next = 0;
         let inputs = self.try_map(|w| {
+            next += 1;
+            if next <= prefix {
+                return Wire::new_input(cs.clone(), || Ok(w));
+            }
             let wire = Wire::new_witness(cs.clone(), || Ok(w))?;
             wires.push(wire.clone());
             Synthesis::Ok(wire)
         })?;
+        let input = Wire::new_input(cs.clone(), || Ok(fold(&words[prefix..])))?;
         sponge(&wires)?.enforce_equal(&input)?;
         Ok(inputs)
     }
