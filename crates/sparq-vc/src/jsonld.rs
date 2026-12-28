@@ -25,6 +25,9 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_VALUES: usize = 65_536;
 /// The most bytes of inline `@context` definitions [`check`] accepts.
 pub const MAX_INLINE_CONTEXT_BYTES: usize = 64 * 1024;
+/// The largest product of those bytes and the number of values. Expansion can copy a name
+/// from an inline context into every value, so this bounds the expanded size.
+pub const MAX_INLINE_CONTEXT_USE: usize = 64 * 1024 * 1024;
 
 // Expansion maps an otherwise unmapped term into this vocabulary, which marks it.
 const UNMAPPED: &str = "urn:sparq:unmapped-term:";
@@ -108,7 +111,8 @@ impl DocumentLoader for Supplied<'_> {
 /// `@nest`, `@reverse`, `@set` and `@propagate` in place of a term, index, id and type
 /// maps, and a property-scoped context that redefines a protected term. `@direction` does
 /// not reach RDF, but is accepted because the VC data model uses it. A blank node label is
-/// kept as a node, but its text is not signed.
+/// kept as a node, but its text is not signed. RDF conversion reads the numbers in a JSON
+/// literal as doubles, so integers beyond 2^53 are signed as rounded.
 ///
 /// ```
 /// use serde_json::json;
@@ -218,6 +222,9 @@ fn check_limits(document: &Value) -> Result<(), JsonLdRefusal> {
             Value::Array(items) => pending.extend(items.iter().map(|child| (child, depth + 1))),
             _ => (),
         }
+    }
+    if values * context_bytes > MAX_INLINE_CONTEXT_USE {
+        return Err(JsonLdRefusal::Limit("inline context use"));
     }
     Ok(())
 }
@@ -689,5 +696,9 @@ mod tests {
         limit(nested(MAX_DEPTH + 1));
         limit(json!({"urn:p": vec![0; MAX_VALUES]}));
         limit(json!({"@context": {"a": "x".repeat(MAX_INLINE_CONTEXT_BYTES)}}));
+        let term = format!("urn:{}", "x".repeat(MAX_INLINE_CONTEXT_BYTES / 2));
+        let uses = |count| json!({"@context": {"a": term}, "a": vec![json!({"a": 1}); count]});
+        assert_eq!(check(&uses(100), &[]), Ok(()));
+        limit(uses(2_000));
     }
 }

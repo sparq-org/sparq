@@ -78,7 +78,8 @@ default = []
 # document; the HTTP fetch itself is a PLUGGABLE `DidDocumentFetcher` seam (this crate
 # ships NO HTTP client, so it forces no reqwest/ureq onto anyone and stays offline-testable).
 did-web = ["dep:serde_json"]
-# `jsonld::check`: refuse JSON-LD members that expansion leaves out of the signed RDF.
+# `jsonld::{check, expand}`: refuse JSON-LD members that expansion leaves out of the
+# signed RDF, and return the expanded form that was checked.
 jsonld = ["dep:serde_json", "dep:sparq-jsonld"]
 vc-api = ["jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:tiny-keccak"]
 

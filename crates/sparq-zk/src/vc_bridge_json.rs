@@ -782,7 +782,6 @@ mod tests {
         ));
     }
 
-    /// A member added after signing which expansion drops leaves the signed RDF unchanged.
     // The check and the conversion to RDF must read the contexts in the same way.
     #[test]
     fn a_type_scoped_null_does_not_reach_a_nested_node() {
@@ -802,6 +801,7 @@ mod tests {
         assert_eq!(triples(serde_json::json!([])).len(), 2);
     }
 
+    /// A member added after signing which expansion drops leaves the signed RDF unchanged.
     #[test]
     fn members_that_expansion_drops_are_refused() {
         let (vc, pk) = signed_eddsa_vc(CONTEXT);

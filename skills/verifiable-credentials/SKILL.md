@@ -226,8 +226,9 @@ authorized for the purpose. `resolve_str(method)` is the same for `assertionMeth
   at every level with those you expect, because another context can give a name another
   meaning. The check follows the JSON-LD that credential contexts use and refuses the rest
   (such as `@included`, index maps and `@propagate`). It accepts
-  empty arrays, repeated values and blank node labels, none of which is signed. To convert the document
-  to RDF, use `sparq_vc::jsonld::expand`, which returns the expanded form it checked.
+  empty arrays, repeated values, `@direction` and blank node labels, none of which is
+  signed, and integers beyond 2^53 in a JSON literal, which are rounded. To convert the
+  document to RDF, use `sparq_vc::jsonld::expand`, which returns the expanded form it checked.
 - **W3C proof-config mapping (breaking).** `created` is hashed as
   `dcterms:created` and `cryptosuite` as a `sec:cryptosuiteString`-typed literal, per
   the published [vc-di-eddsa test vectors](https://www.w3.org/TR/vc-di-eddsa/#test-vectors)
