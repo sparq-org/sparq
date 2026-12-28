@@ -43,6 +43,7 @@
 #let may = strong[MAY]
 #let ng = "sparq-e2ee-ng"
 #let broker = "sparq-e2ee-ng-broker"
+#let client = "sparq-e2ee-sync"
 
 #spec-head()
 
@@ -91,7 +92,7 @@ The key words #strong[MUST], #strong[MUST NOT], #strong[SHOULD] and #strong[MAY]
 interpreted as described in #cite("RFC2119") and #cite("RFC8174") when, and only when, they appear
 in all capitals. Requirements are the numbered boxes and Annex A. A box marked #emph[Proposal]
 is not implemented in this repository, or only in part; other boxes name the crate that implements them.
-`sparq-e2ee-ng` is a library, so what such a box asks of an administrator or a user interface is left to
+These crates are libraries, so what such a box asks of an administrator or a user interface is left to
 the application. These labels are the implementation status of this document.
 
 #table(
@@ -392,9 +393,11 @@ fetch. A person removed from access control alone can still decrypt any copy the
 
 == Clients
 
-#req("BR-1", "proposal")[
+#req("BR-1", client)[
   #strong[Placement.] A client #must evaluate SPARQL locally over the dataset it builds from
-  verified commits. It #mustnot send a read secret, private key, query or result to a relay.
+  verified commits. It #mustnot send a read secret, private key, query or result to a relay. It #must
+  refuse a query or update that would send a part of itself or of the dataset to another endpoint, or
+  fetch data from there. This covers `SERVICE` and `LOAD`, also with `SILENT`.
 ]
 
 #req("BR-2", ng)[
@@ -447,7 +450,7 @@ branch.
   like missing data.
 ]
 
-#req("BR-7", "proposal")[
+#req("BR-7", client)[
   #strong[Joining.] A client without earlier state #may start at a commit that names a snapshot, if that
   commit counts. It #should prefer one authored by the administrator, because the snapshot decides its
   whole initial state. If that commit is a transition commit, its parents and the checks that need them
@@ -457,7 +460,7 @@ branch.
   commit or capabilities for all earlier epochs, issued so that they pass `BR-12` now.
 ]
 
-#req("BR-8", "proposal")[
+#req("BR-8", client)[
   #strong[Removal.] An administrator #must start a new epoch to remove a member. The new epoch has a
   fresh read secret, a fresh topic and a new publisher set, and new capabilities are wrapped to
   remaining members only. The signed transition record #must state one history policy:
@@ -466,18 +469,24 @@ branch.
   deletion. There is no default.
 ]
 
-#req("BR-9", "proposal")[
+#req("BR-9", client)[
   #strong[End of an epoch.] A client that holds an authentic capability or transition commit of a later
   epoch, or has been told by the relay that its topic is retired, #mustnot publish in the earlier epoch.
+  A capability for an epoch whose transition commit does not count (`ED-7`) is not one of a later epoch.
+  A client with the administrator key that holds a capability of a later epoch, but no transition commit
+  that ends the earlier one, #may still publish commits that it has already made there.
 ]
 
-#req("BR-10", "proposal")[
+The exception lets an administrator finish: its next transition commit names those commits as ancestors, so
+others need them.
+
+#req("BR-10", client)[
   #strong[Freshness label.] A client #must return with every query result the repository identifier,
   branch identifier, epoch and frontier it was computed at, and #must express the frontier as content
   digests (@sec-annex-a). It #mustnot describe the result as current in any wider sense.
 ]
 
-#req("BR-11", "proposal")[
+#req("BR-11", client)[
   #strong[Publishers.] The publisher set of an epoch #mustnot change. To admit a publisher, an
   administrator #must start a new epoch, whose transition record lists the publishers. The administrator
   #must give every member the same publisher set, topics and read-secret digests for epoch 0, together with
@@ -515,7 +524,7 @@ digest, announce a commit on a topic, and subscribe to a topic from a cursor. It
 This draft does not fix the encoding of these records or a binding to Solid storage. A relay may
 answer anyone who knows a topic, so a topic identifier is shared only with members.
 
-#req("RL-1", "proposal")[
+#req("RL-1", broker)[
   A relay #must store and return the exact octets of each block, #must treat a repeated store of the
   same block as a success, and #must reject a different block under an existing identifier. It #must serve
   every stored block by its identifier and also by its digest (@sec-annex-a), so that a client can fetch an
@@ -670,14 +679,17 @@ remove someone.
 
 This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
 
-#req("ED-9", "proposal")[
+#req("ED-9", client)[
   A writer #must publish its effects again in the current epoch if its own envelope no longer counts
   because of `ED-6` or `ED-7`, or was not published before its epoch ended. It uses a new envelope with
   the current epoch, the next unused sequence number, and the same `basis`, `adds` and `removes`, including
   the #emph[same dots]. If the cause is `ED-7`, or the envelope had already counted at this client,
   the client #must first ask the user to confirm, because the administrator key may have been stolen. A writer that is not a publisher of the
   current epoch cannot do this, and its client #must say so. A new epoch #mustnot change the dot of an
-  existing quad or reuse a dot for another quad.
+  existing quad or reuse a dot for another quad. If the replica identifier of the old envelope is in use by
+  another store (`ED-13`), its dots can already stand for other quads. The writer then uses its new replica
+  identifier with new dots for `adds`, and adds the new dots to those entries of `removes` that contain
+  the old ones.
 ]
 
 If Bob adds a reading while Alice removes him, the reading does not count unless the transition commit
@@ -724,12 +736,14 @@ This holds for Carol even under `history-rekeyed`, because the snapshot must kee
 context. A Skolem IRI also contains the dataset IRI, and so the repository and branch identifiers, and the
 sequence number of the envelope. Looking one up on the web sends all of them to a server.
 
-#req("ED-13", "proposal")[
+#req("ED-13", client)[
   Replica identifiers and dots #mustnot be derived from a read secret, a publisher key or an
-  administrator key. A client that replaces its replica identifier #must first publish its remaining
-  envelopes under the old one, including those of `ED-9`. It then #must draw the new identifier at random,
-  #must start a new counter lineage with it, #mustnot use the old one again, and #mustnot describe the
-  change as anonymity.
+  administrator key. A client that replaces its replica identifier #must draw the new one at random, #must
+  start a new counter lineage with it, #mustnot make a new update under the old one, and #mustnot describe
+  the change as anonymity. It can still publish what it has made under the old one, including the envelopes
+  of `ED-9`. A client that learns of an envelope or dot under its own replica identifier that it did not
+  make #must replace the identifier before it makes another envelope, and #mustnot make any under the old
+  one, those of `ED-9` included: its state was copied, or restored from an old copy.
 ]
 
 = Security considerations <sec-security>

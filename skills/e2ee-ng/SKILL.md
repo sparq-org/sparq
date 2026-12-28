@@ -282,16 +282,24 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
 
 - Show `gaps`. If they are empty, nothing is *known* to be missing; the broker can still have
   hidden a commit that nobody refers to.
-- `report.complete` is false if the broker refused or rate-limited something: see `refused`, wait,
-  and call `sync` again. After an error, open a new `Connection`; nothing is lost.
+- `report.complete` is false if the broker refused or rate-limited something, or if an own commit is
+  not uploaded yet: see `refused` and `client.unpublished()`, wait, and call `sync` again. If that
+  changes nothing, or after an error, open a new `Connection`; nothing is lost.
+- `query` and `update` refuse `SERVICE` and `LOAD`. Entry points of the engine that you call on
+  `client.graph()` do not refuse `SERVICE`.
 - To follow a branch, call `connection.wait()` and `sync` when it returns true, and `sync` from
   time to time anyway.
 - To remove a member, `sync`, then `client.begin_epoch(&next_access, publishers, policy)` with a
   fresh topic and read secret, `sync`, and give the others access to the new epoch, which they
-  `import`. Keep `next_access` first: without it the store does not open again.
+  `import`. Keep `next_access` first: without it the store does not open again. Do not give access
+  before the `sync`: members then wait for an epoch that nobody can fetch.
+- `EpochClosed` from `begin_epoch`: another device of the admin began that epoch. `sync` and follow it.
+- If `conflicting_transitions()` is not empty, two devices began the same epoch, or somebody else has
+  the admin key. Begin another epoch, since the losing one may have been meant to remove a member.
 - `lost_writes()` lists own edits that the new epoch does not count. Ask the user, then call
   `reissue_lost()` or `discard_lost()`.
-- Never open two copies of one store.
+- Never run two copies of one store. After restoring a backup, `sync` before the first edit: the
+  client then goes on under a new replica id.
 
 ## Replicating a branch
 

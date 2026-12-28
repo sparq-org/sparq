@@ -658,8 +658,9 @@ begin_epoch(access, publishers, HistoryPolicy) -> CommitId
 `sync` verifies commits before it stores or replays them, repairs parent closure, publishes
 what the broker lacks, and returns the accepted, superseded and rejected commit IDs and what is
 known to be missing. The dataset MUST be the same for the same valid commit closure. `query` MUST
-be purely local and MUST NOT contact a broker implicitly. Applications choose whether to
-call `sync` first; the result label makes that choice observable. An edit is durable
+be purely local and MUST NOT contact a broker or any other endpoint implicitly: `query` and
+`update` refuse `SERVICE` and `LOAD` on the parsed request, whatever the engine was built with.
+Applications choose whether to call `sync` first; the result label makes that choice observable. An edit is durable
 before it is published, and an edit that a transition did not count is made again only when
 the application asks for it.
 
