@@ -959,6 +959,8 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     // rank == the sharded path's local id order) and stream-write every dictionary file
     // in final-id order. Nothing term-shaped stays resident.
     ensure_disk(dir, cfg.disk_floor)?;
+    // Before `numer_w` and `tempi_w`, which use the same temporary names.
+    crate::empty_derived_caches(dir).map_err(io_err)?;
     let mut prefixes = TableBuilder::default();
     let mut datatypes = TableBuilder::default();
     let mut terms_w =
@@ -1148,22 +1150,8 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
     }
 
     // Flush the dictionary blobs (leaf records + appended triple-term records).
-    crate::remove_derived_caches(dir).map_err(io_err)?;
     crate::commit_fresh(terms_w).map_err(io_err)?;
     crate::commit_fresh(offs_w).map_err(io_err)?;
-    numer_w.seek(SeekFrom::Start(0)).map_err(io_err)?;
-    numer_w.write_all(&crate::numerics_header(gates)).map_err(io_err)?;
-    crate::commit_fresh(numer_w).map_err(io_err)?;
-
-    // temporals-v4.bin layout = all instants then all flags: append the spilled flags.
-    flags_w.flush().map_err(io_err)?;
-    drop(flags_w);
-    {
-        let mut fr = BufReader::new(std::fs::File::open(&flags_path).map_err(io_err)?);
-        std::io::copy(&mut fr, &mut tempi_w).map_err(io_err)?;
-        crate::commit_fresh(tempi_w).map_err(io_err)?;
-        std::fs::remove_file(&flags_path).ok();
-    }
 
     // dict-meta.bin (version header + prefixes + datatypes + term count) — identical bytes to
     // `save_mmap`. (review 1409) The version header records the id-space partition.
@@ -1200,6 +1188,21 @@ pub(crate) fn consolidate(mut st: SpillInterner, dir: &Path, tmp: &Path, cfg: &S
         }
         crate::commit_fresh(hw).map_err(io_err)?;
         crate::commit_fresh(iw).map_err(io_err)?;
+    }
+
+    // The caches last: they describe the complete dictionary.
+    numer_w.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    numer_w.write_all(&crate::numerics_header(gates)).map_err(io_err)?;
+    crate::commit_fresh(numer_w).map_err(io_err)?;
+
+    // temporals-v4.bin layout = all instants then all flags: append the spilled flags.
+    flags_w.flush().map_err(io_err)?;
+    drop(flags_w);
+    {
+        let mut fr = BufReader::new(std::fs::File::open(&flags_path).map_err(io_err)?);
+        std::io::copy(&mut fr, &mut tempi_w).map_err(io_err)?;
+        crate::commit_fresh(tempi_w).map_err(io_err)?;
+        std::fs::remove_file(&flags_path).ok();
     }
 
     Ok(RemapPlan { staged_path, staged_count, shards: shards_out, tt_finals: tt_finals.per_occurrence })

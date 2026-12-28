@@ -287,6 +287,11 @@ fn same_sized() -> (String, String) {
     (ntriples(&strings), ntriples(&values))
 }
 
+#[cfg(feature = "mmap")]
+fn cache_len(dir: &std::path::Path, name: &str) -> u64 {
+    std::fs::metadata(dir.join(name)).unwrap().len()
+}
+
 /// Overwrites a store, stopping once the new dictionary is written and before the numeric
 /// cache is, then checks that the old caches are not read beside the new dictionary.
 #[cfg(feature = "mmap")]
@@ -299,12 +304,19 @@ fn assert_stopped_overwrite_rebuilds(
     let dir = tmp.0.join("store");
     let old = Graph::load_str(&old, "ntriples").unwrap();
     old.save(&dir).unwrap();
-    fault::crash_at(|step, path| step == "rename" && path.ends_with("numerics-v3.bin.tmp"));
+    // The first rename of this name empties the old cache.
+    fault::crash_at(|step, path| {
+        step == "rename"
+            && path.ends_with("numerics-v3.bin.tmp")
+            && std::fs::metadata(path).unwrap().len() > 0
+    });
     // The external build writes this file on another thread, where no plan is armed: a
-    // directory in the way of the temporary file stops it at the same place.
+    // directory in the way of the temporary file stops it at the same place, if there is no
+    // old numeric cache to empty first. The old temporal cache still is.
     let blocker = dir.join("numerics-v3.bin.tmp");
     let blocked = route == "build_external";
     if blocked {
+        std::fs::remove_file(dir.join(NUMERIC_CACHE_FILE)).unwrap();
         std::fs::create_dir(&blocker).unwrap();
     }
     let stopped = overwrite(&new, &dir);
@@ -317,9 +329,10 @@ fn assert_stopped_overwrite_rebuilds(
         std::fs::remove_dir(&blocker).unwrap();
     }
 
-    for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
-        assert!(!dir.join(name).exists(), "{route}: {name}");
+    if !blocked {
+        assert_eq!(cache_len(&dir, NUMERIC_CACHE_FILE), 0, "{route}");
     }
+    assert_eq!(cache_len(&dir, TEMPORAL_CACHE_FILE), 0, "{route}");
     let g = Graph::open(&dir).unwrap();
     assert_eq!(
         g.dict.len(),
@@ -351,29 +364,90 @@ fn a_stopped_overwrite_never_pairs_old_caches_with_a_new_dictionary() {
         Graph::build_external(nt.as_bytes(), "ntriples", dir, 8)
     });
     #[cfg(feature = "dict-spill")]
-    {
-        // The spilled build has replaced only part of the dictionary by then, so the
-        // store is not opened: the old caches must be gone before its first file.
-        let (old, new) = same_sized();
+    assert_stopped_overwrite_rebuilds("build_external_spill", |nt, dir| {
+        Graph::build_external_spill(nt.as_bytes(), "ntriples", dir, 8, &SPILL)
+    });
+}
+
+#[cfg(feature = "dict-spill")]
+const SPILL: dictspill::SpillConfig = dictspill::SpillConfig {
+    mem_budget: 1,
+    disk_floor: 0,
+};
+
+/// The spilled build holds no usable cache, old or new, until its dictionary is complete.
+#[cfg(feature = "dict-spill")]
+#[test]
+fn a_spilled_build_publishes_its_caches_after_the_dictionary() {
+    let (old, new) = same_sized();
+    for file in ["terms", "offs", "meta", "hash", "hid"] {
         let tmp = TempDir::new();
-        load(&old).save(&tmp.0).unwrap();
-        fault::crash_at(|step, path| step == "rename" && path.ends_with("dict-offs.bin.tmp"));
-        let cfg = dictspill::SpillConfig {
-            mem_budget: 1,
-            disk_floor: 0,
-        };
-        let stopped = Graph::build_external_spill(new.as_bytes(), "ntriples", &tmp.0, 8, &cfg);
-        assert!(fault::disarm() > 0 && stopped.is_err(), "{stopped:?}");
+        Graph::load_str(&old, "ntriples")
+            .unwrap()
+            .save(&tmp.0)
+            .unwrap();
+        fault::crash_at(move |step, path| {
+            step == "rename" && path.ends_with(format!("dict-{file}.bin.tmp"))
+        });
+        let stopped = Graph::build_external_spill(new.as_bytes(), "ntriples", &tmp.0, 8, &SPILL);
+        assert!(
+            fault::disarm() > 0 && stopped.is_err(),
+            "{file}: {stopped:?}"
+        );
         for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
-            assert!(!tmp.0.join(name).exists(), "{name}");
+            assert_eq!(cache_len(&tmp.0, name), 0, "stopped at {file}: {name}");
         }
     }
 }
 
-/// A cache that cannot be removed stops the save before the dictionary changes.
+/// Every way of overwriting a store leaves its files with the permissions they had.
+#[cfg(all(feature = "mmap", unix))]
+#[test]
+fn an_overwritten_store_keeps_the_permissions_of_its_files() {
+    use std::os::unix::fs::PermissionsExt;
+    type Overwrite = fn(&str, &std::path::Path);
+    let routes: &[(&str, Overwrite)] = &[
+        ("save", |nt, dir| {
+            Graph::load_str(nt, "ntriples").unwrap().save(dir).unwrap()
+        }),
+        ("save_compressed", |nt, dir| {
+            Graph::load_str(nt, "ntriples")
+                .unwrap()
+                .save_compressed(dir)
+                .unwrap()
+        }),
+        ("build_external", |nt, dir| {
+            Graph::build_external(nt.as_bytes(), "ntriples", dir, 8).unwrap()
+        }),
+        #[cfg(feature = "dict-spill")]
+        ("build_external_spill", |nt, dir| {
+            Graph::build_external_spill(nt.as_bytes(), "ntriples", dir, 8, &SPILL).unwrap()
+        }),
+    ];
+    let (old, new) = same_sized();
+    for (route, overwrite) in routes {
+        for mode in [0o600, 0o660] {
+            let tmp = TempDir::new();
+            overwrite(&old, &tmp.0);
+            let caches = [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE, "dict-terms.bin"];
+            for name in caches {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(tmp.0.join(name), mode).unwrap();
+            }
+            overwrite(&new, &tmp.0);
+            for name in caches {
+                let meta = std::fs::metadata(tmp.0.join(name)).unwrap();
+                assert!(meta.len() > 0, "{route}: {name}");
+                assert_eq!(meta.permissions().mode() & 0o777, mode, "{route}: {name}");
+            }
+        }
+    }
+}
+
+/// A cache that cannot be emptied stops the save before the dictionary changes.
 #[cfg(feature = "mmap")]
 #[test]
-fn a_cache_that_cannot_be_removed_fails_the_save() {
+fn a_cache_that_cannot_be_emptied_fails_the_save() {
     let (old, new) = same_sized();
     let new = Graph::load_str(&new, "ntriples").unwrap();
     for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
@@ -384,7 +458,9 @@ fn a_cache_that_cannot_be_removed_fails_the_save() {
             .unwrap();
         let terms = || std::fs::read(tmp.0.join("dict-terms.bin")).unwrap();
         let before = terms();
-        fault::fail_when(move |step, path| step == "remove-cache" && path.ends_with(name));
+        fault::fail_when(move |step, path| {
+            step == "rename" && path.ends_with(format!("{name}.tmp"))
+        });
         let failed = new.save(&tmp.0);
         assert_eq!(fault::disarm(), 1, "{name}");
         assert!(failed.is_err(), "{name}");
@@ -409,7 +485,7 @@ fn a_mapped_store_is_not_overwritten_under_itself() {
     assert!(g.save(&own).is_err());
     assert!(g.fork().save(&own).is_err());
     for name in [NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE] {
-        assert!(own.join(name).exists(), "{name}");
+        assert!(cache_len(&own, name) > 0, "{name}");
     }
     assert_known(&g, (true, true), "refused save");
     g.save(&other).unwrap();
