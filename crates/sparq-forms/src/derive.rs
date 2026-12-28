@@ -675,10 +675,13 @@ fn hide_reified(form: &mut FormDescription, triple: &TermRef) {
 }
 
 const MAX_CLASSES: usize = 200;
+/// Classes looked at per `sh:class`, so that a large ontology cannot stall a form.
+const MAX_HIERARCHY: usize = 10_000;
 
 /// The concrete classes that satisfy every `sh:class` of a property.
 fn instantiable(data: &GraphView, shapes: &GraphView, prop: &Shape) -> Option<Instantiable> {
     let mut allowed: Option<Vec<Term>> = None;
+    let mut cut = false;
     for component in &prop.components {
         let roots = match component {
             Component::Class(class) => std::slice::from_ref(class),
@@ -692,6 +695,10 @@ fn instantiable(data: &GraphView, shapes: &GraphView, prop: &Shape) -> Option<In
         while let Some(class) = queue.pop_front() {
             if !seen.insert(class.clone()) {
                 continue;
+            }
+            if seen.len() > MAX_HIERARCHY {
+                cut = true;
+                break;
             }
             // `sh:class` is checked against the class hierarchy of the data graph.
             let mut below = data.subjects(RDFS_SUBCLASS_OF, &class);
@@ -712,7 +719,7 @@ fn instantiable(data: &GraphView, shapes: &GraphView, prop: &Shape) -> Option<In
                 .any(|graph| bool_object(graph, class, &dash("abstract")))
     });
     Some(Instantiable {
-        cut: classes.len() > MAX_CLASSES,
+        cut: cut || classes.len() > MAX_CLASSES,
         classes: classes
             .iter()
             .take(MAX_CLASSES)

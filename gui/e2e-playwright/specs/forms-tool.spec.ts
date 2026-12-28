@@ -32,7 +32,7 @@ test.describe("forms-tool (desktop persona)", () => {
     expect(options().shape).toBeUndefined();
 
     await panel.locator('[data-form-mode-choice="view"]').click();
-    await expect(panel.locator("[data-form-renderer]")).toHaveAttribute("data-form-mode", "view");
+    await expect(panel.locator("[data-form-renderer]").first()).toHaveAttribute("data-form-mode", "view");
     calls = (await readIpcLog(page)).filter((entry) => entry.cmd === "derive_form");
     args = calls.at(-1)?.args as Record<string, unknown>;
     expect(args.focus).toBe(`${EX}bob`);

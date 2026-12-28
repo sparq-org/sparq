@@ -25,9 +25,9 @@ pub mod working_copy;
 
 pub use changes::{ChangeSet, TripleRef};
 pub use description::{
-    ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup, FormValue, GroupKind, Instantiable, Mode, Refusal,
-    RefusalReason, ShapeChoice, ShapeVia, Suggestion, SuggestionKind, TermRef, ValidationHint,
-    WidgetChoice,
+    ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup, FormValue,
+    GroupKind, Instantiable, Mode, Refusal, RefusalReason, ShapeChoice, ShapeVia, Suggestion,
+    SuggestionKind, TermRef, ValidationHint, WidgetChoice,
 };
 pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff};
 pub use review::{

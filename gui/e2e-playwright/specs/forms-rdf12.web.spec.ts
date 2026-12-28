@@ -63,6 +63,7 @@ test("annotations of a value are edited, added, checked and removed with it", as
   await salary.getByRole("textbox", { name: "Salary" }).fill("120");
   await panel.getByRole("button", { name: "Remove annotation 1 of Salary value 1" }).click();
   await expect(annotations).toHaveCount(1);
+  await expect(salary).toBeFocused();
   const left = await sources.inputValue();
   await panel.locator("[data-form-commit]").click();
   await expect(panel.locator('[data-form-notice="done"]')).toBeVisible();
@@ -116,6 +117,7 @@ test("a new value is an instance of a concrete class", async ({ page }) => {
   await expect(picker.locator("option")).toHaveText(["House cat", "Otter"]);
   await picker.selectOption({ label: "Otter" });
   await panel.locator("[data-create-node]").click();
+  await expect(panel.locator('[data-form-field="Pet"]')).toBeFocused();
   await panel.getByRole("textbox", { name: "Pet name" }).fill("Olli");
   await expect(panel.locator("[data-form-draft-state]")).toHaveText("3 changed triples");
 

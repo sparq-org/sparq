@@ -402,7 +402,9 @@ const COMPUTED: &str = r#"
       sh:values [ sh:select "SELECT (SUBSTR(?f, 1, 1) AS ?i) { $this <http://example.org/first> ?f }" ] ] ;
     sh:property [ sh:path ex:override ; sh:name "Override" ; dash:readOnly false ;
       sh:values "computed" ] ;
-    sh:property [ sh:path ex:broken ; sh:name "Broken" ; sh:values [ ex:unknown 1 ] ] .
+    sh:property [ sh:path ex:broken ; sh:name "Broken" ; sh:values [ ex:unknown 1 ] ] ;
+    sh:property [ sh:path ex:remote ; sh:name "Remote" ;
+      sh:values [ sh:select "SELECT ?o { SERVICE <http://example.org/> { $this ?p ?o } }" ] ] .
 "#;
 
 #[test]
@@ -422,8 +424,10 @@ fn computed_values_are_shown_beside_the_asserted_ones_and_follow_an_edit() {
     assert_eq!(computed(&mut derived, "Initials").values[0].term, text("A"));
     assert!(field(&mut derived, "Override").editable);
     assert!(field(&mut derived, "First").computed.is_none());
-    let broken = computed(&mut derived, "Broken");
-    assert!(broken.values.is_empty() && broken.error.is_some());
+    for refused in ["Broken", "Remote"] {
+        let refused = computed(&mut derived, refused);
+        assert!(refused.values.is_empty() && refused.error.is_some());
+    }
 
     let review = edit(&data, &shapes, |form| set(form, "First", &[text("Bob")]));
     let mut shown = review.description;
@@ -560,6 +564,26 @@ fn a_new_value_can_be_an_instance_of_concrete_classes_only() {
         );
         assert!(undone.changes.is_empty(), "{:?}", undone.changes);
         assert!(undone.outside.is_empty() && undone.update.is_none());
+    }
+}
+
+#[test]
+fn a_class_hierarchy_too_large_to_search_is_cut_and_says_so() {
+    for (n, cut) in [(100, false), (10_100, true)] {
+        // Unnamed subclasses are not offered, so only the search itself is cut.
+        let below: String = (0..n)
+            .map(|i| {
+                format!("_:c{i} <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Animal .\n")
+            })
+            .collect();
+        let data = graph(&format!("ex:alice a ex:Person . {below}"));
+        let shapes = graph(
+            r#"ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
+                 sh:property [ sh:path ex:pet ; sh:name "Pet" ; sh:class ex:Animal ] ."#,
+        );
+        let choices = field(&mut form(&data, &shapes), "Pet").instantiable.clone();
+        let choices = choices.unwrap();
+        assert_eq!((choices.classes.len(), choices.cut), (1, cut));
     }
 }
 

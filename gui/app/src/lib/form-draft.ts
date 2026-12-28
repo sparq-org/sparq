@@ -158,8 +158,9 @@ function valueRows(form: FormDescription): string[] {
 }
 
 /**
- * The draft with the validation, labels and computed values of a review of it. The review's own values are not taken over:
- * a control must not change under the cursor, and rows without a value are only in the draft.
+ * The draft with the validation, labels and computed values of a review of it. The review's own
+ * values are not taken over: a control must not change under the cursor, and rows without a value
+ * are only in the draft.
  */
 export function withValidation(draft: FormDescription, reviewed: FormDescription): FormDescription {
   const merged = mapFields(draft, (field, g, f) => {

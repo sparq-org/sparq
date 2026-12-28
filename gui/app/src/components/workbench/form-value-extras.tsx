@@ -22,13 +22,14 @@ type RenderForm = (
   onChange?: (next: FormDescription) => void,
 ) => React.ReactNode;
 
-export function ValueAnnotations({ field, value, position, onChange, renderForm }: {
+export function ValueAnnotations({ field, value, position, onChange, onRemove, renderForm }: {
   field: FormField;
   value: FormValue;
   /** Which value of the field this is, counted from 1. */
   position: number;
   /** Absent where the form is only displayed. */
   onChange?: (annotations: FormDescription[]) => void;
+  onRemove: (annotations: FormDescription[]) => void;
   /** Passed in, because the renderer of forms also renders this. */
   renderForm: RenderForm;
 }) {
@@ -54,7 +55,7 @@ export function ValueAnnotations({ field, value, position, onChange, renderForm 
                 <Button
                   type="button" variant="ghost" size="sm" className="h-6 px-1.5"
                   aria-label={`Remove annotation ${index + 1} of ${of}`}
-                  onClick={() => onChange(annotations.filter((other) => other !== annotation))}
+                  onClick={() => onRemove(annotations.filter((other) => other !== annotation))}
                   data-remove-annotation
                 >
                   <Trash2 className="size-3" />
