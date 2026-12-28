@@ -747,8 +747,13 @@ mod tests {
                         continue;
                     }
                     let expr = Expr::Compare(op, term(0), term(1));
-                    let expected = crate::numeric::direct(op, source(a), source(b)).unwrap();
-                    match crate::interp::constant_ebv(&expr, &parameters) {
+                    let folded = crate::interp::constant_ebv(&expr, &parameters);
+                    let Ok(expected) = crate::numeric::direct(op, source(a), source(b)) else {
+                        // A date without an instant has no order, even with itself.
+                        assert!(needed && !matches!(folded, Ok((_, false))), "{a} {op:?} {b}");
+                        continue;
+                    };
+                    match folded {
                         Ok((value, error)) if !needed => {
                             assert_eq!((!error).then_some(value), expected, "{a} {op:?} {b}")
                         }
