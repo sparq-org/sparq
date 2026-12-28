@@ -26,8 +26,10 @@ pub const EBV_SEMANTICS: EbvSemantics = EbvSemantics::Draft20260912;
 /// necessary, not sufficient: [`super::evaluate`] also applies its own profile.
 ///
 /// # Errors
-/// Rejects an unparsable query, a `VERSION` other than SPARQL 1.2 and `MINUS`
-/// inside `EXISTS` or `NOT EXISTS`. SPARQL 1.2 keeps the outer solution in the
+/// Rejects an unparsable query, `DESCRIBE`, a dataset clause (`FROM`, `FROM
+/// NAMED`), a `VERSION` other than SPARQL 1.2 and `MINUS` inside `EXISTS` or
+/// `NOT EXISTS`. The relation defines the dataset, so a query cannot select
+/// another one. SPARQL 1.2 keeps the outer solution in the
 /// solution domains that such a `MINUS` compares; the engine substitutes it.
 pub fn check_query(query: &str) -> Result<(), Rejected> {
     prepare(query).map(drop)
@@ -35,9 +37,20 @@ pub fn check_query(query: &str) -> Result<(), Rejected> {
 
 fn prepare(query: &str) -> Result<PreparedQuery, Rejected> {
     let prepared = PreparedQuery::parse(query).map_err(|_| Rejected("SPARQL parse rejected"))?;
+    if matches!(prepared.query(), Query::Describe { .. }) {
+        return Err(Rejected("DESCRIBE is not admitted"));
+    }
+    check_dataset_clause(&prepared)?;
     check_version(&prepared)?;
     check_exists(&prepared)?;
     Ok(prepared)
+}
+
+fn check_dataset_clause(prepared: &PreparedQuery) -> Result<(), Rejected> {
+    if prepared.query().dataset().is_some() {
+        return Err(Rejected("dataset clauses are not admitted"));
+    }
+    Ok(())
 }
 
 fn check_version(prepared: &PreparedQuery) -> Result<(), Rejected> {
@@ -75,7 +88,8 @@ fn check_graph_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
 }
 
 /// [`v3::query_shape`] under the rules of this relation; see
-/// [`check_dataset_query`].
+/// [`check_dataset_query`]. It reports `DESCRIBE` as a shape, so that the caller
+/// can name that refusal.
 ///
 /// # Errors
 /// As [`v3::query_shape`].
@@ -83,7 +97,8 @@ fn check_graph_exists(prepared: &PreparedQuery) -> Result<(), Rejected> {
 pub fn query_shape(query: &str) -> Result<v3::QueryShape, v3::ShapeError> {
     v3::classify(query, |prepared| {
         check_version(prepared).map_err(|_| v3::ShapeError::Version)?;
-        check_exists(prepared)
+        check_dataset_clause(prepared)
+            .and_then(|()| check_exists(prepared))
             .and_then(|()| check_graph_exists(prepared))
             .map_err(v3::ShapeError::NotAdmitted)
     })
@@ -100,7 +115,8 @@ pub(super) fn evaluate(
     let prepared = prepare(&request.query)?;
     let pattern = where_clause(prepared.query());
     // The V3 profile admits EXISTS only when no blank node can be substituted
-    // into its body. Graph names are blank nodes, and only GRAPH can bind them.
+    // into its body. Graph names are blank nodes, and only GRAPH can bind them,
+    // because `prepare` refuses a dataset clause.
     let blanks = contains_graph(pattern)
         || credentials
             .iter()

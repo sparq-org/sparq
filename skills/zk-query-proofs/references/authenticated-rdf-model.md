@@ -129,7 +129,10 @@ Queries follow SPARQL 1.2. An ill-typed boolean or number has no effective
 boolean value, so `FILTER(!?x)` drops a row where `?x` is `"abc"^^xsd:boolean`.
 A `VERSION` declaration must be `"1.2"` or `"1.2-basic"`. `MINUS` anywhere inside
 `EXISTS` or `NOT EXISTS` is refused, because the engine evaluates that combination
-under the 2013 substitution reading. `authenticated_rdf::check_query` applies these
+under the 2013 substitution reading. `DESCRIBE` and dataset clauses (`FROM`,
+`FROM NAMED`) are refused, because the relation defines the dataset. `ORDER BY`
+compares two blank nodes in an unspecified order, as SPARQL allows, so a query
+should not rely on it. `authenticated_rdf::check_query` applies these
 rules on the host and in the guest, and `authenticated_rdf::query_shape` applies
 them, with the `GRAPH` rule above, to a protocol request.
 
