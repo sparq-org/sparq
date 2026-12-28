@@ -1,8 +1,6 @@
 //! What a holder does: merge its rows, put keys in bins, and share the result with the three
 //! computing parties. A holder sends once and never waits.
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
 
@@ -142,12 +140,14 @@ pub struct HolderRows {
 
 /// A reordering that only the holder knows: element `j` of the result is element `take[j]` of an
 /// input with `from` elements.
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct Reorder {
     roles: [usize; 3],
     from: usize,
     take: Vec<u32>,
 }
 
+#[cfg_attr(test, derive(PartialEq, Eq))]
 enum Item {
     Column(Vec<u64>),
     Xor(Vec<u64>),
@@ -409,51 +409,73 @@ fn prepare(
     if rows.registers.len() != query.joins.len() {
         return refuse("a holder needs one register table for each join, which may be empty");
     }
-    let mut tables = vec![];
-    let mut local = vec![];
-    for (join, (spec, sizes)) in query.joins.iter().zip(&plan.sizes).enumerate() {
-        let register = &rows.registers[join];
-        if register.len() > spec.register_rows[holder] {
-            return refuse(format!("too many rows for register table {join}"));
-        }
-        let amounts = merge_register(spec.weight, register)?;
-        if let Some(step) = sizes.step(holder) {
-            let mut items = vec![];
-            prepare_register(plan, holder, join, &amounts, step, &mut items)?;
-            tables.push((join, items));
-        }
-        local.push(plan.tests[join].local(holder).then_some(amounts));
-    }
     if rows.fact.len() > query.fact_rows[holder] {
         return refuse("too many rows for the fact table");
     }
-    if query.fact_rows[holder] > 0 {
-        let mut items = vec![];
-        let f = plan
-            .fact_holders
-            .binary_search(&holder)
-            .expect("positive limit");
-        prepare_fact(plan, f, &rows.fact, &local, &mut items)?;
-        tables.push((query.joins.len(), items));
+    let registers: Vec<_> = query
+        .joins
+        .par_iter()
+        .zip(&rows.registers)
+        .enumerate()
+        .map(|(join, (spec, rows))| {
+            if rows.len() > spec.register_rows[holder] {
+                return refuse(format!("too many rows for register table {join}"));
+            }
+            merge_register(spec.weight, rows)
+        })
+        .collect::<Result<_, _>>()?;
+
+    // Both sides read the same merged registers. Keep the stores in join
+    // order and put the fact table last, regardless of which finishes first.
+    let (stores, fact) = rayon::join(
+        || {
+            plan.sizes
+                .par_iter()
+                .enumerate()
+                .filter_map(|(join, sizes)| {
+                    let step = sizes.step(holder)?;
+                    Some(
+                        prepare_register(plan, holder, join, &registers[join], step)
+                            .map(|items| (join, items)),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        },
+        || {
+            let f = plan.fact_holders.binary_search(&holder).ok()?;
+            Some(prepare_fact(plan, f, &rows.fact, &registers))
+        },
+    );
+    let mut tables = stores?;
+    if let Some(items) = fact {
+        tables.push((query.joins.len(), items?));
     }
     Ok(tables)
 }
 
 // Check and merge even a register used only by its own fact table.
-fn merge_register(weight: Weight, rows: &[RegisterRow]) -> Result<HashMap<JoinKey, u64>, MpcError> {
-    let mut amounts: HashMap<JoinKey, u64> = HashMap::with_capacity(rows.len());
+fn merge_register(weight: Weight, rows: &[RegisterRow]) -> Result<Vec<(JoinKey, u64)>, MpcError> {
+    let mut amounts = Vec::with_capacity(rows.len());
     for row in rows {
         if matches!(weight, Weight::Pairs { max_amount } if row.amount > max_amount) {
             return refuse("a register row has an amount above the limit");
         }
-        // The plan checked that all amounts together are below `p`.
         let amount = if weight == Weight::Once {
             0
         } else {
             row.amount
         };
-        *amounts.entry(row.key).or_default() += amount;
+        amounts.push((row.key, amount));
     }
+    amounts.par_sort_unstable();
+    amounts.dedup_by(|later, first| {
+        if later.0 != first.0 {
+            return false;
+        }
+        // The plan checked that all amounts together are below `p`.
+        first.1 += later.1;
+        true
+    });
     Ok(amounts)
 }
 
@@ -461,15 +483,14 @@ fn prepare_register(
     plan: &Plan,
     holder: usize,
     join: usize,
-    amounts: &HashMap<JoinKey, u64>,
+    amounts: &[(JoinKey, u64)],
     step: usize,
-    items: &mut Vec<Item>,
-) -> Result<(), MpcError> {
+) -> Result<Vec<Item>, MpcError> {
     let spec = &plan.query.joins[join];
     let bins = plan.sizes[join].bins;
     let keys: Vec<_> = amounts
         .par_iter()
-        .map(|(k, &amount)| {
+        .map(|&(k, amount)| {
             let mut key = k.store_rows(&plan.run, join, bins);
             key.amount = amount;
             key
@@ -482,22 +503,20 @@ fn prepare_register(
             "dependent rows in a register store, so the holder cannot take part in this run",
         );
     };
-    items.push(Item::Xor(s));
+    let mut items = vec![Item::Xor(s)];
     if let (Some(t), Some(bits)) = (t, bits) {
         items.push(Item::Xor(store::pack(&t, bits)));
     }
-    Ok(())
+    Ok(items)
 }
 
 fn prepare_fact(
     plan: &Plan,
     f: usize,
     rows: &[FactRow],
-    local: &[Option<HashMap<JoinKey, u64>>],
-    items: &mut Vec<Item>,
-) -> Result<(), MpcError> {
+    registers: &[Vec<(JoinKey, u64)>],
+) -> Result<Vec<Item>, MpcError> {
     let query = plan.query();
-    let mut merged: HashMap<(&[JoinKey], usize), u64> = HashMap::with_capacity(rows.len());
     for row in rows {
         if row.keys.len() != query.joins.len() {
             return refuse("a fact row needs one key for each join");
@@ -508,20 +527,35 @@ fn prepare_fact(
         if row.value > query.max_value {
             return refuse("a fact row has a value above the limit");
         }
-        *merged.entry((&row.keys, row.group)).or_default() += row.value;
     }
-    let rows: Vec<Fact> = merged
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.par_sort_unstable_by_key(|&i| (&rows[i].keys, rows[i].group));
+    let mut rows: Vec<Fact> = order
         .into_iter()
-        .map(|((keys, group), value)| Fact { keys, group, value })
+        .map(|i| {
+            let row = &rows[i];
+            Fact {
+                keys: &row.keys,
+                group: row.group,
+                value: row.value,
+            }
+        })
         .collect();
+    rows.dedup_by(|later, first| {
+        if later.keys != first.keys || later.group != first.group {
+            return false;
+        }
+        // The plan checked that all values together are below `p`.
+        first.value += later.value;
+        true
+    });
 
     // For each join: the different keys, the bin of each, and which one each row has.
+    let mut items = vec![];
     let mut placed = vec![];
     let mut own = vec![];
     for (join, sizes) in plan.sizes.iter().enumerate() {
-        let mut keys: Vec<JoinKey> = rows.iter().map(|r| r.keys[join]).collect();
-        keys.sort_unstable();
-        keys.dedup();
+        let (keys, key_of_row) = number_keys(&rows, join);
         let hashed: Vec<StoreKey> = keys
             .par_iter()
             .map(|key| key.store_rows(&plan.run, join, sizes.bins))
@@ -532,15 +566,20 @@ fn prepare_fact(
                 "the keys do not fit in the bins, so the holder cannot take part in this run",
             );
         };
-        let number: HashMap<JoinKey, usize> =
-            keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
-        let key_of_row: Vec<usize> = rows.iter().map(|r| number[&r.keys[join]]).collect();
+        let holder = plan.fact_holders[f];
+        let mut local: &[(JoinKey, u64)] = if plan.tests[join].local(holder) {
+            &registers[join]
+        } else {
+            &[]
+        };
         let mut words = vec![0; 2 * sizes.bins];
-        let mut amounts = plan
-            .own_amounts(plan.fact_holders[f], join)
-            .then(|| vec![0; sizes.bins]);
+        let mut amounts = plan.own_amounts(holder, join).then(|| vec![0; sizes.bins]);
         for ((k, key), &bin) in keys.iter().zip(&hashed).zip(&bins) {
-            if let Some(&a) = local[join].as_ref().and_then(|table| table.get(k)) {
+            // Both lists are sorted and each key occurs at most once.
+            while local.first().is_some_and(|(r, _)| r < k) {
+                local = &local[1..];
+            }
+            if let Some(&(_, a)) = local.first().filter(|(r, _)| r == k) {
                 if let Some(values) = &mut amounts {
                     values[bin] = a;
                 } else {
@@ -586,10 +625,10 @@ fn prepare_fact(
         if let Some(totals) = totals {
             items.push(Item::Column(totals));
         }
-        return Ok(());
+        return Ok(items);
     }
-    reorder_rows(plan, f, &rows, &placed, own, items);
-    Ok(())
+    reorder_rows(plan, f, &rows, &placed, own, &mut items);
+    Ok(items)
 }
 
 /// A row after merging: no two have the same keys and group.
@@ -597,6 +636,35 @@ struct Fact<'a> {
     keys: &'a [JoinKey],
     group: usize,
     value: u64,
+}
+
+/// Distinct keys in placement order and the key number of each merged row.
+fn number_keys(rows: &[Fact], join: usize) -> (Vec<JoinKey>, Vec<usize>) {
+    let mut keys = Vec::with_capacity(rows.len());
+    let mut number = vec![0; rows.len()];
+    let mut record = |key, row| {
+        if keys.last() != Some(&key) {
+            keys.push(key);
+        }
+        number[row] = keys.len() - 1;
+    };
+    if join == 0 {
+        // The merge already sorted by the first key, including for a single join.
+        for (i, row) in rows.iter().enumerate() {
+            record(row.keys[0], i);
+        }
+    } else {
+        let mut order: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.keys[join], i))
+            .collect();
+        order.par_sort_unstable();
+        for (key, i) in order {
+            record(key, i);
+        }
+    }
+    (keys, number)
 }
 
 /// The values of the rows in their last order, and the reorderings that bring the weights there.
@@ -710,6 +778,117 @@ fn spread_maps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_orders_keys_and_groups_and_keeps_local_amounts() {
+        use super::super::plan::{Join, Output, Query};
+
+        let key = |n| JoinKey([n; 4]);
+        let register = |rows: &[(u64, u64)]| {
+            rows.iter()
+                .map(|&(n, amount)| RegisterRow {
+                    key: key(n),
+                    amount,
+                })
+                .collect()
+        };
+        let mut rows = HolderRows {
+            source: None,
+            fact: [
+                (9, 3, 1, 21),
+                (1, 9, 1, 2),
+                (9, 3, 0, 5),
+                (3, 1, 0, 7),
+                (1, 9, 1, 8),
+                (9, 3, 0, 12),
+                (1, 9, 0, 6),
+                (3, 2, 0, 4),
+            ]
+            .into_iter()
+            .map(|(a, b, group, value)| FactRow {
+                keys: vec![key(a), key(b)],
+                group,
+                value,
+            })
+            .collect(),
+            registers: vec![
+                register(&[(9, 4), (1, 2), (2, 9), (9, 6), (1, 3)]),
+                register(&[(3, 1), (1, 1)]),
+            ],
+        };
+        let pairs = Weight::Pairs { max_amount: 9 };
+        let merged = merge_register(pairs, &rows.registers[0]).unwrap();
+        assert!(merged == [(key(1), 5), (key(2), 9), (key(9), 10)]);
+        for groups in [2, 1] {
+            let plan = Plan::new(
+                Query {
+                    fact_rows: vec![8, 0],
+                    joins: vec![
+                        Join {
+                            register_rows: vec![5, 1],
+                            weight: pairs,
+                        },
+                        Join {
+                            register_rows: vec![2, 1],
+                            weight: Weight::Once,
+                        },
+                    ],
+                    groups,
+                    max_value: 21,
+                    output: Output::Total,
+                },
+                [12; 32],
+            )
+            .unwrap();
+            for row in &mut rows.fact {
+                row.group %= groups;
+            }
+            let tables = prepare(&plan, 0, &rows).unwrap();
+            rows.fact.reverse();
+            for register in &mut rows.registers {
+                register.reverse();
+            }
+            assert!(tables == prepare(&plan, 0, &rows).unwrap());
+            let [(2, items)] = &tables[..] else {
+                panic!("expected only the fact table")
+            };
+            let [Item::Xor(_), Item::Xor(_), Item::Column(values), Item::Column(own), ..] =
+                &items[..]
+            else {
+                panic!("expected the two joins, values and local amounts")
+            };
+            if groups == 2 {
+                assert_eq!(&values[..10], &[6, 7, 4, 17, 0, 10, 21, 0, 0, 0]);
+                assert_eq!(&values[10..], &[1, 1, 1, 1, 0, 1, 1, 0, 0, 0]);
+            } else {
+                assert_eq!(values, &[16, 7, 4, 38, 0, 0, 0, 0]);
+            }
+            // Key 2 occurs only in the register and key 3 only in the facts.
+            let candidates = [1, 3, 9].map(|k| key(k).store_rows(plan.run(), 0, own.len()).bins);
+            let bins = place_keys(&candidates, own.len()).unwrap();
+            let mut expected = vec![0; own.len()];
+            expected[bins[0]] = 5;
+            expected[bins[2]] = 10;
+            assert_eq!(own, &expected);
+        }
+    }
+
+    #[test]
+    fn key_numbers_use_sorted_distinct_keys_for_each_join() {
+        let key = |n| JoinKey([n; 4]);
+        let pairs = [[1, 9], [1, 10], [2, 3], [3, 9]].map(|row| row.map(key));
+        let rows = pairs.each_ref().map(|keys| Fact {
+            keys,
+            group: 0,
+            value: 1,
+        });
+        let (keys, numbers) = number_keys(&rows, 0);
+        assert!(keys == [key(1), key(2), key(3)]);
+        assert_eq!(numbers, [0, 0, 1, 2]);
+        let (keys, numbers) = number_keys(&rows, 1);
+        assert!(keys == [key(3), key(9), key(10)]);
+        assert_eq!(numbers, [1, 2, 0, 1]);
+    }
 
     #[test]
     fn spread_covers_empty_bins_copies_and_padding() {

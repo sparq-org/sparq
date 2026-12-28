@@ -389,7 +389,7 @@ fn register(plan: &Plan, join: usize, holder: usize, key: JoinKey, amount: u64)
 ```
 
 Use `false` and zero amounts for `Weight::Once`. Check the plan limits before encoding.
-Dependent rows and steps outside 1 through 1,024 return `None`. Use the same build at every party and holder. For SPARQL, generate the plan with its source line.
+Dependent rows and steps outside 1 through 1,024 return `None`. `encode_store` also requires the equation count (four per distinct key) to fit in `u32`. Use the same build at every party and holder. For SPARQL, generate the plan with its source line.
 
 ```sh
 cargo build --release -p sparq-mpc --example three_party

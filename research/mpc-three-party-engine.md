@@ -60,8 +60,11 @@ in the sum. The same rule works for XOR with two XOR masks.
 
 ## The join
 
-Holders merge register rows by key. For pairs they sum the amounts. Fact holders merge by all keys
-and group and sum the values. Each join uses four different candidate bins per key.
+Holders sort register rows by key and merge duplicates. For pairs they sum the amounts.
+Fact holders sort rows by the keys in join order and then by group. They merge equal
+rows and sum the values. Compare each key by its four little-endian words in order.
+A holder finds local matches by walking the sorted keys of both tables together.
+Each join uses four different candidate bins per key.
 The fact holder assigns each distinct key one candidate, with at most one key per bin.
 The assignment uses augmenting paths and depends only on the candidates and key order.
 Each candidate has its own 128-bit row. An empty bin has a zero row.
@@ -89,14 +92,21 @@ selected by the row must be zero. For pair counting a second store `T` has the s
 equations with the key's amount on the right. Its width `l` is the bit length of the
 holder's row limit times the largest amount per row, with a minimum of one bit.
 
-The encoder processes equations by increasing bin. It eliminates the lowest set bit
-against the pivot for that column, or stores the row as its pivot. Earlier windows end
-no later than the current one. The remaining coefficients therefore fit in 128 bits.
-A row reduced to zero stops the run even if its right side is zero. Back substitution
-runs from right to left. Free columns of `S` use the public stream described below.
-Free columns of `T` are zero. A column is a pivot exactly when it increases the rank
-of the prefix of columns. The pivot set and the solution with fixed free values
-therefore do not depend on the order of the keys.
+The encoder divides the bins into consecutive segments. It groups the equations by
+segment, then processes the segments in parallel. Each segment works in bin order
+on its own slice of the pivot table. It eliminates the lowest set bit against the
+pivot for that column, or stores the row as its pivot. If the leading column leaves
+the slice, set the equation aside. Insert these equations into the full table in
+segment order after the parallel work. Two rows with the same leading column still
+fit in 128 bits after XOR, even for a late insertion. A row reduced to zero stops
+the run even if its right side is zero.
+
+Back substitution runs from right to left in blocks of four columns. Within the
+current block it uses the solved columns directly. For the next 32 blocks it keeps
+tables of the 16 possible subsets of each block. Free columns of `S` use the public
+stream described below. Free columns of `T` are zero. A column is a pivot exactly
+when it increases the rank of the prefix of columns. The pivot set and the solution
+with fixed free values therefore do not depend on the order of elimination.
 
 Each party evaluates both stores locally. Let `a,b` be its two row parts and `u,v`
 its two parts of a store window. Its summand is the XOR over positions `j` of
@@ -153,8 +163,8 @@ other inputs. These steps open no match bits.
 **Empty bins.** A zero row selects no columns. Its match word is zero for every
 register holder. When counting once, the bin therefore has weight one. For pairs
 its amount is also zero, since `T·0 = 0`. In both ways of summing by bin, the
-value and the group indicator of every empty bin are zero. In a chain, no real
-row takes an empty bin's weight. Padding and markers can receive it. Their
+value and the group indicator of every empty bin are zero. For individual rows, no
+real row takes an empty bin's weight. Padding and markers can receive it. Their
 values and indicators are zero, so they contribute nothing.
 
 ## Three-round tests
@@ -321,23 +331,41 @@ message per computing round. The first such round also carries the
 commitment comparison at the front of every link. For each purpose
 process joins in plan order. Use the smaller product class first for
 counting once. For pair counts take tested registers in plan order.
-Within a batch take fact holders in order, factors in order and rows
-in order. For a binary product each factor spans the class in fact
-holder and bin order. Both parties use each seed in the same order.
+Within a batch take fact holders in order and bins in order. For maps
+and row products finish one column, factor or set before the next, and
+take its rows in order. Both parties use each seed in the same order.
 Each test covers contiguous ranges of its batch. When summing by bin
 use thirds of the batch after any omission. The zero test precedes
 its amount step in each round.
-For a row plan, each seed `k_j` between parties `j−1` and `j` has
-the following draw order in a match test. A zero length still uses a draw.
 
-1. Draw the cancelling XOR mask for all bins. Draw the second party's
+A binary product comes before the tests. A group with one factor draws
+and sends nothing. For `d` factors each party first draws one cancelling
+XOR mask per factor, in factor order, over all bins of the class. Cut
+these bins at `floor(n/3)` and `floor(2n/3)`. Dealer `j` has range `j`.
+Then `k_j` gives the second party's shares for dealer `j`: `2^d−1` words
+per bin, bin by bin, with the sets in increasing order and bit zero for
+the first factor. The dealer sends the first party's shares in the same
+layout. First and second exchange their summands factor by factor.
+
+Each seed `k_j` between parties `j−1` and `j` has the following draw
+order in a match test. A zero length still uses a draw.
+
+1. Draw the cancelling XOR mask for all bins of the batch, `F_Jh·B` for
+   pairs and `FB` when counting once. Draw the second party's
    table shares and shift words for dealer `j`, then the first party's
    shift words for dealer `j−1`. Draw the second party's field shares
    of `κ` for dealer `j`.
-2. For amounts draw a separate cancelling XOR mask for all bins.
+2. For amounts draw a separate cancelling XOR mask for all bins of the batch.
    For dealer `j` draw the second party's bit shares, field product
    shares, packed `ρ₂` and field mask `μ₂`, in order. For dealer `j−1`
    draw the first party's packed `ρ₁` and field mask `μ₁`.
+   The field product shares go bin by bin: `ρ₁ρ₂`, `κμ`, then `κv`, `μv`
+   and `κμv` for each value column that is summed during the tests.
+3. When counting once with sums during the tests, draw for dealer `j` the
+   second party's shares of `κv`, one value column after another.
+
+If the weights are reshared, each party draws one cancelling field mask
+over all `FB` bins after the tests.
 
 For each map column draw `ρ`, `z` and `m` as above. For each row product
 group draw one vector per factor, weights first and then the value and
@@ -524,8 +552,9 @@ of `3FB` words and one extra round. Local sums need no round on either path.
 For individual rows write `W = wide`, `S_J = spread` for join `J` and `H`
 for the number of columns per row, one for the value and possibly one for
 the indicator. A map of length `m` costs the holder `2 ceil(m/2)` words.
-The planner includes the spread map and both computing rounds when
-choosing bins. The other row costs are independent of the bin count.
+When choosing bins the planner includes the spread map, both computing
+rounds and the local amounts. The costs of the last map, the values, the
+products and the markers are independent of the bin count.
 
 | Step | Rounds | Words over all links |
 |---|---|---|
@@ -641,7 +670,7 @@ For `i = 0,…,3`, word `w_i` of `h_0` chooses place `floor(w_i (B−i) / 2^64)`
 in the increasing list of remaining bins. Remove the selected bin `b_i`.
 Bytes `16i` through `16i+15` of `h_1` form the little-endian row `r_i`.
 
-*Register table.* Check the row limit and, for pairs, the amount limit.
+*Register table.* Check the row limit before merging and, for pairs, the amount limit.
 Check these limits also when the holder sends no store. Use the same register
 rows for the local computation and for any store. For `h` in `H_J` use all four
 equations of each distinct key. Row `r_i` selects columns
@@ -660,7 +689,7 @@ The file `crates/sparq-mpc/tests/data/three-party-store.txt` gives a worked
 example with both stores and two fact lookups. It also shows a holder's
 local matches, both forms of the local amount column and the tested pairs.
 
-*Fact table.* Check the row count, values and groups against their limits.
+*Fact table.* Check the row count before merging, and the values and groups, against their limits.
 
 - For each join there is an injective map `β` from distinct keys to their chosen bins.
   For `β(k) = b_i` write `r_i` in the two words of bin `b_i`, low word first.
@@ -677,9 +706,10 @@ local matches, both forms of the local amount column and the tested pairs.
   rows, `G · B` more elements say with 1 or 0 whether there is such a row.
   In every group the zero row of an empty bin forces both its value in `v`
   and its row indicator to be zero. A local match keeps both entries.
-- *Otherwise* merge equal keys and group. Without groups use the order
-  after merging. With groups put the rows in group order and append a
-  marker after each group, even an empty one. Pad at the end to `wide`.
+- *Otherwise* merge rows with the same keys and group. Keep the merged rows
+  in key order, breaking ties by group. With groups, put the groups in order,
+  keep key order within each group and append a marker after each group,
+  even an empty one. Pad at the end to `wide`.
   Column `v` contains values in that order. When presence is needed,
   append an indicator column in the same order with one per real row.
   Markers and padding have zero in both columns.
@@ -687,10 +717,10 @@ local matches, both forms of the local amount column and the tested pairs.
     In increasing bin order take place `b` once and then one zero place
     per additional row assigned to that bin. Fill the tail with zero
     places. Take all zero places in increasing order starting at `B`.
-  - The last map selects distinct places from that spread order. A real
-    row takes its place from the run of its key's bin. No real row can
-    select an empty bin or the tail. Markers and padding use only spare
-    places. Check these conditions for every join against the same rows.
+  - The last map selects distinct places from that spread order. Assign the
+    places of each bin to its rows in merged order, before grouping. No real
+    row can select an empty bin or the tail. Markers and padding use spare
+    places in increasing order. Check every join against the same rows.
   - The marker map selects exactly the marker positions in group order.
     Check all maps by composing `s1[s2[s3[j]]]` with the prescribed
     seed draws and checking the commitment part of each stage.

@@ -40,6 +40,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
@@ -174,42 +175,60 @@ fn send(holder: &str, plan: &Plan, rows: HolderRows, parties: [&str; 3]) -> Resu
     Ok(())
 }
 
+fn read_table<T: Send>(
+    folder: &Path,
+    name: &str,
+    columns: usize,
+    parse: impl Fn(&[&str]) -> std::result::Result<T, std::num::ParseIntError> + Sync,
+) -> Result<Vec<T>> {
+    let path = folder.join(name);
+    if !path.exists() {
+        return Ok(vec![]);
+    }
+    let text = std::fs::read_to_string(path)?;
+    let lines: Vec<_> = text.lines().collect();
+    // Collect in file order before propagating an error. A later line
+    // may finish first. Each task reuses its slice of borrowed cells.
+    let rows: Vec<_> = lines
+        .into_par_iter()
+        .enumerate()
+        .map_init(
+            || Vec::with_capacity(columns),
+            |cells, (at, line)| {
+                cells.clear();
+                cells.extend(line.split('\t').take(columns + 1));
+                if cells.len() != columns {
+                    return Err(format!("{name}, line {}: not {columns} columns", at + 1));
+                }
+                parse(cells).map_err(|e| format!("{name}, line {}: {e}", at + 1))
+            },
+        )
+        .collect();
+    Ok(rows.into_iter().collect::<std::result::Result<_, _>>()?)
+}
+
 fn read_rows(folder: &Path, plan: &Plan) -> Result<HolderRows> {
     let joins = plan.query().joins.len();
-    let lines = |name: String, columns: usize| -> Result<Vec<Vec<String>>> {
-        let path = folder.join(&name);
-        if !path.exists() {
-            return Ok(vec![]);
-        }
-        let text = std::fs::read_to_string(path)?;
-        let mut rows = vec![];
-        for (at, line) in text.lines().enumerate() {
-            let cells: Vec<String> = line.split('\t').map(str::to_string).collect();
-            if cells.len() != columns {
-                return Err(format!("{name}, line {}: not {columns} columns", at + 1).into());
-            }
-            rows.push(cells);
-        }
-        Ok(rows)
-    };
-    let mut fact = vec![];
-    for cells in lines("fact.tsv".into(), joins + 2)? {
-        fact.push(FactRow {
+    let fact = read_table(folder, "fact.tsv", joins + 2, |cells| {
+        Ok(FactRow {
             keys: cells[..joins].iter().map(|k| JoinKey::of_term(k)).collect(),
             group: cells[joins].parse()?,
             value: cells[joins + 1].parse()?,
-        });
-    }
+        })
+    })?;
     let mut registers = vec![];
     for join in 0..joins {
-        let mut register = vec![];
-        for cells in lines(format!("register-{join}.tsv"), 2)? {
-            register.push(RegisterRow {
-                key: JoinKey::of_term(&cells[0]),
-                amount: cells[1].parse()?,
-            });
-        }
-        registers.push(register);
+        registers.push(read_table(
+            folder,
+            &format!("register-{join}.tsv"),
+            2,
+            |cells| {
+                Ok(RegisterRow {
+                    key: JoinKey::of_term(cells[0]),
+                    amount: cells[1].parse()?,
+                })
+            },
+        )?);
     }
     Ok(HolderRows {
         // A table made by hand has no query to check.
@@ -359,6 +378,48 @@ fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
         println!("{}", cells.collect::<Vec<_>>().join("\t"));
     }
     Ok(())
+}
+
+#[test]
+fn tsv_preserves_order_and_reports_the_first_bad_line() {
+    use std::fs;
+
+    let folder = std::env::temp_dir().join(format!("sparq-mpc-rows-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let plan = Plan::from_text(&format!(
+        "fact 4096 0\nregister once 0 2\ngroups 1\nmax-value 4096\noutput total\nrun {}\n",
+        "00".repeat(32)
+    ))
+    .unwrap();
+    let read = || read_rows(&folder, &plan);
+    let empty = read().unwrap();
+    assert!(empty.fact.is_empty() && empty.registers[0].is_empty());
+
+    let fact = folder.join("fact.tsv");
+    let register = folder.join("register-0.tsv");
+    let lines: Vec<_> = (0..4096).map(|i| format!("<urn:{i}>\t0\t{i}")).collect();
+    fs::write(&fact, lines.join("\r\n")).unwrap();
+    fs::write(&register, "<urn:1>\t3\n<urn:0>\t4\n").unwrap();
+    let rows = read().unwrap();
+    assert_eq!(rows.fact.len(), lines.len());
+    for (i, row) in rows.fact.iter().enumerate() {
+        assert!(row.keys == [JoinKey::of_term(&format!("<urn:{i}>"))]);
+        assert_eq!((row.group, row.value), (0, i as u64));
+    }
+    assert!(rows.registers[0][0].key == rows.fact[1].keys[0]);
+    assert_eq!(rows.registers[0][1].amount, 4);
+
+    let error = || read().err().unwrap().to_string();
+    fs::write(&fact, "a\t0\t2\nb\t0\tbad\nc\n").unwrap();
+    assert!(error().starts_with("fact.tsv, line 2: invalid digit"));
+    fs::write(&fact, "a\t0\t2\textra\nb\tbad\t1\n").unwrap();
+    assert_eq!(error(), "fact.tsv, line 1: not 3 columns");
+    fs::write(&fact, "").unwrap();
+    fs::write(&register, "a\t1\nb\nc\tbad\n").unwrap();
+    assert_eq!(error(), "register-0.tsv, line 2: not 2 columns");
+    fs::remove_file(fact).unwrap();
+    fs::remove_file(register).unwrap();
+    fs::remove_dir(folder).unwrap();
 }
 
 #[test]
