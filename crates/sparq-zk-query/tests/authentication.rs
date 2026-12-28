@@ -1550,7 +1550,11 @@ fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
     };
     let data = vec![authenticated::sign("<urn:s> <urn:p> <urn:o> .", 0)];
     let cells = vec![data[0].cells(0).unwrap()];
-    for literal in [format!("\"{}\"", "a".repeat(100)), "\"hello\"@en".into()] {
+    // A language string has no comparison key, so its row still opens the literal.
+    for (literal, opened) in [
+        (format!("\"{}\"", "a".repeat(100)), false),
+        ("\"hello\"@en".into(), true),
+    ] {
         let query = format!("SELECT ?x WHERE {{VALUES ?x {{{literal}}} FILTER(?x = {literal})}}");
         let plan = lower(
             &query,
@@ -1586,10 +1590,10 @@ fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
             .find(|k| k.starts_with("reads_"))
             .unwrap()
             .clone();
-        assert_eq!(changed[&reads][0][0]["bound"], json!(false));
+        assert_eq!(changed[&reads][0][0]["bound"], json!(opened));
         changed[&reads][0][0]["lexical"][0] = json!(1);
         assert!(driver
-            .execute(&render(&changed), "verifier_values_unused_opening")
+            .execute(&render(&changed), "verifier_values_changed_opening")
             .is_err());
     }
     support::complete(gate);
