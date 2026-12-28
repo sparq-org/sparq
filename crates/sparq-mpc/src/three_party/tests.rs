@@ -1,4 +1,5 @@
 use super::math::Stream;
+use super::party::Round;
 use super::*;
 
 mod encoding;
@@ -199,7 +200,7 @@ fn many_different_keys_are_found() {
 }
 
 #[test]
-fn a_bin_can_have_hundreds_of_register_keys() {
+fn the_register_can_be_much_larger_than_the_fact_table() {
     let mut stream = Stream::for_test(10);
     for weight in [Weight::Once, PAIRS] {
         let tables = random_tables(&mut stream, &[4, 3], &[&[700, 500]], 1200, 1);
@@ -309,7 +310,8 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
 fn a_word_that_is_no_element_or_place_is_refused() {
     let (plan, rows) = plan_with_everything();
     let mut refused = std::collections::HashSet::new();
-    for number in 1..12 {
+    // The first five columns are XOR words. Every bit pattern is valid.
+    for number in 6..12 {
         let results = run_with_changes(&plan, &rows, &|link, n, message| {
             if link == (4, 2) && n == number {
                 // Some columns are empty.
@@ -334,17 +336,31 @@ fn only_the_bits_of_the_answer_are_opened() {
     let tables = random_tables(&mut stream, &[9, 7], &[&[5, 4]], 8, 3);
     for output in [Output::Total, Output::Above(100)] {
         let plan = Plan::new(tables.query(&[PAIRS], 3, output), [9; 32]).unwrap();
-        let opened = std::sync::Mutex::new(vec![]);
+        let last = std::sync::Mutex::new(std::collections::HashMap::new());
         let results = run_with_changes(&plan, &tables.rows(), &|link, _, message| {
-            // Only the last step has three rows, so it alone sends one word to the next party.
-            if link.0 < 3 && (link.0 + 1) % 3 == link.1 && message.len() == 1 {
-                opened.lock().unwrap().push(message[0]);
+            if link.0 < 3 {
+                last.lock().unwrap().insert(link, message.clone());
             }
         });
+        let last = last.into_inner().unwrap();
+        assert_eq!(last.len(), 6);
+        for p in 0..3 {
+            let sent = &last[&(p, (p + 1) % 3)];
+            assert_eq!(sent, &last[&(p, (p + 2) % 3)]);
+            // One row per range. No dealer share.
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|&w| w <= 1));
+        }
+        let totals = tables.totals(plan.query());
+        for (o, total) in totals.into_iter().enumerate() {
+            let bit = last[&((o + 1) % 3, o)][0] ^ last[&((o + 2) % 3, o)][1];
+            let expected = match output {
+                Output::Total => total.is_none(),
+                Output::Above(limit) => total.unwrap_or(0) > limit,
+            };
+            assert_eq!(bit, u64::from(expected));
+        }
         assert!(results.iter().all(Result::is_ok));
-        let opened = opened.into_inner().unwrap();
-        assert_eq!(opened.len(), 3);
-        assert!(opened.iter().all(|&word| word < 8), "{opened:?}");
     }
 }
 
@@ -383,14 +399,71 @@ fn a_commitment_that_one_party_cannot_check_is_compared() {
 
 #[test]
 fn what_a_party_receives_looks_random() {
-    // All values are 0 and all keys are equal, so a message without a mask would stand out.
+    // Check separate message sections too. Zero summands and values
+    // make a missing mask stand out even in a small packed section.
+    let check = |words: &[u64], bits: u32| {
+        let mask = u64::MAX >> (64 - bits);
+        let ones: u32 = words.iter().map(|w| (w & mask).count_ones()).sum();
+        let n = words.len() as f64 * f64::from(bits);
+        assert!(
+            (f64::from(ones) - 0.5 * n).abs() < 4.0 * n.sqrt(),
+            "{ones} of {n}"
+        );
+    };
+    let n: usize = 6400;
+    with_shares(&[], |party, _| {
+        let mut round = Round::default();
+        let mut tests = party.start_zero_tests(vec![0; 3 * n], tables::Kind::Xor, &mut round);
+        let mut amounts =
+            party.start_amounts(&tests, vec![0; 3 * n], 13, 2, |_, _| (0, 0), &mut round);
+        let m = &round.to_next;
+        assert_eq!(m.len(), 19 * n + n / 4);
+        check(&m[..7 * n], 64);
+        check(&m[7 * n..8 * n], 61);
+        check(&m[8 * n..9 * n], 63);
+        check(&m[9 * n..11 * n], 64);
+        for field in 0..8 {
+            let words: Vec<_> = m[11 * n + field..19 * n]
+                .iter()
+                .step_by(8)
+                .copied()
+                .collect();
+            check(&words, 61);
+        }
+        check(&m[19 * n..], 52);
+        check(&round.to_previous[..n], 63);
+        check(&round.to_previous[n..], 52);
+        let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+        tests.count(&mut heard, &mut round);
+        amounts.count(&mut heard, &mut round);
+        for m in [&round.to_next, &round.to_previous] {
+            assert_eq!(m.len(), n / 10 + n / 64);
+            check(&m[..n / 10], 60);
+            check(&m[n / 10..], 64);
+        }
+        let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+        tests.look_up(&mut heard, &mut round);
+        amounts.look_up(&mut heard, &mut round);
+        for m in [&round.to_next, &round.to_previous] {
+            assert_eq!(m.len(), n / 64 + n);
+            check(&m[..n / 64], 64);
+            check(&m[n / 64..], 61);
+        }
+        Ok(())
+    });
+
+    // Check actual holder inputs and product messages on both paths.
     let rows = vec![vec![(vec![1], 0, 0); 400]; 2];
     let tables = Tables {
         fact: rows,
         registers: vec![vec![vec![(1, 1); 300]; 2]],
     };
-    for groups in [1, MAX_COLUMN_GROUPS + 1] {
-        let plan = Plan::new(tables.query(&[PAIRS], groups, Output::Above(5)), [8; 32]).unwrap();
+    for (groups, weight) in [
+        (1, PAIRS),
+        (MAX_COLUMN_GROUPS + 1, PAIRS),
+        (1, Weight::Once),
+    ] {
+        let plan = Plan::new(tables.query(&[weight], groups, Output::Above(5)), [8; 32]).unwrap();
         let long = std::sync::atomic::AtomicUsize::new(0);
         let results = run_with_changes(&plan, &tables.rows(), &|link, number, message| {
             // The places of a reordering are below 2^32, and two of them share a word.
@@ -651,7 +724,7 @@ fn a_party_does_not_wait_for_ever_or_for_the_wrong_programs() {
 }
 
 /// Runs `step` at three connected parties with the shares of `x0 + x1 + x2` for each row.
-fn with_shares<T: Send>(
+pub(super) fn with_shares<T: Send>(
     rows: &[[u64; 3]],
     step: impl Fn(&mut Party, party::Field) -> Result<T, MpcError> + Sync,
 ) -> [T; 3] {
@@ -707,20 +780,41 @@ fn comparisons_are_right_for_every_split_of_a_number() {
                 .collect();
             for limit in [0, 1, 2, P / 2, P - 3, P - 2, P - 1] {
                 let above = with_shares(&rows, |party, x| {
-                    let bits = party.is_above(&x, limit)?;
-                    party.open_bits(&bits, len)
+                    let mut round = Round::default();
+                    let mut tests = party.start_thresholds(x.a, limit, &mut round);
+                    let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+                    tests.count(&mut heard, &mut round);
+                    let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+                    let above = tests.start_open(party, &mut heard, &mut round);
+                    Ok(above.finish(&mut party.exchange(round)?))
                 });
                 let expected: Vec<bool> = rows.iter().map(|s| value(s) > limit).collect();
                 for above in above {
                     assert_eq!(above, expected, "{len} rows, limit {limit}");
                 }
             }
-            let zero = with_shares(&rows, |party, x| {
-                let bits = party.is_zero(&x)?;
-                party.open_bits(&bits, len)
-            });
             let expected: Vec<bool> = rows.iter().map(|s| value(s) == 0).collect();
-            assert_eq!(zero, [(); 3].map(|()| expected.clone()), "{len} rows");
+            for opened in [true, false] {
+                let zero = with_shares(&rows, |party, x| {
+                    let mut round = Round::default();
+                    let mut tests = party.start_zero_tests(x.a, tables::Kind::Field, &mut round);
+                    let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+                    tests.count(&mut heard, &mut round);
+                    let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+                    if opened {
+                        let zero = tests.start_open(party, &mut heard, &mut round);
+                        return Ok(zero.finish(&mut party.exchange(round)?));
+                    }
+                    tests.look_up(&mut heard, &mut round);
+                    tests.finish(&mut party.exchange(round)?);
+                    let mut round = Round::default();
+                    let results = party.start_open(tests.results(), &mut round);
+                    let results = party::finish_open(results, &mut party.exchange(round)?);
+                    assert!(results.iter().all(|&r| r < 2));
+                    Ok(results.into_iter().map(|r| r == 1).collect())
+                });
+                assert_eq!(zero, [(); 3].map(|()| expected.clone()), "{len} rows");
+            }
         }
     }
 }
@@ -751,13 +845,181 @@ fn thresholds_are_right_for_totals_close_to_the_largest_one() {
 
 #[test]
 fn every_party_notices_a_difference() {
+    let compare = |odd_one: usize| {
+        with_shares(&[], |party, _| {
+            party.compare_next(&[u64::from(party.id == odd_one)], "not the same");
+            Ok(party.exchange(Round::default()).is_err())
+        })
+    };
     for odd_one in 0..3 {
-        let noticed = with_shares(&[], |party, _| {
-            let words = [u64::from(party.id == odd_one)];
-            Ok(party.agree(&words, "not the same").is_err())
-        });
-        assert_eq!(noticed, [true; 3]);
+        assert_eq!(compare(odd_one), [true; 3]);
     }
-    let noticed = with_shares(&[], |party, _| Ok(party.agree(&[1], "").is_err()));
-    assert_eq!(noticed, [false; 3]);
+    assert_eq!(compare(3), [false; 3]);
+}
+
+#[test]
+fn products_of_two_to_nine_factors() {
+    let mut stream = Stream::for_test(42);
+    let n = 199;
+    let inputs: Vec<Vec<u64>> = (0..9)
+        .map(|j| {
+            let mut x = stream.bits(n);
+            x.iter_mut().for_each(|w| *w &= math::MASK);
+            x[j] = 0;
+            x
+        })
+        .collect();
+    let outputs = with_shares(&[], |party, _| {
+        let groups = (2..=9)
+            .map(|k| {
+                inputs[..k]
+                    .iter()
+                    .map(|x| if party.id == 0 { x.clone() } else { vec![0; n] })
+                    .collect()
+            })
+            .collect();
+        let results = party.multiply_summands(groups)?;
+        assert_eq!(party.traffic().rounds, 2);
+        Ok(results)
+    });
+    for k in 2..=9 {
+        for i in 0..n {
+            let expected = inputs[..k].iter().fold(1, |p, x| math::binary_mul(p, x[i]));
+            let got = outputs.iter().fold(0, |p, x| p ^ x[k - 2][i]);
+            assert_eq!(got, expected, "{k} factors, row {i}");
+        }
+    }
+}
+
+#[test]
+fn both_sum_paths_use_the_planned_rounds() {
+    // Each third has exactly one fact holder. The register sizes vary.
+    let mut stream = Stream::for_test(15);
+    for register in [[5, 0, 0], [4, 5, 13]] {
+        let tables = random_tables(&mut stream, &[12, 11, 9], &[&register], 6, 9);
+        for weight in [Weight::Once, PAIRS] {
+            for (limit, together) in [(12, true), (3200, false)] {
+                let mut q = tables.query(&[weight], 9, Output::Total);
+                q.fact_rows.fill(limit);
+                let expected = Answer::Totals(tables.totals(&q));
+                let plan = Plan::new(q, [65; 32]).unwrap();
+                assert_eq!(plan.sums_with_tests(), together);
+                let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
+                let products = u64::from(weight == Weight::Once && register[1] > 0);
+                // Compare the variable cost with the wire. Each holder sends
+                // a header, one message per column and the commitment list
+                // to each party. The parties send six headers per test or
+                // product round, three for resharing and six hashes once.
+                let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18);
+                let registers = plan.sizes()[0].steps.len();
+                let headers = 3
+                    * (3 * (14 + 2 + 1 + 12)
+                        + registers * (13 + usize::from(weight != Weight::Once)));
+                let fixed = headers + 6 * (3 + products as usize + 4) + 3 * usize::from(!together);
+                let sent = outcomes
+                    .iter()
+                    .map(|o| o.phases[0].traffic.input_bytes + o.phases[1].traffic.sent_bytes)
+                    .sum::<u64>();
+                assert_eq!(
+                    sent as usize / 8,
+                    cost + fixed - plan::ROUND * usize::from(!together)
+                );
+                let traffic = outcomes.map(|o| {
+                    assert_eq!(o.answer, expected);
+                    let rounds: Vec<_> = o.phases.iter().map(|p| p.traffic.rounds).collect();
+                    assert_eq!(rounds, [0, 3 + products + u64::from(!together), 0, 3]);
+                    o.phases.iter().map(|p| p.traffic.sent_bytes).sum::<u64>()
+                });
+                assert_eq!(traffic, [traffic[0]; 3]);
+            }
+        }
+    }
+}
+
+#[test]
+fn rounds_for_rows_products_and_openings() {
+    for (joins, groups, holders, output, rounds) in [
+        (1, 1, 1, Output::Total, 4),
+        (1, 1, 4, Output::Above(1), 7),
+        (1, 1, 5, Output::Total, 6),
+        (1, 33, 1, Output::Total, 20),
+        (2, 1, 1, Output::Total, 15),
+        (3, 2, 1, Output::Above(5), 22),
+    ] {
+        let mut stream = Stream::for_test(100);
+        let rows = vec![5; holders];
+        let tables = random_tables(&mut stream, &rows, &vec![rows.as_slice(); joins], 7, groups);
+        let query = tables.query(&vec![Weight::Once; joins], groups, output);
+        let plan = Plan::new(query, [73; 32]).unwrap();
+        for result in run_in_process(&plan, &tables.rows()).unwrap() {
+            assert_eq!(
+                result.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
+                rounds
+            );
+        }
+    }
+}
+
+#[test]
+fn amounts_at_the_limits() {
+    // 2^61 - 1 is p itself, so the largest legal amount is one less.
+    for bits in 1..=61 {
+        let max_amount = ((1u64 << bits) - 1).min(math::P - 1);
+        for amount in [0, 1, max_amount] {
+            let tables = Tables {
+                fact: vec![vec![(vec![1], 1, 1)]],
+                registers: vec![vec![vec![(1, amount)]]],
+            };
+            for groups in [2, 33] {
+                let mut q = tables.query(&[Weight::Pairs { max_amount }], groups, Output::Total);
+                q.max_value = 1;
+                let expected = Answer::Totals(tables.totals(&q));
+                let plan = Plan::new(q, [bits; 32]).unwrap();
+                assert_eq!(plan.query.joins[0].bits(0), Some(bits as usize));
+                let [result, ..] = run_in_process(&plan, &tables.rows()).unwrap();
+                assert_eq!(result.answer, expected, "bits {bits}, amount {amount}");
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_tables_and_a_large_fact_table() {
+    let mut stream = Stream::for_test(37);
+    let tables = random_tables(&mut stream, &[4096], &[&[1]], 1024, 3);
+    for weight in [Weight::Once, PAIRS] {
+        let query = tables.query(&[weight], 3, Output::Total);
+        for (fact, register) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut input = tables.clone();
+            if !fact {
+                input.fact[0].clear();
+            }
+            if !register {
+                input.registers[0][0].clear();
+            }
+            let plan = Plan::new(query.clone(), [48; 32]).unwrap();
+            let [result, ..] = run_in_process(&plan, &input.rows()).unwrap();
+            assert_eq!(result.answer, Answer::Totals(input.totals(&query)));
+        }
+    }
+}
+
+#[test]
+fn binary_tests_count_up_to_63_differences() {
+    // Every possible difference count in every range.
+    let rows: Vec<_> = (0..192).map(|i| [(1u64 << (i % 64)) - 1, 0, 0]).collect();
+    let result = with_shares(&rows, |party, x| {
+        let mut round = Round::default();
+        let mut tests = party.start_zero_tests(x.a, tables::Kind::Xor, &mut round);
+        let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+        tests.count(&mut heard, &mut round);
+        let (mut heard, mut round) = (party.exchange(round)?, Round::default());
+        tests.look_up(&mut heard, &mut round);
+        tests.finish(&mut party.exchange(round)?);
+        Ok(tests.results())
+    });
+    for i in 0..rows.len() {
+        let bit = result.iter().fold(0, |v, r| math::add(v, r[i]));
+        assert_eq!(bit, u64::from(i % 64 == 0));
+    }
 }

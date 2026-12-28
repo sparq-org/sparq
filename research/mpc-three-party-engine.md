@@ -1,6 +1,6 @@
 # A three-party engine for join-aggregate queries over many holders
 
-**Status.** Design record, 28 December 2026. The code is `sparq_mpc::three_party`. No external
+**Status.** Design record. The code is `sparq_mpc::three_party`. No external
 review has been done, and the crate's security tier does not change (sq-qhy4).
 
 ## Why a second engine
@@ -10,14 +10,15 @@ dealer. It holds each key bit as its own field element, and it sorts with a comp
 makes it a good reference for any number of parties. It is not a way to run a query between machines,
 or on large tables.
 
-This engine runs each computing party as its own program. It has no dealer. It is made for one class
+This engine runs each computing party as its own program. It has no external dealer. It is made for one class
 of queries, which covers sums, counts and thresholds over joins:
 
 > `SUM` or `COUNT` over a join of a *fact* table with *register* tables, grouped by nothing or by a
 > public key, where each fact row belongs to one holder who knows its own keys and values.
 
-Each table may be split over any number of holders. A chain `R(a) ⋈ S(a, b) ⋈ T(b)` is in the class,
-with `S` as the fact table. A join on a key that no single holder knows is not in the class. It needs
+Each table may be split over any number of holders. Each fact row must belong to one holder only.
+A row that two holders have counts twice. Different rows may have the same keys and values.
+A chain `R(a) ⋈ S(a, b) ⋈ T(b)` is in the class, with `S` as the fact table. A join on a key that no single holder knows is not in the class. It needs
 an oblivious sort, which this record leaves for later.
 
 ## Parties and threat model
@@ -40,93 +41,159 @@ the plan: too many rows, a value or amount above its limit, or a group that is n
 that starts from a SPARQL query also stops at a join key that is a blank node or has no value, and at a
 value that is not a whole number from 0 on. Everybody then sees that this holder did not take part, which
 says something about its data. The limits and the list of groups should be chosen so that they hold for any
-data that the holders may have. The section on failure has two more reasons to stop, which are so rare that
-they say nothing. The time at which a message comes can also depend on private data, because the programs
-are not written to run in constant time.
+data that the holders may have. The failure bound below covers two more reasons to stop.
+Message timing can also depend on private data. The programs do not run in constant time.
 
 ## Sharing
 
-A value `x` in `F_p`, `p = 2^61 − 1`, is split as `x = x0 + x1 + x2`. Party `Pi` holds `x_i` and
-`x_{i+1}`, with indices modulo 3 [1]. Bits use the same split with XOR, 64 to a word.
+Write `p = 2^61 − 1`. Arithmetic on amounts and totals is in the field of integers modulo `p`
+unless another modulus is given. A holder splits a value `x` into three parts with sum `x`.
+Party `i` has parts `i` and `i+1`, with indices modulo three [1]. For binary columns replace
+addition by exclusive or (XOR, written `⊕`). Each pair has a shared random seed.
+A holder also gives each party two of its three seeds. ChaCha20 expands the seeds.
 
-- **Seeds.** Each pair of computing parties has a common random seed, and so has each holder with
-  each party. Everything random is expanded from seeds with ChaCha20.
-- **Input.** A holder and the parties derive two of the three parts from seeds. The holder sends
-  only the third part, to the two parties that hold it.
-- **Multiplication** and **inner product**. Each party sends one element to one other party, in one
-  round. An inner product of any length costs the same as one multiplication.
-- **Input by one computing party** costs one element, to one other party. A value known to two of
-  them is a sharing without any message.
+For a product of two shared values, a party with parts `a,b` of one and `u,v` of the other
+computes `a(u+v)+bu`. The three summands include all nine terms once. A party can add
+summands locally. To return to replicated shares, it adds a mask from one seed and
+subtracts one from the other. It sends the result to the previous party. The masks cancel
+in the sum. The same rule works for XOR with two XOR masks.
 
 ## The join
 
-One pass matches a fact holder's keys with one register holder's keys.
+Holders merge register rows by key. For pairs they sum the amounts. Fact holders merge by all keys
+and group and sum the values. Each join uses four different candidate bins per key.
+The fact holder assigns each distinct key one candidate, with at most one key per bin.
+The assignment uses augmenting paths and depends only on the candidates and key order.
+Each candidate has its own 128-bit row. An empty bin has a zero row.
 
-1. **Merge.** Each holder merges its own rows with equal keys, in the clear. A register row then has
-   a count, and a fact row a sum. Rows are filled up to the holder's public row limit.
-2. **Bins.** The fact holder puts each of its `n` keys in one of `B` bins, out of four candidates
-   given by a public hash function (cuckoo hashing). The register holder puts each of its keys in all
-   four candidates. A bin then holds at most one fact key and at most `L` register keys.
-3. **Polynomials.** For each bin, the register holder computes the polynomial `Q(z) = ∏ (z − y)` over
-   the keys `y` in the bin, times a power of `z` that brings the degree to `L`. No key is 0. The
-   leading coefficient is 1, so the holder shares `L` coefficients. The fact holder shares powers of
-   its key `x`, or of 0 for a bin without a key, whose value is 0 too.
-4. **Evaluation.** `Q(x)` is an inner product of shared coefficients and shared powers. For a key `x`
-   it is zero exactly when the bin holds `x`.
-5. **Weights.** A zero test turns `Q(x)` into a shared bit `m`.
-   - *Each fact row once* (`DISTINCT` register): the parties first multiply the `Q_i(x)` of all
-     register holders. The product is zero exactly when at least one of them has the key. One zero
-     test is enough, however many holders there are.
-   - *Every matching pair*: a second polynomial `C_i` with `C_i(y) = count of y`, or any other number
-     that the register holder wants to attach to `y`. If two keys of a bin have the same number, it takes
-     the sum of their counts. The weight is `Σ_i m_i · C_i(x)`.
-6. **Sum.** The weights and the shared values `v` give `Σ weight · v` as one inner product.
+A register holder builds a binary store `S` with 63 bits per column. For step `q`, bin `b`
+uses 128 consecutive columns from `start(b) = 4 floor(bq/64)`. For `B` bins the length is
+`start(B−1)+128`. For each key and each of its four candidates the XOR of the columns
+selected by the row must be zero. For pair counting a second store `T` has the same
+equations with the key's amount on the right. Its width `l` is the bit length of the
+holder's row limit times the largest amount per row, with a minimum of one bit.
 
-Bins with polynomials come from private set intersection [2, 3]. Sending powers of the key, so that
-the other side evaluates a polynomial on hidden data, is from [2]; there it runs under homomorphic
-encryption. Pushing aggregates down a join tree is the approach of Secure Yannakakis [4], which also
-matches with bins, for two parties, and of LINQ [6], for three.
+The encoder processes equations by increasing bin. It eliminates the lowest set bit
+against the pivot for that column, or stores the row as its pivot. Earlier windows end
+no later than the current one. The remaining coefficients therefore fit in 128 bits.
+A row reduced to zero stops the run even if its right side is zero. Back substitution
+runs from right to left. Free columns of `S` use the public stream described below.
+Free columns of `T` are zero. A column is a pivot exactly when it increases the rank
+of the prefix of columns. The pivot set and the solution with fixed free values
+therefore do not depend on the order of the keys.
 
-**Fewer powers.** With `L + 1 ≤ s · t`, the fact holder shares only `x, …, x^{s−1}` and
-`x^s, x^{2s}, …, x^{(t−1)s}`. The parties compute `t` inner products of length `s`, then one of length
-`t`. For `t > 1` this costs one more round and `t` more elements for each bin and register holder,
-and saves input. The planner chooses `t`.
+Each party evaluates both stores locally. Let `a,b` be its two row parts and `u,v`
+its two parts of a store window. Its summand is the XOR over positions `j` of
+`a[j]·(u[j] ⊕ v[j]) ⊕ b[j]·u[j]`. A bit times a word selects that word or zero.
+The code tabulates all 16 subsets of each four columns, for both inputs, in chunks of
+bins. Each bin takes 32 lookups in each table.
 
-The steps below give `P0` a special part. The code takes turns: each party has that part for a third
-of the rows, so all three send equally much.
+**Each fact row once.** A key in any register must count once across all holders.
+The parties multiply the match results in the binary field
+`GF(2^63) = GF(2)[x]/(x^63 + x + 1)`. The product is zero exactly when a factor is zero.
+The field test checks irreducibility by Rabin's criterion. Products use groups of at most
+four factors per round. Each group uses the roles below. For factor `i` the dealer keeps
+`s_i` and the other two exchange summands to get `t_i`. The dealer shares the product
+of the `s_i` for each nonempty subset. First and second expand `∏(s_i ⊕ t_i)` locally
+from these shares and the complementary products of `t_i`. First includes the term
+with no `s_i`. The dealer contributes zero. Singleton groups pass through unchanged.
 
-**Zero test.** `P0` knows `d0 + d1`, and `P1` and `P2` know `−d2`. The value is zero exactly when these
-two 61-bit numbers are equal. `P0` shares the bits of its number, and a tree of ANDs compares them:
-61 bits, 60 ANDs, 6 rounds.
+**Pair counting.** Test each register holder's match separately. Its weight is the
+match bit times the evaluated amount. Sum these weights over register holders.
+A fact row's weight is the product of its weights across joins.
 
-**A bit as a number.** For a shared bit `b = b0 ⊕ b1 ⊕ b2`, `P0` shares `c = b0 ⊕ b1` as a number, and
-`b = c + b2 − 2·c·b2`. Two rounds.
+**Empty bins.** A zero row selects no columns. Its match word is zero for every
+register holder. When counting once, the bin therefore has weight one. For pairs
+its amount is also zero, since `T·0 = 0`. In both ways of summing by bin, the
+value and the group indicator of every empty bin are zero. A chain never sends
+an empty bin's weight to a row.
 
-**Threshold.** The total is `A + D (mod p)` with `A = d0 + d1 mod p` known to `P0` and `D = d2`
-known to `P1` and `P2`. As an integer, `S = A + D < 2p`. The total is above a public `c < p`
-exactly when `[S > c] ⊕ [S ≥ p] ⊕ [S > p + c]` is 1. Each of the three compares a number of `P0` with a
-number of `P1` and `P2`, in 7 rounds of ANDs. All three have to use the same split `A + D`, because
-another split of the same total can have another `S`. So `P0` shares the bits of `A` once.
+## Three-round tests
+
+Split a batch into thirds. In range `o`, party `o` is the dealer, party `o+1` is first
+and party `o+2` is second. Every exchange of input summands uses fresh cancelling masks.
+The dealer shares a number by giving second a random share from their seed and sending
+first the complementary share. Every table is used once.
+
+**Zero test.** In round one the dealer keeps its summand `s`. First and second exchange
+summands to get `t`. For a binary match compare `t` with `s`. For a group count compare
+`t` with `−s mod p`. The dealer shares each target bit modulo 64 in six bit planes.
+It XOR-shares a table with a single one at `r = r1+r2 mod 64`. Each side knows one
+random shift from its seed with the dealer.
+
+In round two each side sums the shares of bits where `t` is zero and the shares of
+their complements where `t` is one. First supplies the constant for each complement.
+The sides add their shifts and exchange the counts modulo 64. The number of differences
+is at most 63. The table bit at the opened position therefore equals the zero test `c`.
+
+In round three each side takes its share at that position. For an internal result it
+XORs in its own mask bit from the high bit of its shift word and sends the bit to its peer.
+Both learn `h = c ⊕ κ`, where the dealer knows the XOR `κ` of the masks and shared it
+in the prime field in round one. For a public answer the sides instead use the same
+random bit from their common seed and send their shares to both neighbours. The dealer
+sends no share of this range. The two masks cancel and only the result opens.
+
+**Bits and values.** Let `v_c` be part `o+2` of a value, common to both sides.
+The dealer has the other two parts with sum `v_D`. First has part `o+1` and second
+has part `o`. To sum during the test the dealer also shares `κv_D` in round one.
+The sides can now compute summands of `cv = hv + (1−2h)(κv_c + κv_D)`.
+For a weight alone use `v_c = 1` and `v_D = 0`.
+
+**Amounts.** For pair counting let the binary amount be `a = s ⊕ t`, separate from the
+match input. Set `M = l+1`. The following messages go in the same three rounds.
+
+1. First and second exchange packed summands to get `t`. The dealer shares each bit
+   `s_j` modulo `2^(M−j)`. Pack the shares from low to high `j`, with no gaps.
+   Each row starts a new word and uses `l(l+3)/2` bits. Each side has an independent bit `ρ_i` and field element
+   `μ_i` from its seed with the dealer. Write `μ = μ1+μ2`. The dealer shares `ρ1ρ2`
+   and `κμ` in the field. For sums it also shares `κv_D`, `μv_D` and `κμv_D` per column.
+2. Each side forms `y = [first]t + Σ_j (1−2t_j) 2^j share_j mod 2^M`.
+   Their sum modulo `2^M` is `a`. Let `m_i` be the high bit of `y_i`.
+   Since `a < 2^(M−1)`, the integer sum wraps exactly when either high bit is set.
+   The sides exchange `u = m1 ⊕ ρ1` and `w = m2 ⊕ ρ2`. They use
+   `m1m2 = uw + w(1−2u)ρ1 + u(1−2w)ρ2 + (1−2u)(1−2w)ρ1ρ2`.
+   This gives field summands `α_i` of `a = y1+y2 − 2^M(m1+m2−m1m2)`.
+3. They exchange `α_i + μ_i` and learn `A = a+μ`. They compute summands of
+   `ca = hA − hμ + (1−2h)(Aκ − κμ)`. First supplies the public term.
+   For sums use `cav = ca·v_c + hA·v_D − h·(μv_D) + (1−2h)(A·(κv_D) − (κμv_D))`.
+   Parenthesised products use the shares from round one.
+
+**Threshold.** To open whether `s+t mod p` exceeds `L`, the dealer computes
+`e = L−s` and `f = p−1−s` in the field. The answer is
+`[t>e] ⊕ [t>f] ⊕ [e>f]`. The last bit accounts for the interval wrapping at zero.
+For each comparison and each bit position count how many higher bits differ, plus
+one if the current bits fail to be one in `t` and zero in the target. At most one
+position has count zero. With `d` higher bits the lookup table has the smallest
+power of two at least `d+2` entries. The dealer shares the targets and shifted
+tables in round one. It flips both entries of the smallest first table if `e>f`.
+The sides exchange shifted counts in round two, reducing each index modulo its
+table length. They XOR their lookup bits and open one bit in round three.
 
 ## Groups and chains
 
 `GROUP BY` with a public list of `G` groups needs one sum per group. Which row is in which group is
 private.
 
-- **Few groups.** The fact holder shares one value per bin and group. That is `G` inner products.
-- **Many groups.** The holder knows the order that puts its rows in groups. The parties apply that
-  order without seeing it, take running sums, and pick the `G` group ends in the same way.
+- **One join and up to 32 groups.** The fact holder shares one value per bin and group.
+  The parties sum during the tests or take inner products with the shared weights.
+- **Multiple joins or more groups.** The holder knows the order that puts rows in groups.
+  The parties apply that order without seeing it, take running sums and pick the group ends.
 
-**Hidden reordering.** The holder splits its permutation as `π = π_c ∘ π_b ∘ π_a`. It gives `π_a` to
-`P0` and `P1`, `π_b` to `P1` and `P2`, and `π_c` to `P2` and `P0`. Two of them are random, from seeds.
-Each pair applies its part to the shares it holds and re-randomises them [5]. One round for each part,
-and two field elements per row and party over all three. Each party misses one part, so the other two
-look random to it.
+**Hidden reordering.** A map selects distinct input places in a new order.
+The holder splits it into three stages. The first two are random permutations.
+The last selects the required places after those permutations. The holder gives
+the stages to pairs of parties in order, first 0 and 1, then 1 and 2, then 2 and 0.
+Each pair applies its stage and shares the result afresh [5]. The two parties
+exchange one masked summand per output place. The third obtains both of its parts
+from seeds. Each stage takes one round. Each party misses a stage.
 
 **One key, several rows.** If a person has rows in several groups, the weight of their bin has to reach
 all of these rows. The holder orders the used bins, the parties take differences of neighbours, a
 second reordering puts each difference at the first row of its key, and running sums restore the
 weight on every row. The same step carries the two match weights of a chain to the rows of `S`.
+Used bins come first. No difference at an empty bin is selected. Repeated keys
+and padding get a zero difference from a separate block. A running sum can
+therefore reach padding, where both the value and the row indicator are zero.
 
 ## From SPARQL to a run
 
@@ -160,13 +227,13 @@ without groups.
 | total with more than one group | also whether the group has a row that counts | the recipient |
 
 **Public before the run**: the query plan, the holders, each holder's row limit for each table, the
-number of bins `B` and the loads `L`, the run identifier, the list of groups, the threshold, and the limits
+number of bins `B` and the store steps `q`, the run identifier, the list of groups, the threshold, and the limits
 on values. The message sizes and the order of messages depend on these only.
 
 ## Failure
 
-Two events make a holder stop before it sends anything: it cannot place its keys in `B` bins, or a bin
-gets more than `L` register keys. Whether a holder stops depends on its private keys, so the
+A fact holder stops if it cannot place its keys. A register holder stops if its equations are
+dependent. Whether a holder stops depends on its private keys, so the
 probability has to be negligible. Both bounds below hold for a hash function that behaves as a random
 function and is **chosen after the holders have fixed their data**. The run identifier chooses it. Nobody
 may be able to pick this identifier, because a seed that is picked can make a guessed set of keys fail,
@@ -174,7 +241,7 @@ and the stop then confirms the guess. So all holders and computing parties first
 numbers and then reveal them, and the identifier is a hash of all of them. This happens before the
 engine starts, which takes the 32 bytes as given.
 
-- **Placement.** Keys cannot be placed exactly when some set of `q` keys has fewer than `q` bins as
+- **Placement.** For `n` fact keys, use `q` here for the subset size. Keys cannot be placed exactly when some set of `q` keys has fewer than `q` bins as
   candidates (Hall). A smallest such set has exactly `q − 1` candidate bins, and each of them is a
   candidate of at least two keys of the set. The sum over `q` of the expected number of such sets bounds
   the probability from above:
@@ -184,52 +251,117 @@ engine starts, which takes the 32 bytes as given.
   For small `q` it is smaller to count only that all candidates are among the `q−1` bins, which
   gives `(C(q−1, 4) / C(B, 4))^q` in place of the last factors. The code takes the smaller one for
   each `q`.
-- **Load.** The number of keys in one bin follows `Bin(n, 4/B)`. The bound is `B` times its tail.
+- **Store.** Bound both a dependence among the register equations and a placed row of a
+  nonmember in their span. The latter gives a dependence with one extra row. Condition on
+  the candidates. The placement does not use any row bits.
 
-The plan takes `B` and `L` so that each bound is at most `2^−45` for each holder and table. The test
-`parameters_meet_the_bound` computes both. The code uses `1.15 · n` bins from 4,096 keys on, and what the
-bound gives for fewer keys. If a register table is so much larger than the fact table that `L` would be above
-2,048, the plan doubles `B` until it is not, because the time to compute a polynomial is quadratic in `L`.
+Cut any nonempty zero sum at each gap between its windows. The two sides have no column
+in common, so each connected part sums to zero by itself. With an extra row, keep the
+connected part that contains it. It suffices to count connected sets.
 
-With three candidates the same bound asks for `1.31 · n` bins for large tables and for much more for
-small ones, and the literature uses `1.27 · n` from experiments [3]. The fourth candidate costs a
-register holder longer polynomials. In total it saves traffic, and most for small tables.
+Let the extreme bins be `i ≤ j`. Put `n = j−i+1` and `c = q/16`. A connected set covers
+every column from `start(i)` through `start(j)+127`. This is more than
+`v = 128+c(n−1)−4` columns, allowing for rounding. Each covered column has at least
+one independent uniform bit. A fixed set sums to zero with probability at most `2^−v`.
+If the interval has `N` register equations, at most `2^N` subsets are possible, also
+when including a fixed extra row. For `0 < θ ≤ ln 2` the probability is at most
+`min(1, 2^(N−v)) ≤ exp(θ(N−v))`.
 
-**Wrong matches.** The parties compare keys by a number below `p`, which is a hash of the run identifier
-and the term, and is independent of the candidates. A wrong match needs equal numbers and a shared bin.
-For `n` fact rows and `m` register rows in total that has probability at most `8·n·m / (p·B)`, with `B`
-the bins of one fact holder. The factor 8 is 4 candidates times 2, because the number 0 is replaced by 1.
-With 2^20 rows in each table this is below 2^-36 for 4 holders and below 2^-34 for 16. It is the chance
-of a wrong answer and tells nobody anything about the inputs. It covers two keys of one register holder with
-the same number and a shared bin, because the weight is then only wrong for a fact row with one of them.
+For `K` register keys set `λ = 4K/B`. Each key samples four bins without replacement.
+Thus `E exp(θN) ≤ exp(λ n (exp(θ)−1))`. Take `g = cθ−λ(exp(θ)−1) > 0`. Sum over at
+most `B` starting bins and over `n ≥ 1`. For `F` fact holders the extra row has at most
+`Fn` possible locations in this interval, one placed key per bin and holder.
+The resulting two geometric sums are
 
-**Overflow.** The plan refuses a query unless the public limits show that every total is below `p`.
+`B exp(−θ(124−c)) / (exp(g)−1) + F B exp(−θ(124−c)) exp(g) / (exp(g)−1)^2`.
 
-## Cost
+The planner minimises the logarithm of this sum over θ. It takes the smallest positive
+integer step with `c ≤ 64` and bound at most `2^−45`. It starts with enough bins for
+placement at the same target. From 4,096 keys on it starts at `ceil(1.15 keys)`.
+It grows the bin count by a quarter until every holder has a step, then keeps increasing
+it while cost falls.
 
-Per bin of a fact holder, for `h` register holders and `t` as above. Elements are 8 bytes.
+**Wrong matches.** Outside the span, a fact row reduces to a nonempty combination of
+free columns. Their public random words are independent of the rows in the random
+stream model. The XOR is zero with probability `2^−63`. A real match always evaluates
+to zero and its amount is exact. Empty bins do not contribute.
 
-| Step | Rounds | Elements sent, all three parties |
+Leaving out register rows gives no way to select a false match. The holders fix
+their rows before learning the run identifier on each try. For a given foreign
+key still absent from that register, each fresh try has the same chance of a
+false match, about `2^−63` outside the failure events above. Over `t` tries the
+chance of such a match is at most `t·2^−63`, plus the failure terms for those
+tries. The engine relies on the holders following this order.
+
+For join `J`, write `B_J` for bins, `R_J` for register holders and `K_Jh` for the key
+limit at holder `h`. Let `N_f` be fact holder `f`'s row limit. With distinct key hashes,
+uniform candidates and independent random rows and streams, one bound on failure or
+a wrong answer for the whole query is
+
+`Σ_J ( Σ_f 2^placement_bound(N_f,B_J) + Σ_h 2^store_bound(K_Jh,B_J,q_Jh,F) + F B_J R_J 2^−63 )`.
+
+The sums run over participating holders. No independence between tests is needed.
+This model idealises the hashes and stream. For uniform 64-bit words the actual bin
+mapping rounds probabilities. Each draw has probability at most `1+B_J/2^64` times
+its ideal probability. A conservative correction multiplies each join's bound by
+`(1+B_J/2^64)^(4(Σ_f N_f + Σ_h K_Jh))`. For `U` distinct input keys add
+`U(U−1)/2^257` for a collision of their random 256-bit hashes.
+
+**Overflow.** The plan refuses a query unless every possible total and intermediate
+weight is below `p`.
+
+## Cost and rounds
+
+Count 64-bit words over all links. Each shared column costs two copies. Write `D`
+for the length of a register store and `r = floor(64/l)`. Each register holder sends
+`2D` words and, for pairs, `2 ceil(D/r)` more. A fact holder sends `4B` words per join.
+For one join with few groups it sends another `2BC`, with `C` value columns including
+any group indicators. With reorderings the values have fixed length and the first
+two stages of the first reordering cost another `4B` words between parties.
+
+Put `N = FB` and let `P(k)` be twice the sum of `ceil(range length/k)` over the three
+ranges of `N` rows. The following costs count all three computing parties together.
+They omit headers, commitments and other costs independent of the choice.
+
+| Step | Rounds | Words |
 |---|---|---|
-| evaluation | 1, or 2 if `t > 1` | `3h`, or `3h(t + 1)` |
-| product over register holders | `⌈log₂ h⌉` | `3(h − 1)` |
-| zero test | 7 | `61/64 + 3 · 60/64` |
-| bit to number | 2 | `1 + 3` |
+| Local evaluation | 0 | 0 |
+| Product group of `d` factors, 2 through 4 | 1 per level | `N(2^d−1+2d)` per group |
+| Zero tests | 3 | `10N + P(10) + P(64)` |
+| Amounts per register holder | same 3 | `N(ceil(l(l+3)/128)+4) + P(r) + P(64)` |
+| Sum during tests, once | same 3 | `NC` |
+| Sum during tests, pairs | same 3 | `3NC` per register holder |
+| Reshare weights first | 1 more | `3N` |
 
-The sum adds one round and three elements for the whole query, and the threshold about ten rounds. For
-pair counting there is no product. Evaluation doubles, and the zero test and the conversion are done
-`h` times. The number of rounds does not depend on the number of rows.
+Each level splits the factors evenly into `ceil(count/4)` groups. The product takes
+`ceil(log₄ R)` rounds for `R` holders counting once. Pair counting skips the product
+and runs a zero test for each holder. Joins share rounds. The planner uses the same
+word cost for bin selection and for choosing when to sum. One saved round is worth
+`2^17` words. Plans needing individual rows always reshare.
 
-Input is `2 · B · (s + t − 1)` elements for a fact holder, including its values, and `2 · B · L` for
-a register holder. A register holder sends its polynomials once for all fact holders that use the same
-number of bins.
+For rows, each reordering costs three rounds. The first two reorderings are required.
+The third is needed with groups or multiple joins. Combining weights for `J` joins
+takes `ceil(log₂ J)` rounds. Grouped rows add one round for products with values and
+three for the group ends. Summing bins directly takes no further rounds.
+Opening one total takes one round. Opening totals with group presence or opening
+threshold bits takes three. Input and connection setup are outside the round count.
+Commitment comparison shares the first computing round.
+
+For openings let `G` be the group count and use the same packing function `P`
+on thirds of `G`. Sending totals costs `6G` words. Group presence adds
+`10G + P(10) + 2P(64)` words. A threshold instead uses two targets per group.
+Each takes six planes and 41 table words. The two sides each send seven count
+words per target. Including the two summands and the public opening gives
+`124G + 2P(64)` words.
 
 ## Messages of a holder and the relation `Enc`
 
 A proof that a holder's input follows from its credentials has to speak about what it sent. This section
 fixes that. Words are 64-bit little-endian, and field elements are words below `p`. `H` is SHA-256. Each
 domain tag is ASCII and ends with a zero byte. `D` is the digest of the plan, which covers the run
-identifier.
+identifier. Hash the tag `sparq-mpc/three-party-plan/2`, the bytes of `Plan::to_text()`,
+then one line `sizes B h:q ...` per join with the participating register holders in
+order. Numbers in these lines are decimal and each line ends with a newline.
 
 **Seeds.** The holder draws seeds `k_0, k_1, k_2` of 32 bytes. Party `P_i` gets `k_i` and `k_{i+1}`. Seed
 `k_j` is used through a ChaCha20 key `H("sparq-mpc/three-party-stream/1" ‖ D ‖ k_j)`. Draw number `d` from
@@ -239,22 +371,21 @@ starts with `0, 1, …, n − 1`. For `i` from `n − 1` down to 1 it swaps the 
 where `r` is the next word, or the first one after it, that is below `m − (m mod (i + 1))` with `m = 2^64 − 1`.
 It uses the nonce of chunk 0 for all its words.
 
-**Tables.** For each register table that the holder has a part of, in the order of the plan, and then for
-the fact table, it takes a salt of 4 words as the next draw of each seed and shares the columns and
-reorderings below, in this order:
+**Tables.** The holder sends its plan digest, holder number and the two seeds to
+each party. It processes its register tables in join order, then its fact table if
+present. For each table it takes a salt of four words as the next draw of each seed.
 
-- for a register table, `q`, and with pair counting `c`;
-- for the fact table, `low` and `high` of the first join, `low` and `high` of the second join, and so on,
-  then `v`, and then the reorderings: the two or three of the first join, those of the second join, and so
-  on, and the one for the ends of the groups. If the plan opens which groups have rows, the list of 0 and 1
-  is the second half of the column `v`. An empty column is a message without words, and still uses up
-  its draw of each seed. So does an empty range.
+- A register table has the XOR column `S`, then for pair counting the packed XOR column `T`.
+- A fact table has one XOR column per join in order, then the field column `v`.
+  If needed the reorderings follow in join order, then the map for group ends.
 
-They are shared as follows.
+Cut each column of `n` words at `floor(n/3)` and `floor(2n/3)`. In range `o`, parts
+`o` and `o+1` are draws from those two seeds. For XOR columns draw full words and
+compute the third part by XOR. For field columns draw field elements and subtract
+both parts from the value. Send part `o+2` to the two parties that hold it, in range
+order in one message per column. Even an empty column uses up
+its two draws of each seed. Each empty range still takes its two prescribed draws.
 
-- A *column* `x` is cut in three ranges at `⌊n/3⌋` and `⌊2n/3⌋`. In range `o`, the parts `o` and `o + 1`
-  are the next draws of `k_o` and `k_{o+1}`, and part `o + 2` is the difference. The holder sends that
-  part to the two parties that hold it.
 - A *reordering* `M`, a list of different places in a list of `n` elements, is given as
   `M[j] = s_0[s_1[s_2[j]]]`. The permutations `s_0` and `s_1` are draws of `k_1` and `k_2`. The holder sends
   `s_2` to `P0` and `P2`. For the commitment, `s_2` is part 0, `s_0` part 1 and `s_1` part 2. In
@@ -266,39 +397,54 @@ They are shared as follows.
 part `j` of all columns and reorderings of the table in their order. Holders and tables count from 0,
 and the fact table has the number of joins as `T`. The commitment to the table is `(c_0, c_1, c_2)`. The
 holder sends all of them to all parties at the end. Each party checks the two that it can compute, and
-the parties compare a hash of all commitments of all holders. Only then do they use a share. The salt of
-a part is known to the two parties that hold it, so the third cannot test a guess against `c_j`.
+the parties compare a hash of all commitments of all holders. This check finishes before
+any answer opens. The salt of a part is known to the two parties that hold it, so the third cannot test a guess against `c_j`.
 
-**Relation.** The proof does not have to repeat what the program does. It is enough that the shared
-columns, `x = x_0 + x_1 + x_2`, stand in this relation to the rows of the holder.
+**Relation.** Reconstruct `v` by addition modulo `p` and the binary columns by XOR.
+For key text `k` use the N-Triples form of the terms with one space between terms.
+Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For join number `J` compute
 
-For a key `k` in join `J`, let `h = SHA-512("sparq-mpc/three-party-run-key/1" ‖ run ‖ J ‖ H("sparq-mpc/three-party-key/1" ‖ k))`,
-with `k` as the N-Triples text of the terms, separated by a space. `id(k)` is the 128-bit number in
-bytes 32 to 47 modulo `p`, or 1 if that is 0. The candidates `cand(k)` come from the first four words `w_i`:
-`⌊w_i · (B − i) / 2^64⌋`, stepping over the places that are already taken, in increasing order.
+`h_d = SHA-512("sparq-mpc/three-party-run-key/2" ‖ run ‖ J ‖ K ‖ byte(d))`.
 
-*Register table* with load `L`. The number of rows is at most the limit, and with pair counting each
-amount is at most its limit. For bin `b` let `S_b` be the set of keys `k` of the rows with `b ∈ cand(k)`.
+For `i = 0,…,3`, word `w_i` of `h_0` chooses place `floor(w_i (B−i) / 2^64)`
+in the increasing list of remaining bins. Remove the selected bin `b_i`.
+Bytes `16i` through `16i+15` of `h_1` form the little-endian row `r_i`.
 
-- `q` has `B · L` elements, and `z^L + Σ_i q[bL + i] · z^i = z^{L − |S_b|} · ∏_{k ∈ S_b} (z − id(k))`.
-- With pair counting, `c` has `B · L` elements, and for each `k ∈ S_b`, `Σ_i c[bL + i] · id(k)^i` is the sum
-  of the amounts of all keys in `S_b` with the number `id(k)`. That is almost always `k` alone.
+*Register table.* Check the row limit and, for pairs, the amount limit.
+For each distinct key use all four equations. Row `r_i` selects columns
+`start(b_i)+j` for its set bits `j`, least significant first. The selected words of
+`S` XOR to zero. Bit 63 of each reconstructed word is zero and evaluation ignores
+that bit. For pairs the selected entries of `T` XOR to the sum of that key's amounts.
+Pack `floor(64/l)` entries per word, low first, with zero padding.
 
-*Fact table* with `s` and `t` as above for each join. The number of rows is at most the limit, each value
-is at most the largest value, and each group is in the list.
+Require independent rows and the free columns given by lowest-bit elimination.
+For free column `j` use zero in `T` and the low 63 bits of word `j` of draw zero
+in `S`. The public ChaCha20 key is
+`H("sparq-mpc/three-party-store/1" ‖ D ‖ holder ‖ J)`, with the same chunks as above.
+The functions `JoinKey::store_rows`, `store_key` and `encode_store` compute this
+relation without links. The encoder returns unpacked amounts.
+The file `crates/sparq-mpc/tests/data/three-party-store.txt` gives a worked
+example with both stores and two fact lookups.
 
-- For each join there is a map `β` that gives each key of the rows one of its candidates, and different
-  keys different bins. Let `x_b` be `id(k)` if `β(k) = b`, and 0 for the other bins. The column `low` has
-  `x_b^i` at `b(s−1) + i − 1` for `0 < i < s`, and `high` has `x_b^{s·i}` at `b(t−1) + i − 1` for `0 < i < t`.
+*Fact table.* Check the row count, values and groups against their limits.
+
+- For each join there is an injective map `β` from distinct keys to their chosen bins.
+  For `β(k) = b_i`, the two words of bin `b_i` contain `r_i`, low word first.
+  Every bin outside the image of `β` is empty and contains two zero words.
+  A chosen row that happens to hash to zero is already a failure event.
+  It is a dependent equation for a member and lies in the span for a nonmember.
 - *One join and at most 32 groups.* `v` has `G · B` elements. `v[gB + β(k)]` is the sum of the values of
   the rows with key `k` and group `g`, and all other elements are 0. If the plan opens which groups have
   rows, `G · B` more elements say with 1 or 0 whether there is such a row.
+  In every group the zero row of an empty bin forces both its value in `v`
+  and its row indicator to be zero.
 - *Otherwise* let the rows be `r_0, …, r_{m−1}`, where rows with equal keys and group may be merged, and
   `N` the largest row limit. There is an order `last` of the rows, and for each join an order of the
   rows in which equal keys are neighbours, with the different keys `k_0, k_1, …` in that order.
   - The first reordering starts with `β(k_0), β(k_1), …`.
   - The second gives place `i` to the first row of `k_i`, and a place that holds zero, which are those
-    from `min(B, N)` on, to every other row.
+    from `min(B, N)` on, to every other row. No place assigned to an empty bin
+    in the first reordering may appear in the second.
   - The third goes from the order of the join to `last`. It is left out for the first join of a query
     without groups, whose order is `last`.
   - `v` has the values in the order `last`, and 0 in all places without a row. With groups, `last` has
@@ -306,10 +452,22 @@ is at most the largest value, and each group is in the list.
     picks those `G` places. If the plan opens which groups have rows, a second list as long as `v`
     has 1 for each row and 0 elsewhere.
 
-The proof hashes every element of all three parts. That suits small tables. For large ones a shorter
-check needs a random challenge during the run, which is not designed yet.
+A proof against these commitments must cover every word of all three parts.
 
 ## Closest systems
+
+The binning step is related to private set intersection [2, 3]. Moving sums through
+joins is related to Secure Yannakakis [4].
+
+The binary store solves equations that each touch one short random window, as Dietzfelbinger and Walzer
+do [8]. Bienstock, Patel, Seo and Yeo build oblivious key-value stores from such systems for private set
+intersection [9]. Here nobody but its holder sees the store: the parties evaluate it on shares, which
+costs no message because both the store and the rows are shared bit by bit.
+
+The three-round zero test looks up a masked index in a one-time truth table, a technique of Ishai et
+al. [10]. Couteau shrinks an equality test step by step in a related way [11]. That the third party
+deals the correlated randomness follows SecureNN [12]. Here each party deals for a third of the rows, so
+the load is even.
 
 - **LINQ** [6] has the same trust model, three parties of which one may be corrupt, and evaluates
   join-aggregate queries at linear cost. An owner hashes and sorts its table before sharing it, and the
@@ -329,6 +487,8 @@ check needs a random challenge during the run, which is not designed yet.
 
 ## References
 
+The numbered references cover sharing, binning, reordering and related systems.
+
 1. Araki, Furukawa, Lindell, Nof, Ohara. High-Throughput Semi-Honest Secure Three-Party Computation
    with an Honest Majority. CCS 2016. <https://doi.org/10.1145/2976749.2978331>
 2. Chen, Laine, Rindal. Fast Private Set Intersection from Homomorphic Encryption. CCS 2017.
@@ -343,3 +503,13 @@ check needs a random challenge during the run, which is not designed yet.
    <https://arxiv.org/abs/2403.13492>
 7. Baum, Buxbaum, Mathai, Faisal, Kalavri, Varia, Liagouris. ORQ: Complex Analytics on Private Data with
    Strong Security Guarantees. SOSP 2025. <https://doi.org/10.1145/3731569.3764833>
+8. Dietzfelbinger, Walzer. Efficient Gauss Elimination for Near-Quadratic Matrices with One Short Random
+   Block per Row, with Applications. ESA 2019. <https://arxiv.org/abs/1907.04750>
+9. Bienstock, Patel, Seo, Yeo. Near-Optimal Oblivious Key-Value Stores for Efficient PSI, PSU and
+   Volume-Hiding Multi-Maps. USENIX Security 2023. <https://eprint.iacr.org/2023/903>
+10. Ishai, Kushilevitz, Meldgaard, Orlandi, Paskin-Cherniavsky. On the Power of Correlated Randomness in
+    Secure Computation. TCC 2013. <https://doi.org/10.1007/978-3-642-36594-2_34>
+11. Couteau. New Protocols for Secure Equality Test and Comparison. ACNS 2018.
+    <https://doi.org/10.1007/978-3-319-93387-0_16>
+12. Wagh, Gupta, Chandran. SecureNN: 3-Party Secure Computation for Neural Network Training. PoPETs 2019.
+    <https://doi.org/10.2478/popets-2019-0035>

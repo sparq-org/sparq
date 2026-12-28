@@ -6,24 +6,16 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
 
-use super::math::{add, invert, mul, sub, Stream, CHUNK, P};
+use super::math::{add, sub, Stream, CHUNK};
 use super::net::Link;
 use super::party::{random_seed, thirds};
-use super::plan::{words, Plan, Sizes, Weight, CHOICES};
+use super::plan::{words, Plan, Weight, CHOICES};
+use super::store::{self, encode_store, store_key, StoreKey};
 use crate::partial::MpcError;
 
 /// The hash of a join key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct JoinKey([u64; 4]);
-
-/// What a run uses for a key in place of its hash.
-#[derive(Clone, Copy)]
-struct Hashed {
-    /// Below `p` and not 0. The parties take keys with the same number as equal.
-    id: u64,
-    /// The bins it can go to.
-    candidates: [usize; CHOICES],
-}
 
 impl JoinKey {
     /// The key of an RDF term, written as in N-Triples.
@@ -34,22 +26,28 @@ impl JoinKey {
         JoinKey(words(&hash.finalize()))
     }
 
-    /// The run identifier is drawn after the holders have fixed their keys. So the numbers and the
-    /// bins of different keys are independent, whatever the keys are.
-    fn hashed(&self, run: &[u8; 32], join: usize, bins: usize) -> Hashed {
+    /// The four equations of this key, before adding its amount.
+    /// The run identifier must be drawn after all keys have been fixed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bins` is less than four. Use the join's bin count from the plan.
+    pub fn store_rows(&self, run: &[u8; 32], join: usize, bins: usize) -> StoreKey {
+        assert!(bins >= CHOICES);
         let mut hash = Sha512::new();
-        hash.update(b"sparq-mpc/three-party-run-key/1\0");
+        hash.update(b"sparq-mpc/three-party-run-key/2\0");
         hash.update(run);
         for word in [join as u64].iter().chain(&self.0) {
             hash.update(word.to_le_bytes());
         }
-        let digest = hash.finalize();
-        let wide = u128::from_le_bytes(digest[32..48].try_into().expect("16 bytes"));
-        // 0 fills up the polynomials.
-        let id = ((wide % u128::from(P)) as u64).max(1);
-        Hashed {
-            id,
-            candidates: candidates(&words(&digest), bins),
+        let h0 = hash.clone().chain_update([0]).finalize();
+        let h1 = hash.chain_update([1]).finalize();
+        StoreKey {
+            bins: candidates(&words(&h0), bins),
+            rows: std::array::from_fn(|i| {
+                u128::from_le_bytes(h1[16 * i..][..16].try_into().expect("16 bytes"))
+            }),
+            amount: 0,
         }
     }
 }
@@ -149,6 +147,7 @@ struct Reorder {
 
 enum Item {
     Column(Vec<u64>),
+    Xor(Vec<u64>),
     Reorder(Reorder),
 }
 
@@ -220,7 +219,7 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 ///
 /// Refuses rows that break the limits of the plan. It may also refuse rows that keep to them, with
 /// probability at most `2^-45` for each register table, and for each join of a fact table, see
-/// [`super::plan::placement_bound`]. Nothing is sent before all checks are done.
+/// [`super::store_bound`] and [`super::placement_bound`]. Nothing is sent before all checks are done.
 ///
 /// Returns the holder's commitments: one for each register table it has a part of, then one for the
 /// fact table if it has a part of that. The parties check them and put them in the record of the
@@ -285,9 +284,10 @@ fn share(
             parts: Default::default(),
         });
         for item in items {
+            let xor = matches!(item, Item::Xor(_));
             match item {
-                Item::Column(values) => {
-                    let parts = split_column(&values, &mut streams);
+                Item::Column(values) | Item::Xor(values) => {
+                    let parts = split_column(&values, &mut streams, xor);
                     commits
                         .par_iter_mut()
                         .zip(&parts)
@@ -332,17 +332,18 @@ fn share(
 }
 
 /// The three parts of a column. In range `o` of [`thirds`], parts `o` and `o + 1` come from seeds.
-fn split_column(values: &[u64], streams: &mut [Stream; 3]) -> [Vec<u64>; 3] {
+fn split_column(values: &[u64], streams: &mut [Stream; 3], xor: bool) -> [Vec<u64>; 3] {
     let mut parts = [0; 3].map(|_| vec![0; values.len()]);
     for (o, range) in thirds(values.len()).into_iter().enumerate() {
-        let first = streams[o].field(range.len());
-        let second = streams[(o + 1) % 3].field(range.len());
+        let draw = if xor { Stream::bits } else { Stream::field };
+        let first = draw(&mut streams[o], range.len());
+        let second = draw(&mut streams[(o + 1) % 3], range.len());
         parts[(o + 2) % 3][range.clone()]
             .par_iter_mut()
             .with_min_len(CHUNK)
             .zip(first.par_iter().zip(&second))
             .zip(&values[range.clone()])
-            .for_each(|((r, (&f, &s)), &v)| *r = sub(v, add(f, s)));
+            .for_each(|((r, (&f, &s)), &v)| *r = if xor { v ^ f ^ s } else { sub(v, add(f, s)) });
         parts[o][range.clone()].copy_from_slice(&first);
         parts[(o + 1) % 3][range].copy_from_slice(&second);
     }
@@ -411,9 +412,9 @@ fn prepare(
         if register.len() > spec.register_rows[holder] {
             return refuse(format!("too many rows for register table {join}"));
         }
-        if let Some(&(_, load)) = sizes.loads.iter().find(|&&(h, _)| h == holder) {
+        if let Some(&(_, step)) = sizes.steps.iter().find(|&&(h, _)| h == holder) {
             let mut items = vec![];
-            prepare_register(plan, join, register, spec.weight, load, &mut items)?;
+            prepare_register(plan, holder, join, register, step, &mut items)?;
             tables.push((join, items));
         }
     }
@@ -430,12 +431,14 @@ fn prepare(
 
 fn prepare_register(
     plan: &Plan,
+    holder: usize,
     join: usize,
     rows: &[RegisterRow],
-    weight: Weight,
-    load: usize,
+    step: usize,
     items: &mut Vec<Item>,
 ) -> Result<(), MpcError> {
+    let spec = &plan.query.joins[join];
+    let weight = spec.weight;
     let bins = plan.sizes[join].bins;
     let mut amounts: HashMap<JoinKey, u64> = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -451,94 +454,26 @@ fn prepare_register(
         *amounts.entry(row.key).or_default() += amount;
     }
     let amounts: Vec<(JoinKey, u64)> = amounts.into_iter().collect();
-    let keys: Vec<(Hashed, u64)> = amounts
-        .par_iter()
-        .map(|(key, a)| (key.hashed(&plan.run, join, bins), *a))
+    let keys: Vec<_> = amounts
+        .into_par_iter()
+        .map(|(k, amount)| {
+            let mut key = k.store_rows(&plan.run, join, bins);
+            key.amount = amount;
+            key
+        })
         .collect();
-    let mut filled = vec![0u32; bins];
-    let mut contents = vec![0u32; bins * load];
-    for (k, (key, _)) in keys.iter().enumerate() {
-        for &bin in &key.candidates {
-            let slot = filled[bin] as usize;
-            if slot == load {
-                return refuse("a bin is full, so the holder cannot take part in this run");
-            }
-            contents[bin * load + slot] = k as u32;
-            filled[bin] += 1;
-        }
-    }
-    let content = |bin: usize| {
-        contents[bin * load..][..filled[bin] as usize]
-            .iter()
-            .map(|&k| &keys[k as usize])
+    let bits = spec.bits(holder);
+    let stream = store_key(&plan.digest(), holder, join);
+    let Some((s, t)) = encode_store(bins, step, bits.is_some(), &keys, stream) else {
+        return refuse(
+            "dependent rows in a register store, so the holder cannot take part in this run",
+        );
     };
-    let mut roots = vec![0; bins * load];
-    roots
-        .par_chunks_mut(load)
-        .with_min_len(64)
-        .enumerate()
-        .for_each(|(bin, out)| {
-            let ids: Vec<u64> = content(bin).map(|(key, _)| key.id).collect();
-            // The roots that are missing are 0, which is no key.
-            let polynomial = with_roots(&ids);
-            out[load - ids.len()..].copy_from_slice(&polynomial[..ids.len()]);
-        });
-    items.push(Item::Column(roots));
-    if weight != Weight::Once {
-        let mut values = vec![0; bins * load];
-        values
-            .par_chunks_mut(load)
-            .with_min_len(64)
-            .enumerate()
-            .for_each(|(bin, out)| {
-                let points: Vec<(u64, u64)> = content(bin).map(|(key, a)| (key.id, *a)).collect();
-                interpolate(points, out);
-            });
-        items.push(Item::Column(values));
+    items.push(Item::Xor(s));
+    if let (Some(t), Some(bits)) = (t, bits) {
+        items.push(Item::Xor(store::pack(&t, bits)));
     }
     Ok(())
-}
-
-/// The coefficients of `∏ (z − root)`, lowest first.
-fn with_roots(roots: &[u64]) -> Vec<u64> {
-    let mut out = vec![1];
-    for &root in roots {
-        out.push(1);
-        for i in (0..out.len() - 1).rev() {
-            let shifted = if i > 0 { out[i - 1] } else { 0 };
-            out[i] = sub(shifted, mul(root, out[i]));
-        }
-    }
-    out
-}
-
-/// Writes the coefficients of the polynomial of the lowest degree through all points. Where points
-/// have the same first coordinate, it takes the sum of their second ones.
-fn interpolate(mut points: Vec<(u64, u64)>, out: &mut [u64]) {
-    points.sort_unstable();
-    points.dedup_by(|next, kept| {
-        let same = next.0 == kept.0;
-        if same {
-            kept.1 = add(kept.1, next.1);
-        }
-        same
-    });
-    let roots: Vec<u64> = points.iter().map(|&(x, _)| x).collect();
-    let all = with_roots(&roots);
-    for &(x, y) in &points {
-        // Divide by `z − x`. The quotient at `x` is the product of the other differences.
-        let mut quotient = vec![0; points.len()];
-        let mut carry = 0;
-        for i in (0..points.len()).rev() {
-            carry = add(all[i + 1], mul(carry, x));
-            quotient[i] = carry;
-        }
-        let at_x = quotient.iter().rev().fold(0, |sum, &c| add(mul(sum, x), c));
-        let scale = mul(y, invert(at_x));
-        for (o, &q) in out.iter_mut().zip(&quotient) {
-            *o = add(*o, mul(q, scale));
-        }
-    }
 }
 
 fn prepare_fact(plan: &Plan, rows: &[FactRow], items: &mut Vec<Item>) -> Result<(), MpcError> {
@@ -567,11 +502,11 @@ fn prepare_fact(plan: &Plan, rows: &[FactRow], items: &mut Vec<Item>) -> Result<
         let mut keys: Vec<JoinKey> = rows.iter().map(|r| r.keys[join]).collect();
         keys.sort_unstable();
         keys.dedup();
-        let hashed: Vec<Hashed> = keys
+        let hashed: Vec<StoreKey> = keys
             .par_iter()
-            .map(|key| key.hashed(&plan.run, join, sizes.bins))
+            .map(|key| key.store_rows(&plan.run, join, sizes.bins))
             .collect();
-        let candidates: Vec<_> = hashed.iter().map(|key| key.candidates).collect();
+        let candidates: Vec<_> = hashed.iter().map(|key| key.bins).collect();
         let Some(bins) = place_keys(&candidates, sizes.bins) else {
             return refuse(
                 "the keys do not fit in the bins, so the holder cannot take part in this run",
@@ -580,7 +515,17 @@ fn prepare_fact(plan: &Plan, rows: &[FactRow], items: &mut Vec<Item>) -> Result<
         let number: HashMap<JoinKey, usize> =
             keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
         let key_of_row: Vec<usize> = rows.iter().map(|r| number[&r.keys[join]]).collect();
-        share_powers(&hashed, &bins, sizes, items);
+        let mut words = vec![0; 2 * sizes.bins];
+        for (key, &bin) in hashed.iter().zip(&bins) {
+            let i = key
+                .bins
+                .iter()
+                .position(|&b| b == bin)
+                .expect("placed in a candidate");
+            words[2 * bin] = key.rows[i] as u64;
+            words[2 * bin + 1] = (key.rows[i] >> 64) as u64;
+        }
+        items.push(Item::Xor(words));
         placed.push((bins, key_of_row));
     }
 
@@ -606,35 +551,6 @@ struct Fact<'a> {
     keys: &'a [JoinKey],
     group: usize,
     value: u64,
-}
-
-fn share_powers(keys: &[Hashed], bins: &[usize], sizes: &Sizes, items: &mut Vec<Item>) {
-    let mut in_bin = vec![0; sizes.bins];
-    for (key, &bin) in keys.iter().zip(bins) {
-        in_bin[bin] = key.id;
-    }
-    let (small, large) = (sizes.columns - 1, sizes.rows - 1);
-    let mut low = vec![0; sizes.bins * small];
-    let mut high = vec![0; sizes.bins * large];
-    let fill = |out: &mut [u64], step: u64| {
-        let mut power = 1;
-        for o in out {
-            power = mul(power, step);
-            *o = power;
-        }
-    };
-    if small > 0 {
-        low.par_chunks_mut(small)
-            .zip(&in_bin)
-            .for_each(|(out, &x)| fill(out, x));
-    }
-    if large > 0 {
-        high.par_chunks_mut(large)
-            .zip(&in_bin)
-            .for_each(|(out, &x)| fill(out, super::math::pow(x, sizes.columns as u64)));
-    }
-    items.push(Item::Column(low));
-    items.push(Item::Column(high));
 }
 
 /// The values of the rows in their last order, and the reorderings that bring the weights there.
@@ -741,30 +657,5 @@ fn reorder_rows(
             from: plan.wide_rows(),
             take: markers,
         }));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_polynomial_goes_through_its_points() {
-        let at = |c: &[u64], x: u64| c.iter().rev().fold(0, |sum, &c| add(mul(sum, x), c));
-        // The parties cannot tell keys with the same number apart, so their amounts add up.
-        let points = [(7, 5), (P - 1, 1), (7, P - 2), (3, 0), (9, 4), (7, 1)];
-        for (count, amounts) in [
-            (0, vec![]),
-            (1, vec![(7, 5)]),
-            (2, vec![(7, 5), (P - 1, 1)]),
-            (6, vec![(7, 4), (P - 1, 1), (3, 0), (9, 4)]),
-        ] {
-            let mut out = [0; 8];
-            interpolate(points[..count].to_vec(), &mut out);
-            for &(x, amount) in &amounts {
-                assert_eq!(at(&out, x), amount, "{count} points, at {x}");
-            }
-            assert!(out[amounts.len()..].iter().all(|&c| c == 0));
-        }
     }
 }

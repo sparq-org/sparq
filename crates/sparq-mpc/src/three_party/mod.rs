@@ -4,10 +4,16 @@
 //! `SUM(weight · value)` over a fact table, where the weight of a row comes from joins with register
 //! tables. All tables may be split over any number of holders. The parties open the total or only
 //! whether it is above a threshold, for each group if there are groups. With the totals of several
-//! groups they also open which groups have a row that counts. Nothing else is opened.
+//! groups they also open which groups have a row that counts. Each fact row belongs to one holder.
+//! Duplicate copies at different holders count separately.
+//!
+//! Each key has four candidate bins. A register holder encodes all four rows in a binary store.
+//! A fact holder shares just the row for the chosen bin. Parties evaluate the store locally and
+//! test for zero in three rounds. [`store_bound`] describes the failure model.
 //!
 //! - [`sparql::SumQuery`] goes from a SPARQL query to a plan and the rows of a holder.
 //! - [`Plan`] is the public description of a run. Every program reads the same one.
+//! - [`encode_store`] builds the binary match and amount stores without a connection.
 //! - [`share_rows`] is all that a holder does.
 //! - [`Party::connect`] and [`run`] are what a computing party does.
 //! - [`run_in_process`] runs everything in threads of one process, for tests.
@@ -17,8 +23,9 @@
 //! # Security model
 //!
 //! Semi-honest: every program follows the protocol. One computing party may be corrupt, together
-//! with any number of holders, and learns nothing but the plan and the answer. Two corrupt parties
-//! learn everything. Holders are trusted to share well-formed rows. The links must be private and
+//! with any number of holders. The intended disclosure is the plan and answer. A stop is visible
+//! and timing can depend on private data. Two corrupt parties learn everything.
+//! Holders are trusted to share well-formed rows. The links must be private and
 //! authenticated, and [`Link`] does not provide that. There has been no external review.
 //!
 //! The protocol, its costs, and the probability that a holder has to give up are in
@@ -31,6 +38,8 @@ mod party;
 mod plan;
 mod query;
 pub mod sparql;
+mod store;
+mod tables;
 #[cfg(test)]
 mod tests;
 
@@ -41,10 +50,11 @@ pub use holder::{
 pub use net::{connect_holder, connect_party, Link, PartyLinks};
 pub use party::{Party, Traffic};
 pub use plan::{
-    load_bound, placement_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
+    placement_bound, store_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
     MAX_COLUMN_GROUPS,
 };
 pub use query::{run, Answer, Outcome, Phase};
+pub use store::{encode_store, store_key, StoreKey};
 
 use crate::partial::MpcError;
 

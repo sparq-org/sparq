@@ -1,8 +1,8 @@
 //! The public plan of a run: the query, the sizes, and the run identifier.
 //!
 //! Every program computes the same plan from the same text. The sizes that the plan adds are the
-//! number of bins, how many register keys a bin may get, and how the polynomials are evaluated.
-//! [`placement_bound`] and [`load_bound`] give the probability that a holder's keys do not fit.
+//! number of bins and the step of each binary store.
+//! [`placement_bound`] and [`store_bound`] give the probability that a holder's keys do not fit.
 
 use sha2::{Digest, Sha256};
 
@@ -22,8 +22,6 @@ const MAX_ROWS: usize = 1 << 28;
 const MAX_HOLDERS: usize = 1 << 10;
 const MAX_JOINS: usize = 8;
 const MAX_GROUPS: usize = 1 << 24;
-/// Most keys that a register holder may have to put in one bin.
-const MAX_LOAD: usize = 1 << 11;
 
 /// How often a fact row counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +74,35 @@ pub struct Query {
 pub struct Sizes {
     /// Bins of one fact holder.
     pub bins: usize,
-    /// The holders with a part of the register, and the most keys in one bin for each.
-    pub loads: Vec<(usize, usize)>,
-    /// A polynomial is cut in this many rows of `columns` coefficients.
-    pub rows: usize,
-    /// See `rows`.
-    pub columns: usize,
+    /// Each register holder and the step of its store.
+    pub steps: Vec<(usize, usize)>,
+}
+
+impl Join {
+    pub(crate) fn bits(&self, holder: usize) -> Option<usize> {
+        match self.weight {
+            Weight::Once => None,
+            Weight::Pairs { max_amount } => {
+                let max = self.register_rows[holder] as u64 * max_amount;
+                Some((64 - max.leading_zeros() as usize).max(1))
+            }
+        }
+    }
+}
+
+impl Query {
+    // Zero means the weights have to reach individual rows.
+    fn columns(&self) -> usize {
+        if self.joins.len() > 1 || self.groups > MAX_COLUMN_GROUPS {
+            0
+        } else {
+            self.groups * self.sums()
+        }
+    }
+
+    fn sums(&self) -> usize {
+        1 + usize::from(self.groups > 1 && self.output == Output::Total)
+    }
 }
 
 /// A query with everything the programs have to agree on.
@@ -146,7 +167,7 @@ impl Plan {
         let sizes = query
             .joins
             .iter()
-            .map(|join| join_sizes(join, rows))
+            .map(|join| join_sizes(join, rows, fact_holders.len(), query.columns()))
             .collect();
         Ok(Plan {
             query,
@@ -179,7 +200,19 @@ impl Plan {
 
     /// Whether the weights have to reach the single rows of a holder, and not only its keys.
     pub(crate) fn needs_rows(&self) -> bool {
-        self.query.joins.len() > 1 || self.query.groups > MAX_COLUMN_GROUPS
+        self.query.columns() == 0
+    }
+
+    /// Whether the sums are computed together with the zero tests. If not, the parties first compute
+    /// the weight of each bin, which takes one more round.
+    pub(crate) fn sums_with_tests(&self) -> bool {
+        cost(
+            &self.sizes[0],
+            &self.query.joins[0],
+            self.fact_holders.len(),
+            self.query.columns(),
+        )
+        .1
     }
 
     /// Whether the rows are put in groups by a hidden reordering.
@@ -189,12 +222,12 @@ impl Plan {
 
     /// Whether the run also opens which groups have a row that counts.
     pub(crate) fn shows_groups(&self) -> bool {
-        self.query.groups > 1 && self.query.output == Output::Total
+        self.query.sums() == 2
     }
 
     /// The sums for each group: of the values, and maybe of a 1 for each row.
     pub(crate) fn sums(&self) -> usize {
-        1 + usize::from(self.shows_groups())
+        self.query.sums()
     }
 
     /// Rows of one holder once the weights are on them: with groups, one more row for each.
@@ -208,14 +241,14 @@ impl Plan {
     }
 
     /// Identifies the plan and the run: a SHA-256 hash of a tag, [`Plan::to_text`], and one line for
-    /// each join with its bins, rows and columns, and the holders and loads of its register table.
+    /// each join with its bins and the holders and steps of its register table.
     /// Programs compare it before they start.
     pub fn digest(&self) -> [u64; 4] {
-        let mut text = format!("sparq-mpc/three-party-plan/1\0{}", self.to_text());
+        let mut text = format!("sparq-mpc/three-party-plan/2\0{}", self.to_text());
         for sizes in &self.sizes {
-            text += &format!("sizes {} {} {}", sizes.bins, sizes.rows, sizes.columns);
-            for (holder, load) in &sizes.loads {
-                text += &format!(" {holder}:{load}");
+            text += &format!("sizes {}", sizes.bins);
+            for (holder, step) in &sizes.steps {
+                text += &format!(" {holder}:{step}");
             }
             text += "\n";
         }
@@ -345,41 +378,93 @@ fn largest_total(query: &Query) -> Option<u128> {
     Some(most)
 }
 
-/// The sizes with the least traffic, unless a bin gets so many register keys that its polynomials
-/// take long to compute.
-fn join_sizes(join: &Join, fact_rows: usize) -> Sizes {
-    let mut bins = bins_for(fact_rows);
-    let most_rows = *join.register_rows.iter().max().expect("there are holders");
-    // The first test is on the average load, and fast.
-    while CHOICES * most_rows > MAX_LOAD * bins || load_for(most_rows, bins) > MAX_LOAD {
-        bins *= 2;
-    }
-    let loads: Vec<(usize, usize)> = join
-        .register_rows
-        .iter()
-        .enumerate()
-        .filter(|(_, &rows)| rows > 0)
-        .map(|(holder, &rows)| (holder, load_for(rows, bins)))
-        .collect();
-    let most = loads
-        .iter()
-        .map(|&(_, load)| load)
-        .max()
-        .expect("a register has a holder");
-    // Elements for each bin: the powers go to two parties, and each row of each polynomial of each
-    // register holder is one message of each party.
-    let kinds = if join.weight == Weight::Once { 1 } else { 2 };
-    let cost = |rows: usize| {
-        let powers = (most + 1).div_ceil(rows) - 1 + rows - 1;
-        let steps = if rows > 1 { rows + 1 } else { 1 };
-        2 * powers + 3 * kinds * loads.len() * steps
+/// How many words, sent by all parties and holders together, are worth one round less.
+///
+/// The value lies between that of a fast local network and that of a slow long-distance one.
+pub(super) const ROUND: usize = 1 << 17;
+
+/// Whole words for the shares of the bits of an amount, from l+1 bits down to two.
+pub(crate) fn share_words(bits: usize) -> usize {
+    (bits * (bits + 3) / 2).div_ceil(64)
+}
+
+/// The product tree splits a list as evenly as possible into groups of at most four.
+pub(crate) fn factors(count: usize) -> impl Iterator<Item = usize> {
+    let groups = count.div_ceil(4);
+    (0..groups).map(move |i| (i + 1) * count / groups - i * count / groups)
+}
+
+/// Words sent by all holders and parties that vary with the bins or the choice of
+/// when to sum. The second result says whether to sum during the tests.
+pub(super) fn cost(sizes: &Sizes, join: &Join, facts: usize, columns: usize) -> (usize, bool) {
+    let n = sizes.bins * facts;
+    let packed = |per: usize| {
+        (0..3)
+            .map(|i| {
+                let rows = (i + 1) * n / 3 - i * n / 3;
+                2 * rows.div_ceil(per)
+            })
+            .sum::<usize>()
     };
-    let rows = (1..=most.div_ceil(2)).min_by_key(|&r| cost(r)).unwrap_or(1);
-    Sizes {
-        bins,
-        rows,
-        columns: (most + 1).div_ceil(rows),
-        loads,
+    // Two copies of the fact rows and values. With reorderings only
+    // the first two stages of the first map depend on the bin count.
+    let mut words = n * (4 + if columns == 0 { 4 } else { 2 * columns });
+    let mut with = 0;
+    for &(holder, step) in &sizes.steps {
+        let len = super::store::length(sizes.bins, step);
+        words += 2 * len;
+        if let Some(bits) = join.bits(holder) {
+            let per = 64 / bits;
+            words += 2 * len.div_ceil(per);
+            // Bit shares, rho product, kappa times mu, two masked field
+            // summands, packed XOR summands and masked top bits.
+            words += n * (share_words(bits) + 4) + packed(per) + packed(64);
+            with += n * 3 * columns;
+        }
+    }
+    let mut count = sizes.steps.len();
+    if join.weight == Weight::Once {
+        while count > 1 {
+            for k in factors(count) {
+                if k > 1 {
+                    words += n * ((1 << k) - 1 + 2 * k);
+                }
+            }
+            count = count.div_ceil(4);
+        }
+        with = n * columns;
+    }
+    // Seven table words, kappa, two summands, counts and hidden bits.
+    words += count * (10 * n + packed(10) + packed(64));
+    let without = 3 * n + ROUND;
+    let together = columns != 0 && with <= without;
+    (words + if together { with } else { without }, together)
+}
+
+fn join_sizes(join: &Join, fact_rows: usize, facts: usize, columns: usize) -> Sizes {
+    let mut bins = bins_for(fact_rows);
+    let mut best = None;
+    let mut least = usize::MAX;
+    loop {
+        let steps: Option<Vec<_>> = join
+            .register_rows
+            .iter()
+            .enumerate()
+            .filter(|&(_, &keys)| keys != 0)
+            .map(|(holder, &keys)| Some((holder, step_for(keys, bins, facts)?)))
+            .collect();
+        if let Some(steps) = steps {
+            let sizes = Sizes { bins, steps };
+            let words = cost(&sizes, join, facts, columns).0;
+            if words >= least {
+                return best.expect("the previous size fit");
+            }
+            best = Some(sizes);
+            least = words;
+        } else if let Some(best) = best {
+            return best;
+        }
+        bins += bins.div_ceil(4);
     }
 }
 
@@ -391,9 +476,21 @@ pub(crate) fn bins_for(keys: usize) -> usize {
     first(keys.max(CHOICES), |bins| placement_bound(keys, bins))
 }
 
-/// How many of up to `keys` register keys one of `bins` bins has room for.
-pub(crate) fn load_for(keys: usize, bins: usize) -> usize {
-    first(1, |load| load_bound(keys, bins, load))
+fn step_for(keys: usize, bins: usize, facts: usize) -> Option<usize> {
+    let fits = |q| store_bound(keys, bins, q, facts) <= -f64::from(FAILURE_BITS);
+    let (mut low, mut high) = (0, 64 * 16);
+    if !fits(high) {
+        return None;
+    }
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Some(high)
 }
 
 /// The first number from `start` on for which a falling bound is low enough.
@@ -462,27 +559,67 @@ pub fn placement_bound(keys: usize, bins: usize) -> f64 {
     total / std::f64::consts::LN_2
 }
 
-/// An upper bound, as a power of two, on the probability that one of `bins` bins gets more than
-/// `load` of `keys` keys, when every key goes to four different random bins.
-pub fn load_bound(keys: usize, bins: usize, load: usize) -> f64 {
-    if load >= keys {
-        return f64::NEG_INFINITY;
-    }
-    if bins <= CHOICES {
+/// Log base two of a bound on dependent register rows or a placed row of a
+/// nonmember in their span. Assume uniform distinct candidates and independent
+/// random rows. Placement uses only the candidates.
+///
+/// Cut a nonempty zero sum at every gap in its windows. The sides share no
+/// columns, so each connected part sums to zero. For a dependence involving
+/// one extra fact row, keep the part containing it. Thus it suffices to count
+/// connected sets. For extreme bins i and j, put n = j−i+1 and c = step/16.
+/// Every column from start(i) through start(j)+127 is covered, more than
+/// v = 128+c(n−1)−4 columns after rounding. Each has an independent uniform
+/// bit. Given N register equations in the interval, at most 2^N subsets
+/// each have probability at most 2^−v. This also holds with a fixed extra row.
+///
+/// For 0 < θ ≤ ln 2, min(1,2^(N−v)) ≤ exp(θ(N−v)). Sampling four different
+/// bins per key gives E exp(θN) ≤ exp(λn(exp(θ)−1)), λ = 4 keys / bins.
+/// Write g = cθ−λ(exp(θ)−1) > 0. Sum over at most B = bins starts and
+/// n ≥ 1 to get B exp(−θ(124−c))/(exp(g)−1). The extra row can be in any
+/// of the n bins for each of F fact holders. The sum with factor Fn gives
+/// F B exp(−θ(124−c)) exp(g)/(exp(g)−1)^2. Minimise their sum over θ.
+pub fn store_bound(keys: usize, bins: usize, step: usize, fact_holders: usize) -> f64 {
+    window_bound(keys, bins, step, fact_holders, 128)
+}
+
+fn window_bound(keys: usize, bins: usize, step: usize, facts: usize, window: usize) -> f64 {
+    use std::f64::consts::LN_2;
+    let lambda = 4.0 * keys as f64 / bins as f64;
+    let c = step as f64 / 16.0;
+    if bins < CHOICES || c <= lambda {
         return f64::INFINITY;
     }
-    let n = keys as f64;
-    let p = CHOICES as f64 / bins as f64;
-    let mut tail = f64::NEG_INFINITY;
-    for k in load + 1..=keys {
-        let term = ln_choose(n, k as f64) + k as f64 * p.ln() + (n - k as f64) * (-p).ln_1p();
-        tail = ln_add(tail, term);
-        // The terms fall by more than half from here on.
-        if term < tail - 50.0 && k as f64 > 2.0 * n * p + 1.0 {
-            break;
+    let width = window as f64 - 4.0;
+    let f = facts as f64;
+    // With d = 1-exp(-g), the logarithm is
+    // ln B - θ width + λ(exp(θ)-1) - ln d + ln(1 + F/d).
+    // It is convex (a log sum of exponentials of convex functions).
+    let mut low = 0.0;
+    let mut high = LN_2;
+    let mut best = f64::INFINITY;
+    let mut theta = high;
+    for _ in 0..48 {
+        let rise = lambda * theta.exp_m1();
+        let g = c * theta - rise;
+        let d = -(-g).exp_m1();
+        if g <= 0.0 {
+            high = theta;
+        } else {
+            let log = (bins as f64).ln() - width * theta + rise - d.ln() + (f / d).ln_1p();
+            best = best.min(log);
+            let slope = lambda + rise;
+            let derivative = slope - width - (c - slope) * (1.0 + f / (f + d)) / g.exp_m1();
+            if derivative > 0.0 {
+                high = theta;
+            } else if theta == LN_2 {
+                break;
+            } else {
+                low = theta;
+            }
         }
+        theta = (low + high) * 0.5;
     }
-    (tail + (bins as f64).ln()) / std::f64::consts::LN_2
+    best / LN_2
 }
 
 fn ln_add(x: f64, y: f64) -> f64 {
@@ -621,9 +758,14 @@ mod tests {
             let bound = placement_bound(keys, bins);
             assert!(bound <= -45.0, "{keys} keys in {bins} bins: 2^{bound}");
             for register in [1, 10, 1000, 100_000] {
-                let load = load_for(register, bins);
-                assert!(load_bound(register, bins, load) <= -45.0);
-                assert!(load == 1 || load_bound(register, bins, load - 1) > -45.0);
+                for facts in [1, 31] {
+                    if let Some(step) = step_for(register, bins, facts) {
+                        assert!(store_bound(register, bins, step, facts) <= -45.0);
+                        assert!(step == 1 || store_bound(register, bins, step - 1, facts) > -45.0);
+                    } else {
+                        assert!(store_bound(register, bins, 1024, facts) > -45.0);
+                    }
+                }
             }
         }
     }
@@ -635,17 +777,14 @@ mod tests {
                 register_rows: vec![register, 0, 1],
                 weight: Weight::Once,
             };
-            join_sizes(&join, fact)
+            join_sizes(&join, fact, 1, 1)
         };
         let (same, large) = (sizes(5000, 5000), sizes(10, 1 << 20));
         assert_eq!(same.bins, bins_for(5000));
         assert!(large.bins > bins_for(10));
-        assert!(large.loads[0].1 <= MAX_LOAD);
-        assert_eq!(large.loads[0].1, load_for(1 << 20, large.bins));
-        assert!(load_for(1 << 20, large.bins / 2) > MAX_LOAD);
-        // Here only the average load fits in the first number of bins.
-        let limit = MAX_LOAD * bins_for(10) / CHOICES;
-        assert_eq!(sizes(10, limit).bins, 2 * bins_for(10));
+        assert!(large.steps[0].1 <= 1024);
+        assert_eq!(Some(large.steps[0].1), step_for(1 << 20, large.bins, 1));
+        assert!(step_for(1 << 20, bins_for(10), 1).is_none());
     }
 
     #[test]
@@ -663,23 +802,55 @@ mod tests {
         // Few bins, so that failures are frequent enough to count.
         let mut stream = Stream::for_test(3);
         let random = |stream: &mut Stream| stream.bits(CHOICES).try_into().expect("as many words");
-        for (keys, bins, load) in [(8, 9, 7), (16, 17, 8), (32, 36, 9)] {
-            let (mut unplaced, mut overfull) = (0, 0);
-            let runs = 20_000;
+        let runs = 20_000;
+        for (keys, bins) in [(8, 9), (16, 17), (32, 36)] {
+            let mut unplaced = 0;
             for _ in 0..runs {
-                let candidates: Vec<[usize; CHOICES]> = (0..keys)
+                let candidates: Vec<_> = (0..keys)
                     .map(|_| super::super::holder::candidates(&random(&mut stream), bins))
                     .collect();
-                let mut loads = vec![0; bins];
-                candidates.iter().flatten().for_each(|&b| loads[b] += 1);
-                overfull += u32::from(loads.iter().any(|&l| l > load));
                 unplaced +=
                     u32::from(super::super::holder::place_keys(&candidates, bins).is_none());
             }
-            let rate = |count: u32| (f64::from(count) / f64::from(runs)).log2();
-            assert!(rate(overfull) <= load_bound(keys, bins, load) + 0.2);
-            assert!(rate(unplaced) <= placement_bound(keys, bins) + 0.2);
-            assert!(overfull > 0, "nothing was tested");
+            assert!(
+                (f64::from(unplaced) / f64::from(runs)).log2() <= placement_bound(keys, bins) + 0.2
+            );
+        }
+
+        // Tiny windows make dependencies frequent. Put an independent
+        // fact row in every bin and reduce it against the register alone.
+        for (keys, bins, step, window) in [(1, 8, 48, 10), (2, 12, 32, 12)] {
+            let bound = window_bound(keys, bins, step, 1, window);
+            assert!(bound < 0.0);
+            let mut fails = 0;
+            for _ in 0..runs {
+                let mut basis = [0u128; 128];
+                let mut dependent = |bin, word: u64, insert| {
+                    let mut row = u128::from(word & ((1 << window) - 1))
+                        << super::super::store::start(bin, step);
+                    while row != 0 {
+                        let i = row.trailing_zeros() as usize;
+                        if basis[i] == 0 {
+                            if insert {
+                                basis[i] = row;
+                            }
+                            return false;
+                        }
+                        row ^= basis[i];
+                    }
+                    true
+                };
+                let mut words = stream.bits(4 * keys + bins).into_iter();
+                let failure = (0..keys).any(|_| {
+                    super::super::holder::candidates(&random(&mut stream), bins)
+                        .into_iter()
+                        .any(|bin| dependent(bin, words.next().unwrap(), true))
+                }) || (0..bins)
+                    .any(|bin| dependent(bin, words.next().unwrap(), false));
+                fails += u32::from(failure);
+            }
+            assert!(fails > 0);
+            assert!((f64::from(fails) / f64::from(runs)).log2() <= bound);
         }
     }
 
@@ -688,6 +859,8 @@ mod tests {
         let mut query = query();
         query.joins[0].register_rows = vec![MAX_ROWS, 0, 0];
         let start = std::time::Instant::now();
+        Plan::new(query.clone(), [0; 32]).unwrap();
+        query.fact_rows[0] = MAX_ROWS;
         Plan::new(query, [0; 32]).unwrap();
         // It takes well below a second, and hours if a long sum is computed for each size.
         assert!(start.elapsed() < std::time::Duration::from_secs(60));
