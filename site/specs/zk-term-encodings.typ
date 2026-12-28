@@ -498,7 +498,7 @@ Field constructions of methods outside the specification set have no row.
   [`EXACTSP1`],[`0x4558414354535031`],[`P`],[EXACT-51],[Empty leaf for snapshot padding of exact version 1],
   [`EXACTSN2`],[`0x4558414354534e32`],[`P`],[EXACT-51],[Internal node of a status snapshot of exact version 1],
   [`EXACTSH1`],[`0x4558414354534831`],[`P`],[EXACT-51],[Status snapshot header digest of exact version 1],
-  [`EXACTSH3`],[`0x4558414354534833`],[`pi` capacity word],[EXACT-27],[Status snapshot digest of exact version 2],
+  [`EXACTSH3`],[`0x4558414354534833`],[`pi`, capacity word `label·2⁸+mask`],[EXACT-27],[Status snapshot digest of exact version 2],
   [`EXACTDS1`],[`0x4558414354445331`],[`P`],[COL-32, EXACT-28, PQX-25],[Dataset digest for the commitment],
   [`EXACTX02`],[`0x4558414354583032`],[`SHA-256`],[COL-47, EXACT-40, PQX-26],[Request and result context],
   [`EXACTAU1`],[`0x4558414354415531`],[`P`],[EXACT-51, PQX-26],[Issuer authorization row digest of exact version 1],

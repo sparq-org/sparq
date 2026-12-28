@@ -128,7 +128,7 @@ SELECT ?name ?initial { ?p ex:name ?name ; ex:born ?d
 ```
 
 with the row `"Alice"`, `"A"`. The birth date stays hidden behind a range key, as in Example 1. The verifier evaluates
-`STRSTARTS` and `SUBSTR` on the shown name, and one aggregated range proof covers all range keys.
+`STRSTARTS` and `SUBSTR` on the shown name.
 
 *Table 1. Proofs in one exchange*
 
@@ -329,6 +329,7 @@ N denotes the request's `maxResultSize`.
   [4],[Received length of MP and length of its canonical encoding, in bytes],[`maxPresentationBytes`],[Parse, `Prove`],
   [5],[SELECT rows or CONSTRUCT triples],[N],[Build Answer],
   [6],[Positions W of the aggregated range proof in compact matches],[2^15],[Prove Ranges, Verify Ranges],
+  [7],[Work of the visible expressions of a query in compact matches (@sec-zkrdf-visible)],[2^16],[`Supports`],
 )
 
 #rid("ZKRDF-11") Each component in Table 6 MUST test the limit and MUST fail when the quantity exceeds
@@ -348,8 +349,13 @@ of solutions at every point of an evaluation, whatever the join order.
 )
 
 #rid("ZKRDF-43") V MAY stop Evaluate View with `RESOURCE_LIMIT_ERROR` when the evaluation size exceeds
-100,000. For compact matches an implementation MAY also stop `Supports` or Evaluate View with this error at limits of its own on the
-work, the length of terms and the range of numbers in visible expressions. V MUST complete Evaluate View in every other case.
+100,000. For a query of compact matches with visible expressions of work w, V MAY also stop with this error in these cases.
+- The evaluation size exceeds `floor(2^27/(w*max(L,128)))`, or the integer square root of this bound if the condition of a
+  `LeftJoin` contains a visible expression. L is the greatest UTF-8 length of the term form, or of `_:` and the label, of a term
+  that a filled triple has at the position of a variable that a visible expression reads, in a triple pattern whose IRIs, literals and repeated variables the triple agrees with.
+- An integer operand or result of arithmetic or of a function, or the result of a cast to `xsd:integer`, leaves −2^63…2^63−1, or the
+  digits of a decimal operand or result, read as one integer without the point, leave −2^127…2^127−1.
+V MUST complete Evaluate View in every other case.
 
 #rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000.
 
@@ -390,7 +396,7 @@ which Compute Intervals succeeds.
 Table 8 applies to the SPARQL algebra expression of the query after two simplifications. A join
 with the empty pattern becomes its other operand. A join of two basic graph patterns becomes
 one basic graph pattern. P is this expression without its outermost `Slice`, `Distinct`, `Project`
-and `Group`, and c is an IRI or a literal. In the matches methods a `HAVING` without grouping or aggregates is thus a `Filter`, and `(c AS ?v)` in the SELECT clause an `Extend`. With `GROUP BY (?s AS ?z)` the grouping variable is ?s, and a query that projects ?z is refused. A grouping key `(c AS ?z)` or `(c)` adds an `Extend` of ?z or a new variable
+and `Group`, and c is an IRI or a literal. In the matches methods a `HAVING` without grouping or aggregates is thus a `Filter`, and `(c AS ?v)` in the SELECT clause an `Extend`. With `GROUP BY (?s AS ?z)` the grouping variable is ?s, and a query that projects ?z is refused. A grouping key `(e AS ?z)` or `(e)` with an expression e other than a variable adds an `Extend` of ?z or a new variable
 to P. `VALUES` may contain `UNDEF`.
 
 A supported query also meets three conditions. Its pattern contains at least one triple pattern.
@@ -487,9 +493,8 @@ it.
 == Visible expressions <sec-zkrdf-visible>
 
 This section applies to compact matches. An #dfn[answer variable] is a projected variable of a SELECT query or a variable in
-the template of a CONSTRUCT query. A variable is #dfn[readable] at a pattern that certainly binds it if it is an answer
-variable, or if the rules of @sec-zkrdf-forms still give a certain binding when every BGP binds nothing. In the second case its
-value follows from `VALUES`, from constants or from other readable variables.
+the template of a CONSTRUCT query. A variable v is #dfn[readable] at a pattern P if P certainly binds v and either v is an answer
+variable or P still certainly binds v when every BGP is taken to bind nothing.
 
 *Admit* takes an expression, the pattern to which it applies and a set R of the requirements in Table 8a. It returns the variables
 that the expression reads, each with a set of requirements.
@@ -510,7 +515,7 @@ that the expression reads, each with a set of requirements.
   [X],[No literal of datatype `xsd:float` or `xsd:double`],
   [A],[The term form has only ASCII characters.],
   [L],[No literal that contains U+000D],
-  [S],[Every term meets it. The conditions S∉R of Table 8b exclude results whose spelling differs between engines.],
+  [S],[Every term meets it.],
 )
 ]
 
@@ -534,7 +539,7 @@ of R that an argument inherits.
   [`STRBEFORE`, `STRAFTER`, `SUBSTR`],[First: V, R∩{U,A,L}; others: V],[],
   [`UCASE`, `LCASE`],[V, A, R∩{U,L}],[],
   [`LANGMATCHES(LANG(e),l)`],[e: S],[l is a nonempty `xsd:string` literal.],
-  [`REGEX(e,p)`],[e: V, and L if p contains the character `.`],[p is an `xsd:string` literal that matches `pattern`.],
+  [`REGEX(e,p)`],[e: V, and L if p contains the character `.`],[p is an `xsd:string` literal whose lexical form the grammar below derives from `pattern`.],
   [`REPLACE(e,p,l)`],[e: V, R∩{U,A,L}],[p and l are `xsd:string` literals. p is a nonempty sequence of `char`. l contains neither `$` nor `\` and meets R∩{A,L}.],
   [`YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES`],[V],[],
   [`SECONDS`],[V],[S∉R],
@@ -542,7 +547,7 @@ of R that an argument inherits.
   [Casts `xsd:date`, `xsd:dateTime`],[V],[S∉R],
   [Cast `xsd:decimal`],[V, X],[S∉R],
   [Cast `xsd:float`],[V, X],[S∉R, X∉R],
-  [Cast `xsd:double`],[V],[S∉R, X∉R],
+  [Cast `xsd:double`],[V, X],[S∉R, X∉R],
 )
 ]
 
@@ -565,20 +570,31 @@ span    ::= plain "-" plain
   R={S} or with R={}. If only the second succeeds, the `Extend` is #dfn[numeric].
 - A query with a visible expression has no `HAVING` clause, and each `VERSION` that it declares is `"1.2"` or `"1.2-basic"`.
 
+A query IRI, or a query literal, whose IRI or lexical form has n bytes has the #dfn[size] `1+floor(n/128)`. A variable has the greatest
+size of its values from `Values` cells, taking a term form of n bytes as above and `UNDEF` as 1, and from `Extend` expressions, or 1 if
+there is none. `IF` has the greater size of its branches. `STR`, `LANG`, `DATATYPE`, `UCASE`, `LCASE`, `STRBEFORE`, `STRAFTER` and
+`SUBSTR` have the size of their first argument, `CONCAT` 1 plus the sum of the sizes of its arguments, `ENCODE_FOR_URI(e)` three times
+the size of e, and `REPLACE(e,p,l)` the size of e times the larger of 1 and the byte length of l. Every other expression has size 1. The
+#dfn[work] of a query is the sum of the sizes of its visible expressions and all their subexpressions, except the literals p and l of
+`REGEX`, `REPLACE` and `LANGMATCHES`, plus for each `REGEX(e,p)` the size of e times the byte length of p.
+
 Compute Intervals and range keys take only range comparisons. In the other sections a compared variable of compact matches is the
 variable of a range comparison.
 
 Evaluate View step 1 evaluates each visible expression where it occurs, by Definition 2 of #cite("ZKSPARQL-ANSWERS") and with the
-extension of #mreq("VCQ-ANS-7") that compares `xsd:dateTimeStamp` as `xsd:dateTime`. A placeholder is a blank node there. The comparisons
-E1 and E2 raise errors.
+extension of #mreq("VCQ-ANS-7") that compares `xsd:dateTimeStamp` as `xsd:dateTime`. A placeholder is a blank node there. Language tags
+of query constants are lowercased first. A cast to `xsd:boolean` or `xsd:integer` returns the canonical lexical form #cite("XMLSCHEMA11-2")
+of its value, after leading and trailing white space is removed from an `xsd:string` argument. The comparisons E1 and E2 raise errors.
 
-- *E1.* `=`, `!=`, `IN` or `NOT IN` compares two literals of different groups. The groups are the numeric datatypes, `xsd:string`, `xsd:boolean`, and
-  the times `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`. `rdf:langString` belongs to no group.
+- *E1.* `=`, `!=`, `IN` or `NOT IN` compares two literals that belong to two different groups. The groups are the numeric datatypes that
+  #mreq("VCQ-ANS-7") recognizes, `xsd:string`, `xsd:boolean`, and the times `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`. A literal
+  of `rdf:langString` belongs to no group, so E1 never applies to it.
 - *E2.* A comparison operator, `IN` or `NOT IN` compares two values of `xsd:dateTime` or two of `xsd:date`, one with and one without a time
-  zone, whose instants differ by at most 14 hours when the second is read in time zone `Z`. The instant of an `xsd:date` is its start.
+  zone, whose instants differ by at most 14 hours when the one without is read in time zone `Z`. The instant of an `xsd:date` is its start,
+  and an `xsd:dateTimeStamp` counts as `xsd:dateTime`.
 
 A filter keeps a solution when the effective boolean value #cite("SPARQL12-QUERY") of each of its visible expressions is true, and an error counts
-as false. After this evaluation V removes each solution that meets one of these conditions in an active scope.
+as false. The effective boolean value of an `rdf:langString` literal is an error. After this evaluation V removes each solution that meets one of these conditions in an active scope.
 
 - *F1.* A variable that a visible expression reads is bound to a placeholder, or its term violates a requirement that Admit returned for it.
 - *F2.* The expression of an `Extend` raises an error, or a numeric `Extend` has a value other than a canonical `xsd:integer` in −2^63…2^63−1.
@@ -607,7 +623,8 @@ Four cases exclude a solution of Q from every proof.
 - *R2.* The solution depends on an `OPTIONAL` part without a match, leaves a projected or grouping
   variable unbound, needs two credentials of one issuer, needs more than four credentials, or needs more pair comparisons than row 3 of Table 6 allows.
 - *R3.* The active scopes of the solution contain no triple pattern, as in a `UNION` arm that consists of `VALUES`.
-- *R4.* For compact matches, a visible expression of the solution meets E1 or E2, or the solution meets F1, F2 or F3 (@sec-zkrdf-visible).
+- *R4.* For compact matches, Definition 2 of #cite("ZKSPARQL-ANSWERS") keeps the solution but Evaluate View removes it, because E1 or E2 makes a visible expression an
+  error, because a term that a visible expression reads violates a requirement of Admit (F1), or because of F2 or F3 (@sec-zkrdf-visible).
 
 Under #mreq("VCQ-ANS-6") two credentials of one issuer and more than four credentials are credential exclusions, assigned
 to Create 6 and Create 12. The other cases are evaluation exclusions with the scope “query cases”. R3 depends on the query
@@ -749,7 +766,8 @@ leading zeros. A point or scalar x is the string `hex(ser(x))` in lowercase hexa
 #rid("ZKRDF-12") P MUST encode MP as `json(v)` for an object v with the members of Table 11. For every method except ASK
 v1, P MUST left-pad each integer in `request_digest` and `input_commitment` with spaces to three
 characters. V MUST accept any JSON text with the same members in any order and with any white
-space, and MUST refuse unknown, missing or repeated members. `proofValue` carries MP
+space, and MUST refuse unknown, missing or repeated members. V MUST accept the hexadecimal digits of points and scalars in either
+case, except in compact matches, where it MUST refuse uppercase digits. `proofValue` carries MP
 (#mreq("VCQ-DOC-8")).
 
 *Table 11. Members of a method proof, in order*
@@ -1027,25 +1045,23 @@ digits per side and returns the transcript, lower side first.
 
 == Aggregated range proof <sec-zkrdf-aggregate>
 
-Compact matches replaces Init, Finish and Verify Range Proof by one #dfn[aggregated range proof] for all k range keys, after
-#cite("BULLETPROOFS") §4.3. The key at position j, from 0 to k−1, has an interval, the factor `u_j` and the hidden integer `M_j` of Table 14.
+Compact matches replaces Init, Finish and Verify Range Proof by one #dfn[aggregated range proof] for all m range keys, after
+#cite("BULLETPROOFS") §4.3. The key at position j, from 0 to m−1, has an interval, the factor `u_j` and the hidden integer `M_j` of Table 14.
 The proof shows that `M_j−X_j` is a sum of some of the key's weights, for the span `(X_j,d_j)` of its interval. The notation `⟨·,·⟩` is the
 dot product of two vectors.
 
-#rid("ZKRDF-45") For compact matches P MUST produce the aggregated range proof by Prove Ranges, and V MUST check it by Verify Ranges.
-
 *Compute Span* takes an interval `(K,lo,hi)`.
 
-+ Set `a=max(lo,least)` and `b=min(hi,greatest)` with the values of K in Table 14a. Fail if `a>b`.
-+ Let X and Y be the ends of Table 14 for `(K,a,b)`, except that `Y=2*n(b)` if K is integer and b lies outside 0…2^32−1. Return the
++ Set `lo′=max(lo,least)` and `hi′=min(hi,greatest)` with the values of K in Table 14a. Fail if `lo′>hi′`.
++ Let X and Y be the ends of Table 14 for `(K,lo′,hi′)`, except that `Y=2*n(hi′)` if K is integer and hi′ lies outside 0…2^32−1. Return the
   #dfn[span] `(X,Y−X)`.
 
 Key j has `w_j` #dfn[positions], the number of binary digits of `d_j`, or 1 if `d_j=0`. Its #dfn[weights] are `2^0,…,2^(w_j−2)` and then
-`d_j−2^(w_j−1)+1`, so a key with `d_j=0` has one position of weight 0. The keys occupy `W=w_0+…+w_(k−1)` positions in order: weight t of
-key j, counted from 0, is at position `o_j+t` with `o_j=w_0+…+w_(j−1)`. The vectors have length p, the least power of two that is at least W, or 0 if k=0.
-Positions W to p−1 are #dfn[padding]. Let `q=log2(p)`.
+`d_j−2^(w_j−1)+1`, so a key with `d_j=0` has one position of weight 0. The keys occupy `W=w_0+…+w_(m−1)` positions in order: weight t of
+key j, counted from 0, is at position `o_j+t` with `o_j=w_0+…+w_(j−1)`. The vectors have length p, the least power of two that is at least W, or 0 if m=0.
+Positions W to p−1 are #dfn[padding]. Let `κ=log2(p)`.
 
-*Table 14a. Constants of the aggregated range proof.* Every comparable literal of a kind has a value from least to greatest.
+*Table 14a. Constants of the aggregated range proof.* Every comparable literal of a kind has a value from least to greatest. These bounds are fixed and need not be attained.
 
 #compact[
 #table(columns: (1fr,2.4fr),
@@ -1053,7 +1069,7 @@ Positions W to p−1 are #dfn[padding]. Let `q=log2(p)`.
   [Values of kind integer],[least −2^63, greatest 2^63−1],
   [Values of kind date],[least −719162, greatest 2932896],
   [Values of kind dateTime],[least `−62135647200*4096`, greatest `253402351199*4096+4095`],
-  [Tag `gdst`],[`SPARQ_ZKRDF_MATCHES_COMPACT_V1_BULLETPROOFS_`#dbr`BLS12381G1_XMD:SHA-256_SSWU_RO_`],
+  [Tag `gdst`, 75 bytes],[`SPARQ_ZKRDF_MATCHES_COMPACT_V1_BULLETPROOFS_`#dbr`BLS12381G1_XMD:SHA-256_SSWU_RO_`],
   [Vector generators, i from 0 to p−1],[`Gv[i]=hash_to_curve_g1("G" ‖ I2OSP(i,4), gdst)`, `Hv[i]=hash_to_curve_g1("H" ‖ I2OSP(i,4), gdst)`],
   [Generator U],[`hash_to_curve_g1("U", gdst)`],
   [Kind byte],[0x01 for integer, 0x02 for date, 0x03 for dateTime],
@@ -1066,49 +1082,49 @@ Positions W to p−1 are #dfn[padding]. Let `q=log2(p)`.
 #compact[
 #table(columns: (auto,1fr),
   table.header([Member],[Value]),
-  [`ranges`],[Array of pairs `[key,opening]` for j from 0 to k−1. The key has the form of `ranges` in Table 11. The opening has the point `commitment`, `V_j`, and the scalar `response`, `h_j`.],
+  [`ranges`],[Array of pairs `[key,opening]` for j from 0 to m−1. The key has the form of `ranges` in Table 11. The opening has the point `commitment`, `V_j`, and the scalar `response`, `h_j`.],
   [`a`, `s`, `t1`, `t2`],[Points `A`, `S`, `T1`, `T2`],
   [`tau`, `mu`, `t`],[Scalars],
-  [`rounds`],[Array of q objects with the points `l` and `r`, which are `L_i` and `R_i` for i from 1 to q],
+  [`rounds`],[Array of κ objects with the points `l` and `r`, which are `L_i` and `R_i` for i from 1 to κ],
   [`ends`],[Array of the two scalars a and b],
 )
 ]
 
 *Compute Range Challenges* takes `public` of Compute Challenge step 1, the transcripts t_1…t_n of the signature proofs in view order, the
-kinds and spans of all range keys, the members of `range_proof` and one point `N_j` per key.
+kinds and spans of all range keys, the members of `range_proof` and one point `Ω_j` per key.
 
-+ Set `T=public ‖ frame(t_1) ‖ … ‖ frame(t_n) ‖ frame(gdst) ‖ ser(BP1) ‖ ser(H) ‖ ser(U) ‖ I2OSP(k,8) ‖ I2OSP(p,8)`.
-+ For each key in order append its kind byte and `ser(X_j) ‖ ser(d_j) ‖ ser(V_j) ‖ ser(N_j)`, with `X_j` and `d_j` as scalars.
-+ If k=0, return `c=ch("C_")`.
++ Set `T=public ‖ frame(t_1) ‖ … ‖ frame(t_n) ‖ frame(gdst) ‖ ser(BP1) ‖ ser(H) ‖ ser(U) ‖ I2OSP(m,8) ‖ I2OSP(p,8)`.
++ For each key in order append its kind byte and `ser(X_j) ‖ ser(d_j) ‖ ser(V_j) ‖ ser(Ω_j)`, with `X_j` and `d_j` as scalars.
++ If m=0, return `c=ch("C_")`.
 + Append `ser(A) ‖ ser(S)`. Set `y=ch("Y_")` and `z=ch("Z_")`.
 + Append `ser(T1) ‖ ser(T2)`. Set `x=ch("X_")`.
 + Append `ser(tau) ‖ ser(mu) ‖ ser(t)`. Set `g=ch("W_")`.
-+ For i from 1 to q append `ser(L_i) ‖ ser(R_i)` and set `v_i=ch("U_")`.
++ For i from 1 to κ append `ser(L_i) ‖ ser(R_i)` and set `v_i=ch("U_")`.
 + Append `ser(a) ‖ ser(b)`. Set `c=ch("C_")` and `β=ch("WEIGHT_")`.
 
-`λ[o_j+t]` is `z^(2+j)` times weight t of key j, and λ is 0 at padding positions. `s[i]` is the
-product of the `v_j`, for j from 1 to q, at which the binary digit of i at 2^(q−j) is 1, and 1 if there is none. π is the product of
+`λ[o_j+t]` is `z^(2+j)` times weight t of key j, and λ is 0 at padding positions. `f[i]` is the
+product of the `v_j`, for j from 1 to κ, at which the binary digit of i at 2^(κ−j) is 1, and 1 if there is none. π is the product of
 all `v_j`.
 
 *Verify Ranges* takes the range keys with their intervals, `range_proof`, the inputs t_1…t_n and `public`, the proof challenge c and, for each
-key, the response `z_j` of its label.
+key, the response `ρ_j` of its label.
 
-+ If k=0, require `range_proof` to be absent. Otherwise compute the span of each key, apply Table 6 row 6, and require q rounds and
++ If m=0, require `range_proof` to be absent. Otherwise compute the span of each key, apply Table 6 row 6, and require κ rounds and
   non-identity points in all members.
-+ Set `N_j=BP1*(u_j*z_j)+H*h_j−V_j*c`. Run Compute Range Challenges and require its result c to equal the proof challenge. Return if k=0.
-+ Set `δ=(z−z^2)*Σ_i y^i−Σ_j z^(2+j)*(X_j+z*d_j)`, with i from 0 to p−1 and j from 0 to k−1.
++ Set `Ω_j=BP1*(u_j*ρ_j)+H*h_j−V_j*c`. Run Compute Range Challenges and require its result c to equal the proof challenge. Return if m=0.
++ Set `δ=(z−z^2)*Σ_i y^i−Σ_j z^(2+j)*(X_j+z*d_j)`, with i from 0 to p−1 and j from 0 to m−1.
 + Compute the points and require `D2+D1*β` to be the identity.
   ```
   D1 = BP1*(t-δ) + H*tau - T1*x - T2*x^2 - Σ_j V_j*z^(2+j)
   D2 = A + S*x - H*mu + U*(g*(t-a*b)) + Σ_i (L_i*v_i + R_i*v_i^-1)
-       - Σ_i Gv[i]*(z + a*s[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*s[p-1-i]/π))
+       - Σ_i Gv[i]*(z + a*f[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*f[p-1-i]/π))
   ```
 
-*Prove Ranges* takes the hidden integers and, for each key, the mask `t_j` of its label. It computes the spans, applies Table 6 row 6 and
+*Prove Ranges* takes the hidden integers and, for each key, the mask `θ_j` of its label. It computes the spans, applies Table 6 row 6 and
 requires `X_j≤M_j≤X_j+d_j`. Every scalar and vector entry that it draws is random (#rref("ZKRDF-14")). It evaluates each challenge when
 Compute Range Challenges defines it.
 
-+ Draw `γ_j` and `η_j`. Set `V_j=BP1*M_j+H*γ_j` and `N_j=BP1*(u_j*t_j)+H*η_j`. If k=0, compute c and return.
++ Draw `γ_j` and `η_j`. Set `V_j=BP1*M_j+H*γ_j` and `Ω_j=BP1*(u_j*θ_j)+H*η_j`. If m=0, compute c and return.
 + For each key let `e=M_j−X_j`, and let ℓ be 1 if `e≥2^(w_j−1)` and 0 otherwise. Set `aL[o_j+w_j−1]=ℓ`, and `aL[o_j+t]` for t below
   `w_j−1` to the binary digit at 2^t of `e−ℓ*(d_j−2^(w_j−1)+1)`. Set aL to 0 at padding positions and `aR[i]=aL[i]−1`. Draw α, σ, τ1,
   τ2 and the entries of sL and sR below W, and set their other entries to 0.
@@ -1127,7 +1143,7 @@ Compute Range Challenges defines it.
   mu  = α + σ*x
   tau = τ2*x^2 + τ1*x + Σ_j z^(2+j)*γ_j
   ```
-+ Let G be Gv and let `J[i]=Hv[i]*y^−i`. For i from 1 to q split l, r, G and J into a lower half with index 1 and an upper half with
++ Let G be Gv and let `J[i]=Hv[i]*y^−i`. For i from 1 to κ split l, r, G and J into a lower half with index 1 and an upper half with
   index 2, and compute
   ```
   L_i = Σ G2*l1 + Σ J1*r2 + U*(g*⟨l1,r2⟩)
@@ -1236,7 +1252,7 @@ use no `EncodeResult`.
 + Compute the key table and b. Require `signatureMode=hidden`, empty `revealedRecords`, the result kind of Table 2 and
   `Commit` on C to equal `statement.inputCommitment`.
 + Apply Table 6 row 2 and the tests of `Order` to C.
-+ Let `keys` be the distinct range keys of C in any order, which becomes the order of `ranges`. Run Answer View on C's masked views and `keys`. Require Convert Result of its
++ Let `keys` be the distinct range keys of C in any order, which becomes the order of `ranges`, or for compact matches of `range_proof.ranges`. Run Answer View on C's masked views and `keys`. Require Convert Result of its
   output to equal `statement.result`.
 + Draw one mask per label, shared by all views. Run Init Signature Proof for each view in order and Init Range Proof for each
   range key in order, or for compact matches Prove Ranges.
@@ -1261,7 +1277,7 @@ use no `EncodeResult`.
   - Exactly one filled row has predicate `cred:issuer`. Its object is the record's issuer IRI, and its subject
     equals the subject of that type row.
   - Every filled row with predicate `rdf:type` has a visible object, and no row has predicate `vcq:verifiedIssuer`.
-+ Require distinct range keys, each with an interval at its variable and scope and a label
++ Require distinct range keys, which in compact matches are those of `range_proof`, each with an interval at its variable and scope and a label
   at a hidden position. Except for compact matches, require each side to have the interval's width.
 + Run Answer View on `v.view` and the range keys. Require its output to equal `v.result` and Convert Result of it to equal
   `statement.result`.
@@ -1272,7 +1288,7 @@ use no `EncodeResult`.
 
 Steps may run in any order. V SHOULD complete the length and structure checks before pairings.
 
-*Parse* requires Table 6 rows 1, 2 and 4, #rref("ZKRDF-12"), and the types of Tables 11 and 12. It requires valid absolute
+*Parse* requires Table 6 rows 1, 2 and 4, #rref("ZKRDF-12"), and the types of Tables 11, 12 and 14b. It requires valid absolute
 IRIs, labels and literals, scalars below r, points in G1, one signature proof per view, and scope 0 for ASK methods.
 
 = Security considerations <sec-zkrdf-security>
@@ -1311,7 +1327,7 @@ adversary, which may own key records, obtains credentials from honest keys and a
 `ε1+n·ε2+εDL+qH²/r+qH·2^67/r`. Here `r>2^254`, so `2^67/r<2^−187`. Except with this probability, the extracted witness satisfies S1–S4 for the stated result kind and is genuine. #mreq("VCQ-STM-1") is unmet for all methods against quantum adversaries (Table 15).
 
 If Answer View succeeds on a C returned by `Order` and Table 6 and #rref("ZKRDF-44") are met, `Prove` returns a proof that every V
-accepts, unless a value tested in its step 5 is zero.
+accepts, unless a value tested in its step 5, or a challenge of Compute Range Challenges, is zero.
 
 == Binding, freshness and possession <sec-zkrdf-binding>
 
@@ -1340,7 +1356,8 @@ request was made. Another party may have supplied them. Under #mprem("STORE") th
 
 == Resource exhaustion <sec-zkrdf-limits>
 
-Table 6 bounds parsing, pair comparisons and the number of point operations, and #rref("ZKRDF-43") bounds evaluation. Verifier services bound query size and
+Table 6 bounds parsing, pair comparisons and the number of point operations, and #rref("ZKRDF-43") bounds evaluation. A `REGEX` matcher that backtracks can exceed these bounds, whereas one that simulates an automaton
+takes time proportional to the lengths of pattern and text. Verifier services bound query size and
 connection time separately.
 
 == Keys and versions <sec-zkrdf-keys>
@@ -1361,7 +1378,7 @@ This section is non-normative.
 - For each range key, that the hidden term has the kind and lies in the interval. An interval with one value reveals that
   value. For kind integer in the matches methods the datatype stays hidden.
 - One pair of points (a,b) per view with `b=a*SK`, fresh in each proof.
-- In compact matches, that a signed position holds the value of an `Extend` with which it joins.
+- In compact matches, that a shown term that joins with the variable of an `Extend` equals the value of the expression on shown terms.
 
 A CONSTRUCT query makes every named variable of its pattern visible. A verifier that needs only a comparison uses a query blank node
 or an ASK or SELECT query.
@@ -1417,7 +1434,7 @@ The date has value 7306 and message 27670116110564334731. The literal `"2026-12-
 has `s=1798113600`, value 7365073306440 and message 46116867549347185481.
 
 The interval `(integer,18,65)` has the span `(2^64+38,95)`, 7 positions and the weights 1, 2, 4, 8, 16, 32 and 32. The aggregated range
-proof has these constants. The last row is the proof challenge for k=0 when `public` consists of 32 zero bytes and no signature transcript
+proof has these constants. The last row is the proof challenge for m=0 when `public` consists of 32 zero bytes and no signature transcript
 precedes `frame(gdst)`.
 
 #compact(size: 8pt)[
@@ -1485,7 +1502,6 @@ The letters are those of @sec-zkrdf-conformance. “Issuer” and “Holder serv
   [#rref("ZKRDF-42")],[Uniform refusal],[Holder service],
   [#rref("ZKRDF-43")],[Evaluation limit],[V],
   [#rref("ZKRDF-44")],[Evaluation size of a proof],[P],
-  [#rref("ZKRDF-45")],[Aggregated range proof],[P, V],
   [ZKRDF-18, ZKRDF-22, ZKRDF-26, ZKRDF-27, ZKRDF-34, ZKRDF-39],[Retired],[],
 )
 ]

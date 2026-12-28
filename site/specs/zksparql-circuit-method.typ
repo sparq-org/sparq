@@ -514,9 +514,7 @@ language strings occupy disjoint value spaces.
   identity and scope.
 - For ASK, apply `LIMIT` and `OFFSET` to the number of solutions. The answer
   is true if and only if at least one solution remains.
-- Compute with the choices of #plan("PLAN-25"). Integer and decimal arithmetic is exact.
-  A quotient with more than 18 fractional digits, also that of `AVG`, is rounded to 18,
-  half away from zero.
+- Compute with the choices of #plan("PLAN-25"), including the quotient of `AVG`.
 - `SUM` and `AVG` start at the integer zero and add the values of a group one at a time in
   the cell order of the rows of its input node, compared in the order of the schema.
   `DISTINCT` keeps the first of equal terms. #plan("PLAN-19") defines aggregates with

@@ -10,7 +10,5 @@ The prototype consists of the crates `sparq-zk-exact` and `sparq-merkle-suite` a
 `algebra-bn254-v12`). Each supports `schnorr-poseidon2-columns-v3` in hidden mode with listed keys or a
 pinned list.
 
-- Version 1 of the prototype accepts queries with `VERSION "1.1"`, which
-  #link("../zksparql-answers/#req-vcq-req-4")[VCQ-REQ-4] refuses.
 - The prototype names the securing mechanism `urn:sparq:vcq:issuance:columns:v1`. The
   specification uses the term `Columns`.

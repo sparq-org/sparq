@@ -42,7 +42,7 @@
 
 #sotd()
 
-This document specifies the draft plan format version 18.
+This document specifies draft plan format versions 6, 7 and 18 (#rref("PLAN-44")).
 #cite("ZKSPARQL-IMPL") records the implementation status.
 
 = Scope and conformance <sec-plan-scope>
@@ -281,7 +281,7 @@ Other patterns are in #dfn[extended mode]. Rules for base mode also hold in oute
   [Path], [@sec-plan-paths],
   [Group], [@sec-plan-group. Refuse with κ.],
   [Values], [Values of at most r rows, with parameters by row, then Substitute with κ.],
-  [Slice], [The input, an index for the offset, one for any length, then Slice.],
+  [Slice], [The input, an index for the offset, one for any length, then Slice. Refuse an offset or a length above 2³² − 1, also in Ordered.],
 )
 
 For ASK, omit the outermost Project if its input is a Path or a BGP with a blank node as
@@ -487,7 +487,7 @@ To #dfn[prepare] e at n:
 
 #rid("PLAN-31") A filter of n by e MUST lower as follows.
 
-+ Without κ and EXISTS, materialise the leaf form of e and append Filter with its variable and Project to the schema of n.
++ Without κ and without EXISTS, if e has a leaf form, materialise it and append Filter with its variable and Project to the schema of n.
 + Otherwise prepare e to e′. If this adds columns, append Filter if e′ is a variable, or if κ is absent and e elementary, otherwise XFilter, then Project to the schema of n.
 + If no column was added, append Filter in base mode for an elementary e and otherwise XFilter.
 
@@ -504,9 +504,9 @@ Refuse an exact tree that still reads a variable of κ.
 #rid("PLAN-33") BIND of e to v at n MUST number v before it lowers e and refuse a v in the schema of n or κ. The first applicable case holds.
 
 + Without κ and with N(e), bind v to Check(e).
-+ Without κ and EXISTS, compute and bind e if it is a function call, IF, COALESCE, arithmetic or signed.
-+ With κ, refuse an e that is a sign, `+`, `-`, `*` or `/` with variables. For an IF, COALESCE or arithmetic e without variables use its specialisation as a Term. Prepare any other e unless it is a variable.
-  If the lowered form is a Term, append Extend with κ. Otherwise append BindBoolean with κ and the XFilter predicate of #rref("PLAN-31") without Membership, folded if e had an exact tree. The schema is that of n before preparation, and v.
++ Without κ and without EXISTS, compute and bind e if it is a function call, IF, COALESCE, arithmetic or signed.
++ Otherwise: with κ, refuse an e that is a sign, `+`, `-`, `*` or `/` with variables. For an IF, COALESCE or arithmetic e without variables use its specialisation as a Term. Prepare any other e unless it is a variable.
+  If the lowered form is a Term, append Extend with any κ. Otherwise append BindBoolean with any κ and the XFilter predicate of #rref("PLAN-31") without Membership, folded if e had an exact tree. The schema is that of n before preparation, and v.
 
 = Capacities <sec-plan-capacities>
 
@@ -674,7 +674,7 @@ differs from its default, else 6. The capability word is the sum of the bits of 
   [2], [Folded list that is not empty], [128], [Evaluated aggregate],
   [4], [Lexical Compute binding or Group], [256], [Ordered],
   [8], [UCASE or LCASE], [512], [Concat],
-  [16], [Compute binding of a Call with a code 70–87, or lexical total], [1024], [PathReach with origins],
+  [16], [Compute binding whose operation has a code 70–87, or lexical total], [1024], [PathReach with origins],
   [32], [Lexical Group], [2048], [Scan count],
   [], [], [4096], [SUM or AVG],
 )

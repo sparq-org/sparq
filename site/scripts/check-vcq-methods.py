@@ -309,18 +309,21 @@ def unmet(src):
     """The requirements that the document declares unmet or does not claim, each with the adversary.
 
     The two forms are "X, Y and Z are unmet for ... against quantum adversaries" and "makes no claim
-    under X, Y or Z". A further case before "and for every configuration" is one for all adversaries.
+    under X, Y or Z" (or "make no claim"). A further case before "and for every configuration" is
+    one for all adversaries. A document with neither form states "The method meets X, Y and Z" for
+    exactly VCQ-STM-1, VCQ-STM-2 and VCQ-STM-4.
     """
     ref = r'#mreq\("(VCQ-STM-\d)"\)'
     listed = rf"((?:{ref}(?:, | and | or )?)+)"
     text = re.sub(r"\s+", " ", src.text)
-    found = {(q, "all") for m in re.finditer(rf"makes no claim under {listed}", text)
+    found = {(q, "all") for m in re.finditer(rf"makes? no claim under {listed}", text)
              for q in re.findall(ref, m.group(1))}
     for m in re.finditer(rf"{listed} (?:is|are) unmet for ([^.]*?) against quantum adversaries", text):
         found |= {(q, "quantum") for q in re.findall(ref, m.group(1))}
         if " and for every" in m.group(3):
             found |= {(q, "all") for q in re.findall(ref, m.group(1))}
-    if not found and not re.search(rf"[Tt]he method meets {listed}", text):
+    met = [set(re.findall(ref, m.group(1))) for m in re.finditer(rf"[Tt]he method meets {listed}", text)]
+    if not found and {"VCQ-STM-1", "VCQ-STM-2", "VCQ-STM-4"} not in met:
         raise ReadError(f"{src.path.name}: no sentence states the unmet requirements")
     return found
 

@@ -721,7 +721,7 @@ For `NUMERIC4` keys, require all-zero words at every all-zero row.
 position up to the page-0 capacity, including padding.
 Require each nonzero code to precede position
 `n` and represent a valid proleptic Gregorian `YYYYMMDD` with year 1–9999.
-Recompute the #rref("COL-12") digest. Exact version 2 applies #exact("EXACT-50") instead.
+Recompute the #rref("COL-12") digest. Exact version 2 replaces the second sentence by #exact("EXACT-50").
 
 #rid("COL-28") O combining rows across credentials MUST hash signed rows
 before adding `j+1` to every blank-node identity in credential slot `j`
@@ -788,7 +788,7 @@ Projection and verify the signature.
   [`ed25519-columns-link-v3`],[Strict Ed25519 (#enc("ENC-13")) with #enc("ENC-12") keys],[32/64],
   [`mldsa44-columns-link-v3`],[Pure ML-DSA-44, `ML-DSA.Verify` with an empty context string #cite("FIPS204")],[1312/2420])
 
-The linkable method (`urn:sparq:vcq:method:exact-g16-linkable:compact:v2`, #rref("COL-44")) supports these two suites with listed keys in revealed mode and no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")).
+The linkable methods of #rref("COL-44"), `urn:sparq:vcq:method:exact-g16-linkable:compact:v3` and `urn:sparq:vcq:method:exact-g16-linkable:compact:v2`, support these two suites with listed keys in revealed mode and no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")).
 
 #rid("COL-43") The typed key selects the suite. I/V/O MUST use its
 identifier as `suite` in #rref("COL-15") and below.
@@ -844,7 +844,7 @@ for §3.8 as its second argument.
 
 This section is non-normative.
 
-The linkable method (@sec-col-link) makes no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4").
+The linkable methods (@sec-col-link) make no claim under #mreq("VCQ-STM-1"), #mreq("VCQ-STM-2") or #mreq("VCQ-STM-4").
 
 All Schnorr premises and inferences are assumed (#mreq("VCQ-MTH-6")).
 #cite("ZKSPARQL-SECURITY"), section “Columnar credentials”, defines CA2–CA7 and

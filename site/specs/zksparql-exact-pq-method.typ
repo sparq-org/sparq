@@ -120,7 +120,7 @@ Issuer and wallet exchange these parts, registry states and paths through a loca
 + Split `SHA("REGKEY01"‖frame(suite)‖frame(rawKey))` into the #dfn[key halves] `(k_hi,k_lo)`. The #dfn[key word] is `P(REGKEYW1,k_hi,k_lo)`.
 + Compute m by #col("COL-16") with `REGMSG01` as first argument and `k_hi,k_lo` in place of `A_x,A_y`. `REGMSG01` also replaces `EXACTMS5` wherever EXACT or #col("COL-32") names the message label.
 
-#rid("PQX-4") I MUST sign the 64 bytes `SHA(suite)‖word(m)` with ML-DSA-44 (`ML-DSA.Sign`, hedged or deterministic, empty context string) and give all parts of the registry credential to H alone. I MUST draw a new salt if m is zero.
+#rid("PQX-4") I MUST sign the 64 bytes `SHA(suite)‖word(m)` with ML-DSA-44 (`ML-DSA.Sign`, hedged or deterministic, empty context string) and give all parts of the registry credential to H alone. I MUST draw a new salt if m is zero or equals a leaf of the registry.
 
 == Registry <sec-pqx-registry>
 
@@ -216,7 +216,7 @@ Both parties MUST resolve 1–16 rows in stored order and check for each the can
 #table(columns: (30%,1fr),
   table.header([Input],[Limit]),
   [QR],[131,072 bytes overall. Canonicalization of QR accepts 524,288 bytes each way and 320 quads. #exact("EXACT-4") otherwise applies.],
-  [Constraint system (#rref("PQX-15"))],[128 MiB in the encoding of #exact("EXACT-18") that its matrices would have],
+  [Constraint system (#rref("PQX-15"))],[The artifact of #exact("EXACT-18") for these matrices with ℓ=1 is at most 128 MiB: `479+queryBytes+160v+64·2^k≤2²⁷`, with queryBytes from the header of the shape and 2^k the least power of two not below n+2.],
   [Proof (#rref("PQX-22"))],[327,680 bytes],
   [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`) and a 32-byte commitment.],
 )
@@ -297,7 +297,7 @@ matrix = le64(rows) ‖ le64(columns) ‖ list(ptr) ‖ list(col) ‖ list(val)
 
 == Parameters and verification key <sec-pqx-params>
 
-#rid("PQX-17") Both parties MUST derive the key digest from the parameters of Table 4, and refuse the shape if no permitted M exists. Any change to #rref("PQX-15"), #rref("PQX-16"), #rref("PQX-30") or Table 4 requires a new `label`.
+#rid("PQX-17") Both parties MUST derive the key digest from the parameters of Table 4, and refuse the shape if no permitted M exists. Any change to #rref("PQX-16"), #rref("PQX-18")–#rref("PQX-22"), #rref("PQX-30") or the other rows of Table 4 requires a new `label`. A change of the matrices of #rref("PQX-15") alone changes the circuit hash and keeps the `label`.
 
 *Table 4. Parameters of this revision*
 
@@ -316,7 +316,7 @@ SHA("sparq-whir/key" ‖ 0x00 ‖ label ‖ circuit hash ‖ params ‖ le64(M) 
     ‖ le64(byte length of cfg) ‖ cfg ‖ le64(N) ‖ le64(Hmax))
 ```
 
-The #dfn[protocol identifier] is SHA3-512 of the CBOR array of `label` as a text string, the key digest as an array of 32 integers and cfg (`DomainSeparator::protocol` of #cite("PROVEKIT-WHIR")).
+The #dfn[protocol identifier] is SHA3-512 of a CBOR array of three items in preferred serialization (#cite("RFC8949") §4.1): `label` as a text string, the key digest as an array of 32 unsigned integers, and cfg itself as the third data item (`DomainSeparator::protocol` of #cite("PROVEKIT-WHIR")).
 
 == Transcript <sec-pqx-transcript>
 
@@ -499,7 +499,7 @@ No published proof covers the whole method. The method makes no claim under #mre
   [Commitment, holder key],[None],[P behaves as a random function. Finding b or s then costs a Grover search #cite("GROVER") of about 2¹²⁷ evaluations.],
   [Interactive argument],[Mutual correlated agreement of Reed–Solomon codes up to the Johnson bound #cite("MCA-JOHNSON")],[The error terms that #cite("PROVEKIT-WHIR") takes from #cite("RS-GAPS"), at most 2⁻¹²⁸ per step, and round-by-round knowledge soundness of WHIR with this sumcheck and these batched forms],
   [Fiat–Shamir, Merkle trees],[Soundness from state-restoration soundness in the ROM #cite("IOP") and from round-by-round soundness in the QROM #cite("QROM-ARGS")],[These premises for the composition, SHA-256 and BLAKE3 as random oracles, extraction in the QROM.],
-  [Zero knowledge],[None],[The masks of #rref("PQX-19") and the hiding mode of #cite("PROVEKIT-WHIR") hide the opened values, in the ROM and in the QROM. Unopened leaves need the condition on the salts in #cite("ZKSPARQL-SECURITY").],
+  [Zero knowledge],[None],[The masks of #rref("PQX-19") and the hiding mode of #cite("PROVEKIT-WHIR") hide the opened values, in the ROM and in the QROM. Hiding of unopened Merkle leaves is assumed, except for the commitment to Z when a salt lies outside the uniform prefix of its polynomial (#cite("ZKSPARQL-SECURITY"), “Zero knowledge”).],
 )
 
 = Privacy considerations <sec-pqx-privacy>
@@ -635,6 +635,7 @@ The initial draft dates from 24 December 2026.
   ("ZK-TERM-ENCODINGS", [The sparq project. `zk-term-encodings`.]),
   ("RFC2119", [IETF. RFC 2119. BCP 14.]),
   ("RFC8174", [IETF. RFC 8174. BCP 14.]),
+  ("RFC8949", [IETF. RFC 8949, Concise Binary Object Representation (CBOR). 2020.]),
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
