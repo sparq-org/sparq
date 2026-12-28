@@ -755,7 +755,8 @@ discovery; neither is itself a conformance-tested HTTP layer.
 - **Other access modes are inert.** ACP leaves the set of modes open, and `Mode` is the four
   above. A policy or authorization that names any other mode IRI grants and denies nothing
   through it, and keeps its meaning for the four. An application that defines its own mode
-  must decide it itself.
+  must decide it itself, and name it outside the `acl:` and `acp:` namespaces: an `.acr` that
+  uses a term of those which the view does not evaluate is rejected as a whole.
 - **ACP** (`.acr`) — policies / matchers with the `allOf` / `anyOf` / `noneOf`
   combinators and normative **deny-overrides**. sq-3jtd.6: matchers may now
   also constrain on `acp:issuer` (the caller-asserted OIDC issuer), the third principal

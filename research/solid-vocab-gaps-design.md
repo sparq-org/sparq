@@ -297,7 +297,9 @@ generalization with a public-API cost and no current user.
 ### Outcome — not refactored; the fail-closed behaviour is pinned (issue #5580)
 
 A mode IRI outside the four is inert: it grants nothing, denies nothing, and leaves the
-policy's effect on the four as it was. `crates/sparq-solid/tests/custom_access_modes.rs` pins
+policy's effect on the four as it was. In an `.acr` this holds for modes outside the `acl:` and
+`acp:` namespaces; one inside them is a term the view does not evaluate, and the document is
+rejected. `crates/sparq-solid/tests/custom_access_modes.rs` pins
 this for ACP allow, deny and `noneOf` policies and for WAC, with modes of other vocabularies,
 near-miss spellings of the four, and a mode declared as `rdfs:subClassOf` each of the four.
 
