@@ -1,0 +1,46 @@
+{
+  "format": "sparq-crdt-fixtures/1",
+  "specification": "site/specs/sparql-crdt.typ",
+  "classes": {
+    "replica": [
+      "replica/add-round-trip.json",
+      "replica/observed-removal.json",
+      "replica/concurrent-add-and-remove.json",
+      "replica/concurrent-adds-of-one-quad.json",
+      "replica/duplicate-delivery.json",
+      "replica/every-order-of-a-small-history.json",
+      "replica/graphs-are-separate.json",
+      "replica/term-equality.json",
+      "replica/snapshot-join.json",
+      "replica/causal-gaps.json",
+      "replica/removal-before-its-add.json",
+      "replica/redundant-insertion-replaces.json",
+      "replica/no-op-envelope.json",
+      "replica/dot-reuse.json",
+      "replica/non-canonical-envelopes.json",
+      "replica/wrong-version-dataset-epoch.json",
+      "replica/terms-outside-the-model.json",
+      "replica/later-epoch.json"
+    ],
+    "relay": [
+      "relay/frontier-exchange.json",
+      "relay/one-identity-one-byte-string.json",
+      "relay/pruned-history-needs-a-snapshot.json",
+      "relay/envelopes-of-an-earlier-epoch.json"
+    ],
+    "origin-evaluator": [
+      "origin-evaluator/insert-data-blank-nodes.json",
+      "origin-evaluator/insert-template-blank-nodes.json",
+      "origin-evaluator/delete-data.json",
+      "origin-evaluator/redundant-insertion.json",
+      "origin-evaluator/delete-insert-overlap.json",
+      "origin-evaluator/with-and-using.json",
+      "origin-evaluator/several-operations.json",
+      "origin-evaluator/divergent-origins.json",
+      "origin-evaluator/emptied-graph-is-gone.json",
+      "origin-evaluator/excluded-forms.json",
+      "origin-evaluator/client-skolem-iris.json",
+      "origin-evaluator/retry-under-a-key.json"
+    ]
+  }
+}
