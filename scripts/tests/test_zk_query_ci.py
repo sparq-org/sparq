@@ -106,6 +106,23 @@ class QueryProfiles(unittest.TestCase):
                     self.assertEqual([path.read_text() for path in outputs], ["1\n"] * 6)
                     self.assertEqual(os.sched_getaffinity(0), before)
 
+    def test_single_cpu_tests_are_named_before_they_start(self):
+        import contextlib
+        import io
+        import subprocess
+        from unittest import mock
+        log, before = io.StringIO(), []
+
+        def start(command, **_):
+            before.append(f"Running . {command[0]}\n" in log.getvalue())
+            return subprocess.CompletedProcess(command, 0, f"{command[0]} said this\n")
+
+        with contextlib.redirect_stdout(log), mock.patch.object(subprocess, "run", start):
+            profile.run_pinned([(["one"], ROOT), (["two"], ROOT)], {}, ROOT)
+        self.assertEqual(before, [True, True])
+        for name in ("one", "two"):
+            self.assertIn(f"Running . {name}\n{name} said this\n", log.getvalue())
+
     def test_hosted_checks_program_wiring_and_ground_ask(self):
         self.assertIn((["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], ROOT),
                       profile.steps(ROOT, "hosted"))

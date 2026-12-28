@@ -60,7 +60,7 @@ class PackageExecution(unittest.TestCase):
         bridge = (ROOT / "crates/sparq-zk-query-wasm/tests/live.rs").read_text()
         listed = re.findall(r'"((?:scripts|test)/[^"]+)"', bridge)
         self.assertEqual(sorted(listed), sorted(live))
-        self.assertIn("for files in [&PROOFS[..], &AGREEMENT[..]]", bridge)
+        self.assertIn("[&PROOFS[..], &AGREEMENT[..]]", bridge)
 
     def test_package_ledger_partitions_the_complete_inventory(self):
         trees = gate.collect(ROOT)

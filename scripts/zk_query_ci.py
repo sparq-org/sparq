@@ -232,9 +232,12 @@ def run_pinned(commands: list[tuple[list[str], Path]], env: dict[str, str], root
 
     def run(step: tuple[list[str], Path]) -> subprocess.CompletedProcess:
         command, cwd = step
+        name = " ".join(("Running", str(cwd.relative_to(root)), *command))
+        # One write per message, so lines from other workers cannot split it.
+        print(name + "\n", end="", flush=True)
         done = subprocess.run(command, cwd=cwd, env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print("Running", cwd.relative_to(root), *command, "\n" + done.stdout, flush=True)
+        print(f"Output of {name}\n{done.stdout}\n", end="", flush=True)
         return done
 
     # On Linux the affinity belongs to the worker thread, and its children inherit it.
