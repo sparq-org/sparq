@@ -61,8 +61,8 @@ let g = Graph::from_parts(dict, triples);
   rejected). **Body `Equal` resolved at compile time** (substitution/unification, not
   `owl:sameAs` triples); Equal in heads rejected. Distinct ground constants fail-closed
   pending value-space comparator. SPARQL-RIF entailment and larger RIF dialects deferred.
-- **Incremental maintenance** — `MaterializedGraph` keeps the closure current under
-  inserts/deletes by exact derivation counting; cost scales with the change, not a re-run.
+- **Incremental maintenance** — `MaterializedGraph` (and `MaterializedN3Graph` for stratified
+  N3 rules, negation included) follows inserts/deletes; cost scales with the change.
 - **Stratified Datalog** (opt-in `datalog`) — a small native rule dialect (RDFox-parity
   track): single or grouped `NOT { atom, atom }` (negation as failure), `AGGREGATE … BIND
   COUNT(DISTINCT ?v)/SUM/MIN/MAX/AVG(?v) AS ?c`, variable predicates, and numeric `FILTER`

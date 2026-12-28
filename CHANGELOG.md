@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-reason:** `MaterializedN3Graph` maintains stratified `log:notIncludes`
+  incrementally: negation over derived predicates no longer runs in fallback mode, and a
+  change to a negated predicate no longer rebuilds the closure. Recursive rules are
+  maintained by delete-and-rederive, and recomputed only when a change takes out a
+  large share of their facts. A rule that reads an unbound builtin input now runs in
+  fallback mode. (#2895)
+
 - **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
   or explicit combined-budget selection. The default infers it from the existing
   limit and transport settings; embedders can also choose it explicitly.
@@ -31,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the original pairing allowance remains independently enforced.
 
 ### Fixed
+
+- **sparq-reason:** `MaterializedN3Graph` agreed with a fresh run only for some insert
+  orders when a premise joined on the subject of a `log:uri` over a literal that is not a
+  plain `xsd:string`, or read a variable written inside a triple term in a builtin
+  operand. (#2895)
 
 - **sparq-server:** code-built configurations that set only the existing trust
   pair limit retain its legacy signature/pair meaning. Explicit combined limits

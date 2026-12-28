@@ -111,7 +111,7 @@ pub mod parser;
 pub mod serialize;
 // Automatic stratification for store-scoped negation-as-failure (GH #6201, #5756).
 pub(crate) mod bounded;
-mod strata;
+pub(crate) mod strata;
 use bounded::{settle, Bounded, Truncation};
 pub use bounded::ClosureLimits;
 pub use strata::NegationCycles;

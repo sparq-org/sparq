@@ -1453,56 +1453,48 @@ fn tc_pairs(pairs: &FxHashSet<(Id, Id)>) -> FxHashSet<(Id, Id)> {
 }
 
 // ════════════════════════════════════════════════════════════════════════════════════════
-// Incremental N3 maintenance — the NAF-free / input-stratified fast path
+// Incremental N3 maintenance — stratified rules
 // ════════════════════════════════════════════════════════════════════════════════════════
 //
 // Extends the counting approach to Notation3 forward rules (`{ premise } => { conclusion }`).
-// Unlike RDFS/OWL the rule set is USER-SUPPLIED, so whether counting applies is decided by
-// ANALYSIS of the parsed rules (once, at construction):
+// Unlike RDFS/OWL the rule set is USER-SUPPLIED, so whether it can be maintained is decided
+// by ANALYSIS of the parsed rules (once, at construction):
 //
-// * **Counting** (the fast path) requires the rule set to be *monotone with input-stratified
-//   negation*:
+// * **Counting** (the incremental path) requires:
 //   - forward rules only (no `<=`/log:isImpliedBy);
 //   - plain premise/conclusion atoms with GROUND IRI predicates and Iri/Lit/Var terms
 //     (no blanks — conclusion blanks are existentials minted fresh per firing, which breaks
 //     the insert/delete emission symmetry counting needs);
 //   - builtins from a verified-parity whitelist: `log:uri`, `log:equalTo`/`notEqualTo`,
 //     `string:concatenation`, `string:scrape`, `string:encodeForUri` (each mirrors the
-//     engine's evaluation exactly — see `eval_n3_builtin`); any other SWAP-vocabulary
-//     predicate (math:/list:/time:/other log:/string:) disqualifies;
+//     engine's evaluation exactly — see `eval_n3_builtin`), with their inputs bound by the
+//     rest of the premise; any other SWAP-vocabulary predicate (math:/list:/time:/other
+//     log:/string:) disqualifies;
 //   - negation as failure ONLY in the engine's documented store-scoped idiom — `?UNSCOPED
-//     log:notIncludes { pattern }` with an unbound, otherwise-unused subject — and only over
-//     predicates **no rule derives** (input-only). Guard truth then depends solely on base
-//     facts, so it is CONSTANT across ABox deltas; a delta that touches a guard predicate
-//     triggers the documented full-rebuild fallback (the OWL TBox-mutation analogue).
+//     log:notIncludes { pattern }` with an unbound, otherwise-unused subject — and only
+//     where no negated predicate depends on the negating rule's conclusions.
 //
-// * **Recursion** is allowed: the predicate dependency graph (premise pred → conclusion pred
-//   per rule) is condensed into SCCs. Rules concluding into a recursive SCC form a **layer**
-//   (the generalization of the OWL `prp-trp` transitive layer): the layer's fact set is the
-//   local fixpoint of its rules over the facts of its input + SCC predicates, recomputed —
-//   cost proportional to those predicates' extents, never the dataset — whenever a delta
-//   touches them, and the old/new diff joins the propagation as virtual facts. A fact that is
-//   BOTH asserted and layer-derivable is charged to the base (it seeds the local fixpoint, so
-//   it is excluded from the layer's derived set), so asserting or retracting its base copy
-//   hands ownership over without changing the closure; that hand-off is settled by the same
-//   local layer re-derivation (`sq-6tykl.6`) rather than by a full rematerialization.
-//   The hand-off is LAZY, and deliberately so: a mutation whose facts are all already settled
-//   (asserting a fact the closure already has; retracting one the layer or a count still
-//   supports) contributes NOTHING to `pending`, so `propagate` recomputes no layer and
-//   `layer_derived` keeps its copy while `base` also holds one. That transient double
-//   ownership is INERT, not stale — `recompute_layer`'s `stale_own` test is guarded by
-//   `!base && !counts`, so while the base copy exists the layer's entry can never suppress a
-//   seed, and the layer's local fixpoint is identical whether the fact arrives as a seed or
-//   as its own derivation. The first recompute that layer does see re-attributes it (the fact
-//   turns up in that round's `removed`, which is exactly what the hand-off branch in
-//   `propagate` absorbs). Nothing in between can observe the difference: the only consult
-//   that reads `layer_derived` without the base guard is `delete`'s `in_any_layer`
-//   short-circuit, and there the entry is accurate — the layer really does still derive the
-//   fact, because a mutation that could have changed that would have hit `pending`. Counting
-//   handles everything outside the SCCs exactly: per derived fact, the count of rule firings
-//   (computed with the classic delta-rewriting: for a delta at plain-atom position i, atoms
-//   before i match the pre-delta store, atom i the delta, atoms after i the post-delta store
-//   — each changed firing counted exactly once).
+// * **Order**: `n3::strata::maintenance_order` groups the rules into the strongly connected
+//   components of the dependency graph the batch engine stratifies by, dependencies first. A
+//   mutation is carried through them once, as the closure's net change so far (`N3Delta`:
+//   facts gained and facts lost). When a component is reached, everything it reads is final,
+//   in joins and under negation alike, and the old closure is still readable as the new one
+//   minus the gains plus the losses. So a gain below can retract above (it now matches a
+//   guard) and a loss below can add above, whichever way the base changed.
+//
+// * **Counting** maintains the rules that read nothing they conclude: per derived fact, the
+//   number of rule firings, a firing being a binding of the joins that every guard permits.
+//   The change of that number is computed exactly with the classic delta-rewriting (one join
+//   on a changed fact, the joins before it over the old closure, the rest over the new one),
+//   plus the old bindings whose guards changed their answer. Where to look for those comes
+//   from matching the changed facts with the atoms under each guard.
+//
+// * **Delete-and-rederive** maintains a recursive component (a "layer"), where a count could
+//   rest on itself: facts whose firing lost a join or a guard's permission are taken out
+//   transitively, those that one firing over the rest still concludes are put back, and the
+//   additions are chased semi-naively. The facts it holds (`layered`) entered while neither
+//   the base nor a count supported them; asserting one, or retracting an asserted one it can
+//   derive, hands ownership over without the closure changing.
 //
 // * Everything else runs in **fallback mode**: every effective mutation re-materializes by
 //   serializing the base back to N3 and running [`crate::reason_n3_terms`] (always correct,
@@ -1512,15 +1504,16 @@ fn tc_pairs(pairs: &FxHashSet<(Id, Id)>) -> FxHashSet<(Id, Id)> {
 //   and per-rebuild if `log:implies` is asserted as DATA (the engine would parse it as a
 //   rule; the analysis only sees the construction-time rule set).
 //
-// The closure always equals a from-scratch engine run on (rules ∪ current base) — the
-// differential property test (tests/incremental_n3_prop.rs) asserts exactly that after
-// every random edit batch, for counting, layered-recursive, guarded, and fallback profiles.
+// The closure always equals a from-scratch engine run on (rules ∪ current base): the
+// differential property tests (tests/incremental_n3_prop.rs for fixed rule sets,
+// tests/incremental_n3_stratified.rs for random stratified ones) assert exactly that after
+// every random edit batch.
 //
 // * **Closure limits** (GH #6854): the graph's `ClosureLimits` (`with_limits`) bound the
 //   counting path too. Each builtin substitutes through `bounded::substitute` and sizes
 //   its result with the text engine's checkpoint before building it (conclusions are
-//   simple terms and build nothing new); each propagation wave, and each round of a
-//   layer's local fixpoint, is one round of a `ClosureRounds` allowance. A term refused
+//   simple terms and build nothing new); each wave of components that changes the closure,
+//   and each round of a layer's fixpoint, is one round of a `ClosureRounds` allowance. A term refused
 //   for its size, or a spent allowance, reaches the cut checkpoint as
 //   `FullRebuild::Refused`, and the graph rebuilds through the batch engine under the same
 //   limits (which refuses, failing the graph closed, or — near a round, fact or join-row
@@ -1544,8 +1537,8 @@ const N3_RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
 /// Maintenance regime of a [`MaterializedN3Graph`] (decided by rule analysis + base scan).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum N3Mode {
-    /// The rule set qualified for exact counting (+ recursive-SCC layers); ABox deltas are
-    /// incremental, guard-predicate deltas rebuild.
+    /// The rule set qualified for incremental maintenance (exact counting, and
+    /// delete-and-rederive for recursive rules), stratified `log:notIncludes` included.
     Counting,
     /// Every mutation re-materializes through the batch N3 engine (reason recorded — see
     /// [`MaterializedN3Graph::fallback_reason`]).
@@ -1554,17 +1547,28 @@ pub enum N3Mode {
 
 type NB = FxHashMap<String, N3Term>;
 
-/// A layer recomputation's (added, removed) diff of its derived facts.
-type LayerDiff = (Vec<[N3Term; 3]>, Vec<[N3Term; 3]>);
-
 /// Facts + the lookup indexes premise joins need ((pred,subj)→objects, (pred,obj)→subjects,
 /// pred→facts). The Term-level sibling of the engine's private `FactIndex`.
 #[derive(Default)]
 struct N3Index {
     all: FxHashSet<[N3Term; 3]>,
-    pred: FxHashMap<N3Term, Vec<[N3Term; 3]>>,
-    ps: FxHashMap<(N3Term, N3Term), Vec<N3Term>>,
-    po: FxHashMap<(N3Term, N3Term), Vec<N3Term>>,
+    pred: FxHashMap<N3Term, FxHashSet<[N3Term; 3]>>,
+    ps: FxHashMap<(N3Term, N3Term), FxHashSet<N3Term>>,
+    po: FxHashMap<(N3Term, N3Term), FxHashSet<N3Term>>,
+}
+
+/// Drop `v` from the bucket at `k`, and the bucket with its last value.
+fn n3_unbucket<K: std::hash::Hash + Eq, V: std::hash::Hash + Eq>(
+    map: &mut FxHashMap<K, FxHashSet<V>>,
+    k: &K,
+    v: &V,
+) {
+    if let Some(bucket) = map.get_mut(k) {
+        bucket.remove(v);
+        if bucket.is_empty() {
+            map.remove(k);
+        }
+    }
 }
 
 impl N3Index {
@@ -1572,10 +1576,10 @@ impl N3Index {
         if !self.all.insert(f.clone()) {
             return false;
         }
+        self.pred.entry(f[1].clone()).or_default().insert(f.clone());
         let [s, p, o] = f;
-        self.pred.entry(p.clone()).or_default().push([s.clone(), p.clone(), o.clone()]);
-        self.ps.entry((p.clone(), s.clone())).or_default().push(o.clone());
-        self.po.entry((p, o)).or_default().push(s);
+        self.ps.entry((p.clone(), s.clone())).or_default().insert(o.clone());
+        self.po.entry((p, o)).or_default().insert(s);
         true
     }
     fn remove(&mut self, f: &[N3Term; 3]) -> bool {
@@ -1583,54 +1587,115 @@ impl N3Index {
             return false;
         }
         let [s, p, o] = f;
-        if let Some(v) = self.pred.get_mut(p) {
-            if let Some(ix) = v.iter().position(|x| x == f) {
-                v.swap_remove(ix);
-            }
-        }
-        if let Some(v) = self.ps.get_mut(&(p.clone(), s.clone())) {
-            if let Some(ix) = v.iter().position(|x| x == o) {
-                v.swap_remove(ix);
-            }
-        }
-        if let Some(v) = self.po.get_mut(&(p.clone(), o.clone())) {
-            if let Some(ix) = v.iter().position(|x| x == s) {
-                v.swap_remove(ix);
-            }
-        }
+        n3_unbucket(&mut self.pred, p, f);
+        n3_unbucket(&mut self.ps, &(p.clone(), s.clone()), o);
+        n3_unbucket(&mut self.po, &(p.clone(), o.clone()), s);
         true
     }
     fn contains(&self, f: &[N3Term; 3]) -> bool {
         self.all.contains(f)
     }
+    fn matching(&self, [s, p, o]: &[N3Term; 3]) -> Vec<[N3Term; 3]> {
+        self.candidates(s, p, o)
+    }
     /// Candidate facts for an APPLIED pattern (predicate always ground per qualification).
     fn candidates(&self, s: &N3Term, p: &N3Term, o: &N3Term) -> Vec<[N3Term; 3]> {
+        if self.all.is_empty() {
+            return Vec::new();
+        }
         let s_ground = !matches!(s, N3Term::Var(_));
         let o_ground = !matches!(o, N3Term::Var(_));
+        if s_ground && o_ground {
+            let f = [s.clone(), p.clone(), o.clone()];
+            return if self.contains(&f) { vec![f] } else { Vec::new() };
+        }
         if s_ground {
-            return match self.ps.get(&(p.clone(), s.clone())) {
-                Some(objs) => objs
-                    .iter()
-                    .filter(|obj| !o_ground || *obj == o)
-                    .map(|obj| [s.clone(), p.clone(), obj.clone()])
-                    .collect(),
-                None => Vec::new(),
-            };
+            let objects = self.ps.get(&(p.clone(), s.clone())).into_iter().flatten();
+            return objects.map(|o| [s.clone(), p.clone(), o.clone()]).collect();
         }
         if o_ground {
-            return match self.po.get(&(p.clone(), o.clone())) {
-                Some(subs) => subs.iter().map(|sub| [sub.clone(), p.clone(), o.clone()]).collect(),
-                None => Vec::new(),
-            };
+            let subjects = self.po.get(&(p.clone(), o.clone())).into_iter().flatten();
+            return subjects.map(|s| [s.clone(), p.clone(), o.clone()]).collect();
         }
-        self.pred.get(p).cloned().unwrap_or_default()
+        self.pred.get(p).into_iter().flatten().cloned().collect()
+    }
+    /// How many facts [`candidates`](Self::candidates) returns for a pattern with a variable
+    /// subject.
+    fn extent(&self, [_, p, o]: &[N3Term; 3]) -> usize {
+        match o {
+            N3Term::Var(_) => self.pred.get(p).map_or(0, FxHashSet::len),
+            _ => self.po.get(&(p.clone(), o.clone())).map_or(0, FxHashSet::len),
+        }
+    }
+}
+
+/// The net change of the closure within one mutation: what it holds now and did not hold
+/// before (`plus`), and what it held and does not hold now (`minus`).
+#[derive(Default)]
+struct N3Delta {
+    plus: N3Index,
+    minus: N3Index,
+}
+
+impl N3Delta {
+    /// `f` just joined the closure, or left it.
+    fn moved(&mut self, f: &[N3Term; 3], joined: bool) {
+        let N3Delta { plus, minus } = self;
+        let (into, undone) = if joined { (plus, minus) } else { (minus, plus) };
+        if !undone.remove(f) {
+            into.insert(f.clone());
+        }
+    }
+}
+
+/// The state of one propagation ([`MaterializedN3Graph::propagate`]).
+struct N3Run {
+    /// `None` while the closure is built from nothing: every firing is then a new one.
+    delta: Option<N3Delta>,
+    /// How often a fact joined or left the closure.
+    moves: usize,
+    unsupported: Cell<bool>,
+    cuts: bounded::Truncation,
+    work: bounded::JoinWork,
+    rounds: bounded::ClosureRounds,
+}
+
+impl N3Run {
+    fn cx<'a>(&'a self, index: &'a N3Index) -> N3Cx<'a> {
+        N3Cx {
+            index,
+            delta: self.delta.as_ref(),
+            unsupported: &self.unsupported,
+            cuts: &self.cuts,
+            work: &self.work,
+        }
+    }
+
+    /// One more round, the closure now being `index`.
+    fn round(&mut self, index: &N3Index) -> Result<(), String> {
+        self.work.round();
+        self.rounds.round(index.all.len(), &self.cuts)
+    }
+
+    /// Whether what was just evaluated is complete: `Err` when a term was refused for its
+    /// size (and so not built) or the join work ran out, `Ok(false)` on unsupported data.
+    fn complete(&self) -> Result<bool, String> {
+        match self.cuts.refusal() {
+            Some(refused) => Err(refused),
+            None => Ok(!self.unsupported.get()),
+        }
     }
 }
 
 /// The whitelisted builtins (each verified against the engine's implementation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum N3Builtin {
+    /// `?iri log:uri ?text` whose subject the premise binds first: the IRI's text, an
+    /// `xsd:string`.
     LogUri,
+    /// `?iri log:uri ?text` that binds its subject: the IRI named by a literal of any
+    /// datatype or language.
+    LogUriOf,
     LogEq,
     LogNe,
     Concat,
@@ -1638,35 +1703,51 @@ enum N3Builtin {
     EncodeForUri,
 }
 
-#[derive(Clone)]
-enum N3Atom {
-    /// A store join; `plain_ix` is its position among the rule's plain atoms (the
-    /// delta-rewriting partitions by it).
-    Plain { pat: [N3Term; 3], plain_ix: usize },
-    Builtin { op: N3Builtin, s: N3Term, o: N3Term },
-    /// `?UNSCOPED log:notIncludes { inner… }`: passes a binding iff the inner conjunction has
-    /// NO match in the (input-only) guard predicates' extents.
-    Guard { inner: Vec<[N3Term; 3]> },
+impl N3Builtin {
+    /// Whether it can run once its subject / object variables are bound.
+    fn ready(self, s_ready: bool, o_ready: bool) -> bool {
+        match self {
+            N3Builtin::LogEq | N3Builtin::LogNe => s_ready && o_ready,
+            N3Builtin::LogUri => s_ready || o_ready,
+            N3Builtin::LogUriOf => o_ready,
+            N3Builtin::Concat | N3Builtin::Scrape | N3Builtin::EncodeForUri => s_ready,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct N3CompiledRule {
-    /// Atoms in evaluation order (the engine's `order_premise` mirrored).
-    atoms: Vec<N3Atom>,
+    /// Store joins, in premise order (the counting delta-rewriting partitions by position).
+    plain: Vec<[N3Term; 3]>,
+    builtins: Vec<(N3Builtin, N3Term, N3Term)>,
+    /// `?UNSCOPED log:notIncludes { inner… }`: a binding passes iff NO inner conjunction has
+    /// a match in the closure.
+    guards: Vec<Vec<[N3Term; 3]>>,
     conclusions: Vec<[N3Term; 3]>,
+    /// The variables the store joins bind.
+    plain_vars: FxHashSet<String>,
 }
 
-struct N3LayerDef {
-    rules: Vec<N3CompiledRule>,
-    /// Predicates whose facts feed the layer (plain premise preds ∪ SCC preds): a delta
-    /// touching any of them re-runs the layer's local fixpoint.
-    relevant: FxHashSet<String>,
+/// A recursive component is rebuilt once a mutation has taken out more than one in this many
+/// of its facts.
+const N3_LAYER_KEEP: usize = 4;
+
+/// One step of a maintenance pass ([`crate::n3::strata::maintenance_order`]): everything its
+/// rules read is final when it is reached.
+struct N3Step {
+    /// The rules of a recursive component, restricted to the conclusions that feed it.
+    layer: Vec<N3CompiledRule>,
+    /// Patterns over every fact `layer` concludes, each once.
+    layer_heads: FxHashSet<[N3Term; 3]>,
+    /// Conclusions no rule of the step reads, maintained by counting.
+    counted: Vec<N3CompiledRule>,
+    wave: usize,
 }
 
 struct N3Compiled {
-    counted: Vec<N3CompiledRule>,
-    layers: Vec<N3LayerDef>,
-    guard_preds: FxHashSet<String>,
+    steps: Vec<N3Step>,
+    /// Does any rule negate (a `log:notIncludes` guard)?
+    negates: bool,
 }
 
 /// An N3-rule-materialized fact set maintained **incrementally** under base inserts and
@@ -1705,8 +1786,9 @@ pub struct MaterializedN3Graph {
     counts: FxHashMap<[N3Term; 3], u32>,
     /// Current closure membership (base ∪ counted-derived ∪ layer-derived) + join indexes.
     index: N3Index,
-    /// Per-layer derived facts (parallel to `compiled.layers`).
-    layer_derived: Vec<FxHashSet<[N3Term; 3]>>,
+    /// The facts the recursive layers hold in the closure. Each entered while nothing else
+    /// supported it, and leaves when a firing it may rest on does, so none rests on itself.
+    layered: FxHashSet<[N3Term; 3]>,
     fallback_closure: FxHashSet<[N3Term; 3]>,
     rebuilds: usize,
     /// The batch engine's stratification diagnostic from the last fallback rebuild.
@@ -1778,24 +1860,19 @@ fn map_blank_labels(t: &N3Term, f: &impl Fn(&str) -> Option<String>) -> Option<N
     }
 }
 
-/// Evaluation phase of a non-seed plain atom relative to the delta seed (the counting
-/// delta-rewriting; `Free` = no delta context, e.g. the layer fixpoint).
-#[derive(Clone, Copy, PartialEq)]
-enum N3Phase {
-    Pre,
-    Post,
-    Free,
+/// Which closure a premise reads while a mutation is carried through the rules.
+#[derive(Clone, Copy)]
+enum N3View {
+    /// The closure before the mutation.
+    Old,
+    /// The closure as maintained so far (final for everything below the current step).
+    New,
 }
 
 struct N3Cx<'a> {
-    /// Plain-atom store (the global membership index, or a layer's local index).
-    facts: &'a N3Index,
-    /// Guard scope — always the GLOBAL index (guard predicates are input-only, so their
-    /// extents there equal the base extents at all times).
-    guards: &'a N3Index,
-    /// The current round's delta and its sign (true = insert: `facts` already contains it;
-    /// false = delete: `facts` no longer contains it).
-    delta: Option<(&'a FxHashSet<[N3Term; 3]>, bool)>,
+    index: &'a N3Index,
+    /// The mutation's net change so far; `None` while the closure is built from nothing.
+    delta: Option<&'a N3Delta>,
     /// Set when evaluation meets data the parity whitelist does not cover.
     unsupported: &'a Cell<bool>,
     /// The graph's cut record ([`crate::n3::bounded::Truncation`]). Kept apart from
@@ -1806,28 +1883,11 @@ struct N3Cx<'a> {
 }
 
 impl N3Cx<'_> {
-    fn atom_candidates(
-        &self,
-        s: &N3Term,
-        p: &N3Term,
-        o: &N3Term,
-        phase: N3Phase,
-    ) -> Vec<[N3Term; 3]> {
-        let mut out = self.facts.candidates(s, p, o);
-        match (self.delta, phase) {
-            // Insert round, pre-seed position: the OLD store = index minus the delta.
-            (Some((d, true)), N3Phase::Pre) => out.retain(|f| !d.contains(f)),
-            // Delete round, post-seed position: the OLD store = index plus the delta.
-            (Some((d, false)), N3Phase::Post) => {
-                let s_ground = !matches!(s, N3Term::Var(_));
-                let o_ground = !matches!(o, N3Term::Var(_));
-                for f in d.iter() {
-                    if &f[1] == p && (!s_ground || &f[0] == s) && (!o_ground || &f[2] == o) {
-                        out.push(f.clone());
-                    }
-                }
-            }
-            _ => {}
+    fn candidates(&self, s: &N3Term, p: &N3Term, o: &N3Term, view: N3View) -> Vec<[N3Term; 3]> {
+        let mut out = self.index.candidates(s, p, o);
+        if let (N3View::Old, Some(d)) = (view, self.delta) {
+            out.retain(|f| !d.plus.contains(f));
+            out.extend(d.minus.candidates(s, p, o));
         }
         out
     }
@@ -1861,7 +1921,7 @@ fn n3_unify(pat: &N3Term, val: &N3Term, b: &mut NB) -> bool {
 
 fn n3_unify_atom(pat: &[N3Term; 3], fact: &[N3Term; 3], b: &NB) -> Option<NB> {
     let mut nb = b.clone();
-    for k in 0..3 {
+    for k in [1, 2, 0] {
         if !n3_unify(&pat[k], &fact[k], &mut nb) {
             return None;
         }
@@ -1869,15 +1929,15 @@ fn n3_unify_atom(pat: &[N3Term; 3], fact: &[N3Term; 3], b: &NB) -> Option<NB> {
     Some(nb)
 }
 
-/// Does the guard's inner conjunction match anywhere in the guard scope (under `b`; inner
-/// free variables are wildcards, bindings never leak — the engine's notIncludes semantics)?
-fn n3_guard_matches(inner: &[[N3Term; 3]], cx: &N3Cx, b: &NB) -> bool {
+/// Does the guard's inner conjunction match anywhere in `view` (under `b`; inner free
+/// variables are wildcards, bindings never leak — the engine's notIncludes semantics)?
+fn n3_guard_matches(inner: &[[N3Term; 3]], cx: &N3Cx, b: &NB, view: N3View) -> bool {
     let mut binds = vec![b.clone()];
     for pat in inner {
         let mut next = Vec::new();
         for bb in &binds {
             let (s, o) = (n3_apply(&pat[0], bb), n3_apply(&pat[2], bb));
-            for f in cx.guards.candidates(&s, &pat[1], &o) {
+            for f in cx.candidates(&s, &pat[1], &o, view) {
                 if let Some(nb) = n3_unify_atom(pat, &f, bb) {
                     // A spent allowance refuses the run; the guard's answer is then moot.
                     if !cx.work.charge(1, cx.cuts) {
@@ -1893,6 +1953,11 @@ fn n3_guard_matches(inner: &[[N3Term; 3]], cx: &N3Cx, b: &NB) -> bool {
         }
     }
     true
+}
+
+/// Does no guard of `rule` match in `view` under `b`?
+fn n3_permitted(rule: &N3CompiledRule, cx: &N3Cx, b: &NB, view: N3View) -> bool {
+    !rule.guards.iter().any(|inner| n3_guard_matches(inner, cx, b, view))
 }
 
 /// Evaluate one whitelisted builtin under `b`; `None` ⇒ the premise fails for this binding.
@@ -1922,18 +1987,20 @@ fn eval_n3_builtin(
     match op {
         N3Builtin::LogEq => (sv == bounded::substitute(o, b, run)?).then(|| b.clone()),
         N3Builtin::LogNe => (sv != bounded::substitute(o, b, run)?).then(|| b.clone()),
-        N3Builtin::LogUri => {
+        N3Builtin::LogUri | N3Builtin::LogUriOf => {
             let ov = bounded::substitute(o, b, run)?;
             let mut nb = b.clone();
             match (&sv, &ov) {
-                (N3Term::Iri(i), _) => {
+                (N3Term::Iri(i), _) if op == N3Builtin::LogUri => {
                     if uri_refused(run, run, i, true) {
                         return None;
                     }
                     let lit = N3Term::Lit(i.clone(), N3_XSD_STRING.into(), None);
                     n3_unify(o, &lit, &mut nb).then_some(nb)
                 }
-                (N3Term::Var(_), N3Term::Lit(v, _, _)) => {
+                (_, N3Term::Lit(v, dt, lang))
+                    if op == N3Builtin::LogUriOf || (dt == N3_XSD_STRING && lang.is_none()) =>
+                {
                     if uri_refused(run, run, v, false) {
                         return None;
                     }
@@ -2029,131 +2096,159 @@ fn eval_n3_builtin(
     }
 }
 
-/// Evaluate one rule's premise. `seed = Some((plain_ix, fact))` is the counting
-/// delta-rewriting: the seed plain atom matches exactly `fact`; plain atoms BEFORE it (by
-/// their ORIGINAL `plain_ix`) match the pre-delta store, atoms after it the post-delta store
-/// (see [`N3Cx::atom_candidates`]).
-///
-/// EVALUATION order is dynamic — joins are commutative, so the binding set is unchanged —
-/// to keep each step anchored: the seed atom runs first, then greedily the most-bound plain
-/// atom / any ready builtin; guards (pure filters over already-bound variables) run last,
-/// which is where the engine's `order_premise` lands them too. Without this, atoms placed
-/// before the seed in premise order would enumerate whole predicate extents per seed fact
-/// (quadratic in the extent — measured 18s on the 1k-doc WAC pod, vs ~1s with anchoring).
-fn n3_fire(rule: &N3CompiledRule, cx: &N3Cx, seed: Option<(usize, &[N3Term; 3])>) -> Vec<NB> {
-    let mut binds: Vec<NB> = vec![NB::default()];
-    let mut bound: FxHashSet<String> = FxHashSet::default();
-    let mut remaining: Vec<&N3Atom> = Vec::with_capacity(rule.atoms.len());
-    // Seed first.
-    for atom in &rule.atoms {
-        if let (N3Atom::Plain { pat, plain_ix }, Some((six, f))) = (atom, seed) {
-            if *plain_ix == six {
-                let mut next = Vec::new();
-                for b in &binds {
-                    if let Some(nb) = n3_unify_atom(pat, f, b) {
-                        if !cx.work.charge(1, cx.cuts) {
-                            return Vec::new();
-                        }
-                        next.push(nb);
-                    }
-                }
-                binds = next;
-                for t in pat {
-                    n3_term_vars(t, &mut bound);
-                }
-                continue;
-            }
-        }
-        remaining.push(atom);
+/// How one evaluation of a premise starts, and what its store joins read.
+struct N3Start {
+    /// The bindings it extends (of store-join variables only).
+    from: NB,
+    /// The store join `from` already matched. Joins before it (in premise order) read
+    /// `before`, the others `after`.
+    matched: Option<usize>,
+    before: N3View,
+    after: N3View,
+}
+
+impl N3Start {
+    /// Every store join over `view`, extending `from`.
+    fn over(view: N3View, from: NB) -> Self {
+        N3Start { from, matched: None, before: view, after: view }
     }
-    let anchored = |t: &N3Term, bound: &FxHashSet<String>| match t {
-        N3Term::Var(v) => bound.contains(v),
-        _ => true,
-    };
-    while !remaining.is_empty() && !binds.is_empty() {
-        // Pick: ready builtin > most-anchored plain atom > guard (last).
-        let mut pick: Option<usize> = None;
-        let mut best_score = -1i32;
-        for (i, atom) in remaining.iter().enumerate() {
-            match atom {
-                N3Atom::Builtin { op, s, o } => {
-                    let s_ready = {
-                        let mut vs = FxHashSet::default();
-                        n3_term_vars(s, &mut vs);
-                        vs.is_subset(&bound)
-                    };
-                    let o_ready = {
-                        let mut vs = FxHashSet::default();
-                        n3_term_vars(o, &mut vs);
-                        vs.is_subset(&bound)
-                    };
-                    let ready = match op {
-                        N3Builtin::LogEq | N3Builtin::LogNe => s_ready && o_ready,
-                        N3Builtin::LogUri => s_ready || o_ready,
-                        _ => s_ready,
-                    };
-                    if ready {
-                        pick = Some(i);
-                        break;
+}
+
+/// Evaluate one rule's store joins and builtins, and its guards against `guards` when given.
+///
+/// EVALUATION order is dynamic — joins are commutative and each builtin is a relation over
+/// its operands ([`N3Builtin`]), so the binding set is unchanged — to keep each step
+/// anchored: any ready builtin first, then greedily the most-bound store join; guards (pure
+/// filters over bound variables) run last, which is where the engine's `order_premise` lands
+/// them too. Without this, atoms placed before the matched one in premise order would
+/// enumerate whole predicate extents per changed fact.
+fn n3_fire(rule: &N3CompiledRule, cx: &N3Cx, start: N3Start, guards: Option<N3View>) -> Vec<NB> {
+    let N3Start { from, matched, before, after } = start;
+    // The row the matched join produced.
+    if matched.is_some() && !cx.work.charge(1, cx.cuts) {
+        return Vec::new();
+    }
+    let mut bound: FxHashSet<&str> =
+        rule.plain_vars.iter().map(String::as_str).filter(|v| from.contains_key(*v)).collect();
+    let mut binds: Vec<NB> = vec![from];
+    let mut plain: Vec<usize> = (0..rule.plain.len()).filter(|i| Some(*i) != matched).collect();
+    let mut builtins: Vec<&(N3Builtin, N3Term, N3Term)> = rule.builtins.iter().collect();
+    while !binds.is_empty() {
+        let ready = builtins
+            .iter()
+            .position(|(op, s, o)| op.ready(n3_bound(s, &bound), n3_bound(o, &bound)));
+        if let Some(i) = ready {
+            let (op, s, o) = builtins.remove(i);
+            binds = binds
+                .into_iter()
+                .filter_map(|b| eval_n3_builtin(*op, s, o, &b, cx.unsupported, cx.cuts))
+                .collect();
+            n3_term_vars(s, &mut bound);
+            n3_term_vars(o, &mut bound);
+            continue;
+        }
+        // The most-bound join, the first of equals.
+        let unbound = |i: usize| {
+            let pat = &rule.plain[i];
+            u8::from(!n3_bound(&pat[0], &bound)) + u8::from(!n3_bound(&pat[2], &bound))
+        };
+        let Some(k) = (0..plain.len()).min_by_key(|&k| unbound(plain[k])) else { break };
+        let i = plain.remove(k);
+        let pat = &rule.plain[i];
+        let view = if matched.is_some_and(|m| i < m) { before } else { after };
+        let mut next = Vec::new();
+        for b in &binds {
+            let (s, o) = (n3_apply(&pat[0], b), n3_apply(&pat[2], b));
+            for f in cx.candidates(&s, &pat[1], &o, view) {
+                if let Some(nb) = n3_unify_atom(pat, &f, b) {
+                    // Each row is charged before it is kept, as the text engine does.
+                    if !cx.work.charge(1, cx.cuts) {
+                        return Vec::new();
                     }
+                    next.push(nb);
                 }
-                N3Atom::Plain { pat, .. } => {
-                    let score = i32::from(anchored(&pat[0], &bound))
-                        + i32::from(anchored(&pat[2], &bound));
-                    if score > best_score {
-                        best_score = score;
-                        pick = Some(i);
-                    }
-                }
-                N3Atom::Guard { .. } => {}
             }
         }
-        // Only guards (or a never-ready builtin) left: take the first remaining.
-        let i = pick.unwrap_or(0);
-        let atom = remaining.remove(i);
-        match atom {
-            N3Atom::Plain { pat, plain_ix } => {
-                let phase = match seed {
-                    Some((six, _)) if *plain_ix < six => N3Phase::Pre,
-                    Some(_) => N3Phase::Post,
-                    None => N3Phase::Free,
-                };
-                let mut next = Vec::new();
-                for b in &binds {
-                    let (s, o) = (n3_apply(&pat[0], b), n3_apply(&pat[2], b));
-                    for f in cx.atom_candidates(&s, &pat[1], &o, phase) {
-                        if let Some(nb) = n3_unify_atom(pat, &f, b) {
-                            // Each row is charged before it is kept, as the text engine does.
-                            if !cx.work.charge(1, cx.cuts) {
-                                return Vec::new();
-                            }
-                            next.push(nb);
-                        }
-                    }
-                }
-                binds = next;
-                for t in pat {
-                    n3_term_vars(t, &mut bound);
-                }
-            }
-            N3Atom::Builtin { op, s, o } => {
-                binds = binds
-                    .into_iter()
-                    .filter_map(|b| eval_n3_builtin(*op, s, o, &b, cx.unsupported, cx.cuts))
-                    .collect();
-                n3_term_vars(s, &mut bound);
-                n3_term_vars(o, &mut bound);
-            }
-            N3Atom::Guard { inner } => {
-                binds.retain(|b| !n3_guard_matches(inner, cx, b));
-            }
-        }
+        binds = next;
+        n3_term_vars(&pat[0], &mut bound);
+        n3_term_vars(&pat[2], &mut bound);
+    }
+    if let Some(view) = guards {
+        binds.retain(|b| n3_permitted(rule, cx, b, view));
     }
     // The firings [`n3_emit`] instantiates, charged before any is built.
     if !cx.work.charge(binds.len().saturating_mul(rule.conclusions.len()), cx.cuts) {
         return Vec::new();
     }
     binds
+}
+
+/// The distinct bindings `rule`'s store-join variables take when one of `patterns` matches
+/// one of `facts`: where to look for the firings a change of those facts can touch.
+fn n3_partials<'a>(
+    rule: &N3CompiledRule,
+    patterns: impl Iterator<Item = &'a [N3Term; 3]>,
+    facts: &[&N3Index],
+) -> Vec<NB> {
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    for pat in patterns {
+        for index in facts {
+            for f in index.matching(pat) {
+                let Some(mut b) = n3_unify_atom(pat, &f, &NB::default()) else { continue };
+                b.retain(|v, _| rule.plain_vars.contains(v));
+                if seen.insert(n3_binding_key(&b)) {
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A binding as a hashable value.
+fn n3_binding_key(b: &NB) -> Vec<(String, N3Term)> {
+    let mut key: Vec<_> = b.iter().map(|(v, t)| (v.clone(), t.clone())).collect();
+    key.sort_unstable_by(|x, y| x.0.cmp(&y.0));
+    key
+}
+
+/// The bindings of `rule`'s store joins and builtins over `view` for which a changed fact
+/// matches an atom under a guard, each once. The guards themselves are not evaluated.
+fn n3_guard_changes(rule: &N3CompiledRule, cx: &N3Cx, view: N3View) -> Vec<NB> {
+    let Some(d) = cx.delta else { return Vec::new() };
+    let partials = n3_partials(rule, rule.guards.iter().flatten(), &[&d.plus, &d.minus]);
+    let mut seen = FxHashSet::default();
+    let mut out = Vec::new();
+    for from in partials {
+        for b in n3_fire(rule, cx, N3Start::over(view, from), None) {
+            if seen.insert(n3_binding_key(&b)) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// The conclusions of every firing that matches a store join of `rule` with one of its
+/// `facts` (given the join, at least those that match it): the joins before it read
+/// `before`, those after it and the guards `after`.
+fn n3_fire_on<F: std::borrow::Borrow<[N3Term; 3]>, I: IntoIterator<Item = F>>(
+    rule: &N3CompiledRule,
+    cx: &N3Cx,
+    facts: impl Fn(&[N3Term; 3]) -> I,
+    [before, after]: [N3View; 2],
+    out: &mut Vec<[N3Term; 3]>,
+) {
+    for (i, pat) in rule.plain.iter().enumerate() {
+        for f in facts(pat) {
+            let Some(from) = n3_unify_atom(pat, f.borrow(), &NB::default()) else { continue };
+            let start = N3Start { from, matched: Some(i), before, after };
+            for b in n3_fire(rule, cx, start, Some(after)) {
+                n3_emit(rule, &b, out);
+            }
+        }
+    }
 }
 
 /// Ground conclusion instantiations of one full premise binding (non-ground conclusion atoms
@@ -2179,6 +2274,7 @@ fn n3_pred_iri(t: &N3Term) -> Option<&str> {
 fn n3_whitelisted(p: &str) -> Option<N3Builtin> {
     if let Some(f) = p.strip_prefix(N3_LOG) {
         return match f {
+            // [`n3_compile`] tells it apart from `LogUriOf`.
             "uri" => Some(N3Builtin::LogUri),
             "equalTo" => Some(N3Builtin::LogEq),
             "notEqualTo" => Some(N3Builtin::LogNe),
@@ -2223,16 +2319,33 @@ fn n3_variable_formula(t: &N3Term) -> bool {
     }
 }
 
-fn n3_term_vars(t: &N3Term, out: &mut FxHashSet<String>) {
+fn n3_term_vars<'t>(t: &'t N3Term, out: &mut FxHashSet<&'t str>) {
     match t {
         N3Term::Var(v) => {
-            out.insert(v.clone());
+            out.insert(v);
         }
         N3Term::List(ms) => ms.iter().for_each(|m| n3_term_vars(m, out)),
         N3Term::Formula(ts) => {
             ts.iter().for_each(|r| r.iter().for_each(|m| n3_term_vars(m, out)))
         }
+        N3Term::Triple(tr) => tr.iter().for_each(|m| n3_term_vars(m, out)),
         _ => {}
+    }
+}
+
+/// Are all variables of `t` among `bound`?
+fn n3_bound(t: &N3Term, bound: &FxHashSet<&str>) -> bool {
+    let mut vs = FxHashSet::default();
+    n3_term_vars(t, &mut vs);
+    vs.is_subset(bound)
+}
+
+fn n3_has_formula(t: &N3Term) -> bool {
+    match t {
+        N3Term::Formula(_) => true,
+        N3Term::List(ms) => ms.iter().any(n3_has_formula),
+        N3Term::Triple(tr) => tr.iter().any(n3_has_formula),
+        _ => false,
     }
 }
 
@@ -2241,18 +2354,13 @@ fn n3_term_vars(t: &N3Term, out: &mut FxHashSet<String>) {
 /// functional builtins the subject; guards the — never-produced — subject, so they run when
 /// nothing else is ready, exactly like the engine).
 fn n3_order_premise(premise: &[[N3Term; 3]]) -> Vec<[N3Term; 3]> {
-    let vars_of = |t: &N3Term| {
-        let mut s = FxHashSet::default();
-        n3_term_vars(t, &mut s);
-        s
-    };
     let is_scope = |p: &N3Term| {
         n3_pred_iri(p).is_some_and(|i| {
             matches!(i.strip_prefix(N3_LOG), Some("includes" | "notIncludes" | "supports"))
         })
     };
     let mut remaining: Vec<usize> = (0..premise.len()).collect();
-    let mut produced: FxHashSet<String> = FxHashSet::default();
+    let mut produced = FxHashSet::default();
     let mut out = Vec::new();
     while !remaining.is_empty() {
         let ready = |i: usize| -> bool {
@@ -2261,12 +2369,10 @@ fn n3_order_premise(premise: &[[N3Term; 3]]) -> Vec<[N3Term; 3]> {
             if kind.is_none() && !is_scope(&pat[1]) {
                 return true; // join atom
             }
-            let subj_ready = vars_of(&pat[0]).is_subset(&produced);
-            let obj_ready = vars_of(&pat[2]).is_subset(&produced);
+            let subj_ready = n3_bound(&pat[0], &produced);
+            let obj_ready = n3_bound(&pat[2], &produced);
             match kind {
-                Some(N3Builtin::LogEq | N3Builtin::LogNe) => subj_ready && obj_ready,
-                Some(N3Builtin::LogUri) => subj_ready || obj_ready,
-                Some(_) => subj_ready,
+                Some(op) => op.ready(subj_ready, obj_ready),
                 None => subj_ready, // scope op
             }
         };
@@ -2293,15 +2399,8 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
     if !parsed.backward_rules.is_empty() {
         return Err("backward (<=) rules present".into());
     }
-    struct RawRule {
-        atoms: Vec<N3Atom>,
-        conclusions: Vec<[N3Term; 3]>,
-        premise_preds: FxHashSet<String>,
-        conclusion_preds: FxHashSet<String>,
-        guard_preds: FxHashSet<String>,
-    }
     let not_includes = n3_iri(N3_LOG, "notIncludes");
-    let mut raws: Vec<RawRule> = Vec::new();
+    let mut compiled: Vec<N3CompiledRule> = Vec::new();
     for (rix, rule) in parsed.rules.iter().enumerate() {
         // A premise's own universal (GH #6882) needs the batch engine's firing check.
         if crate::n3::premise_universals(&rule.premise).is_some() {
@@ -2310,22 +2409,31 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
             ));
         }
         let ordered = n3_order_premise(&rule.premise);
-        let mut atoms = Vec::new();
-        let mut n_plain = 0usize;
-        let mut premise_preds = FxHashSet::default();
-        let mut guard_preds = FxHashSet::default();
+        let mut plain: Vec<[N3Term; 3]> = Vec::new();
+        let mut plain_vars = FxHashSet::default();
+        let mut builtins = Vec::new();
+        let mut guards = Vec::new();
+        // The variables bound by the atoms before the current one, in the engine's order.
+        let mut bound = FxHashSet::default();
         let mut guard_subject_vars: Vec<String> = Vec::new();
         for pat in &ordered {
             let Some(p) = n3_pred_iri(&pat[1]) else {
                 return Err(format!("rule {rix}: variable/non-IRI predicate in premise"));
             };
-            if let Some(op) = n3_whitelisted(p) {
-                for t in [&pat[0], &pat[2]] {
-                    if matches!(t, N3Term::Formula(_)) {
-                        return Err(format!("rule {rix}: formula argument to builtin {p}"));
-                    }
+            if let Some(mut op) = n3_whitelisted(p) {
+                if n3_has_formula(&pat[0]) || n3_has_formula(&pat[2]) {
+                    return Err(format!("rule {rix}: formula argument to builtin {p}"));
                 }
-                atoms.push(N3Atom::Builtin { op, s: pat[0].clone(), o: pat[2].clone() });
+                let [s_ready, o_ready] = [&pat[0], &pat[2]].map(|t| n3_bound(t, &bound));
+                if op == N3Builtin::LogUri && !s_ready {
+                    op = N3Builtin::LogUriOf;
+                }
+                if !op.ready(s_ready, o_ready) {
+                    return Err(format!("rule {rix}: unbound input to builtin {p}"));
+                }
+                n3_term_vars(&pat[0], &mut bound);
+                n3_term_vars(&pat[2], &mut bound);
+                builtins.push((op, pat[0].clone(), pat[2].clone()));
                 continue;
             }
             if p == not_includes {
@@ -2351,10 +2459,9 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                     if !n3_simple_term(&ia[0]) || !n3_simple_term(&ia[2]) {
                         return Err(format!("rule {rix}: non-simple term inside notIncludes"));
                     }
-                    guard_preds.insert(ip.to_string());
                 }
                 guard_subject_vars.push(sv.clone());
-                atoms.push(N3Atom::Guard { inner: inner.clone() });
+                guards.push(inner.clone());
                 continue;
             }
             if p.starts_with(SWAP_NS) || p == N3_RDF_FIRST || p == N3_RDF_REST {
@@ -2366,20 +2473,19 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                     "rule {rix}: non-simple term in join atom (blank/list/formula)"
                 ));
             }
-            premise_preds.insert(p.to_string());
-            atoms.push(N3Atom::Plain { pat: pat.clone(), plain_ix: n_plain });
-            n_plain += 1;
+            for t in [&pat[0], &pat[2]] {
+                n3_term_vars(t, &mut bound);
+                n3_term_vars(t, &mut plain_vars);
+            }
+            plain.push(pat.clone());
         }
-        // Counting propagation seeds emissions ONLY from N3Atom::Plain premise atoms
-        // (see `propagate` / the rematerialize seed). A rule with NO plain join atom — an empty
-        // premise `{}` rule or a builtin/guard-only premise — would therefore never fire in
-        // counting mode, so its conclusions would be missing from the maintained closure even
-        // though the batch engine (reason_n3_terms) derives them. Reject such rules so the graph
-        // runs in Fallback mode (always correct). See reviews 1868 / 1884.
-        if n_plain == 0 {
+        // Firings are found from the store joins a change matches. A rule with no store join
+        // (an empty premise, or builtins and guards only) needs the batch engine.
+        // See reviews 1868 / 1884.
+        if plain.is_empty() {
             return Err(format!(
                 "rule {rix}: premise has no plain join atom (empty or builtin/guard-only premise) \
-                 — outside the counting profile (seeds only from plain premise atoms)"
+                 — outside the counting profile"
             ));
         }
         // The guard subject (?UNSCOPED) must stay unbound: at most this one occurrence.
@@ -2391,7 +2497,7 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                 .map(|t| {
                     let mut vs = FxHashSet::default();
                     n3_term_vars(t, &mut vs);
-                    usize::from(vs.contains(sv))
+                    usize::from(vs.contains(sv.as_str()))
                 })
                 .sum();
             if occurrences > 1 {
@@ -2402,7 +2508,6 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
             }
         }
         // Conclusions: simple ground-predicate atoms, no blanks (existentials).
-        let mut conclusion_preds = FxHashSet::default();
         for c in &rule.conclusion {
             let Some(cp) = n3_pred_iri(&c[1]) else {
                 return Err(format!("rule {rix}: variable/non-IRI predicate in conclusion"));
@@ -2416,96 +2521,49 @@ fn n3_compile(parsed: &n3p::Parsed) -> Result<N3Compiled, String> {
                      (blank-node existential / list / formula)"
                 ));
             }
-            conclusion_preds.insert(cp.to_string());
         }
-        raws.push(RawRule {
-            atoms,
+        compiled.push(N3CompiledRule {
+            plain,
+            builtins,
+            guards,
             conclusions: rule.conclusion.clone(),
-            premise_preds,
-            conclusion_preds,
-            guard_preds,
+            plain_vars: plain_vars.into_iter().map(str::to_owned).collect(),
         });
     }
-    // Guard predicates must be input-only (derived by no rule).
-    let mut guard_preds: FxHashSet<String> = FxHashSet::default();
-    for r in &raws {
-        guard_preds.extend(r.guard_preds.iter().cloned());
-    }
-    for r in &raws {
-        if let Some(p) = r.conclusion_preds.iter().find(|p| guard_preds.contains(*p)) {
-            return Err(format!("negation over derived predicate {p} (not input-stratified)"));
-        }
-    }
-    // Predicate dependency graph → SCCs → recursive layers.
-    let mut node_ix: FxHashMap<String, usize> = FxHashMap::default();
-    let mut nodes: Vec<String> = Vec::new();
-    let ix_of = |p: &str, nodes: &mut Vec<String>, node_ix: &mut FxHashMap<String, usize>| {
-        *node_ix.entry(p.to_string()).or_insert_with(|| {
-            nodes.push(p.to_string());
-            nodes.len() - 1
-        })
-    };
-    let mut edges: FxHashMap<usize, FxHashSet<usize>> = FxHashMap::default();
-    for r in &raws {
-        for q in &r.premise_preds {
-            let qi = ix_of(q, &mut nodes, &mut node_ix);
-            for c in &r.conclusion_preds {
-                let ci = ix_of(c, &mut nodes, &mut node_ix);
-                edges.entry(qi).or_default().insert(ci);
-            }
-        }
-        for c in &r.conclusion_preds {
-            ix_of(c, &mut nodes, &mut node_ix);
-        }
-    }
-    let sccs = n3_sccs(nodes.len(), &edges);
-    let recursive: Vec<&Vec<usize>> = sccs
-        .iter()
-        .filter(|scc| {
-            scc.len() > 1 || edges.get(&scc[0]).is_some_and(|e| e.contains(&scc[0]))
-        })
-        .collect();
-    let scc_of: FxHashMap<usize, usize> = recursive
-        .iter()
-        .enumerate()
-        .flat_map(|(k, scc)| scc.iter().map(move |&n| (n, k)))
-        .collect();
-    let mut layer_rules: Vec<Vec<N3CompiledRule>> = vec![Vec::new(); recursive.len()];
-    let mut layer_in: Vec<FxHashSet<String>> = vec![FxHashSet::default(); recursive.len()];
-    let mut counted = Vec::new();
-    for r in &raws {
-        let compiled =
-            N3CompiledRule { atoms: r.atoms.clone(), conclusions: r.conclusions.clone() };
-        let in_sccs: FxHashSet<usize> = r
-            .conclusion_preds
-            .iter()
-            .filter_map(|p| scc_of.get(&node_ix[p]).copied())
-            .collect();
-        match in_sccs.len() {
-            0 => counted.push(compiled),
-            1 => {
-                let k = *in_sccs.iter().next().unwrap();
-                if !r.conclusion_preds.iter().all(|p| scc_of.get(&node_ix[p]) == Some(&k)) {
-                    return Err(
-                        "rule concludes both inside and outside a recursive component".into()
-                    );
+    let negates = compiled.iter().any(|r| !r.guards.is_empty());
+    let mut rules: Vec<Option<N3CompiledRule>> = compiled.into_iter().map(Some).collect();
+    let steps = crate::n3::strata::maintenance_order(&parsed.rules)?
+        .into_iter()
+        .map(|component| {
+            let mut step = N3Step {
+                layer: Vec::new(),
+                layer_heads: FxHashSet::default(),
+                counted: Vec::new(),
+                wave: component.wave,
+            };
+            for part in component.rules {
+                let rule = rules[part.rule].take().expect("a rule is in one component");
+                let heads = |own: bool| -> Vec<[N3Term; 3]> {
+                    let of = rule.conclusions.iter().zip(&part.feeds_own);
+                    of.filter(|&(_, &feeds)| feeds == own).map(|(c, _)| c.clone()).collect()
+                };
+                let (own, outside) = (heads(true), heads(false));
+                let any = || N3Term::Var(String::new());
+                step.layer_heads.extend(own.iter().map(|[_, p, o]| match o {
+                    N3Term::Var(_) => [any(), p.clone(), any()],
+                    _ => [any(), p.clone(), o.clone()],
+                }));
+                if !own.is_empty() {
+                    step.layer.push(N3CompiledRule { conclusions: own, ..rule.clone() });
                 }
-                layer_in[k].extend(r.premise_preds.iter().cloned());
-                layer_rules[k].push(compiled);
+                if !outside.is_empty() {
+                    step.counted.push(N3CompiledRule { conclusions: outside, ..rule });
+                }
             }
-            _ => return Err("rule concludes into two distinct recursive components".into()),
-        }
-    }
-    let layers: Vec<N3LayerDef> = recursive
-        .iter()
-        .enumerate()
-        .map(|(k, scc)| {
-            let mut relevant = std::mem::take(&mut layer_in[k]);
-            relevant.extend(scc.iter().map(|&n| nodes[n].clone()));
-            N3LayerDef { rules: std::mem::take(&mut layer_rules[k]), relevant }
+            step
         })
         .collect();
-    Ok(N3Compiled { counted, layers, guard_preds })
+    Ok(N3Compiled { steps, negates })
 }
 
 /// Iterative Tarjan SCC; emitted in DEPENDENCY-FIRST (topological) order of the condensation.
@@ -2567,8 +2625,8 @@ pub(crate) fn n3_sccs(n: usize, edges: &FxHashMap<usize, FxHashSet<usize>>) -> V
 
 /// The ONE checkpoint between the counting engine and a published closure.
 ///
-/// The counting engine evaluates guards over input-only predicates, so a cut (a search
-/// cut short, [`crate::n3::bounded`]) does not change what its guards read. The batch
+/// A cut (a search cut short, [`crate::n3::bounded`]) can leave out a derivation that a
+/// guard reads, so a guard over a cut run proves nothing. The batch
 /// engine refuses a negation over any run that recorded a cut, though, and the graph must
 /// end in exactly the state a batch run over the current facts would produce. So no
 /// counting result may stand while its run carries a cut and the rules negate.
@@ -2706,7 +2764,6 @@ impl MaterializedN3Graph {
             Err(reason) => (None, Some(reason)),
         };
         let base: FxHashSet<[N3Term; 3]> = parsed.facts.iter().cloned().collect();
-        let n_layers = compiled.as_ref().map_or(0, |c| c.layers.len());
         let mut g = MaterializedN3Graph {
             rules_src: rules_src.to_string(),
             compiled,
@@ -2719,7 +2776,7 @@ impl MaterializedN3Graph {
             mode: N3Mode::Fallback,
             counts: FxHashMap::default(),
             index: N3Index::default(),
-            layer_derived: vec![FxHashSet::default(); n_layers],
+            layered: FxHashSet::default(),
             fallback_closure: FxHashSet::default(),
             rebuilds: 0,
             strat_warning: None,
@@ -2797,29 +2854,21 @@ impl MaterializedN3Graph {
         [0, 1, 2].map(|i| map_blank_labels(&t[i], &from_ns).unwrap_or_else(|| t[i].clone()))
     }
 
-    /// Does mutating `t` require a full rebuild? (Guard predicates — their truth is baked
-    /// into every count — and `log:implies`-family predicates, which the batch engine would
-    /// parse as RULES, and formula values with variables that counting cannot emit.)
+    /// Does mutating `t` require a full rebuild? (`log:implies`-family predicates, which the
+    /// batch engine would parse as RULES, and formula values with variables that counting
+    /// cannot emit.)
     fn triggers_rebuild(&self, t: &[N3Term; 3]) -> bool {
         if t.iter().any(n3_variable_formula) {
             return true;
         }
         let Some(p) = n3_pred_iri(&t[1]) else { return true };
-        if p == n3_iri(N3_LOG, "implies")
-            || p == n3_iri(N3_LOG, "isImpliedBy")
-            || p == n3_iri(N3_LOG, "impliedBy")
-        {
-            return true;
-        }
-        self.compiled.as_ref().is_some_and(|c| c.guard_preds.contains(p))
+        matches!(p.strip_prefix(N3_LOG), Some("implies" | "isImpliedBy" | "impliedBy"))
     }
 
     /// Does any rule negate (a `log:notIncludes` guard)? Then a cut makes the batch engine
     /// refuse, and a counting result over a cut run cannot stand.
     fn negates(&self) -> bool {
-        self.compiled
-            .as_ref()
-            .is_some_and(|c| !c.guard_preds.is_empty())
+        self.compiled.as_ref().is_some_and(|c| c.negates)
     }
 
     /// The cut checkpoint over the graph's current run record ([`cut_gate::checkpoint`]).
@@ -2827,13 +2876,11 @@ impl MaterializedN3Graph {
         checkpoint(&self.cuts, self.negates(), op)
     }
 
-    /// Clear every derived structure (counts, closure index, layers, fallback closure).
+    /// Clear every derived structure (counts, closure index, layered facts, fallback closure).
     fn clear_derived(&mut self) {
         self.counts.clear();
         self.index = N3Index::default();
-        for d in &mut self.layer_derived {
-            d.clear();
-        }
+        self.layered.clear();
         self.fallback_closure.clear();
     }
 
@@ -2879,9 +2926,8 @@ impl MaterializedN3Graph {
         {
             self.cuts = counting_run;
             self.mode = N3Mode::Counting;
-            let pending: Vec<[N3Term; 3]> = self.base.iter().cloned().collect();
             let outcome = match self.gate(Op::Grow) {
-                Ok(ok) => self.propagate(ok, pending, true),
+                Ok(ok) => self.propagate(ok, None, Op::Grow),
                 Err(rebuild) => Err(rebuild),
             };
             match outcome {
@@ -2927,309 +2973,307 @@ impl MaterializedN3Graph {
         }
     }
 
-    fn in_any_layer(&self, f: &[N3Term; 3]) -> bool {
-        self.layer_derived.iter().any(|d| d.contains(f))
+    /// Is `f` in the closure for a reason other than a recursive layer?
+    fn supported(&self, f: &[N3Term; 3]) -> bool {
+        self.base.contains(f) || self.counts.contains_key(f)
     }
 
-    /// Round-based delta propagation (sign-homogeneous; see the module notes). Takes the
-    /// checkpoint's evidence that the run may count, and returns its result only through
-    /// the checkpoint again: `Err` (a cut the rules' negation cannot stand, or a delta the
-    /// counting engine could not settle) means the caller re-materializes.
+    /// Bring the closure's membership of `f` in line with what supports it. `Err` when the
+    /// closure grows past the fact allowance.
+    fn settle(&mut self, f: &[N3Term; 3], run: &mut N3Run) -> Result<(), String> {
+        let holds = self.supported(f) || self.layered.contains(f);
+        let moved = if holds { self.index.insert(f.clone()) } else { self.index.remove(f) };
+        if !moved {
+            return Ok(());
+        }
+        run.moves += 1;
+        if let Some(delta) = &mut run.delta {
+            delta.moved(f, holds);
+        }
+        if holds {
+            run.rounds.hold(self.index.all.len(), &run.cuts)?;
+        }
+        Ok(())
+    }
+
+    /// Carry a mutation of the base through the rules (see the module notes). `changed` holds
+    /// the facts that joined or left the base, already applied to it; `None` builds the
+    /// closure from the whole base. Takes the checkpoint's evidence that the run may count,
+    /// and returns its result only through the checkpoint again: `Err` (a cut the rules'
+    /// negation cannot stand, or a delta the counting engine could not settle) means the
+    /// caller re-materializes.
     fn propagate(
         &mut self,
         ok: CountingOk,
-        pending: Vec<[N3Term; 3]>,
-        inserting: bool,
+        changed: Option<&[[N3Term; 3]]>,
+        op: Op,
     ) -> Result<CountingOk, FullRebuild> {
         // A limit passed mid-propagation is reported by the checkpoint below, which reads
         // the run's refusal first.
-        match self.propagate_rounds(&ok, pending, inserting) {
+        match self.propagate_steps(&ok, changed) {
             Ok(true) => {}
             Ok(false) => return Err(FullRebuild::Diverged),
             Err(why) => return Err(FullRebuild::Refused(why)),
         }
-        self.gate(if inserting { Op::Grow } else { Op::Shrink })
+        self.gate(op)
     }
 
-    /// The rounds of [`propagate`](Self::propagate). Returns `Ok(false)` if evaluation met
-    /// unsupported data or an opposite-sign layer diff, and `Err` when the propagation ran
-    /// past its round or fact allowance or a term was refused for its size (GH #6854).
-    /// Each wave of the delta, and each round of a recursive layer's local fixpoint, is one
-    /// round of the propagation's [`bounded::ClosureRounds`].
-    fn propagate_rounds(
+    /// The steps of [`propagate`](Self::propagate). Returns `Ok(false)` if evaluation met
+    /// unsupported data or a count went out of range, and `Err` when the propagation ran past
+    /// its round or fact allowance or a term was refused for its size (GH #6854). The base
+    /// change, each wave of steps that changes the closure, and each round of a recursive
+    /// layer after its first, is one round of the propagation's [`bounded::ClosureRounds`].
+    fn propagate_steps(
         &mut self,
         ok: &CountingOk,
-        mut pending: Vec<[N3Term; 3]>,
-        inserting: bool,
+        changed: Option<&[[N3Term; 3]]>,
     ) -> Result<bool, String> {
         let Some(compiled) = self.compiled.clone() else {
             return Ok(false);
         };
-        let unsupported = Cell::new(false);
-        let cuts = self.cuts.clone();
-        let mut rounds = bounded::ClosureRounds::forward(&cuts);
-        let work = bounded::JoinWork::forward(&cuts);
-        while !pending.is_empty() {
-            let mut pend_set: FxHashSet<[N3Term; 3]> = pending.iter().cloned().collect();
-            for f in &pending {
-                if inserting {
+        let mut run = N3Run {
+            delta: changed.map(|_| N3Delta::default()),
+            moves: 0,
+            unsupported: Cell::new(false),
+            work: bounded::JoinWork::forward(&self.cuts),
+            rounds: bounded::ClosureRounds::forward(&self.cuts),
+            cuts: self.cuts.clone(),
+        };
+        match changed {
+            Some(changed) => {
+                for f in changed {
+                    self.settle(f, &mut run)?;
+                }
+            }
+            None => {
+                for f in &self.base {
                     self.index.insert(f.clone());
-                } else {
-                    self.index.remove(f);
                 }
             }
-            // Charged with the wave in the index, so the closure a propagation publishes
-            // (its last wave included) never holds more than the fact allowance.
-            rounds.round(self.index.all.len(), &cuts)?;
-            work.round();
-            let mut next: Vec<[N3Term; 3]> = Vec::new();
-            let mut queued: FxHashSet<[N3Term; 3]> = FxHashSet::default();
-            // 1. Recursive layers (dependency order), recomputed when touched. This runs
-            //    BEFORE the counted-rule step so a base↔layer ownership transfer is settled
-            //    while the round's delta can still be corrected — no derivation count has
-            //    been decremented yet (see the hand-off note below). Layers are emitted in
-            //    dependency-first order, so re-inserting a fact a later layer owns cannot
-            //    invalidate an already-recomputed earlier layer.
-            for li in 0..compiled.layers.len() {
-                let def = &compiled.layers[li];
-                let relevant = |f: &[N3Term; 3]| {
-                    n3_pred_iri(&f[1]).is_some_and(|p| def.relevant.contains(p))
-                };
-                if !pending.iter().any(relevant) {
-                    continue;
-                }
-                let (added, removed) =
-                    self.recompute_layer(ok, &compiled, li, &unsupported, &mut rounds)?;
-                if unsupported.get() {
-                    self.data_fallback =
-                        Some("evaluation met data outside the builtin-parity whitelist".into());
-                    return Ok(false);
-                }
-                // Monotone rules + fixed guards ⇒ diffs normally share the round's sign. The
-                // exception is a base↔layer OWNERSHIP TRANSFER: a fact that is both asserted
-                // and layer-derivable is excluded from `layer_derived` while asserted (it
-                // seeds the local fixpoint), so deleting its base copy makes it APPEAR in the
-                // layer diff (and asserting an already-derived fact makes it vanish) without
-                // its closure membership changing. That is a state hand-off, not a data
-                // disqualification — and the layer fixpoint just recomputed above IS the
-                // targeted local re-derivation that decides it, so settle it here instead of
-                // re-materializing the whole closure. Anything the hand-off does not explain
-                // is still a genuine opposite-sign diff: bail and let the caller rebuild.
-                if inserting {
-                    // A fact may only leave the layer because it is now independently
-                    // present (asserted, counted, or owned by another layer).
-                    let handed_off = removed.iter().all(|f| {
-                        self.index.contains(f)
-                            && (self.base.contains(f)
-                                || self.counts.contains_key(f)
-                                || self.in_any_layer(f))
-                    });
-                    if !handed_off {
-                        return Ok(false);
-                    }
-                    for f in added {
-                        if !self.index.contains(&f) && queued.insert(f.clone()) {
-                            next.push(f);
-                            rounds.hold(self.index.all.len().saturating_add(next.len()), &cuts)?;
-                        }
-                    }
-                } else {
-                    // A fact may only enter the layer because this round removed the base
-                    // copy it was charged to; it never left the closure, so put it back and
-                    // drop it from the round's delta — nothing downstream of it changed.
-                    if !added.iter().all(|f| pend_set.contains(f)) {
-                        return Ok(false);
-                    }
-                    for f in &added {
-                        self.index.insert(f.clone());
-                        pend_set.remove(f);
-                    }
-                    if !added.is_empty() {
-                        pending.retain(|f| pend_set.contains(f));
-                    }
-                    for f in removed {
-                        if self.index.contains(&f)
-                            && !self.base.contains(&f)
-                            && !self.counts.contains_key(&f)
-                            && !self.in_any_layer(&f)
-                            && queued.insert(f.clone())
-                        {
-                            next.push(f);
-                        }
-                    }
-                }
+        }
+        run.round(&self.index)?;
+        let mut last_wave = None;
+        for step in &compiled.steps {
+            // Nothing changed, or every change was undone: the rest reads what it read.
+            if run.delta.as_ref().is_some_and(|d| d.plus.all.is_empty() && d.minus.all.is_empty()) {
+                break;
             }
-            // 2. Counted rules: the delta-rewriting emission multiset.
-            let mut emissions: Vec<[N3Term; 3]> = Vec::new();
-            {
-                let cx = N3Cx {
-                    facts: &self.index,
-                    guards: &self.index,
-                    delta: Some((&pend_set, inserting)),
-                    unsupported: &unsupported,
-                    cuts: &cuts,
-                    work: &work,
-                };
-                for rule in &compiled.counted {
-                    for atom in &rule.atoms {
-                        let N3Atom::Plain { pat, plain_ix } = atom else { continue };
-                        for f in &pending {
-                            if f[1] != pat[1] {
-                                continue;
-                            }
-                            for b in n3_fire(rule, &cx, Some((*plain_ix, f))) {
-                                n3_emit(rule, &b, &mut emissions);
-                            }
-                        }
-                    }
-                }
-            }
-            if unsupported.get() {
+            let moves = run.moves;
+            let kept = self.maintain_layer(ok, step, &mut run)?
+                && self.maintain_counts(ok, &step.counted, &mut run)?;
+            if run.unsupported.get() {
                 self.data_fallback =
                     Some("evaluation met data outside the builtin-parity whitelist".into());
+            }
+            if !kept {
                 return Ok(false);
             }
-            // A term refused for its size was not built: the wave is incomplete, so stop
-            // before counting it (the checkpoint hands the closure to the checked engine).
-            if let Some(refused) = cuts.refusal() {
-                return Err(refused);
+            if run.moves != moves && last_wave != Some(step.wave) {
+                last_wave = Some(step.wave);
+                run.round(&self.index)?;
             }
-            if inserting {
-                for g in emissions {
-                    let c = self.counts.entry(g.clone()).or_insert(0);
-                    *c += 1;
-                    if *c == 1
-                        && !self.index.contains(&g)
-                        && !self.in_any_layer(&g)
-                        && queued.insert(g.clone())
-                    {
-                        next.push(g);
-                        // Each new distinct fact is checked as it is collected.
-                        rounds.hold(self.index.all.len().saturating_add(next.len()), &cuts)?;
-                    }
-                }
-            } else {
-                for g in emissions {
-                    match self.counts.get_mut(&g) {
-                        Some(c) if *c > 1 => *c -= 1,
-                        Some(_) => {
-                            self.counts.remove(&g);
-                            if self.index.contains(&g)
-                                && !self.base.contains(&g)
-                                && !self.in_any_layer(&g)
-                                && queued.insert(g.clone())
-                            {
-                                next.push(g);
-                            }
-                        }
-                        None => debug_assert!(false, "N3 derivation-count underflow"),
-                    }
-                }
-            }
-            pending = next;
         }
         Ok(true)
     }
 
-    /// Re-run layer `li`'s local fixpoint over the current closure's relevant-predicate
-    /// extents; returns the (added, removed) diff of the layer's derived contribution.
-    /// Each round of the local fixpoint is charged to the propagation's `rounds`, with the
-    /// closure's facts plus the layer's new ones; `Err` past that allowance or when a term
-    /// was refused for its size (the layer is then left as it was).
-    fn recompute_layer(
+    /// Adjust the derivation counts of `rules`, whose premises read nothing they conclude,
+    /// by exactly the firings the delta adds and removes, and the closure with them.
+    ///
+    /// A firing is a binding of the store joins under which every guard permits. Joins and
+    /// guards change one position at a time: with join `i` on a changed fact, the joins
+    /// before it read the old closure and everything after it (guards included) the new
+    /// one; then the guards change over bindings the old closure already held.
+    ///
+    /// Returns `Ok(false)` on unsupported data or a count out of range.
+    fn maintain_counts(
         &mut self,
         _ok: &CountingOk,
-        compiled: &N3Compiled,
-        li: usize,
-        unsupported: &Cell<bool>,
-        rounds: &mut bounded::ClosureRounds,
-    ) -> Result<LayerDiff, String> {
-        let def = &compiled.layers[li];
-        let cuts = self.cuts.clone();
-        // Seed: relevant facts of the closure, minus the layer's own (possibly stale)
-        // contribution — unless a fact is independently present (base / counted).
-        let mut seed: Vec<[N3Term; 3]> = Vec::new();
-        for p in &def.relevant {
-            if let Some(facts) = self.index.pred.get(&N3Term::Iri(p.clone())) {
-                for f in facts {
-                    let stale_own = self.layer_derived[li].contains(f)
-                        && !self.base.contains(f)
-                        && !self.counts.contains_key(f);
-                    if !stale_own {
-                        seed.push(f.clone());
+        rules: &[N3CompiledRule],
+        run: &mut N3Run,
+    ) -> Result<bool, String> {
+        let mut net: FxHashMap<[N3Term; 3], i64> = FxHashMap::default();
+        for rule in rules {
+            let cx = run.cx(&self.index);
+            let (mut gained, mut lost) = (Vec::new(), Vec::new());
+            let Some(d) = &run.delta else {
+                let start = N3Start::over(N3View::New, NB::default());
+                for b in n3_fire(rule, &cx, start, Some(N3View::New)) {
+                    n3_emit(rule, &b, &mut gained);
+                }
+                gained.into_iter().for_each(|f| *net.entry(f).or_default() += 1);
+                continue;
+            };
+            for (facts, out) in [(&d.plus, &mut gained), (&d.minus, &mut lost)] {
+                n3_fire_on(rule, &cx, |pat| facts.matching(pat), [N3View::Old, N3View::New], out);
+            }
+            for b in n3_guard_changes(rule, &cx, N3View::Old) {
+                match [N3View::Old, N3View::New].map(|v| n3_permitted(rule, &cx, &b, v)) {
+                    [false, true] => n3_emit(rule, &b, &mut gained),
+                    [true, false] => n3_emit(rule, &b, &mut lost),
+                    _ => {}
+                }
+            }
+            gained.into_iter().for_each(|f| *net.entry(f).or_default() += 1);
+            lost.into_iter().for_each(|f| *net.entry(f).or_default() -= 1);
+        }
+        if !run.complete()? {
+            return Ok(false);
+        }
+        for (f, change) in net {
+            let held = self.counts.get(&f).copied().unwrap_or(0);
+            let Ok(count) = u32::try_from(i64::from(held) + change) else {
+                debug_assert!(false, "N3 derivation count out of range: {held} {change:+}");
+                return Ok(false);
+            };
+            if count == 0 {
+                self.counts.remove(&f);
+            } else {
+                self.counts.insert(f.clone(), count);
+            }
+            self.settle(&f, run)?;
+        }
+        Ok(true)
+    }
+
+    /// Delete-and-rederive for the rules of the recursive component of `step`.
+    ///
+    /// Everything resting on a firing the delta removed (a join lost its fact, or a guard
+    /// now matches) leaves the layer, transitively; then every fact missing from the closure
+    /// that one firing over what remains still concludes comes back, and the additions are
+    /// chased to a fixpoint. A fact the base or a count supports stays in the closure
+    /// throughout, so nothing past it is taken down.
+    ///
+    /// Taking facts out only to put most of them back costs more than evaluating the
+    /// component anew, so past [`N3_LAYER_KEEP`] the rest goes too and the component is
+    /// rebuilt from what it reads, as at construction.
+    ///
+    /// Returns `Ok(false)` on unsupported data.
+    fn maintain_layer(
+        &mut self,
+        _ok: &CountingOk,
+        step: &N3Step,
+        run: &mut N3Run,
+    ) -> Result<bool, String> {
+        let rules = &step.layer;
+        if rules.is_empty() {
+            return Ok(true);
+        }
+        run.work.round();
+        let extent: usize = step.layer_heads.iter().map(|pat| self.index.extent(pat)).sum();
+        // What goes: still in the closure until all of it is known.
+        let mut gone: Vec<[N3Term; 3]> = Vec::new();
+        // Of a rebuild: the delta so far, the facts taken out and not back yet, those gained.
+        let mut rebuilt = None;
+        let mut found = Vec::new();
+        if let Some(d) = &run.delta {
+            let cx = run.cx(&self.index);
+            for rule in rules {
+                n3_fire_on(rule, &cx, |pat| d.minus.matching(pat), [N3View::Old; 2], &mut found);
+                for b in n3_guard_changes(rule, &cx, N3View::Old) {
+                    if n3_permitted(rule, &cx, &b, N3View::Old)
+                        && !n3_permitted(rule, &cx, &b, N3View::New)
+                    {
+                        n3_emit(rule, &b, &mut found);
                     }
                 }
             }
         }
-        let seed_set: FxHashSet<[N3Term; 3]> = seed.iter().cloned().collect();
-        let mut local = N3Index::default();
-        for f in &seed {
-            local.insert(f.clone());
+        loop {
+            if !run.complete()? {
+                return Ok(false);
+            }
+            let last = gone.len();
+            for f in found.drain(..) {
+                if self.layered.remove(&f) && !self.supported(&f) {
+                    gone.push(f);
+                }
+            }
+            if gone.len() == last {
+                for f in &gone {
+                    self.settle(f, run)?;
+                }
+                break;
+            }
+            run.round(&self.index)?;
+            if gone.len() > extent / N3_LAYER_KEEP {
+                let heads = step.layer_heads.iter();
+                let mut held: FxHashSet<_> =
+                    heads.flat_map(|pat| self.index.matching(pat)).collect();
+                held.retain(|f| self.layered.remove(f) && !self.supported(f));
+                held.extend(gone);
+                held.iter().for_each(|f| {
+                    self.index.remove(f);
+                });
+                run.moves += held.len();
+                rebuilt = run.delta.take().map(|delta| (delta, held, Vec::new()));
+                break;
+            }
+            let cx = run.cx(&self.index);
+            for rule in rules {
+                n3_fire_on(rule, &cx, |_| &gone[last..], [N3View::Old; 2], &mut found);
+            }
         }
-        let mut pending = seed;
-        // Facts the local fixpoint holds that the closure does not (yet): with the
-        // closure's own, what the closure would hold.
-        let mut grown = 0usize;
-        // Each local round's own join-work allowance, apart from the enclosing wave's.
-        let work = bounded::JoinWork::forward(&cuts);
-        while !pending.is_empty() {
-            rounds.round(self.index.all.len().saturating_add(grown), &cuts)?;
-            work.round();
-            let mut emissions = Vec::new();
-            {
-                let cx = N3Cx {
-                    facts: &local,
-                    guards: &self.index,
-                    delta: None,
-                    unsupported,
-                    cuts: &cuts,
-                    work: &work,
-                };
-                for rule in &def.rules {
-                    for atom in &rule.atoms {
-                        let N3Atom::Plain { pat, plain_ix } = atom else { continue };
-                        for f in &pending {
-                            if f[1] != pat[1] {
-                                continue;
-                            }
-                            for b in n3_fire(rule, &cx, Some((*plain_ix, f))) {
-                                n3_emit(rule, &b, &mut emissions);
-                            }
+
+        let cx = run.cx(&self.index);
+        for rule in rules {
+            let from = match &run.delta {
+                None => vec![NB::default()],
+                Some(d) => {
+                    n3_fire_on(rule, &cx, |pat| d.plus.matching(pat), [N3View::New; 2], &mut found);
+                    for b in n3_guard_changes(rule, &cx, N3View::New) {
+                        if n3_permitted(rule, &cx, &b, N3View::New) {
+                            n3_emit(rule, &b, &mut found);
                         }
                     }
+                    n3_partials(rule, rule.conclusions.iter(), &[&d.minus])
+                }
+            };
+            for from in from {
+                let start = N3Start::over(N3View::New, from);
+                for b in n3_fire(rule, &cx, start, Some(N3View::New)) {
+                    n3_emit(rule, &b, &mut found);
                 }
             }
-            if unsupported.get() {
-                return Ok((Vec::new(), Vec::new()));
-            }
-            if let Some(refused) = cuts.refusal() {
-                return Err(refused);
+        }
+        loop {
+            if !run.complete()? {
+                return Ok(false);
             }
             let mut fresh = Vec::new();
-            for g in emissions {
-                if local.insert(g.clone()) {
-                    if !self.index.contains(&g) {
-                        grown += 1;
-                        rounds.hold(self.index.all.len().saturating_add(grown), &cuts)?;
+            for f in found.drain(..) {
+                if !self.index.contains(&f) {
+                    self.layered.insert(f.clone());
+                    self.settle(&f, run)?;
+                    if let Some((_, held, joined)) = &mut rebuilt {
+                        if !held.remove(&f) {
+                            joined.push(f.clone());
+                        }
                     }
-                    fresh.push(g);
+                    fresh.push(f);
                 }
             }
-            pending = fresh;
+            if fresh.is_empty() {
+                if let Some((mut delta, held, joined)) = rebuilt {
+                    held.iter().for_each(|f| delta.moved(f, false));
+                    joined.iter().for_each(|f| delta.moved(f, true));
+                    run.delta = Some(delta);
+                }
+                // What the wave's other steps may spend does not depend on the layer.
+                run.work.round();
+                return Ok(true);
+            }
+            run.round(&self.index)?;
+            let cx = run.cx(&self.index);
+            for rule in rules {
+                n3_fire_on(rule, &cx, |_| &fresh, [N3View::New; 2], &mut found);
+            }
         }
-        let new_derived: FxHashSet<[N3Term; 3]> =
-            local.all.into_iter().filter(|f| !seed_set.contains(f)).collect();
-        let added: Vec<[N3Term; 3]> =
-            new_derived.difference(&self.layer_derived[li]).cloned().collect();
-        let removed: Vec<[N3Term; 3]> =
-            self.layer_derived[li].difference(&new_derived).cloned().collect();
-        self.layer_derived[li] = new_derived;
-        Ok((added, removed))
     }
 
     /// Insert base facts (set semantics; facts with variables outside formulas are ignored).
-    /// Counting mode updates incrementally; guard-predicate / implies-as-data deltas,
-    /// formula values with variables, and any mutation in fallback mode re-materialize.
+    /// Counting mode updates incrementally; implies-as-data deltas, formula values with
+    /// variables, and any mutation in fallback mode re-materialize. Under negation an insert
+    /// can also take derived facts out of the closure, and a delete can add some.
     /// Returns how many facts joined the base.
     pub fn insert(&mut self, facts: &[[N3Term; 3]]) -> usize {
         let mut added = Vec::new();
@@ -3255,15 +3299,11 @@ impl MaterializedN3Graph {
             self.rematerialize(Truncation::top_level_with(limits), Truncation::top_level_with(limits));
             return added.len();
         }
-        let pending: Vec<[N3Term; 3]> = added
-            .iter()
-            .filter(|f| !self.index.contains(f))
-            .cloned()
-            .collect();
-        // An insert only adds facts, so a cut it records has its cause present: it joins
-        // the graph's record, and the checkpoint decides whether the counting result stands.
+        // Without negation an insert only adds facts, so a cut it records has its cause
+        // present: it joins the graph's record. With negation the checkpoint lets no cut
+        // stand.
         let outcome = match self.gate(Op::Grow) {
-            Ok(ok) => self.propagate(ok, pending, true),
+            Ok(ok) => self.propagate(ok, Some(&added), Op::Grow),
             Err(rebuild) => Err(rebuild),
         };
         if let Err(_rebuild) = outcome {
@@ -3297,13 +3337,8 @@ impl MaterializedN3Graph {
         let outcome = if rebuild || self.mode == N3Mode::Fallback {
             Err(FullRebuild::Diverged)
         } else {
-            let pending: Vec<[N3Term; 3]> = removed
-                .iter()
-                .filter(|f| !self.counts.contains_key(*f) && !self.in_any_layer(f))
-                .cloned()
-                .collect();
             match self.gate(Op::Shrink) {
-                Ok(ok) => self.propagate(ok, pending, false),
+                Ok(ok) => self.propagate(ok, Some(&removed), Op::Shrink),
                 Err(rebuild) => Err(rebuild),
             }
         };
@@ -3380,8 +3415,8 @@ impl MaterializedN3Graph {
             .or(self.cut_fallback.as_deref())
     }
 
-    /// How many times a mutation re-materialized from scratch (guard-predicate deltas,
-    /// implies-as-data, and every mutation in fallback mode).
+    /// How many times a mutation re-materialized from scratch (implies-as-data, a counting
+    /// run cut short, and every mutation in fallback mode).
     pub fn full_rebuilds(&self) -> usize {
         self.rebuilds
     }
@@ -3414,7 +3449,7 @@ mod tests {
     }
 
     /// A cut lasts only while the facts that caused it are present. An invalid regex
-    /// under `string:scrape` cuts the rebuild and the negation over `:blocked` is refused;
+    /// under `string:scrape` cuts the run and the negation over `:blocked` is refused;
     /// once that fact is deleted (or replaced by a clean one) the next rebuild records no
     /// cut and equals a fresh graph over the remaining facts.
     #[test]
@@ -3447,12 +3482,13 @@ mod tests {
         };
 
         let mut g = MaterializedN3Graph::new(rules, &base).expect("rules");
-        assert_eq!(g.mode(), N3Mode::Fallback);
+        assert_eq!(g.mode(), N3Mode::Counting);
         assert!(g.contains(&allowed_b) && g.cuts.get().is_none());
 
-        // The invalid regex cuts the rebuild; the negation is refused (fail closed).
+        // The invalid regex cuts the run; the negation is refused (fail closed).
         let bad = [iri("b"), iri("pat"), lit("(")];
         g.insert(std::slice::from_ref(&bad));
+        assert_eq!(g.mode(), N3Mode::Fallback);
         assert!(g.cuts.get().is_some(), "the invalid regex is a cut");
         assert!(
             !g.contains(&allowed_b),
