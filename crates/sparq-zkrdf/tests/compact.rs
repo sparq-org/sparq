@@ -88,6 +88,9 @@ fn same_with(
             assert_eq!(typed.0, compact.0, "{query}");
             Ok([typed.1, compact.1])
         }
+        // A comparison without a proof on a hidden term reads as an
+        // expression in the compact profile.
+        (Err(a @ Error::UnsupportedComparison), Err(Error::UnsupportedQuery)) => Err(a),
         (Err(a), Err(b)) => {
             assert_eq!(a, b, "{query}");
             Err(a)

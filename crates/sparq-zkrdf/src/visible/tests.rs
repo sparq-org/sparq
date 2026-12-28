@@ -461,7 +461,7 @@ fn cells(p: &Presentation) -> Vec<Vec<String>> {
 }
 
 fn ranges(p: &Presentation) -> usize {
-    p.ranges.len()
+    p.range_proof.as_ref().map_or(0, |proof| proof.ranges.len())
 }
 
 #[test]
@@ -1179,7 +1179,7 @@ fn claim(
     let (pending, input) = credential.init(&view, &mut Default::default()).unwrap();
     let mut commitments = vec![];
     crate::frame(&mut commitments, &input);
-    let p = crate::assemble(
+    let p = crate::assemble_compact(
         request,
         vec![view],
         result,
