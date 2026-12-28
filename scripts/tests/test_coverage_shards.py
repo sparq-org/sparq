@@ -6,9 +6,12 @@ runner leg exists for each one: a shard no matrix names is measured by nothing. 
 `--print-crates` is executed, so there is no cargo, network or measurement.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import unittest
 
 import yaml
@@ -50,6 +53,22 @@ class CoverageShards(unittest.TestCase):
             env = next(s["env"] for s in job["steps"] if "./scripts/coverage.sh" in s.get("run", ""))
             self.assertEqual(env["COVERAGE_SHARD"], "${{ matrix.shard }}")
             self.assertEqual(env.get("COVERAGE_TIER"), tier)
+
+    def test_check_tracked_fails_when_a_crate_loses_its_row(self):
+        rows = json.loads((ROOT / "bench/coverage-floor.json").read_text())
+        self.assertEqual(self.check_tracked(rows).returncode, 0)
+        del rows["crates"]["sparq-lws-core"]
+        result = self.check_tracked(rows)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sparq-lws-core: no row", result.stdout + result.stderr)
+
+    def check_tracked(self, rows):
+        with tempfile.TemporaryDirectory() as scratch:
+            floor = Path(scratch, "floor.json")
+            floor.write_text(json.dumps(rows))
+            return subprocess.run([sys.executable, str(ROOT / "scripts/coverage-gate.py"),
+                                   "--check-tracked", "--floor", str(floor)],
+                                  capture_output=True, text=True)
 
 
 if __name__ == "__main__":
