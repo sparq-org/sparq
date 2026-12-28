@@ -1217,6 +1217,9 @@ impl<'a> Validator<'a> {
             wanted: Wanted::Results,
         };
         let mut frame = Frame::new(root, caller_member_depth);
+        // The limits count the results that the caller already has.
+        frame.out = std::mem::take(out);
+        frame.first_result = frame.out.len();
         let mut callers: Vec<Frame> = Vec::new();
         loop {
             if let Some(request) = frame.waiting.next() {
@@ -1279,7 +1282,7 @@ impl<'a> Validator<'a> {
         for failure in &frame.failures {
             crate::functions::record_failure(failure);
         }
-        out.append(&mut frame.out);
+        *out = frame.out;
     }
 
     /// Finds the value nodes of `frame` or evaluates its next component. Returns
@@ -1483,6 +1486,9 @@ impl<'a> Validator<'a> {
         values: &mut ValueNodes,
         out: &mut Vec<ValidationResult>,
     ) {
+        if self.limits.stopped(out.len()) {
+            return;
+        }
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
         // (sq-pb0wm) Per-constraint-statement RDF-1.2 reified-annotation

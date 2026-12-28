@@ -376,7 +376,6 @@ fn a_deadline_interrupts_a_query_inside_a_shape() {
     );
 }
 
-#[cfg(feature = "shacl-af")]
 /// Property shapes nested far deeper than the call stack goes, on a graph where each
 /// level doubles the number of value nodes. Only a check at each nested shape ends this.
 #[test]
@@ -385,7 +384,10 @@ fn a_deadline_interrupts_deeply_nested_shapes() {
     let data = ttl("ex:a ex:p ex:a , ex:b . ex:b ex:p ex:a , ex:b .");
     let mut shapes = String::from("ex:S0 sh:targetNode ex:a ; sh:property ex:S1 . ");
     for level in 1..LEVELS {
-        shapes += &format!("ex:S{level} sh:path ex:p ; sh:property ex:S{} . ", level + 1);
+        shapes += &format!(
+            "ex:S{level} sh:path ex:p ; sh:property ex:S{} . ",
+            level + 1
+        );
     }
     shapes += &format!("ex:S{LEVELS} sh:path ex:p ; sh:class ex:None . ");
     let start = Instant::now();
@@ -406,6 +408,7 @@ fn a_deadline_interrupts_deeply_nested_shapes() {
     );
 }
 
+#[cfg(feature = "shacl-af")]
 #[test]
 fn rules_apply_in_the_inferred_domain_and_under_the_budget() {
     use sparq_shacl::FactDomain;

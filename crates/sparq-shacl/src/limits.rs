@@ -180,8 +180,18 @@ mod tests {
         let nodes: String = (0..NODES)
             .map(|i| format!("ex:n{i} a ex:T ; ex:p {i} . "))
             .collect();
+        capped_on(&nodes, shapes, max_rows, f)
+    }
+
+    /// [`capped`] over the graph `nodes`.
+    fn capped_on(
+        nodes: &str,
+        shapes: &str,
+        max_rows: usize,
+        f: impl FnOnce(&Graph, &Graph, &ShapesModel) -> usize,
+    ) -> usize {
         let load = |body: &str| Graph::load_str(&format!("{TTL}{body}"), "turtle").unwrap();
-        let (data, shapes) = (load(&nodes), load(shapes));
+        let (data, shapes) = (load(nodes), load(shapes));
         let budget = QueryBudget {
             max_rows: Some(max_rows),
             ..QueryBudget::unlimited()
@@ -212,6 +222,73 @@ mod tests {
             assert!(produced <= 10 + 1024, "{shapes}: {produced}");
             capped(shapes, NODES - 1, validate);
         }
+    }
+
+    /// The cap counts the results of all shapes that are open, whether these are on
+    /// the call stack or on the heap.
+    #[test]
+    fn nested_shapes_stop_at_the_row_cap() {
+        let results = |data: &Graph, _: &Graph, model: &ShapesModel| {
+            crate::validate_with_model(data, model).results.len()
+        };
+        const ITEMS: usize = 100;
+        let items = (0..ITEMS).map(|i| format!("ex:n{i} ex:hub ex:h . ex:h ex:item ex:n{i} . "));
+        let data = format!("ex:a ex:p ex:a . {}", items.collect::<String>());
+        for depth in [1, 7, 8, 9, 10, 12, 40] {
+            // The last shape gives ITEMS results for each value of the one above it.
+            let mut chain = String::from("ex:S0 sh:targetNode ex:a ; sh:property ex:S1 . ");
+            for level in 1..depth {
+                chain += &format!(
+                    "ex:S{level} sh:path ex:p ; sh:property ex:S{} . ",
+                    level + 1
+                );
+            }
+            chain += &format!(
+                "ex:S{depth} sh:path ( ex:p [ sh:inversePath ex:start ] ) ; sh:property ex:End .
+                 ex:End sh:path ( ex:hub ex:item ) ; sh:class ex:None . "
+            );
+            let starts = (0..ITEMS).map(|i| format!("ex:n{i} ex:start ex:a . "));
+            let data = format!("{data}{}", starts.collect::<String>());
+            let produced = capped_on(&data, &chain, 10, results);
+            assert_eq!(produced, ITEMS, "depth {depth}");
+        }
+        // Constraints on both sides of the nested shape, whichever is evaluated first.
+        let own = "sh:nodeKind sh:Literal ; sh:in ( ex:b ) ; sh:hasValue ex:b ; sh:class ex:None";
+        let mut chain = String::from("ex:S0 sh:targetNode ex:a ; sh:property ex:S1 . ");
+        for level in 1..400 {
+            let child = level + 1;
+            chain += &format!("ex:S{level} sh:path ex:p ; sh:property ex:S{child} ; {own} . ");
+        }
+        let produced = capped_on(&data, &chain, 10, results);
+        assert_eq!(produced, 11);
+    }
+
+    #[cfg(feature = "shacl-af")]
+    #[test]
+    fn a_walk_to_the_focus_nodes_of_a_rule_stops_at_a_limit() {
+        let load = |body: &str| Graph::load_str(&format!("{TTL}{body}"), "turtle").unwrap();
+        // Each focus node starts a walk along the rest of the chain.
+        const LINKS: usize = 20_000;
+        let links = (0..LINKS).map(|i| format!("ex:n{i} a ex:T ; ex:p ex:n{} . ", i + 1));
+        let data = load(&links.collect::<String>());
+        let shapes = load(
+            "ex:G sh:entailment sh:RulesEntailment .
+             ex:S sh:targetClass ex:T ; sh:property [ sh:path [ sh:zeroOrMorePath ex:p ] ;
+                 sh:property [ sh:path ex:q ; sh:values ex:o ] ] .
+             ex:R sh:targetNode ex:n0 ; sh:rule [ a sh:TripleRule ; sh:expectedPredicate ex:q ;
+                 sh:subject sh:this ; sh:predicate ex:r ; sh:object ex:o ] .",
+        );
+        let start = std::time::Instant::now();
+        let budget = QueryBudget {
+            deadline: Some(start + std::time::Duration::from_millis(300)),
+            ..QueryBudget::unlimited()
+        };
+        let model = ShapesModel::parse(&shapes);
+        let ended = with_budget(&budget, || {
+            crate::validate_strict_with_model(&data, &model).is_err()
+        });
+        assert_eq!(ended.unwrap_err(), "query budget exceeded (timeout)");
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 
     #[cfg(feature = "shacl-af")]

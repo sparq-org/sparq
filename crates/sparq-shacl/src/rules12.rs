@@ -580,6 +580,7 @@ fn property_foci(
 ) -> Result<Vec<Term>, String> {
     let view = GraphView::new(data);
     let g = GraphView::new(shapes);
+    let limits = crate::functions::limits();
     // The foci of each shape are kept until its last child in `order` has used them.
     let order = ancestors_first(model, parents, sid)?;
     let mut uses: FxHashMap<usize, usize> = FxHashMap::default();
@@ -594,6 +595,9 @@ fn property_foci(
             let parent = &model.shapes[parent_id];
             if let Some(path) = &parent.path {
                 for focus in foci {
+                    if limits.stopped(0) {
+                        return Err("Rule evaluation stopped".into());
+                    }
                     let mut values = path.values(&view, focus);
                     for expr in g.objects(&parent.node, &sh("values")) {
                         values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
