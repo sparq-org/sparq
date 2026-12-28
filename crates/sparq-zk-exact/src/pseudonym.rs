@@ -53,8 +53,8 @@ impl Pseudonym {
     }
 }
 
-// Cleared on drop. The bits and the sponge state that the gadgets allocate
-// from it are not, beyond the assignment that the prover clears.
+// Cleared on drop. The native sponge state, and the bits and states that the
+// gadgets allocate, are not cleared beyond the assignment of the prover.
 #[derive(Clone, Default)]
 pub(crate) struct Opening {
     pub secret: Fr,

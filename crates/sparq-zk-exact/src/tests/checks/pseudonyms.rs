@@ -566,7 +566,8 @@ fn atomic_pair_and_ordinary_challenges_share_one_store() {
     });
     assert!(results.contains(&Ok(())) && results.contains(&Err(Error::Replay)));
     pair(if results[0].is_err() { 7 } else { 8 }, 6).unwrap();
-    // A pair stays spent if either of its names is lost.
+    // A pseudonym stays spent if the name of its challenge is lost, and a
+    // challenge if the name of its pseudonym is.
     let file = |prefix: &str, b: u8| {
         let name = URL_SAFE_NO_PAD.encode([b; 32]);
         temp.path().join(format!("{prefix}u{name}"))
@@ -575,4 +576,10 @@ fn atomic_pair_and_ordinary_challenges_share_one_store() {
     assert_eq!(pair(9, 2), Err(Error::Replay));
     std::fs::remove_file(file("nym-", 3)).unwrap();
     assert_eq!(pair(4, 10), Err(Error::Replay));
+    // The same holds after a crash before the last write, once it is retried.
+    std::fs::write(file("nym-", 20), []).unwrap();
+    std::fs::hard_link(file("nym-", 20), file("", 21)).unwrap();
+    assert_eq!(pair(22, 20), Err(Error::Replay));
+    std::fs::remove_file(file("", 21)).unwrap();
+    assert_eq!(pair(23, 20), Err(Error::Replay));
 }

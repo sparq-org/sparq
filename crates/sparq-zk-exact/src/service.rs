@@ -826,17 +826,24 @@ impl DirectoryStore<'_> {
             // One name and no content is an uncommitted reservation, which
             // is reusable after a crash. Persist it before creating the
             // second name. The one atomic link publishes both the challenge
-            // and nlink == 2. The byte written after it keeps the pair spent
-            // if one of the two names is lost later.
+            // and nlink == 2. The byte written after it keeps the pseudonym
+            // spent if the challenge name is lost later. Losing the `nym-`
+            // name frees it, so every marker must be kept.
             let reservation = self.path.join(format!("nym-{}", mb(&n)));
             let mut marker = match create.open(&reservation) {
                 Ok(file) => file,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let mut options = OpenOptions::new();
                     let file = options.write(true).open(&reservation);
-                    let file = file.map_err(|_| Error::Store)?;
+                    let mut file = file.map_err(|_| Error::Store)?;
                     let state = file.metadata().map_err(|_| Error::Store)?;
                     if state.nlink() != 1 || state.len() != 0 {
+                        // A crash can also come between the link and the byte.
+                        if state.len() == 0 {
+                            file.write_all(&[1])
+                                .and_then(|_| file.sync_all())
+                                .map_err(|_| Error::Store)?;
+                        }
                         return Err(Error::Replay);
                     }
                     file
