@@ -316,6 +316,11 @@ variables. For CONSTRUCT they are the variables of the template. A GROUP BY key
 outside the projection stays hidden, so only a comparison with a constant can
 use it. A comparison of a shown variable needs no range proof.
 
+This rule limits what an expression reads. It does not hide anything. The
+verifier of a CONSTRUCT still sees every named variable of the pattern, also
+those outside the template. To hide such a term, write a blank node in the
+pattern instead of the variable, or use a SELECT.
+
 These forms are accepted. Everything else is refused.
 
 - `&&`, `||`, `!`, `=`, `!=`, `<`, `<=`, `>`, `>=`, `sameTerm`, `IF`, and `IN`
@@ -330,11 +335,12 @@ These forms are accepted. Everything else is refused.
 - `REPLACE` of one constant text by another, without a pattern or flags.
 - `MD5`, `SHA1`, `SHA256`, `SHA384` and `SHA512`.
 - `YEAR`, `MONTH`, `DAY`, `HOURS`, `MINUTES` and `SECONDS` of an `xsd:dateTime`.
-- Casts to `xsd:boolean`, `xsd:integer`, `xsd:double`, `xsd:date` and
-  `xsd:dateTime`, and to `xsd:decimal` and `xsd:float` unless the input is a
-  float or a double.
+- Casts to `xsd:boolean`, `xsd:integer`, `xsd:date` and `xsd:dateTime`, and to
+  `xsd:decimal`, `xsd:float` and `xsd:double` unless the input is a float or a
+  double. Such an input already compares and computes as a number.
 
-A BIND can return a term, a text, a boolean or an integer. It cannot return a
+A BIND can return a term, a text, a boolean or an integer. A unary plus gives
+an `xsd:integer` for every integer type. A BIND cannot return a
 computed decimal, float, double or time, whose spelling differs between
 engines. For the same reason `STR`, `DATATYPE` and `sameTerm` refuse them.
 An `xsd:dateTimeStamp` counts as an `xsd:dateTime` in `=`, `!=`, `<`, `<=`,
@@ -351,8 +357,15 @@ A literal with an invalid value or another datatype has no value here.
   `Error::UnsupportedComparison`. The other holders leave the row out.
 - A query with an expression over a term that is not in the answer returns
   `Error::UnsupportedQuery` at admission.
-- `Error::Capacity` means that the expressions of a query are too large, or
-  that a computed number is outside the range of the engine.
+- `Error::Capacity` means that the expressions need too much work, or that a
+  number is outside the range of the engine. Both stop the whole query, also for
+  the holders that may omit rows. One matching row with an integer of 30 digits
+  is enough, even if other rows have an answer.
+- The work grows with the size of the expressions, the longest term that they
+  can read and the number of rows. `REPLACE` with a long new text and long lists
+  after `IN` cost most. A condition inside an OPTIONAL is evaluated on pairs of
+  rows, so it allows fewer rows. Holder and verifier apply the same limit
+  before they evaluate.
 - A query with `VERSION "1.1"` and such an expression is refused. It asks for
   other boolean values than this profile uses.
 - A query with HAVING and such an expression is refused. A comparison of a shown
