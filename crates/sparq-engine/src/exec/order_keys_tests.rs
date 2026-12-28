@@ -362,3 +362,73 @@ fn a_prefix_need_not_be_shared_by_all() {
     assert_eq!(shared_prefix(&mut texts), b"common part ");
     assert_eq!(shared_prefix(&mut []), b"");
 }
+
+/// A worker that waits inside another query may sort for this one, under this one's limits.
+#[cfg(feature = "parallel")]
+#[test]
+fn workers_read_dates_under_the_limits_of_their_query() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as Memory};
+    let n = PAR_THRESHOLD * 2;
+    let mut ttl = String::new();
+    for i in 0..n {
+        let (year, day) = (1000 + i * 7919 % 2000, 1 + i % 28);
+        ttl.push_str(&format!("<urn:s{i}> <urn:day> \"{year}-01-{day:02}\"^^<{}> .\n", xsd::DATE.as_str()));
+        let part = i * 7919 % n;
+        ttl.push_str(&format!("<urn:s{i}> <urn:time> \"1000-01-01T00:00:00.{part:012}\"^^<{}> .\n", xsd::DATE_TIME.as_str()));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let objects = |p: &str| -> Vec<Id> {
+        let p = graph.dict().lookup_iri(p);
+        graph.iter_ids().filter(|t| t[1] == p).map(|t| t[2]).collect()
+    };
+    let (days, times) = (objects("urn:day"), objects("urn:time"));
+    assert_eq!((days.len(), times.len()), (n, n));
+    let rows: Vec<Row> = (0..n).map(|i| Row::from_slice(&[days[i], times[i], days[i % 500]])).collect();
+    let vars = ["day", "time", "group"].map(Variable::new_unchecked).to_vec();
+    let var = |col| CompiledExpr::Var(Some(col));
+    let orders = [
+        // Keys tell the days apart. The times share one key, so their values are read as well.
+        vec![(false, var(0))],
+        vec![(false, var(1))],
+        // Workers sort the runs that the first column leaves.
+        vec![(false, var(2)), (true, var(0))],
+    ];
+    let local = LocalVocab::for_dataset(&graph);
+    let other = crate::QueryBudget { temporal_year_range: Some((1900, 2100)), ..crate::QueryBudget::unlimited() };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let (waiting, done, helped) = (AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0));
+    pool.scope(|scope| {
+        scope.spawn(|_| {
+            budget::with_budget(&other, || {
+                waiting.store(true, Memory::SeqCst);
+                while !done.load(Memory::SeqCst) {
+                    if rayon::yield_now() == Some(rayon::Yield::Executed) {
+                        helped.fetch_add(1, Memory::SeqCst);
+                    }
+                }
+                assert!(budget::failure().is_none());
+            });
+        });
+        scope.spawn(|_| {
+            // End the other task even if a check here fails.
+            struct Done<'a>(&'a AtomicBool);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Memory::SeqCst);
+                }
+            }
+            let _done = Done(&done);
+            while !waiting.load(Memory::SeqCst) {
+                std::hint::spin_loop();
+            }
+            for order in &orders {
+                let mut want = Bindings::unsorted(vars.clone(), rows.clone());
+                order_general(&graph, &local, &mut want, order, None).unwrap();
+                let mut got = Bindings::unsorted(vars.clone(), rows.clone());
+                assert!(try_order_ids(&graph, &local, &mut got, order, None).unwrap());
+                assert!(got.rows == want.rows);
+            }
+        });
+    });
+    assert!(helped.into_inner() > 0);
+}

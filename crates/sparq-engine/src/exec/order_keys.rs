@@ -196,7 +196,7 @@ impl<'a> Column<'a> {
         match body(entries[0].1)? {
             Body::Unbound => unreachable!("one id"),
             Body::Time(_) => {
-                let times = read_all(entries, |row| match body(row)? {
+                let times = read_all(entries, sort.limits, |row| match body(row)? {
                     Body::Time(t) => Ok(t),
                     _ => Err(None),
                 })?;
@@ -215,7 +215,7 @@ impl<'a> Column<'a> {
                     let sample: Result<Vec<Text>, Stop> = entries.iter().step_by(step).map(|e| text(e.1)).collect();
                     shared = shared_prefix(&mut sample?);
                 }
-                let texts = read_all(entries, |row| {
+                let texts = read_all(entries, sort.limits, |row| {
                     let text = text(row)?;
                     Ok((text_key(&shared, text), self.id(row), text))
                 })?;
@@ -225,7 +225,7 @@ impl<'a> Column<'a> {
                 self.sort_values(entries, texts, cmp, sort, start, ties)
             }
             Body::Number(_) => {
-                let numbers = read_all(entries, |row| match body(row)? {
+                let numbers = read_all(entries, sort.limits, |row| match body(row)? {
                     Body::Number(f) => Ok((f, self.digits(self.id(row)))),
                     _ => Err(None),
                 })?;
@@ -326,15 +326,19 @@ struct Sort<'l> {
 }
 
 /// Reads something of every row, next to the row's number.
+///
+/// Reading a date or a number looks at the limits of the thread it runs on, so the workers here and
+/// below take on the query's. They evaluate no expressions and need nothing else of its state.
 fn read_all<T: Send>(
     entries: &[Entry],
+    #[cfg_attr(not(feature = "parallel"), allow(unused_variables))] limits: &budget::Limits,
     read: impl Fn(u32) -> Result<T, Stop> + Sync,
 ) -> Result<Vec<(T, u32)>, Stop> {
     let read = |e: &Entry| Ok((read(e.1)?, e.1));
     #[cfg(feature = "parallel")]
     if entries.len() >= PAR_THRESHOLD {
         use rayon::prelude::*;
-        return entries.par_iter().map(read).collect();
+        return entries.par_iter().map_init(|| budget::worker_install(limits, 0), |_, e| read(e)).collect();
     }
     entries.iter().map(read).collect()
 }
@@ -453,7 +457,7 @@ fn sort_keys(entries: &mut [Entry], column: &Column, sort: Sort, start: u32, tie
     #[cfg(feature = "parallel")]
     let keyed = if entries.len() >= PAR_THRESHOLD {
         use rayon::prelude::*;
-        entries.par_iter_mut().try_for_each(set_key)
+        entries.par_iter_mut().try_for_each_init(|| budget::worker_install(sort.limits, 0), |_, e| set_key(e))
     } else {
         entries.iter_mut().try_for_each(set_key)
     };
@@ -497,7 +501,10 @@ fn for_runs(
         return slices
             .collect::<Vec<_>>()
             .into_par_iter()
-            .try_fold(Default::default, polled)
+            .try_fold(Default::default, |done, run| {
+                let _limits = budget::worker_install(limits, 0);
+                polled(done, run)
+            })
             .map(|done| done.map(|(ties, _)| ties))
             .try_reduce(Vec::new, |mut a, mut b| {
                 a.append(&mut b);
@@ -517,9 +524,6 @@ pub(super) fn try_order_ids(
     limit: Option<usize>,
 ) -> Result<bool, String> {
     let n = b.rows.len();
-    // The parallel reads evaluate no expressions, so they install no worker state. Dates and strict
-    // numbers do look at the reading thread's own capacity limits. That gives this query's answer
-    // because the query has none here, and no other parallel loop runs with them.
     if n < MIN_ROWS || limit == Some(0) || u32::try_from(n).is_err() || budget::evaluation_capacity_active() {
         return Ok(false);
     }
