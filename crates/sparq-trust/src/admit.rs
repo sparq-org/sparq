@@ -556,10 +556,13 @@ pub use precheck::{
 #[cfg(feature = "secprop-precheck")]
 mod precheck {
     use super::{admit, AdmittedFact, PresentedCredential, Session};
-    use crate::admissibility::admissible;
+    use crate::admissibility::{admissible, SECX_FORBIDS_ASSUMPTION};
     use crate::secprop as secx;
     use oxrdf::NamedNode;
-    use sparq_zk::secprop::{parse_annotations, Assurance, MethodAnnotations, Scope};
+    use sparq_zk::secprop::{
+        parse_annotations, recorded_assumptions, Assurance, MethodAnnotations,
+        RecordedAssumptions, Scope,
+    };
     use std::sync::LazyLock;
 
     /// The bundled secprop annotations, parsed **once** and cached for the process
@@ -572,10 +575,18 @@ mod precheck {
     static BUNDLED_ANNOTATIONS: LazyLock<std::collections::BTreeMap<String, MethodAnnotations>> =
         LazyLock::new(parse_annotations);
 
-    /// One `gteq` admissibility constraint the requester requires (design §4.3.2): the
-    /// method's asserted level for `left_operand`'s dimension must be `secx:atLeast`
-    /// `right_operand`. The operator is always `odrl:gteq` — the only operator the
-    /// reduction discharges (a richer ODRL profile is a later phase, `sq-uor3g`).
+    /// The bundled graph's assumption statements, cached for the same reason.
+    static BUNDLED_ASSUMPTIONS: LazyLock<std::collections::BTreeMap<String, RecordedAssumptions>> =
+        LazyLock::new(recorded_assumptions);
+
+    /// One admissibility constraint the requester requires (design §4.3.2). The left
+    /// operand fixes the meaning and the operator:
+    ///
+    /// - `secx:requires…` (`odrl:gteq`): the method's asserted level for that dimension
+    ///   must be `secx:atLeast` `right_operand`;
+    /// - `secx:forbidsAssumption` (`odrl:eq`): the method must not rest on the assumption
+    ///   `right_operand`. It is met only when the bundled graph states
+    ///   `secx:doesNotAssume` for it; a method the graph is silent about is denied.
     ///
     /// Both operands are `NamedNode` IRIs. This is deliberate: the pre-check synthesises
     /// the policy N3 from these IRIs itself (never from caller-supplied raw N3), and emits
@@ -592,11 +603,12 @@ mod precheck {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AdmissibilityConstraint {
         /// The `odrl:leftOperand` — a `secx:requires…` leftOperand (e.g.
-        /// `secx:requiresAssurance`). The reduction maps it to a property dimension via
+        /// `secx:requiresAssurance`) or `secx:forbidsAssumption`. The reduction maps it to a property dimension via
         /// the bundled `secx:overDimension` fact base; an unmapped leftOperand satisfies
         /// nothing (fail-closed).
         pub left_operand: NamedNode,
-        /// The `odrl:rightOperand` — the required threshold level (e.g. `secx:Proven`).
+        /// The `odrl:rightOperand` — the required threshold level (e.g. `secx:Proven`),
+        /// or the forbidden assumption (e.g. `secx:IssuerHonesty`).
         pub right_operand: NamedNode,
     }
 
@@ -631,7 +643,7 @@ mod precheck {
         /// no bundled annotation block is an **unknown method** and fails closed
         /// ([`PrecheckOutcome::UnknownMethod`]).
         pub method_iri: NamedNode,
-        /// The requester's `gteq` constraints. The method must satisfy **every** one
+        /// The requester's constraints. The method must satisfy **every** one
         /// (default-deny). An EMPTY set is vacuously satisfied for a KNOWN method — the
         /// caller is responsible for not handing an empty preference where one is
         /// required (the `admissible` contract). An **unknown** method is denied
@@ -798,10 +810,11 @@ mod precheck {
     }
 
     /// Synthesise the policy N3 (and the parallel internal constraint IRIs) from the
-    /// requester's STRUCTURED `gteq` constraints. Each constraint `i` becomes a fresh
+    /// requester's STRUCTURED constraints. Each constraint `i` becomes a fresh
     /// internal `urn:sparq:secprop:c{i}` `odrl:Constraint` whose `odrl:leftOperand` /
     /// `odrl:rightOperand` are the caller's **validated** operand IRIs emitted as `<…>`
-    /// objects and a fixed `odrl:operator odrl:gteq`. The fragment has NO `@prefix`
+    /// objects, with `odrl:operator odrl:eq` for `secx:forbidsAssumption` and `odrl:gteq`
+    /// for every other left operand. The fragment has NO `@prefix`
     /// preamble (the reduction prepends it).
     ///
     /// SECURITY (`sq-nrwqs` + `sq-ddbm8`): the only caller-controlled text placed in the
@@ -844,9 +857,14 @@ mod precheck {
             // the admission path. Byte-output-identical (same fragment, trailing `.\n`).
             writeln!(
                 n3,
-                "<{}> odrl:leftOperand <{}> ; odrl:operator odrl:gteq ; odrl:rightOperand <{}> .",
+                "<{}> odrl:leftOperand <{}> ; odrl:operator {} ; odrl:rightOperand <{}> .",
                 cid,
                 c.left_operand.as_str(),
+                if c.left_operand.as_str() == SECX_FORBIDS_ASSUMPTION {
+                    "odrl:eq"
+                } else {
+                    "odrl:gteq"
+                },
                 c.right_operand.as_str(),
             )
             .expect("writing to an in-memory String is infallible");
@@ -885,7 +903,26 @@ mod precheck {
     /// and serialises its per-method fragment.
     fn resolve_bundled_annotations_n3(method_iri: &str) -> Option<String> {
         let ann = BUNDLED_ANNOTATIONS.get(method_iri)?;
-        Some(annotations_n3_from_bundled(ann))
+        let mut n3 = annotations_n3_from_bundled(ann);
+        if let Some(recorded) = BUNDLED_ASSUMPTIONS.get(method_iri) {
+            n3.push_str(&assumptions_n3(method_iri, recorded));
+        }
+        Some(n3)
+    }
+
+    /// Serialise one method's recorded assumptions into the statements a
+    /// `secx:forbidsAssumption` constraint reads. Recorded assumptions keep their
+    /// source-layer entries: they can only cause a denial.
+    fn assumptions_n3(method_iri: &str, recorded: &RecordedAssumptions) -> String {
+        let assumed = recorded
+            .assumed
+            .iter()
+            .map(|x| format!("<{method_iri}> secx:hasProperty [ secx:assumption <{x}> ] .\n"));
+        let not_assumed = recorded
+            .not_assumed
+            .iter()
+            .map(|x| format!("<{method_iri}> secx:doesNotAssume <{x}> .\n"));
+        assumed.chain(not_assumed).collect()
     }
 
     /// Serialise the **query-proof-layer** assertions of one bundled method annotation
@@ -1297,6 +1334,56 @@ mod precheck {
                     operand: payload.to_owned(),
                 },
             );
+        }
+
+        /// `forbidsAssumption` (#3610) over the bundled graph. The string-canonical
+        /// method is stated not to rest on issuer honesty and passes. The dual-leaf
+        /// methods record that assumption and are denied. Each denial names the operand.
+        #[test]
+        fn forbidden_issuer_honesty_separates_the_bundled_methods() {
+            let forbid = || vec![c(SECX_FORBIDS_ASSUMPTION, secx::SECX_ISSUER_HONESTY)];
+            assert_eq!(run(Some(&pref(METHOD, forbid()))), PrecheckOutcome::Admitted);
+            for dual_leaf in ["poseidon2-dualleaf-v1", "poseidon2-dualleaf-v2"] {
+                let method = format!("https://sparq.dev/ns/zk#{dual_leaf}");
+                assert_eq!(
+                    run(Some(&pref(&method, forbid()))),
+                    PrecheckOutcome::Denied {
+                        unsatisfied: vec![SECX_FORBIDS_ASSUMPTION.to_owned()]
+                    },
+                    "{dual_leaf}",
+                );
+            }
+        }
+
+        /// The bundled graph says nothing about discrete log on the commitment methods,
+        /// and records it on the signature suite. All of them are denied: silence is not
+        /// a pass.
+        #[test]
+        fn forbidding_an_unrecorded_assumption_denies_every_bundled_method() {
+            for method in BUNDLED_ANNOTATIONS.keys() {
+                let p = pref(method, vec![c(SECX_FORBIDS_ASSUMPTION, secx::SECX_DISCRETE_LOG)]);
+                assert!(matches!(run(Some(&p)), PrecheckOutcome::Denied { .. }), "{method}");
+            }
+        }
+
+        /// Both kinds of statement reach the reasoner, so contradictory bundled
+        /// annotations would be denied rather than admitted.
+        #[test]
+        fn recorded_assumptions_are_serialised_for_the_reasoner() {
+            let mut r = RecordedAssumptions::default();
+            r.assumed.insert(secx::SECX_ISSUER_HONESTY.to_owned());
+            r.not_assumed.insert(secx::SECX_ISSUER_HONESTY.to_owned());
+            r.not_assumed.insert(secx::SECX_DISCRETE_LOG.to_owned());
+            let verdict = |x: &str| {
+                let (cids, policy) =
+                    super::synthesise_policy(&[c(SECX_FORBIDS_ASSUMPTION, x)]).unwrap();
+                admissible(METHOD, &[cids[0].as_str()], &policy, &assumptions_n3(METHOD, &r))
+                    .unwrap()
+                    .admissible
+            };
+            assert!(verdict(secx::SECX_DISCRETE_LOG));
+            assert!(!verdict(secx::SECX_ISSUER_HONESTY));
+            assert!(!verdict(secx::SECX_RANDOM_ORACLE));
         }
 
         /// A malformed operand fails closed EVEN when a first, VALID constraint precedes it

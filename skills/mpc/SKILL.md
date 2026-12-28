@@ -343,9 +343,10 @@ Issues #3275 / #6186. Each protocol's trust model ships as a machine-readable an
 (`crates/sparq-mpc/ontologies/secprop-mpc-methods.ttl`) carrying `secx:property`/`secx:level` claims on
 two **ordered** dimensions — `secx:AdversaryModel` (`Malicious ⊐ Covert ⊐ SemiHonest`) and
 `secx:CorruptionThreshold` (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how
-much corruption is *tolerated*). `secx:assumption` is kept as human-facing provenance; the **level** is
-what the shared N3 reasoner reads, because `sparq_trust::admissibility` keys strictly on
-`(dimension, level)` and discharges nothing from an assumption triple.
+much corruption is *tolerated*). A `gteq` preference reads the level. The graph also records
+`secx:assumption` (`secx:SemiHonest` and `secx:HonestMajority` on every protocol), which
+`secx:forbidsAssumption odrl:eq <assumption>` reads (#3610). That constraint is met only by an explicit
+`secx:doesNotAssume` statement. No protocol here has one, so forbidding any assumption excludes them all.
 
 ```toml
 sparq-mpc   = { path = "crates/sparq-mpc",   features = ["secprop-annotations"] }

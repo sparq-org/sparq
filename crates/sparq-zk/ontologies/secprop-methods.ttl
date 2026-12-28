@@ -59,6 +59,12 @@
 # ════════════════════════════════════════════════════════════════════════════
 
 zk:poseidon2-rdfc10-v1
+  # Value<->lexical agreement is checked in-circuit against an arbitrary committer (see
+  # above), so no property below rests on the issuer encoding values honestly, unlike the
+  # dual-leaf methods. This is a recorded claim with the same unaudited standing as the
+  # rows below. It does not say that what the issuer signed is true. Assumptions this
+  # block does not mention are simply not recorded.
+  secx:doesNotAssume secx:IssuerHonesty ;
   secx:hasProperty
     # positive — Claimed (the in-circuit knowledge-soundness claim; unaudited)
     [ secx:property secx:ZeroKnowledgeType ; secx:level secx:ComputationalZK ;
