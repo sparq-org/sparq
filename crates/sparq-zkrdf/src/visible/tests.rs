@@ -1318,6 +1318,68 @@ fn a_unary_plus_gives_an_integer() {
     }
 }
 
+#[test]
+fn accepted_rows_are_solutions_for_an_independent_evaluator() {
+    let short = |term: String| {
+        let names = [(&*format!("<{XSD}"), "xsd:"), ("<urn:", ":")];
+        names
+            .into_iter()
+            .fold(term, |term, (long, short)| match term.split_once(long) {
+                Some((value, name)) => format!("{value}{short}{}", name.trim_end_matches('>')),
+                None => term,
+            })
+    };
+    let mut lines = include_str!("tests/solutions.txt").lines().peekable();
+    let (mut data, mut wallet) = (vec![], vec![]);
+    let (mut found, mut lost) = (0, 0);
+    while let Some(line) = lines.next() {
+        let query = match line.split_at(1) {
+            ("D", statement) => {
+                data.push(statement);
+                continue;
+            }
+            ("Q", query) => query,
+            _ => continue,
+        };
+        let mut solutions = vec![];
+        while let Some(line) = lines.next_if(|line| line.starts_with(['R', 'I'])) {
+            if let Some(numbers) = line.strip_prefix('I') {
+                let object = |i: &str| data[i.parse::<usize>().unwrap()].split_once(":p ");
+                let objects = numbers.split_whitespace().map(|i| object(i).unwrap().1);
+                solutions.extend(objects.map(|object| object.trim_end_matches(" .")));
+            } else {
+                solutions.push(&line[2..]);
+            }
+        }
+        if wallet.is_empty() {
+            let mut bodies = [String::new(), String::new()];
+            for (i, statement) in data.iter().enumerate() {
+                bodies[i % 2] += &format!("{statement}\n");
+            }
+            wallet = setup(query, &bodies.each_ref().map(String::as_str)).1;
+        }
+        let mut request = setup(query, &[]).0;
+        request.max_result_size = 100;
+        request.max_presentation_bytes = 1_000_000;
+        if let Ok(p) = send(prove_available_matches, &request, &wallet) {
+            for row in cells(&p) {
+                let row = row.into_iter().map(short).collect::<Vec<_>>().join("\t");
+                let at = solutions.iter().position(|other| *other == row);
+                solutions.swap_remove(at.unwrap_or_else(|| panic!("{row} {query}")));
+                found += 1;
+            }
+        }
+        lost += solutions.len();
+        if lines.peek().is_some_and(|line| line.starts_with('D')) {
+            data.clear();
+            wallet.clear();
+        }
+    }
+    // The rest needs a cast of a float, equality of two kinds or a term
+    // condition, or it lies beyond a LIMIT.
+    assert!(found > 4_500 && lost < 700, "{found} {lost}");
+}
+
 const VALUES: [&str; 16] = [
     "1",
     "2",
