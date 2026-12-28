@@ -23,7 +23,7 @@ cargo run --release -p sparq-cli -- \
 
 `query` emits real results by FORM: SELECT → the solution bindings, ASK → a boolean (`true`/`false`), CONSTRUCT/DESCRIBE → the resulting triples as N-Triples. Pick the SELECT/ASK serialisation with `--format <table|tsv|csv|xml|json|ntriples>` (default `table`); add `--count` to restore the old count-only line (`<n> solutions/triples in <ms>ms`). See the `query` entry under Key APIs for the full matrix.
 
-`format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph; plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
+`format` is one of `turtle | ntriples | nquads | trig` (aliases: `n-triples`, `n-quads`, `application/trig`). `nquads`/`trig` are loaded as a dataset so `GRAPH {}` works. gzip, bzip2 and zstd inputs are detected by content, whatever the file is called, and streamed; a pipe (`/dev/stdin`) works too. An empty or cut-off file named `.gz`, `.bz2`, `.zst` or `.zstd` is an error, not an empty graph (`ingest` only reports where the stream ended, and exits 0); plain content under such a name loads with a warning on stderr. `reason`, `classify` and `query --reason` read uncompressed text only.
 
 ## Key APIs (subcommands)
 
