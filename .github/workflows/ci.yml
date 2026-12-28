@@ -149,7 +149,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # Dep cache for THIS build-once job. The `test` shards no longer
           # restore a rust-cache entry at all — they download the prebuilt
@@ -461,7 +461,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: wasm32-targets
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -811,7 +811,7 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # = the former job-derived key, which ci-fast.yml's `lint` job also resolves to.
           shared-key: lint
@@ -960,7 +960,7 @@ jobs:
           rustup toolchain install 1.88 --profile minimal --no-self-update
           rustup default 1.88
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: msrv-floor
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1034,7 +1034,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # = the former job-derived key, which ci-fast.yml's `conformance` job also resolves to.
           shared-key: conformance
@@ -1179,7 +1179,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: shacl-conformance
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1316,7 +1316,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # CACHE-KEY HYGIENE (#5214): every rust-cache step in this file declares an explicit
           # `shared-key`. `shared-key` REPLACES the job-id component of the key; `key` is only an
@@ -1473,7 +1473,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1575,7 +1575,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1673,7 +1673,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1774,7 +1774,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -1864,7 +1864,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: conformance-suite
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2012,7 +2012,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: service-federation
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2166,7 +2166,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: inference-conformance
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -2634,7 +2634,7 @@ jobs:
       # NOT affected: the shard PARTITION is chosen by the COVERAGE_SHARD env var below,
       # which coverage.sh maps to SHARD_GROUPS[n-1]. Nothing reads the cache key, so which
       # crates each shard measures is unchanged by this.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # REPLACES the former per-shard `key: coverage-shard-<n>` for the reason
           # spelled out in the note above this step — the two are mutually exclusive,
@@ -2760,7 +2760,7 @@ jobs:
       # the ACTIVE (pinned) toolchain. Idempotent, and a no-op if it is already there.
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           # One dep cache for the three run partitions AND coverage-engine-merge (#5213). The old
           # `key:` pair never matched across jobs because rust-cache still appends the job id to
@@ -2830,7 +2830,7 @@ jobs:
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
       # Shares the run partitions' dep cache (see the coverage-engine-run cache note).
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: coverage-engine
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -3020,7 +3020,7 @@ jobs:
       # the ACTIVE (pinned) toolchain. Idempotent, and a no-op if it is already there.
       - name: Ensure llvm-tools-preview on the pinned toolchain
         run: rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: coverage-nightly
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -3443,7 +3443,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: mutants-nightly
           # Save on main only (canonical note on the `build-archive` cache step).
@@ -3607,7 +3607,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: geiger
           # Save on main only (canonical note on the `build-archive` cache step).
