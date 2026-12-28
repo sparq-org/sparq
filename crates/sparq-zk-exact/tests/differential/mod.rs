@@ -188,6 +188,36 @@ fn slice(graph: &Graph, query: &str, native: &Answer) -> Answer {
     Answer::Select(vars, expected)
 }
 
+// ORDER BY leaves rows with equal keys in any order, and "01" equals "1".
+// Every generated order projects all its keys. So a legal answer has the
+// native rows and, with integers written alike, the native sequence.
+fn order(exact: &Answer, native: Answer) -> Answer {
+    let (Answer::Select(names, rows), Answer::Select(vars, plain)) = (exact, &native) else {
+        unreachable!()
+    };
+    let keys = |rows: &[Row]| {
+        let key = |cell: &Option<String>| {
+            let text = cell.as_ref().expect("bound key");
+            match text.strip_prefix('"') {
+                Some(n) if text.ends_with("#integer>") => n.trim_start_matches('0').to_owned(),
+                _ => text.clone(),
+            }
+        };
+        rows.iter()
+            .map(|row| row.iter().map(key).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let bag = |rows: &[Row]| {
+        let mut rows = rows.to_vec();
+        rows.sort();
+        rows
+    };
+    if names == vars && bag(rows) == bag(plain) && keys(rows) == keys(plain) {
+        return Answer::Select(names.clone(), rows.clone());
+    }
+    native
+}
+
 /// `None` stands for a query that needs more rows than its circuit has.
 type Evaluate = fn(&Request, &Plan, &[Imported]) -> Option<(bool, Option<Select>)>;
 
@@ -245,6 +275,8 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
         let mut exact = Answer::released(bit, select);
         if case.family == "slice" {
             native = slice(&graph, &case.query, &native);
+        } else if case.family == "order" {
+            native = order(&exact, native);
         }
         let ordered = case.query.contains("ORDER BY");
         native.normalize(ordered);
