@@ -5,8 +5,9 @@
 // post-processed into ReSpec/TR conventions (heading ids + a linked ToC) by
 // scripts/build-specs.mjs — built from the SAME .typ source as the downloadable PDF, so the
 // in-site render and the PDF cannot disagree. We render it as a static asset (no
-// ReSpec/puppeteer/Chromium) inside a scoped `.spec-prose` wrapper (see globals.css). The content is project-authored + built in this repo (not user input), so
-// dangerouslySetInnerHTML is safe here.
+// ReSpec/puppeteer/Chromium) inside a scoped `.spec-prose` wrapper (see globals.css). The
+// content is project-authored + built in this repo (not user input), so dangerouslySetInnerHTML
+// is safe here.
 import { ScrollingHtml } from "@/components/scrolling-html";
 
 export function SpecHtml({ html }: { html: string }) {
