@@ -85,11 +85,14 @@ test("an edit is validated at its field, repaired from a preview, and committed"
   await expect(name).toHaveValue("Nora the Great");
   await preview.locator("[data-form-suggestion-apply]").click();
   await expect(name).toHaveValue("Nora the");
+  // The button that was used is gone; focus stays at the field instead of the top of the page.
+  await expect(name).toBeFocused();
   await expect(panel.locator("[data-form-validation-summary]")).toHaveText("No validation problems.");
 
   await panel.locator("[data-form-commit]").click();
   await expect(panel.locator('[data-form-notice="done"]')).toContainText("1 added, 1 removed");
   await expect(panel.locator("[data-form-draft-state]")).toHaveText("No unsaved edits");
+  await expect(panel.getByRole("group", { name: "Form editor" })).toBeFocused();
   await ask(page, 'ex:nora ex:name "Nora the" FILTER NOT EXISTS { ex:nora ex:name "Nora" }', true);
 });
 
@@ -112,6 +115,7 @@ test("guard mode blocks only violations the edit adds, and can be turned off", a
   await panel.locator("[data-form-commit]").click();
   await expect(panel.locator('[data-form-notice="done"]')).toContainText("Committed");
 
+  // The second commit in a row is written for the store the first one left.
   await status.fill("gone");
   await panel.locator("[data-form-guard]").uncheck();
   await panel.locator("[data-form-commit]").click();

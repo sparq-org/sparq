@@ -13,7 +13,7 @@
 //! a fact, not even one over the union of all graphs. What such a query does see
 //! is these bookkeeping triples.
 
-use crate::changes::{triple_from_terms, Changes, MAX_CHANGES};
+use crate::changes::{too_large, triple_from_terms, Changes, MAX_CHANGES};
 use crate::{Refusal, RefusalReason};
 use oxrdf::{NamedNode, Term, Triple};
 use sparq_core::Graph;
@@ -66,12 +66,12 @@ pub(crate) fn load(dataset: &Graph, graph: &NamedNode) -> Result<Changes, Refusa
                 format!("The working copy {graph} no longer exists"),
             )
         })?;
-    let read = |class: &str| -> Vec<Triple> {
-        draft
+    let read = |class: &str| -> Result<Vec<Triple>, Refusal> {
+        let triples: Vec<Triple> = draft
             .subjects(RDF_TYPE, &term(class).into())
             .iter()
             .flat_map(|change| draft.objects(change, RDF_REIFIES))
-            .take(MAX_CHANGES)
+            .take(MAX_CHANGES + 1)
             .filter_map(|reified| match reified {
                 Term::Triple(triple) => triple_from_terms([
                     triple.subject.into(),
@@ -80,7 +80,11 @@ pub(crate) fn load(dataset: &Graph, graph: &NamedNode) -> Result<Changes, Refusa
                 ]),
                 _ => None,
             })
-            .collect()
+            .collect();
+        if triples.len() > MAX_CHANGES {
+            return Err(too_large());
+        }
+        Ok(triples)
     };
-    Ok(Changes::new(read("Addition"), read("Removal")))
+    Ok(Changes::new(read("Addition")?, read("Removal")?))
 }

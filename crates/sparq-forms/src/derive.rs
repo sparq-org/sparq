@@ -29,7 +29,17 @@ pub(crate) fn dash(local: &str) -> String {
 
 /// Nested-recursion guard: (property-shape index, focus term) pairs currently
 /// being derived — re-entry means a shapes-graph cycle over the same value.
-type Visiting = HashSet<(usize, Term)>;
+#[derive(Default)]
+struct Visiting {
+    open: HashSet<(usize, Term)>,
+    /// Sub-forms derived so far, against [`MAX_SUB_FORMS`].
+    sub_forms: usize,
+    cut: bool,
+}
+
+/// Parts that link to each other multiply at every level, so depth alone does
+/// not bound the size of a form.
+const MAX_SUB_FORMS: usize = 500;
 
 pub(crate) fn applicable(
     data: &GraphView,
@@ -129,8 +139,19 @@ pub(crate) fn derive(
     opts: &FormOptions,
     registry: &WidgetRegistry,
 ) -> FormDescription {
-    let mut visiting = Visiting::new();
-    derive_inner(data, shapes, model, focus, opts, registry, 0, &mut visiting)
+    let mut visiting = Visiting::default();
+    let mut form = derive_inner(
+        data,
+        shapes,
+        model,
+        focus,
+        opts,
+        registry,
+        0,
+        &mut visiting,
+    );
+    form.sub_forms_cut = visiting.cut;
+    form
 }
 
 // ---- deterministic blank-node renaming over the emitted description ---------
@@ -367,6 +388,7 @@ fn derive_inner(
         shapes: choices,
         groups,
         validation: Vec::new(),
+        sub_forms_cut: false,
     }
 }
 
@@ -424,12 +446,13 @@ fn build_field(
     let values: Vec<FormValue> = raw_values
         .iter()
         .map(|v| {
-            let nested = match node_shape_idx {
-                Some(nidx)
-                    if !matches!(v, Term::Literal(_))
-                        && depth < opts.max_depth
-                        && visiting.insert((prop_idx, v.clone())) =>
-                {
+            let part = node_shape_idx
+                .filter(|_| !matches!(v, Term::Literal(_)) && depth < opts.max_depth);
+            let full = part.is_some() && visiting.sub_forms == MAX_SUB_FORMS;
+            visiting.cut |= full;
+            let nested = match part.filter(|_| !full) {
+                Some(nidx) if visiting.open.insert((prop_idx, v.clone())) => {
+                    visiting.sub_forms += 1;
                     let nested_opts = FormOptions {
                         shape: Some(model.shapes[nidx].node.clone()),
                         ..opts.clone()
@@ -444,7 +467,7 @@ fn build_field(
                         depth + 1,
                         visiting,
                     );
-                    visiting.remove(&(prop_idx, v.clone()));
+                    visiting.open.remove(&(prop_idx, v.clone()));
                     Some(Box::new(sub))
                 }
                 _ => None,

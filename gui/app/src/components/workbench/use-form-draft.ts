@@ -51,6 +51,8 @@ interface Session {
   review: FormReview | null;
   /** The stored values changed under the draft: the newer form, until a choice is made. */
   conflict: StoredForm | null;
+  /** The draft is being written, so the next stored form replaces it. */
+  committing: boolean;
 }
 
 export type FormNotice = { kind: "done" | "blocked" | "error"; message: string } | null;
@@ -72,6 +74,7 @@ function startSession(stored: StoredForm): Session {
     workingCopy: null,
     review: null,
     conflict: null,
+    committing: false,
   };
 }
 
@@ -100,7 +103,7 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
   const [previousStored, setPreviousStored] = React.useState(stored);
   if (previousStored !== stored) {
     setPreviousStored(stored);
-    if (!stored || !session || !dirty || !sameTarget(stored, session.baseline)) {
+    if (!stored || !session || !dirty || session.committing || !sameTarget(stored, session.baseline)) {
       setSession(stored && startSession(stored));
     } else if (sameValues(stored.description, session.baseline.description)) {
       // The store changed, but not what this form shows.
@@ -201,12 +204,15 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
     });
   };
 
-  /** Runs one update through the engine's own update path, then persists the workspace. */
-  const write = async (update: string, options: RunOptions): Promise<void> => {
+  /** Runs one update through the engine's own update path. */
+  const execute = async (update: string, options: RunOptions): Promise<void> => {
     const { outcome } = await run(update, options);
     if (outcome.kind !== "update") {
       throw new Error(outcome.kind === "error" ? outcome.message : "The update did not run.");
     }
+  };
+  const write = async (update: string, options: RunOptions): Promise<void> => {
+    await execute(update, options);
     await recordUpdateSnapshot();
   };
 
@@ -246,9 +252,17 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
     }
     const update = current.workingCopy ? review.working_copy?.apply : review.update;
     if (!update) return { kind: "done", message: "Nothing to commit: the data already matches." };
-    await write(update, { expectedEpoch: current.baseline.epoch });
-    const stored = { ...current.baseline, description: review.description };
-    setSession(startSession(stored));
+    // The form derived from the changed store may arrive while the workspace is still being saved.
+    const committing = (value: boolean) =>
+      setSession((latest) => latest && { ...latest, committing: value });
+    committing(true);
+    try {
+      await execute(update, { expectedEpoch: current.baseline.epoch });
+    } catch (cause) {
+      committing(false);
+      throw cause;
+    }
+    await recordUpdateSnapshot();
     const { added, removed } = review.changes;
     const unchecked = review.guard?.unchecked?.length ?? 0;
     return {
@@ -271,7 +285,9 @@ export function useFormDraft(stored: StoredForm | null, deriving: boolean) {
 
   const discardWorkingCopy = (graph: string) => exclusive(async (current) => {
     await write(`DROP SILENT GRAPH <${graph}>`, {});
-    if (current.workingCopy === graph) setSession(startSession(current.baseline));
+    if (current.workingCopy === graph) {
+      setSession((latest) => latest && startSession(latest.baseline));
+    }
     return { kind: "done", message: "Working copy deleted. The data is unchanged." };
   });
 

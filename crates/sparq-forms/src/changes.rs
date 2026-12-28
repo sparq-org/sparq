@@ -44,6 +44,13 @@ impl ChangeSet {
 /// cannot produce an update of unbounded size.
 pub(crate) const MAX_CHANGES: usize = 10_000;
 
+pub(crate) fn too_large() -> Refusal {
+    Refusal::new(
+        RefusalReason::TooLarge,
+        format!("The edit changes more than {MAX_CHANGES} triples"),
+    )
+}
+
 /// Validated changes. A triple is in at most one of the two lists.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Changes {
@@ -258,10 +265,7 @@ pub(crate) fn write_update(
     graph: Option<&NamedNode>,
 ) -> Result<String, Refusal> {
     if changes.len() > MAX_CHANGES {
-        return Err(Refusal::new(
-            RefusalReason::TooLarge,
-            format!("The edit changes more than {MAX_CHANGES} triples"),
-        ));
+        return Err(too_large());
     }
     let view = GraphView::new(data);
     let mut existing: Vec<BlankNode> = Vec::new();

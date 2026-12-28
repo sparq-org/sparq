@@ -49,6 +49,8 @@ export interface FormGroup {
 export interface FormDescription {
   focus: TermRef; mode: FormMode; role?: string; shapes: ShapeChoice[];
   shape?: TermRef; groups: FormGroup[]; validation?: ValidationHint[];
+  /** Some values that have a sub-form come without it: there are too many. */
+  sub_forms_cut?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

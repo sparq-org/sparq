@@ -380,6 +380,7 @@ export interface EngineContextValue {
   /**
    * [GPT-5.6] sq-3eukz — enumerate focus-node candidates from the active live store without
    * routing an internal picker refresh through the user-visible query-run metrics.
+   * One more than {@link FORM_RESOURCE_LIMIT} means there are others that are not listed.
    */
   listFormResources: () => FormResource[];
   /** The working copies of form edits stored in the active workspace. */
@@ -569,8 +570,9 @@ const ALL_TRIPLES_QUERY =
 
 // [GPT-5.6] sq-3eukz — subjects in either the default or a named graph are the live workspace's
 // focus-resource candidates. Literal objects are intentionally not candidates for SHACL focus.
+export const FORM_RESOURCE_LIMIT = 200;
 const FORM_RESOURCES_QUERY =
-  `SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } ${NOT_A_FORM_DRAFT} } } ORDER BY ?resource LIMIT 200`;
+  `SELECT DISTINCT ?resource WHERE { { ?resource ?p ?o } UNION { GRAPH ?g { ?resource ?p ?o } ${NOT_A_FORM_DRAFT} } } ORDER BY ?resource LIMIT ${FORM_RESOURCE_LIMIT + 1}`;
 
 /**
  * [sq-glo5r] Serialise the whole dataset as N-TRIPLES, folding named graphs into the default

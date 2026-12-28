@@ -12,7 +12,8 @@ import { FormDraftPanel } from "@/components/workbench/form-draft-panel";
 import { ApplySuggestionContext } from "@/components/workbench/form-hints";
 import { FormRenderer } from "@/components/workbench/form-renderer";
 import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
-import { useEngine, type FormResource } from "@/lib/engine-context";
+import { useKeptFocus } from "@/components/workbench/use-kept-focus";
+import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
   formWorkspaceSnapshot,
@@ -68,21 +69,25 @@ export function FormsTool() {
   const [manualJson, setManualJson] = React.useState("");
   const [manualError, setManualError] = React.useState<string | null>(null);
   const requestGeneration = React.useRef(0);
+  const editor = React.useRef<HTMLDivElement>(null);
+  useKeptFocus(editor);
 
   const ready = status.kind === "ready";
 
   // Every content epoch (workspace hydration, import, or update) replaces the candidate list.
   const candidates = React.useMemo(() => {
     try {
+      const found = ready ? listFormResources() : [];
       return {
         storeEpoch,
-        resources: ready ? listFormResources() : [],
+        resources: found.slice(0, FORM_RESOURCE_LIMIT),
+        cut: found.length > FORM_RESOURCE_LIMIT,
         drafts: ready ? listFormDrafts() : [],
         error: null,
       };
     } catch (cause) {
       return {
-        storeEpoch, resources: [], drafts: [],
+        storeEpoch, resources: [], cut: false, drafts: [],
         error: cause instanceof Error ? cause.message : String(cause),
       };
     }
@@ -268,6 +273,11 @@ export function FormsTool() {
                 Data + shapes: current workspace snapshot
               </p>
             </div>
+            {candidates.cut ? (
+              <p className="mt-2 text-xs text-muted-foreground" data-form-resources-cut>
+                Only the first {FORM_RESOURCE_LIMIT} resources are listed.
+              </p>
+            ) : null}
 
             {deriveState.kind === "deriving" ? (
               <p className="mt-2 flex items-center gap-2 text-xs text-muted-foreground" role="status">
@@ -326,50 +336,55 @@ export function FormsTool() {
             </div>
           </details>
 
-          {leave ? (
-            <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-leave>
-              <span className="flex-1">This form has unsaved edits.</span>
-              <Button
-                type="button" size="sm" variant="destructive" data-form-leave-discard
-                onClick={() => {
-                  form.discard();
-                  setLeave(null);
-                  leave.go();
-                }}
-              >
-                Discard edits and continue
-              </Button>
-              <Button type="button" size="sm" variant="outline" onClick={() => setLeave(null)} data-form-leave-stay>
-                Keep editing
-              </Button>
-            </div>
-          ) : null}
+          <div
+            ref={editor} role="group" aria-label="Form editor" tabIndex={-1}
+            className="space-y-3 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {leave ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-leave>
+                <span className="flex-1">This form has unsaved edits.</span>
+                <Button
+                  type="button" size="sm" variant="destructive" data-form-leave-discard
+                  onClick={() => {
+                    form.discard();
+                    setLeave(null);
+                    leave.go();
+                  }}
+                >
+                  Discard edits and continue
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => setLeave(null)} data-form-leave-stay>
+                  Keep editing
+                </Button>
+              </div>
+            ) : null}
 
-          {manual ? (
-            <>
-              <p className="text-xs text-muted-foreground" data-form-manual-note>
-                Loaded from JSON. Edits here are not validated and cannot be committed.
-              </p>
-              <FormRenderer description={manual} onDescriptionChange={setManual} />
-            </>
-          ) : form.session ? (
-            <>
-              {form.session.draft.mode === "edit" ? (
-                <FormDraftPanel form={form} savedCopies={draftGraphs(selection?.focus)} />
-              ) : null}
-              {/* Nothing may be typed into a form that is being written, or derived again after that. */}
-              <fieldset disabled={form.busy} className="min-w-0">
-                <ApplySuggestionContext value={form.applySuggestion}>
-                  <FormRenderer
-                    description={form.session.draft}
-                    onDescriptionChange={form.change}
-                    onModeRequest={onModeRequest}
-                    onShapeRequest={onShapeRequest}
-                  />
-                </ApplySuggestionContext>
-              </fieldset>
-            </>
-          ) : null}
+            {manual ? (
+              <>
+                <p className="text-xs text-muted-foreground" data-form-manual-note>
+                  Loaded from JSON. Edits here are not validated and cannot be committed.
+                </p>
+                <FormRenderer description={manual} onDescriptionChange={setManual} />
+              </>
+            ) : form.session ? (
+              <>
+                {form.session.draft.mode === "edit" ? (
+                  <FormDraftPanel form={form} savedCopies={draftGraphs(selection?.focus)} />
+                ) : null}
+                {/* Nothing may be typed into a form that is being written, or derived again after that. */}
+                <fieldset disabled={form.busy} className="min-w-0">
+                  <ApplySuggestionContext value={form.applySuggestion}>
+                    <FormRenderer
+                      description={form.session.draft}
+                      onDescriptionChange={form.change}
+                      onModeRequest={onModeRequest}
+                      onShapeRequest={onShapeRequest}
+                    />
+                  </ApplySuggestionContext>
+                </fieldset>
+              </>
+            ) : null}
+          </div>
         </div>
       </div>
     </div>

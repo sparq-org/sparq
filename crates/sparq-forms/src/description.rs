@@ -420,6 +420,10 @@ pub struct FormDescription {
     /// constraint on the node itself, or on a read-only field.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub validation: Vec<ValidationHint>,
+    /// This form has more parts than are derived at once, so some values that have
+    /// a sub-form come without it. Set on the outermost form only.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub sub_forms_cut: bool,
 }
 
 #[cfg(test)]

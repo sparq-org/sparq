@@ -718,6 +718,51 @@ fn a_working_copy_survives_a_round_trip_without_asserting_anything() {
 }
 
 #[test]
+fn a_result_about_the_resource_itself_is_shown_on_the_form() {
+    let shapes = graph(&format!(
+        "{SHAPES} ex:PersonShape sh:or ( [ sh:property [ sh:path ex:email ; sh:minCount 1 ] ]
+           [ sh:property [ sh:path ex:homepage ; sh:minCount 1 ] ] ) ; sh:message \"No contact\" ."
+    ));
+    let data = graph("ex:alice a ex:Person ; ex:name \"Alice\" ; ex:email \"a@example.org\" .");
+    let mut result = edit(&data, &shapes, |form| set(form, "Email", &[]));
+    let shown: Vec<_> = result
+        .description
+        .validation
+        .iter()
+        .map(|hint| &hint.message)
+        .collect();
+    assert_eq!(shown, ["No contact"]);
+    assert!(field(&mut result.description, "Email")
+        .validation
+        .is_empty());
+}
+
+#[test]
+fn parts_that_link_to_each_other_do_not_multiply_without_bound() {
+    let shapes = graph(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+           sh:property [ sh:path ex:part ; sh:name \"Part\" ; sh:node ex:S ] .",
+    );
+    let ring = |nodes: usize| {
+        let links = |i| (0..nodes).map(move |j| format!("ex:n{i} ex:part ex:n{j} ."));
+        let roots = (0..nodes).map(|i| format!("ex:alice ex:part ex:n{i} ."));
+        graph(&roots.chain((0..nodes).flat_map(links)).collect::<String>())
+    };
+    fn count(form: &FormDescription) -> usize {
+        let fields = form.groups.iter().flat_map(|group| &group.fields);
+        fields
+            .flat_map(|field| &field.values)
+            .filter_map(|value| value.nested.as_deref())
+            .map(|nested| 1 + count(nested))
+            .sum()
+    }
+    assert!(!form(&ring(3), &shapes).sub_forms_cut);
+    let large = form(&ring(40), &shapes);
+    assert!(large.sub_forms_cut, "the renderer is told");
+    assert_eq!(count(&large), 500);
+}
+
+#[test]
 fn a_working_copy_name_cannot_carry_syntax() {
     let (data, shapes) = (graph(ALICE), graph(SHAPES));
     let opts = ReviewOptions {
