@@ -1680,6 +1680,34 @@ fn a_blank_node_label_stays_within_one_basic_graph_pattern() {
         admit(&query.replace("_:q", "_:p")),
         Err(Error::UnsupportedQuery)
     );
+    // A FILTER does not end the pattern, whatever precedes it.
+    let key = SecretKey::generate();
+    let facts = "<urn:a> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:b> <urn:q> <urn:B> .
+        <urn:b> <urn:r> <urn:R> .
+        <urn:c> <urn:p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        <urn:c> <urn:q> <urn:C> .
+        <urn:c> <urn:r> <urn:R> .";
+    let triples = "_:p <urn:p> ?n FILTER(?n > 1) ?s <urn:r> ?r FILTER(?n < 9) _:p <urn:q> ?c";
+    for start in [
+        "",
+        "BIND(1 AS ?k)",
+        "VALUES ?k { 1 }",
+        "{ ?t <urn:r> <urn:R> } UNION { ?t <urn:r> <urn:S> }",
+        "?t <urn:r> <urn:R> OPTIONAL { ?t <urn:q> ?u }",
+    ] {
+        let query = format!("SELECT DISTINCT ?n ?c {{ {start} {triples} }}");
+        let p = checked_select(&request(&query, &[&key]), &[(&key, document(0, facts))]);
+        let Answer::Select { rows, .. } = p.result else {
+            unreachable!()
+        };
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(
+            rows[0][1],
+            NamedNode::new("urn:C").unwrap().into(),
+            "{query}"
+        );
+    }
 }
 
 #[test]

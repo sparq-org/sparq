@@ -187,6 +187,7 @@ impl Patterns {
                 // SPARQL forbids one blank node label in two basic graph
                 // patterns. The parser admits it across BIND and VALUES, and
                 // two variables for it would lose the join it seems to state.
+                // `whole_bgp` has already joined the triples around a FILTER.
                 for label in anonymous.into_keys() {
                     if !self.labels.insert(label) {
                         return Err(Error::UnsupportedQuery);
@@ -194,10 +195,13 @@ impl Patterns {
                 }
                 Pattern::Bgp { patterns }
             }
-            Pattern::Join { left, right } => Pattern::Join {
-                left: Box::new(self.lower(*left, scope)?),
-                right: Box::new(self.lower(*right, scope)?),
-            },
+            Pattern::Join { left, right } => {
+                let (left, right) = whole_bgp(*left, *right);
+                Pattern::Join {
+                    left: Box::new(self.lower(left, scope)?),
+                    right: Box::new(self.lower(right, scope)?),
+                }
+            }
             Pattern::Union { left, right } => {
                 let marker = self.fresh();
                 self.choices.push(marker.clone());
@@ -514,6 +518,44 @@ impl Patterns {
         }
         Ok(public)
     }
+}
+
+// A FILTER does not end a basic graph pattern, but after BIND, VALUES, UNION
+// or OPTIONAL the parser leaves the triples around it in joined parts. Put the
+// parts together again if they share a blank node label. The parser refuses a
+// label that recurs after a nested group, so no other parts can share one.
+fn whole_bgp(mut left: Pattern, right: Pattern) -> (Pattern, Pattern) {
+    let Pattern::Bgp { patterns } = right else {
+        return (left, right);
+    };
+    let mut parts = vec![patterns];
+    let mut rest = &left;
+    while let Pattern::Join { left, right } = rest {
+        let Pattern::Bgp { patterns } = &**right else {
+            break;
+        };
+        parts.push(patterns.clone());
+        rest = left;
+    }
+    let mut seen = HashSet::new();
+    let shared = parts.iter().any(|part| {
+        let labels: HashSet<_> = part
+            .iter()
+            .flat_map(|t| [&t.subject, &t.object])
+            .filter_map(|term| match term {
+                TermPattern::BlankNode(node) => Some(node),
+                _ => None,
+            })
+            .collect();
+        labels.into_iter().any(|label| !seen.insert(label))
+    });
+    if shared {
+        left = rest.clone();
+        parts.reverse();
+        parts = vec![parts.concat()];
+    }
+    let patterns = parts.swap_remove(0);
+    (left, Pattern::Bgp { patterns })
 }
 
 // Whether a pattern binds a variable in every solution. If triples do not
