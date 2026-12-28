@@ -7,6 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
+#   * test-zkrdf  — full native zkRDF tests and published ASK exchange
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -158,9 +159,9 @@ jobs:
       - name: Which of these crates can the change affect?
         id: core
         run: python3 scripts/ci_fast_scope.py $CORE_CRATES
-      - name: Which of the smaller proof crates can the change affect?
-        id: extra
-        run: python3 scripts/ci_fast_scope.py sparq-merkle-suite sparq-zkrdf
+      - name: Can the change affect the Merkle suite?
+        id: merkle
+        run: python3 scripts/ci_fast_scope.py sparq-merkle-suite
       # The core crates' test binaries are large; some runner images start nearly full.
       - name: Free runner disk
         if: steps.core.outputs.any == 'true'
@@ -192,10 +193,35 @@ jobs:
         if: steps.core.outputs.any == 'true'
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
-        if: contains(format(' {0} ', steps.extra.outputs.affected), ' sparq-merkle-suite ')
+        if: steps.merkle.outputs.any == 'true'
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+
+  # The complete native suite and historical exchange share a build
+  # and run independently of the core and LWS test time budget.
+  test-zkrdf:
+    name: test (zkRDF and published ASK exchange)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-fast-test-zkrdf-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 2
+      - name: Rust (pinned by rust-toolchain.toml)
+        run: cargo --version
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which of these crates can the change affect?
+        id: scope
+        run: python3 scripts/ci_fast_scope.py sparq-zkrdf
+      - name: Run the zkRDF unit, integration and documentation tests
+        if: steps.scope.outputs.any == 'true'
+        run: cargo test --locked -p sparq-zkrdf
       - name: Exchange zkRDF ASK proofs with the published verifier
-        if: contains(format(' {0} ', steps.extra.outputs.affected), ' sparq-zkrdf ')
+        if: steps.scope.outputs.any == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -409,7 +435,7 @@ jobs:
     # need failed or was cancelled (a skipped required check would otherwise read as
     # "pending" forever, or worse, as satisfied).
     name: ci-fast
-    needs: [lint, test, test-reason, conformance, evaluator-docs]
+    needs: [lint, test, test-zkrdf, test-reason, conformance, evaluator-docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

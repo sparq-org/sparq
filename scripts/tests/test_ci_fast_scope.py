@@ -204,7 +204,8 @@ class Wiring(unittest.TestCase):
         core = self.crates("$CORE_CRATES")
         self.assertEqual({name: found for name, found in scopes.items() if found}, {
             "lint": [[*core, "sparq-reason"]],
-            "test": [core, ["sparq-merkle-suite", "sparq-zkrdf"]],
+            "test": [core, ["sparq-merkle-suite"]],
+            "test-zkrdf": [["sparq-zkrdf"]],
             "test-backing": [["sparq-core"]],
             "test-reason": [["sparq-reason"]],
             "conformance": [["sparq-conformance"]],
