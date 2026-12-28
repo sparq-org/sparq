@@ -67,6 +67,41 @@ fn products_and_openings_agree() {
 }
 
 #[test]
+fn runs_of_every_length() {
+    let v = samples();
+    // Run `n` starts at the value `n` and takes `n - 1` steps.
+    let step = |i: usize| (v[(i + 3) % v.len()], v[(5 * i) % v.len()]);
+    let mut lengths: Vec<usize> = (1..=9).collect();
+    lengths.push(100);
+    for opened in trio(|mut p| {
+        let runs: Vec<Vec<[Share; 2]>> = lengths
+            .iter()
+            .map(|&n| {
+                let u: Vec<Fr> = (0..n).map(|i| step(i).0).collect();
+                let w: Vec<Fr> = (0..n).map(|i| step(i).1).collect();
+                let pairs = split(&u, p.id).into_iter().zip(split(&w, p.id));
+                pairs.map(|(u, w)| [u, w]).collect()
+            })
+            .collect();
+        let before = p.traffic.rounds;
+        let out = p.run(&runs).unwrap();
+        assert_eq!(p.traffic.rounds - before, 12);
+        out.iter().map(|r| p.open(r).unwrap()).collect::<Vec<_>>()
+    }) {
+        for (&n, run) in lengths.iter().zip(&opened) {
+            assert_eq!(run.len(), n);
+            let mut x = step(0).1;
+            for (i, y) in run.iter().enumerate() {
+                if i > 0 {
+                    x = step(i).0 * x + step(i).1;
+                }
+                assert_eq!(*y, x, "{n} {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn zero_tests_and_inverses() {
     let v = samples();
     for opened in trio(|mut p| {

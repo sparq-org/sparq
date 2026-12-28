@@ -364,6 +364,15 @@ impl Tape {
         zero.then_some(Rule::Nonzero { out: w, value })
     }
 }
+/// See [`Rule::affine`].
+pub(crate) struct Affine {
+    pub k: Fr,
+    pub x: Row,
+    pub y: Row,
+    pub extra: Fr,
+    pub c: Row,
+}
+
 pub(crate) fn dot(row: &[(Fr, usize)], z: &[Fr]) -> Fr {
     row.iter().map(|&(k, j)| k * z[j]).sum()
 }
@@ -375,6 +384,26 @@ impl Rule {
             Self::Nonzero { out, .. } => (*out, 2),
             Self::Product { out, .. } | Self::Linear { out, .. } | Self::Hint { out } => (*out, 1),
         }
+    }
+    /// The rule as `(k * w + x) * y + extra * w + c` for the wire `w`, if it is
+    /// a product with `w` in one factor only.
+    pub fn affine(&self, w: usize) -> Option<Affine> {
+        let Self::Product { a, b, c, .. } = self else {
+            return None;
+        };
+        let (x, y) = match (coefficient(a, w).is_zero(), coefficient(b, w).is_zero()) {
+            (false, true) => (a, b),
+            (true, false) => (b, a),
+            _ => return None,
+        };
+        let rest = |row: &Row| scaled(row, Fr::ONE, |j| j == w);
+        Some(Affine {
+            k: coefficient(x, w),
+            x: rest(x),
+            y: y.clone(),
+            extra: coefficient(c, w),
+            c: rest(c),
+        })
     }
     /// Apply the rule to values in the clear.
     pub fn apply(&self, z: &mut [Fr]) {

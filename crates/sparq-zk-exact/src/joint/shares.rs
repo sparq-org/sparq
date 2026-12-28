@@ -170,6 +170,62 @@ impl<'a> Party<'a> {
         self.reshare(pairs.iter().map(|(x, y)| Self::cross(x, y)).collect())
     }
 
+    /// All partial results of runs of steps `x -> u * x + v`. Each run lists
+    /// `[u, v]` per step, but the first entry holds the start value as `v`.
+    /// Takes two rounds per doubling of the longest run.
+    pub fn run(&mut self, runs: &[Vec<[Share; 2]>]) -> Result<Vec<Vec<Share>>> {
+        if runs.iter().all(|r| r.len() < 2) {
+            return Ok(runs
+                .iter()
+                .map(|r| r.iter().map(|step| step[1]).collect())
+                .collect());
+        }
+        // Join steps in pairs, solve the shorter runs, then fill the gaps.
+        let mut pairs = Zeroizing::new(vec![]);
+        for run in runs {
+            for (i, two) in run.chunks_exact(2).enumerate() {
+                pairs.push((two[1][0], two[0][1]));
+                if i > 0 {
+                    pairs.push((two[1][0], two[0][0]));
+                }
+            }
+        }
+        let products = self.multiply(&pairs)?;
+        let mut products = products.iter();
+        let mut take = || products.next().copied().unwrap_or_default();
+        let halves: Vec<Vec<[Share; 2]>> = runs
+            .iter()
+            .map(|run| {
+                let joined = run.chunks_exact(2).enumerate().map(|(i, two)| {
+                    let v = sum(&take(), &two[1][1]);
+                    let u = if i > 0 { take() } else { Share::default() };
+                    [u, v]
+                });
+                joined.collect()
+            })
+            .collect();
+        let solved = self.run(&halves)?;
+        let mut pairs = Zeroizing::new(vec![]);
+        for (run, done) in runs.iter().zip(&solved) {
+            let gaps = run.iter().skip(2).step_by(2);
+            pairs.extend(gaps.zip(done).map(|(step, x)| (step[0], *x)));
+        }
+        let products = self.multiply(&pairs)?;
+        let mut products = products.iter();
+        Ok(runs
+            .iter()
+            .zip(solved)
+            .map(|(run, done)| {
+                let value = |(i, step): (usize, &[Share; 2])| match i {
+                    0 => step[1],
+                    i if i % 2 == 1 => done[i / 2],
+                    _ => sum(products.next().expect("one per gap"), &step[1]),
+                };
+                run.iter().enumerate().map(value).collect()
+            })
+            .collect())
+    }
+
     /// Reveal shared values to all three parties.
     pub fn open(&mut self, shares: &[Share]) -> Result<Vec<Fr>> {
         let own: Vec<Fr> = shares.iter().map(|s| s[0]).collect();
@@ -421,6 +477,9 @@ impl<'a> Party<'a> {
     }
 }
 
+pub(super) fn sum(a: &Share, b: &Share) -> Share {
+    [a[0] + b[0], a[1] + b[1]]
+}
 fn xor(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     std::array::from_fn(|k| a[k] ^ b[k])
 }

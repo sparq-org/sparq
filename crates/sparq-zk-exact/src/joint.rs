@@ -38,6 +38,8 @@ use zeroize::Zeroizing;
 enum Step {
     Linear(usize),
     Products(Vec<usize>),
+    /// Runs of products where each needs the one before, with that wire.
+    Runs(Vec<Vec<(usize, usize)>>),
     /// Zero tests and bit decompositions, which take several rounds.
     Slow(Vec<usize>),
 }
@@ -124,57 +126,105 @@ impl Imported {
     }
 }
 
-// Group the shared rules into steps. Products run as soon as they can, and
-// the slow rules wait until nothing else is left to do.
+/// Shorter runs save no round.
+const RUN: usize = 5;
+
+// Group the shared rules into steps. Products run as soon as they can. Slow
+// rules wait until no single product is left, and long runs wait for both, so
+// that a run is as long as it can be.
 fn schedule(tape: &Tape, wires: usize, late: bool) -> Vec<Step> {
-    let mut waiting: Vec<usize> = (0..tape.entries.len())
-        .filter(|&i| {
-            let e = &tape.entries[i];
-            e.class == Class::Shared && e.late == late
-        })
+    let entries = &tape.entries;
+    let mut waiting: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].class == Class::Shared && entries[i].late == late)
         .collect();
     let mut ready = vec![true; wires];
-    for &i in &waiting {
-        let (first, width) = tape.entries[i].rule.span();
+    // The rules that read a wire, and the longest way from a rule to the end.
+    let mut readers: Vec<Vec<usize>> = vec![vec![]; wires];
+    let mut height = vec![0usize; entries.len()];
+    for &i in waiting.iter().rev() {
+        let (first, width) = entries[i].rule.span();
         ready[first..first + width].fill(false);
+        let after = (first..first + width).flat_map(|j| &readers[j]);
+        height[i] = after.map(|&k| height[k] + 1).max().unwrap_or(0);
+        for j in entries[i].rule.reads() {
+            if readers[j].last() != Some(&i) {
+                readers[j].push(i);
+            }
+        }
     }
+    let output = |i: usize| entries[i].rule.span().0;
+    // Follow a product that can run now for as long as each next product
+    // needs only the one before.
+    let follow = |start: usize, ready: &[bool]| {
+        let mut run = vec![(start, 0)];
+        let mut last = start;
+        loop {
+            let prev = output(last);
+            let next = readers[prev]
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    entries[k].rule.affine(prev).is_some()
+                        && entries[k].rule.reads().all(|j| ready[j] || j == prev)
+                })
+                .max_by_key(|&k| height[k]);
+            let Some(next) = next else { return run };
+            run.push((next, prev));
+            last = next;
+        }
+    };
     let mut steps = vec![];
     while !waiting.is_empty() {
-        let mut products = vec![];
-        let mut slow = vec![];
-        let mut rest = vec![];
-        for i in waiting {
-            let rule = &tape.entries[i].rule;
+        let (mut products, mut slow, mut runs) = (vec![], vec![], vec![]);
+        let mut linear = false;
+        for &i in &waiting {
+            let rule = &entries[i].rule;
             if !rule.reads().all(|j| ready[j]) {
-                rest.push(i);
                 continue;
             }
             match rule {
                 Rule::Linear { out, .. } => {
                     steps.push(Step::Linear(i));
                     ready[*out] = true;
+                    linear = true;
                 }
-                Rule::Product { .. } => products.push(i),
+                Rule::Product { .. } => {
+                    let run = follow(i, &ready);
+                    if run.len() < RUN {
+                        products.push(i);
+                    } else {
+                        runs.push(run);
+                    }
+                }
                 _ => slow.push(i),
             }
         }
-        let run = if products.is_empty() {
-            Step::Slow(std::mem::take(&mut slow))
+        let done: Vec<usize> = if !products.is_empty() {
+            steps.push(Step::Products(products.clone()));
+            products
+        } else if !slow.is_empty() {
+            steps.push(Step::Slow(slow.clone()));
+            slow
         } else {
-            Step::Products(products)
+            // Two runs may meet in one product. The first keeps it.
+            let mut taken = std::collections::HashSet::new();
+            for run in &mut runs {
+                let free = run.iter().take_while(|x| taken.insert(x.0)).count();
+                run.truncate(free);
+            }
+            let done = runs.iter().flatten().map(|x| x.0).collect();
+            if !runs.is_empty() {
+                steps.push(Step::Runs(runs));
+            }
+            done
         };
-        rest.extend(slow);
-        let (Step::Products(done) | Step::Slow(done)) = &run else {
-            unreachable!()
-        };
-        for &i in done {
-            let (first, width) = tape.entries[i].rule.span();
+        // The rules are in the order of their wires, so some rule is ready.
+        debug_assert!(linear || !done.is_empty());
+        for i in done {
+            let (first, width) = entries[i].rule.span();
             ready[first..first + width].fill(true);
         }
-        if !done.is_empty() {
-            steps.push(run);
-        }
-        waiting = rest;
+        waiting.retain(|&i| !ready[output(i)]);
     }
     steps
 }
@@ -522,6 +572,42 @@ impl Session<'_> {
                     let products = party.multiply(&pairs)?;
                     for (p, (out, c)) in products.iter().zip(rest) {
                         z[out] = [p[0] + c[0], p[1] + c[1]];
+                    }
+                }
+                Step::Runs(runs) => {
+                    // Write each product as u * prev + v. First the products
+                    // that v needs, and the start of each run.
+                    let mut pairs = Zeroizing::new(vec![]);
+                    let mut forms = vec![];
+                    for (i, prev) in runs.iter().flatten() {
+                        let Rule::Product { a, b, c, .. } = rule(i) else {
+                            return Err(Error::Plan);
+                        };
+                        if *prev == 0 {
+                            pairs.push((linear(a, z), linear(b, z)));
+                            forms.push([Share::default(), linear(c, z)]);
+                            continue;
+                        }
+                        let f = rule(i).affine(*prev).ok_or(Error::Plan)?;
+                        let [x, y, c] = [&f.x, &f.y, &f.c].map(|row| linear(row, z));
+                        let mut u = [y[0] * f.k, y[1] * f.k];
+                        u = shares::sum(&u, &party.public(f.extra));
+                        pairs.push((x, y));
+                        forms.push([u, c]);
+                    }
+                    let products = party.multiply(&pairs)?;
+                    for (form, p) in forms.iter_mut().zip(products.iter()) {
+                        form[1] = shares::sum(&form[1], p);
+                    }
+                    let mut rest = forms.into_iter();
+                    let split: Vec<Vec<_>> = runs
+                        .iter()
+                        .map(|run| rest.by_ref().take(run.len()).collect())
+                        .collect();
+                    for (run, values) in runs.iter().zip(party.run(&split)?) {
+                        for ((i, _), v) in run.iter().zip(values) {
+                            z[rule(i).span().0] = v;
+                        }
                     }
                 }
                 Step::Slow(ids) => {
