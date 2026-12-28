@@ -160,6 +160,26 @@ fn two_hop_existential_chain() {
 }
 
 #[test]
+fn a_complex_filler_of_a_subclass_existential_is_matched_semantically() {
+    // ∃r.(P ⊓ ∃s.Q) ⊑ D. C's r-successor E is in the filler through E ⊑ P and E ⊑ ∃s.Q2, Q2 ⊑ Q,
+    // never through a node spelled like the filler, so C ⊑ D. F's successor lacks P.
+    assert_closure(
+        "@prefix : <http://ex/> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         [ owl:onProperty :r ; owl:someValuesFrom [ owl:intersectionOf
+             ( :P [ owl:onProperty :s ; owl:someValuesFrom :Q ] ) ] ] rdfs:subClassOf :D .
+         :C rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :E ] .
+         :E rdfs:subClassOf :P , [ owl:onProperty :s ; owl:someValuesFrom :Q2 ] .
+         :Q2 rdfs:subClassOf :Q .
+         :F rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :G ] .
+         :G rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :Q2 ] .",
+        &["P", "Q", "D", "C", "E", "Q2", "F", "G"],
+        &[("C", "D"), ("E", "P"), ("Q2", "Q")],
+    );
+}
+
+#[test]
 fn rl_incompleteness_witness_is_complete_under_el() {
     // The exact spike §1.3 ontology that OWL 2 RL classifies INCOMPLETELY. Under EL the full
     // closure includes A ⊑ D — the subsumption RL silently omits.
@@ -427,9 +447,8 @@ fn classify_graph_interns_subclassof_when_absent_from_dict() {
 #[test]
 fn malformed_self_referential_list_terminates_safely() {
     // A hand-built intersectionOf whose `rdf:rest` points at its own cell (a cyclic list). The
-    // bounded `decode_list` walk (guarded by the `seen` set) must TERMINATE and treat the list as
-    // its single reachable member A, so `[⊓ {A,…cycle}] ⊑ D` behaves as `A ⊑ D`. A regression to an
-    // unbounded walk would hang the test — this asserts both termination and the A ⊑ D result.
+    // bounded `decode_list` walk (guarded by the `seen` set) must TERMINATE, and the axiom over the
+    // malformed list is dropped and counted. An unbounded walk would hang the test.
     let mut dict = Dict::new();
     let sc = dict.intern_iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
     let inter = dict.intern_iri("http://www.w3.org/2002/07/owl#intersectionOf");
@@ -447,9 +466,10 @@ fn malformed_self_referential_list_terminates_safely() {
     ];
     let h = Classifier::classify(&dict, &triples);
     assert!(
-        h.is_subclass_of(a, d),
-        "a single-member cyclic list reduces to A; A ⊑ D"
+        !h.is_subclass_of(a, d),
+        "a cyclic list is not the list of A"
     );
+    assert_eq!(h.report().skipped_axioms, 1);
 }
 
 #[test]

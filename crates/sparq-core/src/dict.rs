@@ -1550,6 +1550,11 @@ impl Dict {
         self.intern_iri_parts(prefix, suffix)
     }
 
+    /// Release spare term slots after a bounded bulk load, retaining every id.
+    pub(crate) fn shrink_term_capacity(&mut self) {
+        self.terms.shrink_to_fit();
+    }
+
     /// Interns an IRI whose parts already match the boundary from `split_iri`.
     /// Both hashing and equality require that same split across all callers.
     #[inline]
@@ -1673,6 +1678,14 @@ impl Dict {
         // base of a forked dict, then the table, which covers the blob base and any
         // APPENDED terms (delta-overlay growth).
         self.find_term(hash, term).unwrap_or(NO_ID)
+    }
+
+    /// Returns the id of an IRI, else `NO_ID`: `lookup` without a `Term`.
+    #[inline]
+    pub fn lookup_iri(&self, iri: &str) -> Id {
+        let (prefix, suffix) = split_iri(iri);
+        let hash = hash_iri_parts(prefix, suffix);
+        self.find_iri_parts(hash, prefix, suffix).unwrap_or(NO_ID)
     }
 
     /// Returns the id for a literal given its components, else `NO_ID` — `lookup`
@@ -3467,6 +3480,8 @@ mod tests {
                 assert_eq!(base.intern_iri(&iri), id);
                 assert_eq!(base.term(id), term);
                 assert_eq!(base.lookup(&term), id);
+                assert_eq!(base.lookup_iri(&iri), id);
+                assert_eq!(base.lookup_iri(&format!("{iri}x")), NO_ID);
                 assert_eq!(base.len(), 1);
             }
         }
