@@ -454,6 +454,38 @@
             "rows": [
               [
                 "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "\"1.7\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "variables": [
+              "a",
+              "c",
+              "f",
+              "r"
+            ],
+            "engine_rows": [
+              [
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"-1\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"-2\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"-1\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
@@ -476,12 +508,6 @@
                 null,
                 null
               ]
-            ],
-            "variables": [
-              "a",
-              "c",
-              "f",
-              "r"
             ]
           }
         }
@@ -513,7 +539,7 @@
                 "<urn:x>",
                 "\"abc\"",
                 "\"abcdefghijklm\"",
-                "\"2250\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"2.25E3\"^^<http://www.w3.org/2001/XMLSchema#double>"
               ]
             ],
             "variables": [
@@ -523,6 +549,16 @@
               "typed",
               "long",
               "product"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "<urn:b>",
+                "<urn:x>",
+                "\"abc\"",
+                "\"abcdefghijklm\"",
+                "\"2250\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -976,7 +1012,7 @@
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"\"",
                 null
               ],
@@ -1010,6 +1046,48 @@
               "s",
               "tz",
               "zone"
+            ],
+            "engine_rows": [
+              [
+                "\"2024\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"29\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"35\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"6.789\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"+05:45\"",
+                "\"PT5H45M\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>"
+              ],
+              [
+                "\"2020\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"\"",
+                null
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+              ]
             ]
           }
         }
@@ -1043,6 +1121,48 @@
               [
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"1\""
+              ],
+              [
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.5E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.5E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"1.5\""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "\"bad\""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+              ]
+            ],
+            "variables": [
+              "i",
+              "d",
+              "f",
+              "dbl",
+              "b",
+              "s"
+            ],
+            "engine_rows": [
+              [
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
@@ -1072,14 +1192,6 @@
                 null,
                 null
               ]
-            ],
-            "variables": [
-              "i",
-              "d",
-              "f",
-              "dbl",
-              "b",
-              "s"
             ]
           }
         }
@@ -1160,7 +1272,7 @@
               [
                 null,
                 null,
-                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+                null
               ],
               [
                 null,
@@ -1172,6 +1284,28 @@
               "dt",
               "tagged",
               "match"
+            ],
+            "engine_rows": [
+              [
+                "\"en-US\"",
+                "\"en-US\"@en",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "\"fr\"",
+                "\"fr\"@en",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ]
             ]
           }
         }
@@ -1762,6 +1896,63 @@
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"\"",
+                null
+              ],
+              [
+                "<urn:c>",
+                "\"2001\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"Z\"",
+                "\"PT0S\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>"
+              ]
+            ],
+            "variables": [
+              "s",
+              "y",
+              "month",
+              "day",
+              "h",
+              "minute",
+              "seconds",
+              "tz",
+              "zone"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"2024\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"29\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"35\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"6.789\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"+05:45\"",
+                "\"PT5H45M\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>"
+              ],
+              [
+                "<urn:b>",
+                "\"2020\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"\"",
                 null
@@ -1777,17 +1968,6 @@
                 "\"Z\"",
                 "\"PT0S\"^^<http://www.w3.org/2001/XMLSchema#dayTimeDuration>"
               ]
-            ],
-            "variables": [
-              "s",
-              "y",
-              "month",
-              "day",
-              "h",
-              "minute",
-              "seconds",
-              "tz",
-              "zone"
             ]
           }
         }
@@ -1965,7 +2145,7 @@
                 "<urn:c>",
                 null,
                 null,
-                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+                null
               ]
             ],
             "variables": [
@@ -1973,6 +2153,32 @@
               "lang",
               "typed",
               "match"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null,
+                null,
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"EN-us\"@en",
+                "\"EN-us\"",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                "\"ββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββ\"@en",
+                "\"ββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββββ\"",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:c>",
+                null,
+                null,
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ]
             ]
           }
         }
@@ -2315,6 +2521,26 @@
               [
                 "<urn:a>",
                 "\"XaXλ\"",
+                null,
+                null
+              ],
+              [
+                "<urn:b>",
+                "\"aX\"",
+                null,
+                null
+              ]
+            ],
+            "variables": [
+              "s",
+              "sub",
+              "empty",
+              "invalid"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"XaXλ\"",
                 "\"-4-2-a-1-2-3-λ-\"",
                 null
               ],
@@ -2324,12 +2550,6 @@
                 "\"-a-9-\"",
                 null
               ]
-            ],
-            "variables": [
-              "s",
-              "sub",
-              "empty",
-              "invalid"
             ]
           }
         }
@@ -2415,9 +2635,9 @@
               [
                 "<urn:a>",
                 "\"12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"-12345678901234568\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                "\"-12345678901234567.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12345678901234567.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12345678901234568.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ],
               [
                 "<urn:b>",
@@ -2433,6 +2653,22 @@
               "r",
               "c",
               "f"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12345678901234568\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                null,
+                null
+              ]
             ]
           }
         }
@@ -2463,6 +2699,29 @@
               [
                 "<urn:a>",
                 "\"5.0E-1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-0.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-0.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-1.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "<urn:b>",
+                "\"4.9999999999999994E-1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"0.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"0.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
+            ],
+            "variables": [
+              "s",
+              "a",
+              "r",
+              "c",
+              "f"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"5.0E-1\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"-0\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"-0\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"-1\"^^<http://www.w3.org/2001/XMLSchema#float>"
@@ -2474,13 +2733,6 @@
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#double>"
               ]
-            ],
-            "variables": [
-              "s",
-              "a",
-              "r",
-              "c",
-              "f"
             ]
           }
         }
@@ -2522,12 +2774,30 @@
               ],
               [
                 "<urn:c>",
-                "\"22500\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"2.25E4\"^^<http://www.w3.org/2001/XMLSchema#double>"
               ]
             ],
             "variables": [
               "s",
               "square"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"0.000000000000000000000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:b>",
+                "\"15241578780673678.515622620750190521\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:c>",
+                "\"22500\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }
@@ -2555,7 +2825,7 @@
             "rows": [
               [
                 "<urn:a>",
-                "\"2250\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"2.25E3\"^^<http://www.w3.org/2001/XMLSchema#double>"
               ],
               [
                 "<urn:b>",
@@ -2565,6 +2835,16 @@
             "variables": [
               "s",
               "product"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"2250\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "<urn:b>",
+                null
+              ]
             ]
           }
         }
@@ -2771,8 +3051,8 @@
                 "<urn:a>",
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>",
-                "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\" 1 \""
               ],
@@ -2803,6 +3083,44 @@
               "g",
               "b",
               "str"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null,
+                null,
+                null,
+                null,
+                null,
+                "\"urn:p\""
+              ],
+              [
+                "<urn:a>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"1.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\" 1 \""
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                null,
+                null,
+                null,
+                "\"nonnumeric\""
+              ],
+              [
+                "<urn:c>",
+                null,
+                "\"1.25\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.25E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.25E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                null,
+                "\"1.25\""
+              ]
             ]
           }
         }
@@ -2844,6 +3162,53 @@
                 "<urn:a>",
                 "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"-12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-1.2345678E16\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-1.2345678901234568E16\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"-12345678901234567.5\""
+              ],
+              [
+                "<urn:b>",
+                "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"9223372036854775807.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"9.223372E18\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"9223372036854775807\""
+              ],
+              [
+                "<urn:c>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"0.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"0.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"0\""
+              ]
+            ],
+            "variables": [
+              "s",
+              "i",
+              "d",
+              "f",
+              "g",
+              "b",
+              "str"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null,
+                null,
+                null,
+                null,
+                null,
+                "\"bad\""
+              ],
+              [
+                "<urn:a>",
+                "\"-12345678901234567\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"-12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"-12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"-12345678901234567.5\"^^<http://www.w3.org/2001/XMLSchema#double>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
@@ -2867,15 +3232,6 @@
                 "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\"0\""
               ]
-            ],
-            "variables": [
-              "s",
-              "i",
-              "d",
-              "f",
-              "g",
-              "b",
-              "str"
             ]
           }
         }
@@ -2971,6 +3327,53 @@
               [
                 "<urn:d>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0.100000001490116119\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"1.0E-1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"1.0000000149011612E-1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"0.1\""
+              ],
+              [
+                "<urn:a>",
+                null,
+                null,
+                "\"INF\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"INF\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"INF\""
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"NaN\""
+              ],
+              [
+                "<urn:c>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"0.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-0.0E0\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-0.0E0\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"-0\""
+              ]
+            ],
+            "variables": [
+              "s",
+              "i",
+              "d",
+              "f",
+              "g",
+              "b",
+              "str"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#float>",
                 "\"0.10000000149011612\"^^<http://www.w3.org/2001/XMLSchema#double>",
@@ -3004,15 +3407,6 @@
                 "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\"-0\""
               ]
-            ],
-            "variables": [
-              "s",
-              "i",
-              "d",
-              "f",
-              "g",
-              "b",
-              "str"
             ]
           }
         }
@@ -3046,11 +3440,11 @@
               [
                 "<urn:a>",
                 "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12.3\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
                 "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"-12.3\"",
                 "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"42\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"4.2E1\"^^<http://www.w3.org/2001/XMLSchema#double>"
               ],
               [
                 "<urn:b>",
@@ -3070,6 +3464,26 @@
               "text",
               "other",
               "wide"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"-12.300\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"-12.3\"",
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"42\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ],
+              [
+                "<urn:b>",
+                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"7.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\" 7 \"",
+                null,
+                null
+              ]
             ]
           }
         }
@@ -3645,7 +4059,7 @@
               ],
               [
                 "<urn:a>",
-                "\"5\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                "\"5.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ],
               [
                 "<urn:b>",
@@ -3659,6 +4073,24 @@
             "variables": [
               "s",
               "v"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"5\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:b>",
+                "\"5.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ],
+              [
+                "<urn:c>",
+                "\"5.12\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ]
             ]
           }
         }
@@ -3691,20 +4123,20 @@
               [
                 "<urn:a>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
-                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                null,
                 "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
-              ],
-              [
-                "<urn:b>",
-                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
-                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
-                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
               ],
               [
                 "<urn:c>",
                 "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
-                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                null,
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                null
               ]
             ],
             "variables": [
@@ -3712,6 +4144,32 @@
               "empty",
               "tagged",
               "wildcard"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null,
+                null,
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:c>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ]
             ]
           }
         }
@@ -3866,7 +4324,7 @@
               ],
               [
                 "<urn:a>",
-                "\"999999919882240\"^^<http://www.w3.org/2001/XMLSchema#float>"
+                "\"9.999999E14\"^^<http://www.w3.org/2001/XMLSchema#float>"
               ],
               [
                 "<urn:b>",
@@ -3880,6 +4338,24 @@
             "variables": [
               "s",
               "v"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"999999919882240\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "<urn:b>",
+                "\"1.0E15\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ],
+              [
+                "<urn:c>",
+                "\"1.00000005E15\"^^<http://www.w3.org/2001/XMLSchema#float>"
+              ]
             ]
           }
         }
@@ -5837,12 +6313,18 @@
             "rows": [
               [
                 "<urn:a>",
-                "\"2\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                "\"2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
               ]
             ],
             "variables": [
               "s",
               "o"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"2\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+              ]
             ]
           }
         }
