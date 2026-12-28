@@ -6276,7 +6276,6 @@ dependencies = [
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "serde_json",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -6284,6 +6283,7 @@ dependencies = [
  "sparq-secprop-vocab",
  "sparq-shacl",
  "sparq-spargebra",
+ "sparq-vc",
  "sparq-zk",
 ]
 
