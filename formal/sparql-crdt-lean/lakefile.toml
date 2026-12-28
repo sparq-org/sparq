@@ -1,0 +1,9 @@
+name = "sparql-crdt"
+defaultTargets = ["Crdt"]
+
+[leanOptions]
+warningAsError = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "Crdt"
