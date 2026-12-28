@@ -295,6 +295,9 @@ Materialize the authorization view from the access-control documents, then enfor
     position it is treated as **absent** (stripped, not intersected) so `GRAPH ?g` keeps
     ranging over the full authorized set (draft: "when only the reserved IRI is given, the
     named-graph set remains the authorized set");
+  - **combined with other clauses**: another `FROM <g>` adds nothing (a readable `g` is already
+    in the union, an unreadable one names no graph), and `FROM NAMED <g>` limits only the
+    query's `GRAPH` patterns, not the union default graph;
   - **fail-closed, exact-match**: a near-miss IRI is a normal (absent, per-pod-model) dataset
     reference that contributes nothing and never widens — it does NOT silently enable the
     union default graph. At this string API there is no "malformed opt-in value" (the signal

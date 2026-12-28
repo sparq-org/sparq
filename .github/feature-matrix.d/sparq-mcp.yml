@@ -46,7 +46,7 @@
 
 # sq-u16eq: the opt-in pod-backed MCP surface — LDP resource/container CRUD
 # tools over sparq-solid's `PodStore` per the MCP-Solid proposal draft
-# (site/specs/mcp-solid.typ §6.4/§7.3/§9.3). OFF by default — it pulls in `sparq-solid`
+# (site/specs/mcp-solid.typ). OFF by default — it pulls in `sparq-solid`
 # + `oxrdf`, so it must not touch the lean default build. This leg builds + tests the
 # feature-ON state — the src/solid.rs unit suite PLUS tests/solid.rs
 # (`#![cfg(feature = "solid")]`: end-to-end tool round-trips through the real JSON-RPC

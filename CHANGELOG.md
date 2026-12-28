@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-solid:** a query that combines the union default graph IRI with other
+  dataset clauses keeps the union of all readable graphs as its default graph.
+  Another `FROM` adds nothing, and `FROM NAMED` limits only `GRAPH` patterns.
+  The union is also visible to `EXISTS` in `BIND`, `ORDER BY` and aggregates.
+
 - **sparq-server:** code-built configurations that set only the existing trust
   pair limit retain its legacy signature/pair meaning. Explicit combined limits
   remain available through the automatic-budget setting.

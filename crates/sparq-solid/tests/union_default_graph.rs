@@ -156,3 +156,190 @@ fn ask_json_and_aggregate_honour_opt_in() {
         .unwrap();
     assert!(json_bare.contains("\"value\":\"0\""), "COUNT must be 0 without opt-in: {json_bare}");
 }
+
+// ── the reserved IRI combined with other dataset clauses ──
+
+const N1: &str = "https://pod.ex/n1";
+const N2: &str = "https://pod.ex/n2";
+const SECRET: &str = "https://pod.ex/secret";
+
+/// Three documents, each with one title equal to its own IRI. Alice may read `N1` and `N2`;
+/// `SECRET` exists and is not readable by her.
+fn small_store() -> PodStore {
+    let mut nq = String::new();
+    for doc in [N1, N2, SECRET] {
+        nq.push_str(&format!(
+            "<{doc}#it> <https://ex.dev/ns#title> \"{doc}\" <{doc}> .\n"
+        ));
+        let agent = if doc == SECRET { CAROL } else { ALICE };
+        for (p, o) in [
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/ns/auth/acl#Authorization",
+            ),
+            ("http://www.w3.org/ns/auth/acl#accessTo", doc),
+            ("http://www.w3.org/ns/auth/acl#agent", agent),
+            (
+                "http://www.w3.org/ns/auth/acl#mode",
+                "http://www.w3.org/ns/auth/acl#Read",
+            ),
+        ] {
+            nq.push_str(&format!("<{doc}.acl#a> <{p}> <{o}> <{doc}.acl> .\n"));
+        }
+    }
+    let mut s = PodStore::new(Graph::load_dataset(&nq, "nquads").expect("loads"));
+    s.materialize_wac().expect("materialize");
+    s
+}
+
+/// The documents whose titles Alice's query returns, sorted.
+fn docs(s: &PodStore, from: &[String], body: &str) -> Vec<String> {
+    let q = format!(
+        "PREFIX ex: <https://ex.dev/ns#> SELECT ?t {} WHERE {{ {body} }}",
+        from.join(" ")
+    );
+    let res = s
+        .query_as(&alice(), Mode::Read, &q)
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    let mut out: Vec<String> = res
+        .rows
+        .iter()
+        .map(|r| match r[0].as_ref() {
+            Some(oxrdf::Term::Literal(l)) => l.value().to_owned(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn from(iri: &str) -> String {
+    format!("FROM <{iri}>")
+}
+fn named(iri: &str) -> String {
+    format!("FROM NAMED <{iri}>")
+}
+
+const IN_DEFAULT: &str = "?s ex:title ?t";
+const IN_GRAPH: &str = "GRAPH ?g { ?s ex:title ?t }";
+
+/// The union already contains every readable graph, so another `FROM` adds nothing, readable
+/// or not, in either order. Without `FROM NAMED` the named graphs stay the readable ones.
+#[test]
+fn union_with_another_from_is_still_the_readable_union() {
+    let s = small_store();
+    for other in [N1, SECRET, "https://pod.ex/absent"] {
+        let mut clauses = vec![from(UNION_DEFAULT_GRAPH_IRI), from(other)];
+        for _ in 0..2 {
+            assert_eq!(docs(&s, &clauses, IN_DEFAULT), [N1, N2], "{clauses:?}");
+            assert_eq!(docs(&s, &clauses, IN_GRAPH), [N1, N2], "{clauses:?}");
+            clauses.reverse();
+        }
+    }
+}
+
+/// `FROM NAMED` limits `GRAPH` and leaves the union default graph whole; naming an unreadable
+/// graph gives `GRAPH` nothing. Every order of two and of three clauses gives the same answer.
+#[test]
+fn union_with_from_named_limits_only_graph_patterns() {
+    let s = small_store();
+    for (name, visible) in [(N1, vec![N1]), (SECRET, vec![])] {
+        for other in [None, Some(N1), Some(N2), Some(SECRET)] {
+            let mut clauses = vec![from(UNION_DEFAULT_GRAPH_IRI), named(name)];
+            clauses.extend(other.map(from));
+            for i in 0..clauses.len() * 2 {
+                if i == clauses.len() {
+                    clauses.reverse();
+                }
+                clauses.rotate_left(1);
+                assert_eq!(docs(&s, &clauses, IN_DEFAULT), [N1, N2], "{clauses:?}");
+                assert_eq!(docs(&s, &clauses, IN_GRAPH), visible, "{clauses:?}");
+            }
+        }
+    }
+}
+
+/// The `FROM NAMED` limit reaches `GRAPH` patterns wherever they stand in the query, and both
+/// kinds of pattern can be used in one query.
+#[test]
+fn union_with_from_named_limits_nested_graph_patterns() {
+    let s = small_store();
+    let clauses = [from(UNION_DEFAULT_GRAPH_IRI), named(N1)];
+    let fixed = |doc: &str| format!("GRAPH <{doc}> {{ ?s ex:title ?t }}");
+    let cases: Vec<(String, Vec<&str>)> = vec![
+        (fixed(N1), vec![N1]),
+        (fixed(N2), vec![]),
+        (fixed(SECRET), vec![]),
+        (format!("?s ex:title ?t . {IN_GRAPH}"), vec![N1]),
+        (format!("{{ {IN_GRAPH} }} UNION {{ {} }}", fixed(N2)), vec![N1]),
+        (format!("{{ SELECT ?t WHERE {{ {IN_GRAPH} }} }}"), vec![N1]),
+        ("?s ex:title ?t FILTER EXISTS { GRAPH ?g { ?s ex:title ?t } }".into(), vec![N1]),
+        ("?s ex:title ?t FILTER NOT EXISTS { GRAPH ?g { ?s ex:title ?t } }".into(), vec![N2]),
+        ("?s ex:title ?t MINUS { GRAPH ?g { ?s ex:title ?t } }".into(), vec![N2]),
+        (
+            "?s ex:title ?t OPTIONAL { GRAPH ?g { ?s ex:title ?u } } FILTER(!BOUND(?g))".into(),
+            vec![N2],
+        ),
+        (
+            "?s ex:title ?t BIND(EXISTS { GRAPH ?g { ?s ex:title ?t } } AS ?in) FILTER(?in)".into(),
+            vec![N1],
+        ),
+        (
+            "{ SELECT ?t WHERE { ?s ex:title ?t } ORDER BY EXISTS { GRAPH ?g { ?s ex:title ?t } } LIMIT 1 }"
+                .into(),
+            vec![N2],
+        ),
+        (
+            "{ SELECT ?t (SUM(IF(EXISTS { GRAPH ?g { ?s ex:title ?t } }, 1, 0)) AS ?n) \
+             WHERE { ?s ex:title ?t } GROUP BY ?t } FILTER(?n = 1)"
+                .into(),
+            vec![N1],
+        ),
+        ("GRAPH ?g { GRAPH ?h { ?s ex:title ?t } }".into(), vec![N1]),
+        ("GRAPH ?g { ?s ex:title|ex:none ?t }".into(), vec![N1]),
+        ("?s ex:title|ex:none ?t".into(), vec![N1, N2]),
+    ];
+    for (body, want) in cases {
+        assert_eq!(docs(&s, &clauses, &body), want, "{body}");
+    }
+}
+
+/// The union default graph is visible to a default-graph pattern inside `EXISTS`, wherever an
+/// expression can stand.
+#[test]
+fn union_reaches_exists_in_every_expression_position() {
+    let s = small_store();
+    let clauses = [from(UNION_DEFAULT_GRAPH_IRI)];
+    let has_n1 = format!("EXISTS {{ ?s ex:title \"{N1}\" }}");
+    for (body, want) in [
+        (format!("?s ex:title ?t FILTER {has_n1}"), N1),
+        (
+            format!("?s ex:title ?t BIND({has_n1} AS ?in) FILTER(?in)"),
+            N1,
+        ),
+        (
+            format!("{{ SELECT ?t WHERE {{ ?s ex:title ?t }} ORDER BY {has_n1} LIMIT 1 }}"),
+            N2,
+        ),
+        (
+            format!(
+                "{{ SELECT ?t (SUM(IF({has_n1}, 1, 0)) AS ?n) \
+                 WHERE {{ ?s ex:title ?t }} GROUP BY ?t }} FILTER(?n = 1)"
+            ),
+            N1,
+        ),
+    ] {
+        assert_eq!(docs(&s, &clauses, &body), [want], "{body}");
+    }
+}
+
+/// Without the reserved IRI, dataset clauses keep their SPARQL 1.1 meaning.
+#[test]
+fn dataset_clauses_without_the_reserved_iri_are_unchanged() {
+    let s = small_store();
+    assert_eq!(docs(&s, &[from(N1)], IN_DEFAULT), [N1]);
+    assert!(docs(&s, &[from(N1)], IN_GRAPH).is_empty());
+    assert!(docs(&s, &[named(N1)], IN_DEFAULT).is_empty());
+    assert_eq!(docs(&s, &[named(N1)], IN_GRAPH), [N1]);
+    assert!(docs(&s, &[from(SECRET), named(SECRET)], IN_DEFAULT).is_empty());
+}
