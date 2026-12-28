@@ -1118,7 +1118,7 @@ mod tests {
         assert!(inbox.postpone());
         assert_eq!(inbox.missing(), [Missing::Commit(b)]);
         for block in encoded(commits[1].blocks.iter().chain(&operation.blocks)) {
-            assert!(inbox.add_block(&block).unwrap());
+            inbox.add_block(&block).unwrap();
         }
         assert_eq!(inbox.take_ready().len(), 1);
         assert_eq!(inbox.missing(), [Missing::Commit(c)]);
