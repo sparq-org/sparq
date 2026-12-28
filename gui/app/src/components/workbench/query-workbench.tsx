@@ -396,7 +396,7 @@ function RawNTriplesDocument({
               type="button"
               className="sticky right-2 shrink-0 rounded border border-transparent bg-primary/10 px-1.5 py-0 text-[10px] text-primary hover:bg-primary/20"
               onClick={() => onExplain(fact)}
-              aria-label={`Explain inferred fact: ${fact.ntriples}`}
+              aria-label={`Why? Explain inferred fact: ${fact.ntriples}`}
               title="This fact is inferred (not asserted) — see its derivation"
               data-explain-trigger
               data-ntriples-explain
@@ -527,7 +527,7 @@ function ResultBody({
   if (outcome.kind === "cancelled") {
     return (
       <p className="p-3 text-sm text-muted-foreground" data-result-kind="cancelled">
-        Run stopped.
+        Run stopped.{outcome.note && ` ${outcome.note}`}
       </p>
     );
   }
@@ -889,7 +889,9 @@ export function QueryWorkbench() {
               variant="destructive"
               size="sm"
               onClick={onStop}
-              disabled={!running}
+              // Not `disabled`: the pressed button would drop the keyboard focus.
+              aria-disabled={!running}
+              className="aria-disabled:cursor-default aria-disabled:opacity-50"
               title="Stop the current run"
             >
               <Square className="size-3.5" />

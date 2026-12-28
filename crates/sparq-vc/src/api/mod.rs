@@ -310,6 +310,13 @@ impl Service {
     fn canonicalize(&self, value: &Value) -> Result<String, ApiError> {
         let mut value = value.clone();
         inline_context_documents(&mut value)?;
+        // Before anything here follows the contexts, which can make much of a small document.
+        sparq_jsonld::untrusted::check_untrusted_jsonld_with_contexts(
+            value.to_string().as_bytes(),
+            0,
+            &self.contexts.documents(),
+        )
+        .map_err(|error| ApiError::new(error.message))?;
         self.check_terms(&value, &sparq_jsonld::context::ActiveContext::new(None))?;
         let input =
             LdJson::parse(&value.to_string()).map_err(|_| ApiError::new("invalid JSON-LD"))?;
@@ -326,10 +333,15 @@ impl Service {
         let expanded = expanded.to_string();
         // sparq-jsonld's native toRdf is a stub. Convert its expanded output
         // with oxjsonld, which receives no remote contexts or network loader.
-        let quads = oxjsonld::JsonLdParser::new()
-            .for_slice(expanded.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ApiError::new("JSON-LD to RDF conversion failed"))?;
+        let failed = "JSON-LD to RDF conversion failed";
+        sparq_jsonld::untrusted::check_untrusted_jsonld(expanded.as_bytes())
+            .map_err(|_| ApiError::new(failed))?;
+        let quads = sparq_jsonld::untrusted::limited(
+            expanded.len(),
+            oxjsonld::JsonLdParser::new().for_slice(expanded.as_bytes()),
+        )
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ApiError::new(failed))?;
         sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(
             &quads,
             Some(&sparq_canon::CanonicalizationLimits {

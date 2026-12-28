@@ -81,6 +81,12 @@ const PlanExplorer = lazyPanel(() =>
 const BuilderTool = lazyPanel(() =>
   import("@/components/workbench/builder-tool").then((m) => ({ default: m.BuilderTool })),
 );
+const OverviewTool = lazyPanel(() =>
+  import("@/components/workbench/overview-tool").then((m) => ({ default: m.OverviewTool })),
+);
+const BrowseTool = lazyPanel(() =>
+  import("@/components/workbench/browse-tool").then((m) => ({ default: m.BrowseTool })),
+);
 
 interface ToolPanelEntry {
   Component: ComponentType;
@@ -99,6 +105,8 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // STATIC import: the default tab paints on first render, never behind a chunk fetch.
   query: { Component: QueryWorkbench, override: QUERY_TOOL_OVERRIDE },
   builder: { Component: BuilderTool, override: BUILDER_TOOL_OVERRIDE },
+  overview: { Component: OverviewTool },
+  browse: { Component: BrowseTool },
   shacl: { Component: ShaclTool },
   // [GPT-5.6] sq-lsp7k.1.2 — invocation-only chunk shared by desktop and hosted web.
   forms: { Component: FormsTool },

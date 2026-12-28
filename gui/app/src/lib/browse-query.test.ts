@@ -127,6 +127,6 @@ test("blank nodes are found through what names them", () => {
   const nested = entityBlankNodesQuery({ kind: "default" }, "http://e/a", 2, 10);
   assert.ok(nested.includes("<http://e/a> ?q1 ?b1 . FILTER(isBlank(?b1))"));
   assert.ok(nested.includes("?b1 ?q2 ?s . FILTER(isBlank(?s))"));
-  // The result and both steps are distinct, so paths to the same node do not multiply.
+  // The result and both steps are distinct, so each node is read once.
   assert.equal(nested.match(/SELECT DISTINCT/g)?.length, 3);
 });

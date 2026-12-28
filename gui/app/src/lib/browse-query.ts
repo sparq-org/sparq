@@ -301,7 +301,7 @@ export function entityBlankNodesQuery(
   limit: number,
 ): string {
   const triple = triplePattern(scope);
-  // Each step keeps its nodes once, so the work follows the nodes reached, not the paths to them.
+  // Each step keeps every node it reaches once.
   const reached = (at: number): string => {
     const [from, before] = at === 1 ? [iriToken(iri), ""] : [`?b${at - 1}`, `${reached(at - 1)} `];
     const to = at === depth ? "?s" : `?b${at}`;

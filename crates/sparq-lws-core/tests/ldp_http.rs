@@ -2967,3 +2967,270 @@ async fn post_with_basic_container_link_creates_a_container_child() {
         "container body: {text}"
     );
 }
+
+/// A JSON-LD body made of `depth` nested node objects, each one a property value of the last.
+fn nested_json_ld(depth: usize) -> String {
+    format!(
+        "{}1{}",
+        r#"{"http://e.ex/p":"#.repeat(depth),
+        "}".repeat(depth)
+    )
+}
+
+/// A JSON-LD body whose `@context` chains `links` term definitions, each term's IRI written
+/// with the next term as its prefix. Its nesting depth is 2.
+fn term_chain_json_ld(links: usize) -> String {
+    let terms: String = (0..links)
+        .map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1))
+        .collect();
+    format!("{{\"@context\":{{{terms}\"t{links}\":\"http://e.ex/\"}},\"t0\":1}}")
+}
+
+/// JSON-LD nested far deeper than any real document, or whose `@context` chains term
+/// definitions far longer than any real one, is refused with a clean 400 on every write path,
+/// before the recursive JSON-LD parser runs, and the server goes on serving. Unbounded, the
+/// parser's stack use grows with both: about a thousand levels or links overflow a server worker
+/// thread's stack, which aborts the native process (and leaves a wasm instance unusable).
+#[tokio::test]
+async fn deeply_nested_json_ld_is_a_clean_400_and_the_server_keeps_serving() {
+    let h = Harness::new().await;
+    h.make_container("/alice/inbox/").await;
+    let nested = [900, 1_000, 2_000, 10_000, 100_000].map(nested_json_ld);
+    let chains = [1_000, 2_000, 10_000].map(term_chain_json_ld);
+    // A long run of nulls in a type-scoped context builds a list the processor drops recursively.
+    let nulls = format!(
+        "{{\"@context\":{{\"T\":{{\"@id\":\"http://e.ex/T\",\"@context\":[{}]}}}},\"@type\":\"T\",\"http://e.ex/p\":1}}",
+        vec!["null"; 250_000].join(",")
+    );
+    for (depth, body) in nested.into_iter().chain(chains).chain([nulls]).enumerate() {
+        let put = h
+            .request(
+                "PUT",
+                "/alice/deep",
+                Some("application/ld+json"),
+                Body::from(body.clone()),
+            )
+            .await;
+        assert_eq!(put.status(), StatusCode::BAD_REQUEST, "PUT of body {depth}");
+        let post = h
+            .request(
+                "POST",
+                "/alice/inbox/",
+                Some("application/ld+json"),
+                Body::from(body),
+            )
+            .await;
+        assert_eq!(
+            post.status(),
+            StatusCode::BAD_REQUEST,
+            "POST of body {depth}"
+        );
+    }
+    let absent = h.request("GET", "/alice/deep", None, Body::empty()).await;
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    let put = h
+        .request(
+            "PUT",
+            "/alice/data",
+            Some("text/turtle"),
+            Body::from(TURTLE),
+        )
+        .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+    let get = h.request("GET", "/alice/data", None, Body::empty()).await;
+    assert_eq!(get.status(), StatusCode::OK);
+}
+
+/// A small body that names one long IRI thousands of times, or nests triple terms thousands deep, is
+/// refused on every write path in every syntax, and the server goes on serving. Read in full, one of
+/// these takes gigabytes or overflows a stack, and either aborts a native process.
+#[tokio::test]
+async fn a_body_that_expands_or_nests_too_far_is_refused_and_the_server_keeps_serving() {
+    let h = Harness::new().await;
+    let long = format!("http://e.ex/{}/", "x".repeat(20_000));
+    let many = |text: &str| text.repeat(60_000);
+    let nested = format!(
+        "<a:s> <a:p> {}1{} .",
+        "<<( <a:s> <a:p> ".repeat(20_000),
+        " )>>".repeat(20_000)
+    );
+    let keys: Vec<String> = (0..60_000).map(|i| format!("\"k{i}\":1")).collect();
+    let turtle = format!("@prefix p: <{long}> . p:s p:p {} 1 .", many("p:o , "));
+    for (content_type, body) in [
+        ("text/turtle", turtle),
+        (
+            "text/turtle",
+            format!("<{long}> <a:p> {} 1 .", many("1 , ")),
+        ),
+        ("text/turtle", nested.clone()),
+        (
+            "application/ld+json",
+            format!(
+                "{{\"@context\":{{\"@vocab\":\"{long}\"}},{}}}",
+                keys.join(",")
+            ),
+        ),
+        (
+            "application/ld+json",
+            format!(
+                "{{\"@id\":\"{long}\",{}}}",
+                keys.join(",").replace("\"k", "\"a:")
+            ),
+        ),
+    ] {
+        let start = body[..60].to_owned();
+        let put = h
+            .request("PUT", "/alice/wide", Some(content_type), Body::from(body))
+            .await;
+        assert_eq!(
+            put.status(),
+            StatusCode::BAD_REQUEST,
+            "{content_type} {start}"
+        );
+    }
+    let put = h
+        .request(
+            "PUT",
+            "/alice/data",
+            Some("text/turtle"),
+            Body::from(TURTLE),
+        )
+        .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+    let solid = "@prefix solid: <http://www.w3.org/ns/solid/terms#> .";
+    for (content_type, body) in [
+        (
+            "text/n3",
+            format!("{solid} @prefix p: <{long}> . _:r a solid:InsertDeletePatch ; solid:inserts {{ p:s p:p {} 1 . }} .", many("p:o , ")),
+        ),
+        ("text/n3", format!("{solid} _:r a solid:InsertDeletePatch ; solid:inserts {{ {nested} }} .")),
+        ("application/sparql-update", format!("PREFIX p: <{long}>\nINSERT DATA {{ p:s p:p {} 1 . }}", many("p:o , "))),
+        ("application/sparql-update", format!("INSERT DATA {{ {nested} }}")),
+        // Every operation reads the prologue again.
+        ("application/sparql-update", format!("PREFIX p: <{long}>\n{}", many("INSERT DATA {} ;"))),
+    ] {
+        let patch = h.request("PATCH", "/alice/data", Some(content_type), Body::from(body)).await;
+        assert_eq!(patch.status(), StatusCode::UNPROCESSABLE_ENTITY, "{content_type}");
+    }
+    let get = h.request("GET", "/alice/data", None, Body::empty()).await;
+    assert_eq!(get.status(), StatusCode::OK);
+}
+
+/// A small `solid:where` that would take a stack frame a pattern, or a search that multiplies the
+/// document by itself, is answered, and the server goes on serving.
+#[tokio::test]
+async fn a_where_that_repeats_or_multiplies_is_answered_and_the_server_keeps_serving() {
+    let h = Harness::new().await;
+    let many: String = (0..1_000)
+        .map(|i| format!("<#s{i}> <#p> <#o> .\n"))
+        .collect();
+    for (path, body) in [
+        ("/alice/one", "<#s> <#p> <#o> .".to_owned()),
+        ("/alice/many", many),
+    ] {
+        let put = h
+            .request("PUT", path, Some("text/turtle"), Body::from(body))
+            .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+    }
+    let patch = |patterns: &str| {
+        Body::from(format!(
+            "@prefix solid: <http://www.w3.org/ns/solid/terms#> .\n\
+             _:r a solid:InsertDeletePatch ; solid:where {{ {patterns} }} ;\n\
+             solid:inserts {{ <#a> <#b> <#c> . }} ."
+        ))
+    };
+    let repeated = "?s ?p ?o. ".repeat(20_000);
+    let unconnected = "?a ?b ?c . ?d ?e ?f . ?g <#never> ?h .";
+    for (path, patterns, status) in [
+        ("/alice/one", repeated.as_str(), StatusCode::NO_CONTENT),
+        ("/alice/many", repeated.as_str(), StatusCode::CONFLICT),
+        ("/alice/many", unconnected, StatusCode::CONFLICT),
+    ] {
+        let answer = h
+            .request("PATCH", path, Some("text/n3"), patch(patterns))
+            .await;
+        assert_eq!(answer.status(), status, "{path}");
+    }
+    let get = h.request("GET", "/alice/one", None, Body::empty()).await;
+    assert_eq!(get.status(), StatusCode::OK);
+    let body = to_bytes(get.into_body(), usize::MAX).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("#c>"));
+}
+
+/// The nesting bound is the documented one: a body nested exactly
+/// `MAX_UNTRUSTED_NESTING` deep is stored and reads back as Turtle, one level more is a 400.
+///
+/// Run on a thread with a large stack: an unoptimised test build spends far more stack per
+/// parser level than a release build does, and this test checks the bound, not the stack.
+#[test]
+fn json_ld_at_the_nesting_bound_is_accepted_and_one_past_it_is_not() {
+    let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let h = Harness::new().await;
+                    let put = h
+                        .request(
+                            "PUT",
+                            "/alice/at-bound",
+                            Some("application/ld+json"),
+                            Body::from(nested_json_ld(bound)),
+                        )
+                        .await;
+                    assert_eq!(put.status(), StatusCode::CREATED);
+                    let get = h
+                        .request_with(
+                            "GET",
+                            "/alice/at-bound",
+                            None,
+                            &[("accept", "text/turtle")],
+                            Body::empty(),
+                        )
+                        .await;
+                    assert_eq!(get.status(), StatusCode::OK);
+                    let turtle = to_bytes(get.into_body(), usize::MAX).await.unwrap();
+                    let triples = String::from_utf8_lossy(&turtle)
+                        .matches("<http://e.ex/p>")
+                        .count();
+                    assert_eq!(triples, bound, "one triple per nesting level");
+                    let past = h
+                        .request(
+                            "PUT",
+                            "/alice/past-bound",
+                            Some("application/ld+json"),
+                            Body::from(nested_json_ld(bound + 1)),
+                        )
+                        .await;
+                    assert_eq!(past.status(), StatusCode::BAD_REQUEST);
+                    // The same for a term-definition chain: one link short of the bound (its
+                    // last term is a full IRI) is stored, one past it is not.
+                    let chain = h
+                        .request(
+                            "PUT",
+                            "/alice/chain-at-bound",
+                            Some("application/ld+json"),
+                            Body::from(term_chain_json_ld(bound - 1)),
+                        )
+                        .await;
+                    assert_eq!(chain.status(), StatusCode::CREATED);
+                    let chain = h
+                        .request(
+                            "PUT",
+                            "/alice/chain-past-bound",
+                            Some("application/ld+json"),
+                            Body::from(term_chain_json_ld(bound)),
+                        )
+                        .await;
+                    assert_eq!(chain.status(), StatusCode::BAD_REQUEST);
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

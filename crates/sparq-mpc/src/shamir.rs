@@ -83,7 +83,9 @@ use crate::backend::{
 use crate::field::{Fp, P};
 use crate::holder::Holder;
 use crate::partial::{HolderId, MpcError, PartialResult};
-use crate::randomness::{checked_vss_own_input, require_source_matches, DistributedRandomness};
+use crate::randomness::{
+    checked_shared_zero_2t, checked_vss_own_input, require_source_matches, DistributedRandomness,
+};
 use crate::rng::{MpcRng, SecureRng};
 
 /// A single Shamir share: the polynomial evaluated at a party's nonzero point.
@@ -455,14 +457,19 @@ impl ShamirDealer {
     /// polynomial `f` with `f(0) = secret`. Free coefficients are uniform random
     /// from the masking RNG (a CSPRNG in production — sq-1vt).
     pub fn share(&mut self, secret: Fp) -> Vec<Share> {
+        self.share_with_degree(secret, self.t)
+    }
+
+    /// [`Self::share`] with a random polynomial of the given degree.
+    pub(crate) fn share_with_degree(&mut self, secret: Fp, degree: usize) -> Vec<Share> {
         #[cfg(test)]
         {
             self.dealt += 1;
         }
-        // f(z) = secret + c_1 z + ... + c_t z^t.
-        let mut coeffs = Vec::with_capacity(self.t + 1);
+        // f(z) = secret + c_1 z + ... + c_degree z^degree.
+        let mut coeffs = Vec::with_capacity(degree + 1);
         coeffs.push(secret);
-        for _ in 0..self.t {
+        for _ in 0..degree {
             coeffs.push(self.rng.next_fp());
         }
         (1..=self.n as u64)
@@ -1636,10 +1643,11 @@ pub fn sub_shares(a: &[Share], b: &[Share]) -> Result<Vec<Share>, MpcError> {
 /// **Local share-products before degree reduction.** Multiplying two degree-`t`
 /// sharings component-wise yields, at each party point, `f(x)·g(x)` — a sharing
 /// of `a·b` but on a polynomial of degree `2t`. Reconstructing it therefore
-/// needs `2t+1` points (honest-majority gives `2t+1 <= n`). For a single product
-/// that is opened immediately (the equality test opens its masked product) this
-/// degree-`2t` sharing is reconstructed directly via [`reconstruct_degree`] — no
-/// further work is needed.
+/// needs `2t+1` points (honest-majority gives `2t+1 <= n`).
+///
+/// **Do not open the result as it is.** The polynomial is a product of the two secret
+/// polynomials, so all its shares together show more than `a·b`. To open a product (the
+/// equality test does), use [`open_product`].
 ///
 /// To CHAIN multiplications (`a·b·c`, secure comparison/threshold, conjunctive
 /// hidden-pattern joins) the degree-`2t` product must be brought back to degree
@@ -2030,6 +2038,33 @@ fn extract_integer_vector(p: &PartialResult) -> Result<Vec<u64>, MpcError> {
             }
         })
         .collect()
+}
+
+/// Multiply two degree-`t` sharings and open the product, and only the product.
+///
+/// The shares of the product lie on `f(x)·g(x)`, a polynomial of degree `2t` that depends on
+/// both operands' sharings. Each party therefore first adds its share of a random sharing of
+/// zero ([`DistributedRandomness::shared_zero_2t`]). The opened polynomial is then uniform among
+/// those of degree `2t` with the value `a·b` at zero, as far as any `t` parties can tell. The
+/// open needs `n ≥ 2t + 1` and finds or corrects wrong shares only above that, as
+/// [`reconstruct_degree`] describes.
+pub fn open_product(
+    source: &mut dyn DistributedRandomness,
+    a: &[Share],
+    b: &[Share],
+) -> Result<Fp, MpcError> {
+    let (n, t) = (source.parties(), source.threshold());
+    let degree = t
+        .checked_mul(2)
+        .filter(|&degree| degree < n)
+        .ok_or_else(|| {
+            MpcError::Protocol(format!(
+                "open_product: n = {n}, t = {t}, but opening a product needs n >= 2t+1"
+            ))
+        })?;
+    let product = mul_shares_raw(a, b)?;
+    let zero = checked_shared_zero_2t(source, n)?;
+    reconstruct_degree(&add_shares(&product, &zero)?, degree)
 }
 
 /// [`ShamirDealer::degree_reduce`] with every re-sharing drawn through the
@@ -2563,6 +2598,75 @@ mod tests {
             let got = b.reconstruct(&abc_t).unwrap();
             assert_eq!(got, expected, "a·b·c chain failed for ({av}, {bv}, {cv})");
         }
+    }
+
+    /// What the parties open is the product plus the source's sharing of zero: the value is the
+    /// product, and a source that hides 1 in that sharing moves the opened value by 1.
+    #[test]
+    fn open_product_opens_the_product_plus_the_sharing_of_zero() {
+        use crate::randomness::test_sources::{
+            MalformedSource, MisreportedThresholdSource, SeamMethod, ALL_MALFORMATIONS,
+            SHAPE_REFUSAL,
+        };
+        struct HidesOne(ShamirDealer);
+        impl DistributedRandomness for HidesOne {
+            fn randomness_model(&self) -> crate::randomness::RandomnessModel {
+                self.0.randomness_model()
+            }
+            fn parties(&self) -> usize {
+                self.0.parties()
+            }
+            fn threshold(&self) -> usize {
+                DistributedRandomness::threshold(&self.0)
+            }
+            fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+                self.0.shared_mask()
+            }
+            fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+                self.0.shared_nonzero_mask()
+            }
+            fn shared_zero_2t(&mut self) -> Result<Vec<Share>, MpcError> {
+                Ok(add_constant(&self.0.shared_zero_2t()?, Fp::one()))
+            }
+            fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
+                self.0.vss_own_input(secret)
+            }
+            fn oblivious_shuffle(
+                &mut self,
+                col: crate::oblivious::SecretColumn,
+            ) -> Result<
+                (
+                    crate::oblivious::SecretColumn,
+                    crate::oblivious::ShuffleCost,
+                ),
+                MpcError,
+            > {
+                self.0.oblivious_shuffle(col)
+            }
+        }
+        for n in 2..=7 {
+            let mut dealer = ShamirBackend::new_seeded(n, 0x0BE2).unwrap().dealer();
+            let (a, b) = (dealer.share(Fp::new(6)), dealer.share(Fp::new(7)));
+            assert_eq!(open_product(&mut dealer, &a, &b).unwrap(), Fp::new(42));
+            let mut source = HidesOne(dealer);
+            assert_eq!(open_product(&mut source, &a, &b).unwrap(), Fp::new(43));
+        }
+        let backend = ShamirBackend::new_seeded(5, 0x0BE3).unwrap();
+        let mut dealer = backend.dealer();
+        let (a, b) = (dealer.share(Fp::new(6)), dealer.share(Fp::new(7)));
+        for how in ALL_MALFORMATIONS {
+            let mut source =
+                MalformedSource::new(backend.dealer(), SeamMethod::SharedZero2t, 0, how);
+            let err = open_product(&mut source, &a, &b).unwrap_err();
+            assert!(err.to_string().contains(SHAPE_REFUSAL), "{how:?}: {err}");
+        }
+        // Five parties cannot open a product of two degree-3 sharings.
+        let mut source = MisreportedThresholdSource {
+            inner: backend.dealer(),
+            t: 3,
+        };
+        let err = open_product(&mut source, &a, &b).unwrap_err();
+        assert!(err.to_string().contains("needs n >= 2t+1"), "{err}");
     }
 
     #[test]

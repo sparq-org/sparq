@@ -5193,6 +5193,9 @@ fn match_premise_admitted(
                 && (delta.by_predicate.get().is_some() || facts.p.contains_key(predicate))
         };
         if !delta.visit(predicate, allow_index, |fact| {
+            if !bw.truncated.tick(1) {
+                return false;
+            }
             #[cfg(test)]
             tests::DELTA_CANDIDATES.with(|count| count.set(count.get() + 1));
             join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds)
@@ -5219,6 +5222,9 @@ fn match_premise_admitted(
         }
         return out;
     }
+    // A backward proof and a nested closure count what they try: their goals can repeat
+    // and need not produce a row. A forward row was charged when it was made.
+    let counted = depth < bounded::backward_depth() || bw.work.is_nested();
     // The atom a semi-naive round already bound into the seed, if any ([`JoinMode`]).
     let skip = match join {
         JoinMode::Without(k) => Some(k),
@@ -5228,6 +5234,9 @@ fn match_premise_admitted(
     for (ai, pat) in premise.iter().enumerate() {
         if Some(ai) == skip {
             continue;
+        }
+        if !bw.truncated.atom(pat, &bindings, counted) {
+            return Vec::new();
         }
         // log:includes / log:notIncludes / log:supports — does the SCOPE
         // include (or entail, for supports) the object formula?
@@ -5602,7 +5611,7 @@ fn match_premise_admitted(
                 // variable (walked from the fact store).
                 let members: Option<std::borrow::Cow<'_, [Term]>> = match &head {
                     Term::List(ms) => Some(std::borrow::Cow::Borrowed(&ms[..])),
-                    _ => bw.settle(fact_list(&head, facts)).map(std::borrow::Cow::Owned),
+                    _ => bw.settle(fact_list(&head, facts, &bw.truncated)).map(std::borrow::Cow::Owned),
                 };
                 if let Some(members) = members {
                     // Only a bound list supplies stable members. An inline list can
@@ -5715,6 +5724,11 @@ fn match_premise_admitted(
                     }
                 };
                 if !facts.visit_candidates(&s_a, p_a, &o_a, prepare, |fact| {
+                    // Trying a fact copies the binding.
+                    let units = 1 + b.len() / 4;
+                    if !(if counted { run.search(units) } else { run.tick(units) }) {
+                        return false;
+                    }
                     #[cfg(test)]
                     tests::JOIN_CANDIDATES.with(|count| count.set(count.get() + 1));
                     join_fact(ai, pat, &keys, fact, b, bw, &mut next)
@@ -5888,6 +5902,10 @@ fn backward_prove(
     path: BwPath,
 ) -> Vec<Binding> {
     let run = &bw.truncated;
+    // The cheap gate below over every rule.
+    if !run.search(1 + bw.rules.len() / bounded::RULE_ATTEMPT) {
+        return Vec::new();
+    }
     let (Some(g0), Some(g1), Some(g2)) = (
         bounded::substitute(&pat[0], b, run),
         bounded::substitute(&pat[1], b, run),
@@ -5928,6 +5946,12 @@ fn backward_prove(
                 if gp != cp {
                     continue;
                 }
+            }
+            if !run.search_with(|| {
+                let terms = bounded::term_units(&goal) + bounded::term_units(concl);
+                bounded::RULE_ATTEMPT + terms + b.len() / 4
+            }) {
+                return Vec::new();
             }
             // Standardize apart: the fingerprint naming this proof-tree node's variables
             // ([`BwPath`]). A fold shared with another KEY fails the run. The goal is
@@ -6003,6 +6027,9 @@ fn backward_prove(
             // Registered now: this node's name is about to go into a proof, so a second,
             // different key on this fold must fail the run ([`BwCtx::node`]).
             if bw.node_at(key, fold).is_none() {
+                return Vec::new();
+            }
+            if !run.search_with(|| rule.premise.iter().map(|t| bounded::term_units(t)).sum()) {
                 return Vec::new();
             }
             let prem: Vec<[Term; 3]> = rule
@@ -6538,13 +6565,17 @@ fn unify_walked(a: &Term, c: &Term, s: &mut Binding) -> bool {
 /// asserted in the data, reached through a bound variable) — the complement of
 /// [`extract_lists`], which resolves rule-local structure. `rdf:nil` is the
 /// empty list.
-fn fact_list(head: &Term, facts: &FactIndex) -> Bounded<Option<Vec<Term>>> {
-    fact_list_refs(head, facts).map(|ms| ms.map(|ms| ms.into_iter().cloned().collect()))
+fn fact_list(head: &Term, facts: &FactIndex, run: &Truncation) -> Bounded<Option<Vec<Term>>> {
+    fact_list_refs(head, facts, run).map(|ms| ms.map(|ms| ms.into_iter().cloned().collect()))
 }
 
 /// [`fact_list`], borrowing the members from the store (so they can be sized before
-/// they are copied).
-fn fact_list_refs<'f>(head: &Term, facts: &'f FactIndex) -> Bounded<Option<Vec<&'f Term>>> {
+/// they are copied). Each cell is counted ([`Truncation::search`]).
+fn fact_list_refs<'f>(
+    head: &Term,
+    facts: &'f FactIndex,
+    run: &Truncation,
+) -> Bounded<Option<Vec<&'f Term>>> {
     let first = Term::Iri(parser::RDF_FIRST.into());
     let rest = Term::Iri(parser::RDF_REST.into());
     let nil = Term::Iri(parser::RDF_NIL.into());
@@ -6553,6 +6584,9 @@ fn fact_list_refs<'f>(head: &Term, facts: &'f FactIndex) -> Bounded<Option<Vec<&
         BoundTerm::new(head.clone()),
         |cur| *cur.term() == nil || *cur.term() == empty,
         |cur| {
+            if !run.search(1) {
+                return None;
+            }
             let row = |p: &Term| {
                 let pred = facts.p.get(p)?;
                 pred.subjects.matching(&pred.rows, cur).next()
@@ -6629,7 +6663,11 @@ fn unify(
 ) -> Option<Binding> {
     let mut nb = b.clone();
     let mut steps = bounded::StepBudget::unification();
-    match FormulaMatch::First(&mut steps).atom(pat, keys, f, &mut nb) {
+    let matched = FormulaMatch::First(&mut steps).atom(pat, keys, f, &mut nb);
+    if !run.search(steps.taken()) {
+        return None;
+    }
+    match matched {
         Some(true) => Some(nb),
         Some(false) => None,
         None => {
@@ -7186,9 +7224,9 @@ fn unify_value(
     stored: Option<&Rc<SharedTerm>>,
 ) -> bool {
     let mut steps = bounded::StepBudget::unification();
-    FormulaMatch::First(&mut steps)
-        .term(pat, val, b, stored)
-        .unwrap_or_else(|| {
+    let matched = FormulaMatch::First(&mut steps).term(pat, val, b, stored);
+    run.search(steps.taken())
+        && matched.unwrap_or_else(|| {
             bounded::unification_exhausted(run);
             false
         })
@@ -7422,10 +7460,12 @@ fn visit_formula_matches(
     visit: impl FnMut(Binding) -> bool,
 ) -> bool {
     let mut steps = bounded::StepBudget::unification();
-    formula_unify(pairs, seed, &mut steps, visit).unwrap_or_else(|| {
-        bounded::unification_exhausted(run);
-        false
-    })
+    let ended = formula_unify(pairs, seed, &mut steps, visit);
+    run.search(steps.taken())
+        && ended.unwrap_or_else(|| {
+            bounded::unification_exhausted(run);
+            false
+        })
 }
 
 type FormulaPair<'a> = (&'a [[Term; 3]], &'a [[Term; 3]]);
@@ -8246,10 +8286,10 @@ fn eval_builtin_inner(
                 Builtin::StrNotGt => x <= y,
                 Builtin::StrNotLt => x >= y,
                 Builtin::StrMatches => {
-                    settle(pending, bounded::regex(y)).is_some_and(|re| re.is_match(x))
+                    settle(pending, bounded::regex(y, x, run)).is_some_and(|re| re.is_match(x))
                 }
                 Builtin::StrNotMatches => {
-                    settle(pending, bounded::regex(y)).is_some_and(|re| !re.is_match(x))
+                    settle(pending, bounded::regex(y, x, run)).is_some_and(|re| !re.is_match(x))
                 }
                 Builtin::StrContainsIgnCase => x.to_lowercase().contains(&y.to_lowercase()),
                 Builtin::StrContainsRoughly => {
@@ -8454,6 +8494,9 @@ fn formula_containment<S: std::borrow::Borrow<[Term; 3]>>(
     let mut steps = bounded::StepBudget::containment();
     let mut unify = bounded::StepBudget::unification();
     containment_search(&pat, scope, seed.clone(), &mut out, (&mut steps, &mut unify), bw);
+    if !bw.truncated.search(steps.taken().saturating_add(unify.taken())) {
+        return Vec::new();
+    }
     bw.settle(steps.finish(out))
 }
 
@@ -8639,6 +8682,9 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
                     break;
                 };
                 scan.next += 1;
+                if !bw.truncated.search(1) {
+                    return steps.spend();
+                }
                 #[cfg(test)]
                 tests::SCOPE_STATEMENTS_TRIED.with(|n| n.set(n.get() + 1));
                 let mut nb = v.b.clone();
@@ -8837,6 +8883,9 @@ fn with_formula_closure<R>(
             return f(&ts.iter().collect::<Vec<_>>());
         }
     };
+    if !bw.truncated.search((ts.len() + 1).saturating_mul(bounded::NESTED_STATEMENT)) {
+        return f(&ts.iter().collect::<Vec<_>>());
+    }
     let key = formula_key(ts);
     if !bw.visited.borrow_mut().docs.insert(key) {
         bw.settle(Bounded::cut(
@@ -9907,8 +9956,8 @@ pub(crate) fn counted_result_refused(run: &Truncation, f: CountedFunc, args: &[T
         run,
         &pending,
         Derived::Result(f),
-        output_bytes(f, args, &facts, &pending, false),
-        || output_bytes(f, args, &facts, &pending, true),
+        output_bytes(f, args, &facts, (run, &pending), false),
+        || output_bytes(f, args, &facts, (run, &pending), true),
     );
     settle(run, pending.finish(refused))
 }
@@ -9921,13 +9970,17 @@ fn conjunction_true_bytes() -> usize {
 
 /// The [`bounded::term_bytes`] of the list builtin `args` member `a` stands for: a
 /// first-class list, or the members of an rdf:first/rest data list walked from the store.
-fn list_member_bytes(a: &Term, facts: &FactIndex, pending: &bounded::Pending) -> usize {
+fn list_member_bytes(
+    a: &Term,
+    facts: &FactIndex,
+    (run, pending): (&Truncation, &bounded::Pending),
+) -> usize {
     let sum = |it: &mut dyn Iterator<Item = &Term>| {
         it.map(bounded::term_bytes).fold(0usize, usize::saturating_add)
     };
     match a {
         Term::List(ms) => sum(&mut ms.iter()),
-        other => settle(pending, fact_list_refs(other, facts)).map_or(0, |ms| sum(&mut ms.into_iter())),
+        other => settle(pending, fact_list_refs(other, facts, run)).map_or(0, |ms| sum(&mut ms.into_iter())),
     }
 }
 
@@ -9971,7 +10024,7 @@ fn output_bytes(
     f: Func,
     args: &[Term],
     facts: &FactIndex,
-    pending: &bounded::Pending,
+    (run, pending): (&Truncation, &bounded::Pending),
     exact: bool,
 ) -> usize {
     use bounded::{string_term_bytes, term_bytes, TERM_NODE_BYTES};
@@ -9995,7 +10048,8 @@ fn output_bytes(
         Func::Replace => match args {
             [Term::Lit(s, _, _), Term::Lit(pattern, _, _), Term::Lit(r, _, _)] if exact => {
                 // A pattern that does not compile is the builtin's own cut.
-                settle(pending, bounded::regex(pattern))
+                settle(pending, bounded::regex(pattern, s, run))
+                    .filter(|re| bounded::regex_replacements(re, s, run))
                     .map_or(0, |re| string_term_bytes(replace_bytes(&re, s, r)))
             }
             // Every match (at most one per position, plus one) is replaced by the
@@ -10037,7 +10091,7 @@ fn output_bytes(
             })))
         }
         // A merge of its members' lists (first-class, or data lists walked from the store).
-        Func::Append => sum(&mut args.iter().map(|a| list_member_bytes(a, facts, pending)))
+        Func::Append => sum(&mut args.iter().map(|a| list_member_bytes(a, facts, (run, pending))))
             .saturating_add(TERM_NODE_BYTES),
         // The distinct triples of its member formulae, or the literal `true` when there are
         // none (the empty formula).
@@ -10077,7 +10131,7 @@ fn output_bytes(
         // The first capture group of the first match: at most the input; exactly, the
         // capture (the regex is compiled, and run, without building the result).
         Func::Scrape => match args {
-            [Term::Lit(s, _, _), Term::Lit(pattern, _, _)] if exact => settle(pending, bounded::regex(pattern))
+            [Term::Lit(s, _, _), Term::Lit(pattern, _, _)] if exact => settle(pending, bounded::regex(pattern, s, run))
                 .and_then(|re| re.captures(s).and_then(|c| c.get(1)).map(|m| m.len()))
                 .map_or(0, string_term_bytes),
             _ => string_term_bytes(lex0().len()),
@@ -10523,7 +10577,7 @@ fn eval_functional_inner(
     } else {
         let subj_applied = subj_applied?;
         // A data list written as rdf:first/rest triples, via a bound variable.
-        match settle(pending, fact_list_refs(&subj_applied, facts)) {
+        match settle(pending, fact_list_refs(&subj_applied, facts, run)) {
             Some(members) => {
                 let bytes = members
                     .iter()
@@ -10566,8 +10620,8 @@ fn eval_functional_inner(
         &bw.truncated,
         pending,
         Derived::Result(f),
-        output_bytes(f, &args, facts, pending, false),
-        || output_bytes(f, &args, facts, pending, true),
+        output_bytes(f, &args, facts, (run, pending), false),
+        || output_bytes(f, &args, facts, (run, pending), true),
     ) {
         return None;
     }
@@ -10615,8 +10669,9 @@ fn eval_functional_inner(
             if args.len() != 2 {
                 return None;
             }
-            let re = settle(pending, bounded::regex(lex(&args[1])?))?;
-            let cap = re.captures(lex(&args[0])?)?.get(1)?.as_str().to_string();
+            let text = lex(&args[0]);
+            let re = settle(pending, bounded::regex(lex(&args[1])?, text.unwrap_or(""), run))?;
+            let cap = re.captures(text?)?.get(1)?.as_str().to_string();
             Term::Lit(cap, XSD_STRING.into(), None)
         }
         Func::Concat => {
@@ -10702,7 +10757,7 @@ fn eval_functional_inner(
             for a in &args {
                 match a {
                     Term::List(ms) => merged.extend(ms.iter().cloned()),
-                    other => merged.extend(settle(pending, fact_list(other, facts))?),
+                    other => merged.extend(settle(pending, fact_list(other, facts, run))?),
                 }
             }
             Term::List(merged)
@@ -10712,8 +10767,13 @@ fn eval_functional_inner(
             if args.len() != 3 {
                 return None;
             }
-            let re = settle(pending, bounded::regex(lex(&args[1])?))?;
-            let out = re.replace_all(lex(&args[0])?, lex(&args[2])?).into_owned();
+            let text = lex(&args[0]);
+            let re = settle(pending, bounded::regex(lex(&args[1])?, text.unwrap_or(""), run))?;
+            let text = text?;
+            if !bounded::regex_replacements(&re, text, run) {
+                return None;
+            }
+            let out = re.replace_all(text, lex(&args[2])?).into_owned();
             Term::Lit(out, "http://www.w3.org/2001/XMLSchema#string".into(), None)
         }
         Func::Year
@@ -11954,8 +12014,9 @@ mod tests {
             let actual = bounded::term_bytes(&out[2]);
             let func = functional_builtin(&Term::Iri(iri.clone())).expect(name);
             let (facts, pending) = (FactIndex::default(), bounded::Pending::default());
-            let bound = output_bytes(func, &args, &facts, &pending, false);
-            let exact = output_bytes(func, &args, &facts, &pending, true);
+            let run = Truncation::top_level();
+            let bound = output_bytes(func, &args, &facts, (&run, &pending), false);
+            let exact = output_bytes(func, &args, &facts, (&run, &pending), true);
             let _ = pending.finish(());
             assert_eq!(exact, actual, "{name} {subject}: exact size vs the derived {:?}", out[2]);
             assert!(bound >= actual, "{name} {subject}: bound {bound} < derived {actual}");
@@ -17420,19 +17481,21 @@ mod tests {
     ///
     /// Why a chain and not siblings: each nested closure gets a FRESH join/round allowance
     /// (`bounded::enter_closure`), but the salts every level registered accumulated
-    /// RUN-WIDE against `bounded::proof_nodes` — `max_join_rows × max_rounds`. So ten
-    /// levels of nesting registered ten identities against an allowance of three, and were
+    /// RUN-WIDE against `bounded::proof_nodes` — `max_join_rows × max_rounds`. So six
+    /// levels of nesting registered six identities against an allowance of three, and were
     /// refused for backward naming in a document that cannot mint a single name. Sibling
     /// closures do not show this, which is why the first version of this work reported the
-    /// refusal as unreachable; it is reachable, by depth.
+    /// refusal as unreachable; it is reachable, by depth. A chain evaluates each level again
+    /// in every round of the one around it, and all of them share one allowance of
+    /// `bounded::SearchWork`, so the depth stays small.
     ///
     /// The answers are unchanged wherever both sides answer — what changes is only that
     /// fewer runs are refused.
     #[test]
     fn a_deep_forward_only_closure_chain_answers_at_a_tight_limit() {
-        // Ten levels, each wrapping the one below in a `log:conclusion` whose outer rule
+        // Six levels, each wrapping the one below in a `log:conclusion` whose outer rule
         // concludes from it. No `<=` rule at any level.
-        let depth = 10;
+        let depth = 6;
         let mut inner = format!(":k{depth} :p :v .");
         for k in (0..depth).rev() {
             inner = format!(
@@ -17443,7 +17506,7 @@ mod tests {
             "@prefix : <http://ex/> .\n\
              @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n{inner}\n"
         );
-        // Tight enough that ten accumulated salts would exceed the allowance
+        // Tight enough that six accumulated salts would exceed the allowance
         // (`proof_nodes` = 1 × 3 = 3), and loose enough for the closure's own forward work.
         let limits =
             ClosureLimits { max_rounds: 3, max_join_rows: 1, ..ClosureLimits::default() };

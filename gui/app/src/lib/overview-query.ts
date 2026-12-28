@@ -54,10 +54,11 @@ export function instanceSampleQuery(scope: Scope, iri: string, limit: number): s
 /** The statements from instances of `?a` to instances of `?b`, `rdf:type` itself excluded. */
 function linkPattern(scope: Scope, from: readonly string[], to: readonly string[]): string {
   const triple = triplePattern(scope);
-  return `${valuesClause("a", from)} ${valuesClause("b", to)}
+  // `?b` comes last: listed first, it would repeat every statement once per class.
+  return `${valuesClause("a", from)}
     ${triple("?s", TYPE, "?a")}
     ${triple("?s", "?p", "?o")} FILTER(?p != ${TYPE})
-    ${triple("?o", TYPE, "?b")}`;
+    ${triple("?o", TYPE, "?b")} ${valuesClause("b", to)}`;
 }
 
 /** Statement counts for every pair of the given classes. */
