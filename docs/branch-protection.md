@@ -40,6 +40,11 @@ not on pull requests:
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` (container-scan also nightly) |
 
+When a scheduled run fails on `main`, `nightly-alerts.yml` opens or updates one
+`[nightly]` issue for that workflow. The description lists the jobs that failed and have
+not passed since; comments report newly failing jobs and each fuzz finding. Close the
+issue by hand.
+
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run
 Benchmarks against `main`.**
