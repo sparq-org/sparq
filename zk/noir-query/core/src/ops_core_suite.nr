@@ -371,8 +371,8 @@ fn check_inactive_bounded<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
     assert(credential_index < 0xffffffff,"credential scope capacity");
     let quads=crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials,0),credential_index+1);
     for n in 0..N {for p in 0..4 {quads[n][p].assert_padding();}}
-    crate::suite_entry::open_bounded_cell(proof.created,0).assert_padding();
-    crate::suite_entry::open_bounded_method(crate::ops_core_profile::optional_resource(proof.method)).assert_padding();
+    crate::suite_entry::assert_absent(proof.created);
+    crate::suite_entry::assert_absent(crate::ops_core_profile::optional_resource(proof.method));
     check_proof_padding(proof.salt,proof.salts,proof.config,proof.pk,proof.r,proof.s,proof.e,proof.e_k,
         proof.issuer_index,proof.issuer_siblings);
 }
@@ -413,8 +413,9 @@ pub fn open_profile_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
     opened
 }
 
-/// Open once and enforce the selected signature mode before the envelope consumes metadata.
-pub fn authenticate_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32,let D:u32,let G:u32>(
+/// Open once and check the public signature words of the selected mode. In
+/// hidden mode the caller must also pass the message to check_signature.
+pub(crate) fn open_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32,let D:u32,let G:u32>(
     credentials:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
     count:u32,quad_bound:u32,credential_index:u32,signature_mode:u8,
     revealed_message:Field,revealed_key:Field) -> crate::suite_metadata::OpenedCredential<N> {
@@ -425,13 +426,17 @@ pub fn authenticate_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32
         proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index);
     if signature_mode==1 {
         assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
-        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,authenticated.message());
     } else {
         assert(authenticated.message()==revealed_message,"revealed credential message");
         assert(authenticated.verification_key().enc()==revealed_key,"revealed credential key");
         assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
     }
     authenticated
+}
+
+/// The hidden mode's issuer signature. Call it outside the slot's condition.
+pub(crate) fn check_signature<let N:u32>(active:bool,signature_mode:u8,proof:BoundedCredentialProof<N>,message:Field) {
+    crate::suite_signature::verify_if(active&(signature_mode==1),proof.pk,proof.r,proof.s,proof.e,proof.e_k,message);
 }
 
 /// Shared complete opening; the selected signature mode consumes it once.
@@ -442,15 +447,18 @@ pub fn open_profile_mode_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u
     assert(signature_mode<=1,"suite signature mode");
     check_limits::<N>(count,quad_bound);
     let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
+    let mut message=0;
     if active {
-        let authenticated=authenticate_profile_bounded_mode::<N,R,L,M,D,G>(credentials,proof,count,quad_bound,credential_index,
+        let authenticated=open_profile_bounded_mode::<N,R,L,M,D,G>(credentials,proof,count,quad_bound,credential_index,
             signature_mode,revealed_message,revealed_key);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
+        message=authenticated.message();
         opened=from_authenticated_profile::<N,R,L,CHECK,D,G>(authenticated,credentials,credential_index,request_digest);
     } else {
         assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
         check_inactive_bounded(credentials,proof,count,credential_index);
     }
+    check_signature(active,signature_mode,proof,message);
     opened
 }
 fn empty_proof<let N: u32>() -> CredentialProof<N> {

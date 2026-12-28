@@ -5,6 +5,7 @@ pub mod credential_content;
 pub mod term;
 mod term_key;
 mod term_float;
+mod term_image;
 
 mod suite_tests;
 pub mod suite_entry;
@@ -12,6 +13,7 @@ pub mod suite_entry;
 mod term_bytes;
 mod term_ids;
 pub mod suite_metadata;
+mod suite_signature;
 mod suite_metadata_tests;
 mod suite_entry_tests;
 

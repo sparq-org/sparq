@@ -1,6 +1,7 @@
 //! Authenticated envelope interface. Raw openings enter; derived values leave.
 use std::collections::bounded_vec::BoundedVec;
-use compose::issuer::{Point, schnorr_verify, assert_on_curve, assert_in_prime_order_subgroup};
+use compose::issuer::{Point, assert_on_curve};
+use crate::suite_signature::{verify, assert_in_prime_order_subgroup};
 use poseidon::poseidon2::Poseidon2;
 use crate::term::{TermCell, padding, same_term, open_term, recompute_key_for};
 use crate::suite_entry::{TermOpening, open_cell, BoundedTermOpening, open_bounded_cell, open_credential_quads, open_credential_bounded_quads, merge_mixed_rows, DigestQuadOpening, open_credential_digest_quads};
@@ -190,7 +191,7 @@ pub fn open_credential_hidden_from_quads<let N: u32, let C: u32, let V: u32>(
 fn authenticate_signature<let N: u32>(opened: OpenedCredential<N>, pk: Point,
     r: Point, s: Field, e: Field, e_k: Field,
 ) -> OpenedCredential<N> {
-    schnorr_verify(pk, r, s, e, e_k, opened.message);
+    verify(pk, r, s, e, e_k, opened.message);
     opened
 }
 

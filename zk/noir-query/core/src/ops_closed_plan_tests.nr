@@ -85,6 +85,56 @@ fn graph_scan_keeps_the_first_position_of_a_repeated_variable() {
     );
 }
 
+fn scattered_scan(first: Field, last: Field) {
+    let cell = |enc: Field, key: Field| {
+        let mut c = iri(enc);
+        c.key = key;
+        c
+    };
+    let p = iri(9);
+    let rows = [
+        [cell(5, 1), p, iri(7)], [cell(3, 2), p, iri(7)], [cell(1, 3), iri(8), iri(7)],
+        [cell(5, 4), p, iri(7)], [cell(4, 5), p, iri(7)], [cell(3, 6), p, iri(7)],
+    ];
+    // The fifth row is hidden, so its subject must not appear.
+    let data = crate::ops_core::Dataset {
+        rows, active: [true, true, true, true, false, true], graphs: [unbound(); 6],
+    };
+    let mut out = append(empty::<4, 1>(), [cell(3, first)], true);
+    out = append(out, [cell(5, last)], true);
+    crate::ops_closed_dataset::scan(
+        data, crate::ops_closed_dataset::unit_context(),
+        [0, 1, 1], [1; 3], [unbound(), p, iri(7)], out,
+    );
+}
+
+#[test]
+fn default_scan_orders_rows_and_keeps_the_first_payload() { scattered_scan(2, 1); }
+
+#[test(should_fail_with = "operator rows")]
+fn default_scan_rejects_a_later_payload() { scattered_scan(6, 1); }
+
+fn collected(target: [u32; 3], source: [u32; 2]) {
+    let mut later = iri(3);
+    later.key = 1;
+    crate::ops_core::collect(
+        [true, true, false], [[iri(3)], [later], [iri(4)]],
+        append(empty::<2, 1>(), [iri(3)], true), target, source,
+    );
+}
+
+#[test]
+fn collected_rows_accept_the_first_position() { collected([0; 3], [0; 2]); }
+
+#[test(should_fail_with = "scan first payload")]
+fn collected_rows_reject_a_later_position() { collected([0; 3], [1, 0]); }
+
+#[test(should_fail_with = "scan extra binding")]
+fn collected_rows_reject_a_position_without_a_match() { collected([0; 3], [2, 0]); }
+
+#[test(should_fail_with = "scan completeness or capacity")]
+fn collected_rows_reject_a_target_past_the_table() { collected([1, 0, 0], [0; 2]); }
+
 fn substitution_scan(out_key: Field) {
     let (data, mut out) = repeated_scan_dataset();
     let row = data.rows[0];

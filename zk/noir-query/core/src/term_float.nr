@@ -1,6 +1,6 @@
 //! Exact decimal-to-IEEE rounding for bounded lexical bytes. Integer numerator
-//! and denominator arithmetic avoids intermediate floating-point rounding.
-//! A quotient hint is checked against both consecutive multiples before use.
+//! and denominator arithmetic outside the circuit supplies a candidate image.
+//! term_image proves that the decimal lies in its rounding interval.
 use std::collections::bounded_vec::BoundedVec;
 use crate::term_key::{at, digit, equals};
 
@@ -72,19 +72,15 @@ unconstrained fn quotient_hint<let W: u32>(mut r: [u32; W], d: [u32; W]) -> u64 
     quotient
 }
 
-// Both inequalities are required, including at a rounding boundary.
-// The double-precision significand has at most 53 bits before rounding.
-fn checked_round<let W: u32>(r: [u32; W], d: [u32; W], q: u64) -> u64 {
-    assert(q < 0x20000000000000, "float quotient width");
-    assert(ge(r, multiply(d, q, 0)), "float quotient high");
-    assert(!ge(r, multiply(d, q + 1, 0)), "float quotient low");
+unconstrained fn round<let W: u32>(r: [u32; W], d: [u32; W]) -> u64 {
+    let q = quotient_hint(r, d);
     let twice = multiply(r, 2, 0);
     let halfway = multiply(d, 2 * q + 1, 0);
     let up = ge(twice, halfway) & ((twice != halfway) | ((q & 1) == 1));
     q + up as u64
 }
 
-fn rounded_bits<let W: u32>(numerator: [u32; W], denominator: [u32; W], single: bool) -> (u64, u8) {
+unconstrained fn rounded_bits<let W: u32>(numerator: [u32; W], denominator: [u32; W], single: bool) -> u64 {
     let mut exponent = log2(numerator) - log2(denominator);
     let below = if exponent >= 0 { !ge(numerator, shift(denominator, exponent as u32)) }
         else { !ge(shift(numerator, (-exponent) as u32), denominator) };
@@ -98,74 +94,24 @@ fn rounded_bits<let W: u32>(numerator: [u32; W], denominator: [u32; W], single: 
     let r = if exponent > max_exp { [0; W] }
         else if scale >= 0 { shift(numerator, scale as u32) } else { numerator };
     let d = if scale < 0 { shift(denominator, (-scale) as u32) } else { denominator };
-    // Safety: checked_round constrains q*d <= r < (q+1)*d with
-    // non-wrapping limbs and computes the tie decision independently.
-    let q = unsafe { quotient_hint(r, d) };
-    let mut quotient = checked_round(r, d, q);
-    // Position of the exact positive rational relative to its IEEE image.
-    // The checked quotient is the floor before rounding. No second
-    // approximation (or bounded decimal mantissa) is needed for total order.
-    let position: u8 = if (exponent > max_exp) | (quotient > q) { 0 }
-        else if r == multiply(d, q, 0) { 1 } else { 2 };
+    let mut quotient = round(r, d);
     let implicit: u64 = 1_u64 << mantissa as u64;
     let mut final_exp = e;
     if quotient >= implicit * 2 { quotient = quotient >> 1; final_exp = final_exp + 1; }
     let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
-    let bits = if (exponent > max_exp) | (final_exp > max_exp) { infinity }
+    if (exponent > max_exp) | (final_exp > max_exp) { infinity }
     else if quotient < implicit { quotient }
-    else { ((final_exp + bias) as u64 << mantissa as u64) | (quotient - implicit) };
-    (bits, position)
+    else { ((final_exp + bias) as u64 << mantissa as u64) | (quotient - implicit) }
 }
 
 unconstrained fn decimal_hint(n: u128, scale: u32, single: bool) -> u64 {
-    from_decimal(n, scale, false, single)
-}
-
-// Decimal addition preserves the maximum scale of its inputs. For short
-// public lexical slots 5^scale fits in 168 bits. A quarter-ulp midpoint
-// has a coefficient below 2^56. Cross multiply as ordinary integers, with
-// bounds checked before either multiplication so the field cannot wrap.
-fn check_decimal_image(n: u128, scale: u32, bits: u64, single: bool) {
-    assert(scale <= 72, "decimal input scale");
-    let bounds = crate::ops_sequence_numeric::interval(bits, single);
-    if n == 0 { assert(bits == 0, "decimal zero image"); }
-    else {
-        let mut twos: [Field; 225] = [1; 225];
-        let mut fives: [Field; 73] = [1; 73];
-        for i in 1..225 { twos[i] = twos[i - 1] * 2; }
-        for i in 1..73 { fives[i] = fives[i - 1] * 5; }
-        // Compare n with midpoint * 5^scale * 2^(shift+scale).
-        // For n >= 1 the smallest normalizing exponent is -240.
-        // Moving 2^scale to the other side leaves at most 222 bits
-        // of left shift, even for a binary64 quarter ulp.
-        let power = bounds.shift + scale as i32;
-        assert((power >= -222) & (power <= 102), "decimal shift");
-        let left = if power < 0 { (-power) as u32 } else { 0 };
-        let right = if power > 0 { power as u32 } else { 0 };
-        let a = n as Field;
-        let b = fives[scale];
-        assert(a.lt(twos[224 - left]) & b.lt(twos[168 - right]), "decimal factors");
-        let x = a * twos[left];
-        let unit = b * twos[right];
-        let lower = unit * bounds.lower as Field;
-        let upper = unit * bounds.upper as Field;
-        assert(!x.lt(lower) & ((x != lower) | bounds.even), "decimal lower midpoint");
-        assert(bounds.infinite | x.lt(upper) | ((x == upper) & bounds.even), "decimal upper midpoint");
-    }
-}
-
-pub(crate) fn short_decimal(n: u128, scale: u32, negative: bool, single: bool) -> u64 {
-    // Safety: the checked interval binds the entire unsigned bit pattern,
-    // including subnormal, overflow and tie cases. The sign is applied here.
-    let bits = unsafe { decimal_hint(n, scale, single) };
-    check_decimal_image(n, scale, bits, single);
-    let sign: u64 = if single { 0x80000000 } else { 0x8000000000000000 };
-    bits | (if negative { sign } else { 0 })
+    let (numerator, denominator) = decimal_ratio(n, scale);
+    rounded_bits(numerator, denominator, single)
 }
 
 // At scale 365 even the largest u128 rounds to zero. The last
 // chunk may saturate once only the sign relative to zero matters.
-fn decimal_ratio(n: u128, scale: u32) -> ([u32; 44], [u32; 44]) {
+unconstrained fn decimal_ratio(n: u128, scale: u32) -> ([u32; 44], [u32; 44]) {
     let mut numerator: [u32; 44] = [0; 44];
     for i in 0..4 { numerator[i] = (n >> (32 * i) as u128) as u32; }
     let mut denominator: [u32; 44] = [0; 44];
@@ -177,13 +123,23 @@ fn decimal_ratio(n: u128, scale: u32) -> ([u32; 44], [u32; 44]) {
     (numerator, denominator)
 }
 
-// Intermediate arithmetic has no lexical opening. Convert the exact
-// decimal mantissa with the same constrained rational rounding as an input.
+// Arithmetic results have no lexical opening and any scale. A u128 is
+// below 10^39, so past scale 364 it rounds to zero in both formats.
 pub(crate) fn from_decimal(n: u128, scale: u32, negative: bool, single: bool) -> u64 {
-    let (numerator, denominator) = decimal_ratio(n, scale);
-    let raw = rounded_bits(numerator, denominator, single).0;
+    // Safety: check_decimal accepts exactly one candidate.
+    let bits = unsafe { decimal_hint(n, scale, single) };
+    check_decimal(n, scale, bits, single);
     let sign: u64 = if single { 0x80000000 } else { 0x8000000000000000 };
-    raw | (if negative { sign } else { 0 })
+    bits | (if negative { sign } else { 0 })
+}
+
+fn check_decimal(n: u128, scale: u32, bits: u64, single: bool) {
+    let zero = (n == 0) | (scale > 364);
+    if zero { assert(bits == 0, "decimal zero image"); }
+    let _side = crate::term_image::decimal_position(
+        if zero { 1 } else { n }, if zero { 0 } else { scale },
+        if !zero { bits } else if single { 0x3f800000 } else { 0x3ff0000000000000 }, single,
+    );
 }
 
 fn power10(exponent: u32) -> u64 {
@@ -209,54 +165,79 @@ pub(crate) struct Parts<let L: u32> {
 
 pub(crate) fn parts<let L: u32>(text: BoundedVec<u8, L>) -> Parts<L> {
     let negative = at(text, 0) == 45;
-    let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
-    let mut valid = text.len() > start;
+    let signed = negative | (at(text, 0) == 43);
+    let length = text.len();
+    let mut live = true;
     let mut in_exp = false;
-    let mut exp_start: u32 = 0;
+    // The previous byte was the exponent marker.
+    let mut marked = false;
     let mut exp_negative = false;
-    let mut exp_digits: u32 = 0;
-    let mut exp: u32 = 0;
     let mut dot = false;
-    let mut fraction: u32 = 0;
-    let mut mantissa_digits: u32 = 0;
-    let mut significant: u32 = 0;
     let mut nonzero = false;
+    // Every byte of a valid form takes exactly one of these roles: digit,
+    // leading sign, first point, exponent marker or exponent sign.
+    let mut accepted = signed as Field;
+    let mut mantissa_digits: Field = 0;
+    let mut exp_digits: Field = 0;
+    let mut fraction: Field = 0;
+    let mut significant: Field = 0;
+    let cap = L + 400;
+    let mut exp: Field = 0;
+    let mut places: [u8; L] = [0; L];
+    let mut after: [bool; L] = [false; L];
+    for i in 0..L {
+        live = live & (length != i);
+        let b = text.get_unchecked(i);
+        let raw = b as Field;
+        let d = (b as u16 + 208) as u8;
+        let is_digit = live & (d < 10);
+        let open = live & !in_exp;
+        let marker = open & ((raw - 101) * (raw - 69) == 0);
+        let point = open & !dot & (b == 46);
+        let sign = live & marked & ((raw - 43) * (raw - 45) == 0);
+        exp_negative = exp_negative | (sign & (b == 45));
+        accepted = accepted + is_digit as Field + marker as Field + point as Field + sign as Field;
+        let whole = is_digit & !in_exp;
+        let d = if is_digit { d } else { 0 };
+        places[i] = if in_exp { 0 } else { d };
+        nonzero = nonzero | (places[i] != 0);
+        mantissa_digits = mantissa_digits + whole as Field;
+        significant = significant + (whole & nonzero) as Field;
+        fraction = fraction + (whole & dot) as Field;
+        dot = dot | point;
+        after[i] = dot;
+        let power = is_digit & in_exp;
+        exp_digits = exp_digits + power as Field;
+        exp = if power { exp * 10 + d as Field } else { exp };
+        // Twenty-eight more digits stay below 2^128. A value beyond the
+        // cap cannot return below it.
+        if ((i + 1) % 28 == 0) | (i + 1 == L) {
+            let value = exp as u128;
+            exp = if value > cap as u128 { cap as Field } else { exp };
+        }
+        marked = marker;
+        in_exp = in_exp | marker;
+    }
+    // A leading sign counts as a zero digit. Only the point is removed.
     let mut digits: [u8; L] = [0; L];
     for i in 0..L {
-        let active = (i >= start) & (i < text.len());
-        let b = text.get_unchecked(i);
-        let is_digit = digit(b);
-        let d = if is_digit { b - 48 } else { 0 };
-        // Write only to the next unused slot. It exists even on the last
-        // iteration because each preceding byte produced at most one digit.
-        assert(mantissa_digits < L);
-        let mantissa = active & !in_exp & (b != 101) & (b != 69) & (b != 46);
-        digits[mantissa_digits] = if mantissa { d } else { 0 };
-        if active {
-            if in_exp {
-                if (i == exp_start) & ((b == 43) | (b == 45)) { exp_negative = b == 45; }
-                else {
-                    valid = valid & is_digit;
-                    exp_digits = exp_digits + 1;
-                    let next = exp * 10 + d as u32;
-                    exp = if next > L + 400 { L + 400 } else { next };
-                }
-            } else if (b == 101) | (b == 69) { in_exp = true; exp_start = i + 1; }
-            else if b == 46 { valid = valid & !dot; dot = true; }
-            else {
-                valid = valid & is_digit;
-                mantissa_digits = mantissa_digits + 1;
-                if dot { fraction = fraction + 1; }
-                nonzero = nonzero | (d != 0);
-                if nonzero { significant = significant + 1; }
-            }
-        }
+        let next = if i + 1 < L { places[i + 1] } else { 0 };
+        digits[i] = if after[i] { next } else { places[i] };
     }
-    valid = valid & (mantissa_digits > 0) & (!in_exp | (exp_digits > 0));
-    let effective = (if exp_negative { -(exp as i32) } else { exp as i32 }) - fraction as i32;
+    let valid = (accepted == length as Field) & (mantissa_digits != 0) & (!in_exp | (exp_digits != 0));
+    let effective = (if exp_negative { -exp } else { exp }) - fraction;
     let inf = equals(text, "INF".as_bytes()) | equals(text, "+INF".as_bytes()) | equals(text, "-INF".as_bytes());
     let nan = equals(text, "NaN".as_bytes());
-    Parts { negative, valid, point: dot, exponent: in_exp, digits, count: mantissa_digits, significant, effective, inf, nan }
+    Parts {
+        negative, valid, point: dot, exponent: in_exp, digits,
+        count: (mantissa_digits + signed as Field) as u32, significant: significant as u32,
+        effective: signed_word(effective), inf, nan,
+    }
+}
+
+// The exponent and the fraction stay within 2 * L + 400 of zero.
+fn signed_word(value: Field) -> i32 {
+    (value + 1048576) as u32 as i32 - 1048576
 }
 
 pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool, bool, u64) {
@@ -272,16 +253,16 @@ pub(crate) fn parse_native<let L: u32>(text: BoundedVec<u8, L>, single: bool) ->
 }
 
 unconstrained fn image_hint<let L: u32>(p: Parts<L>, single: bool) -> u64 {
-    if p.valid { rational_image(p, single).0 } else { 0 }
+    if p.valid { rational_image(p, single) } else { 0 }
 }
 
-fn rational_image<let L: u32>(parts: Parts<L>, single: bool) -> (u64, u8) {
+unconstrained fn rational_image<let L: u32>(parts: Parts<L>, single: bool) -> u64 {
     let valid = parts.valid;
     let nonzero = parts.significant > 0;
     let effective = parts.effective;
     let order = effective + parts.significant as i32;
     // At most L decimal digits, 325 decimal places of scale, and two
-    // significand widths for checked rounding. Consume 18 digits per limb.
+    // significand widths for the rounding. Consume 18 digits per limb.
     let mut n: [u32; (4 * L + 1280) / 32] = [0; (4 * L + 1280) / 32];
     let mut chunk: u64 = 0;
     let mut multiplier: u64 = 1;
@@ -308,31 +289,41 @@ fn rational_image<let L: u32>(parts: Parts<L>, single: bool) -> (u64, u8) {
         scaled = multiply(scaled, power10(left), 0);
     }
     if effective < 0 { denominator = scaled; } else { n = scaled; }
-    let (raw, position) = rounded_bits(n, denominator, single);
-    let position = if !nonzero { 1 } else if too_large { 0 }
-        else if too_small { 2 } else { position };
-    let raw = if too_large & nonzero { if single { 0x7f800000 } else { 0x7ff0000000000000 } }
-        else if too_small | !nonzero { 0 } else { raw };
-    (raw, position)
+    if too_large & nonzero { if single { 0x7f800000 } else { 0x7ff0000000000000 } }
+    else if too_small | !nonzero { 0 } else { rounded_bits(n, denominator, single) }
 }
 
 pub(crate) fn ranked<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool, bool, u64, u8) {
     ranked_parts(parts(text), single)
 }
 
+// Verify a nonnegative candidate, including the side of its rounding
+// interval needed by MIN and MAX when comparing exact and IEEE terms.
+pub(crate) fn checked_image<let L: u32>(p: Parts<L>, bits: u64, single: bool) -> u8 {
+    let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
+    let one: u64 = if single { 0x3f800000 } else { 0x3ff0000000000000 };
+    // The value is below 10^order and at least a tenth of it.
+    let order = p.effective + p.significant as i32;
+    let empty = !p.valid | (p.significant == 0);
+    let tiny = !empty & (order < if single { -45 } else { -325 });
+    let huge = !empty & (order > if single { 39 } else { 309 });
+    let direct = empty | tiny | huge;
+    if direct { assert(bits == if huge { infinity } else { 0 }, "extreme IEEE image"); }
+    // The digits after p.count are zero. Read all L places as one mantissa.
+    // Its significant digits are then at most L, so 10^-order bounds e.
+    let e = if direct { 0 } else { p.effective - (L - p.count) as i32 };
+    let side = crate::term_image::digits_position(p.digits, direct, e, if direct { one } else { bits }, single);
+    if empty { 1 } else if tiny { 2 } else if huge { 0 } else { side }
+}
+
 pub(crate) fn ranked_parts<let L: u32>(parts: Parts<L>, single: bool) -> (bool, bool, u64, u8) {
     let negative = parts.negative;
     let valid = parts.valid;
-    let (raw, position) = if L <= 755 {
-        // Safety: the constrained parser fixes the digits and decimal exponent.
-        // checked_image proves membership in exactly one IEEE rounding interval,
-        // including at zero, halfway points and overflow. At this public width
-        // an ordinary effective exponent is at least -325 - L >= -1080.
-        let bits = unsafe { image_hint(parts, single) };
-        (bits, crate::ops_sequence_numeric::checked_image(parts, bits, single))
-    } else {
-        rational_image(parts, single)
-    };
+    // Safety: the constrained parser fixes the digits and decimal exponent.
+    // checked_image accepts exactly one candidate for them, including at
+    // zero, halfway points and overflow.
+    let raw = unsafe { image_hint(parts, single) };
+    let position = checked_image(parts, raw, single);
     let inf = parts.inf;
     let nan = parts.nan;
     let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 };
@@ -372,18 +363,6 @@ fn float_decimal_chunk_and_halfway_boundaries() {
     let big = BoundedVec::<u8, 22>::from_array("1.7976931348623157e308".as_bytes());
     let (_, _, bits) = parse_native(big, false);
     assert_eq(bits, 0x7fefffffffffffff);
-    assert_eq(checked_round([5u32], [2u32], 2), 2);
-    assert_eq(checked_round([7u32], [2u32], 3), 4);
-}
-
-#[test(should_fail_with = "float quotient high")]
-fn float_quotient_rejects_larger_hint() {
-    let _bad = checked_round([7u32], [2u32], 4);
-}
-
-#[test(should_fail_with = "float quotient low")]
-fn float_quotient_rejects_smaller_hint() {
-    let _bad = checked_round([7u32], [2u32], 2);
 }
 
 #[test]
@@ -396,40 +375,166 @@ fn intermediate_decimal_rounds_once_in_the_target_format() {
 }
 
 #[test]
-fn narrow_decimal_promotions_match_the_full_ratio() {
+fn decimal_promotions_match_the_rational_rounding() {
     let check = |n: u128, scale: u32, single: bool| {
-        assert_eq(short_decimal(n, scale, true, single), from_decimal(n, scale, true, single));
+        // Safety: the test compares against the unconstrained rounding.
+        let expected = unsafe { decimal_hint(n, scale, single) };
+        assert_eq(from_decimal(n, scale, false, single), expected);
     };
-    check(0, 0, true);
-    check(10000000596046448, 16, true);
-    check(10000000596046447, 16, true);
-    check(9007199254740993, 0, false);
-    check(0x80000000000000000000000000000000, 0, true);
-    check(0xffffffffffffffffffffffffffffffff, 0, true);
-    check(1, 72, false);
-    check(1, 72, true);
-    check(1, 45, true);
-    check(11754943508222875, 54, true);
+    for i in 0..2 {
+        let single = i == 1;
+        check(0, 0, single);
+        check(0, 0xffffffff, single);
+        check(10000000596046448, 16, single);
+        check(10000000596046447, 16, single);
+        check(9007199254740993, 0, single);
+        check(0x80000000000000000000000000000000, 0, single);
+        check(0xffffffffffffffffffffffffffffffff, 0, single);
+        check(0xffffffffffffffffffffffffffffffff, 364, single);
+        check(0xffffffffffffffffffffffffffffffff, 365, single);
+        check(1, 72, single);
+        check(1, 45, single);
+        check(1, 364, single);
+        check(1, 0xffffffff, single);
+        check(24703282292062327, 340, single);
+        check(24703282292062328, 340, single);
+        check(11754943508222875, 54, single);
+    }
+}
+
+fn side<let N: u32>(text: str<N>, bits: u64, single: bool) -> u8 {
+    checked_image(parts(BoundedVec::from_parts_unchecked(text.as_bytes(), N)), bits, single)
+}
+
+#[test]
+fn image_positions_cover_ties_and_both_ends() {
+    // 2^24 + 1 is halfway between two binary32 values. The even one wins.
+    assert_eq(side("16777217", 0x4b800000, true), 2);
+    assert_eq(side("16777219", 0x4b800002, true), 0);
+    assert_eq(side("16777216", 0x4b800000, true), 1);
+    assert_eq(side("16777216.0000000000000001", 0x4b800000, true), 2);
+    assert_eq(side("16777215.9999999999999999", 0x4b800000, true), 0);
+    // Half the smallest subnormal and the edge of the finite range.
+    assert_eq(side("2.4703282292062327e-324", 0, false), 2);
+    assert_eq(side("2.4703282292062328e-324", 1, false), 0);
+    assert_eq(side("1.7976931348623158e308", 0x7fefffffffffffff, false), 2);
+    assert_eq(side("1.7976931348623159e308", 0x7ff0000000000000, false), 0);
+    assert_eq(side("3.4028235677973366e38", 0x7f7fffff, true), 2);
+    assert_eq(side("3.4028235677973367e38", 0x7f800000, true), 0);
+    assert_eq(side("7.0e-46", 0, true), 2);
+    assert_eq(side("7.1e-46", 1, true), 0);
+    // Values decided by their decimal order alone.
+    assert_eq(side("9e39", 0x7f800000, true), 0);
+    assert_eq(side("9e-47", 0, true), 2);
+    assert_eq(side("0e99999", 0, false), 1);
+    assert_eq(side("1e-99999", 0, false), 2);
+    assert_eq(side("1e99999", 0x7ff0000000000000, false), 0);
+}
+
+// 1 followed by zeros and scaled back to one.
+fn long_side<let L: u32>(bits: u64) -> u8 {
+    let mut text: [u8; L] = [48; L];
+    let zeros = L - 6;
+    text[0] = 49;
+    text[L - 5] = 101;
+    text[L - 4] = 45;
+    text[L - 3] = (zeros / 100) as u8 + 48;
+    text[L - 2] = (zeros / 10 % 10) as u8 + 48;
+    text[L - 1] = (zeros % 10) as u8 + 48;
+    checked_image(parts(BoundedVec::from_parts_unchecked(text, L)), bits, false)
+}
+
+#[test]
+fn long_mantissas_use_every_limb() {
+    assert_eq(long_side::<72>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<73>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<137>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<160>(0x3ff0000000000000), 1);
+    assert_eq(long_side::<256>(0x3ff0000000000000), 1);
+}
+
+// All nines before a final point round up to the next power of ten.
+fn long_integer<let L: u32>(bits: u64) -> u8 {
+    let mut text: [u8; L] = [57; L];
+    text[L - 1] = 46;
+    checked_image(parts(BoundedVec::from_parts_unchecked(text, L)), bits, false)
+}
+
+#[test]
+fn long_integers_fit_the_scale() {
+    let _side = long_integer::<72>(0x4eacfa698c95390c);
+    let _side = long_integer::<73>(0x4ee21c81f7dd43a7);
+    let _side = long_integer::<137>(0x5c2b843422e3a84d);
+    let _side = long_integer::<160>(0x60f2357684599702);
+    let _side = long_integer::<161>(0x6126c2d4256ffcc3);
+    let _side = long_integer::<256>(0x74e10cb132c2ff63);
 }
 
 #[test(should_fail_with="IEEE upper midpoint")]
-fn image_rejects_wrong_candidate() {
-    let p = parts(BoundedVec::<u8,3>::from_array("2.5".as_bytes()));
-    let _bad = crate::ops_sequence_numeric::checked_image(p, 0x40000000, true);
+fn long_mantissa_rejects_the_value_below() { let _bad = long_side::<160>(0x3fefffffffffffff); }
+
+#[test(should_fail_with="IEEE lower midpoint")]
+fn long_mantissa_rejects_the_value_above() { let _bad = long_side::<256>(0x3ff0000000000001); }
+
+#[test(should_fail_with="IEEE upper midpoint")]
+fn image_rejects_wrong_candidate() { let _bad = side("2.5", 0x401fffff, true); }
+
+#[test(should_fail_with="IEEE upper midpoint")]
+fn image_rejects_the_odd_neighbour_below() { let _bad = side("16777219", 0x4b800001, true); }
+
+#[test(should_fail_with="IEEE lower midpoint")]
+fn image_rejects_the_odd_neighbour_above() { let _bad = side("16777217", 0x4b800001, true); }
+
+#[test(should_fail_with="IEEE upper midpoint")]
+fn image_rejects_a_finite_value_for_infinity() {
+    let _bad = side("1.7976931348623159e308", 0x7fefffffffffffff, false);
 }
+
+#[test(should_fail_with="assert_max_bit_size")]
+fn image_rejects_a_distant_candidate() { let _bad = side("1e300", 1, false); }
+
+#[test(should_fail_with="extreme IEEE image")]
+fn image_rejects_infinity_for_a_vanishing_value() {
+    let _bad = side("1e-400", 0x7ff0000000000000, false);
+}
+
+#[test(should_fail_with="extreme IEEE image")]
+fn image_rejects_a_value_for_an_empty_mantissa() { let _bad = side("e5", 1, false); }
 
 #[test(should_fail_with="positive IEEE image")]
-fn image_rejects_hidden_sign() {
-    let p = parts(BoundedVec::<u8,1>::from_array("1".as_bytes()));
-    let _bad = crate::ops_sequence_numeric::checked_image(p, 0xbf800000, true);
+fn image_rejects_hidden_sign() { let _bad = side("1", 0xbf800000, true); }
+
+#[test(should_fail_with="decimal zero image")]
+fn image_rejects_a_value_for_a_zero_decimal() { check_decimal(0, 7, 1, false); }
+
+#[test(should_fail_with="IEEE upper midpoint")]
+fn wrong_decimal_candidate_below() { check_decimal(10000000596046448, 16, 0x3f800000, true); }
+
+#[test(should_fail_with="IEEE lower midpoint")]
+fn wrong_decimal_candidate_above() { check_decimal(10000000596046447, 16, 0x3f800001, true); }
+
+fn valid<let N: u32>(text: str<N>) -> bool {
+    // Digits after the declared end must not count.
+    let mut raw: [u8; 16] = [49; 16];
+    for i in 0..N { raw[i] = text.as_bytes()[i]; }
+    parts(BoundedVec::from_parts_unchecked(raw, N)).valid
 }
 
-#[test(should_fail_with="decimal upper midpoint")]
-fn wrong_decimal_candidate_below() {
-    check_decimal_image(10000000596046448, 16, 0x3f800000, true);
+#[test]
+fn numeric_grammar_accounts_for_every_byte() {
+    assert(valid("+1") & valid("-0") & valid(".5") & valid("5.") & valid("1e5"));
+    assert(valid("1E+5") & valid("1.e-5") & valid("-00.10e-007"));
+    assert(!valid("") & !valid("+") & !valid(".") & !valid("+.") & !valid("e5"));
+    assert(!valid("1e") & !valid("1e+") & !valid("1e+-5") & !valid("1e5.0"));
+    assert(!valid("1.2.3") & !valid("1e5e5") & !valid("--1") & !valid("1+1"));
+    assert(!valid("1-") & !valid(" 1") & !valid("1a") & !valid("0x1") & !valid("1e 5"));
 }
 
-#[test(should_fail_with="decimal lower midpoint")]
-fn wrong_decimal_candidate_above() {
-    check_decimal_image(10000000596046447, 16, 0x3f800001, true);
+#[test]
+fn numeric_digits_skip_the_point() {
+    let p = parts(BoundedVec::<u8, 12>::from_array("-003.0405E-2".as_bytes()));
+    assert(p.valid & p.negative & p.point & p.exponent);
+    // The sign is a leading zero. Unused places are zero.
+    assert_eq(p.digits, [0, 0, 0, 3, 0, 4, 0, 5, 0, 0, 0, 0]);
+    assert_eq((p.count, p.significant, p.effective), (8, 5, -6));
 }

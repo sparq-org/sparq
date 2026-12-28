@@ -1,6 +1,7 @@
 //! Complete, salted credential openings. No unsalted digest is released.
 use poseidon::poseidon2::Poseidon2;
-use compose::issuer::{Point, schnorr_verify};
+use compose::issuer::Point;
+use crate::suite_signature::verify;
 use crate::term::{TermCell, field_lt};
 use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
 
@@ -81,7 +82,7 @@ pub(crate) fn tree_message<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field;
 pub(crate) fn check_credential_signature<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32, config: [u128; 2],
     pk: Point, r: Point, s: Field, e: Field, e_k: Field, metadata: Field) {
     let message = tree_message(quads, salts, salt, count, config, metadata);
-    schnorr_verify(pk, r, s, e, e_k, message);
+    verify(pk, r, s, e, e_k, message);
 }
 
 // Public credential entry points authenticate the envelope metadata as well.

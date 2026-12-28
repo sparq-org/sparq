@@ -118,9 +118,11 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     let mut view=crate::ops_core_suite::inactive_bounded(raw,proof,count,quad_bound,credential_index,active,
         revealed_message,revealed_key);
     let mut issuer=crate::term::padding();let mut used=[false;C];
+    let mut message=0;
     if active {
-        let c=crate::ops_core_suite::authenticate_profile_bounded_mode::<N,R,L,M,D,G>(
+        let c=crate::ops_core_suite::open_profile_bounded_mode::<N,R,L,M,D,G>(
             raw,proof,count,quad_bound,credential_index,mode,revealed_message,revealed_key);
+        message=c.message();
         issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
         if (H==1)&crate::envelope::holder_applies(issuer,policy) {
@@ -140,6 +142,7 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
         if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
         view=crate::ops_core_suite::from_authenticated_profile::<N,R,L,0,D,G>(c,raw,credential_index,digest);
     }
+    crate::ops_core_suite::check_signature(active,mode,proof,message);
     (view,issuer,used)
 }
 

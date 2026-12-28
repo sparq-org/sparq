@@ -1,7 +1,7 @@
 //! Lane E stand-in: the signed RDF issuer field supplies the issuer IRI.
 //! The issuer gadget binds its signing key through the verifier-owned registry.
 use crate::table::{TermCell,Table,unbound,empty,append,canonicalize,check_table,assert_table,same_term,same_row};
-use crate::ops_core::{Dataset, bind_scan_cell};
+use crate::ops_core::{Dataset, bind_scan_cell, collect};
 use crate::ops_closed_common::get;
 pub fn graph_name(credential:u32)->TermCell {
     let c=crate::term::credential_graph([0;2],credential);
@@ -40,7 +40,7 @@ pub fn with_fixture_issuers<let D:u32,let C:u32,let O:u32>(dataset:Dataset<D>,of
 }
 pub fn scan<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dataset:Dataset<D>,context:Table<CR,VC>,slots:[u32;3],captures:[u32;3],constants:[TermCell;3],out:Table<R,V>){
     check_table(context);assert(context.len<=1,"capture cardinality");
-    let mut expected=empty();
+    let mut matched=[false;D];let mut projected=[[unbound();V];D];
     for i in 0..D {
         let mut matches=dataset.active[i] & (context.len>0);
         let mut row=[unbound();V];
@@ -54,9 +54,9 @@ pub fn scan<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dataset:Dataset
                 row[v] = cell;
             }}}
         }
-        expected=append_match(expected,row,matches);
+        matched[i]=matches;projected[i]=row;
     }
-    assert_table(canonicalize(expected),out);
+    distinct(matched,projected,out);
 }
 pub fn graph_scan<let D:u32,let C:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dataset:Dataset<D>,offsets:[u32;C],lengths:[u32;C],context:Table<CR,VC>,slots:[u32;4],captures:[u32;4],constants:[TermCell;4],out:Table<R,V>){
     let mut named=dataset;
@@ -68,7 +68,7 @@ pub fn graph_scan<let D:u32,let C:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>
 }
 /// request_graphs binds every graph cell before this scan is called.
 pub fn graph_scan_bound<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dataset:Dataset<D>,context:Table<CR,VC>,slots:[u32;4],captures:[u32;4],constants:[TermCell;4],out:Table<R,V>){
-    check_table(context);assert(context.len<=1,"capture cardinality");let mut expected=empty();
+    check_table(context);assert(context.len<=1,"capture cardinality");let mut matched=[false;D];let mut projected=[[unbound();V];D];
     for i in 0..D {
         let name=dataset.graphs[i];
         assert(!dataset.active[i] | name.bound,"named scan requires bound graph");
@@ -84,9 +84,9 @@ pub fn graph_scan_bound<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dat
                 row[v] = cell;
             }}}
         }
-        expected=append_match(expected,row,matches);
+        matched[i]=matches;projected[i]=row;
     }
-    assert_table(canonicalize(expected),out);
+    distinct(matched,projected,out);
 }
 /// Canonical credential ranks prevent presentation-slot choices from naming graphs.
 pub fn canonical_credentials<let C:u32>(messages:[Field;C],count:u32){
@@ -108,9 +108,39 @@ pub fn request_graphs<let D:u32,let C:u32>(mut dataset:Dataset<D>,offsets:[u32;C
 
 // For a fixed triple pattern and capture, every unfixed term is represented in
 // the result row. Equal matching rows therefore denote the same RDF triple
-// (and the same named graph in graph_scan). Deduplicate against the complete
-// accumulated result while still visiting every physical source row.
-fn append_match<let R:u32,let V:u32>(expected:Table<R,V>,row:[TermCell;V],matches:bool)->Table<R,V>{
-    let mut duplicate=false;for j in 0..R {duplicate=duplicate | ((j<expected.len)&same_row(row,expected.rows[j]));}
-    append(expected,row,matches & !duplicate)
+// (and the same named graph in graph_scan), and the first position supplies
+// the payload.
+fn distinct<let D:u32,let R:u32,let V:u32>(matched:[bool;D],projected:[[TermCell;V];D],out:Table<R,V>){
+    // One row needs no order and no lookup.
+    if R<=1 {assert_table(accumulate(matched,projected),out);}
+    else {
+        // Safety: collect accepts these positions only for the exact table.
+        let (target,source)=unsafe {positions(matched,projected,out)};
+        collect(matched,projected,out,target,source);
+    }
+}
+fn accumulate<let D:u32,let R:u32,let V:u32>(matched:[bool;D],projected:[[TermCell;V];D])->Table<R,V>{
+    let mut expected=empty();
+    for i in 0..D {
+        let mut duplicate=false;
+        for r in 0..R {duplicate=duplicate | ((r<expected.len)&same_row(projected[i],expected.rows[r]));}
+        expected=append(expected,projected[i],matched[i] & !duplicate);
+    }
+    expected
+}
+// Rebuild the table first, so a wrong one is reported as the operator's
+// capacity, length or rows. This is a diagnostic and proves nothing.
+unconstrained fn positions<let D:u32,let R:u32,let V:u32>(matched:[bool;D],projected:[[TermCell;V];D],out:Table<R,V>)->([u32;D],[u32;R]){
+    assert_table(canonicalize(accumulate(matched,projected)),out);
+    let mut target=[0;D];let mut source=[0;R];
+    for r in 0..R {
+        let mut found=false;
+        for i in 0..D {
+            if (r<out.len) & matched[i] & same_row(projected[i],out.rows[r]) {
+                target[i]=r;
+                if !found {source[r]=i;found=true;}
+            }
+        }
+    }
+    (target,source)
 }
