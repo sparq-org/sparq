@@ -647,9 +647,7 @@ pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
     opener.visit(node, None)?;
 
     // Completeness: exactly the declared number of blocks was reachable.
-    if opener.links.visited.len() as u64 != root.chunk_count {
-        return Err(Error::Schema("object block count does not match chunk count"));
-    }
+    opener.links.check_complete()?;
     opener.sink.flush().map_err(|e| Error::Sink(e.kind()))?;
     Ok(opener.sink)
 }
@@ -699,6 +697,8 @@ impl Links {
 
     /// Check a link against the root and the links before it.
     pub(crate) fn follow(&mut self, link: &ChildLink) -> Result<()> {
+        #[cfg(test)]
+        crate::envelope::work::FOLLOWED.set(crate::envelope::work::FOLLOWED.get() + 1);
         if link.chunk_index == ROOT_CHUNK_INDEX {
             return Err(Error::Schema("only the root may occupy chunk 0"));
         }
@@ -725,6 +725,15 @@ impl Links {
             || child.chunk_index != link.chunk_index
         {
             return Err(Error::Integrity("child block does not match its merkle link"));
+        }
+        Ok(())
+    }
+
+    /// Check, once all links were followed, that there are as many blocks as declared.
+    // preflight-allow: guard-untested — private; tested through `open_object` and `Inbox`
+    pub(crate) fn check_complete(&self) -> Result<()> {
+        if self.visited.len() as u64 != self.chunk_count {
+            return Err(Error::Schema("object block count does not match chunk count"));
         }
         Ok(())
     }
@@ -840,14 +849,9 @@ pub(crate) struct NodeLinks {
     pub(crate) children: Vec<ChildLink>,
 }
 
-/// Decrypt one Merkle node.
-pub(crate) fn node_links(
-    k_read: &Secret32,
-    ctx: &BlockContext,
-    env: &BlockEnvelope,
-    limits: Limits,
-) -> Result<NodeLinks> {
-    let node = Node::decode(&open_block(k_read, ctx, env)?, limits)?;
+/// Decode the plaintext of one Merkle node.
+pub(crate) fn node_links(plaintext: &[u8], limits: Limits) -> Result<NodeLinks> {
+    let node = Node::decode(plaintext, limits)?;
     Ok(NodeLinks {
         level: node.level,
         plaintext_len: node.subtree_len,

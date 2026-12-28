@@ -487,7 +487,16 @@ const ODD: ObjectId = ObjectId([0xDD; 32]);
 /// Seal octets as they are, as a block of the operation object [`ODD`] that declares
 /// `class`.
 fn seal_padded(index: u64, count: u64, class: u64, padded: &[u8]) -> BlockEnvelope {
-    seal_padded_in(ObjectKind::Operation, Epoch(0), index, count, class, padded)
+    let id = BlockId([index as u8; 32]);
+    seal_padded_in(
+        ObjectKind::Operation,
+        Epoch(0),
+        id,
+        index,
+        count,
+        class,
+        padded,
+    )
 }
 
 /// The same for any kind and epoch. This follows the design record, not the crate's
@@ -495,12 +504,13 @@ fn seal_padded(index: u64, count: u64, class: u64, padded: &[u8]) -> BlockEnvelo
 fn seal_padded_in(
     kind: ObjectKind,
     epoch: Epoch,
+    id: BlockId,
     index: u64,
     count: u64,
     class: u64,
     padded: &[u8],
 ) -> BlockEnvelope {
-    let (id, nonce) = (BlockId([index as u8; 32]), [index as u8; 24]);
+    let nonce = [index as u8; 24];
     let ok = object_key(&k_read(epoch), &REPO, &BRANCH, epoch, &ODD);
     let key_commitment = block_key_commitment(&ok, &id, index);
     let associated_data = enc_map(vec![
@@ -634,7 +644,7 @@ fn taken(what: &str, blocks: Vec<BlockEnvelope>) -> Option<Vec<u8>> {
         let mut inbox = Inbox::new(REPO, BRANCH, 1 << 24);
         inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
         inbox.want(c.id());
-        arrive.iter().for_each(|b| inbox.add_block(b).unwrap());
+        arrive.iter().for_each(|b| _ = inbox.add_block(b).unwrap());
         let ready = inbox.take_ready();
         assert_eq!(ready.len(), 1, "{what}");
         assert_eq!(ready[0].1.unreadable(), c.open().unreadable(), "{what}");
@@ -704,6 +714,20 @@ fn malformed_operation_objects_are_skipped() {
         let leaf = seal_padded(1, 2, 1024, &pad(b"x", 256, 0));
         vec![inner(0, 2, &node(1, &[link(&leaf)], 1, &[])), leaf]
     };
+    let fewer = {
+        let leaf = odd_leaf(1, 3);
+        vec![inner(0, 3, &node(1, &[link(&leaf)], 1, &[])), leaf]
+    };
+    // The second child of the root is as high as the root, and empty.
+    let other_level = {
+        let leaf = odd_leaf(2, 6);
+        let first = inner(1, 6, &node(1, &[link(&leaf)], 1, &[]));
+        let empty = seal_padded(5, 6, 256, &pad(b"", 256, 0));
+        let below = inner(4, 6, &node(1, &[link(&empty)], 0, &[]));
+        let second = inner(3, 6, &node(2, &[link(&below)], 0, &[]));
+        let root = inner(0, 6, &node(2, &[link(&first), link(&second)], 1, &[]));
+        vec![root, first, leaf, second, below, empty]
+    };
     // The last field: whether the root block alone shows it.
     let cases = [
         (
@@ -738,6 +762,8 @@ fn malformed_operation_objects_are_skipped() {
         ("no children", two(1, &|_| vec![], 0), true),
         ("a leaf as a node", two(2, &one, 1), false),
         ("wrong length", two(1, &one, 2), false),
+        ("fewer blocks than it says", fewer, false),
+        ("inner block of another level", other_level, false),
         (
             "child at position 0",
             two(1, &|l| vec![(l.0, 0, l.2)], 1),
@@ -798,7 +824,12 @@ fn malformed_operation_objects_are_skipped() {
         let root = inner(0, 3, &node(level, &[link, absent], 2, &[]));
         (what, vec![root, block], false)
     });
-    for (what, blocks, root_alone) in cases.into_iter().chain(early) {
+    let twice = {
+        let other = (BlockId([8; 32]), 2, digest);
+        let root = inner(0, 3, &node(1, &[link(&fits), other], 2, &[]));
+        ("one block for two links", vec![root, fits], false)
+    };
+    for (what, blocks, root_alone) in cases.into_iter().chain(early).chain([twice]) {
         if root_alone {
             assert_eq!(taken(what, blocks[..1].to_vec()), None, "{what}");
         }
@@ -818,9 +849,13 @@ fn of_size(kind: ObjectKind, epoch: Epoch, plaintext: &[u8], size: u64) -> Seale
     }
     assert_eq!(rest, 0);
     let count = classes.len() as u64 + 1;
+    // Objects with another plaintext have other block ids.
+    let unique: [u8; 24] = std::array::from_fn(|i| *plaintext.iter().rev().nth(i).unwrap_or(&0));
     let seal = |index: u64, class: u64, plaintext: &[u8]| {
         let padded = pad(plaintext, class as usize, 0);
-        seal_padded_in(kind, epoch, index, count, class, &padded)
+        let mut id = BlockId([index as u8; 32]);
+        id.0[8..].copy_from_slice(&unique);
+        seal_padded_in(kind, epoch, id, index, count, class, &padded)
     };
     let leaf = |(i, class): (usize, &u64)| {
         let plaintext = if i == 0 { plaintext } else { &[] };
@@ -1544,7 +1579,7 @@ fn blocks_arrive_in_any_order() {
             }
             repo.missing().for_each(|id| inbox.want(id));
             match blocks.next() {
-                Some(block) => inbox.add_block(block).unwrap(),
+                Some(block) => _ = inbox.add_block(block).unwrap(),
                 None if repo.label() == writer.label() => break,
                 None => assert!(!inbox.take_ready().is_empty() || repo.missing().count() > 0),
             }
@@ -1693,7 +1728,9 @@ fn an_inbox_is_bounded_and_asks_again() {
     // Everything but one block each: too much to keep.
     let parts: Vec<Vec<Vec<u8>>> = commits.iter().map(blocks).collect();
     for part in &parts {
-        part[1..].iter().for_each(|b| inbox.add_block(b).unwrap());
+        part[1..]
+            .iter()
+            .for_each(|b| _ = inbox.add_block(b).unwrap());
     }
     for part in &parts {
         inbox.add_block(&part[0]).unwrap();
@@ -1701,7 +1738,7 @@ fn an_inbox_is_bounded_and_asks_again() {
     let mut done = inbox.take_ready().len();
     assert!(done < 3);
     for part in &parts {
-        part.iter().for_each(|b| inbox.add_block(b).unwrap());
+        part.iter().for_each(|b| _ = inbox.add_block(b).unwrap());
         done += inbox.take_ready().len();
     }
     assert_eq!((done, inbox.missing().len()), (3, 0));
@@ -1729,52 +1766,229 @@ fn add(inbox: &mut Inbox, object: &SealedObject) {
     }
 }
 
-/// What was read of a commit counts, too, not only its blocks.
-#[test]
-fn an_inbox_bounds_what_it_knows_of_incomplete_commits() {
-    let commits = sharing_an_operation(40, MAX_PARENTS, b"x");
-    let mut inbox = inbox(1 << 20);
-    for c in &commits {
-        inbox.want(c.id());
-        add(&mut inbox, &c.sealed.commit);
-    }
-    let kept = commits.len() - dropped(&inbox);
-    assert!(
-        (1..=7).contains(&kept),
-        "each knows 1024 names, kept {kept}"
-    );
-
-    // Nothing is lost for good.
-    let mut done = 0;
-    for c in &commits {
-        add(&mut inbox, &c.sealed.commit);
-        add(&mut inbox, &c.sealed.operations[0]);
-        done += inbox.take_ready().len();
-    }
-    assert_eq!((done, inbox.missing().len()), (commits.len(), 0));
-}
-
 /// A commit that was dropped can be read again, even if its root block came again
 /// unasked and is newer than what was known of the commit.
 #[test]
 fn an_inbox_starts_over_with_a_root_block_it_has() {
     let commits = sharing_an_operation(1, MAX_PARENTS, b"x");
     let (c, root) = (&commits[0], &commits[0].sealed.commit.blocks[0]);
+    let others = sharing_an_operation(100, 0, b"y");
     let mut inbox = inbox(300_000);
+    others.iter().for_each(|other| inbox.want(other.id()));
     inbox.want(c.id());
     add(&mut inbox, &c.sealed.commit);
-    assert_eq!(dropped(&inbox), 0);
-    let mut others = sharing_an_operation(200, 0, b"y").into_iter();
-    while dropped(&inbox) == 0 {
+    for other in &others {
         inbox.add_block(&root.encode()).unwrap();
-        add(&mut inbox, &others.next().unwrap().sealed.commit);
+        add(&mut inbox, &other.sealed.commit);
     }
+    others.iter().for_each(|other| inbox.forget(&other.id()));
+    assert_eq!(inbox.missing().len(), 1);
     add(&mut inbox, &c.sealed.commit);
     add(&mut inbox, &c.sealed.operations[0]);
     assert_eq!(inbox.take_ready().len(), 1);
 }
 
-/// So do commits that are complete and wait to be taken: one block can complete many.
+/// What a broker has, by the name under which an [`Inbox`] asks for it.
+struct Store(BTreeMap<Missing, Vec<u8>>);
+
+impl Store {
+    fn new<'a>(commits: impl IntoIterator<Item = &'a Sealed>) -> Self {
+        let mut blocks = BTreeMap::new();
+        for c in commits {
+            let (commit, operation) = (&c.sealed.commit, &c.sealed.operations[0]);
+            let root = ObjectRoot(operation.merkle_root().unwrap());
+            for (object, name) in [
+                (commit, Missing::Commit(c.id())),
+                (operation, Missing::Object(root)),
+            ] {
+                blocks.insert(name, object.blocks[0].encode());
+                for b in &object.blocks[1..] {
+                    blocks.insert(Missing::Block(b.block_id), b.encode());
+                }
+            }
+        }
+        Store(blocks)
+    }
+
+    fn size(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
+
+/// How the blocks that an [`Inbox`] asks for reach it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Arrival {
+    InOrder,
+    Reversed,
+    /// Ask again after each block that was of use.
+    OneAtATime,
+}
+
+/// Fetch as the documentation of [`Inbox`] says. Returns the commits in the order in
+/// which they came through, and the bytes that were sent.
+fn fetch_all(inbox: &mut Inbox, store: &Store, arrival: Arrival) -> (Vec<CommitId>, usize) {
+    let (mut done, mut sent) = (Vec::new(), 0);
+    for _ in 0..100_000 {
+        let names = inbox.missing();
+        let mut blocks: Vec<_> = names.iter().filter_map(|name| store.0.get(name)).collect();
+        if arrival == Arrival::Reversed {
+            blocks.reverse();
+        }
+        let mut progress = false;
+        for block in blocks {
+            sent += block.len();
+            progress |= inbox.add_block(block).unwrap();
+            done.extend(inbox.take_ready().iter().map(|(_, c)| c.id()));
+            if arrival == Arrival::OneAtATime && progress {
+                break;
+            }
+        }
+        if !progress && !inbox.postpone() {
+            return (done, sent);
+        }
+    }
+    panic!("this does not end: {} came through", done.len());
+}
+
+/// One publisher asks for much more than fits, and a small commit still gets through,
+/// as do all others. Nothing is sent over and over.
+#[test]
+fn an_inbox_gets_through_more_than_fits() {
+    let honest = &sharing_an_operation(1, 0, b"honest")[0];
+    let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
+    let large: Vec<Sealed> = (0..60)
+        .map(|_| Sealed::new(&draft, &publisher(1)))
+        .collect();
+    let small: Vec<Sealed> = (0..300u32)
+        .map(|n| {
+            let draft = new_repo().draft(vec![n.to_be_bytes().to_vec()]).unwrap();
+            Sealed::new(&draft, &publisher(1))
+        })
+        .collect();
+    for (others, limit) in [(&large, 1_500_000), (&small, 200_000)] {
+        let store = Store::new(others.iter().chain([honest]));
+        for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+            let mut inbox = inbox(limit);
+            others.iter().for_each(|c| inbox.want(c.id()));
+            inbox.want(honest.id());
+            let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+            assert_eq!(done.len(), others.len() + 1);
+            assert_eq!(inbox.missing(), []);
+            let most = if arrival == Arrival::Reversed { 2 } else { 1 };
+            let size = store.size();
+            assert!(sent <= most * size, "{arrival:?}: {sent} of {size}");
+        }
+    }
+}
+
+/// Padding can make a block much larger than anything says before it arrives. Not many
+/// of them are fetched in vain.
+#[test]
+fn an_inbox_learns_how_much_fits() {
+    let commits: Vec<Sealed> = (0..40u8)
+        .map(|n| {
+            let draft = new_repo().draft(vec![vec![n]]).unwrap();
+            let c = Sealed::new(&draft, &publisher(1));
+            resized(&c, ObjectKind::Commit, 1 << 18, &publisher(1))
+        })
+        .collect();
+    let store = Store::new(&commits);
+    for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+        let mut inbox = inbox(1_500_000);
+        commits.iter().for_each(|c| inbox.want(c.id()));
+        let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(done.len(), commits.len());
+        assert!(
+            sent <= 3 * store.size(),
+            "{arrival:?}: {sent} of {}",
+            store.size()
+        );
+    }
+}
+
+/// Commits that never complete do not hold up the others for good, wherever they are in
+/// the order, and each is asked for again only when something changed.
+#[test]
+fn commits_that_never_complete_let_the_others_pass() {
+    let draft = new_repo().draft(vec![vec![b'x'; 100_000]]).unwrap();
+    let commits: Vec<Sealed> = (0..40)
+        .map(|_| Sealed::new(&draft, &publisher(1)))
+        .collect();
+    let (stuck, good) = commits.split_at(30);
+    let mut store = Store::new(&commits);
+    for (i, c) in stuck.iter().enumerate() {
+        // Everything but one block, or nothing at all, or a wrong block instead of one.
+        let last = c.sealed.operations[0].blocks.last().unwrap();
+        store.0.remove(&Missing::Block(last.block_id)).unwrap();
+        match i % 3 {
+            0 => drop(store.0.remove(&Missing::Commit(c.id())).unwrap()),
+            1 => {}
+            _ => {
+                let other = good[0].sealed.commit.blocks[0].encode();
+                store.0.insert(Missing::Block(last.block_id), other);
+            }
+        }
+    }
+    for arrival in [Arrival::InOrder, Arrival::Reversed, Arrival::OneAtATime] {
+        // Room for a few of them only.
+        let mut inbox = inbox(1_500_000);
+        commits.iter().for_each(|c| inbox.want(c.id()));
+        let (done, sent) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(sorted(done), sorted(good.iter().map(Sealed::id).collect()));
+        assert!(sent <= 4 * store.size(), "{arrival:?}: {sent}");
+        assert_ne!(inbox.missing(), []);
+        // Later, one of the blocks can be had after all.
+        let mut store = Store(store.0.clone());
+        let last = stuck[1].sealed.operations[0].blocks.last().unwrap();
+        store.0.insert(Missing::Block(last.block_id), last.encode());
+        let (done, _) = fetch_all(&mut inbox, &store, arrival);
+        assert_eq!(done, [stuck[1].id()]);
+    }
+}
+
+/// What arrives does not change which commits come first.
+#[test]
+fn an_inbox_asks_in_the_order_in_which_commits_were_wanted() {
+    let commits = sharing_an_operation(8, 0, b"x");
+    let mut inbox = inbox(1 << 30);
+    commits.iter().for_each(|c| inbox.want(c.id()));
+    let mut names: Vec<Missing> = commits.iter().map(|c| Missing::Commit(c.id())).collect();
+    assert_eq!(inbox.missing(), names);
+    for i in [5, 0, 7] {
+        let blocks = &commits[i].sealed.commit.blocks;
+        inbox.add_block(&blocks[0].encode()).unwrap();
+        names[i] = Missing::Block(blocks[1].block_id);
+        assert_eq!(inbox.missing(), names);
+    }
+    inbox.want(commits[0].id());
+    assert_eq!(inbox.missing(), names, "wanted already");
+    inbox.forget(&commits[0].id());
+    inbox.want(commits[0].id());
+    names.rotate_left(1);
+    assert_eq!(inbox.missing(), names, "now the last");
+}
+
+/// An object that several commits name needs room only once.
+#[test]
+fn a_shared_operation_does_not_keep_the_next_commit_waiting() {
+    let commits = sharing_an_operation(12, 0, &vec![b'x'; 200_000]);
+    let next = &sharing_an_operation(1, 0, b"next")[0];
+    let mut inbox = inbox(1_500_000);
+    commits.iter().for_each(|c| inbox.want(c.id()));
+    inbox.want(next.id());
+    commits
+        .iter()
+        .for_each(|c| add(&mut inbox, &c.sealed.commit));
+    let root = &commits[0].sealed.operations[0].blocks[0];
+    inbox.add_block(&root.encode()).unwrap();
+    let missing = inbox.missing();
+    assert!(missing.len() > 1);
+    assert_eq!(missing.last(), Some(&Missing::Commit(next.id())));
+    let names: BTreeSet<Missing> = missing.iter().copied().collect();
+    assert_eq!(names.len(), missing.len(), "each once");
+}
+
+/// Commits that are complete and wait to be taken count, too: one block can complete many.
 #[test]
 fn an_inbox_bounds_what_is_ready() {
     let commits = sharing_an_operation(12, 0, &vec![b'x'; 200_000]);
@@ -1785,9 +1999,12 @@ fn an_inbox_bounds_what_is_ready() {
         add(&mut inbox, &c.sealed.commit);
     }
     add(&mut inbox, &commits[0].sealed.operations[0]);
-    let mut done = inbox.take_ready().len();
+    let ready: Vec<CommitId> = inbox.take_ready().iter().map(|(_, c)| c.id()).collect();
+    let mut done = ready.len();
     assert!((1..=4).contains(&done), "{done} are ready");
-    assert_eq!(done + dropped(&inbox), commits.len());
+    let first: Vec<CommitId> = commits[..done].iter().map(Sealed::id).collect();
+    assert_eq!(ready, first);
+    assert!(dropped(&inbox) > 0);
     assert!(inbox.take_ready().is_empty());
     // The others are asked for again. Taken one by one, all get through.
     while let Some(missing) = inbox.missing().first().copied() {
@@ -1804,13 +2021,13 @@ fn an_inbox_bounds_what_is_ready() {
     inbox.want(commits[0].id());
     blocks(&commits[0])
         .iter()
-        .for_each(|b| inbox.add_block(b).unwrap());
+        .for_each(|b| _ = inbox.add_block(b).unwrap());
     inbox.add_read_secret(Epoch(0), k_read(Epoch(0)));
     while inbox.take_ready().is_empty() {
         assert_ne!(inbox.missing(), []);
         blocks(&commits[0])
             .iter()
-            .for_each(|b| inbox.add_block(b).unwrap());
+            .for_each(|b| _ = inbox.add_block(b).unwrap());
     }
 }
 
@@ -2649,6 +2866,33 @@ fn a_state_behind_the_base_starts_over_from_the_snapshot() {
     assert_eq!(m.state(), &set(&repo));
 }
 
+/// The base of the new repo was applied here, but on top of a base that the new repo does
+/// not contain.
+#[test]
+fn a_state_with_an_older_base_of_its_own_starts_over() {
+    let mut mine = new_repo();
+    let x = write(&mut mine, 1, b"x");
+    let draft = new_repo().draft(vec![b"f".to_vec()]).unwrap();
+    let f = Sealed::new(&draft, &publisher(0));
+    mine.prune(&snapshot(&mine)).unwrap();
+    let mut m = materialize::<Set>(&mine);
+    mine.admit(f.open());
+    m.update(&mine).unwrap();
+
+    let mut other = new_repo();
+    other.admit(f.open());
+    let base = snapshot(&other);
+    let t = rotate(&mut other, &[0]);
+    let mut next = Repo::restore(trust(), first_epoch(), base, RepoLimits::default()).unwrap();
+    m.update(&next).unwrap();
+    assert_eq!(m.state(), &set(&next));
+    // The transition does not count `x`.
+    admit_all(&mut next, &[&t, &x]);
+    m.update(&next).unwrap();
+    assert_eq!(m.state(), &set(&next));
+    assert_eq!(m.state().0 .0, [b"f".to_vec()]);
+}
+
 /// The same after a rebuild: the new history has no base, and the old one is not a
 /// part of it.
 #[test]
@@ -3281,6 +3525,55 @@ fn a_topic_that_returns_does_not_confuse_the_epochs() {
     let mut repo = restart(&repo, RepoLimits::default());
     for c in &all[..3] {
         assert_eq!(repo.admit(c.open()).status, Status::BeforeBase);
+    }
+}
+
+/// Anyone who can read a transition can seal it again and again.
+#[test]
+fn copies_of_a_losing_transition_are_one_conflict() {
+    let (a, [win, lose]) = rivals();
+    let mut full = new_repo();
+    admit_all(&mut full, &[&a, &win[0], &win[1], &lose[0]]);
+    let limits = RepoLimits {
+        max_remembered: 2,
+        ..RepoLimits::default()
+    };
+    for mut repo in [restart(&full, limits), full] {
+        for _ in 0..5 {
+            // The write below it counts after all if the transition wins, so it is
+            // needed again.
+            admit_all(&mut repo, &[&lose[1].reseal(), &lose[0]]);
+        }
+        assert_eq!(repo.conflicting_transitions().len(), 1);
+    }
+}
+
+/// An invalid transition that the admin signed by mistake: only a replica with the full
+/// history can tell. The others are asked to start again each time, as documented.
+#[test]
+fn an_invalid_transition_from_before_the_base_asks_again() {
+    let mut full = new_repo();
+    write(&mut full, 0, b"a");
+    let content = |c: &Sealed| c.open().commit().unwrap().content_id();
+    let rotations = |clock: Option<u64>| -> Vec<Sealed> {
+        let new = || {
+            let mut draft = rotation(&full, &[0]);
+            draft.clock = clock.unwrap_or(draft.clock);
+            Sealed::new(&draft, &admin())
+        };
+        std::iter::repeat_with(new).take(6).collect()
+    };
+    let bad = rotations(Some(9)).into_iter().min_by_key(content).unwrap();
+    let good = rotations(None).into_iter().max_by_key(content).unwrap();
+    assert!(content(&bad) < content(&good));
+    admit_all(&mut full, &[&good]);
+    assert_rejects!(&mut full, &bad, Rejection::BadClock);
+    assert!(full.draft(vec![]).is_ok());
+    for _ in 0..2 {
+        let mut next = restart(&full, RepoLimits::default());
+        next.admit(bad.open());
+        assert_eq!(next.rebuild_required(), Some(bad.id()));
+        assert!(next.draft(vec![]).is_err());
     }
 }
 

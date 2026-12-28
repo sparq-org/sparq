@@ -410,8 +410,6 @@ fn vector_commit_plaintext_verifies() {
     decoded.verify().unwrap();
 }
 
-/// All members have to take the same signatures as valid, so the ones that common
-/// checks disagree on are refused.
 /// A snapshot in epoch 2 that covers one commit and lists the two epochs before it.
 /// Its state is opaque here.
 #[test]
@@ -438,6 +436,8 @@ fn vector_snapshot() {
     assert_eq!((snapshot.label().epoch, snapshot.state()), (Epoch(2), &b"state"[..]));
 }
 
+/// All members have to take the same signatures as valid, so the ones that common
+/// checks disagree on are refused.
 #[test]
 fn vector_refused_signatures() {
     let mut commit =

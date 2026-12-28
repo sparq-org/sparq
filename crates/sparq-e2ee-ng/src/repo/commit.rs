@@ -1,9 +1,9 @@
 //! Sealing commits, and opening them again as far as that needs no history.
 
-use super::fetch::{name_blocks, read_object, Digest, Fetched, Missing, Opened, Read};
+use super::read::{read_object, Digest, Find, Found, Opened, Read, Under};
 use super::Snapshot;
 use crate::cbor::Limits;
-use crate::envelope::{open_block, BlockContext, BlockEnvelope, Commit, ObjectKind};
+use crate::envelope::{BlockContext, BlockEnvelope, Commit, ObjectKind};
 use crate::epoch::{EpochTransition, HistoryPolicy};
 use crate::error::{Error, Result};
 use crate::ids::{
@@ -34,8 +34,8 @@ pub const EPOCH_TRANSITION_KIND: &str = "urn:jeswr:w3id:e2ee-ng:draft:2026-07#ep
 pub const MAX_PARENTS: usize = 1024;
 
 /// The most operation objects one commit may name. A merge names none, and an epoch
-/// transition exactly one. With the limits on an object this bounds what a reader has
-/// to fetch, and it is checked before anything is.
+/// transition exactly one. With the limits on an object this bounds the bytes that a
+/// reader has to fetch, and it is checked before anything is.
 pub const MAX_OPERATIONS: usize = 1;
 
 /// The most publishers one epoch transition may name.
@@ -68,14 +68,14 @@ pub(super) const RECORD_LIMITS: Limits = Limits {
     max_map_len: 64,
     max_depth: 16,
 };
-const RECORD_OBJECT: ObjectLimits = ObjectLimits {
+pub(super) const RECORD_OBJECT: ObjectLimits = ObjectLimits {
     max_blocks: MAX_OBJECT_BLOCKS,
     max_padded_len: MAX_OBJECT_SIZE,
     max_plaintext_len: MAX_RECORD_LEN,
     max_level: 64,
     cbor: RECORD_LIMITS,
 };
-const OPERATION_OBJECT: ObjectLimits = ObjectLimits {
+pub(super) const OPERATION_OBJECT: ObjectLimits = ObjectLimits {
     max_plaintext_len: MAX_OPERATION_LEN,
     ..RECORD_OBJECT
 };
@@ -160,10 +160,15 @@ impl CommitScope {
         read_secret_digest(k_read, &self.repo, &self.branch, self.epoch)
     }
 
-    /// Whether `k_read` opens the root block of a commit in this epoch.
-    // preflight-allow: guard-untested — private; tested through `CommitHeader::open` and `Inbox`
-    pub(super) fn check_opens(&self, k_read: &Secret32, root: &BlockEnvelope) -> Result<()> {
-        open_block(k_read, &self.context(ObjectKind::Commit), root).map(drop)
+    /// How objects of this epoch open under `k_read`, whose digest is `name`.
+    pub(super) fn under<'a>(
+        &self,
+        k_read: &'a Secret32,
+        name: ReadSecretDigest,
+        kind: ObjectKind,
+    ) -> Under<'a> {
+        let ctx = self.context(kind);
+        Under { k_read, name, ctx }
     }
 
     pub(super) fn context(&self, kind: ObjectKind) -> BlockContext {
@@ -299,16 +304,8 @@ impl SealedCommit {
     }
 }
 
-type Lookup<'a, 'b> = &'b dyn Fn(&Digest) -> Option<&'a BlockEnvelope>;
-
-fn by_digest<'a>(
-    objects: impl IntoIterator<Item = &'a SealedObject>,
-) -> HashMap<Digest, &'a BlockEnvelope> {
-    objects
-        .into_iter()
-        .flat_map(|o| &o.blocks)
-        .map(|b| (b.digest(), b))
-        .collect()
+fn by_digest(blocks: &[BlockEnvelope]) -> Vec<(Digest, &BlockEnvelope)> {
+    blocks.iter().map(|b| (b.digest(), b)).collect()
 }
 
 /// Everything a commit names is sealed under the read secret of the commit.
@@ -335,39 +332,57 @@ impl CommitHeader {
     /// may still open. A commit that opens but is invalid is `Ok`: pass it on, so
     /// that [`super::Repo::admit`] can remember the verdict.
     pub fn open(k_read: &Secret32, scope: &CommitScope, object: &SealedObject) -> Result<Self> {
-        let blocks = by_digest([object]);
-        let find = |digest: &Digest| blocks.get(digest).copied();
         let root = object.root()?;
-        scope.check_opens(k_read, root)?;
-        Self::read(k_read, scope, root, &find, &mut Opened::default())
+        let name = scope.digest_of(k_read);
+        let blocks = by_digest(&object.blocks);
+        let id = blocks[0].0;
+        let blocks: HashMap<_, _> = blocks.into_iter().collect();
+        let find = |digest: &Digest| blocks.get(digest).copied();
+        let mut opened = Opened::default();
+        Self::check_opens(k_read, name, scope, &id, root, &mut opened)?;
+        Self::read(k_read, name, scope, &id, root, &find, &mut opened)
             .map(|(header, _)| header)
             .map_err(|_| INCOMPLETE)
     }
 
-    /// Read a commit whose root `k_read` opens, and return its sealed object, too.
-    /// An error lists the blocks that are missing.
+    /// Whether `k_read`, whose digest is `name`, opens the root block of a commit.
+    // preflight-allow: guard-untested — private; tested through `CommitHeader::open` and `Inbox`
+    pub(super) fn check_opens(
+        k_read: &Secret32,
+        name: ReadSecretDigest,
+        scope: &CommitScope,
+        id: &Digest,
+        root: &BlockEnvelope,
+        opened: &mut Opened,
+    ) -> Result<()> {
+        let under = scope.under(k_read, name, ObjectKind::Commit);
+        opened.opens(&under, id, root, RECORD_LIMITS)
+    }
+
+    /// Read a commit whose root `k_read` opens. Also returns the digests of the blocks
+    /// of its commit object or, as an error, which are here and which are missing.
     pub(super) fn read<'a>(
         k_read: &Secret32,
+        name: ReadSecretDigest,
         scope: &CommitScope,
+        id: &Digest,
         root: &'a BlockEnvelope,
-        find: Lookup<'a, '_>,
+        find: Find<'a, '_>,
         opened: &mut Opened,
-    ) -> Fetched<(Self, SealedObject)> {
-        let ctx = scope.context(ObjectKind::Commit);
-        let (commit, object) = match read_object(k_read, &ctx, root, find, RECORD_OBJECT, opened) {
-            Read::Plaintext(plaintext, object) => (check_commit(&plaintext, scope), object),
-            Read::Unusable(e, object) => (Err(Rejection::Malformed(e)), object),
-            Read::Incomplete(blocks) => return Err(name_blocks(blocks)),
+    ) -> Found<Self> {
+        let under = scope.under(k_read, name, ObjectKind::Commit);
+        let (commit, blocks) = match read_object(&under, *id, root, find, RECORD_OBJECT, opened) {
+            Read::Plaintext(plaintext, blocks) => (check_commit(&plaintext, scope), blocks),
+            Read::Unusable(e, blocks) => (Err(Rejection::Malformed(e)), blocks),
+            Read::Incomplete(part) => return Err(part),
         };
-        Ok((
-            CommitHeader {
-                id: root.commit_id(),
-                scope: *scope,
-                read_secret: scope.digest_of(k_read),
-                commit,
-            },
-            object,
-        ))
+        let header = CommitHeader {
+            id: CommitId(*id),
+            scope: *scope,
+            read_secret: name,
+            commit,
+        };
+        Ok((header, blocks))
     }
 
     /// The commit id.
@@ -390,57 +405,62 @@ impl CommitHeader {
         if self.scope.digest_of(k_read) != self.read_secret {
             return Err(OTHER_SECRET);
         }
-        let blocks = by_digest(operations);
+        let Some(signed) = self.operation() else {
+            return Ok(self.with_operation(None));
+        };
+        let blocks = operations.iter().flat_map(|o| by_digest(&o.blocks));
+        let blocks: HashMap<_, _> = blocks.collect();
         let find = |digest: &Digest| blocks.get(digest).copied();
-        self.read_operations(k_read, &find, &mut Opened::default())
-            .map(|(opened, _)| opened)
-            .map_err(|_| INCOMPLETE)
+        let root = find(signed.as_bytes()).ok_or(INCOMPLETE)?;
+        let under = self
+            .scope
+            .under(k_read, self.read_secret, ObjectKind::Operation);
+        let opened = &mut Opened::default();
+        match read_operation(&under, *signed.as_bytes(), root, &find, opened) {
+            Ok((payload, _)) => Ok(self.with_operation(Some(payload))),
+            Err(_) => Err(INCOMPLETE),
+        }
     }
 
-    /// Like [`Self::attach`], also returning the objects that were read. An error
-    /// lists the blocks that are missing.
-    pub(super) fn read_operations(
-        &self,
-        k_read: &Secret32,
-        find: Lookup<'_, '_>,
-        opened: &mut Opened,
-    ) -> Fetched<(OpenedCommit, Vec<SealedObject>)> {
-        let commit = match &self.commit {
-            Ok(commit) => commit,
-            Err(why) => {
-                return Ok((
-                    OpenedCommit {
-                        id: self.id,
-                        body: Err(why.clone()),
-                    },
-                    Vec::new(),
-                ))
-            }
-        };
-        let ctx = self.scope.context(ObjectKind::Operation);
-        let mut objects = Vec::new();
-        let mut payloads = Ok(Vec::new());
-        // At most one: `check_commit` refuses more.
-        for signed in &commit.operations {
-            let root = find(signed.as_bytes())
-                .ok_or(vec![(*signed.as_bytes(), Missing::Object(*signed))])?;
-            let (read, object) =
-                match read_object(k_read, &ctx, root, find, OPERATION_OBJECT, opened) {
-                    Read::Plaintext(payload, object) => (Ok(vec![payload]), object),
-                    Read::Unusable(e, object) => (Err(e), object),
-                    Read::Incomplete(blocks) => return Err(name_blocks(blocks)),
-                };
-            payloads = read;
-            objects.push(object);
-        }
-        let body = check_transition(commit, &payloads, &self.read_secret).map(|transition| Body {
-            read_secret: self.read_secret,
-            content: commit.content_id(),
-            commit: commit.clone(),
-            payloads,
-            transition,
+    /// The operation object to read. A valid commit names at most one, and of an invalid
+    /// one it does not matter.
+    pub(super) fn operation(&self) -> Option<ObjectRoot> {
+        let commit = self.commit.as_ref().ok()?;
+        commit.operations.first().copied()
+    }
+
+    /// Add what was read of [`Self::operation`].
+    pub(super) fn with_operation(&self, payload: Option<Result<Vec<u8>>>) -> OpenedCommit {
+        let body = self.commit.clone().and_then(|commit| {
+            let payloads = payload
+                .transpose()
+                .map(|payload| payload.into_iter().collect());
+            let transition = check_transition(&commit, &payloads, &self.read_secret)?;
+            Ok(Body {
+                read_secret: self.read_secret,
+                content: commit.content_id(),
+                commit,
+                payloads,
+                transition,
+            })
         });
-        Ok((OpenedCommit { id: self.id, body }, objects))
+        OpenedCommit { id: self.id, body }
+    }
+}
+
+/// The payload of an operation object, or why nobody can read it, with the digests of
+/// the blocks that say so. An error says what is missing.
+pub(super) fn read_operation<'a>(
+    under: &Under,
+    root_digest: Digest,
+    root: &'a BlockEnvelope,
+    find: Find<'a, '_>,
+    opened: &mut Opened,
+) -> Found<Result<Vec<u8>>> {
+    match read_object(under, root_digest, root, find, OPERATION_OBJECT, opened) {
+        Read::Plaintext(payload, blocks) => Ok((Ok(payload), blocks)),
+        Read::Unusable(e, blocks) => Ok((Err(e), blocks)),
+        Read::Incomplete(part) => Err(part),
     }
 }
 

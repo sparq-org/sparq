@@ -221,6 +221,8 @@ pub struct Repo {
     quarantined_bytes: usize,
     verdicts: Verdicts,
     conflicts: BTreeSet<CommitId>,
+    /// The signed contents of those, which anyone can seal again under other ids.
+    conflicting: BTreeSet<ContentId>,
     /// The winning transition that cannot be adopted, with the epoch it closes. Of
     /// several the one that all replicas follow: the oldest epoch, then the smallest.
     rebuild: Option<(Epoch, ContentId, CommitId)>,
@@ -380,6 +382,7 @@ impl Repo {
             quarantined_bytes: 0,
             verdicts: Verdicts::default(),
             conflicts: BTreeSet::new(),
+            conflicting: BTreeSet::new(),
             rebuild: None,
             unsettled: BTreeMap::new(),
             granted: Epoch::ZERO,
@@ -463,7 +466,8 @@ impl Repo {
     }
 
     /// Transitions that lose to another one out of the same epoch. One that wins over a
-    /// pruned transition is here too, since the id of the pruned one is not kept.
+    /// pruned transition is here too, since the id of the pruned one is not kept. Copies
+    /// of one transition under several ids count once.
     ///
     /// The members such a transition meant to remove may still be members, so
     /// the admin should start another epoch. Replicas agree on the winner only
@@ -484,7 +488,10 @@ impl Repo {
     /// Like [`Self::conflicting_transitions`], this is known again after
     /// [`Self::restore`] once the transition is admitted again. The parents of a
     /// transition out of an epoch before the base are not here to check it against, so
-    /// one that the admin signed by mistake can ask for a rebuild, too.
+    /// an invalid one that the admin signed by mistake can ask for a rebuild, too. A
+    /// replica that starts again from a snapshot is then asked again whenever it gets
+    /// that transition, and cannot write. Only one that has the full history rejects
+    /// the transition.
     pub fn rebuild_required(&self) -> Option<CommitId> {
         self.rebuild.map(|(_, _, id)| id)
     }
@@ -822,7 +829,7 @@ impl Repo {
                 if body.content < winner {
                     self.require_rebuild(t.old_epoch, body.content, id);
                 }
-                self.conflicts.insert(id);
+                self.conflict(body.content, id);
                 Settled::Superseded
             }
             _ => Settled::BeforeBase,
@@ -834,7 +841,14 @@ impl Repo {
         let old = self.rebuild.unwrap_or(new);
         self.rebuild = Some(old.min(new));
         if old != new {
-            self.conflicts.insert(old.max(new).2);
+            let (_, content, id) = old.max(new);
+            self.conflict(content, id);
+        }
+    }
+
+    fn conflict(&mut self, content: ContentId, id: CommitId) {
+        if self.conflicting.insert(content) {
+            self.conflicts.insert(id);
         }
     }
 
@@ -983,23 +997,25 @@ impl Repo {
                 // One that could not be adopted still takes part.
                 let closes = |r: &(Epoch, ContentId, CommitId)| r.0 == t.old_epoch;
                 if self.rebuild.filter(closes).is_some_and(|r| r.1 < content) {
-                    self.conflicts.insert(id);
+                    self.conflict(content, id);
                     return Settled::Superseded;
                 }
                 let (_, touched) = self.ancestors(&parents);
                 if !self.base.frontier.is_subset(&touched) {
                     self.require_rebuild(t.old_epoch, content, id);
-                    self.conflicts.extend(rival.map(|r| self.id_of(&r)));
+                    if let Some(rival) = rival {
+                        self.conflict(rival, self.id_of(&rival));
+                    }
                     return Settled::Superseded;
                 }
-                if let Some((_, _, rival)) = self.rebuild.take_if(|r| closes(r)) {
-                    self.conflicts.insert(rival);
+                if let Some((_, rival, id)) = self.rebuild.take_if(|r| closes(r)) {
+                    self.conflict(rival, id);
                 }
             }
             if !wins {
-                self.conflicts.insert(id);
+                self.conflict(content, id);
             } else if let Some(rival) = rival {
-                self.conflicts.insert(self.id_of(&rival));
+                self.conflict(rival, self.id_of(&rival));
             }
             let info = EpochInfo {
                 authority: EpochAuthority::from(t),

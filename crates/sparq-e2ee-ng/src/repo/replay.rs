@@ -49,6 +49,8 @@ pub struct Materialized<S: Apply> {
     /// `None` until the first successful [`Self::update`].
     label: Option<FrontierLabel>,
     base: BTreeSet<ContentId>,
+    /// The epoch of that base.
+    base_epoch: Epoch,
     applied: Vec<(ContentId, Epoch)>,
     skipped: Vec<(CommitId, Skipped<S::Error>)>,
 }
@@ -60,6 +62,7 @@ impl<S: Apply> Materialized<S> {
             state,
             label: None,
             base: BTreeSet::new(),
+            base_epoch: Epoch(0),
             applied: Vec::new(),
             skipped: Vec::new(),
         }
@@ -74,11 +77,14 @@ impl<S: Apply> Materialized<S> {
     pub fn update(&mut self, repo: &Repo) -> core::result::Result<(), S::Error> {
         let label = repo.label();
         let (snapshot, frontier) = repo.base();
-        // Whether the state contains the base. An empty base that is new is none that was
-        // applied: what the state holds then has to go.
+        // Whether the state contains the base, and nothing older that the base does not
+        // contain. An empty base that is new is none that was applied: what the state
+        // holds then has to go.
         let applied = |c: &ContentId| self.applied.iter().any(|(a, _)| a == c);
-        let has_base = self.label.is_some()
-            && (*frontier == self.base || (!frontier.is_empty() && frontier.iter().all(applied)));
+        let below = |c: &ContentId| repo.is_below_base(c, self.base_epoch);
+        let moved_on =
+            !frontier.is_empty() && frontier.iter().all(applied) && self.base.iter().all(below);
+        let has_base = self.label.is_some() && (*frontier == self.base || moved_on);
         // What is applied beyond the base has to be how the replay starts.
         let mut rest = repo.replay();
         let continues = has_base
@@ -107,6 +113,7 @@ impl<S: Apply> Materialized<S> {
             self.applied.push((next.content, next.epoch));
         }
         self.base = frontier.clone();
+        self.base_epoch = snapshot.map_or(Epoch(0), |s| s.label().epoch);
         self.label = Some(label);
         Ok(())
     }
