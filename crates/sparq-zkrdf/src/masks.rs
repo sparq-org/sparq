@@ -94,6 +94,11 @@ struct Model<'a> {
     prices: Vec<[Option<Cost>; 8]>,
     /// Cost of one proof of each range.
     ranges: Vec<Cost>,
+    /// Positions of each range in the bit vector of an aggregate.
+    widths: Vec<usize>,
+    /// Whether all range proofs share one aggregate, whose size grows with
+    /// their total width.
+    compact: bool,
     /// Representative of each position under the links of all matches. Two
     /// positions with different ones never share a placeholder.
     linkable: Vec<usize>,
@@ -148,6 +153,8 @@ impl<'a> Model<'a> {
             slots: Vec::new(),
             prices: Vec::new(),
             ranges: Vec::new(),
+            widths: Vec::new(),
+            compact: request.profile == Profile::CompactMatches,
             linkable: Vec::new(),
             ranged: Vec::new(),
             documents: Vec::new(),
@@ -203,6 +210,8 @@ impl<'a> Model<'a> {
                 let range = *ranges.entry((*scope, var.clone())).or_insert_with(|| {
                     let cost = plan.range_bytes(*scope, var) as Cost * BYTE;
                     model.ranges.push(cost);
+                    let bounds = plan.bounds(*scope, var).expect("a range of the plan");
+                    model.widths.push(crate::aggregate::width(bounds));
                     model.ranges.len() - 1
                 });
                 let class = classes.get_mut(class).expect("a hidden operand");
@@ -369,6 +378,20 @@ impl<'a> Model<'a> {
             })
     }
 
+    // The part of an aggregate that does not belong to a single range. It
+    // never decreases with the total width of the ranges.
+    fn tail(&self, width: usize) -> Cost {
+        match self.compact {
+            true => crate::aggregate::tail_bytes(width) as Cost * BYTE,
+            false => 0,
+        }
+    }
+
+    // The cost of one more proof of a range after others of a total width.
+    fn proof(&self, range: usize, width: usize) -> Cost {
+        self.ranges[range] + self.tail(width + self.widths[range]) - self.tail(width)
+    }
+
     // The two roots of one document have a price that depends on its issuer.
     fn estimate(&self, m: usize) -> Cost {
         let m = &self.matches[m];
@@ -429,6 +452,8 @@ struct Solver<'m> {
     claims: Vec<Vec<usize>>,
     /// Proofs of a range in each set of linkable positions.
     proofs: HashMap<(usize, usize), Cost>,
+    /// The total width of all proofs.
+    proved: usize,
     ranks: HashMap<usize, Vec<(usize, usize)>>,
     /// The most different matches to choose, with those chosen so far.
     most: Option<usize>,
@@ -454,6 +479,7 @@ enum Shared {
     Links(usize),
     Group(usize),
     Matches,
+    Proofs,
 }
 
 struct Use {
@@ -490,6 +516,7 @@ impl<'m> Solver<'m> {
             size: vec![1; positions],
             claims: vec![Vec::new(); positions],
             proofs: HashMap::new(),
+            proved: 0,
             ranks: HashMap::new(),
             most: None,
             taken: HashSet::new(),
@@ -647,7 +674,8 @@ impl<'m> Solver<'m> {
                 for i in 0..self.claims[child].len() {
                     let range = self.claims[child][i];
                     if self.claims[top].contains(&range) {
-                        cost -= model.ranges[range];
+                        self.proved -= model.widths[range];
+                        cost -= model.proof(range, self.proved);
                         *self.proofs.get_mut(&(range, set)).expect("two proofs") -= 1;
                     } else {
                         self.claims[top].push(range);
@@ -660,7 +688,8 @@ impl<'m> Solver<'m> {
                 if !self.claims[top].contains(&range) {
                     self.claims[top].push(range);
                     *self.proofs.entry((range, set)).or_default() += 1;
-                    cost += model.ranges[range];
+                    cost += model.proof(range, self.proved);
+                    self.proved += model.widths[range];
                     self.trail.push(Step::Claim(top));
                 }
             }
@@ -691,6 +720,7 @@ impl<'m> Solver<'m> {
                     for range in &self.claims[child] {
                         if self.claims[top].contains(range) {
                             *self.proofs.get_mut(&(*range, set)).expect("a proof") += 1;
+                            self.proved += self.model.widths[*range];
                         }
                     }
                 }
@@ -698,6 +728,7 @@ impl<'m> Solver<'m> {
                     let range = self.claims[top].pop().expect("a range");
                     let set = self.model.linkable[top];
                     *self.proofs.get_mut(&(range, set)).expect("a proof") -= 1;
+                    self.proved -= self.model.widths[range];
                 }
                 Step::Rank(group) => {
                     self.ranks.get_mut(&group).and_then(Vec::pop);
@@ -862,6 +893,11 @@ impl<'m> Solver<'m> {
                 for (range, set) in self.unproved(m) {
                     add(Shared::Range(range, set), 0);
                 }
+                // Any place that adds or links proofs changes the tail of
+                // the aggregate for all others.
+                if self.model.compact && self.pending(m).next().is_some() {
+                    add(Shared::Proofs, 0);
+                }
             }
         }
         for barrier in &self.excluded {
@@ -892,14 +928,37 @@ impl<'m> Solver<'m> {
             });
             statements.chain(ranges).sum::<Cost>()
         };
+        // The width of new proofs in units of one, shared the same way.
+        const ONE: Cost = 1 << 32;
+        let new = |m: usize| -> Cost {
+            let ranges = self.unproved(m).into_iter();
+            let widths = ranges.map(|(range, set)| {
+                let seats = uses[&Shared::Range(range, set)].seats;
+                ONE * self.model.widths[range] as Cost / seats
+            });
+            widths.sum()
+        };
+        let mut needed = 0;
         let mut parts = BTreeMap::<usize, Part>::new();
         let mut sorted = Vec::with_capacity(open.len());
         for (seat, options) in open {
+            if self.model.compact {
+                needed += options.iter().map(|p| new(p.0)).min().unwrap_or(0);
+            }
             let mut ranked: Vec<_> = options.into_iter().map(|p| (share(p.0), p)).collect();
             ranked.sort_by_key(|&(cost, _)| cost);
             let low = ranked[0].0;
             let options = ranked.into_iter().map(|(_, pick)| pick).collect();
             sorted.push((low, (seat, options)));
+        }
+        // Links never join two ranges of different linkable sets, so every
+        // range with a proof keeps one, and each new range adds one. The
+        // tail grows with their total width, so it pays at least this.
+        if let Some(proofs) = uses.get_mut(&Shared::Proofs) {
+            let kept = self.proofs.iter().filter(|(_, &n)| n > 0);
+            let kept: usize = kept.map(|(&(range, _), _)| self.model.widths[range]).sum();
+            let least = kept + (needed / ONE) as usize;
+            proofs.low = self.model.tail(least) - self.model.tail(self.proved);
         }
         for u in uses.values() {
             parts.entry(root(&mut parent, u.first)).or_default().low += u.low;
@@ -2103,6 +2162,7 @@ fn empty_frame(request: &QueryRequest, result: Answer) -> usize {
         result,
         signatures: Vec::new(),
         ranges: Vec::new(),
+        range_proof: None,
         challenge: curve::ZERO,
     };
     encoded_len(&empty) - MAX_CREDENTIALS - 3

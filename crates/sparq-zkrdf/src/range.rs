@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use subtle::{Choice, ConditionallySelectable};
 
-static G: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Point::generator()));
-static H: LazyLock<Fixed> = LazyLock::new(|| {
+pub(crate) static G: LazyLock<Fixed> = LazyLock::new(|| Fixed::new(Point::generator()));
+pub(crate) static H: LazyLock<Fixed> = LazyLock::new(|| {
     Fixed::new(curve::hash_to_curve(
         b"blinding",
         b"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_",
@@ -43,7 +43,7 @@ impl Kind {
     // Integer comparisons use twice the signed message. Adjacent even and odd
     // positions represent the same value with different RDF datatypes. This
     // preserves prior integer and date slots and keeps the subtype private.
-    fn ordinal(self, value: i64) -> u128 {
+    pub(crate) fn ordinal(self, value: i64) -> u128 {
         let n = u128::from(value.abs_diff(i64::MIN)) + 1;
         match self {
             Self::LegacyInteger => n,
@@ -51,6 +51,19 @@ impl Kind {
             Self::UnsignedInt => 2 * n + 1,
             Self::Date => (1 << 64) + n,
             Self::DateTime => (2 << 64) + n,
+        }
+    }
+
+    // The least and the greatest value of a signed literal of this kind, as
+    // `filters::number` reads it. A date has four digits for the year. A time
+    // has such a year in its own zone, at most 14 hours from UTC, and a block
+    // of 4096 positions for each second.
+    pub(crate) fn values(self) -> [i64; 2] {
+        match self {
+            Self::LegacyInteger | Self::Integer => [i64::MIN, i64::MAX],
+            Self::UnsignedInt => [0, u32::MAX as i64],
+            Self::Date => [-719_162, 2_932_896],
+            Self::DateTime => [-62_135_647_200 * 4096, 253_402_351_199 * 4096 + 4095],
         }
     }
 
@@ -65,7 +78,7 @@ impl Kind {
 
     // Apply the same public factor to the BBS nonce and response so that
     // the opening remains bound to the signed message.
-    fn scale(self, x: Scalar) -> Scalar {
+    pub(crate) fn scale(self, x: Scalar) -> Scalar {
         if self.family() == Self::Integer {
             x + x
         } else {
@@ -90,6 +103,22 @@ impl Bounds {
             lower
         };
         [lower.ordinal(self.lo), upper.ordinal(self.hi)]
+    }
+
+    /// The least ordinal of a signed literal in the bounds and the distance to
+    /// the greatest one, or nothing if no literal of the kind is in them. An
+    /// odd ordinal exists only for a value of the unsigned subtype.
+    pub(crate) fn interval(self) -> Option<[u128; 2]> {
+        let kind = self.kind.family();
+        let [least, greatest] = kind.values();
+        let (lo, hi) = (self.lo.max(least), self.hi.min(greatest));
+        let [zero, max] = Kind::UnsignedInt.values();
+        let last = if kind == Kind::Integer && (zero..=max).contains(&hi) {
+            Kind::UnsignedInt
+        } else {
+            kind
+        };
+        (lo <= hi).then(|| [kind.ordinal(lo), last.ordinal(hi) - kind.ordinal(lo)])
     }
 
     // Additional bytes inside the two empty arrays in the size sample.
