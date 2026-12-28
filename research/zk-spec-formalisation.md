@@ -56,6 +56,9 @@ A specification of this kind has five kinds of content, and each has a different
 - `formal/zk-sparql-lean/` (Lean 4.24, standard library only): Pérez–Arenas–Gutierrez bag
   semantics for a SPARQL fragment, proofs that each operator check relation of the circuit method
   holds exactly when its output is the algebra result, and that plans compose.
+- `formal/sparql-crdt-lean/` (Lean 4.24, standard library only): convergence, add-wins and
+  observed-remove for a model of the SPARQL-CRDT join, and refinement to its finite clock and
+  cloud form. The model awaits independent review.
 - `research/mechanized-proof-program.md`: the assurance vocabulary (proved, proved within bounds,
   exhaustively tested, differentially tested, conformance-pinned), Kani harnesses for functional
   properties.

@@ -530,9 +530,10 @@ impl Num {
     /// - the order REFINES the promoted (`f64`) comparison: `f64` rounding is monotonic,
     ///   so every strict promoted verdict is preserved — only promoted TIES are refined.
     ///
-    /// Honest boundary: two `Dec`s whose scale alignment overflows `i128` fall back to
-    /// the `f64` image (as `Dec::cmp` documents); values whose lexicals exceed the
-    /// `i128` tower never reach this type (`as_numeric` classifies them out).
+    /// Two `Dec`s whose scale alignment overflows `i128` compare by their `f64` images and,
+    /// on a tie, by their exact lexicals: leaving the tie would put a double strictly
+    /// between two "equal" decimals. Values whose lexicals exceed the `i128` tower never
+    /// reach this type (`as_numeric` classifies them out).
     pub fn cmp_total(self, o: Num) -> Ordering {
         let (fa, fb) = (self.f64(), o.f64());
         match (fa.is_nan(), fb.is_nan()) {
@@ -542,9 +543,10 @@ impl Num {
             (false, false) => {}
         }
         match (self.to_dec(), o.to_dec()) {
-            (Some(a), Some(b)) => a
-                .cmp(b)
-                .unwrap_or_else(|| fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)),
+            (Some(a), Some(b)) => a.cmp(b).unwrap_or_else(|| match fa.partial_cmp(&fb) {
+                Some(o) if o != Ordering::Equal => o,
+                _ => cmp_plain_decimal(&a.lexical(), &b.lexical()).unwrap_or(Ordering::Equal),
+            }),
             (Some(a), None) => cmp_dec_f64(a, fb),
             (None, Some(b)) => cmp_dec_f64(b, fa).reverse(),
             // Both inexact: the value IS the f64 (an `f32` widens exactly); both are
@@ -2076,6 +2078,25 @@ mod tests {
         // Both-inexact: the value IS the f64; a float widens exactly.
         assert_eq!(Num::Float(0.5).cmp_total(Num::Double(0.5)), Equal);
         assert_eq!(Num::Double(-0.0).cmp_total(Num::Double(0.0)), Equal);
+    }
+
+    /// Two decimals that share an `f64` image but cannot be scale-aligned in `i128` still
+    /// order exactly. A tie here would be cyclic: the double lies strictly between them.
+    #[test]
+    fn cmp_total_orders_decimals_whose_alignment_overflows() {
+        use Ordering::*;
+        let low = Dec { mant: i128::MAX, scale: 2 };
+        let mid = 1_701_411_834_604_692_352_734_621_658_681_180_160_i128;
+        let high = Dec { mant: mid + 1, scale: 0 };
+        assert_eq!(low.cmp(high), None, "alignment overflows");
+        assert_eq!(low.f64(), high.f64(), "one f64 image");
+        let (low, high, mid) = (Num::Dec(low), Num::Dec(high), Num::Double(mid as f64));
+        for (a, b) in [(low, mid), (mid, high), (low, high)] {
+            assert_eq!(a.cmp_total(b), Less);
+            assert_eq!(b.cmp_total(a), Greater);
+        }
+        // Unequal images decide without the lexicals.
+        assert_eq!(high.cmp_total(Num::Dec(Dec { mant: i128::MIN, scale: 2 })), Greater);
     }
 
     /// Direct pin of `cmp_plain_decimal`: arbitrary-length string-exact decimals,
