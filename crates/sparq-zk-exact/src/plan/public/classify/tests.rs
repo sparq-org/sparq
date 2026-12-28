@@ -717,3 +717,31 @@ fn table_and_arithmetic_guards_precede_preparation() {
         refuse_live(text);
     }
 }
+
+#[test]
+fn nested_cuts_are_limited() {
+    let nest = |n: usize, wrap: fn(String) -> String| {
+        (0..n).fold("SELECT ?x { ?s <urn:p> ?x }".to_owned(), |q, _| wrap(q))
+    };
+    let too_deep = |q: &str| {
+        let query = parse(q).unwrap().0;
+        let Query::Select { pattern, .. } = &query else {
+            unreachable!()
+        };
+        reads::access(pattern).too_deep
+    };
+    let page: fn(String) -> String =
+        |q| format!("SELECT ?x {{ {{ {q} }} UNION {{ ?s <urn:q> ?x }} }} ORDER BY ?x LIMIT 1");
+    let least: fn(String) -> String =
+        |q| format!("SELECT (MIN(?y) AS ?x) {{ {{ SELECT (?x AS ?y) {{ {q} }} }} }}");
+    for wrap in [page, least] {
+        for n in [0, 1, CUTS] {
+            assert!(!too_deep(&nest(n, wrap)), "{n}");
+        }
+        let above = nest(CUTS + 1, wrap);
+        assert!(too_deep(&above));
+        refuse_live(&above);
+    }
+    let same: fn(String) -> String = |q| format!("SELECT ?x {{ {{ {q} }} FILTER(?x != 1) }}");
+    assert!(!too_deep(&nest(CUTS + 1, same)));
+}

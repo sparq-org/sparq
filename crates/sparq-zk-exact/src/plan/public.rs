@@ -5,7 +5,7 @@
 use super::*;
 
 mod budget;
-mod classify;
+pub(super) mod classify;
 pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
 mod pattern;
