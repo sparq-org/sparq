@@ -355,3 +355,26 @@ fn signature_rows_and_free_witnesses() {
     println!("signature rows {}", cs.num_constraints() - before);
     each_witness_is_bound(&cs, 0);
 }
+
+// Building a table uses the shared pool. If the builder held a lock while
+// every thread of the pool waited for it, neither could go on.
+#[test]
+fn tables_build_while_the_whole_pool_asks_for_them() {
+    use rayon::prelude::*;
+    let base = |i: u32| EdwardsProjective::generator() * Scalar::from(1000 + i);
+    std::thread::scope(|s| {
+        for k in 0..2 {
+            s.spawn(move || {
+                for i in 0..64 {
+                    assert_eq!(cached(base(2 * i + k), 8).xy.len(), 8);
+                }
+            });
+        }
+        s.spawn(|| {
+            (0..4096u32).into_par_iter().with_max_len(1).for_each(|i| {
+                let base = base(i % 128);
+                assert!(Arc::ptr_eq(&cached(base, 8), &cached(base, 8)));
+            })
+        });
+    });
+}

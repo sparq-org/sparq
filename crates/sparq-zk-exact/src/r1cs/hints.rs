@@ -129,7 +129,7 @@ pub(super) type Inverses = std::vec::IntoIter<Fr>;
 // Each entry is a quotient n / d. Invert all of the d together.
 fn invert(quotients: Vec<(Fr, Fr)>) -> Inverses {
     let (n, mut d): (Vec<_>, Vec<_>) = quotients.into_iter().unzip();
-    ark_ff::batch_inversion(&mut d);
+    ark_ff::serial_batch_inversion_and_mul(&mut d, &Fr::ONE);
     for (d, n) in d.iter_mut().zip(n) {
         *d *= n;
     }

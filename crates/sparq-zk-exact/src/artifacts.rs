@@ -26,7 +26,7 @@ use ark_serialize::CanonicalDeserialize;
 use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
@@ -272,12 +272,21 @@ fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
 }
 
 // Only locally compiled matrices and the local reduction determine this template.
-static BASE_TEMPLATE: LazyLock<crate::Result<Arc<Template>>> =
-    LazyLock::new(|| synthesize(Shape::BASE).map(|cs| Arc::new(template(cs))));
+static BASE_TEMPLATE: OnceLock<Arc<Template>> = OnceLock::new();
+
+// Synthesis can wait for the thread pool, whose threads may want the same
+// template. Compile it before entering the cell, and keep the first.
+fn base_template() -> crate::Result<Arc<Template>> {
+    if let Some(t) = BASE_TEMPLATE.get() {
+        return Ok(t.clone());
+    }
+    let t = Arc::new(template(synthesize(Shape::BASE)?));
+    Ok(BASE_TEMPLATE.get_or_init(|| t).clone())
+}
 
 #[cfg(test)]
-pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
-    LazyLock::new(|| BASE_TEMPLATE.clone().expect("fixed test template"));
+pub(crate) static TEMPLATE: std::sync::LazyLock<Arc<Template>> =
+    std::sync::LazyLock::new(|| base_template().expect("fixed test template"));
 
 #[cfg(test)]
 thread_local! {
@@ -305,7 +314,7 @@ fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Resu
     // BASE is one fixed process-wide matrix, independent of peer input.
     // For any other shape reuse the checked synthesis for extraction.
     let local = if *shape == Shape::BASE {
-        BASE_TEMPLATE.clone()?
+        base_template()?
     } else {
         let cs = synthesize(shape.clone())?;
         Arc::new(match key {

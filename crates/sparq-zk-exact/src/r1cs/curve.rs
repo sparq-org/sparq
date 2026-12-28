@@ -204,11 +204,14 @@ static TABLES: LazyLock<Mutex<HashMap<Key, Arc<Table>>>> = LazyLock::new(Default
 fn cached(base: EdwardsProjective, windows: usize) -> Arc<Table> {
     let b = base.into_affine();
     let key = (b.x, b.y, windows);
-    let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    tables
-        .entry(key)
-        .or_insert_with(|| Arc::new(table(base, windows)))
-        .clone()
+    let tables = || TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = tables().get(&key) {
+        return t.clone();
+    }
+    // Normalizing the points waits for the thread pool, whose threads may
+    // want this lock. Never hold it here. The first finished table stays.
+    let built = Arc::new(table(base, windows));
+    tables().entry(key).or_insert(built).clone()
 }
 
 /// [k]base for a public prime-order base and little-endian bits of any
