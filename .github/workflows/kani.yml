@@ -23,9 +23,9 @@
 #   • open_validated_v2_tail_never_panics: same, with the magic + version-2 tag fixed so the
 #                                          budget targets the checked size-arithmetic and the
 #                                          index-validation loop.
-#   • provenance_from_bytes_never_panics (src/spqv_provenance.rs): the version-3 provenance
-#                                          block parser, which the two proofs above replace with
-#                                          an arbitrary verdict.
+#   • provenance_from_bytes_never_panics (src/spqv_provenance.rs) and
+#     fingerprint_from_bytes_opt_never_panics (src/fingerprint.rs): the two header-block parsers
+#                                          that the proofs above replace with an arbitrary verdict.
 # `open_from_bytes` is the in-memory twin of the mmap'd `open`; both call the private
 # `open_validated`, so proving the in-memory path proves the B5 validator without Kani having
 # to model `mmap` / file I/O / FFI (which it cannot).
@@ -204,6 +204,7 @@ jobs:
               open_from_bytes_never_panics
               open_validated_v2_tail_never_panics
               provenance_from_bytes_never_panics
+              fingerprint_from_bytes_opt_never_panics
           # sq-63ups: the former single sparq-core entry is SPLIT so the five
           # fast id-partition/domain harnesses (all pass in seconds) report an honest
           # GREEN job instead of being dragged red every night by the two mmap-validator

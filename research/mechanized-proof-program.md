@@ -281,7 +281,7 @@ adversarial. Two complementary shapes, use whichever the suite needs (usually bo
 practically under Kani even on a fully CONCRETE buffer: CBMC unrolls the error-arm `format!`
 machinery and the UTF-8 check at the global unwind bound, and the lane ran out of time or memory
 before it reached the validator. The harnesses now stub those callees with every result the
-validator can observe, prove the provenance parser separately, and need an unwind bound only as
+validator can observe, prove the provenance and fingerprint parsers separately, and need an unwind bound only as
 large as the index loop. The accept-path pin stays split so that it runs through the real callees:
 a compile-time `const` binding ties the *domain* claim to the Kani build (red at kani-build time if
 the domain is re-scoped below the interesting input), and a plain `#[test]` pins the concrete
@@ -358,8 +358,8 @@ citable only when the bead's PR merges; everything unmarked is true today.
   dict harnesses recently (the single job runs `sparq-vectors` first and stalls there — §5.1;
   lane repair is `sq-otpxg`); DIFFERENTIALLY/UNIT TESTED: full-term round-trips (today).
   TCB: Kani/CBMC.
-- **Vector store (`sparq-vectors`)** — PROVED (bounded): `.spqv` open and its provenance block
-  parser never panic on hostile bytes; UNIT/EXHAUSTIVE tests incl. the
+- **Vector store (`sparq-vectors`)** — PROVED (bounded): `.spqv` open and its provenance and
+  fingerprint parsers never panic on hostile bytes; UNIT/EXHAUSTIVE tests incl. the
   `domain_bounded_buffer_contains_an_accepted_store` accept-path pin + the corrupt-store
   rejection suite. TCB: Kani/CBMC + buffer-size bounds + the stubs in §5.1.
 - **Query evaluation at large (joins, optimizer, modifiers)** — DIFFERENTIALLY TESTED (DP vs

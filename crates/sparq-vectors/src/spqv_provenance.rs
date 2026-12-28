@@ -480,13 +480,14 @@ impl Reader<'_> {
 /// The `.spqv` validator proofs in `store.rs` replace [`EmbeddingProvenance::from_bytes`] with an
 /// arbitrary result, so the parser's own totality is proved here.
 #[cfg(kani)]
-mod kani_proofs {
+pub(crate) mod kani_proofs {
     extern crate alloc;
     use super::*;
 
     /// The largest provenance block that fits the `.spqv` proofs' 88-byte buffer. The fixed part
-    /// of a block is 24 bytes, so accepted blocks with non-empty fields are in the domain.
-    const MAX_LEN: usize = 28;
+    /// of a block is 24 bytes, so accepted blocks with non-empty fields are in the domain. The stub in
+    /// `store.rs` asserts this bound.
+    pub(crate) const MAX_LEN: usize = 28;
 
     /// Either verdict of the standard library's UTF-8 check, whose own totality is not at issue;
     /// the parser never inspects the checked text, so accepted text can be empty. `from_utf8_mut`

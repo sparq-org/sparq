@@ -50,10 +50,12 @@ harnesses = [
   "open_from_bytes_never_panics",
   "open_validated_v2_tail_never_panics",
   "provenance_from_bytes_never_panics",
+  "fingerprint_from_bytes_opt_never_panics",
 ]
 proves = [
   "crates/sparq-vectors/src/store.rs",
   "crates/sparq-vectors/src/spqv_provenance.rs",
+  "crates/sparq-vectors/src/fingerprint.rs",
 ]
 nightly = true
 pr_gate = true

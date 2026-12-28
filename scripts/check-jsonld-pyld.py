@@ -11,7 +11,8 @@ expands the same document and the two expansions must be equal.
     pip install --require-hashes -r .github/requirements/jsonld-pyld.txt
     scripts/check-jsonld-pyld.py "$out"
 
-Exit 0: every document agrees. Exit 1: a disagreement, or a lane with no documents.
+Exit 0: every document agrees. Exit 1: a disagreement, a document that sparq cannot expand,
+or a lane with no documents.
 """
 
 import json
@@ -66,6 +67,8 @@ def text(node):
 
 def disagreement(row):
     """None when both processors read the document alike, else the reason."""
+    if not isinstance(row["expanded"], list):
+        return f"sparq cannot expand its own output: {json.dumps(row['expanded'])}"
     try:
         theirs = jsonld.expand(
             row["output"],

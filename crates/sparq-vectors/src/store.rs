@@ -1675,9 +1675,9 @@ impl StreamingWriter {
 // runner's memory before the validator itself is reached. Each stub returns every result shape
 // the validator can observe, and none of them hides a slice or an arithmetic step made here:
 //   * `format!` returns an empty message (error text formatting is outside the claim);
-//   * `EmbeddingProvenance::from_bytes` returns any verdict (its own proof is in
-//     `spqv_provenance.rs`);
-//   * `Fingerprint::from_bytes_opt` returns any verdict and asserts its length precondition.
+//   * `EmbeddingProvenance::from_bytes` and `Fingerprint::from_bytes_opt` return any verdict.
+//     Their own proofs are in `spqv_provenance.rs` and `fingerprint.rs`, and the stubs assert
+//     that the length passed is one those proofs cover.
 // The bound left over is the index loop; Kani checks every unwinding bound, so one that is too
 // small fails the proof instead of shrinking the domain.
 #[cfg(kani)]
@@ -1697,12 +1697,13 @@ pub(crate) mod kani_proofs {
     }
 
     fn any_fingerprint(bytes: &[u8]) -> Option<Fingerprint> {
-        assert!(bytes.len() >= FINGERPRINT_LEN);
+        assert!(bytes.len() == FINGERPRINT_LEN);
         let fingerprint = Fingerprint { dict_len: 0, triple_count: 0, content_hash: 0 };
         kani::any::<bool>().then_some(fingerprint)
     }
 
-    fn any_provenance(_: &[u8]) -> Result<EmbeddingProvenance, String> {
+    fn any_provenance(bytes: &[u8]) -> Result<EmbeddingProvenance, String> {
+        assert!(bytes.len() <= crate::spqv_provenance::kani_proofs::MAX_LEN);
         if kani::any() {
             return Err(String::new());
         }
