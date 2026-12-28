@@ -4,7 +4,7 @@
 #   the authorization server key, serves alice's and bob's identity documents and webhook inboxes,
 #   and alice owns the storage. A ratchet: the run fails when any module passes fewer tests than
 #   crates/sparq-lws-core/conformance/lws/floor.json records.
-# - lws-net: the LWS.net harness (langsamu/LWS.net) with the elf-pavlik/lws-test-suite YAML-LD
+# - lws-net: the LWS.net harness (lws-contrib/LWS.net) with the elf-pavlik/lws-test-suite YAML-LD
 #   definition, as lws-contrib/dagger-workspace runs it, against sparq in LWS open mode.
 #
 # Both harnesses are pinned to a commit; bump the pins deliberately and re-baseline floor.json.
@@ -39,6 +39,11 @@ permissions:
 
 env:
   TOUCHSTONE_REF: 20b5d58607355aae2a59b64a21d1c85a1d510d60
+  # LWS.net moved from langsamu/LWS.net, which no longer exists, to lws-contrib/LWS.net. The new
+  # repository still serves both commits pinned here, but its rewritten history no longer reaches
+  # them. If it stops serving them, these commits on its main have the same git tree, so the same
+  # files: 65a7c14 = f76e2db7ba969bb4d942c56951937474aa197896,
+  # e0cdc97 = b76b01367fd718d82b9a42f965a6bdefc35d9ba7.
   LWS_NET_REF: 65a7c1420a76c1bbf3df60a28f7d103d5e7f06f9
   # The head of lws-test-suite's yaml branch, the YAML-LD form (lws10/tests.yaml) the lws-net
   # step converts. The main branch has no tests.yaml; LWS.net's builtin set already ports its
@@ -192,13 +197,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          repository: langsamu/LWS.net
+          repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_REF }}
           path: LWS.net
           persist-credentials: false
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          repository: langsamu/LWS.net
+          repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_YAML_REF }}
           path: LWS.net-yaml
           persist-credentials: false

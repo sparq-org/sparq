@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. The `ci-fast` job requires success from each of these jobs through `needs`. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. A parallel job runs the full native zkRDF tests and exchanges ASK proofs with the published verifier. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. The `ci-fast` job requires success from each of these jobs through `needs`. |
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging). `ci-fast` also runs on `merge_group`, so it works with or without the
@@ -39,6 +39,11 @@ not on pull requests:
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | nightly + `workflow_dispatch` |
 | `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` (container-scan also nightly) |
+
+When a scheduled run fails on `main`, `nightly-alerts.yml` opens or updates one
+`[nightly]` issue for that workflow. The description lists the jobs that failed and have
+not passed since; comments report newly failing jobs and each fuzz finding. Close the
+issue by hand.
 
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run

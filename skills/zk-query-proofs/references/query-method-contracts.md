@@ -443,7 +443,8 @@ and refuses a nonzero digest.
 SELECT answers follow the canonical row order. ORDER BY keys compare by value within
 the groups numeric, string, boolean, dateTime, date and language string. Ties and
 unordered results use canonical term order. `encode_for_plan` refuses another order.
-Blank nodes are labelled `b0`, `b1` and so on.
+Blank nodes are labelled `b0`, `b1` and so on, in the circuit's own table order.
+The numbering need not follow the order of the presented rows.
 
 The ABI also carries `revealed_count: u32` and the blocks `revealed_messages`,
 `revealed_keys`, `revealed_methods` and `revealed_issuers`, each `[Field; C]`, after the
