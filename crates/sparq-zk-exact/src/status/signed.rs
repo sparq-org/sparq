@@ -27,7 +27,7 @@ pub struct SignedSnapshot {
     expires: u64,
     roots: Vec<Fr>,
     digest: Fr,
-    signature: String,
+    pub(crate) signature: String,
 }
 
 impl Snapshot {
@@ -212,9 +212,12 @@ impl SignedSnapshot {
     }
 
     /// Whether two summaries describe one list at one instant differently.
-    /// An honest issuer signs only one, so a holder should refuse both.
+    /// An honest issuer signs one description only, so a holder should refuse
+    /// both. Summaries for different instants are not compared.
     pub fn conflicts(&self, other: &Self) -> bool {
-        self.issuer == other.issuer && self.list() == other.list() && self != other
+        self.issuer == other.issuer
+            && self.list() == other.list()
+            && (self.digest, self.len, self.expires) != (other.digest, other.len, other.expires)
     }
 
     /// Match an expanded local snapshot, including its exact length.

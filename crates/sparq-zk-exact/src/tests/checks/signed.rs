@@ -168,7 +168,10 @@ fn signed_authority_freshness_and_policy() {
     assert_eq!(short.clear(), u64::from(MIN));
     let (_, twin) = list(1, URL, Revocation, MIN, &[1, 2]);
     assert!(cert.conflicts(&twin) && twin.conflicts(&cert));
-    for same in [&cert, &other, &suspend, &second] {
+    // The same terms signed again with another nonce.
+    let mut resigned = cert.clone();
+    resigned.signature.push('0');
+    for same in [&cert, &resigned, &other, &suspend, &second] {
         assert!(!cert.conflicts(same));
     }
     let future = tree
@@ -183,6 +186,30 @@ fn signed_authority_freshness_and_policy() {
     for invalid in [&future, &expired, &old] {
         assert_eq!(fields(&signed(1, &[(0, invalid)])), Err(Error::Window));
     }
+}
+
+// Issuers and wallets of different builds must agree on both encodings.
+#[test]
+fn signed_encodings_are_fixed() {
+    let (_, cert) = list(1, URL, Revocation, MIN, &[1]);
+    let text: Value = serde_json::from_slice(&cert.encode()).unwrap();
+    assert_eq!(text["signature"], "13fed3056b14a4b4fb120240b815ef1c08d619d2e12564db98f393c7c0e41a9624a2abc0f25f3f4478a06fc736bfa38c0683c3698c6de07661b371d60b03e300");
+    let r = signed(1, &[(0, &cert)]);
+    let plan = r.admit(r.verification_key).unwrap();
+    let s = crate::statement::Statement::new(
+        &r,
+        &plan,
+        true,
+        crate::relation::Slot::blank().issuer,
+        Default::default(),
+    );
+    assert_eq!(
+        s.context.map(|w| w.to_string()),
+        [
+            "202892778860380448079177974673754278651",
+            "1559948636802359460163163308373550158"
+        ]
+    );
 }
 
 #[test]

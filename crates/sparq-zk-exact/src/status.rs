@@ -126,7 +126,9 @@ impl Snapshot {
     pub fn digest(&self) -> Digest {
         self.digest
     }
-    /// The number of clear entries. A presentation hides its holder among these.
+    /// The number of clear entries. A presentation hides its holder among the
+    /// issued ones. The list does not show which entries were issued, so this
+    /// is an upper bound.
     pub fn clear(&self) -> u64 {
         let set = self.levels[0].iter().map(|leaf| {
             let words = leaf.into_bigint().0;

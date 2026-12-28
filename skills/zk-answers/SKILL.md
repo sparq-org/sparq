@@ -414,7 +414,7 @@ Supply revocation for every issuer and both summaries for issuers signing both p
 Keep `checks.status` and `input_commitment` absent. Use hidden keys.
 Show all named lists to the holder. Everyone learns that each selected credential belongs to a named list with a clear entry at its signed instant.
 The proof keeps the index and the choice among lists and issuers private. Naming a single list can identify it.
-The holder hides only among clear entries. Check `snapshot.clear()` and refuse summaries that `conflicts`.
+The holder hides only among issued clear entries. `snapshot.clear()` is an upper bound. Refuse summaries that `conflicts`.
 Supply whole lists to all holders alike through `Inputs.snapshots`, without per-index retrieval.
 Later revocation counts from the next summary. Reuse the same revocation-only setup across list layouts for a fixed query shape. Adding suspension selects a separate setup.
 
