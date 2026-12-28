@@ -24,55 +24,55 @@ impl JoinKey {
         JoinKey(words(&hash.finalize()))
     }
 
-    /// The four equations of this key, before adding its amount.
+    /// The two equations of this key, before adding its amount.
     /// The run identifier must be drawn after all keys have been fixed.
     ///
     /// # Panics
     ///
-    /// Panics if `bins` is less than four. Use the join's bin count from the plan.
-    pub fn store_rows(&self, run: &[u8; 32], join: usize, bins: usize) -> StoreKey {
-        assert!(bins >= CHOICES);
+    /// Panics for fewer than two buckets. Use `sizes.bins / sizes.bucket`.
+    pub fn store_rows(&self, run: &[u8; 32], join: usize, buckets: usize) -> StoreKey {
+        assert!(buckets >= CHOICES);
         let mut hash = Sha512::new();
-        hash.update(b"sparq-mpc/three-party-run-key/2\0");
+        hash.update(b"sparq-mpc/three-party-run-key/3\0");
         hash.update(run);
         for word in [join as u64].iter().chain(&self.0) {
             hash.update(word.to_le_bytes());
         }
-        let h0 = hash.clone().chain_update([0]).finalize();
-        let h1 = hash.chain_update([1]).finalize();
+        let h = hash.finalize();
+        let [a, b, _, _] = words(&h);
         StoreKey {
-            bins: candidates(&words(&h0), bins),
+            buckets: candidates(&[a, b], buckets),
             rows: std::array::from_fn(|i| {
-                u128::from_le_bytes(h1[16 * i..][..16].try_into().expect("16 bytes"))
+                u128::from_le_bytes(h[16 + 16 * i..][..16].try_into().expect("16 bytes"))
             }),
             amount: 0,
         }
     }
 }
 
-/// Different places below `bins`, from uniform words.
-pub(crate) fn candidates(random: &[u64; CHOICES], bins: usize) -> [usize; CHOICES] {
-    let mut out = [0; CHOICES];
-    for (i, &word) in random.iter().enumerate() {
-        let mut place = ((u128::from(word) * (bins - i) as u128) >> 64) as usize;
-        // Step over the places that are taken, from the lowest on.
-        let mut taken = out;
-        taken[..i].sort_unstable();
-        for &t in &taken[..i] {
-            place += usize::from(place >= t);
-        }
-        out[i] = place;
-    }
-    out
+/// Draw two different buckets from the list of remaining places.
+pub(crate) fn candidates(random: &[u64; CHOICES], buckets: usize) -> [usize; CHOICES] {
+    let pick = |word: u64, n: usize| ((u128::from(word) * n as u128) >> 64) as usize;
+    let first = pick(random[0], buckets);
+    let second = pick(random[1], buckets - 1);
+    [first, second + usize::from(second >= first)]
 }
 
-/// Gives each key one of its candidates and no bin to two keys. Finds a way whenever there is one.
-pub(crate) fn place_keys(candidates: &[[usize; CHOICES]], bins: usize) -> Option<Vec<usize>> {
+/// Give each key a different bin in one of its two buckets. Breadth-first
+/// search finds an augmenting path whenever a placement exists.
+pub(crate) fn place_keys(
+    candidates: &[[usize; CHOICES]],
+    bins: usize,
+    bucket: usize,
+) -> Option<Vec<usize>> {
+    if bins > u32::MAX as usize || candidates.len() > bins {
+        return None;
+    }
     const FREE: u32 = u32::MAX;
     let mut owner = vec![FREE; bins];
-    // For the search from key `k`: which key reached a bin, valid if `seen` is `k`.
-    let mut reached_by = vec![0u32; bins];
-    let mut seen = vec![FREE; bins];
+    // For the search from key `k`: which key reached a bucket, valid if `seen` is `k`.
+    let mut reached_by = vec![0u32; bins / bucket];
+    let mut seen = vec![FREE; bins / bucket];
     let mut queue = vec![];
     let mut place = vec![usize::MAX; candidates.len()];
     for start in 0..candidates.len() {
@@ -82,20 +82,23 @@ pub(crate) fn place_keys(candidates: &[[usize; CHOICES]], bins: usize) -> Option
         let mut end = 'search: loop {
             let key = *queue.get(at)?;
             at += 1;
-            for &bin in &candidates[key as usize] {
-                if seen[bin] != start as u32 {
-                    seen[bin] = start as u32;
-                    reached_by[bin] = key;
-                    if owner[bin] == FREE {
-                        break 'search bin;
+            for &u in &candidates[key as usize] {
+                if seen[u] == start as u32 {
+                    continue;
+                }
+                seen[u] = start as u32;
+                reached_by[u] = key;
+                for (i, &other) in owner[u * bucket..][..bucket].iter().enumerate() {
+                    if other == FREE {
+                        break 'search u * bucket + i;
                     }
-                    queue.push(owner[bin]);
+                    queue.push(other);
                 }
             }
         };
         // Move each key on the path to the bin where the search went on from it.
         loop {
-            let key = reached_by[end];
+            let key = reached_by[end / bucket];
             let before = std::mem::replace(&mut place[key as usize], end);
             owner[end] = key;
             if before == usize::MAX {
@@ -174,6 +177,9 @@ pub struct Opening {
     pub salts: [[u64; 4]; 3],
     /// The words of each part: its columns and reorderings in their order.
     pub parts: [Vec<u64>; 3],
+    /// Private to the holder. For the fact table, the distinct keys in
+    /// increasing order and their bins, per join. Empty for register tables.
+    pub placement: Vec<Vec<(JoinKey, usize)>>,
 }
 
 /// Hashes one part of one table.
@@ -260,7 +266,13 @@ fn share(
     if holder >= plan.holders() {
         return refuse("the plan does not have this holder");
     }
-    let tables = prepare(plan, holder, rows)?;
+    let mut placement = vec![];
+    let tables = prepare(
+        plan,
+        holder,
+        rows,
+        openings.is_some().then_some(&mut placement),
+    )?;
     let seeds = [random_seed()?, random_seed()?, random_seed()?];
     let digest = plan.digest();
     let mut streams = seeds.map(|seed| Stream::new(seed, &digest));
@@ -286,6 +298,11 @@ fn share(
             table,
             salts,
             parts: Default::default(),
+            placement: if table == plan.query.joins.len() {
+                std::mem::take(&mut placement)
+            } else {
+                vec![]
+            },
         });
         for item in items {
             let xor = matches!(item, Item::Xor(_));
@@ -403,6 +420,7 @@ fn prepare(
     plan: &Plan,
     holder: usize,
     rows: &HolderRows,
+    placement: Option<&mut Vec<Vec<(JoinKey, usize)>>>,
 ) -> Result<Vec<(usize, Vec<Item>)>, MpcError> {
     plan.check_source(rows.source.as_ref())?;
     let query = plan.query();
@@ -443,7 +461,7 @@ fn prepare(
         },
         || {
             let f = plan.fact_holders.binary_search(&holder).ok()?;
-            Some(prepare_fact(plan, f, &rows.fact, &registers))
+            Some(prepare_fact(plan, f, &rows.fact, &registers, placement))
         },
     );
     let mut tables = stores?;
@@ -487,18 +505,18 @@ fn prepare_register(
     step: usize,
 ) -> Result<Vec<Item>, MpcError> {
     let spec = &plan.query.joins[join];
-    let bins = plan.sizes[join].bins;
+    let buckets = plan.sizes[join].buckets();
     let keys: Vec<_> = amounts
         .par_iter()
         .map(|&(k, amount)| {
-            let mut key = k.store_rows(&plan.run, join, bins);
+            let mut key = k.store_rows(&plan.run, join, buckets);
             key.amount = amount;
             key
         })
         .collect();
     let bits = spec.bits(holder);
     let stream = store_key(&plan.digest(), holder, join);
-    let Some((s, t)) = encode_store(bins, step, bits.is_some(), &keys, stream) else {
+    let Some((s, t)) = encode_store(buckets, step, bits.is_some(), &keys, stream) else {
         return refuse(
             "dependent rows in a register store, so the holder cannot take part in this run",
         );
@@ -515,6 +533,7 @@ fn prepare_fact(
     f: usize,
     rows: &[FactRow],
     registers: &[Vec<(JoinKey, u64)>],
+    mut placement: Option<&mut Vec<Vec<(JoinKey, usize)>>>,
 ) -> Result<Vec<Item>, MpcError> {
     let query = plan.query();
     for row in rows {
@@ -558,14 +577,17 @@ fn prepare_fact(
         let (keys, key_of_row) = number_keys(&rows, join);
         let hashed: Vec<StoreKey> = keys
             .par_iter()
-            .map(|key| key.store_rows(&plan.run, join, sizes.bins))
+            .map(|key| key.store_rows(&plan.run, join, sizes.buckets()))
             .collect();
-        let candidates: Vec<_> = hashed.iter().map(|key| key.bins).collect();
-        let Some(bins) = place_keys(&candidates, sizes.bins) else {
+        let candidates: Vec<_> = hashed.iter().map(|key| key.buckets).collect();
+        let Some(bins) = place_keys(&candidates, sizes.bins, sizes.bucket) else {
             return refuse(
                 "the keys do not fit in the bins, so the holder cannot take part in this run",
             );
         };
+        if let Some(all) = &mut placement {
+            all.push(keys.iter().copied().zip(bins.iter().copied()).collect());
+        }
         let holder = plan.fact_holders[f];
         let mut local: &[(JoinKey, u64)] = if plan.tests[join].local(holder) {
             &registers[join]
@@ -588,9 +610,9 @@ fn prepare_fact(
                 }
             }
             let i = key
-                .bins
+                .buckets
                 .iter()
-                .position(|&b| b == bin)
+                .position(|&u| u == bin / sizes.bucket)
                 .expect("placed in a candidate");
             words[2 * bin] = key.rows[i] as u64;
             words[2 * bin + 1] = (key.rows[i] >> 64) as u64;
@@ -779,9 +801,85 @@ fn spread_maps(
 mod tests {
     use super::*;
 
+    // Maximum matching by depth-first search over individual bins.
+    fn augment(
+        key: usize,
+        edges: &[[usize; 2]],
+        width: usize,
+        owner: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for b in 0..owner.len() {
+            if !seen[b] && edges[key].contains(&(b / width)) {
+                seen[b] = true;
+                if owner[b].is_none_or(|k| augment(k, edges, width, owner, seen)) {
+                    owner[b] = Some(key);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn placement_agrees_with_maximum_matching() {
+        let mut rng = Stream::for_test(82);
+        for width in [1, 4, 8] {
+            for m in 2..=8 {
+                let bins = m * width;
+                for n in 0..=bins + 1 {
+                    let edges: Vec<_> = rng
+                        .bits(2 * n)
+                        .chunks_exact(2)
+                        .map(|w| candidates(&[w[0], w[1]], m))
+                        .collect();
+                    let mut owner = vec![None; bins];
+                    let fits = (0..n)
+                        .all(|k| augment(k, &edges, width, &mut owner, &mut vec![false; bins]));
+                    let result = place_keys(&edges, bins, width);
+                    assert_eq!(result.is_some(), fits);
+                    if let Some(placed) = result {
+                        let mut free = vec![true; bins];
+                        for (edge, b) in edges.iter().zip(placed) {
+                            assert!(edge.contains(&(b / width)) && free[b]);
+                            free[b] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_buckets_and_long_paths() {
+        assert!(place_keys(&[], usize::MAX, 1).is_none());
+        for width in [1, 4, 8] {
+            let mut edges = vec![[1, 0]; 2 * width];
+            let bins = 3 * width;
+            let expected: Vec<_> = (width..2 * width).chain(0..width).collect();
+            assert_eq!(place_keys(&edges, bins, width).unwrap(), expected);
+            edges.push([0, 1]);
+            assert!(place_keys(&edges, bins, width).is_none());
+
+            // Only the last bucket has free bins. Each new key takes
+            // one bin of bucket 1 and moves a chain of owners right.
+            let m = 128;
+            let mut chain: Vec<_> = (0..m - 1)
+                .flat_map(|i| std::iter::repeat_n([i, i + 1], width))
+                .collect();
+            chain.extend(std::iter::repeat_n([0, 1], width));
+            let placed = place_keys(&chain, m * width, width).unwrap();
+            let expected: Vec<_> = (0..width)
+                .chain(2 * width..m * width)
+                .chain(width..2 * width)
+                .collect();
+            assert_eq!(placed, expected);
+        }
+    }
+
     #[test]
     fn merging_orders_keys_and_groups_and_keeps_local_amounts() {
-        use super::super::plan::{Join, Output, Query};
+        use super::super::plan::{Join, Layout, Output, Query};
 
         let key = |n| JoinKey([n; 4]);
         let register = |rows: &[(u64, u64)]| {
@@ -822,6 +920,7 @@ mod tests {
         for groups in [2, 1] {
             let plan = Plan::new(
                 Query {
+                    layout: Layout::Cheapest,
                     fact_rows: vec![8, 0],
                     joins: vec![
                         Join {
@@ -843,12 +942,12 @@ mod tests {
             for row in &mut rows.fact {
                 row.group %= groups;
             }
-            let tables = prepare(&plan, 0, &rows).unwrap();
+            let tables = prepare(&plan, 0, &rows, None).unwrap();
             rows.fact.reverse();
             for register in &mut rows.registers {
                 register.reverse();
             }
-            assert!(tables == prepare(&plan, 0, &rows).unwrap());
+            assert!(tables == prepare(&plan, 0, &rows, None).unwrap());
             let [(2, items)] = &tables[..] else {
                 panic!("expected only the fact table")
             };
@@ -864,8 +963,12 @@ mod tests {
                 assert_eq!(values, &[16, 7, 4, 38, 0, 0, 0, 0]);
             }
             // Key 2 occurs only in the register and key 3 only in the facts.
-            let candidates = [1, 3, 9].map(|k| key(k).store_rows(plan.run(), 0, own.len()).bins);
-            let bins = place_keys(&candidates, own.len()).unwrap();
+            let candidates = [1, 3, 9].map(|k| {
+                key(k)
+                    .store_rows(plan.run(), 0, plan.sizes[0].buckets())
+                    .buckets
+            });
+            let bins = place_keys(&candidates, own.len(), plan.sizes[0].bucket).unwrap();
             let mut expected = vec![0; own.len()];
             expected[bins[0]] = 5;
             expected[bins[2]] = 10;

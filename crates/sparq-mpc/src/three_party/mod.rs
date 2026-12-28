@@ -7,7 +7,10 @@
 //! groups they also open which groups have a row that counts. Each fact row belongs to one holder.
 //! Duplicate copies at different holders count separately.
 //!
-//! Each key has four candidate bins. The parties test all fact and register holder pairs
+//! Each key has two candidate buckets. Each bucket has four or eight bins
+//! sharing one store window. [`Layout`] controls the choice of columns or individual rows.
+//! A fact [`Opening`] includes its private placement of keys in bins.
+//! The parties test all fact and register holder pairs
 //! except a holder against itself when the join has several register holders. A sole
 //! register holder is always tested. [`Plan::tested`] lists these pairs.
 //! [`Plan::shares_register`] says which holders send binary stores.
@@ -82,8 +85,8 @@ pub use holder::{
 pub use net::{connect_holder, connect_party, Link, PartyLinks};
 pub use party::{Party, Traffic};
 pub use plan::{
-    digest_hex, placement_bound, store_bound, Join, Output, Plan, Query, Sizes, Weight,
-    FAILURE_BITS, MAX_COLUMN_GROUPS, MAX_TESTS,
+    digest_hex, placement_bound, store_bound, Join, Layout, Output, Plan, Query, Sizes, Weight,
+    FAILURE_BITS, MAX_TESTS,
 };
 pub use query::{run, Answer, Outcome, Phase};
 pub use store::{encode_store, store_key, StoreKey};

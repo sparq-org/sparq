@@ -71,6 +71,7 @@ impl Tables {
 
     fn query(&self, weights: &[Weight], groups: usize, output: Output) -> Query {
         Query {
+            layout: Layout::Cheapest,
             fact_rows: self.fact.iter().map(Vec::len).collect(),
             joins: self
                 .registers
@@ -123,9 +124,28 @@ fn random_tables(
     }
 }
 
+// Exercise both forced layouts wherever they apply.
+pub(super) fn layouts(joins: usize, groups: usize) -> impl Iterator<Item = Layout> {
+    let choices: &[Layout] = if joins == 1 && groups > 1 {
+        &[Layout::Columns, Layout::Rows]
+    } else {
+        &[Layout::Cheapest]
+    };
+    choices.iter().copied()
+}
+
 fn check(tables: &Tables, weights: &[Weight], groups: usize, run: u8) -> [Outcome; 3] {
-    let query = tables.query(weights, groups, Output::Total);
-    let expected = tables.totals(&query);
+    let mut query = tables.query(weights, groups, Output::Total);
+    let mut results = None;
+    for layout in layouts(weights.len(), groups) {
+        query.layout = layout;
+        results = Some(check_query(tables, &query, run));
+    }
+    results.unwrap()
+}
+
+fn check_query(tables: &Tables, query: &Query, run: u8) -> [Outcome; 3] {
+    let expected = tables.totals(query);
     let plan = Plan::new(query.clone(), [run; 32]).unwrap();
     let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
     assert!(outcomes.iter().all(|o| o.plan == plan.digest()));
@@ -166,7 +186,7 @@ fn sums_over_one_join_agree_with_the_clear_sum() {
         (&[3, 2, 0, 4, 1], &[2, 2, 2, 2, 2]),
     ] {
         for weight in [Weight::Once, PAIRS] {
-            for groups in [1, 4, MAX_COLUMN_GROUPS + 3] {
+            for groups in [1, 4, 35] {
                 let tables = random_tables(&mut stream, fact, &[register], 15, groups);
                 check(&tables, &[weight], groups, 7);
             }
@@ -233,8 +253,8 @@ fn the_register_can_be_much_larger_than_the_fact_table() {
 /// A plan with every kind of message, and rows for it.
 fn plan_with_everything() -> (Plan, Vec<HolderRows>) {
     let mut stream = Stream::for_test(6);
-    let groups = MAX_COLUMN_GROUPS + 1;
-    let tables = random_tables(&mut stream, &[9, 7], &[&[5, 4], &[0, 6]], 8, groups);
+    let groups = 33;
+    let tables = random_tables(&mut stream, &[9, 7], &[&[5, 4], &[3, 6]], 8, groups);
     let query = tables.query(&[Weight::Once, PAIRS], groups, Output::Total);
     (Plan::new(query, [9; 32]).unwrap(), tables.rows())
 }
@@ -306,8 +326,9 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
     assert!(good.iter().all(Result::is_ok));
     let messages = messages.into_inner();
     assert!(messages > 10);
+    let mut local_changed = [false; 3];
     for number in 0..messages {
-        for party in 0..3 {
+        for (party, changed_local) in local_changed.iter_mut().enumerate() {
             // The number of maps depends on the roles of the receiving party.
             let changed = std::sync::atomic::AtomicBool::new(false);
             let results = run_with_changes(&plan, &rows, &|link, n, message| {
@@ -318,6 +339,10 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
                 }
             });
             if changed.into_inner() {
+                // After the header, five XOR columns and the values.
+                if number == 7 {
+                    *changed_local = true;
+                }
                 assert!(
                     results.iter().any(Result::is_err),
                     "message {number} to party {party}"
@@ -325,6 +350,7 @@ fn a_change_in_what_a_holder_sends_stops_the_run() {
             }
         }
     }
+    assert_eq!(local_changed, [true; 3]);
 }
 
 #[test]
@@ -332,7 +358,7 @@ fn a_word_that_is_no_element_or_place_is_refused() {
     let (plan, rows) = plan_with_everything();
     let mut refused = std::collections::HashSet::new();
     // The first five columns are XOR words. Every bit pattern is valid.
-    for number in 6..8 {
+    for number in 6..9 {
         let results = run_with_changes(&plan, &rows, &|link, n, message| {
             if link == (4, 2) && n == number {
                 // Some columns are empty.
@@ -356,32 +382,41 @@ fn only_the_bits_of_the_answer_are_opened() {
     let mut stream = Stream::for_test(11);
     let tables = random_tables(&mut stream, &[9, 7], &[&[5, 4]], 8, 3);
     for output in [Output::Total, Output::Above(100)] {
-        let plan = Plan::new(tables.query(&[PAIRS], 3, output), [9; 32]).unwrap();
-        let last = std::sync::Mutex::new(std::collections::HashMap::new());
-        let results = run_with_changes(&plan, &tables.rows(), &|link, _, message| {
-            if link.0 < 3 {
-                last.lock().unwrap().insert(link, message.clone());
+        for layout in layouts(1, 3) {
+            let plan = Plan::new(
+                Query {
+                    layout,
+                    ..tables.query(&[PAIRS], 3, output)
+                },
+                [9; 32],
+            )
+            .unwrap();
+            let last = std::sync::Mutex::new(std::collections::HashMap::new());
+            let results = run_with_changes(&plan, &tables.rows(), &|link, _, message| {
+                if link.0 < 3 {
+                    last.lock().unwrap().insert(link, message.clone());
+                }
+            });
+            let last = last.into_inner().unwrap();
+            assert_eq!(last.len(), 6);
+            for p in 0..3 {
+                let sent = &last[&(p, (p + 1) % 3)];
+                assert_eq!(sent, &last[&(p, (p + 2) % 3)]);
+                // One row per range. No dealer share.
+                assert_eq!(sent.len(), 2);
+                assert!(sent.iter().all(|&w| w <= 1));
             }
-        });
-        let last = last.into_inner().unwrap();
-        assert_eq!(last.len(), 6);
-        for p in 0..3 {
-            let sent = &last[&(p, (p + 1) % 3)];
-            assert_eq!(sent, &last[&(p, (p + 2) % 3)]);
-            // One row per range. No dealer share.
-            assert_eq!(sent.len(), 2);
-            assert!(sent.iter().all(|&w| w <= 1));
+            let totals = tables.totals(plan.query());
+            for (o, total) in totals.into_iter().enumerate() {
+                let bit = last[&((o + 1) % 3, o)][0] ^ last[&((o + 2) % 3, o)][1];
+                let expected = match output {
+                    Output::Total => total.is_none(),
+                    Output::Above(limit) => total.unwrap_or(0) > limit,
+                };
+                assert_eq!(bit, u64::from(expected));
+            }
+            assert!(results.iter().all(Result::is_ok));
         }
-        let totals = tables.totals(plan.query());
-        for (o, total) in totals.into_iter().enumerate() {
-            let bit = last[&((o + 1) % 3, o)][0] ^ last[&((o + 2) % 3, o)][1];
-            let expected = match output {
-                Output::Total => total.is_none(),
-                Output::Above(limit) => total.unwrap_or(0) > limit,
-            };
-            assert_eq!(bit, u64::from(expected));
-        }
-        assert!(results.iter().all(Result::is_ok));
     }
 }
 
@@ -393,6 +428,34 @@ fn openings_give_the_commitments_and_the_tables() {
         let (commitments, openings) =
             share_rows_with_openings(&plan, holder, rows, &mut [a, b, c]).unwrap();
         assert_eq!(commitments.len(), openings.len());
+        let fact = openings.last().unwrap();
+        assert_eq!(fact.table, 2);
+        // Local pair counts follow the rows of both joins and both value columns.
+        let offset = 2 * (plan.sizes[0].bins + plan.sizes[1].bins + plan.wide_rows());
+        let mut amounts = vec![0; plan.sizes[1].bins];
+        for &(key, bin) in &fact.placement[1] {
+            amounts[bin] = rows.registers[1]
+                .iter()
+                .filter(|r| r.key == key)
+                .map(|r| r.amount)
+                .sum();
+        }
+        for (i, &amount) in amounts.iter().enumerate() {
+            assert_eq!(
+                fact.parts
+                    .iter()
+                    .fold(0, |v, p| math::add(v, p[offset + i])),
+                amount
+            );
+        }
+        for (part, words) in fact.parts.iter().enumerate() {
+            let mut changed = words.clone();
+            changed[offset] ^= 1;
+            let mut commit =
+                holder::Commit::new(&plan.digest(), holder, 2, part, &fact.salts[part]);
+            commit.words(&changed);
+            assert_ne!(commit.finish(), commitments.last().unwrap()[part]);
+        }
         for (commitment, opening) in commitments.iter().zip(&openings) {
             for (part, salt) in opening.salts.iter().enumerate() {
                 let mut commit =
@@ -407,10 +470,10 @@ fn openings_give_the_commitments_and_the_tables() {
 #[test]
 fn a_commitment_that_one_party_cannot_check_is_compared() {
     let (plan, rows) = plan_with_everything();
-    // Holder 0 has no part of the second register: a register and the fact table, 12 words each.
-    for word in 0..24 {
+    // Holder 0 sends commitments to two registers and the fact table.
+    for word in 0..36 {
         let results = run_with_changes(&plan, &rows, &|link, _, message| {
-            if link == (3, 0) && message.len() == 24 {
+            if link == (3, 0) && message.len() == 36 {
                 message[word] ^= 1;
             }
         });
@@ -484,35 +547,40 @@ fn what_a_party_receives_looks_random() {
         fact: rows,
         registers: vec![vec![vec![(1, 1); 300]; 3]],
     };
-    for (groups, weight) in [
-        (1, PAIRS),
-        (MAX_COLUMN_GROUPS + 1, PAIRS),
-        (1, Weight::Once),
-    ] {
-        let plan = Plan::new(tables.query(&[weight], groups, Output::Above(5)), [8; 32]).unwrap();
-        let long = std::sync::atomic::AtomicUsize::new(0);
-        let results = run_with_changes(&plan, &tables.rows(), &|link, number, message| {
-            // The places of a reordering are below 2^32, and two of them share a word.
-            if message.len() < 200 || (link.0 >= 3 && groups > 1) {
-                return;
-            }
-            long.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let ones: u32 = message.iter().map(|w| (w & math::P).count_ones()).sum();
-            let share = f64::from(ones) / (61.0 * message.len() as f64);
-            assert!(
-                (0.47..0.53).contains(&share),
-                "{link:?} {number}: {share} of the bits are 1"
-            );
-        });
-        assert!(results.iter().all(Result::is_ok));
-        assert!(long.into_inner() > 20);
+    for (groups, weight) in [(1, PAIRS), (33, PAIRS), (1, Weight::Once)] {
+        for layout in layouts(1, groups) {
+            let plan = Plan::new(
+                Query {
+                    layout,
+                    ..tables.query(&[weight], groups, Output::Above(5))
+                },
+                [8; 32],
+            )
+            .unwrap();
+            let long = std::sync::atomic::AtomicUsize::new(0);
+            let results = run_with_changes(&plan, &tables.rows(), &|link, number, message| {
+                // The places of a reordering are below 2^32, and two of them share a word.
+                if message.len() < 200 || (link.0 >= 3 && plan.needs_rows()) {
+                    return;
+                }
+                long.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let ones: u32 = message.iter().map(|w| (w & math::P).count_ones()).sum();
+                let share = f64::from(ones) / (61.0 * message.len() as f64);
+                assert!(
+                    (0.47..0.53).contains(&share),
+                    "{link:?} {number}: {share} of the bits are 1"
+                );
+            });
+            assert!(results.iter().all(Result::is_ok));
+            assert!(long.into_inner() > 20);
+        }
     }
 }
 
 #[test]
 fn traffic_does_not_depend_on_the_rows() {
     let mut stream = Stream::for_test(7);
-    for groups in [1, 2, MAX_COLUMN_GROUPS + 1] {
+    for groups in [1, 2, 33] {
         let registers: [&[usize]; 2] = [&[6, 3], &[5, 5]];
         let some = random_tables(&mut stream, &[30, 20], &registers, 9, groups);
         let query = some.query(&[Weight::Once, PAIRS], groups, Output::Above(100));
@@ -544,14 +612,15 @@ pub(super) fn refused_without_sending(plan: &Plan, holder: usize, rows: &HolderR
 #[test]
 fn failed_encoding_sends_nothing() {
     let tables = Tables {
-        fact: vec![(0..5).map(|k| (vec![k], 0, 1)).collect()],
-        registers: vec![vec![(0..33).map(|k| (k, 1)).collect()]],
+        fact: vec![(0..9).map(|k| (vec![k], 0, 1)).collect()],
+        registers: vec![vec![(0..65).map(|k| (k, 1)).collect()]],
     };
     let mut plan = Plan::new(tables.query(&[PAIRS], 1, Output::Total), [0; 32]).unwrap();
     // Force both rare failures without changing the public row limits.
-    // Four bins cannot take five fact keys. At step one all 132 register
+    // Eight bins cannot take nine fact keys. At step one all 130 register
     // equations have only 128 columns.
-    plan.sizes[0].bins = 4;
+    plan.sizes[0].bins = 8;
+    plan.sizes[0].bucket = 4;
     plan.sizes[0].steps[0].1 = 1;
     let mut rows = tables.rows().pop().unwrap();
     assert!(refused_without_sending(&plan, 0, &rows).contains("dependent rows"));
@@ -561,7 +630,14 @@ fn failed_encoding_sends_nothing() {
 
 #[test]
 fn rows_outside_the_limits_are_refused() {
+    for layout in layouts(1, 3) {
+        check_row_limits(layout);
+    }
+}
+
+fn check_row_limits(layout: Layout) {
     let query = Query {
+        layout,
         fact_rows: vec![2, 0],
         joins: vec![Join {
             register_rows: vec![2, 0],
@@ -898,10 +974,16 @@ fn thresholds_are_right_for_totals_close_to_the_largest_one() {
             max_value,
             ..tables.query(&[Weight::Once], groups, Output::Above(limit))
         };
-        for run in 0..8 {
-            let plan = Plan::new(query.clone(), [run; 32]).unwrap();
-            let [outcome, ..] = run_in_process(&plan, &tables.rows()).unwrap();
-            assert_eq!(outcome.answer, Answer::Above(vec![above; groups]));
+        for layout in layouts(1, groups) {
+            let query = Query {
+                layout,
+                ..query.clone()
+            };
+            for run in 0..8 {
+                let plan = Plan::new(query.clone(), [run; 32]).unwrap();
+                let [outcome, ..] = run_in_process(&plan, &tables.rows()).unwrap();
+                assert_eq!(outcome.answer, Answer::Above(vec![above; groups]));
+            }
         }
     }
 }
@@ -977,6 +1059,7 @@ fn both_sum_paths_use_the_planned_rounds() {
                 let mut q = tables.query(&[weight], 9, Output::Total);
                 q.fact_rows.fill(limit);
                 check_links(&tables, q.clone());
+                q.layout = Layout::Columns;
                 let expected = Answer::Totals(tables.totals(&q));
                 let plan = Plan::new(q, [65; 32]).unwrap();
                 assert_eq!(plan.sums_with_tests(), together);
@@ -1026,6 +1109,7 @@ fn the_planner_counts_every_level_of_a_product() {
     fact[..3].fill(12);
     let tables = random_tables(&mut stream, &fact, &[&[4; 18]], 6, 9);
     let q = tables.query(&[Weight::Once], 9, Output::Total);
+    check_links(&tables, q.clone());
     let plan = Plan::new(q, [66; 32]).unwrap();
     let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
     assert_eq!(
@@ -1063,7 +1147,7 @@ fn check_wire_cost(plan: &Plan, outcomes: &[Outcome; 3], products: u64) {
         .sum::<u64>();
     assert_eq!(
         sent as usize / 8,
-        cost + fixed - plan::ROUND * usize::from(!together)
+        cost as usize + fixed - plan::ROUND * usize::from(!together)
     );
 }
 
@@ -1080,13 +1164,17 @@ fn rounds_for_rows_products_and_openings() {
         let mut stream = Stream::for_test(100);
         let rows = vec![5; holders];
         let tables = random_tables(&mut stream, &rows, &vec![rows.as_slice(); joins], 7, groups);
-        let query = tables.query(&vec![Weight::Once; joins], groups, output);
-        let plan = Plan::new(query, [73; 32]).unwrap();
-        for result in run_in_process(&plan, &tables.rows()).unwrap() {
-            assert_eq!(
-                result.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
-                rounds
-            );
+        let mut query = tables.query(&vec![Weight::Once; joins], groups, output);
+        for layout in layouts(joins, groups) {
+            query.layout = layout;
+            let rounds = if layout == Layout::Columns { 6 } else { rounds };
+            let plan = Plan::new(query.clone(), [73; 32]).unwrap();
+            for result in run_in_process(&plan, &tables.rows()).unwrap() {
+                assert_eq!(
+                    result.phases.iter().map(|p| p.traffic.rounds).sum::<u64>(),
+                    rounds
+                );
+            }
         }
     }
 }
@@ -1104,11 +1192,14 @@ fn amounts_at_the_limits() {
             for groups in [2, 33] {
                 let mut q = tables.query(&[Weight::Pairs { max_amount }], groups, Output::Total);
                 q.max_value = 1;
-                let expected = Answer::Totals(tables.totals(&q));
-                let plan = Plan::new(q, [bits; 32]).unwrap();
-                assert_eq!(plan.query.joins[0].bits(0), Some(bits as usize));
-                let [result, ..] = run_in_process(&plan, &tables.rows()).unwrap();
-                assert_eq!(result.answer, expected, "bits {bits}, amount {amount}");
+                for layout in layouts(1, groups) {
+                    q.layout = layout;
+                    let expected = Answer::Totals(tables.totals(&q));
+                    let plan = Plan::new(q.clone(), [bits; 32]).unwrap();
+                    assert_eq!(plan.query.joins[0].bits(0), Some(bits as usize));
+                    let [result, ..] = run_in_process(&plan, &tables.rows()).unwrap();
+                    assert_eq!(result.answer, expected, "bits {bits}, amount {amount}");
+                }
             }
         }
     }
@@ -1128,9 +1219,18 @@ fn empty_tables_and_a_large_fact_table() {
             if !register {
                 input.registers[0][0].clear();
             }
-            let plan = Plan::new(query.clone(), [48; 32]).unwrap();
-            let [result, ..] = run_in_process(&plan, &input.rows()).unwrap();
-            assert_eq!(result.answer, Answer::Totals(input.totals(&query)));
+            for layout in layouts(1, 3) {
+                let plan = Plan::new(
+                    Query {
+                        layout,
+                        ..query.clone()
+                    },
+                    [48; 32],
+                )
+                .unwrap();
+                let [result, ..] = run_in_process(&plan, &input.rows()).unwrap();
+                assert_eq!(result.answer, Answer::Totals(input.totals(&query)));
+            }
         }
     }
 }
@@ -1163,10 +1263,10 @@ fn binary_tests_count_up_to_63_differences() {
 #[test]
 fn invalid_map_places_are_refused_before_use() {
     let (plan, rows) = plan_with_everything();
-    // Holder 1 sends the first spread map to party 2 after six columns.
+    // Holder 1 sends the first spread map to party 2 after seven columns.
     for (duplicate, reason) in [(true, "same place twice"), (false, "outside its table")] {
         let results = run_with_changes(&plan, &rows, &|link, i, message| {
-            if link == (4, 2) && i == 7 {
+            if link == (4, 2) && i == 8 {
                 let first = message[0] as u32;
                 let second = if duplicate {
                     first
@@ -1333,7 +1433,7 @@ fn open_words(rounds: &mut Vec<Links>, groups: usize, output: Output) {
 /// sizes, independently of the planner's classes and range functions.
 fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
     let (joins, groups) = (plan.sizes.len(), plan.query.groups);
-    let rows = joins > 1 || groups > MAX_COLUMN_GROUPS;
+    let rows = plan.needs_rows();
     let sums = 1 + usize::from(groups > 1 && plan.query.output == Output::Total);
     let wide = plan.rows + if groups > 1 { groups } else { 0 };
     let columns = if plan.sums_with_tests() {
@@ -1422,7 +1522,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
                 assert!(step.is_none());
                 continue;
             }
-            let len = 4 * ((b - 1) * step.unwrap().1 / 64) + 128;
+            let len = 4 * ((b / size.bucket - 1) * step.unwrap().1 / 64) + 128;
             for w in &mut inputs[h] {
                 *w += 12;
             }
@@ -1471,7 +1571,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
                 if rows { 0 } else { groups * sums },
                 spread
             ),
-            (variable, columns != 0)
+            (variable as u128, columns != 0)
         );
     }
     let mut rounds = products;
@@ -1555,19 +1655,47 @@ fn row_plans_match_every_link() {
 }
 
 fn check_links(tables: &Tables, query: Query) {
-    let totals = tables.totals(&query);
+    let auto = Plan::new(query.clone(), [82; 32]).unwrap();
+    if query.joins.len() == 1 && query.groups > 1 {
+        let [columns, rows] = [Layout::Columns, Layout::Rows].map(|layout| {
+            let plan = Plan::new(
+                Query {
+                    layout,
+                    ..query.clone()
+                },
+                [82; 32],
+            )
+            .unwrap();
+            assert_eq!(plan.needs_rows(), layout == Layout::Rows);
+            let words = check_layout(tables, &plan);
+            (plan, words)
+        });
+        let expected = if columns.1 <= rows.1 {
+            columns.0
+        } else {
+            rows.0
+        };
+        assert_eq!(auto.needs_rows(), expected.needs_rows());
+        assert_eq!(auto.sizes(), expected.sizes());
+    } else {
+        check_layout(tables, &auto);
+    }
+}
+
+fn check_layout(tables: &Tables, plan: &Plan) -> usize {
+    let query = plan.query();
+    let totals = tables.totals(query);
     let answer = match query.output {
         Output::Total => Answer::Totals(totals),
         Output::Above(limit) => {
             Answer::Above(totals.into_iter().map(|v| v.unwrap_or(0) > limit).collect())
         }
     };
-    let plan = Plan::new(query, [82; 32]).unwrap();
     let (facts, joins, groups) = (plan.holders(), plan.sizes.len(), plan.query.groups);
     use std::sync::Mutex;
-    let (rounds, inputs) = expected_links(&plan);
+    let (rounds, inputs) = expected_links(plan);
     let actual = Mutex::new(vec![[vec![], vec![], vec![]]; facts + 3]);
-    let results = run_with_changes(&plan, &tables.rows(), &|(from, to), index, m| {
+    let results = run_with_changes(plan, &tables.rows(), &|(from, to), index, m| {
         if from >= 3 || index > 0 {
             actual.lock().unwrap()[from][to].push(1 + m.len());
         }
@@ -1594,6 +1722,59 @@ fn check_links(tables: &Tables, query: Query) {
         }
         for (f, input) in inputs.iter().enumerate() {
             assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
+        }
+    }
+    if joins != 1 || groups == 1 {
+        return 0;
+    }
+
+    // Actual payload across all links. Exclude frame lengths, holder
+    // headers, commitments, their comparison and opening the answer.
+    let sent = actual
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|n| n - 1)
+        .sum::<usize>();
+    let f = plan.fact_holders.len();
+    let size = &plan.sizes[0];
+    let headers = 3 * (13 * facts + 12 * (f + size.steps.len()));
+    let opened = rounds[rounds.len() - 3..]
+        .iter()
+        .flatten()
+        .flatten()
+        .sum::<usize>();
+    let words = sent - headers - 24 - opened;
+    let rows = plan.needs_rows();
+    let columns = if rows { 0 } else { groups * plan.sums() };
+    let (variable, together) = plan::cost(
+        size,
+        &query.joins[0],
+        &plan.tests[0],
+        columns,
+        plan.spread(0),
+    );
+    let fixed = if rows {
+        plan::row_extra(query, f, plan.rows)
+    } else {
+        0
+    };
+    let extra_rounds = if rows { 4 } else { usize::from(!together) };
+    let price = words + extra_rounds * plan::ROUND;
+    assert_eq!(price as u128, variable + fixed as u128);
+    price
+}
+
+#[test]
+fn layout_choice_matches_both_wire_costs() {
+    let mut rng = Stream::for_test(239);
+    for (n, groups, rows) in [(2048, 2, false), (128, 1024, true)] {
+        let tables = random_tables(&mut rng, &[n, n], &[&[3, 5]], 16, groups);
+        for (weight, output) in [(PAIRS, Output::Total), (Weight::Once, Output::Above(7))] {
+            let query = tables.query(&[weight], groups, output);
+            let plan = Plan::new(query.clone(), [82; 32]).unwrap();
+            assert_eq!(plan.needs_rows(), rows);
+            check_links(&tables, query);
         }
     }
 }
@@ -1684,7 +1865,11 @@ fn a_local_only_register_still_checks_its_limits() {
         key: key(0, 3),
         amount: 1,
     });
-    assert!(refused_without_sending(&plan, 1, &holder).contains("too many rows"));
+    for weight in [PAIRS, Weight::Once] {
+        let plan = Plan::new(tables.query(&[weight], 1, Output::Total), [13; 32]).unwrap();
+        assert!(!plan.shares_register(0, 1));
+        assert!(refused_without_sending(&plan, 1, &holder).contains("too many rows"));
+    }
 }
 
 #[test]

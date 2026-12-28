@@ -6,11 +6,11 @@ use sha2::{Digest, Sha256};
 use super::math::{Stream, MASK};
 use super::plan::{CHOICES, MAX_STEP};
 
-/// The four candidate bins and their rows for one distinct register key.
+/// The two candidate buckets and their rows for one distinct register key.
 #[derive(Clone, Copy)]
 pub struct StoreKey {
-    /// Each bin is below the number of bins of this join.
-    pub bins: [usize; CHOICES],
+    /// Each bucket is below the number of buckets of this join.
+    pub buckets: [usize; CHOICES],
     /// Bit zero selects the first column of the window.
     pub rows: [u128; CHOICES],
     /// Sum for this key, or zero when counting each fact row once.
@@ -28,36 +28,41 @@ pub fn store_key(digest: &[u64; 4], holder: usize, join: usize) -> [u8; 32] {
 }
 
 #[inline]
-pub(crate) fn start(bin: usize, step: usize) -> usize {
-    4 * (bin * step / 64)
+pub(crate) fn start(bucket: usize, step: usize) -> usize {
+    4 * (bucket * step / 64)
 }
 
-pub(crate) fn length(bins: usize, step: usize) -> usize {
-    start(bins - 1, step) + 128
+pub(crate) fn length(buckets: usize, step: usize) -> usize {
+    start(buckets - 1, step) + 128
 }
 
 /// Encodes the distinct keys for one holder. The shape comes from the join's
-/// [sizes](super::Sizes). Use [`store_key`] for the public ChaCha20 key.
+/// [sizes](super::Sizes). Pass `sizes.bins / sizes.bucket` buckets.
+/// Use [`store_key`] for the public ChaCha20 key.
 ///
 /// Returns the 63-bit match store and, for pair counting, the amount store
 /// (one number per column before packing). Returns `None` for dependent rows
-/// even when the equations are consistent, for invalid bins or for a step
+/// even when the equations are consistent, for invalid buckets or for a step
 /// outside the planner's range of 1 through 1,024, or if the number of
 /// equations does not fit in a 32-bit unsigned integer.
 /// The caller checks the amount limits.
 pub fn encode_store(
-    bins: usize,
+    buckets: usize,
     step: usize,
     pairs: bool,
     keys: &[StoreKey],
     stream_key: [u8; 32],
 ) -> Option<(Vec<u64>, Option<Vec<u64>>)> {
-    if !(1..=MAX_STEP).contains(&step) || bins < CHOICES || bins > u32::MAX as usize {
+    if !(1..=MAX_STEP).contains(&step) || buckets < CHOICES || buckets > u32::MAX as usize {
         return None;
     }
-    (bins - 1).checked_mul(step)?;
-    let segments = (bins / 4096).max(1).min(4 * rayon::current_num_threads());
-    encode_segments(bins, step, pairs, keys, stream_key, segments)
+    (buckets - 1).checked_mul(step)?;
+    let segments = segment_count(buckets, rayon::current_num_threads());
+    encode_segments(buckets, step, pairs, keys, stream_key, segments)
+}
+
+fn segment_count(buckets: usize, threads: usize) -> usize {
+    (buckets / 1024).max(1).min(4 * threads)
 }
 
 fn equation_count(keys: usize) -> Option<u32> {
@@ -65,7 +70,7 @@ fn equation_count(keys: usize) -> Option<u32> {
 }
 
 /// Counting sort of equation numbers. The offsets become exclusive ends as
-/// we scatter. Use the same pass for segments and for bins within a segment.
+/// we scatter. Use the same pass for segments and for buckets within a segment.
 fn scatter(
     indices: impl ExactSizeIterator<Item = u32> + Clone,
     buckets: usize,
@@ -132,7 +137,7 @@ impl Pivots<'_> {
 }
 
 fn encode_segments(
-    bins: usize,
+    buckets: usize,
     step: usize,
     pairs: bool,
     keys: &[StoreKey],
@@ -140,14 +145,16 @@ fn encode_segments(
     segments: usize,
 ) -> Option<(Vec<u64>, Option<Vec<u64>>)> {
     let count = equation_count(keys.len())?;
-    let len = length(bins, step);
-    if count as usize > len || keys.iter().any(|k| k.bins.iter().any(|&b| b >= bins)) {
+    let len = length(buckets, step);
+    if count as usize > len || keys.iter().any(|k| k.buckets.iter().any(|&b| b >= buckets)) {
         return None;
     }
-    let bin = |i: u32| keys[i as usize / CHOICES].bins[i as usize % CHOICES];
+    let bucket = |i: u32| keys[i as usize / CHOICES].buckets[i as usize % CHOICES];
     // The last segment takes the remainder.
-    let width = bins / segments;
-    let (indices, ends) = scatter(0..count, segments, |i| (bin(i) / width).min(segments - 1));
+    let width = buckets / segments;
+    let (indices, ends) = scatter(0..count, segments, |i| {
+        (bucket(i) / width).min(segments - 1)
+    });
     let mut pivots = vec![0u128; len];
     let mut t = pairs.then(|| vec![0; len]);
     let mut rows = pivots.as_mut_slice();
@@ -158,7 +165,7 @@ fn encode_segments(
         let first = part * width;
         let base = start(first, step);
         let (last, limit) = if part + 1 == segments {
-            (bins, len)
+            (buckets, len)
         } else {
             (first + width, start(first + width, step))
         };
@@ -179,7 +186,7 @@ fn encode_segments(
         .into_par_iter()
         .map(|(range, indices, mut table)| {
             let (order, ends) = scatter(indices.iter().copied(), range.len(), |i| {
-                bin(i) - range.start
+                bucket(i) - range.start
             });
             let mut from = 0;
             for (b, end) in range.zip(ends) {
@@ -296,17 +303,18 @@ fn combinations(x: &[u64]) -> [u64; 16] {
 /// are parts i and i+1. The store has one word per column.
 pub(crate) fn evaluate(
     step: usize,
+    bucket: usize,
     rows: (&[u64], &[u64]),
     store: (&[u64], &[u64]),
     mask: u64,
 ) -> Vec<u64> {
     // Two 16-word tables per block. Allow about 128 KiB per task.
-    let chunk = (480 * 64 / step).min(4096);
+    let chunk = (480 * 64 / step * bucket).min(4096);
     let mut out = vec![0; rows.0.len() / 2];
     out.par_chunks_mut(chunk).enumerate().for_each(|(k, out)| {
         let first = k * chunk;
-        let base = start(first, step);
-        let end = start(first + out.len() - 1, step) + 128;
+        let base = start(first / bucket, step);
+        let end = start((first + out.len() - 1) / bucket, step) + 128;
         let tables: Vec<_> = store.0[base..end]
             .chunks_exact(4)
             .zip(store.1[base..end].chunks_exact(4))
@@ -317,7 +325,7 @@ pub(crate) fn evaluate(
             .collect();
         for (i, value) in out.iter_mut().enumerate() {
             let bin = first + i;
-            let at = (start(bin, step) - base) / 4;
+            let at = (start(bin / bucket, step) - base) / 4;
             let mut sum = 0;
             for word in 0..2 {
                 let (mut a, mut b) = (rows.0[2 * bin + word], rows.1[2 * bin + word]);
@@ -339,15 +347,15 @@ mod tests {
 
     // The serial encoder, with a plain sort and one set bit at a time.
     fn serial(
-        bins: usize,
+        buckets: usize,
         step: usize,
         pairs: bool,
         keys: &[StoreKey],
     ) -> Option<(Vec<u64>, Option<Vec<u64>>)> {
-        let len = 4 * ((bins - 1) * step / 64) + 128;
+        let len = 4 * ((buckets - 1) * step / 64) + 128;
         let mut equations = vec![];
         for key in keys {
-            for (b, row) in key.bins.into_iter().zip(key.rows) {
+            for (b, row) in key.buckets.into_iter().zip(key.rows) {
                 equations.push((b, row, key.amount));
             }
         }
@@ -392,19 +400,26 @@ mod tests {
     }
 
     #[test]
+    fn segment_limits_count_buckets() {
+        for (buckets, threads, expected) in [(2, 2, 1), (2047, 4, 1), (2048, 1, 2), (9216, 2, 8)] {
+            assert_eq!(segment_count(buckets, threads), expected);
+        }
+    }
+
+    #[test]
     fn segments_match_the_serial_encoder() {
-        for (bins, step, n, parts) in [
+        for (buckets, step, n, parts) in [
             (4, 1, 5, 1),
             (8192, 1024, 500, 2),
             (12301, 1, 120, 3),
             (16403, 71, 14000, 4),
         ] {
-            let words = Stream::for_test(76).bits(8 * n);
+            let words = Stream::for_test(76).bits(4 * n);
             let keys: Vec<_> = words
-                .chunks_exact(8)
+                .chunks_exact(4)
                 .enumerate()
                 .map(|(k, w)| StoreKey {
-                    bins: std::array::from_fn(|i| k * (bins - 3) / n + i),
+                    buckets: std::array::from_fn(|i| k * (buckets - 1) / n + i),
                     rows: std::array::from_fn(|i| {
                         u128::from(w[2 * i]) | (u128::from(w[2 * i + 1]) << 64)
                     }),
@@ -412,15 +427,18 @@ mod tests {
                 })
                 .collect();
             for pairs in [false, true] {
-                let expected = serial(bins, step, pairs, &keys);
+                let expected = serial(buckets, step, pairs, &keys);
                 assert!(expected.is_some());
                 for segments in 1..=parts {
                     assert_eq!(
-                        encode_segments(bins, step, pairs, &keys, [17; 32], segments),
+                        encode_segments(buckets, step, pairs, &keys, [17; 32], segments),
                         expected
                     );
                 }
-                assert_eq!(encode_store(bins, step, pairs, &keys, [17; 32]), expected);
+                assert_eq!(
+                    encode_store(buckets, step, pairs, &keys, [17; 32]),
+                    expected
+                );
             }
         }
     }
@@ -431,18 +449,23 @@ mod tests {
         // in the next segment carry it on to 512 during replay.
         let mut keys = vec![
             StoreKey {
-                bins: [0, 1, 2, 4095],
-                rows: [1, 2, 4, 24],
+                buckets: [0, 4095],
+                rows: [1, 24],
                 amount: 11,
             },
             StoreKey {
-                bins: [3, 4, 5, 4095],
-                rows: [8, 16, 32, 8],
+                buckets: [3, 4095],
+                rows: [8, 8],
                 amount: 7,
             },
             StoreKey {
-                bins: [4096, 5120, 6144, 7168],
-                rows: [1 | (1 << 64); 4],
+                buckets: [4096, 5120],
+                rows: [1 | (1 << 64); 2],
+                amount: 13,
+            },
+            StoreKey {
+                buckets: [6144, 7168],
+                rows: [1 | (1 << 64); 2],
                 amount: 13,
             },
         ];
@@ -455,8 +478,8 @@ mod tests {
 
         // Only the replay can find either dependence.
         keys.push(StoreKey {
-            bins: [8192, 8193, 8194, 8195],
-            rows: [1, 2, 4, 8],
+            buckets: [8192, 8193],
+            rows: [1, 2],
             amount: 12,
         });
         assert!(serial(12288, 1, true, &keys).is_none());
@@ -492,7 +515,7 @@ mod tests {
     #[test]
     fn equation_numbers_fit_in_a_word() {
         let last = u32::MAX as usize / CHOICES;
-        assert_eq!(equation_count(last), Some(u32::MAX - 3));
+        assert_eq!(equation_count(last), Some(u32::MAX - 1));
         assert_eq!(equation_count(last + 1), None);
         assert_eq!(equation_count(usize::MAX / CHOICES + 1), None);
     }
@@ -502,9 +525,9 @@ mod tests {
         let mut stream = Stream::for_test(8);
         let keys: Vec<StoreKey> = (0..1200)
             .map(|k| {
-                let words = stream.bits(8);
+                let words = stream.bits(4);
                 StoreKey {
-                    bins: [k, k + 1, k + 2, k + 3],
+                    buckets: [k, k + 1],
                     rows: std::array::from_fn(|j| {
                         (u128::from(words[2 * j]) << 64) | u128::from(words[2 * j + 1])
                     }),
@@ -522,10 +545,10 @@ mod tests {
         assert_eq!(encode(&shuffled), (s.clone(), t.clone()));
         let t = t.unwrap();
         for key in keys {
-            for (bin, mut row) in key.bins.into_iter().zip(key.rows) {
+            for (bucket, mut row) in key.buckets.into_iter().zip(key.rows) {
                 let mut result = (0, 0);
                 while row != 0 {
-                    let i = bin * 80 / 64 * 4 + row.trailing_zeros() as usize;
+                    let i = bucket * 80 / 64 * 4 + row.trailing_zeros() as usize;
                     result.0 ^= s[i];
                     result.1 ^= t[i];
                     row &= row - 1;
@@ -551,30 +574,30 @@ mod tests {
     #[test]
     fn dependence_is_always_a_failure() {
         let key = StoreKey {
-            bins: [0, 1, 2, 3],
-            rows: [1, 2, 4, 8],
+            buckets: [0, 1],
+            rows: [1, 2],
             amount: 0,
         };
         let encode = |keys: &[StoreKey]| encode_store(4, 1, true, keys, [0; 32]);
-        for (bins, step) in [(3, 1), (4, usize::MAX)] {
-            assert!(encode_store(bins, step, false, &[], [0; 32]).is_none());
+        for (buckets, step) in [(1, 1), (4, usize::MAX)] {
+            assert!(encode_store(buckets, step, false, &[], [0; 32]).is_none());
         }
-        assert!(encode(&[key; 33]).is_none());
+        assert!(encode(&[key; 65]).is_none());
         assert!(encode(&[key]).is_some());
         assert!(encode(&[key, key]).is_none());
         assert!(encode(&[key, StoreKey { amount: 1, ..key }]).is_none());
         assert!(encode(&[StoreKey {
-            rows: [1, 2, 4, 7],
+            rows: [1, 1],
             ..key
         }])
         .is_none());
         assert!(encode(&[StoreKey {
-            rows: [1, 2, 4, 0],
+            rows: [1, 0],
             ..key
         }])
         .is_none());
         assert!(encode(&[StoreKey {
-            bins: [0, 1, 2, 4],
+            buckets: [0, 4],
             ..key
         }])
         .is_none());
@@ -590,18 +613,19 @@ mod tests {
             assert_eq!(word, expected, "subset {i}");
         }
         let mut stream = Stream::for_test(44);
-        for step in [1, 77, 1024] {
-            let bins = 4201;
+        for (bucket, step) in [(4, 1), (8, 77), (4, 1024)] {
+            let buckets = 1051;
+            let bins = bucket * buckets;
             let a = stream.bits(2 * bins);
             let b = stream.bits(2 * bins);
-            let s = stream.bits(length(bins, step));
+            let s = stream.bits(length(buckets, step));
             let t = stream.bits(s.len());
-            let out = evaluate(step, (&a, &b), (&s, &t), MASK);
+            let out = evaluate(step, bucket, (&a, &b), (&s, &t), MASK);
             for (i, v) in out.into_iter().enumerate() {
                 let mut expected = 0;
                 for j in 0..128 {
                     let bit = 1 << (j % 64);
-                    let at = 4 * (i * step / 64) + j;
+                    let at = 4 * (i / bucket * step / 64) + j;
                     if a[2 * i + j / 64] & bit != 0 {
                         expected ^= s[at] ^ t[at];
                     }

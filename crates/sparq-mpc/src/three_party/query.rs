@@ -303,7 +303,7 @@ fn receive_inputs(
                 continue;
             };
             begin(&mut from, Some(join));
-            let len = store::length(sizes.bins, step);
+            let len = store::length(sizes.buckets(), step);
             let matches = from.column(len, true)?;
             let amounts = if let Some(bits) = query.joins[join].bits(holder) {
                 let packed = from.column(len.div_ceil(64 / bits), true)?;
@@ -429,7 +429,13 @@ fn match_keys(
         let tests = &plan.tests[join];
         let evaluate = |f: usize, step: usize, table: &Field, mask| {
             let rows = &facts[f].rows[join];
-            store::evaluate(step, (&rows.a, &rows.b), (&table.a, &table.b), mask)
+            store::evaluate(
+                step,
+                sizes.bucket,
+                (&rows.a, &rows.b),
+                (&table.a, &table.b),
+                mask,
+            )
         };
         if plan.query.joins[join].weight == Weight::Once {
             for class in &tests.classes {

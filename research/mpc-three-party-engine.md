@@ -64,10 +64,19 @@ Holders sort register rows by key and merge duplicates. For pairs they sum the a
 Fact holders sort rows by the keys in join order and then by group. They merge equal
 rows and sum the values. Compare each key by its four little-endian words in order.
 A holder finds local matches by walking the sorted keys of both tables together.
-Each join uses four different candidate bins per key.
-The fact holder assigns each distinct key one candidate, with at most one key per bin.
-The assignment uses augmenting paths and depends only on the candidates and key order.
-Each candidate has its own 128-bit row. An empty bin has a zero row.
+Each join has `M ≥ 2` buckets of `l` consecutive bins, with `l` equal to 8 or 4.
+There are `B = l M` bins. A key has two different candidate buckets and a
+128-bit row for each. This is blocked cuckoo hashing [15]. All bins of a
+bucket use the same row and window for that key, so two buckets need two
+equations per register key, half as many as four individual candidate bins.
+
+The fact holder takes distinct keys in increasing order. For each new key it
+searches in breadth-first order. Visit its buckets in candidate order, skipping
+buckets seen earlier in this search. Visit the bins of each bucket in order.
+The first free bin ends the search. If all are full, add their owners to the
+queue in bin order. Move the keys along the path back from the free bin.
+This finds a placement whenever one exists. Every bin holds at most one key.
+An empty bin has a zero row.
 
 **Tested pairs.** Count only positive limits. Let `F` be the number of fact holders
 and `R_J` the set of register holders for join `J`. Each fact holder already knows
@@ -78,22 +87,25 @@ holder thus has at least one factor and a weight in every join.
 
 Let `L_J` count the skipped pairs. For register holder `h`, let `F_Jh` count the
 fact holders tested against it. This is `F−1` if its own pair is skipped and `F` otherwise.
-The number of tested pairs is `M_J = Σ_h F_Jh = F |R_J| − L_J`. Write `H_J` for
+The number of tested pairs is `P_J = Σ_h F_Jh = F |R_J| − L_J`. Write `H_J` for
 the register holders with `F_Jh > 0`. A holder outside `H_J` still checks its
 limits and uses its own rows locally where required. It sends no register table
 or commitment for this join. Its row limit stays in the plan text and digest.
 `Plan::tested` lists pairs in fact holder order, then register holder order.
 `Plan::shares_register` says whether a holder sends a store for a join.
 
-Each holder in `H_J` builds a binary store `S` with 63 bits per column. For step `q`, bin `b`
-uses 128 consecutive columns from `start(b) = 4 floor(bq/64)`. For `B` bins the length is
-`start(B−1)+128`. For each key and each of its four candidates the XOR of the columns
-selected by the row must be zero. For pair counting a second store `T` has the same
-equations with the key's amount on the right. Its width `l` is the bit length of the
+Each holder in `H_J` builds a binary store `S` with 63 bits per column. For step `q`,
+bucket `u` uses 128 consecutive columns from `start(u) = 4 floor(uq/64)`.
+The store length is `start(M−1)+128`. For each register key and each of its
+two buckets the XOR of the columns selected by the row must be zero.
+For pair counting a second store `T` has the same equations with the
+key's amount on the right. Its width `a_bits` is the bit length of the
 holder's row limit times the largest amount per row, with a minimum of one bit.
 
-The encoder divides the bins into consecutive segments. It groups the equations by
-segment, then processes the segments in parallel. Each segment works in bin order
+The encoder divides the buckets into consecutive segments. It uses one segment
+for small stores. Otherwise each segment has at least 1,024 buckets and there are
+at most four per worker. It groups the equations by
+segment, then processes the segments in parallel. Each segment works in bucket order
 on its own slice of the pivot table. It eliminates the lowest set bit against the
 pivot for that column, or stores the row as its pivot. If the leading column leaves
 the slice, set the equation aside. Insert these equations into the full table in
@@ -108,7 +120,7 @@ stream described below. Free columns of `T` are zero. A column is a pivot exactl
 when it increases the rank of the prefix of columns. The pivot set and the solution
 with fixed free values therefore do not depend on the order of elimination.
 
-Each party evaluates both stores locally. Let `a,b` be its two row parts and `u,v`
+Each party evaluates both stores locally. Bin `i` uses bucket `floor(i/l)`. Let `a,b` be its two row parts and `u,v`
 its two parts of a store window. Its summand is the XOR over positions `j` of
 `a[j]·(u[j] ⊕ v[j]) ⊕ b[j]·u[j]`. A bit times a word selects that word or zero.
 The code tabulates all 16 subsets of each four columns, for both inputs, in chunks of
@@ -201,11 +213,11 @@ The sides can now compute summands of `cv = hv + (1−2h)(κv_c + κv_D)`.
 For a weight alone use `v_c = 1` and `v_D = 0`.
 
 **Amounts.** For pair counting let the binary amount be `a = s ⊕ t`, separate from the
-match input. Set `M = l+1`. The following messages go in the same three rounds.
+match input. In this conversion let `M = a_bits+1`. The following messages go in the same three rounds.
 
 1. First and second exchange packed summands to get `t`. The dealer shares each bit
    `s_j` modulo `2^(M−j)`. Pack the shares from low to high `j`, with no gaps.
-   Each row starts a new word and uses `l(l+3)/2` bits. Each side has an independent bit `ρ_i` and field element
+   Each row starts a new word and uses `a_bits(a_bits+3)/2` bits. Each side has an independent bit `ρ_i` and field element
    `μ_i` from its seed with the dealer. Write `μ = μ1+μ2`. The dealer shares `ρ1ρ2`
    and `κμ` in the field. For sums it also shares `κv_D`, `μv_D` and `κμv_D` per column.
 2. Each side forms `y = [first]t + Σ_j (1−2t_j) 2^j share_j mod 2^M`.
@@ -235,9 +247,9 @@ table length. They XOR their lookup bits and open one bit in round three.
 `GROUP BY` with a public list of `G` groups needs one sum per group. Which row is in which group is
 private.
 
-- **One join and up to 32 groups.** The fact holder shares one value per bin and group.
+- **Columns.** The fact holder shares one value per bin and group.
   The parties sum during the tests or take inner products with the shared weights.
-- **Multiple joins or more groups.** The holder knows the order that puts rows in groups.
+- **Rows.** The holder knows the order that puts rows in groups.
   The parties apply that order without seeing it, take running sums and pick the group ends.
 
 **Hidden reordering.** A holder chooses `len` distinct places from `0..from`.
@@ -415,8 +427,8 @@ without groups.
 
 **Public before the run.** The plan gives the holders, row limits for each table,
 group count, threshold or total request, value and amount limits, run identifier
-and optional source hash. The tested pairs, classes, dealer ranges, bin counts
-`B` and steps `q` follow from the plan.
+and optional source hash. It can also request a layout. The tested pairs, classes,
+dealer ranges, layout, bin counts `B`, bucket sizes `l` and steps `q` follow from the plan.
 For SPARQL the query and ordered list of group terms are public too.
 The message sizes and order depend only on the plan.
 
@@ -431,25 +443,48 @@ and the stop then confirms the guess. So all holders and computing parties first
 numbers and then reveal them, and the identifier is a hash of all of them. This happens before the
 engine starts, which takes the 32 bytes as given.
 
-- **Placement.** For `n` fact keys, use `q` here for the subset size. Keys cannot be placed exactly when some set of `q` keys has fewer than `q` bins as
-  candidates (Hall). A smallest such set has exactly `q − 1` candidate bins, and each of them is a
-  candidate of at least two keys of the set. The sum over `q` of the expected number of such sets bounds
-  the probability from above:
+**Placement.** Assume independent uniform choices of two distinct buckets per key.
+By Hall's theorem, placement fails exactly when some set of `j` buckets contains
+both choices of at least `k = lj+1` of the `n` fact keys. For a fixed set each key
+has probability `p = j(j−1)/(M(M−1))` of this event. Count subsets of `k` keys,
+or use the binomial upper tail bound. For `a = k/n`, let
 
-  `Σ_q C(n, q) · C(B, q−1) · (4q)! · min_x (eˣ − 1 − x)^{q−1} / x^{4q} / (B(B−1)(B−2)(B−3))^q`
+`KL(a ‖ p) = a ln(a/p) + (1−a) ln((1−a)/(1−p))`.
 
-  For small `q` it is smaller to count only that all candidates are among the `q−1` bins, which
-  gives `(C(q−1, 4) / C(B, 4))^q` in place of the last factors. The code takes the smaller one for
-  each `q`.
-- **Store.** Bound both a dependence among the register equations and a placed row of a
-  nonmember in their span. The latter gives a dependence with one extra row. Condition on
-  the candidates. The placement does not use any row bits.
+The second term is zero at `a = 1`. Take `T_j` to be the least of one,
+`C(n,k) p^k` and, only for `a > p`, `exp(−n KL(a ‖ p))`.
+Sum `C(M,j) T_j` over `2 ≤ j < M` with `k ≤ n`. This is a proved union
+bound over sets of buckets under the stated assumptions. The planner evaluates
+it numerically for each plan. The numbers below come from the formula.
+The logarithm is base two. With fewer than two buckets or more keys than
+bins the function returns positive infinity. With at least two buckets
+and `n ≤ 2l` placement always succeeds, giving negative infinity.
+
+For fewer than 4,096 keys find the smallest bucket count with bound at most
+`2^−45`. For larger tables start at `ceil(41n/40)` bins for eight bins per
+bucket or `ceil(9n/8)` for four. Round up to whole buckets. Check the bound
+at that size. If it fails, add `ceil(M/800)` buckets and check again until
+it passes. The table gives rounded values at these starting sizes, before any growth
+for the register stores. These are computed bounds, independent of observed failure rates.
+
+| Keys | Bins per key, 8 | Log bound, 8 | Bins per key, 4 | Log bound, 4 |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | −∞ | 4.75 | −45.86 |
+| 64 | 1.625 | −49.32 | 2.875 | −45.43 |
+| 256 | 1.15625 | −53.61 | 1.578125 | −45.07 |
+| 1,024 | 1.046875 | −45.08 | 1.148438 | −47.24 |
+| 4,096 | 1.025391 | −56.19 | 1.125 | −65.19 |
+| 2^20 | 1.025002 | −237.48 | 1.125 | −121.19 |
+
+**Store.** Bound both a dependence among register equations and a placed
+row of a nonmember in their span. The latter gives a dependence with one
+extra row. Condition on the candidate buckets. Placement uses no row bits.
 
 Cut any nonempty zero sum at each gap between its windows. The two sides have no column
 in common, so each connected part sums to zero by itself. With an extra row, keep the
 connected part that contains it. It suffices to count connected sets.
 
-Let the extreme bins be `i ≤ j`. Put `n = j−i+1` and `c = q/16`. A connected set covers
+Let the extreme buckets be `i ≤ j`. Put `n = j−i+1` and `c = q/16`. A connected set covers
 every column from `start(i)` through `start(j)+127`. This is more than
 `v = 128+c(n−1)−4` columns, allowing for rounding. Each covered column has at least
 one independent uniform bit. A fixed set sums to zero with probability at most `2^−v`.
@@ -457,20 +492,20 @@ If the interval has `N` register equations, at most `2^N` subsets are possible, 
 when including a fixed extra row. For `0 < θ ≤ ln 2` the probability is at most
 `min(1, 2^(N−v)) ≤ exp(θ(N−v))`.
 
-For `K` register keys set `λ = 4K/B`. Each key samples four bins without replacement.
+For `K` register keys set `λ = 2K/M`. Each key samples two buckets without replacement.
 Thus `E exp(θN) ≤ exp(λ n (exp(θ)−1))`. Take `g = cθ−λ(exp(θ)−1) > 0`. Sum over at
-most `B` starting bins and over `n ≥ 1`. For store `h` of join `J` the extra row has
-at most `F_Jh n` possible locations, one placed key per bin and tested fact holder.
+most `M` starting buckets and over `n ≥ 1`. For store `h` of join `J` the extra row has
+at most `F_Jh l n` possible locations, one placed key per bin and tested fact holder.
 A zero row deliberately used for a local match needs no nonmember test.
 The resulting two geometric sums are
 
-`B exp(−θ(124−c)) / (exp(g)−1) + F_Jh B exp(−θ(124−c)) exp(g) / (exp(g)−1)^2`.
+`M exp(−θ(124−c)) / (exp(g)−1) + F_Jh l M exp(−θ(124−c)) exp(g) / (exp(g)−1)^2`.
 
 The planner minimises the logarithm of this sum over θ. It takes the smallest positive
-integer step with `c ≤ 64` and bound at most `2^−45`. It starts with enough bins for
-placement at the same target. From 4,096 keys on it starts at `ceil(1.15 keys)`.
-It grows the bin count by a quarter until every holder in `H_J` has a step, then keeps increasing
-it while cost falls.
+integer step with `c ≤ 64` and bound at most `2^−45`. For each bucket size the planner
+starts at the placement size above. It grows `M` by `ceil(M/4)` until every
+tested register has a step, then keeps growing it while cost falls. Take
+the cheaper of the two results for each join. Eight wins a tie.
 
 **Wrong matches.** Outside the span, a fact row reduces to a nonempty combination of
 free columns. Their public random words are independent of the rows in the random
@@ -484,9 +519,10 @@ false match, about `2^−63` outside the failure events above. Over `t` tries th
 chance of such a match is at most `t·2^−63`, plus the failure terms for those
 tries. The engine relies on the holders following this order.
 
-Let `B_J` be the bins per fact holder, `K_Jh` the key limit for register holder `h`
-and `N_f` the row limit for fact holder `f`. The planner requires
-`Σ_J B_J M_J ≤ MAX_TESTS = 2^31`, including each tested factor of a product.
+Let `B_J = l_J M_J` be the bins per fact holder for `M_J` buckets of size `l_J`.
+Write `K_Jh` for the key limit of register holder `h`
+and `N_f` for the row limit for fact holder `f`. The planner requires
+`Σ_J B_J P_J ≤ MAX_TESTS = 2^31`, including each tested factor of a product.
 Outside the span events the chance of any wrong match in a run is at most
 `2^31 · 2^−63 = 2^−32`. A wrong match can give a wrong answer without an error.
 A plan within the limit can still need more memory than one machine has.
@@ -500,13 +536,13 @@ without a stop. The chance of any such stop or span event is at most
 With distinct key hashes, uniform candidates and independent random rows and
 streams, one bound on failure or a wrong answer for the whole query is
 
-`Σ_J ( Σ_f 2^placement_bound(N_f,B_J) + Σ_{h∈H_J} 2^store_bound(K_Jh,B_J,q_Jh,F_Jh) + B_J M_J 2^−63 )`.
+`Σ_J ( Σ_f 2^placement_bound(N_f,B_J,l_J) + Σ_{h∈H_J} 2^store_bound(K_Jh,M_J,l_J,q_Jh,F_Jh) + B_J P_J 2^−63 )`.
 
 Here `f` ranges over fact holders. No independence between tests is needed.
-This model idealises the hashes and stream. For uniform 64-bit words the actual bin
-mapping rounds probabilities. Each draw has probability at most `1+B_J/2^64` times
+This model idealises the hashes and stream. For uniform 64-bit words the actual bucket
+mapping rounds probabilities. Each draw has probability at most `1+M_J/2^64` times
 its ideal probability. A conservative correction multiplies each join's bound by
-`(1+B_J/2^64)^(4(Σ_f N_f + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
+`(1+M_J/2^64)^(2(Σ_f N_f + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
 `U(U−1)/2^257` for a collision of their random 256-bit hashes.
 
 **Overflow.** The plan refuses a query unless every possible total and intermediate
@@ -515,9 +551,9 @@ weight is below `p`.
 ## Cost and rounds
 
 Count 64-bit words over all links. Each shared column costs two copies. Write `D`
-for the length of a register store and `r = floor(64/l)`. Each holder in `H_J` sends
+for the store length `start(M−1)+128` and `r = floor(64/a_bits)`. Each holder in `H_J` sends
 `2D` words and, for pairs, `2 ceil(D/r)` more. A fact holder sends `4B` words per join.
-For one join with few groups it sends another `2BC`, with `C` value columns including
+With the column layout it sends another `2BC`, with `C` value columns including
 any group indicators. For pairs add `2L_J C` words for the local sums over
 all holders. With individual rows add `2L_J B` for local amounts instead.
 The map and value costs for individual rows are below.
@@ -536,7 +572,7 @@ They omit headers, commitments and other costs independent of the choice.
 | Local evaluation | 0 | 0 |
 | Binary product group of `d` factors, 2 through 4 | 1 per level | `U(2^d−1+2d)` per group |
 | Zero tests | 3 | `10U + P(10) + P(64)` |
-| Amounts per register holder | same 3 | `U(ceil(l(l+3)/128)+4) + P(r) + P(64)` |
+| Amounts per register holder | same 3 | `U(ceil(a_bits(a_bits+3)/128)+4) + P(r) + P(64)` |
 | Sum during tests, once | same 3 | `UC` |
 | Sum during tests, pairs | same 3 | `3UC` per register holder |
 | Reshare weights first | 1 more | `3U` |
@@ -577,6 +613,21 @@ Opening one total takes one round. Opening totals with group presence or opening
 threshold bits takes three. Input and connection setup are outside the round count.
 Commitment comparison shares the first computing round.
 
+**Choosing the layout.** Several joins require rows. A single join without
+groups requires columns. A plan that requests an incompatible layout is refused.
+For one join with groups, the default is to find the best sizes for each layout
+and choose the lower cost, with columns winning a tie. Each extra round costs
+`ROUND = 2^17` words in this comparison. Columns include any resharing round.
+For rows the variable cost already includes local amounts, the spread map and
+the traffic of both map rounds. Add the following terms for a single grouped join.
+
+| Remaining cost | Words |
+| --- | --- |
+| Values, last map and marker map | `F(2HW + 2 ceil(W/2) + 2 ceil(G/2))` |
+| Products | `FW(2(1+H) + H)` |
+| Marker selection | `3FHW` |
+| Two maps, products and marker selection | `4 ROUND` |
+
 For openings let `G` be the group count and use the same packing function `P`
 on thirds of `G`. Sending totals costs `6G` words. Group presence adds
 `10G + P(10) + 2P(64)` words. A threshold instead uses two targets per group.
@@ -599,9 +650,11 @@ the SPARQL source is
 Use UTF-8. The word `m` counts the supplied terms, in order, before any padding.
 It is zero without groups. The source is independent of the run identifier.
 
-**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/4`,
-the bytes of `Plan::to_text()`, then one line `sizes B h:q ...` per join with the
-register holders in `H_J` in order. The sizes are decimal. Each line ends
+**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/5`,
+the bytes of `Plan::to_text()`, then one line `sizes B l h:q ...` per join with
+the register holders in `H_J` in order. Append `layout columns` or `layout rows`
+for the chosen layout. The plan text itself includes this line just after `groups`
+only when the layout is forced. The sizes are decimal. Each line ends
 with a newline. If present, `source` followed by a space and 64 lowercase hex
 digits is the last line of the plan text, after `run`. A plan made with
 `Plan::new` omits this line unless given a hash with `Plan::with_source`.
@@ -664,35 +717,43 @@ Reconstruct the binary columns by XOR.
 For key text `k` use the N-Triples form of the terms with one space between terms.
 Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For join number `J` compute
 
-`h_d = SHA-512("sparq-mpc/three-party-run-key/2" ‖ run ‖ J ‖ K ‖ byte(d))`.
+`h = SHA-512("sparq-mpc/three-party-run-key/3" ‖ run ‖ J ‖ K)`.
 
-For `i = 0,…,3`, word `w_i` of `h_0` chooses place `floor(w_i (B−i) / 2^64)`
-in the increasing list of remaining bins. Remove the selected bin `b_i`.
-Bytes `16i` through `16i+15` of `h_1` form the little-endian row `r_i`.
+For `i = 0,1`, word `w_i` of `h` chooses place `floor(w_i (M−i) / 2^64)`
+in the increasing list of remaining buckets. Remove the selected bucket `u_i`.
+Bytes 16 through 31 and 32 through 47 give the two little-endian rows `r_0`
+and `r_1`. There is no byte after `K` in the hash input.
 
 *Register table.* Check the row limit before merging and, for pairs, the amount limit.
 Check these limits also when the holder sends no store. Use the same register
-rows for the local computation and for any store. For `h` in `H_J` use all four
+rows for the local computation and for any store. For `h` in `H_J` use both
 equations of each distinct key. Row `r_i` selects columns
-`start(b_i)+j` for its set bits `j`, least significant first. The selected words of
+`start(u_i)+j` for its set bits `j`, least significant first. The selected words of
 `S` XOR to zero. Bit 63 of each reconstructed word is zero and evaluation ignores
 that bit. For pairs the selected entries of `T` XOR to the sum of that key's amounts.
-Pack `floor(64/l)` entries per word, low first, with zero padding.
+Pack `floor(64/a_bits)` entries per word, low first, with zero padding.
 
 Require independent rows and the free columns given by lowest-bit elimination.
 For free column `j` use zero in `T` and the low 63 bits of word `j` of draw zero
 in `S`. The public ChaCha20 key is
 `H("sparq-mpc/three-party-store/1" ‖ D ‖ holder ‖ J)`, with the same chunks as above.
 The functions `JoinKey::store_rows`, `store_key` and `encode_store` compute this
-relation without links. The encoder returns unpacked amounts.
+relation without links. The encoder takes the bucket count `M` and returns unpacked amounts.
+In the example file `bucket` names the bucket size and `l` names the amount width.
 The file `crates/sparq-mpc/tests/data/three-party-store.txt` gives a worked
 example with both stores and two fact lookups. It also shows a holder's
 local matches, both forms of the local amount column and the tested pairs.
 
 *Fact table.* Check the row count before merging, and the values and groups, against their limits.
 
-- For each join there is an injective map `β` from distinct keys to their chosen bins.
-  For `β(k) = b_i` write `r_i` in the two words of bin `b_i`, low word first.
+The fact opening contains `placement`, one list of distinct keys and their bins
+per join, sorted by key. A register opening has no such lists. They stay private
+to the holder and provide a witness for the proof. A zero row alone cannot
+identify the key. No placement list is sent or added to the commitment.
+
+- For each join check that the list gives an injective map `β` of all distinct
+  keys to bins. For `β(k) = b` require `floor(b/l) = u_i` for one candidate.
+  Write `r_i` in the two words of bin `b`, low word first.
   For `Once` write two zero words instead exactly when the holder skips its own
   pair and `k` occurs in its register. This bin remains occupied. Every bin
   outside the image of `β` is empty and contains two zero words.
@@ -701,12 +762,12 @@ local matches, both forms of the local amount column and the tested pairs.
   bin. For individual rows the local column is these `B` numbers in bin order.
   For sums by bin it is `Σ_b a(b) v_k(b) mod p` for each column `k` of `v`,
   in group order followed by any presence indicators in group order.
-- *One join and at most 32 groups.* `v` has `G · B` elements. `v[gB + β(k)]` is the sum of the values of
+- *Columns.* `v` has `G · B` elements. `v[gB + β(k)]` is the sum of the values of
   the rows with key `k` and group `g`, and all other elements are 0. If the plan opens which groups have
   rows, `G · B` more elements say with 1 or 0 whether there is such a row.
   In every group the zero row of an empty bin forces both its value in `v`
   and its row indicator to be zero. A local match keeps both entries.
-- *Otherwise* merge rows with the same keys and group. Keep the merged rows
+- *Rows.* Merge rows with the same keys and group. Keep the merged rows
   in key order, breaking ties by group. With groups, put the groups in order,
   keep key order within each group and append a marker after each group,
   even an empty one. Pad at the end to `wide`.
@@ -798,3 +859,6 @@ The numbered references cover sharing, binning, reordering and related systems.
     <https://doi.org/10.1007/978-3-030-64840-4_12>
 14. Asharov et al. Efficient Secure Three-Party Sorting with Applications to Data Analysis and Heavy Hitters.
     CCS. <https://doi.org/10.1145/3548606.3560691>
+15. M. Dietzfelbinger, C. Weidling. Balanced allocation and dictionaries with tightly packed
+    constant size bins. Theoretical Computer Science 380(1–2), 2007, pp. 47–68.
+    <https://www.sciencedirect.com/science/article/pii/S0304397507001570>

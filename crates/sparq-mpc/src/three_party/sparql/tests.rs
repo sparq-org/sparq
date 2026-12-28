@@ -71,6 +71,7 @@ fn the_source_hashes_the_original_bytes_and_ordered_terms() {
     let text = "PREFIX : <urn:x:>\nSELECT ?g (SUM(?v) AS ?t) WHERE { \
                 GRAPH ?a { ?p :p :é } GRAPH ?b { ?p :pay ?v ; :group ?g } } GROUP BY ?g\n";
     let limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![1],
         register_rows: vec![vec![1]],
         max_value: 10,
@@ -124,6 +125,7 @@ fn another_source_is_refused_before_sharing_or_reading_an_answer() {
     ] {
         let query = SumQuery::parse(text).unwrap();
         let limits = Limits {
+            layout: Layout::Cheapest,
             fact_rows: vec![2],
             register_rows: vec![vec![2]],
             max_value: 10,
@@ -205,6 +207,7 @@ fn a_run_gives_the_solutions_of_the_query_on_all_graphs() {
         for round in 0..6 {
             let data = credentials(&mut draw, 3);
             let limits = Limits {
+                layout: Layout::Cheapest,
                 fact_rows: vec![24; 3],
                 register_rows: vec![vec![24; 3]; query.registers.len()],
                 max_value: 30,
@@ -214,18 +217,30 @@ fn a_run_gives_the_solutions_of_the_query_on_all_graphs() {
                 .iter()
                 .map(|text| query.rows(&load(text), &limits).unwrap())
                 .collect();
-            let plan = query.plan(&limits, [round; 32]).unwrap();
-            let [outcome, ..] = run_in_process(&plan, &holders).unwrap();
-            let answer = query.solutions(&plan, &outcome.answer, &limits).unwrap();
-            let expected = sparq_engine::query(&load(&with_merge(&data.concat())), &text).unwrap();
-            assert_eq!(answer.vars, expected.vars);
-            assert_eq!(
-                sorted(&answer),
-                sorted(&expected),
-                "{text}\n{}",
-                data.concat()
-            );
-            different.insert(format!("{:?}", sorted(&expected)));
+            let plan_groups = if query.group.is_some() {
+                limits.groups.len().max(2)
+            } else {
+                1
+            };
+            for layout in super::super::tests::layouts(query.registers.len(), plan_groups) {
+                let limits = Limits {
+                    layout,
+                    ..limits.clone()
+                };
+                let plan = query.plan(&limits, [round; 32]).unwrap();
+                let [outcome, ..] = run_in_process(&plan, &holders).unwrap();
+                let answer = query.solutions(&plan, &outcome.answer, &limits).unwrap();
+                let expected =
+                    sparq_engine::query(&load(&with_merge(&data.concat())), &text).unwrap();
+                assert_eq!(answer.vars, expected.vars);
+                assert_eq!(
+                    sorted(&answer),
+                    sorted(&expected),
+                    "{text}\n{}",
+                    data.concat()
+                );
+                different.insert(format!("{:?}", sorted(&expected)));
+            }
         }
     }
     assert!(
@@ -243,6 +258,7 @@ fn a_single_group_without_a_row_has_no_solution() {
     );
     let query = SumQuery::parse(&text).unwrap();
     let limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![2],
         register_rows: vec![vec![2]],
         max_value: 30,
@@ -255,12 +271,20 @@ fn a_single_group_without_a_row_has_no_solution() {
     let member = "<urn:x:p> <urn:x:applies> <urn:x:flat> <urn:x:b> .\n";
     for (data, solutions) in [(pay.clone(), 0), (pay + member, 1)] {
         let rows = query.rows(&load(&data), &limits).unwrap();
-        let plan = query.plan(&limits, [3; 32]).unwrap();
-        let [outcome, ..] = run_in_process(&plan, &[rows]).unwrap();
-        let answer = query.solutions(&plan, &outcome.answer, &limits).unwrap();
-        let expected = sparq_engine::query(&load(&data), &text).unwrap();
-        assert_eq!(answer.rows.len(), solutions);
-        assert_eq!(sorted(&answer), sorted(&expected));
+        for layout in [Layout::Columns, Layout::Rows] {
+            let limits = Limits {
+                layout,
+                ..limits.clone()
+            };
+            let plan = query.plan(&limits, [3; 32]).unwrap();
+            assert_eq!(plan.query().layout, layout);
+            assert_eq!(plan.needs_rows(), layout == Layout::Rows);
+            let [outcome, ..] = run_in_process(&plan, std::slice::from_ref(&rows)).unwrap();
+            let answer = query.solutions(&plan, &outcome.answer, &limits).unwrap();
+            let expected = sparq_engine::query(&load(&data), &text).unwrap();
+            assert_eq!(answer.rows.len(), solutions);
+            assert_eq!(sorted(&answer), sorted(&expected));
+        }
     }
 }
 
@@ -333,6 +357,7 @@ fn data_that_the_engine_cannot_use_is_refused() {
     ))
     .unwrap();
     let limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![2],
         register_rows: vec![vec![2]],
         max_value: 100,
@@ -431,6 +456,7 @@ fn the_base_of_the_query_holds_for_every_table() {
             GRAPH ?w { ?p <pay> ?v FILTER(IRI(\"q\") != ?p) } }";
     let query = SumQuery::parse(text).unwrap();
     let limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![2],
         register_rows: vec![vec![2]],
         max_value: 100,

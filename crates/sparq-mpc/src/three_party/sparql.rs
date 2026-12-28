@@ -33,7 +33,9 @@ use spargebra::{Query as Sparql, SparqlParser};
 use sparq_core::Graph;
 use sparq_engine::{query_prepared, PreparedQuery, QueryResult};
 
-use super::{Answer, FactRow, HolderRows, Join, JoinKey, Output, Plan, Query, RegisterRow, Weight};
+use super::{
+    Answer, FactRow, HolderRows, Join, JoinKey, Layout, Output, Plan, Query, RegisterRow, Weight,
+};
 use crate::partial::MpcError;
 
 const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -89,6 +91,8 @@ pub struct Limits {
     pub max_value: u64,
     /// The terms that the group variable can have. Empty for a query without groups.
     pub groups: Vec<Term>,
+    /// Requested layout. Use [`Layout::Cheapest`] to choose by cost.
+    pub layout: Layout,
 }
 
 fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
@@ -308,6 +312,7 @@ impl SumQuery {
         let joins = self.registers.iter().zip(&limits.register_rows);
         let plan = Plan::new(
             Query {
+                layout: limits.layout,
                 fact_rows: limits.fact_rows.clone(),
                 joins: joins
                     .map(|(register, rows)| Join {

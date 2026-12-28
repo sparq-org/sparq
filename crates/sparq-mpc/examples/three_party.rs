@@ -31,6 +31,7 @@
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+//! One optional line `layout columns` or `layout rows` forces the layout.
 //! Holders and parties compare the query and the ordered group list through the plan.
 //! Use identical query bytes, including white space.
 
@@ -45,7 +46,7 @@ use sparq_core::Graph;
 use sparq_mpc::three_party::sparql::{Limits, SumQuery};
 use sparq_mpc::three_party::{
     connect_holder, connect_party, digest_hex, run, run_in_process, share_rows, Answer, FactRow,
-    HolderRows, JoinKey, Outcome, Party, Plan, RegisterRow,
+    HolderRows, JoinKey, Layout, Outcome, Party, Plan, RegisterRow,
 };
 
 /// How long a program waits for the others to start. A holder first reads and checks its data.
@@ -313,6 +314,7 @@ fn read_graph(path: &str) -> Result<Graph> {
 
 fn read_limits(path: &str) -> Result<Limits> {
     let mut limits = Limits {
+        layout: Layout::Cheapest,
         fact_rows: vec![],
         register_rows: vec![],
         max_value: 1,
@@ -337,6 +339,14 @@ fn read_limits(path: &str) -> Result<Limits> {
             "register" => limits.register_rows.push(rows()?),
             "max-value" => limits.max_value = values.parse()?,
             "group" => limits.groups.push(values.parse()?),
+            "layout" if limits.layout == Layout::Cheapest => {
+                limits.layout = match values.trim() {
+                    "rows" => Layout::Rows,
+                    "columns" => Layout::Columns,
+                    _ => return Err(format!("unknown layout: {values}").into()),
+                };
+            }
+            "layout" => return Err("two layout lines".into()),
             _ => return Err(format!("an unknown limit: {line}").into()),
         }
     }
@@ -441,4 +451,19 @@ fn json_prints_the_plan_digest_in_hash_order() {
         phases: vec![],
     };
     assert!(json(0, &outcome, 0.0).contains(&format!(r#""plan":"{expected}""#)));
+}
+
+#[test]
+fn limits_read_one_optional_layout() {
+    let path = std::env::temp_dir().join(format!("sparq-layout-{}", std::process::id()));
+    let read = |line: &str| {
+        std::fs::write(&path, format!("fact 2\nregister 2\n{line}")).unwrap();
+        read_limits(path.to_str().unwrap())
+    };
+    assert_eq!(read("").unwrap().layout, Layout::Cheapest);
+    assert_eq!(read("layout rows").unwrap().layout, Layout::Rows);
+    assert_eq!(read("layout columns").unwrap().layout, Layout::Columns);
+    assert!(read("layout rows\nlayout columns").is_err());
+    assert!(read("layout unknown").is_err());
+    std::fs::remove_file(path).unwrap();
 }

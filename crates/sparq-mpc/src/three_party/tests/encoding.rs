@@ -19,6 +19,7 @@ struct Sent {
     messages: [VecDeque<Vec<u64>>; 3],
     plan: [u64; 4],
     holder: u64,
+    placement: Vec<Vec<(JoinKey, usize)>>,
     /// The hash of each part of the table that is being read.
     hashes: Vec<Sha256>,
 }
@@ -35,7 +36,17 @@ impl Sent {
             ends.push(b);
             a
         });
-        let commitments = share_rows(plan, holder, rows, &mut links).unwrap();
+        let (commitments, openings) =
+            share_rows_with_openings(plan, holder, rows, &mut links).unwrap();
+        let mut placement = vec![];
+        for opening in openings {
+            if opening.table == plan.sizes.len() {
+                assert_eq!(opening.placement.len(), plan.sizes.len());
+                placement = opening.placement;
+            } else {
+                assert!(opening.placement.is_empty());
+            }
+        }
         drop(links);
         let mut messages: Vec<VecDeque<Vec<u64>>> = ends
             .into_iter()
@@ -58,6 +69,7 @@ impl Sent {
             messages: messages.try_into().ok().unwrap(),
             plan: plan.digest(),
             holder: holder as u64,
+            placement,
             hashes: vec![],
         };
         (sent, commitments)
@@ -157,23 +169,23 @@ impl Sent {
     }
 }
 
-/// Draw from a shrinking list of free bins.
+/// Draw from a shrinking list of free buckets.
 fn candidates(plan: &Plan, join: usize, k: u64) -> Vec<(usize, u128)> {
     let mut hash = Sha512::new();
-    hash.update(b"sparq-mpc/three-party-run-key/2\0");
+    hash.update(b"sparq-mpc/three-party-run-key/3\0");
     hash.update(plan.run);
     hash.update((join as u64).to_le_bytes());
     let term = format!("sparq-mpc/three-party-key/1\0<https://example.org/{join}/{k}>");
     hash.update(Sha256::digest(term));
-    let h = hash.clone().chain_update([0]).finalize();
-    let rows = hash.chain_update([1]).finalize();
-    let mut free: Vec<_> = (0..plan.sizes[join].bins).collect();
-    (0..4)
+    let h = hash.finalize();
+    let size = &plan.sizes[join];
+    let mut free: Vec<_> = (0..size.bins / size.bucket).collect();
+    (0..2)
         .map(|i| {
             let w = u64::from_le_bytes(h[8 * i..][..8].try_into().unwrap());
-            let bin = free.remove(((u128::from(w) * free.len() as u128) >> 64) as usize);
-            let row = u128::from_le_bytes(rows[16 * i..][..16].try_into().unwrap());
-            (bin, row)
+            let bucket = free.remove(((u128::from(w) * free.len() as u128) >> 64) as usize);
+            let row = u128::from_le_bytes(h[16 * (i + 1)..][..16].try_into().unwrap());
+            (bucket, row)
         })
         .collect()
 }
@@ -188,7 +200,7 @@ fn check_register(
     rows: &[(u64, u64)],
 ) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
     let start = |b: usize| (b * step / 64) * 4;
-    let len = start(plan.sizes[join].bins - 1) + 128;
+    let len = start(plan.sizes[join].bins / plan.sizes[join].bucket - 1) + 128;
     let mut amounts = HashMap::<u64, u64>::new();
     for &(k, a) in rows {
         *amounts.entry(k).or_default() += a;
@@ -281,7 +293,11 @@ fn assigned(plan: &Plan, join: usize, mut keys: Vec<u64>) -> HashMap<u64, usize>
         let mut queue = VecDeque::from([(key, vec![])]);
         'search: loop {
             let (k, path) = queue.pop_front().unwrap();
-            for (bin, _) in candidates(plan, join, k) {
+            let width = plan.sizes[join].bucket;
+            for bin in candidates(plan, join, k)
+                .into_iter()
+                .flat_map(|(u, _)| u * width..(u + 1) * width)
+            {
                 if seen.insert(bin) {
                     let mut next = path.clone();
                     next.push((bin, k));
@@ -304,17 +320,20 @@ fn check_rows(sent: &mut Sent, plan: &Plan, tables: &Tables) -> Vec<HashMap<u64,
     for (j, size) in plan.sizes.iter().enumerate() {
         let words = sent.column(2 * size.bins, true);
         let placed = assigned(plan, j, tables.fact[h].iter().map(|r| r.0[j]).collect());
+        let mut expected_places: Vec<_> = placed.iter().map(|(&k, &b)| (key(j, k), b)).collect();
+        expected_places.sort_unstable();
+        assert!(sent.placement[j] == expected_places);
         let spec = &plan.query.joins[j];
         let multiple = spec.register_rows.iter().filter(|&&n| n > 0).count() > 1;
         let mut expected = vec![0; size.bins];
         for (&k, &b) in &placed {
             let own = multiple && tables.registers[j][h].iter().any(|&(r, _)| r == k);
+            let (_, row) = candidates(plan, j, k)
+                .into_iter()
+                .find(|&(u, _)| u == b / size.bucket)
+                .expect("bin in a candidate bucket");
             if !(own && spec.weight == Weight::Once) {
-                expected[b] = candidates(plan, j, k)
-                    .into_iter()
-                    .find(|&(i, _)| i == b)
-                    .unwrap()
-                    .1;
+                expected[b] = row;
             }
         }
         for (pair, row) in words.chunks_exact(2).zip(expected) {
@@ -347,7 +366,7 @@ fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables) {
     };
     let groups = plan.query.groups;
     let shows = groups > 1 && plan.query.output == Output::Total;
-    if places.len() == 1 && groups <= MAX_COLUMN_GROUPS {
+    if !plan.needs_rows() {
         let bins = plan.sizes[0].bins;
         let mut expected = vec![0; groups * bins];
         let mut exists = expected.clone();
@@ -468,7 +487,7 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
         (vec![PAIRS], 3),
         (vec![Weight::Once], 3),
         (vec![PAIRS, Weight::Once, PAIRS], 3),
-        (vec![Weight::Once], MAX_COLUMN_GROUPS + 1),
+        (vec![Weight::Once], 33),
         (vec![Weight::Once, PAIRS], 1),
         (vec![Weight::Once, PAIRS], 3),
         (vec![Weight::Once, PAIRS, Weight::Once], 3),
@@ -477,34 +496,48 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
         let tables = random_tables(&mut stream, &[4, 5, 20], &registers, 12, groups);
         for output in [Output::Total, Output::Above(3)] {
             let query = tables.query(&weights, groups, output);
-            let plan = Plan::new(query, [21; 32]).unwrap();
-            let mut text = format!("sparq-mpc/three-party-plan/4\0{}", plan.to_text());
-            for sizes in &plan.sizes {
-                let steps = sizes.steps.iter().map(|(h, step)| format!(" {h}:{step}"));
-                let (steps, bins) = (steps.collect::<String>(), sizes.bins);
-                text += &format!("sizes {bins}{steps}\n");
-            }
-            assert_eq!(plan.digest(), plan::words(&Sha256::digest(text)));
-            for (holder, rows) in tables.rows().iter().enumerate() {
-                let (mut sent, commitments) = Sent::of(&plan, holder, rows);
-                let mut commitment = commitments.iter();
-                for join in 0..weights.len() {
-                    let step = plan.sizes[join].steps.iter().find(|l| l.0 == holder);
-                    if let Some(&(_, step)) = step {
-                        sent.begin_table(join as u64);
-                        let rows = &tables.registers[join][holder];
-                        check_register(&mut sent, &plan, join, step, rows);
-                        sent.end_table(commitment.next().unwrap());
-                    }
+            for layout in layouts(weights.len(), groups) {
+                let plan = Plan::new(
+                    Query {
+                        layout,
+                        ..query.clone()
+                    },
+                    [21; 32],
+                )
+                .unwrap();
+                let mut text = format!("sparq-mpc/three-party-plan/5\0{}", plan.to_text());
+                for sizes in &plan.sizes {
+                    let steps = sizes.steps.iter().map(|(h, step)| format!(" {h}:{step}"));
+                    let (steps, bins) = (steps.collect::<String>(), sizes.bins);
+                    text += &format!("sizes {bins} {}{steps}\n", sizes.bucket);
                 }
-                sent.begin_table(weights.len() as u64);
-                check_fact(&mut sent, &plan, &tables);
-                sent.end_table(commitment.next().unwrap());
-                assert!(commitment.next().is_none());
-                let list: Vec<u64> = commitments.concat().concat();
-                for messages in &mut sent.messages {
-                    assert_eq!(messages.pop_front(), Some(list.clone()));
-                    assert!(messages.is_empty());
+                text += if plan.needs_rows() {
+                    "layout rows\n"
+                } else {
+                    "layout columns\n"
+                };
+                assert_eq!(plan.digest(), plan::words(&Sha256::digest(text)));
+                for (holder, rows) in tables.rows().iter().enumerate() {
+                    let (mut sent, commitments) = Sent::of(&plan, holder, rows);
+                    let mut commitment = commitments.iter();
+                    for join in 0..weights.len() {
+                        let step = plan.sizes[join].steps.iter().find(|l| l.0 == holder);
+                        if let Some(&(_, step)) = step {
+                            sent.begin_table(join as u64);
+                            let rows = &tables.registers[join][holder];
+                            check_register(&mut sent, &plan, join, step, rows);
+                            sent.end_table(commitment.next().unwrap());
+                        }
+                    }
+                    sent.begin_table(weights.len() as u64);
+                    check_fact(&mut sent, &plan, &tables);
+                    sent.end_table(commitment.next().unwrap());
+                    assert!(commitment.next().is_none());
+                    let list: Vec<u64> = commitments.concat().concat();
+                    for messages in &mut sent.messages {
+                        assert_eq!(messages.pop_front(), Some(list.clone()));
+                        assert!(messages.is_empty());
+                    }
                 }
             }
         }
@@ -519,11 +552,12 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
     };
     let rows = tables.rows();
     for weight in [Weight::Once, PAIRS] {
-        for (limit, together) in [(4, true), (4096, false)] {
+        for (limit, together) in [(4, true), (5000, false)] {
             let groups = 16;
             let mut query = tables.query(&[weight], groups, Output::Total);
             query.fact_rows[0] = limit;
-            let plan = Plan::new(query, [71; 32]).unwrap();
+            query.layout = Layout::Columns;
+            let plan = Plan::new(query.clone(), [71; 32]).unwrap();
             assert_eq!(plan.sums_with_tests(), together);
             let sizes = &plan.sizes[0];
             let bins = sizes.bins;
@@ -546,13 +580,14 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
             for &(h, step) in &sizes.steps {
                 let (mut register, _) = Sent::of(&plan, h, &rows[h]);
                 register.begin_table(0);
-                let len = store::length(bins, step);
+                let len = store::length(bins / sizes.bucket, step);
                 let evaluate = |table: [Vec<u64>; 3], mask| {
                     let mut result = vec![0; bins];
                     for i in 0..3 {
                         let j = (i + 1) % 3;
                         let share = store::evaluate(
                             step,
+                            sizes.bucket,
                             (&parts[i], &parts[j]),
                             (&table[i], &table[j]),
                             mask,
@@ -582,6 +617,15 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
             expected[1] = Some(0);
             let outcomes = run_in_process(&plan, &rows).unwrap();
             assert_eq!(outcomes[0].answer, Answer::Totals(expected));
+            query.layout = Layout::Rows;
+            let by_row = Plan::new(query, [71; 32]).unwrap();
+            let (mut fact, _) = Sent::of(&by_row, 0, &rows[0]);
+            fact.begin_table(1);
+            check_fact(&mut fact, &by_row, &tables);
+            assert_eq!(
+                run_in_process(&by_row, &rows).unwrap()[0].answer,
+                outcomes[0].answer
+            );
         }
     }
 }
@@ -634,29 +678,45 @@ fn store_vector_for_an_independent_encoder() {
     let (h, q) = sizes.steps[0];
     assert_eq!(h, holder);
     let bits = plan.query.joins[join].bits(holder).unwrap();
-    let digest = plan.digest();
-    let stream = store_key(&digest, holder, join);
+    let bucket = sizes.bucket;
+    let buckets = bins / bucket;
+    let suffix = format!("sizes {bins} {bucket} {holder}:{q}\nlayout columns\n");
+    let hash = Sha256::digest(format!(
+        "sparq-mpc/three-party-plan/5\0{}{suffix}",
+        plan.to_text()
+    ));
+    let digest = plan::words(&hash);
+    assert_eq!(plan.digest(), digest);
+    let mut stream_hash = Sha256::new();
+    stream_hash.update(b"sparq-mpc/three-party-store/1\0");
+    stream_hash.update(hash);
+    update(&mut stream_hash, &[holder as u64, join as u64]);
+    let stream: [u8; 32] = stream_hash.finalize().into();
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mut out = format!("plan\n{}end_plan\n", plan.to_text());
-    writeln!(out, "sizes {bins} {holder}:{q}").unwrap();
-    writeln!(out, "digest {}", digest_hex(&digest)).unwrap();
+    out += &suffix;
+    writeln!(out, "digest {}", hex(&hash)).unwrap();
     writeln!(
         out,
         "holder {holder}\njoin {join}\nstream_key {}",
         hex(&stream)
     )
     .unwrap();
-    writeln!(out, "B {bins}\nq {q}\nl {bits}").unwrap();
+    writeln!(
+        out,
+        "B {bins}\nbucket {bucket}\nM {buckets}\nq {q}\nl {bits}"
+    )
+    .unwrap();
     out +=
         "# Hashes and stream key are hex bytes. Rows, stores and dot products are hex integers.\n";
     let describe = |out: &mut String, k: u64| {
-        let key = key(join, k).store_rows(plan.run(), join, bins);
+        let key = key(join, k).store_rows(plan.run(), join, buckets);
         let term = format!("<https://example.org/{join}/{k}>");
         let hash = Sha256::digest(format!("sparq-mpc/three-party-key/1\0{term}"));
         writeln!(out, "key {term}\nkey_hash {}", hex(&hash)).unwrap();
         for (i, (b, r)) in candidates(&plan, join, k).into_iter().enumerate() {
-            assert_eq!((key.bins[i], key.rows[i]), (b, r));
-            writeln!(out, "candidate {i} bin {b} row {r:032x}").unwrap();
+            assert_eq!((key.buckets[i], key.rows[i]), (b, r));
+            writeln!(out, "candidate {i} bucket {b} row {r:032x}").unwrap();
         }
         key
     };
@@ -672,7 +732,7 @@ fn store_vector_for_an_independent_encoder() {
     let (mut sent, _) = Sent::of(&plan, holder, &rows[holder]);
     sent.begin_table(join as u64);
     let (s, t, packed) = check_register(&mut sent, &plan, join, q, register);
-    let (matches, amounts) = encode_store(bins, q, true, &keys, stream).unwrap();
+    let (matches, amounts) = encode_store(buckets, q, true, &keys, stream).unwrap();
     assert_eq!(matches, s);
     assert_eq!(amounts.unwrap(), t);
     assert_eq!(store::pack(&t, bits), packed);
@@ -695,18 +755,23 @@ fn store_vector_for_an_independent_encoder() {
         let (i, (_, row)) = candidates(&plan, join, k)
             .into_iter()
             .enumerate()
-            .find(|(_, (bin, _))| *bin == b)
+            .find(|(_, (u, _))| *u == b / plan.sizes[0].bucket)
             .unwrap();
         let dot = |store: &[u64]| {
             (0..128)
                 .filter(|&j| row >> j & 1 == 1)
-                .fold(0, |v, j| v ^ store[4 * (b * q / 64) + j])
+                .fold(0, |v, j| v ^ store[4 * (b / bucket * q / 64) + j])
         };
         let (test, amount) = (dot(&s), dot(&t));
         let weight = if test == 0 { amount } else { 0 };
         assert_eq!(test == 0, k == 1);
         assert_eq!(weight, if k == 1 { 7 } else { 0 });
-        writeln!(out, "chosen {i} bin {b} row {row:032x}").unwrap();
+        writeln!(
+            out,
+            "chosen {i} bucket {} bin {b} row {row:032x}",
+            b / bucket
+        )
+        .unwrap();
         writeln!(
             out,
             "dot_S {test:016x} dot_T {amount:02x} match {} weight {weight}",
@@ -731,7 +796,7 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
     let term = |k| format!("<https://example.org/0/{k}>");
     *out += "\n# Same run and join 0. Holder 1 keeps the three register rows above.\n";
     *out += "# Holder 0 is the only fact holder. Its register has no store or commitment.\n";
-    *out += "fact 3 0\nregister_limits 3 3\nB 4\n";
+    *out += "fact 3 0\nregister_limits 3 3\nB 8\nbucket 4\nM 2\n";
     for &(k, a) in &registers[0] {
         writeln!(out, "register holder 0 key {} amount {a}", term(k)).unwrap();
     }
@@ -744,8 +809,14 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
 
     let pairs = Weight::Pairs { max_amount: 15 };
     let check_plan = |weight, groups| {
-        let plan = Plan::new(tables.query(&[weight], groups, Output::Total), run).unwrap();
-        assert_eq!(plan.sizes[0].bins, 4);
+        let mut query = tables.query(&[weight], groups, Output::Total);
+        query.layout = if groups == 33 {
+            Layout::Rows
+        } else {
+            Layout::Columns
+        };
+        let plan = Plan::new(query, run).unwrap();
+        assert_eq!((plan.sizes[0].bins, plan.sizes[0].bucket), (8, 4));
         assert_eq!(plan.tested(0), tested);
         assert!(!plan.shares_register(0, 0) && plan.shares_register(0, 1));
         let (mut sent, commitments) = Sent::of(&plan, 0, &rows[0]);
@@ -758,8 +829,12 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
 
     for (weight, mode) in [(Weight::Once, "once"), (pairs, "pairs:15")] {
         let plan = check_plan(weight, 2);
-        writeln!(out, "\n{mode} holder 0 groups 2 output total").unwrap();
-        let mut own = [0; 4];
+        writeln!(
+            out,
+            "\n{mode} holder 0 groups 2 output total\nlayout columns"
+        )
+        .unwrap();
+        let mut own = [0; 8];
         let mut sums = [0; 4];
         let facts = &tables.fact[0];
         let places = assigned(&plan, 0, facts.iter().map(|r| r.0[0]).collect());
@@ -779,7 +854,7 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
             let (i, (_, mut row)) = candidates(&plan, 0, k)
                 .into_iter()
                 .enumerate()
-                .find(|(_, (bin, _))| *bin == b)
+                .find(|(_, (u, _))| *u == b / plan.sizes[0].bucket)
                 .unwrap();
             if weight == pairs {
                 *amount = registers[0]
@@ -794,8 +869,9 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
             }
             writeln!(
                 out,
-                "bin {b} key {} {kind} group {g} value {v} chosen {i} row {row:032x}",
-                term(k)
+                "bin {b} key {} {kind} group {g} value {v} chosen {i} bucket {} row {row:032x}",
+                term(k),
+                b / plan.sizes[0].bucket
             )
             .unwrap();
         }
@@ -810,8 +886,11 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
 
             check_plan(pairs, 33);
             *out += "# With 33 groups the same bins supply the amounts for individual rows.\n";
-            *out += "pairs:15 holder 0 groups 33 output total\n";
-            writeln!(out, "own_bins {} {} {} {}", own[0], own[1], own[2], own[3]).unwrap();
+            *out += "pairs:15 holder 0 groups 33 output total\nlayout rows\nown_bins";
+            for a in own {
+                write!(out, " {a}").unwrap();
+            }
+            out.push('\n');
         }
     }
 }
@@ -825,38 +904,47 @@ fn local_columns_are_shared_and_committed_without_a_register_store() {
     let rows = tables.rows();
     for groups in [3, 33] {
         for weight in [Weight::Once, PAIRS] {
-            let plan = Plan::new(tables.query(&[weight], groups, Output::Total), [42; 32]).unwrap();
-            let (mut sent, commitments) = Sent::of(&plan, 0, &rows[0]);
-            assert_eq!(commitments.len(), 1);
-            sent.begin_table(1);
-            check_fact(&mut sent, &plan, &tables);
-            sent.end_table(&commitments[0]);
-            for messages in sent.messages {
-                assert_eq!(messages.len(), 1);
-            }
-            // Third fact column is the local amount or the local sums.
-            // Check the bits of each word, including sums that are zero.
-            let index = if weight == PAIRS { 2 } else { 0 };
-            let width = if weight == PAIRS { 61 } else { 64 };
-            let mut ones = vec![];
-            for i in 0..128 {
-                let (sent, _) = Sent::of(&plan, 0, &rows[0]);
-                let words: Vec<_> = sent.messages.iter().flat_map(|m| &m[index]).collect();
-                if i == 0 {
-                    ones.resize(words.len(), 0);
+            for layout in layouts(1, groups) {
+                let plan = Plan::new(
+                    Query {
+                        layout,
+                        ..tables.query(&[weight], groups, Output::Total)
+                    },
+                    [42; 32],
+                )
+                .unwrap();
+                let (mut sent, commitments) = Sent::of(&plan, 0, &rows[0]);
+                assert_eq!(commitments.len(), 1);
+                sent.begin_table(1);
+                check_fact(&mut sent, &plan, &tables);
+                sent.end_table(&commitments[0]);
+                for messages in sent.messages {
+                    assert_eq!(messages.len(), 1);
                 }
-                assert_eq!(ones.len(), words.len());
-                for (count, &word) in ones.iter_mut().zip(words) {
-                    *count += word.count_ones();
-                    if width == 61 {
-                        assert!(word < math::P);
+                // Third fact column is the local amount or the local sums.
+                // Check the bits of each word, including sums that are zero.
+                let index = if weight == PAIRS { 2 } else { 0 };
+                let width = if weight == PAIRS { 61 } else { 64 };
+                let mut ones = vec![];
+                for i in 0..128 {
+                    let (sent, _) = Sent::of(&plan, 0, &rows[0]);
+                    let words: Vec<_> = sent.messages.iter().flat_map(|m| &m[index]).collect();
+                    if i == 0 {
+                        ones.resize(words.len(), 0);
+                    }
+                    assert_eq!(ones.len(), words.len());
+                    for (count, &word) in ones.iter_mut().zip(words) {
+                        *count += word.count_ones();
+                        if width == 61 {
+                            assert!(word < math::P);
+                        }
                     }
                 }
-            }
-            assert!(!ones.is_empty());
-            for count in ones {
-                let bits = f64::from(128 * width);
-                assert!((f64::from(count) - bits / 2.0).abs() < 4.0 * bits.sqrt());
+                assert!(!ones.is_empty());
+                for count in ones {
+                    let bits = f64::from(128 * width);
+                    assert!((f64::from(count) - bits / 2.0).abs() < 4.0 * bits.sqrt());
+                }
             }
         }
     }

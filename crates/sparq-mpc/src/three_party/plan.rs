@@ -1,8 +1,8 @@
 //! The public plan of a run includes the query, sizes, run identifier and any source hash.
 //!
 //! Every program computes the same plan from the same text. The sizes that the plan adds are the
-//! number of bins and the step of each binary store.
-//! [`placement_bound`] and [`store_bound`] give the probability that a holder's keys do not fit.
+//! layout, the number of bins, the bucket size and the step of each binary store.
+//! [`placement_bound`] and [`store_bound`] bound the probability that a holder's keys do not fit.
 
 use std::ops::Range;
 
@@ -20,14 +20,11 @@ pub const FAILURE_BITS: u32 = 45;
 /// This is not a memory limit. A plan below it can need more memory than one machine has.
 pub const MAX_TESTS: u64 = 1 << 31;
 
-/// Largest step of a store, in sixteenths of a column per bin.
+/// Largest step of a store, in sixteenths of a column per bucket.
 pub(crate) const MAX_STEP: usize = 64 * 16;
 
-/// How many bins a key can go to.
-pub(crate) const CHOICES: usize = 4;
-
-/// Groups up to this number get one column of values each. More groups use a hidden reordering.
-pub const MAX_COLUMN_GROUPS: usize = 32;
+/// Different candidate buckets of each key.
+pub(crate) const CHOICES: usize = 2;
 
 const MAX_ROWS: usize = 1 << 28;
 const MAX_HOLDERS: usize = 1 << 10;
@@ -65,6 +62,18 @@ pub struct Join {
     pub weight: Weight,
 }
 
+/// How to bring join weights to the values of a fact holder.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Choose by cost, preferring columns on a tie.
+    #[default]
+    Cheapest,
+    /// One value column per group. Requires a single join.
+    Columns,
+    /// Move weights to individual rows. Requires several joins or groups.
+    Rows,
+}
+
 /// The query and its public limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
@@ -74,6 +83,8 @@ pub struct Query {
     pub joins: Vec<Join>,
     /// How many groups there are. 1 means that the query has no groups.
     pub groups: usize,
+    /// Requested layout. Use [`Layout::Cheapest`] to let the planner choose.
+    pub layout: Layout,
     /// The largest value of a fact row.
     pub max_value: u64,
     /// What is opened.
@@ -85,11 +96,17 @@ pub struct Query {
 pub struct Sizes {
     /// Bins of one fact holder.
     pub bins: usize,
+    /// Consecutive bins in each bucket, either four or eight.
+    pub bucket: usize,
     /// Each tested register holder and the step of its store.
     pub steps: Vec<(usize, usize)>,
 }
 
 impl Sizes {
+    pub(crate) fn buckets(&self) -> usize {
+        self.bins / self.bucket
+    }
+
     pub(crate) fn step(&self, holder: usize) -> Option<usize> {
         self.steps
             .iter()
@@ -202,15 +219,6 @@ impl Join {
 }
 
 impl Query {
-    // Zero means the weights have to reach individual rows.
-    fn columns(&self) -> usize {
-        if self.joins.len() > 1 || self.groups > MAX_COLUMN_GROUPS {
-            0
-        } else {
-            self.groups * self.sums()
-        }
-    }
-
     fn sums(&self) -> usize {
         1 + usize::from(self.groups > 1 && self.output == Output::Total)
     }
@@ -223,6 +231,8 @@ impl Query {
 pub struct Plan {
     pub(crate) query: Query,
     pub(crate) sizes: Vec<Sizes>,
+    // Zero means weights go to individual rows.
+    columns: usize,
     pub(crate) tests: Vec<Tests>,
     /// The holders with fact rows.
     pub(crate) fact_holders: Vec<usize>,
@@ -239,6 +249,8 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 impl Plan {
     /// Plans `query` for `run` without a source. See [`Plan::with_source`].
     /// Refuses plans with more than [`MAX_TESTS`] bin and register holder comparisons.
+    /// Multiple joins require rows. One join without groups requires columns.
+    /// With one grouped join [`Layout::Cheapest`] compares both layouts.
     ///
     /// The run identifier picks the hash functions and is part of the digest that every message,
     /// commitment and seed is bound to. It must be random, used once, and unknown until all holders
@@ -254,6 +266,12 @@ impl Plan {
         }
         if query.groups == 0 || query.groups > MAX_GROUPS {
             return refuse(format!("a query has 1 to {MAX_GROUPS} groups"));
+        }
+        if query.layout == Layout::Columns && query.joins.len() > 1 {
+            return refuse("layout columns requires one join");
+        }
+        if query.layout == Layout::Rows && query.joins.len() == 1 && query.groups == 1 {
+            return refuse("layout rows requires several joins or groups");
         }
         let limits = query
             .joins
@@ -285,12 +303,41 @@ impl Plan {
             .iter()
             .map(|j| Tests::new(j, &fact_holders))
             .collect();
-        let sizes: Vec<_> = query
-            .joins
-            .iter()
-            .zip(&tests)
-            .map(|(join, tests)| join_sizes(join, rows, tests, query.columns(), query.groups))
-            .collect();
+        // Placement depends only on the common fact limit. Evaluate the
+        // two starting sizes once, even when comparing both layouts.
+        let starts = [8, 4].map(|bucket| (bucket, buckets_for(rows, bucket)));
+        let best = |join: &Join, tests: &Tests, columns| {
+            starts
+                .into_iter()
+                .map(|(bucket, buckets)| {
+                    join_sizes(join, rows, tests, columns, query.groups, bucket, buckets)
+                })
+                .min_by_key(|(_, cost)| *cost)
+                .expect("two bucket sizes")
+        };
+        let (sizes, columns) = if query.joins.len() > 1 || query.layout == Layout::Rows {
+            let sizes = query
+                .joins
+                .iter()
+                .zip(&tests)
+                .map(|(join, tests)| best(join, tests, 0).0)
+                .collect();
+            (sizes, 0)
+        } else {
+            let columns = query.groups * query.sums();
+            let single = |columns| best(&query.joins[0], &tests[0], columns);
+            let (by_bin, words) = single(columns);
+            if query.groups > 1 && query.layout == Layout::Cheapest {
+                let (by_row, cost) = single(0);
+                if cost + (row_extra(&query, fact_holders.len(), rows) as u128) < words {
+                    (vec![by_row], 0)
+                } else {
+                    (vec![by_bin], columns)
+                }
+            } else {
+                (vec![by_bin], columns)
+            }
+        };
         let comparisons = sizes
             .iter()
             .zip(&tests)
@@ -308,6 +355,7 @@ impl Plan {
         Ok(Plan {
             query,
             sizes,
+            columns,
             tests,
             fact_holders,
             rows,
@@ -382,7 +430,7 @@ impl Plan {
 
     /// Whether the weights have to reach the single rows of a holder, and not only its keys.
     pub(crate) fn needs_rows(&self) -> bool {
-        self.query.columns() == 0
+        self.columns == 0
     }
 
     /// Whether the sums are computed together with the zero tests.
@@ -392,7 +440,7 @@ impl Plan {
                 &self.sizes[0],
                 &self.query.joins[0],
                 &self.tests[0],
-                self.query.columns(),
+                self.columns,
                 0,
             )
             .1
@@ -459,21 +507,28 @@ impl Plan {
 
     /// Programs compare this SHA-256 digest before they start. It covers the version tag,
     /// [`Plan::to_text`] including the run and any source, and one line per join with
-    /// the bin count and the tested register holders and their steps.
+    /// the bin count, bucket size and tested register holders and steps.
+    /// A final line gives the selected layout even when the choice was automatic.
     /// Use [`digest_hex`] for the bytes in hash order.
     pub fn digest(&self) -> [u64; 4] {
-        let mut text = format!("sparq-mpc/three-party-plan/4\0{}", self.to_text());
+        let mut text = format!("sparq-mpc/three-party-plan/5\0{}", self.to_text());
         for sizes in &self.sizes {
-            text += &format!("sizes {}", sizes.bins);
+            text += &format!("sizes {} {}", sizes.bins, sizes.bucket);
             for (holder, step) in &sizes.steps {
                 text += &format!(" {holder}:{step}");
             }
             text += "\n";
         }
+        text += if self.needs_rows() {
+            "layout rows\n"
+        } else {
+            "layout columns\n"
+        };
         words(&Sha256::digest(text))
     }
 
     /// The plan as text, which [`Plan::from_text`] reads.
+    /// A forced layout follows the group count. Automatic selection omits this line.
     /// If present, the source is the last line, after the run identifier.
     pub fn to_text(&self) -> String {
         let list = |l: &[usize]| l.iter().map(|n| format!(" {n}")).collect::<String>();
@@ -485,10 +540,13 @@ impl Plan {
             };
             out += &format!("register {weight}{}\n", list(&join.register_rows));
         }
-        out += &format!(
-            "groups {}\nmax-value {}\n",
-            self.query.groups, self.query.max_value
-        );
+        out += &format!("groups {}\n", self.query.groups);
+        out += match self.query.layout {
+            Layout::Cheapest => "",
+            Layout::Columns => "layout columns\n",
+            Layout::Rows => "layout rows\n",
+        };
+        out += &format!("max-value {}\n", self.query.max_value);
         out += &match self.query.output {
             Output::Total => "output total\n".to_string(),
             Output::Above(limit) => format!("output above:{limit}\n"),
@@ -507,15 +565,17 @@ impl Plan {
     /// fact 1000 1000 1000        most fact rows of each holder
     /// register once 500 500 0    a register table: `once` or `pairs:LARGEST_AMOUNT`, row limits
     /// groups 1
+    /// layout columns             optional, `columns` or `rows`, otherwise choose by cost
     /// max-value 1000000
     /// output above:100000        or `output total`
     /// run 00ff…                  the run identifier, 64 hexadecimal digits
     /// source ffee…               optional source hash, 64 hexadecimal digits
     /// ```
     ///
-    /// The `source` line may occur anywhere, at most once.
+    /// The `source` and `layout` lines may each occur anywhere, at most once.
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
+        let mut layout = None;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
         let (mut max_value, mut output, mut run, mut source) = (None, None, None, None);
         for line in text.lines().map(str::trim) {
@@ -550,6 +610,8 @@ impl Plan {
                     false
                 }
                 ("groups", [n]) => groups.replace(n.parse().map_err(|_| bad())?).is_some(),
+                ("layout", ["columns"]) => layout.replace(Layout::Columns).is_some(),
+                ("layout", ["rows"]) => layout.replace(Layout::Rows).is_some(),
                 ("max-value", [n]) => max_value.replace(number(n)?).is_some(),
                 ("output", ["total"]) => output.replace(Output::Total).is_some(),
                 ("output", [above]) => {
@@ -579,6 +641,7 @@ impl Plan {
                 fact_rows: fact.ok_or_else(|| missing("fact"))?,
                 joins,
                 groups: groups.unwrap_or(1),
+                layout: layout.unwrap_or_default(),
                 max_value: max_value.ok_or_else(|| missing("max-value"))?,
                 output: output.ok_or_else(|| missing("output"))?,
             },
@@ -653,7 +716,7 @@ pub(super) fn cost(
     tests: &Tests,
     columns: usize,
     spread: usize,
-) -> (usize, bool) {
+) -> (u128, bool) {
     let facts = tests.all.len();
     let n = sizes.bins * facts;
     // Rotation by the join number leaves the sum of the packed lengths unchanged.
@@ -665,15 +728,17 @@ pub(super) fn cost(
             .sum::<usize>()
     };
     let zero = |batch: Batch| 10 * batch.len() * sizes.bins + packed(batch, 10) + packed(batch, 64);
-    let mut words = n * (4 + 2 * columns);
+    // Price even layouts that will later exceed MAX_TESTS. With many
+    // groups their column counts can overflow a machine word.
+    let mut words = n * 4;
     if columns == 0 {
         // Two copies of the packed spread map and two full reorderings.
         // The last map, values, products and markers have fixed lengths.
         words += facts * (2 * spread.div_ceil(2) + 6 * spread);
     }
-    let mut with = 0;
+    let mut with = 0u128;
     for &(holder, step) in &sizes.steps {
-        let len = super::store::length(sizes.bins, step);
+        let len = super::store::length(sizes.buckets(), step);
         words += 2 * len;
         if let Some(bits) = join.bits(holder) {
             let batch = tests.batch(holder);
@@ -681,7 +746,7 @@ pub(super) fn cost(
             let per = 64 / bits;
             words += 2 * len.div_ceil(per) + zero(batch);
             words += rows * (share_words(bits) + 4) + packed(batch, per) + packed(batch, 64);
-            with += rows * 3 * columns;
+            with += rows as u128 * 3 * columns as u128;
         }
     }
     if join.weight == Weight::Once {
@@ -698,18 +763,29 @@ pub(super) fn cost(
             }
         }
         words += zero(tests.all);
-        with = n * columns;
+        with = n as u128 * columns as u128;
     } else {
         // Count the local columns even for a holder with no store.
         let local = tests.own.iter().flatten().count();
         words += 2 * local * if columns == 0 { sizes.bins } else { columns };
     }
     if columns == 0 {
-        return (words, false);
+        return (words as u128, false);
     }
-    let without = 3 * n + ROUND;
+    let words = words as u128 + 2 * n as u128 * columns as u128;
+    let without = (3 * n + ROUND) as u128;
     let together = with <= without;
     (words + if together { with } else { without }, together)
+}
+
+/// Costs independent of bin count when comparing layouts for one
+/// grouped join. Include both maps, the product and marker selection.
+pub(super) fn row_extra(query: &Query, facts: usize, rows: usize) -> usize {
+    let (g, h) = (query.groups, query.sums());
+    let w = rows + g;
+    let input = 2 * h * w + 2 * w.div_ceil(2) + 2 * g.div_ceil(2);
+    let products = w * (2 * (1 + h) + h);
+    facts * (input + products + 3 * h * w) + 4 * ROUND
 }
 
 fn join_sizes(
@@ -718,44 +794,59 @@ fn join_sizes(
     tests: &Tests,
     columns: usize,
     groups: usize,
-) -> Sizes {
-    let mut bins = bins_for(fact_rows);
+    bucket: usize,
+    mut buckets: usize,
+) -> (Sizes, u128) {
     let mut best = None;
-    let mut least = usize::MAX;
+    let mut least = u128::MAX;
     loop {
         let steps: Option<Vec<_>> = join
             .register_rows
             .iter()
             .enumerate()
             .filter(|&(h, &keys)| keys != 0 && tests.batch(h).len() > 0)
-            .map(|(h, &keys)| Some((h, step_for(keys, bins, tests.batch(h).len())?)))
+            .map(|(h, &keys)| Some((h, step_for(keys, buckets, bucket, tests.batch(h).len())?)))
             .collect();
         if let Some(steps) = steps {
-            let sizes = Sizes { bins, steps };
+            let bins = bucket * buckets;
+            let sizes = Sizes {
+                bins,
+                bucket,
+                steps,
+            };
             let spread = spread_len(fact_rows, groups, bins);
             let words = cost(&sizes, join, tests, columns, spread).0;
             if words >= least {
-                return best.expect("the previous size fit");
+                return (best.expect("the previous size fit"), least);
             }
             best = Some(sizes);
             least = words;
         } else if let Some(best) = best {
-            return best;
+            return (best, least);
         }
-        bins += bins.div_ceil(4);
+        buckets += buckets.div_ceil(4);
     }
 }
 
-/// How many bins a fact holder with up to `keys` keys needs.
-pub(crate) fn bins_for(keys: usize) -> usize {
-    if keys >= 4096 {
-        return keys + (3 * keys).div_ceil(20);
+/// Starting number of buckets for up to `keys` distinct fact keys.
+fn buckets_for(keys: usize, bucket: usize) -> usize {
+    let bound = |m| placement_bound(keys, m * bucket, bucket);
+    if keys < 4096 {
+        return first(keys.div_ceil(bucket).max(2), bound);
     }
-    first(keys.max(CHOICES), |bins| placement_bound(keys, bins))
+    let bins = keys + keys.div_ceil(if bucket == 8 { 40 } else { 8 });
+    grow_until_fit(bins.div_ceil(bucket), bound)
 }
 
-fn step_for(keys: usize, bins: usize, facts: usize) -> Option<usize> {
-    let fits = |q| store_bound(keys, bins, q, facts) <= -f64::from(FAILURE_BITS);
+fn grow_until_fit(mut m: usize, bound: impl Fn(usize) -> f64) -> usize {
+    while bound(m) > -f64::from(FAILURE_BITS) {
+        m += m.div_ceil(800);
+    }
+    m
+}
+
+fn step_for(keys: usize, buckets: usize, bucket: usize, facts: usize) -> Option<usize> {
+    let fits = |q| store_bound(keys, buckets, bucket, q, facts) <= -f64::from(FAILURE_BITS);
     let (mut low, mut high) = (0, MAX_STEP);
     if !fits(high) {
         return None;
@@ -789,50 +880,37 @@ fn first(start: usize, bound: impl Fn(usize) -> f64) -> usize {
     high
 }
 
-/// An upper bound, as a power of two, on the probability that some keys out of `keys` cannot get a
-/// bin each, when every key has four different random candidates out of `bins`.
+/// Log base two of an upper bound on placement failure. Each key
+/// independently chooses two different buckets uniformly. Each bucket
+/// holds `bucket` keys and `bins` is the total number of bins.
 ///
-/// Keys cannot be placed exactly when some set of `q` keys has fewer than `q` candidate bins
-/// (Hall). Take a smallest such set. It has exactly `q − 1` candidate bins, and each of them is a
-/// candidate of two or more keys of the set: otherwise the set without the only key of that bin
-/// would be a smaller one. The bound is the expected number of such sets. For a set of `q` keys and
-/// `m = q − 1` bins, the probability is at most the smaller of
-///
-/// - `(C(m, d) / C(bins, d))^q`, where `d` is the number of candidates: all candidates of the keys
-///   are among the `m` bins;
-/// - `(dq)! · f(x)^m / x^(dq) / (bins·(bins−1)·…·(bins−d+1))^q`, with `f(x) = e^x − 1 − x` and any
-///   `x > 0`: the ways to give `dq` choices to `m` bins so that each gets at least two are the
-///   coefficient of `x^(dq)` in `f(x)^m`, times `(dq)!`.
-pub fn placement_bound(keys: usize, bins: usize) -> f64 {
-    if keys <= CHOICES {
-        return if bins >= CHOICES {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    if bins <= CHOICES {
+/// By Hall's theorem placement fails exactly when some set of j buckets
+/// contains both choices of at least k = j·bucket + 1 keys. For M buckets
+/// a key does this with probability p = j(j−1)/(M(M−1)). Bound the tail
+/// by C(keys,k) p^k, by one, and above the mean by the relative entropy
+/// bound exp(−keys·KL(k/keys ‖ p)). Sum over all C(M,j) sets of each size.
+pub fn placement_bound(keys: usize, bins: usize, bucket: usize) -> f64 {
+    if bucket == 0 || !bins.is_multiple_of(bucket) || bins / bucket < 2 || keys > bins {
         return f64::INFINITY;
     }
-    let (n, b, d) = (keys as f64, bins as f64, CHOICES as f64);
-    // The logarithm of the number of ordered choices among `from` bins.
-    let ordered = |from: f64| (0..CHOICES).map(|i| (from - i as f64).ln()).sum::<f64>();
+    if keys <= 2 * bucket {
+        return f64::NEG_INFINITY;
+    }
+    let (n, m) = (keys as f64, (bins / bucket) as f64);
     let mut total = f64::NEG_INFINITY;
-    let mut x = d;
-    for q in CHOICES + 1..=keys.min(bins + 1) {
-        let q = q as f64;
-        let m = q - 1.0;
-        // Two Newton steps towards the best `x`. Any `x` gives a bound.
-        for _ in 0..2 {
-            let (e, f) = (x.exp(), x.exp() - 1.0 - x);
-            let slope = m * (e - 1.0) / f - d * q / x;
-            let bend = m * (e * f - (e - 1.0) * (e - 1.0)) / (f * f) + d * q / (x * x);
-            x = (x - slope / bend).clamp(1.0, 2.0 * d);
+    for j in 2..=(keys - 1) / bucket {
+        let k = (bucket * j + 1) as f64;
+        let j = j as f64;
+        let p = j * (j - 1.0) / (m * (m - 1.0));
+        let mut tail = (ln_choose(n, k) + k * p.ln()).min(0.0);
+        if k > n * p {
+            let mut entropy = k * (k / (n * p)).ln();
+            if k < n {
+                entropy += (n - k) * ((n - k) / (n * (1.0 - p))).ln();
+            }
+            tail = tail.min(-entropy);
         }
-        let cover = ln_factorial(d * q) + m * (x.exp() - 1.0 - x).ln() - d * q * x.ln();
-        let inside = q * ordered(m);
-        let sets = ln_choose(n, q) + ln_choose(b, m);
-        total = ln_add(total, sets + cover.min(inside) - q * ordered(b));
+        total = ln_add(total, ln_choose(m, j) + tail);
     }
     total / std::f64::consts::LN_2
 }
@@ -846,33 +924,46 @@ pub fn placement_bound(keys: usize, bins: usize) -> f64 {
 /// Cut a nonempty zero sum at every gap in its windows. The sides share no
 /// columns, so each connected part sums to zero. For a dependence involving
 /// one extra fact row, keep the part containing it. Thus it suffices to count
-/// connected sets. For extreme bins i and j, put n = j−i+1 and c = step/16.
+/// connected sets. For extreme buckets i and j, put n = j−i+1 and c = step/16.
 /// Every column from start(i) through start(j)+127 is covered, more than
 /// v = 128+c(n−1)−4 columns after rounding. Each has an independent uniform
 /// bit. Given N register equations in the interval, at most 2^N subsets
 /// each have probability at most 2^−v. This also holds with a fixed extra row.
 ///
-/// For 0 < θ ≤ ln 2, min(1,2^(N−v)) ≤ exp(θ(N−v)). Sampling four different
-/// bins per key gives E exp(θN) ≤ exp(λn(exp(θ)−1)), λ = 4 keys / bins.
-/// Write g = cθ−λ(exp(θ)−1) > 0. Sum over at most B = bins starts and
-/// n ≥ 1 to get B exp(−θ(124−c))/(exp(g)−1). The extra row can be in any
-/// of the n bins for each of F fact holders. The sum with factor Fn gives
-/// F B exp(−θ(124−c)) exp(g)/(exp(g)−1)^2. Minimise their sum over θ.
-pub fn store_bound(keys: usize, bins: usize, step: usize, fact_holders: usize) -> f64 {
-    window_bound(keys, bins, step, fact_holders, 128)
+/// For 0 < θ ≤ ln 2, min(1,2^(N−v)) ≤ exp(θ(N−v)). Sampling two different
+/// buckets per key gives E exp(θN) ≤ exp(λn(exp(θ)−1)), λ = 2 keys / M.
+/// Write g = cθ−λ(exp(θ)−1) > 0. Sum over at most M = buckets starts and
+/// n ≥ 1 to get M exp(−θ(124−c))/(exp(g)−1). Each of F tested fact holders
+/// has at most l = bucket rows per bucket. The extra row has F l n possible
+/// places, giving F l M exp(−θ(124−c)) exp(g)/(exp(g)−1)^2. Minimise the sum.
+pub fn store_bound(
+    keys: usize,
+    buckets: usize,
+    bucket: usize,
+    step: usize,
+    fact_holders: usize,
+) -> f64 {
+    window_bound(keys, buckets, bucket, step, fact_holders, 128)
 }
 
-fn window_bound(keys: usize, bins: usize, step: usize, facts: usize, window: usize) -> f64 {
+fn window_bound(
+    keys: usize,
+    buckets: usize,
+    bucket: usize,
+    step: usize,
+    facts: usize,
+    window: usize,
+) -> f64 {
     use std::f64::consts::LN_2;
-    let lambda = 4.0 * keys as f64 / bins as f64;
+    let lambda = 2.0 * keys as f64 / buckets as f64;
     let c = step as f64 / 16.0;
-    if bins < CHOICES || c <= lambda {
+    if buckets < CHOICES || bucket == 0 || c <= lambda {
         return f64::INFINITY;
     }
     let width = window as f64 - 4.0;
-    let f = facts as f64;
+    let f = facts as f64 * bucket as f64;
     // With d = 1-exp(-g), the logarithm is
-    // ln B - θ width + λ(exp(θ)-1) - ln d + ln(1 + F/d).
+    // ln M - θ width + λ(exp(θ)-1) - ln d + ln(1 + F l/d).
     // It is convex (a log sum of exponentials of convex functions).
     let mut low = 0.0;
     let mut high = LN_2;
@@ -885,7 +976,7 @@ fn window_bound(keys: usize, bins: usize, step: usize, facts: usize, window: usi
         if g <= 0.0 {
             high = theta;
         } else {
-            let log = (bins as f64).ln() - width * theta + rise - d.ln() + (f / d).ln_1p();
+            let log = (buckets as f64).ln() - width * theta + rise - d.ln() + (f / d).ln_1p();
             best = best.min(log);
             let slope = lambda + rise;
             let derivative = slope - width - (c - slope) * (1.0 + f / (f + d)) / g.exp_m1();
@@ -945,6 +1036,7 @@ mod tests {
                 },
             ],
             groups: 5,
+            layout: Layout::Cheapest,
             max_value: 1000,
             output: Output::Above(99),
         }
@@ -988,7 +1080,8 @@ mod tests {
         let mut q = query();
         q.joins.truncate(1);
         q.fact_rows = vec![3, 0, 0];
-        q.groups = MAX_COLUMN_GROUPS + 1;
+        q.groups = 33;
+        q.layout = Layout::Rows;
         let plan = Plan::new(q, [1; 32]).unwrap();
         assert!(plan.needs_rows());
         assert!(plan.query.groups > plan.sizes()[0].bins);
@@ -1118,12 +1211,12 @@ mod tests {
     fn match_limit_counts_all_joins_and_only_participating_holders() {
         // Each of two fact holders skips its own register. Four tests
         // each in two joins with 2^27 bins exactly reach the limit.
-        let rows = (1 << 27) * 20 / 23;
+        let rows = (1 << 27) * 40 / 41;
         let mut q = query();
-        q.fact_rows = vec![rows; 5];
+        q.fact_rows = vec![rows; 6];
         q.fact_rows[2..].fill(0);
         for join in &mut q.joins {
-            join.register_rows = vec![1; 5];
+            join.register_rows = vec![1, 1, 1, 1, 1, 0];
         }
         let plan = Plan::new(q.clone(), [0; 32]).unwrap();
         assert!(plan.sizes().iter().all(|s| s.bins == 1 << 27));
@@ -1138,29 +1231,233 @@ mod tests {
         let mut q = query();
         q.joins.truncate(1);
         q.fact_rows = vec![1, 1, 0];
-        q.joins[0].register_rows = vec![3, 0, 3];
+        q.joins[0].register_rows = vec![6, 0, 6];
         let plan = Plan::new(q, [1; 32]).unwrap();
         let size = &plan.sizes[0];
-        let local = step_for(3, size.bins, 1).unwrap();
-        let other = step_for(3, size.bins, 2).unwrap();
+        let local = step_for(6, size.buckets(), size.bucket, 1).unwrap();
+        let other = step_for(6, size.buckets(), size.bucket, 2).unwrap();
         assert!(local < other);
         assert_eq!(size.steps, [(0, local), (2, other)]);
     }
 
     #[test]
-    fn parameters_meet_the_bound() {
-        for keys in [1, 2, 3, 4, 5, 16, 100, 256, 1024, 4095, 4096, 5000, 30_000] {
-            let bins = bins_for(keys);
-            assert!(bins >= keys.max(CHOICES));
-            let bound = placement_bound(keys, bins);
-            assert!(bound <= -45.0, "{keys} keys in {bins} bins: 2^{bound}");
-            for register in [1, 10, 1000, 100_000] {
-                for facts in [1, 31] {
-                    if let Some(step) = step_for(register, bins, facts) {
-                        assert!(store_bound(register, bins, step, facts) <= -45.0);
-                        assert!(step == 1 || store_bound(register, bins, step - 1, facts) > -45.0);
+    fn layout_requests_and_the_resolved_layout_are_bound_to_the_plan() {
+        assert_eq!(Layout::default(), Layout::Cheapest);
+        let mut q = query();
+        q.layout = Layout::Columns;
+        assert!(Plan::new(q.clone(), [0; 32]).is_err());
+        q.joins.truncate(1);
+        for (layout, line) in [(Layout::Rows, "rows"), (Layout::Columns, "columns")] {
+            q.layout = layout;
+            let plan = Plan::new(q.clone(), [0; 32]).unwrap();
+            assert_eq!(plan.needs_rows(), layout == Layout::Rows);
+            let text = plan.to_text();
+            assert!(text.contains(&format!("groups 5\nlayout {line}\nmax-value")));
+            assert_eq!(Plan::from_text(&text).unwrap(), plan);
+            assert!(Plan::from_text(&(text + "layout rows\n")).is_err());
+        }
+        q.layout = Layout::Cheapest;
+        let mut plan = Plan::new(q.clone(), [0; 32]).unwrap();
+        assert!(!plan.to_text().contains("layout"));
+        assert!(Plan::from_text(&(plan.to_text() + "layout cheapest\n")).is_err());
+        let digest = plan.digest();
+        let bucket = plan.sizes[0].bucket;
+        plan.sizes[0].bucket = 12 - bucket;
+        assert_ne!(plan.digest(), digest);
+        plan.sizes[0].bucket = bucket;
+        plan.columns = if plan.needs_rows() { 1 } else { 0 };
+        assert_ne!(plan.digest(), digest);
+        q.groups = 1;
+        q.layout = Layout::Rows;
+        assert!(Plan::new(q, [0; 32]).is_err());
+    }
+
+    #[test]
+    fn placement_matches_the_direct_sum() {
+        let choose =
+            |n: usize, k: usize| (1..=k).fold(1.0, |x, i| x * (n + 1 - i) as f64 / i as f64);
+        for l in [1, 4, 8] {
+            for m in 0..=10 {
+                for n in 0..=l * m + 1 {
+                    let got = placement_bound(n, m * l, l);
+                    if m < 2 || n > l * m {
+                        assert_eq!(got, f64::INFINITY);
+                    } else if n <= 2 * l {
+                        assert_eq!(got, f64::NEG_INFINITY);
                     } else {
-                        assert!(store_bound(register, bins, 1024, facts) > -45.0);
+                        let mut total = 0.0;
+                        for j in 2..m {
+                            let k = j * l + 1;
+                            if k > n {
+                                break;
+                            }
+                            let p = (j * (j - 1)) as f64 / (m * (m - 1)) as f64;
+                            let a = k as f64 / n as f64;
+                            let mut t = (choose(n, k) * p.powi(k as i32)).min(1.0);
+                            if a > p {
+                                let kl = a * (a / p).ln()
+                                    + if a == 1.0 {
+                                        0.0
+                                    } else {
+                                        (1.0 - a) * ((1.0 - a) / (1.0 - p)).ln()
+                                    };
+                                t = t.min((-kl * n as f64).exp());
+                            }
+                            total += choose(m, j) * t;
+                        }
+                        assert!((got - total.log2()).abs() < 1e-8, "{n} {m} {l}");
+                    }
+                }
+            }
+        }
+        assert_eq!(placement_bound(0, 0, 0), f64::INFINITY);
+        assert_eq!(placement_bound(4, 9, 4), f64::INFINITY);
+    }
+
+    #[test]
+    fn store_optimum_matches_a_grid() {
+        use std::f64::consts::LN_2;
+        for (keys, m, l, q, f) in [
+            (12, 5, 8, 99, 1),
+            (600, 30, 4, 853, 7),
+            (9, 20, 8, 71, 0),
+            (2, 2, 4, 1024, 2),
+        ] {
+            let lambda = 2.0 * keys as f64 / m as f64;
+            let c = q as f64 / 16.0;
+            let mut best = f64::INFINITY;
+            for i in 1..=100_000 {
+                let theta = i as f64 * LN_2 / 100_000.0;
+                let g = c * theta - lambda * (theta.exp() - 1.0);
+                if g > 0.0 {
+                    let x = g.exp();
+                    let base = m as f64 * (-theta * (124.0 - c)).exp();
+                    let bound = base / (x - 1.0) + base * (f * l) as f64 * x / (x - 1.0).powi(2);
+                    best = best.min(bound.log2());
+                }
+            }
+            let got = store_bound(keys, m, l, q, f);
+            assert!(got <= best + 1e-10 && best - got < 1e-6, "{best} {got}");
+        }
+        assert_eq!(store_bound(2, 1, 4, 1024, 1), f64::INFINITY);
+        assert_eq!(store_bound(2, 2, 4, 32, 1), f64::INFINITY);
+        assert_eq!(store_bound(2, 2, 0, 1024, 1), f64::INFINITY);
+    }
+
+    #[test]
+    fn large_start_is_checked_and_grows_if_needed() {
+        // The usual starting sizes already pass. Simulate a missed target.
+        let bound = |m| if m < 805 { -44.0 } else { -45.0 };
+        assert_eq!(grow_until_fit(801, bound), 805);
+        assert_eq!(grow_until_fit(802, bound), 806);
+        assert_eq!(grow_until_fit(1, |m| if m == 1 { 0.0 } else { -46.0 }), 2);
+    }
+
+    #[test]
+    fn columns_win_a_tie() {
+        let mut q = query();
+        q.fact_rows = vec![64; 12];
+        q.joins.truncate(1);
+        q.joins[0].register_rows = vec![0; 12];
+        q.joins[0].register_rows[0] = 1;
+        q.output = Output::Total;
+        q.groups = 88;
+        let p = Plan::new(q.clone(), [0; 32]).unwrap();
+        let price = |columns| cost(&p.sizes[0], &q.joins[0], &p.tests[0], columns, p.spread(0)).0;
+        assert_eq!(price(176), price(0) + row_extra(&q, 12, 64) as u128);
+        assert!(!p.needs_rows());
+        q.groups += 1;
+        assert!(Plan::new(q, [0; 32]).unwrap().needs_rows());
+    }
+
+    #[test]
+    fn eight_bins_win_a_tie() {
+        let mut q = query();
+        q.fact_rows = vec![256];
+        q.groups = 1;
+        q.joins = vec![Join {
+            register_rows: vec![1019],
+            weight: Weight::Once,
+        }];
+        let p = Plan::new(q, [0; 32]).unwrap();
+        let [eight, four] = [8, 4].map(|bucket| {
+            join_sizes(
+                &p.query.joins[0],
+                256,
+                &p.tests[0],
+                1,
+                1,
+                bucket,
+                buckets_for(256, bucket),
+            )
+        });
+        assert_eq!(eight.1, four.1);
+        assert_eq!((eight.0.bins, four.0.bins), (376, 404));
+        assert_eq!(p.sizes[0], eight.0);
+    }
+
+    #[test]
+    fn price_large_columns_before_applying_the_test_limit() {
+        let j = Join {
+            register_rows: vec![1; MAX_HOLDERS],
+            weight: Weight::Pairs { max_amount: 1 },
+        };
+        let tests = Tests::new(&j, &(0..MAX_HOLDERS).collect::<Vec<_>>());
+        let sizes = Sizes {
+            bins: MAX_ROWS,
+            bucket: 8,
+            steps: (0..MAX_HOLDERS).map(|h| (h, 1)).collect(),
+        };
+        let (words, together) = cost(&sizes, &j, &tests, 2 * MAX_GROUPS, 0);
+        assert!(words > u64::MAX as u128);
+        assert!(!together);
+    }
+
+    #[test]
+    fn parameters_meet_the_bound() {
+        for l in [8, 4] {
+            for keys in [
+                1,
+                2,
+                3,
+                4,
+                5,
+                16,
+                100,
+                256,
+                1024,
+                4095,
+                4096,
+                5000,
+                30_000,
+                1 << 20,
+            ] {
+                let m = buckets_for(keys, l);
+                assert!(m >= 2 && m * l >= keys);
+                let bound = placement_bound(keys, m * l, l);
+                assert!(
+                    bound <= -45.0,
+                    "{keys} keys in {m} buckets of {l}: 2^{bound}"
+                );
+                if keys < 4096 {
+                    assert!(placement_bound(keys, (m - 1) * l, l) > -45.0);
+                } else {
+                    let expected = if l == 8 {
+                        (41 * keys).div_ceil(320)
+                    } else {
+                        (9 * keys).div_ceil(32)
+                    };
+                    assert_eq!(m, expected);
+                }
+                for register in [1, 10, 1000, 100_000] {
+                    for facts in [1, 31] {
+                        let bound = |q| store_bound(register, m, l, q, facts);
+                        if let Some(step) = step_for(register, m, l, facts) {
+                            assert!(bound(step) <= -45.0);
+                            assert!(step == 1 || bound(step - 1) > -45.0);
+                        } else {
+                            assert!(bound(1024) > -45.0);
+                        }
                     }
                 }
             }
@@ -1170,18 +1467,23 @@ mod tests {
     #[test]
     fn a_large_register_gets_more_bins() {
         let sizes = |fact: usize, register: usize| {
-            let join = Join {
-                register_rows: vec![register, 0, 1],
-                weight: Weight::Once,
-            };
-            join_sizes(&join, fact, &Tests::new(&join, &[1]), 1, 1)
+            let mut q = query();
+            q.fact_rows = vec![0, fact, 0];
+            q.joins.truncate(1);
+            q.joins[0].register_rows = vec![register, 0, 1];
+            q.groups = 1;
+            Plan::new(q, [0; 32]).unwrap().sizes.remove(0)
         };
         let (same, large) = (sizes(5000, 5000), sizes(10, 1 << 20));
-        assert_eq!(same.bins, bins_for(5000));
-        assert!(large.bins > bins_for(10));
-        assert!(large.steps[0].1 <= 1024);
-        assert_eq!(Some(large.steps[0].1), step_for(1 << 20, large.bins, 1));
-        assert!(step_for(1 << 20, bins_for(10), 1).is_none());
+        assert_eq!(same.bucket, 8);
+        assert_eq!(same.buckets(), buckets_for(5000, 8));
+        assert_eq!(large.bucket, 4);
+        assert!(large.buckets() > buckets_for(10, 4));
+        assert_eq!(
+            Some(large.steps[0].1),
+            step_for(1 << 20, large.buckets(), 4, 1)
+        );
+        assert!(step_for(1 << 20, buckets_for(10, 4), 4, 1).is_none());
     }
 
     #[test]
@@ -1200,31 +1502,34 @@ mod tests {
         let mut stream = Stream::for_test(3);
         let random = |stream: &mut Stream| stream.bits(CHOICES).try_into().expect("as many words");
         let runs = 20_000;
-        for (keys, bins) in [(8, 9), (16, 17), (32, 36)] {
+        for (keys, m, l) in [(10, 6, 2), (16, 5, 4), (32, 9, 4)] {
             let mut unplaced = 0;
             for _ in 0..runs {
-                let candidates: Vec<_> = (0..keys)
-                    .map(|_| super::super::holder::candidates(&random(&mut stream), bins))
+                let candidates: Vec<_> = stream
+                    .bits(2 * keys)
+                    .chunks_exact(2)
+                    .map(|w| super::super::holder::candidates(&[w[0], w[1]], m))
                     .collect();
                 unplaced +=
-                    u32::from(super::super::holder::place_keys(&candidates, bins).is_none());
+                    u32::from(super::super::holder::place_keys(&candidates, m * l, l).is_none());
             }
             assert!(
-                (f64::from(unplaced) / f64::from(runs)).log2() <= placement_bound(keys, bins) + 0.2
+                (f64::from(unplaced) / f64::from(runs)).log2()
+                    <= placement_bound(keys, m * l, l) + 0.2
             );
         }
 
         // Tiny windows make dependencies frequent. Put an independent
         // fact row in every bin and reduce it against the register alone.
-        for (keys, bins, step, window) in [(1, 8, 48, 10), (2, 12, 32, 12)] {
-            let bound = window_bound(keys, bins, step, 1, window);
+        for (keys, buckets, step, window) in [(1, 8, 48, 12), (2, 12, 32, 14)] {
+            let bound = window_bound(keys, buckets, 4, step, 1, window);
             assert!(bound < 0.0);
             let mut fails = 0;
             for _ in 0..runs {
                 let mut basis = [0u128; 128];
-                let mut dependent = |bin, word: u64, insert| {
+                let mut dependent = |bucket, word: u64, insert| {
                     let mut row = u128::from(word & ((1 << window) - 1))
-                        << super::super::store::start(bin, step);
+                        << super::super::store::start(bucket, step);
                     while row != 0 {
                         let i = row.trailing_zeros() as usize;
                         if basis[i] == 0 {
@@ -1237,13 +1542,13 @@ mod tests {
                     }
                     true
                 };
-                let mut words = stream.bits(4 * keys + bins).into_iter();
+                let mut words = stream.bits(2 * keys + 4 * buckets).into_iter();
                 let failure = (0..keys).any(|_| {
-                    super::super::holder::candidates(&random(&mut stream), bins)
+                    super::super::holder::candidates(&random(&mut stream), buckets)
                         .into_iter()
-                        .any(|bin| dependent(bin, words.next().unwrap(), true))
-                }) || (0..bins)
-                    .any(|bin| dependent(bin, words.next().unwrap(), false));
+                        .any(|u| dependent(u, words.next().unwrap(), true))
+                }) || (0..4 * buckets)
+                    .any(|bin| dependent(bin / 4, words.next().unwrap(), false));
                 fails += u32::from(failure);
             }
             assert!(fails > 0);
