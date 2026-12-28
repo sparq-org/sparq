@@ -164,6 +164,10 @@ impl CombinationPruneReason {
 /// candidate for each pattern *individually* — only the combinations that take **both** from it
 /// are dead. Every full source-combination containing this pairing can be skipped before MPC;
 /// [`PrunedCombinations::combination_is_dead`] applies exactly that test.
+///
+/// [`crate::route_live_combinations`] relies on every pairing being about **one** source: that is
+/// why no source leaves the plan while a combination is live. A rule about two different sources
+/// would need that argument, and the policies that decide the routing, to be worked out again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeadPairing {
     /// The two pattern indices of the dead pairing, **ascending** (`patterns.0 < patterns.1`).
