@@ -346,9 +346,10 @@ fn row<let L: u32, let N: u32, let W: u32>(
                     else if boolean { if j == 0 { yes as u8 + 48 } else { 0 } }
                     else if j < L { input.text.get_unchecked(j) } else { 0 };
             }
-            let len = if real { REAL_TEXT } else if boolean { 1 } else { input.text.len() };
+            // Only a valid spelling has digits.
+            let len = if !valid { 0 } else if real { REAL_TEXT } else if boolean { 1 } else { input.text.len() };
             let (text, fits) = exact_text::<W - 3, W>(BoundedVec::from_parts_unchecked(bytes, len), true);
-            assert(!(string & valid) | fits, "exact number range");
+            assert(!string | fits, "exact number range");
             let key = if boolean { crate::term_key::computed_key(false, yes as u128, 0) }
                 else if real { real_key } else { form.key };
             if valid { out[i] = literal(text, "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(), key); }
@@ -632,6 +633,7 @@ fn integer_casts_use_the_whole_exact_range() {
     same(integer(checked("-1.9".as_bytes(), XSD_DOUBLE)), typed("-1".as_bytes(), XSD_INTEGER));
     same(integer(checked("INF".as_bytes(), XSD_DOUBLE)), unbound());
     let decimal = |row| project::<1, 65, 1, 353>(row, [83], one_binade())[0][0];
+    same(decimal(checked(" 1".as_bytes(), XSD_INTEGER)), unbound());
     same(decimal(checked("9223372036854775807".as_bytes(), XSD_INTEGER)), typed("9223372036854775807.0".as_bytes(), XSD_DECIMAL));
     same(decimal(checked("9223372036854775808".as_bytes(), XSD_INTEGER)), typed("9223372036854775808.0".as_bytes(), XSD_DECIMAL));
 }

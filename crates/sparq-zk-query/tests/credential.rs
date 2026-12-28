@@ -390,7 +390,10 @@ fn floating_round_matches_the_engine_at_half_and_its_neighbors() {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        check_wide_queries(&rdf, &["SELECT ?s (ROUND(?x) AS ?r) { ?s <urn:p> ?x }"]);
+        check_wide_queries(
+            &rdf,
+            &["SELECT ?s ?r { ?s <urn:p> ?x BIND(ROUND(?x) AS ?y) BIND(xsd:string(?y) AS ?r) }"],
+        );
     }
 }
 
