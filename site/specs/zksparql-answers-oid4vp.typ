@@ -24,7 +24,7 @@ This document is informative.
 
 = Credential format <sec-oid4vp>
 
-OpenID for Verifiable Presentations 1.0 (OpenID4VP) #cite("OID4VP") lets parties agree on a credential
+OpenID for Verifiable Presentations 1.0 (OpenID4VP) #cite("OPENID4VP") lets parties agree on a credential
 format with its own `meta` parameters in a credential query of the Digital Credentials Query Language (DCQL) and its own
 presentation encoding. `sparql_answer` is such a format. The verifier service sends a #msec("sec-request")[query request] (QR) and the holder
 service returns an #msec("sec-presentation")[answer presentation] (AP).
@@ -90,7 +90,7 @@ of the following sources resolves it to issuer keys, or publishes the resolved l
     Lists of Trusted Entities; Data model]. ETSI TS 119 602 V1.1.1, November 2025.]),
   ("ETSI-TS-119-612", [ETSI. #emph[Electronic Signatures and Infrastructures (ESI);
     Trusted Lists]. ETSI TS 119 612 V2.1.1, 2015.]),
-  ("OID4VP", [Terbu, O.; Lodderstedt, T.; Yasuda, K.; Fett, D.; Heenan, J. #emph[OpenID for
+  ("OPENID4VP", [Terbu, O.; Lodderstedt, T.; Yasuda, K.; Fett, D.; Heenan, J. #emph[OpenID for
     Verifiable Presentations 1.0]. OpenID Foundation, Final Specification, 9 July 2025.
     https://openid.net/specs/openid-4-verifiable-presentations-1_0.html.]),
   ("OPENID-FEDERATION", [Hedberg, R.; Jones, M. B.; Solberg, A. Å.; Bradley, J.; De Marco, G.;
