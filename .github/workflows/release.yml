@@ -59,6 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # scripts/main_health.py reads this repository's workflow runs
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
@@ -116,6 +117,21 @@ jobs:
           # controlled text and `run:` interpolation would splice it into the command.
           RELEASED_TAG: ${{ steps.v.outputs.version }}
         run: python3 scripts/release-interval-guard.py --enforce --repo-root . --released-tag "${RELEASED_TAG}"
+      # THE GREEN-MAIN GATE. LOAD-BEARING, and the reason the heavy suites may run after the
+      # merge instead of before it: only `ci-fast` gates a merge, so a release tag is the
+      # last place the full suites can still be insisted on. scripts/main_health.py asks,
+      # for EACH suite, whether the newest run at or before this commit on main passed and
+      # whether any later commit up to it touched that workflow's inputs. It FAILS CLOSED:
+      # a red run, no finished run, a filter it cannot read, or a truncated answer all exit
+      # non-zero, and the message names the workflow to dispatch on main.
+      #
+      # DO NOT add an `if:`, do not set `continue-on-error`, and do not append `|| true`.
+      # scripts/tests/test_release_green_main.py parses THIS FILE structurally and fails on
+      # each of those mutations — a substring assertion would not catch `if: false`.
+      - name: "Require green full suites on main at the release commit (fail closed)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_health.py --commit "${GITHUB_SHA}"
 
   # ---- 1. build + package per hardware tier ----
   # sq-v286.2: invoke the shared reusable matrix in `archive` mode. The 10-tier

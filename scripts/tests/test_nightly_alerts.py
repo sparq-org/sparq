@@ -22,6 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import ci_report_finding  # noqa: E402
+import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 from lib import bot_issues  # noqa: E402
@@ -50,9 +51,10 @@ class GitHub:
         self.refuse = set()  # path suffixes of writes that fail
         self.commenter = bot_issues.BOT
 
-    def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True):
+    def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True,
+            event="schedule"):
         self.jobs[run_id] = jobs
-        run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion,
+        run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "event": event,
                "path": f".github/workflows/{lane}", "workflow_id": lane.split(".")[0],
                "created_at": f"2026-12-{run_id:02}T03:17:00Z", "head_sha": "0" * 40,
                "html_url": f"https://x.test/{run_id}"}
@@ -98,7 +100,10 @@ class GitHub:
                 return [{"user": {"login": self.commenter}, "body": body}
                         for n, body in self.comments if n == int(number)]
             case ["actions", "workflows", lane, "runs"]:
-                assert "event=schedule&branch=main&status=completed" in query
+                # The event is filtered in the script, not in the query: one lane keeps one
+                # issue across both watched events.
+                assert "event=" not in query, query
+                assert "branch=main&status=completed" in query
                 since = query.split("created=%3E%3D")[1].split("&")[0]
                 return [r for r in reversed(self.runs.values())
                         if r["workflow_id"] == lane and r["created_at"] >= since]
@@ -336,6 +341,38 @@ class Cancelled(AlertCase):
         self.handle(3, "cancelled", job("a", "cancelled"))
         self.assertEqual(self.github.issues, [])
 
+    def test_a_failed_push_run_on_main_files_the_lane_s_issue(self):
+        self.handle(1, "failure", job("site-e2e", "failure", "axe found a violation"),
+                    lane="site-e2e.yml", event="push")
+        [issue] = self.github.issues
+        self.assertEqual(issue["title"], "[nightly] site-e2e.yml failures on main")
+        self.assertIn("`site-e2e.yml` is failing on `main`.", self.body)
+        self.assertIn("on `push`", self.body)
+        self.assertIn("axe found a violation", self.body)
+
+    def test_a_push_run_replaced_while_it_waited_files_nothing(self):
+        # The post-merge groups keep only the newest waiting run: the replaced one concludes
+        # cancelled with no job of its own, and says nothing about the tree.
+        self.handle(1, "cancelled", lane="site-e2e.yml", event="push")
+        self.handle(2, "cancelled", job("site-e2e", "cancelled", self.SUPERSEDED),
+                    lane="site-e2e.yml", event="push")
+        self.assertEqual(self.github.issues, [])
+
+    def test_a_passing_run_of_either_event_clears_the_lane(self):
+        self.handle(1, "failure", job("forge", "failure", "a forged proof verified"),
+                    lane="zk-toolchain.yml", event="schedule")
+        self.assertIn("is failing on `main`", self.body)
+        self.handle(2, "success", job("forge", "success"), lane="zk-toolchain.yml", event="push")
+        self.assertIn("passes again", self.body)
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_a_run_of_an_unwatched_event_never_judges_a_failing_job(self):
+        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
+        self.github.run(2, "success", job("a", "success"), lane="kani.yml",
+                        event="workflow_dispatch")
+        self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
+        self.assertIn("is failing on `main`", self.body)
+
     def test_a_job_timeout_is_a_failure_although_github_says_cancelled(self):
         self.handle(1, "cancelled", job("slow", "cancelled", self.TIMEOUT))
         self.assertIn("exceeded the maximum execution time", self.body)
@@ -536,19 +573,23 @@ class Finding(unittest.TestCase):
 class Wiring(unittest.TestCase):
     OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
 
-    def test_every_scheduled_workflow_is_watched(self):
+    def test_every_scheduled_workflow_and_main_suite_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
         self.assertLessEqual(self.OWN_ISSUE, scheduled)
         for name in self.OWN_ISSUE:
             self.assertIn({"contents": "read", "issues": "write"}, [
                 j.get("permissions") for j in WORKFLOWS[f"{name}.yml"]["jobs"].values()])
-        scheduled -= self.OWN_ISSUE
+        # The full suites moved off pull requests, so a red main push must reach an issue too.
+        suites = {WORKFLOWS[f]["name"] for f in main_health.SUITES}
+        self.assertGreater(len(suites), 10)
+        expected = (scheduled | suites) - self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
-        self.assertEqual(scheduled - set(watched), set(),
-                         "a scheduled workflow is silent when it fails: add its name to the "
+        self.assertEqual(expected - set(watched), set(),
+                         "a workflow is silent when it fails on main: add its name to the "
                          "list in .github/workflows/nightly-alerts.yml")
-        self.assertEqual(set(watched) - scheduled, set(), "listed, but no longer scheduled")
-        self.assertGreater(len(scheduled), 10)
+        self.assertEqual(set(watched) - expected, set(),
+                         "listed, but neither scheduled nor a main suite")
+        self.assertGreater(len(expected), 10)
 
     def test_workflow_names_are_unique(self):
         names = [doc["name"] for doc in WORKFLOWS.values()]
@@ -559,7 +600,9 @@ class Wiring(unittest.TestCase):
         self.assertEqual(triggers(ALERTS)["workflow_run"]["types"], ["completed"])
         self.assertEqual(triggers(ALERTS)["workflow_run"]["branches"], ["main"])
         [alert] = ALERTS["jobs"].values()
-        self.assertEqual(alert["if"], "github.event.workflow_run.event == 'schedule'")
+        self.assertEqual(
+            alert["if"],
+            'contains(fromJSON(\'["schedule", "push"]\'), github.event.workflow_run.event)')
         self.assertEqual(alert["permissions"], {
             "contents": "read", "actions": "read", "checks": "read", "issues": "write"})
         checkout, step = alert["steps"]

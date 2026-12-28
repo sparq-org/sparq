@@ -170,12 +170,34 @@ run. The heavy suites (`ci.yml`, `feature-matrix.yml`, `fuzz.yml` and
 runs, where configured. None of these jobs is required, so skipped runs cannot
 shadow the required `ci-fast` check.
 
-Lightweight path-filtered PR workflows (docs-quality, js, python, gui, actionlint, …)
-still run on pull requests where their paths change; they report but do not block.
-The heavier ones (js, python, gui, the zk lanes, site e2e/visual, lws, notation3tests,
-xpath-differential, vectors-aarch64) skip draft PR heads and run when the PR is marked
-ready for review. `ci-fast`, docs-quality, windows-store and site-preview run on drafts, so
-marking a pull request ready does not run them again for the same commit.
+On a pull request only `ci-fast`, `docs-quality`, `actionlint`, `pr-title` and `site-preview`
+run, plus `bench` when the pull request carries the `bench` label, `zk-toolchain`'s forge
+suite for a change to the ZK verifier or circuits, and `zk-exact-evaluator`'s short harness
+guards. (`codeql` and `lws-container` also still carry the trigger: see
+`scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
+each entry and fails if any other workflow gains one.) Every other informational suite runs on
+the push to `main` and on `workflow_dispatch`, so an author can run one on a branch before
+merging. None of them is required, so none can shadow `ci-fast`.
+
+**When main is red.** Only `ci-fast` gates a merge; the full suites run on the push to main,
+so main can go red after a merge that passed every pre-merge check. `nightly-alerts` opens one
+issue per failing workflow, and `scripts/main_health.py` reports every suite's newest finished
+run on main, the commit it ran on, and the merges since that suite last passed. Run it before
+merging anything else.
+
+**Stop merging** until main is green again. Then either fix forward, if the cause is obvious
+and the fix is small, or revert: take the suspects `main_health.py` names, `git revert -m 1
+<merge commit>` the one that fits (newest first when more than one fits), open that revert as
+a pull request with `ci-fast` as its only required check, and merge it. Re-run the suite on
+main with `gh api -X POST repos/sparq-org/sparq/actions/workflows/<workflow>/dispatches -f
+ref=main` and confirm `scripts/main_health.py` exits 0. Reverting is preferred to fixing
+forward while other work is queued, because a release tag is refused from any commit whose
+suites are not green: `release-plz.yml` and `release.yml` both run `main_health.py --commit`
+and fail closed.
+
+**An unknown is not green.** If a suite has no finished run on the commit, the gate refuses and
+names the workflow to dispatch on main.
+
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)
 (`scripts/check-advisory-registry.py` keeps names and declarations in sync).

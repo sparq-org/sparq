@@ -3,16 +3,6 @@ name: proof-methods
 
 on:
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "proof-methods/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zkrdf/**"
-      - "zk/sparql-evaluator/model/**"
-      - "vendor/spargebra-shim/**"
-      - ".github/actions/wasm-bindgen/**"
-      - ".github/workflows/proof-methods.yml"
   push:
     branches: [main]
     paths:
@@ -29,7 +19,7 @@ permissions:
 
 concurrency:
   group: proof-methods-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,8 +27,6 @@ env:
 
 jobs:
   test:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: proof-methods tests
     runs-on: ubuntu-latest
     timeout-minutes: 45

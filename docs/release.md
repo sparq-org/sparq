@@ -249,7 +249,7 @@ git push origin vX.Y.Z
 
 Pushing the tag triggers `.github/workflows/release.yml`:
 
-0. **source identity and publish-cadence guards** — `setup` first runs
+0. **source identity, publish-cadence and green-main guards** — `setup` first runs
    `scripts/check-release-source.py`: the workflow must run at the exact existing release
    tag, the tag must resolve to the workflow/checkout commit, and manifest versions must
    match. A branch dispatch naming an older tag refuses before any build or publication.
@@ -264,6 +264,34 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    published assets or reuse registry versions. The npm, PyPI, GitHub Release, and GHCR
    paths also re-read the remote tag immediately before their irreversible write and refuse
    if it no longer identifies the workflow commit.
+
+   Last in `setup`, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
+   post-merge suites on `main` to be **green at the release commit**. Only `ci-fast` gates a
+   merge, so the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
+   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is the
+   last place they can still be insisted on. A path-filtered lane has no run on every commit by
+   design, so a commit counts as covered when that workflow's newest finished run **at or
+   before** it passed and no later commit up to it touched the workflow's `on.push.paths`; a
+   lane with no paths filter needs a passing run on the commit itself. It **fails closed** — a
+   red run, no finished run, an unreadable listing or a truncated answer all refuse — and the
+   message names every suite that is not green, plus the `gh api` call that dispatches one on
+   `main`.
+
+   **Expect it to refuse the first time, and that is not a fault.** The version commit lands
+   on `main` and the tag job starts within seconds, while the suites it asks about need an
+   hour or more; on that first pass nothing is red and several suites simply have no answer
+   yet. The gate says `NOT READY YET`, names those suites, and prints the one call that runs
+   the tag job again once they finish — `gh api -X POST
+   repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs`, with this run's own id
+   filled in. It still exits non-zero, so nothing is tagged or published in the meantime.
+   Wait for the suites, then make that call; there is no schedule and nothing retries on its
+   own. If instead it says `NOT GREEN`, a suite genuinely failed: fix or revert on `main`
+   first.
+
+   The same check runs in `release-plz.yml`
+   before the tag is created, so the refusal usually happens before a tag exists at all. Run
+   `python3 scripts/main_health.py` yourself to see the current state of `main` and, when a
+   suite is red, the merges since it last passed.
 1. **package** — builds `sparq-cli` for every hardware tier (same matrix as `dist.yml`:
    arm64/x64 darwin, x86-64 baseline/v2/v3/v4 + arm64 Linux, x64/arm64 Windows) and packages
    each as `sparq-cli-vX.Y.Z-<tier>.tar.gz` (`.zip` on Windows) containing the binary,

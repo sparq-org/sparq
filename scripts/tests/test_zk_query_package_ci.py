@@ -71,8 +71,11 @@ class PackageExecution(unittest.TestCase):
     def test_package_paths_and_catalogue_cache_survive_workflow_merges(self):
         events = self.doc.get("on", self.doc.get(True))
         required = {"crates/sparq-zk-query-wasm/**", "js/zk-query/**", "js/zk-shared/**"}
-        for event in ("pull_request", "push"):
-            self.assertLessEqual(required, set(events[event]["paths"]))
+        # query-package is post-merge, so the push leg is the one that must list its inputs;
+        # the narrower pull_request leg starts forge-suite alone and must NOT list them.
+        self.assertLessEqual(required, set(events["push"]["paths"]))
+        self.assertEqual(required & set(events["pull_request"]["paths"]),
+                         {"crates/sparq-zk-query-wasm/**"})
         detection = next(s for s in self.doc["jobs"]["forge-suite"]["steps"] if s.get("id") == "changes")["run"]
         expression = re.search(r"'(\^\([^\n]+)'", detection).group(1)
         for path in ("crates/sparq-zk-query-wasm/src/lib.rs", "js/zk-query/index.js", "js/zk-shared/runtime.mjs"):
