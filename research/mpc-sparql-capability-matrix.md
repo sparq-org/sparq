@@ -321,7 +321,7 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 | SH, HM, **disclosed global-IRI key** | **BUILT, crypto-free** | hash-join `O(\|L\|+\|R\|)` in cleartext — sparq's genuine lead (global IRIs as cross-holder join keys) | `DisclosedKeyJoin` (`join.rs:119`) |
 | Mal, HM, N=3 | KNOWN | **ORQ 4-party Fantastic Four** sort-merge; relational SOTA | not built |
 | Mal, DM | KNOWN | malicious circuit-PSI (VOLE-PSI, malicious, single equi-join only — does NOT compose into multi-pattern BGP) | no backend |
-| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan, except for the query class of `three_party` (semi-honest, three computing parties), which is planned from SPARQL |
+| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan. `three_party` plans its own query class from SPARQL, with cuckoo bins instead of this join |
 
 **Cost note (N, network):** all-pairs join is the **cost center** at every config (the parent
 record's ORQ anchor: even SOTA O(n log n) joins are minutes-to-tens-of-minutes on LAN, ×1.2–6.9
@@ -632,6 +632,8 @@ wiring is the remaining engineering — was "ASPIRATIONAL, all behind sq-dvuc"):
   secure division, multi-pattern BGP, top-k — the degree reduction (P4, `sq-dvuc`) and secure
   comparator (P5, `sq-rrz4`) they need are **CLOSED**; what remains is wiring each operator's
   secret-key path over the landed primitives. **None is research-novel.**
+  The exception is `three_party`. It supports `GROUP BY` with a private group per row
+  over a public list of groups and plans its own query class from SPARQL.
 - Many-to-many row output of the sort-merge join, and wiring OPTIONAL/MINUS to it — KNOWN
   (ORQ), bead `sq-ujz8`. The unique-key (inner and outer), semi, anti and COUNT/SUM forms are
   built (`sort_merge_join.rs`).

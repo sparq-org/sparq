@@ -24,6 +24,7 @@
 //! `\d`, `\w`, `\i`, `\c`, `\p{…}`, back-references, class subtraction and groups starting with `(?`.
 //! Patterns may use up to [`MAX_PATTERN_BYTES`] bytes and 64 nested groups. Compilation allows
 //! up to 8192 nondeterministic steps and 1024 deterministic states before minimization.
+//! Determinization also limits step visits to `MAX_WORK` (2²⁶) across all transitions.
 //! The minimized automaton may have at most [`MAX_STATES`] states.
 //!
 //! ## Protocol
@@ -56,8 +57,8 @@
 //! sharing the inputs and opening the verdicts.
 //!
 //! [`matches_on`] uses [`crate::wan`] to rank the strategies by modelled network time.
-//! [`MAX_PLACES`] limits the total positions read and [`MAX_REDUCTIONS`] limits the
-//! degree reductions per run.
+//! Multiply the positions read and the degree reductions by the party count.
+//! The batch must fit [`MAX_PLACE_SHARES`] and [`MAX_REDUCTION_SHARES`] respectively.
 //!
 //! ## What is public
 //!
@@ -89,12 +90,12 @@ use crate::wan::network_time;
 
 pub use pattern::{Pattern, MAX_PATTERN_BYTES, MAX_STATES};
 
-/// The most places, over all texts of one call. The dealer hands out 256 sharings for each, one
-/// fewer than there are symbols.
-pub const MAX_PLACES: usize = 1 << 13;
+/// Maximum positions read across the batch times the number of parties.
+/// Each position needs 256 dealer shares per party for the lookup.
+pub const MAX_PLACE_SHARES: usize = 1 << 15;
 
-/// The most degree reductions of one call.
-pub const MAX_REDUCTIONS: u64 = 1 << 21;
+/// Maximum degree reductions across the batch times the number of parties.
+pub const MAX_REDUCTION_SHARES: u64 = 1 << 23;
 
 type Sharing = Vec<Share>;
 
@@ -132,7 +133,8 @@ pub struct StrategyEstimate {
 }
 
 /// What each strategy would cost for texts of these capacities, fastest first, then the one that
-/// sends less. A strategy over [`MAX_REDUCTIONS`] is left out. It is an error if none is left.
+/// sends less. Strategies over [`MAX_REDUCTION_SHARES`] are omitted. Exceeding
+/// [`MAX_PLACE_SHARES`] or having no eligible strategy returns an error.
 pub fn estimates(
     backend: &ShamirBackend,
     network: &NetemProfile,
@@ -204,11 +206,13 @@ fn cost_of(
 ) -> Result<CommCounter, MpcError> {
     let refused = |limit: &str| MpcError::Protocol(format!("text regex: more than {limit}"));
     let mut left: Vec<usize> = capacities.iter().map(|&c| places(pattern, c)).collect();
-    let total =
-        left.iter()
-            .try_fold(0usize, |sum, &places| sum.checked_add(places))
-            .filter(|&total| total <= MAX_PLACES)
-            .ok_or_else(|| refused(&format!("MAX_PLACES = {MAX_PLACES} places")))? as u64;
+    // Divide the limits by the party count so even a caller-supplied usize::MAX cannot wrap.
+    let total = left
+        .iter()
+        .try_fold(0usize, |sum, &places| sum.checked_add(places))
+        .filter(|&total| total <= MAX_PLACE_SHARES / backend.parties())
+        .ok_or_else(|| refused(&format!("MAX_PLACE_SHARES = {MAX_PLACE_SHARES}")))?
+        as u64;
     let columns = pattern.states() as u64 - 1;
     let rows = (0..pattern.states())
         .filter(|&state| !pattern.is_final(state))
@@ -231,9 +235,9 @@ fn cost_of(
             return Ok(cost);
         }
         all_reductions += reductions;
-        if all_reductions > MAX_REDUCTIONS {
+        if all_reductions > MAX_REDUCTION_SHARES / backend.parties() as u64 {
             return Err(refused(&format!(
-                "MAX_REDUCTIONS = {MAX_REDUCTIONS} degree reductions"
+                "MAX_REDUCTION_SHARES = {MAX_REDUCTION_SHARES}"
             )));
         }
         cost.record_parallel_round(0, reductions, backend.threshold())?;

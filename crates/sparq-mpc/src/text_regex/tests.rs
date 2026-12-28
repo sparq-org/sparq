@@ -1,8 +1,29 @@
 use super::*;
 use crate::compare::open_verdict;
 
+fn try_compile(source: &str) -> Result<Pattern, MpcError> {
+    pattern::check_headroom(source);
+    Pattern::compile(source)
+}
+
+fn random_pattern(source: &str) -> Option<Pattern> {
+    match try_compile(source) {
+        Ok(pattern) => Some(pattern),
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                ["MAX_STEPS", "MAX_RAW_STATES", "MAX_WORK", "MAX_STATES"]
+                    .iter()
+                    .any(|limit| message.contains(limit)),
+                "unexpected refusal for {source:?}: {error}"
+            );
+            None
+        }
+    }
+}
+
 fn compile(pattern: &str) -> Pattern {
-    Pattern::compile(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e}"))
+    try_compile(pattern).unwrap_or_else(|e| panic!("{pattern:?}: {e}"))
 }
 
 /// Shares the texts, runs the pattern on them and opens the answers.
@@ -151,7 +172,7 @@ fn random_automata_agree_with_the_regex_crate() {
     for _ in 0..500 {
         let (ours, theirs) = random.pattern(2);
         // A large automaton is refused, not cut short.
-        let Ok(pattern) = Pattern::compile(&ours) else {
+        let Some(pattern) = random_pattern(&ours) else {
             continue;
         };
         compiled += 1;
@@ -175,7 +196,7 @@ fn random_runs_on_shares_agree_with_the_regex_crate() {
         let mut patterns = 0;
         while patterns < 10 {
             let (ours, theirs) = random.pattern(1);
-            let Ok(pattern) = Pattern::compile(&ours) else {
+            let Some(pattern) = random_pattern(&ours) else {
                 continue;
             };
             if !(3..=12).contains(&pattern.states()) {
@@ -203,6 +224,54 @@ fn random_runs_on_shares_agree_with_the_regex_crate() {
             "{answers_seen:?}"
         );
     }
+}
+
+#[test]
+fn utf8_boundaries_agree_with_the_regex_crate() {
+    let characters = [
+        '\u{007f}',
+        '\u{0080}',
+        '\u{07ff}',
+        '\u{0800}',
+        '\u{d7ff}',
+        '\u{e000}',
+        '\u{ffff}',
+        '\u{10000}',
+        '\u{10ffff}',
+        '-',
+        'a',
+        '\n',
+    ];
+    for source in ["^.$", "^[^a]$", "^[\u{07ff}-\u{0800}]$", "^[\u{d7ff}-]$"] {
+        let reference = regex::Regex::new(source).unwrap();
+        let pattern = compile(source);
+        for c in characters {
+            let text = c.to_string();
+            assert_eq!(
+                pattern.is_match(&text),
+                reference.is_match(&text),
+                "{source:?} on U+{:04X}",
+                c as u32
+            );
+        }
+    }
+}
+
+#[test]
+fn work_limit_refuses_a_large_reachable_set_per_byte_class() {
+    // Every other ASCII character starts a class. Escape the literal backslash.
+    let class: String = (0u8..128).step_by(2).map(char::from).collect();
+    let class = class.replace('\\', "\\\\");
+    let source = format!("a[ab]{{8}}$|(d?){{1000}}(d?){{550}}e$|[{class}]$");
+    let error = Pattern::compile(&source).unwrap_err();
+    assert!(error.to_string().contains("MAX_WORK"), "{error}");
+}
+
+#[test]
+fn the_state_limit_includes_partial_utf8_characters() {
+    assert!(compile("^.{15}$").is_match(&"😀".repeat(15)));
+    let error = try_compile("^.{16}$").unwrap_err();
+    assert!(error.to_string().contains("MAX_STATES"), "{error}");
 }
 
 /// These patterns have the same meaning in XPath 2.0 and the reference library.
@@ -262,7 +331,7 @@ fn repetition_and_state_limits_apply_at_each_stage() {
     // The inner group can match the empty string. Its expansion still consumes steps.
     assert!(compile("^(a{0}){1000}$").is_match(""));
     for source in ["((a{0}){1000}){1000}", "((a?){1000}){1000}"] {
-        let error = Pattern::compile(source).unwrap_err().to_string();
+        let error = try_compile(source).unwrap_err().to_string();
         assert!(error.contains("MAX_STEPS"), "{source}: {error}");
     }
 
@@ -273,7 +342,7 @@ fn repetition_and_state_limits_apply_at_each_stage() {
         ("a[ab]{9}$", "MAX_STATES"),
         ("a[ab]{10}$", "MAX_RAW_STATES"),
     ] {
-        let error = Pattern::compile(source).unwrap_err().to_string();
+        let error = try_compile(source).unwrap_err().to_string();
         assert!(error.contains(limit), "{source}: {error}");
     }
 }
@@ -380,7 +449,7 @@ fn everything_outside_the_subset_is_refused() {
         ("a.{200}", "too many states"),
         ("^a{200}", "MAX_STATES"),
     ] {
-        let refusal = Pattern::compile(pattern).unwrap_err().to_string();
+        let refusal = try_compile(pattern).unwrap_err().to_string();
         assert!(refusal.contains(reason), "{pattern:?}: {refusal}");
         assert!(refusal.contains("the pattern is refused"), "{refusal}");
     }
@@ -516,26 +585,54 @@ fn the_network_decides_the_strategy() {
 }
 
 #[test]
-fn a_run_over_the_limits_is_refused() {
-    let backend = ShamirBackend::new_seeded(3, 82).unwrap();
+fn place_share_limit_counts_every_party_and_text() {
+    let backend = ShamirBackend::new_seeded(1024, 82).unwrap();
     let network = NetemProfile::wan();
     let small = compile("a");
-    let refusal = |capacity| {
-        let refusal = estimates(&backend, &network, &small, &[capacity]);
-        refusal.unwrap_err().to_string()
+    assert!(estimates(&backend, &network, &small, &[16, 16]).is_ok());
+    for capacities in [&[16, 17][..], &[usize::MAX], &[usize::MAX, 1]] {
+        let error = estimates(&backend, &network, &small, capacities).unwrap_err();
+        assert!(error.to_string().contains("MAX_PLACE_SHARES"), "{error}");
+    }
+    let text = SharedText {
+        symbols: vec![Vec::new(); 33],
     };
-    assert!(estimates(&backend, &network, &small, &[MAX_PLACES]).is_ok());
-    assert!(refusal(MAX_PLACES + 1).contains("MAX_PLACES"));
-    assert!(refusal(usize::MAX).contains("MAX_PLACES"));
+    for strategy in Strategy::ALL {
+        let error = matches(&backend, std::slice::from_ref(&text), &small, strategy).unwrap_err();
+        assert!(error.to_string().contains("MAX_PLACE_SHARES"), "{error}");
+    }
+    let fewer = ShamirBackend::new_seeded(3, 82).unwrap();
+    assert!(estimates(&fewer, &network, &small, &[16, 17]).is_ok());
+    // A one-state pattern reads no positions.
+    assert!(estimates(&backend, &network, &compile(""), &[33]).is_ok());
+}
 
-    // Too many reductions for the tree only.
-    let large = compile("^a{100}$");
-    let left = estimates(&backend, &network, &large, &[1000]).unwrap();
+#[test]
+fn reduction_share_limit_counts_every_round_party_and_text() {
+    let backend = ShamirBackend::new_seeded(1024, 82).unwrap();
+    let network = NetemProfile::wan();
+    let pattern = compile("^a{88}$");
+    // The tree needs 90² + 90 + 1 + 1 reductions, exactly 8192 per party.
+    let at_limit = [5, 3, 2, 2];
+    let tree = cost_of(&backend, Strategy::Tree, &pattern, &at_limit).unwrap();
+    assert_eq!(tree.multiplications, 8192);
+    let over = [5, 3, 2, 2, 2];
+    let left = estimates(&backend, &network, &pattern, &over).unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].strategy, Strategy::Run);
-    let shared = SharedText::share(&mut backend.dealer(), "a", 1000).unwrap();
-    let error = matches(&backend, &[shared], &large, Strategy::Tree).unwrap_err();
-    assert!(error.to_string().contains("MAX_REDUCTIONS"), "{error}");
+    let fewer = ShamirBackend::new_seeded(3, 82).unwrap();
+    assert_eq!(
+        estimates(&fewer, &network, &pattern, &over).unwrap().len(),
+        2
+    );
+
+    let large = compile("^a{100}$");
+    let shared = SharedText::share(&mut fewer.dealer(), "a", 1000).unwrap();
+    let error = matches(&fewer, &[shared], &large, Strategy::Tree).unwrap_err();
+    assert!(
+        error.to_string().contains("MAX_REDUCTION_SHARES"),
+        "{error}"
+    );
 }
 
 #[test]

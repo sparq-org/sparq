@@ -1148,7 +1148,7 @@ draft's proposals for capabilities.
    [Verifier-side authenticated-input attestation gate (v1)],
   [Robust Reed–Solomon reconstruction; IT-MAC authenticated sharing with a MAC-checked
    comparison, threshold verdict, equality test and hidden-value joins, in the trusted-dealer
-   model (tamper-evident; not yet malicious-secure)], [MAC keys, authenticated sharings and transport without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
+   model (tamper-evident; not yet malicious-secure)], [For the Shamir implementation, MAC keys, authenticated sharings and transport without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
    dishonest-majority backend; constant-round WAN family],
   [Domain-separated term→field join-key encoder with fail-closed collision detection],
    [In-circuit encoding-correctness proof for hidden join keys],

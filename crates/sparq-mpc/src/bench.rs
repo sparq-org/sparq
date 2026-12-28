@@ -19,8 +19,8 @@
 //! The crate is a single-process multi-party SIMULATION, so wall-clock is not a
 //! meaningful cross-`N` MPC cost (design record §5). The harness instead emits the
 //! **deterministic modelled communication** per matrix cell:
-//! `bytes_per_party`, `round_count` (sequential upper bound + batched lower
-//! bound), and `multiplications` — counted analytically from the protocol
+//! `bytes_per_party`, logical rounds (sequential and batched), and
+//! `multiplications` — counted analytically from the protocol
 //! structure via [`crate::metrics::CommCounter`], reproducible run-to-run.
 //!
 //! [`run_matrix`] computes estimates only. With `insecure-test-rng` and without `--json`,
@@ -240,17 +240,22 @@ pub struct MatrixCell {
 /// Network time estimates for two schedules under the model in [`crate::wan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelledNetworkTime {
-    /// With [`MatrixCell::rounds_batched`]: independent operations share their rounds.
+    /// Independent operations share their message rounds.
     pub batched: Duration,
-    /// With [`MatrixCell::rounds_sequential`]: one operation after the other.
+    /// Operations send messages one after the other.
     pub sequential: Duration,
 }
 
 impl MatrixCell {
     /// Add the one-way delay for each round to the time to send one party's bytes at the
     /// profile rate. A zero rate adds no sending time. Input sharing counts towards
-    /// bytes only. Each join equality counts a product round and an opening round.
-    /// Checked cells also count the rounds of the batched checks.
+    /// bytes only.
+    ///
+    /// [`Self::rounds_sequential`] and [`Self::rounds_batched`] count multiplication
+    /// and opening separately. An unchecked join multiplies locally and adds a sharing
+    /// of zero before opening. Only the opening sends messages. This costs one round
+    /// per equality, or one for the whole nonempty batch. The checked join still
+    /// needs a degree reduction, so it uses the counter's rounds including checks.
     ///
     /// Returns `None` if both delay and rate are zero. Shuffle, sort and bounded path
     /// also return `None` because their counters omit re-sharings.
@@ -267,10 +272,17 @@ impl MatrixCell {
         if !has_estimate || (network.delay_ms == 0 && network.rate_kbit == 0) {
             return Ok(None);
         }
+        let (batched, sequential) = match (self.query_class, self.integrity) {
+            (QueryClass::HiddenValueEquiJoin, Integrity::Unchecked) => {
+                let openings = self.comm.open_rounds;
+                (u64::from(openings != 0), openings)
+            }
+            _ => (self.rounds_batched()?, self.rounds_sequential()?),
+        };
         let time = |rounds| network_time_for_rounds(&self.comm, rounds, network);
         Ok(Some(ModelledNetworkTime {
-            batched: time(self.rounds_batched()?)?,
-            sequential: time(self.rounds_sequential()?)?,
+            batched: time(batched)?,
+            sequential: time(sequential)?,
         }))
     }
 
@@ -286,7 +298,7 @@ impl MatrixCell {
     pub fn rounds_sequential(self) -> Result<u64, MpcError> {
         self.comm.total_rounds()
     }
-    /// Batched round count (lower bound, independent ops collapsed).
+    /// Batched logical rounds. See [`Self::modelled_network_time`] for message rounds.
     pub fn rounds_batched(self) -> Result<u64, MpcError> {
         self.comm.batched_rounds()
     }
@@ -1415,19 +1427,44 @@ mod tests {
             modelled += 1;
             let sending = c.bytes_per_party().unwrap();
             let millis = |rounds| Duration::from_millis(7 * rounds + sending);
-            assert_eq!(time.batched, millis(c.rounds_batched().unwrap()));
-            assert_eq!(time.sequential, millis(c.rounds_sequential().unwrap()));
+            if c.query_class == QueryClass::HiddenValueEquiJoin
+                && c.integrity == Integrity::Unchecked
+            {
+                assert_eq!(time.batched, millis(1));
+                assert_eq!(time.sequential, millis(16));
+            } else {
+                assert_eq!(time.batched, millis(c.rounds_batched().unwrap()));
+                assert_eq!(time.sequential, millis(c.rounds_sequential().unwrap()));
+            }
             let nothing = c.modelled_network_time(&NetemProfile::loopback());
             assert_eq!(nothing.unwrap(), None);
         }
         assert_eq!(modelled, 4 * DEFAULT_PARTIES.len());
-        // Sixteen equality tests: two rounds side by side, or 32 one after the other.
-        let join = cell(QueryClass::HiddenValueEquiJoin, 3, 4).unwrap();
-        let time = join.modelled_network_time(&network).unwrap().unwrap();
-        assert_eq!(
-            time.sequential - time.batched,
-            Duration::from_millis(7 * 30)
-        );
+    }
+
+    #[test]
+    fn wan_join_delay_counts_only_message_rounds() {
+        let class = QueryClass::HiddenValueEquiJoin;
+        let unchecked = cell(class, 3, 4).unwrap();
+        let checked = tamper_evident_cell(class, 3, 4).unwrap();
+        assert_eq!(unchecked.rounds_batched().unwrap(), 2);
+        assert_eq!(unchecked.rounds_sequential().unwrap(), 32);
+
+        // Sixteen pairs. The checked join adds one five-round check to its products and opens.
+        for (join, batched_ms, sequential_ms) in [
+            (unchecked, 50, 800),
+            (checked, 350, 1850),
+            (cell(class, 3, 0).unwrap(), 0, 0),
+        ] {
+            let time = join
+                .modelled_network_time(&NetemProfile::wan())
+                .unwrap()
+                .unwrap();
+            // The WAN profile sends one byte in 80 ns.
+            let sending = Duration::from_nanos(80 * join.bytes_per_party().unwrap());
+            assert_eq!(time.batched, Duration::from_millis(batched_ms) + sending);
+            assert_eq!(time.sequential, Duration::from_millis(sequential_ms) + sending);
+        }
     }
 
     #[test]

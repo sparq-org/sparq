@@ -14,7 +14,9 @@
 //!
 //! A [`SharedText`] has a public *capacity*: a number of UTF-8 bytes. Each byte is shared as
 //! one field element, and the places after the end hold [`PAD`], which is no byte. The
-//! capacity is all that the shape of the shares shows about the length.
+//! capacity is all that the shape of the shares shows about the length. It cannot exceed
+//! [`MAX_CAPACITY`]. The holder refuses a longer text before sharing it. Anyone who sees
+//! that refusal learns that the text exceeds the chosen capacity.
 //!
 //! ## Protocol
 //!
@@ -24,6 +26,11 @@
 //! packing is local. A batch tests all packed values in two rounds ([`crate::low_round`],
 //! "Equality"). It takes zero rounds if there are no packed values. For example, an empty
 //! prefix always matches. Equality still compares a padded empty pattern at positive capacity.
+//!
+//! Testing `k` packed values for zero takes a number of local field multiplications that
+//! grows with `k²`. All four functions check [`MAX_PACKED_VALUES`] and [`MAX_TEST_WORK`]
+//! across the batch before starting a session. Each candidate position is one test.
+//! Prefix and equality use one test per text that can fit the pattern.
 //!
 //! **Substring.** A nonempty pattern of `m` bytes has `max(0, capacity − m + 1)` candidate
 //! positions. All positions are tested in parallel. A byte cannot match [`PAD`]. The sum of
@@ -54,9 +61,15 @@ pub const PAD: u64 = 256;
 /// Places packed into one field element. Nine bits each stay clear of the modulus.
 pub const CHUNK: usize = 6;
 
-/// The most packed values that one call of [`contains`] or [`ends_with`] tests. A text takes
-/// `⌈m / CHUNK⌉` per candidate position. Here `m` includes the trailing [`PAD`] for a nonempty suffix.
+/// Maximum total packed values in a batch. A test of `m` symbols uses `⌈m / CHUNK⌉` values.
+/// Equality includes padding to capacity. A nonempty suffix includes one trailing [`PAD`].
 pub const MAX_PACKED_VALUES: usize = 1 << 13;
+
+/// Maximum sum of `k²` over the batch, where `k` counts packed values in one zero test.
+pub const MAX_TEST_WORK: usize = 1 << 20;
+
+/// Maximum public capacity of one [`SharedText`], in UTF-8 bytes.
+pub const MAX_CAPACITY: usize = 1 << 16;
 
 /// A secret text of public capacity.
 #[derive(Debug, Clone)]
@@ -67,6 +80,11 @@ pub struct SharedText {
 impl SharedText {
     /// Shares `text`, padded to `capacity` bytes. A longer text is refused.
     pub fn share(dealer: &mut ShamirDealer, text: &str, capacity: usize) -> Result<Self, MpcError> {
+        if capacity > MAX_CAPACITY {
+            return Err(MpcError::Protocol(format!(
+                "text match: capacity exceeds MAX_CAPACITY = {MAX_CAPACITY} bytes"
+            )));
+        }
         if text.len() > capacity {
             return Err(MpcError::Protocol(format!(
                 "text match: the text does not fit into the capacity of {capacity} bytes"
@@ -97,14 +115,43 @@ pub struct TextMatches {
     pub cost: CommCounter,
 }
 
+/// Check the public shape of the whole batch before packing differences or dealing masks.
+/// Each pair gives the number of positions and the width in symbols of each comparison.
+fn check_limits(tests: impl Iterator<Item = (usize, usize)>) -> Result<(), MpcError> {
+    let too_many = || {
+        MpcError::Protocol(format!(
+            "text match: more than MAX_PACKED_VALUES = {MAX_PACKED_VALUES} packed values"
+        ))
+    };
+    let mut packed = 0usize;
+    let mut work = 0usize;
+    for (positions, width) in tests {
+        let k = width.div_ceil(CHUNK);
+        let values = positions.checked_mul(k).ok_or_else(too_many)?;
+        packed = packed
+            .checked_add(values)
+            .filter(|&sum| sum <= MAX_PACKED_VALUES)
+            .ok_or_else(too_many)?;
+        work = values
+            .checked_mul(k)
+            .and_then(|extra| work.checked_add(extra))
+            .filter(|&sum| sum <= MAX_TEST_WORK)
+            .ok_or_else(|| {
+                MpcError::Protocol(format!(
+                    "text match: zero tests exceed MAX_TEST_WORK = {MAX_TEST_WORK}"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 /// `STRSTARTS(text, pattern)` for every text. An empty pattern matches every text.
 pub fn starts_with(
     backend: &ShamirBackend,
     texts: &[SharedText],
     pattern: &str,
 ) -> Result<TextMatches, MpcError> {
-    let symbols: Vec<u64> = pattern.bytes().map(u64::from).collect();
-    matches(backend, texts, |_| symbols.clone())
+    matches(backend, texts, pattern, false)
 }
 
 /// `text = pattern` for every text.
@@ -113,12 +160,7 @@ pub fn equals(
     texts: &[SharedText],
     pattern: &str,
 ) -> Result<TextMatches, MpcError> {
-    let symbols: Vec<u64> = pattern.bytes().map(u64::from).collect();
-    matches(backend, texts, |capacity| {
-        let mut padded = symbols.clone();
-        padded.resize(capacity.max(symbols.len()), PAD);
-        padded
-    })
+    matches(backend, texts, pattern, true)
 }
 
 /// `CONTAINS(text, pattern)` for every text. An empty pattern is in every text.
@@ -127,14 +169,7 @@ pub fn contains(
     texts: &[SharedText],
     pattern: &str,
 ) -> Result<TextMatches, MpcError> {
-    let wanted: Vec<u64> = pattern.bytes().map(u64::from).collect();
-    let mut session = Session::new(backend)?;
-    let counts = occurrences(&mut session, texts, &wanted, 0)?;
-    let (absent, _) = session.zero_tests(&counts, &[])?;
-    Ok(TextMatches {
-        verdicts: absent.iter().map(|bit| not(bit)).collect(),
-        cost: session.cost(),
-    })
+    occurrences(backend, texts, pattern, false)
 }
 
 /// `STRENDS(text, pattern)` for every text. An empty pattern ends every text.
@@ -143,95 +178,115 @@ pub fn ends_with(
     texts: &[SharedText],
     pattern: &str,
 ) -> Result<TextMatches, MpcError> {
-    let mut wanted: Vec<u64> = pattern.bytes().map(u64::from).collect();
-    if !wanted.is_empty() {
-        wanted.push(PAD);
-    }
-    let mut session = Session::new(backend)?;
-    let counts = occurrences(&mut session, texts, &wanted, 1)?;
-    Ok(TextMatches {
-        verdicts: counts.into_iter().map(|(count, _)| count).collect(),
-        cost: session.cost(),
-    })
+    occurrences(backend, texts, pattern, true)
 }
 
-/// For every text, at how many places `wanted` starts, and the largest number possible. `pads`
-/// public paddings are added after the capacity. An empty `wanted` counts once.
+/// Count occurrences at all possible positions. For a suffix, include the trailing pad
+/// in each comparison so that the count is already a bit.
 fn occurrences(
-    session: &mut Session<'_>,
+    backend: &ShamirBackend,
     texts: &[SharedText],
-    wanted: &[u64],
-    pads: usize,
-) -> Result<Vec<(Vec<Share>, usize)>, MpcError> {
-    let places = |text: &SharedText| (text.capacity() + pads + 1).saturating_sub(wanted.len());
-    let packed = texts
-        .iter()
-        .try_fold(0usize, |sum, text| {
-            places(text)
-                .checked_mul(wanted.len().div_ceil(CHUNK))
-                .and_then(|values| sum.checked_add(values))
-        })
-        .filter(|&packed| packed <= MAX_PACKED_VALUES);
-    if packed.is_none() {
-        return Err(MpcError::Protocol(format!(
-            "text match: more than MAX_PACKED_VALUES = {MAX_PACKED_VALUES} packed values"
-        )));
-    }
+    pattern: &str,
+    suffix: bool,
+) -> Result<TextMatches, MpcError> {
+    let pads = usize::from(suffix && !pattern.is_empty());
+    // An empty pattern has a constant answer. A suffix adds a pad on both sides.
+    let places = |text: &SharedText| match pattern.len() {
+        0 => 0,
+        len => text.capacity().saturating_sub(len - 1),
+    };
+    let width = pattern.len().checked_add(pads).ok_or_else(|| {
+        MpcError::Protocol("text match: suffix width overflows usize".into())
+    })?;
+    check_limits(texts.iter().map(|text| (places(text), width)))?;
+
+    let mut session = Session::new(backend)?;
+    let mut wanted = Vec::new();
     let mut groups = Vec::new();
     for text in texts {
         for symbol in &text.symbols {
             session.check_input(symbol)?;
         }
-        if wanted.is_empty() {
+        if places(text) == 0 {
             continue;
+        }
+        if wanted.is_empty() {
+            wanted.extend(pattern.bytes().map(u64::from));
+            wanted.resize(width, PAD);
         }
         let mut symbols = text.symbols.clone();
         symbols.resize(text.capacity() + pads, session.constant(Fp::new(PAD)));
         for place in 0..places(text) {
-            groups.push(packed_differences(session, &symbols[place..], wanted)?);
+            groups.push(packed_differences(&session, &symbols[place..], &wanted)?);
         }
     }
     let mut tested = session.all_zero(&groups)?.into_iter();
-    texts
-        .iter()
-        .map(|text| {
-            if wanted.is_empty() {
-                return Ok((session.constant(Fp::one()), 1));
-            }
-            let mut count = session.constant(Fp::zero());
-            for hit in tested.by_ref().take(places(text)) {
-                count = shamir::add_shares(&count, &hit)?;
-            }
-            Ok((count, places(text)))
-        })
-        .collect()
+    let mut counts = Vec::with_capacity(texts.len());
+    for text in texts {
+        if pattern.is_empty() {
+            counts.push((session.constant(Fp::one()), 1));
+            continue;
+        }
+        let mut count = session.constant(Fp::zero());
+        for hit in tested.by_ref().take(places(text)) {
+            count = shamir::add_shares(&count, &hit)?;
+        }
+        counts.push((count, places(text)));
+    }
+    let verdicts = if suffix {
+        counts.into_iter().map(|(count, _)| count).collect()
+    } else {
+        let (absent, _) = session.zero_tests(&counts, &[])?;
+        absent.iter().map(|bit| not(bit)).collect()
+    };
+    Ok(TextMatches {
+        verdicts,
+        cost: session.cost(),
+    })
 }
 
-/// Do the first places of every text hold `wanted(capacity)`?
+/// Compare at the first position. Equality pads the pattern to the full capacity.
 fn matches(
     backend: &ShamirBackend,
     texts: &[SharedText],
-    wanted: impl Fn(usize) -> Vec<u64>,
+    pattern: &str,
+    whole: bool,
 ) -> Result<TextMatches, MpcError> {
+    let fits = |text: &SharedText| pattern.len() <= text.capacity();
+    let width = |text: &SharedText| {
+        if whole {
+            text.capacity()
+        } else {
+            pattern.len()
+        }
+    };
+    check_limits(
+        texts
+            .iter()
+            .filter(|text| fits(text))
+            .map(|text| (1, width(text))),
+    )?;
+
     let mut session = Session::new(backend)?;
-    // A pattern beyond the capacity cannot match, and both lengths are public.
-    let mut fits = Vec::with_capacity(texts.len());
+    let mut wanted = Vec::new();
     let mut groups = Vec::new();
     for text in texts {
         for symbol in &text.symbols {
             session.check_input(symbol)?;
         }
-        let wanted = wanted(text.capacity());
-        fits.push(wanted.len() <= text.capacity());
-        if wanted.len() <= text.capacity() {
+        if fits(text) {
+            if wanted.is_empty() {
+                wanted.extend(pattern.bytes().map(u64::from));
+            }
+            wanted.resize(width(text), PAD);
             groups.push(packed_differences(&session, &text.symbols, &wanted)?);
         }
     }
     let mut tested = session.all_zero(&groups)?.into_iter();
-    let verdicts = fits
-        .into_iter()
-        .map(|fits| {
-            if fits {
+    let verdicts = texts
+        .iter()
+        .map(|text| {
+            if fits(text) {
                 tested.next().expect("one test per text that fits")
             } else {
                 session.constant(Fp::zero())
@@ -424,6 +479,70 @@ mod tests {
             let refusal = find(&backend, &texts, "a").unwrap_err().to_string();
             assert!(refusal.contains("MAX_PACKED_VALUES"), "{refusal}");
         }
+    }
+
+    // A size refusal must precede even the validation of individual symbols.
+    fn shape(capacity: usize) -> SharedText {
+        SharedText {
+            symbols: vec![Vec::new(); capacity],
+        }
+    }
+
+    #[test]
+    fn packed_limit_precedes_all_four_searches() {
+        let backend = ShamirBackend::new_seeded(3, 18).unwrap();
+        // One packed value per test, well below the quadratic work limit.
+        let texts = vec![shape(1); 8193];
+        for find in [starts_with, equals, contains, ends_with] {
+            let error = find(&backend, &texts, "a").unwrap_err();
+            assert!(error.to_string().contains("MAX_PACKED_VALUES"), "{error}");
+        }
+        // A single text can have too many positions.
+        for find in [contains, ends_with] {
+            let error = find(&backend, &[shape(8193)], "a").unwrap_err();
+            assert!(error.to_string().contains("MAX_PACKED_VALUES"), "{error}");
+        }
+        assert!(check_limits([(8192, 6)].into_iter()).is_ok());
+        assert!(check_limits([(usize::MAX, 7)].into_iter()).is_err());
+    }
+
+    #[test]
+    fn work_limit_sums_squared_widths_before_all_four_searches() {
+        let backend = ShamirBackend::new_seeded(3, 22).unwrap();
+        // Each text gives one test of 512 packed values, including a possible suffix pad.
+        let texts = vec![shape(3071); 5];
+        let pattern = "x".repeat(3071);
+        for find in [starts_with, equals, contains, ends_with] {
+            let error = find(&backend, &texts, &pattern).unwrap_err();
+            assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
+        }
+        assert!(check_limits([(4, 3072)].into_iter()).is_ok());
+        assert!(check_limits([(1, 6144)].into_iter()).is_ok());
+        // Equality pads even a short pattern. A suffix adds one symbol before packing.
+        let error = equals(&backend, &[shape(6145)], "x").unwrap_err();
+        assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
+        let error = ends_with(&backend, &[shape(6144)], &"x".repeat(6144)).unwrap_err();
+        assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
+        // Five positions in one text, then the single wide test from the review.
+        for (capacity, width) in [(3075, 3071), (49152, 49152)] {
+            let error = contains(&backend, &[shape(capacity)], &"x".repeat(width)).unwrap_err();
+            assert!(error.to_string().contains("MAX_TEST_WORK"), "{error}");
+        }
+    }
+
+    #[test]
+    fn capacity_limit_precedes_length_and_dealing() {
+        let backend = ShamirBackend::new_seeded(3, 23).unwrap();
+        let mut dealer = backend.dealer();
+        for (text, capacity) in [("", 65537), ("", usize::MAX), (&"x".repeat(65538), 65537)] {
+            let Err(error) = SharedText::share(&mut dealer, text, capacity) else {
+                panic!("accepted capacity {capacity}");
+            };
+            assert!(error.to_string().contains("MAX_CAPACITY"), "{error}");
+            assert_eq!(dealer.dealt, 0);
+        }
+        let text = SharedText::share(&mut dealer, "", 65536).unwrap();
+        assert_eq!(text.capacity(), 65536);
     }
 
     /// Differences in different places must not cancel, in one packed element or across two.

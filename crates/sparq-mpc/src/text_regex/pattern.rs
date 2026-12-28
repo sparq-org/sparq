@@ -25,8 +25,15 @@ const MAX_STEPS: usize = 1 << 13;
 /// The most states before the automaton is made as small as possible.
 const MAX_RAW_STATES: usize = 1 << 10;
 
-/// A compiled pattern: the smallest deterministic automaton that decides whether a text
-/// contains a match. The [module docs](super) list the syntax.
+/// Maximum step visits during subset construction, across all states and byte classes.
+const MAX_WORK: usize = 1 << 26;
+
+/// The smallest deterministic search automaton over **all byte strings**, including
+/// invalid UTF-8. The [module docs](super) list the syntax.
+///
+/// A character can span up to four bytes. A dot or a negated class can therefore
+/// require several states per character. For example, `^.{16}$` exceeds [`MAX_STATES`]
+/// and is refused.
 ///
 /// The automaton reads bytes. One more symbol, the padding after the text, leaves every state as
 /// it is. The states and the classes of symbols that it does not tell apart are public.
@@ -45,13 +52,17 @@ impl Pattern {
     /// Compiles `pattern`. Anything outside the subset is refused, and so is an automaton that
     /// is too large.
     pub fn compile(pattern: &str) -> Result<Self, MpcError> {
+        Self::compile_with_budget(pattern, MAX_WORK)
+    }
+
+    fn compile_with_budget(pattern: &str, budget: usize) -> Result<Self, MpcError> {
         if pattern.len() > MAX_PATTERN_BYTES {
             return Err(refused(format!(
                 "it is longer than MAX_PATTERN_BYTES = {MAX_PATTERN_BYTES}"
             )));
         }
         let ast = Parser::new(pattern).parse()?;
-        determinize(&Nfa::search_for(&ast)?).and_then(Dfa::minimize)
+        determinize(&Nfa::search_for(&ast)?, budget).and_then(Dfa::minimize)
     }
 
     /// The number of states.
@@ -432,18 +443,45 @@ impl Nfa {
             }
         }
     }
+}
 
-    /// The byte steps reached from `from` without reading, sorted, and whether a match is.
-    fn reach(&self, from: Vec<usize>, at_start: bool, at_end: bool) -> (Vec<usize>, bool) {
-        let mut seen = vec![false; self.steps.len()];
-        let mut open = from;
+/// One budget for all transitions. A new traversal uses a new mark so it need not
+/// clear a whole array of steps to visit only a few of them.
+struct Traversal<'a> {
+    nfa: &'a Nfa,
+    remaining: usize,
+    seen: Vec<usize>,
+    mark: usize,
+}
+
+impl Traversal<'_> {
+    fn charge(&mut self, visits: usize) -> Result<(), MpcError> {
+        self.remaining = self.remaining.checked_sub(visits).ok_or_else(|| {
+            refused(format!(
+                "determinization exceeds MAX_WORK = {MAX_WORK} step visits"
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// The byte steps reachable without reading, and whether a match is reachable.
+    fn reach(
+        &mut self,
+        mut open: Vec<usize>,
+        at_start: bool,
+        at_end: bool,
+    ) -> Result<(Vec<usize>, bool), MpcError> {
+        // At most two traversals per transition and two for the start state.
+        self.mark += 1;
         let mut bytes = Vec::new();
         let mut matched = false;
         while let Some(i) = open.pop() {
-            if std::mem::replace(&mut seen[i], true) {
+            self.charge(1)?;
+            if self.seen[i] == self.mark {
                 continue;
             }
-            match &self.steps[i] {
+            self.seen[i] = self.mark;
+            match &self.nfa.steps[i] {
                 Step::Byte { .. } => bytes.push(i),
                 Step::Either(next) => open.extend(next),
                 Step::AtStart(next) if at_start => open.push(*next),
@@ -453,7 +491,17 @@ impl Nfa {
             }
         }
         bytes.sort_unstable();
-        (bytes, matched)
+        Ok((bytes, matched))
+    }
+
+    fn progress(&mut self, from: Vec<usize>, at_start: bool) -> Result<Progress, MpcError> {
+        let (bytes, matched) = self.reach(from.clone(), at_start, false)?;
+        if matched {
+            Ok(Progress::Found)
+        } else {
+            let (_, at_end) = self.reach(from, at_start, true)?;
+            Ok(Progress::Searching(bytes, at_end))
+        }
     }
 }
 
@@ -474,7 +522,7 @@ struct Dfa {
     accepts: Vec<bool>,
 }
 
-fn determinize(nfa: &Nfa) -> Result<Dfa, MpcError> {
+fn determinize(nfa: &Nfa, budget: usize) -> Result<Dfa, MpcError> {
     // Bytes between two bounds of the byte steps are never told apart.
     let mut starts_class = [false; 256];
     for step in &nfa.steps {
@@ -495,15 +543,13 @@ fn determinize(nfa: &Nfa) -> Result<Dfa, MpcError> {
         class_of_byte.push(samples.len() - 1);
     }
 
-    let progress = |from: Vec<usize>, at_start| {
-        let (bytes, matched) = nfa.reach(from.clone(), at_start, false);
-        if matched {
-            Progress::Found
-        } else {
-            Progress::Searching(bytes, nfa.reach(from, at_start, true).1)
-        }
+    let mut traversal = Traversal {
+        nfa,
+        remaining: budget,
+        seen: vec![0; nfa.steps.len()],
+        mark: 0,
     };
-    let start = progress(vec![nfa.start], true);
+    let start = traversal.progress(vec![nfa.start], true)?;
     let mut ids = HashMap::from([(start.clone(), 0)]);
     let mut states = vec![start];
     let mut next = Vec::new();
@@ -513,6 +559,7 @@ fn determinize(nfa: &Nfa) -> Result<Dfa, MpcError> {
             let after = match &state {
                 Progress::Found => Progress::Found,
                 Progress::Searching(steps, _) => {
+                    traversal.charge(steps.len())?;
                     let after = steps
                         .iter()
                         .filter_map(|&i| match nfa.steps[i] {
@@ -522,7 +569,7 @@ fn determinize(nfa: &Nfa) -> Result<Dfa, MpcError> {
                             _ => None,
                         })
                         .collect();
-                    progress(after, false)
+                    traversal.progress(after, false)?
                 }
             };
             let id = match ids.entry(after) {
@@ -620,5 +667,40 @@ impl Dfa {
             next,
             accepts: members.iter().map(|&state| self.accepts[state]).collect(),
         })
+    }
+}
+
+/// Check the existing corpus with a fraction of the production budget.
+#[cfg(test)]
+pub(super) fn check_headroom(source: &str) {
+    if let Err(error) = Pattern::compile_with_budget(source, MAX_WORK / 4) {
+        assert!(
+            !error.to_string().contains("MAX_WORK"),
+            "{source:?}: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_limit_counts_reach_and_transition_scans() {
+        // Test both sides of the work limit on a small automaton.
+        let nfa = Nfa {
+            steps: vec![Step::Byte {
+                low: 0,
+                high: 255,
+                next: 0,
+            }],
+            start: 0,
+        };
+        // Two visits at the start, one scan, two visits after the byte.
+        assert!(determinize(&nfa, 5).is_ok());
+        let Err(error) = determinize(&nfa, 4) else {
+            panic!("accepted a fifth step visit with a budget of four");
+        };
+        assert!(error.to_string().contains("MAX_WORK"), "{error}");
     }
 }
