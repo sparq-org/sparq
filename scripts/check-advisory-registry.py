@@ -333,8 +333,8 @@ SWALLOW_RE = re.compile(
 )
 # In a `|| { … }` group: fails the step, leaves the loop's item to the next, or records it.
 GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\b(?:false|continue)\b|[{(;]\s*\w+=")
-# Message text; a string that starts with `$` stays, because `exit "$rc"` handles the failure.
-MESSAGE_RE = re.compile(r""""(?!\$)[^"]*"|'[^']*'""")
+# Quoted text and workflow expressions. A lone variable stays: `exit "$rc"` handles the failure.
+MESSAGE_RE = re.compile(r"""\$\{\{.*?\}\}|"(?!\$\{?[\w?]+\}?")[^"]*"|'[^']*'""")
 SET_PLUS_E_RE = re.compile(r"set (?:-\w+ )*\+(?:\w*e\w*\b|o errexit)")
 # Commands whose failure loses nothing but output or cleanup, or is itself the answer.
 QUIET_COMMANDS = frozenset(
@@ -356,8 +356,9 @@ def discards_failure(command: str) -> bool:
     """Does an `|| …` in the command turn a failure into success?"""
     if re.match(r"(?:export |local |readonly )?\w+=\"?\$\(", command):
         return False
+    command = MESSAGE_RE.sub('""', command)
     return any(
-        not GROUP_HANDLES_RE.search(MESSAGE_RE.sub('""', swallow.group(1))) and not _is_quiet(command[: swallow.start()])
+        not GROUP_HANDLES_RE.search(swallow.group(1)) and not _is_quiet(command[: swallow.start()])
         for swallow in SWALLOW_RE.finditer(command)
     )
 
@@ -924,6 +925,12 @@ def _swallow_cases() -> int:
          step('cargo test || { echo "::warning::failed (exit $?)"; }'), 1),
         ("group whose message sounds handled",
          step("cargo test || { echo 'x returned false; rc=1'; }"), 1),
+        ("group whose message starts with a variable",
+         step('cargo test || { echo "$x failed (exit $?)"; }'), 1),
+        ("group with an expression, then exit",
+         step("cargo test || {", '  echo "::error::${{ github.ref }} failed"', "  exit 1", "}"), 0),
+        ("group with braces in a message, then exit",
+         step("cargo test || { awk '{ print $1 }' x; exit 1; }"), 0),
         ("group that exits with a quoted status", step('cargo test || { echo x; exit "$rc"; }'), 0),
         ("group that ends in false", step("cargo test || { echo x; false; }"), 0),
         ("group that takes the next item", step("curl x || { echo retry; continue; }"), 0),

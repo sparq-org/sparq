@@ -706,6 +706,10 @@ def untracked_problems(crates, floors, measured, exempt):
         if crate not in measured and (floor_of(entry) > 0 or pending):
             problems.append(f"{crate}: its floor is never enforced, because "
                             f"scripts/coverage.sh does not measure it")
+        elif floor_of(entry) == 0 and not pending and not (
+                isinstance(entry, dict) and entry.get("note")):
+            problems.append(f"{crate}: a floor of 0 needs a \"note\" that says why, or "
+                            f"\"seed_pending\": true")
     return problems
 
 
@@ -1159,12 +1163,13 @@ def self_test():
     assert drift(["a", "b", "x"], {"a": {"floor": 80}, "b": 83}) == []
     assert drift(["a", "b", "x"], {"a": {"floor": 80}}) == ["b"], "a crate with no row fails"
     assert drift(["a"], {"a": {"floor": 80}, "b": 83}) == ["b"], "a row with no crate fails"
-    assert drift(["a", "x"], {"a": 80, "x": 0}) == ["x"], "an exempt crate has no row"
+    assert drift(["a", "x"], {"a": 80, "x": {"floor": 0, "note": "n"}}) == ["x"], "an exempt crate has no row"
     # A gated or pending row that no lane measures would never be enforced...
     assert drift(["c"], {"c": {"floor": 80}}) == ["c"]
     assert drift(["c"], {"c": {"floor": 0, "seed_pending": True}}) == ["c"]
-    # ...while an unmeasured floor-0 row is the documented wasm-bundle artifact.
-    assert drift(["c"], {"c": {"floor": 0}}) == []
+    # ...while an unmeasured floor-0 row is the wasm-bundle artifact, which its note explains.
+    assert drift(["c"], {"c": {"floor": 0, "note": "n"}}) == []
+    assert drift(["c"], {"c": {"floor": 0}}) == ["c"], "a bare floor of 0 fails"
 
     print("coverage-gate self-test: ALL ASSERTIONS PASSED")
     return 0

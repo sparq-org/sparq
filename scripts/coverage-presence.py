@@ -128,7 +128,9 @@ def check(path):
     for o in oks:   print(f"  ok   {o}")
     for fl in fails: print(f"  FAIL {fl}")
     if fails:
-        ratchet.error(f"test-presence gate: {len(fails)} crate(s) regressed")
+        ratchet.error(f"test-presence gate: {len(fails)} crate(s) regressed. Put the tests "
+                      "back or, if they went for a reason, edit that crate's row in "
+                      "bench/coverage-presence.json and give the reason in its note")
     if untracked:
         ratchet.error(f"no test-presence floor for {', '.join(untracked)}; "
                       "run scripts/coverage-presence.py --seed")

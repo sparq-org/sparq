@@ -156,7 +156,7 @@
     },
     "sparq-lws-crypt": {
       "had_integration_dir": true,
-      "min_tests": 20
+      "min_tests": 60
     },
     "sparq-lws-wasm": {
       "had_integration_dir": true,
@@ -340,7 +340,7 @@
     },
     "sparq-zkrdf": {
       "had_integration_dir": true,
-      "min_tests": 156
+      "min_tests": 220
     }
   }
 }

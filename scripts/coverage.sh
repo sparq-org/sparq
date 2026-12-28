@@ -380,7 +380,7 @@ fi
 #      re-measure of sub-floor crates; must win so a shard re-measures only ITS offenders).
 #   2. COVERAGE_SHARD=N — 1-based matrix shard index: measure SHARD_GROUPS[N-1] (the
 #      per-commit MATRIX leg). Validated against SHARD_TOTAL.
-#   3. neither          — the whole PER_COMMIT_CRATES set (single-job / nightly / local).
+#   3. neither          — the whole PER_COMMIT_CRATES set (local, or a job without shards).
 if [ -n "${COVERAGE_CRATES:-}" ]; then
   read -r -a CRATES <<<"$COVERAGE_CRATES"
 elif [ -n "${COVERAGE_SHARD:-}" ]; then
