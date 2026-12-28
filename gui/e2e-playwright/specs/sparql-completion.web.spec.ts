@@ -140,6 +140,18 @@ test.describe("SPARQL completion (web persona)", () => {
     expect(near.y).toBeLessThan(frame.y + 80);
   });
 
+  test("says when there is more than it shows", async ({ page }) => {
+    const editor = editorOf(page);
+    const names = Array.from({ length: 21 }, (_, i) => `?long${i}`);
+    await type(page, `SELECT ${names.slice(1).join(" ")} { ?s ?p `, "?lon");
+    await expect(options(page)).toHaveCount(20);
+    await expect(page.getByText("type more to see others")).toHaveCount(0);
+    await type(page, `SELECT ${names.join(" ")} { ?s ?p `, "?lon");
+    await expect(options(page)).toHaveCount(20);
+    await expect(page.getByText("type more to see others")).toHaveCount(2);
+    await expect(editor).toBeFocused();
+  });
+
   test("follows updates to the store", async ({ page }) => {
     const editor = editorOf(page);
     const label = "<http://www.w3.org/2000/01/rdf-schema#label>";

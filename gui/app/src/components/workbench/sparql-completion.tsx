@@ -18,6 +18,7 @@ import { loadTermCompletion } from "@/lib/text-wasm";
 import {
   type CompletionContext,
   type CompletionItem,
+  type DatasetTerm,
   completionContext,
   datasetPrefix,
   localCompletions,
@@ -34,6 +35,8 @@ interface Session {
   /** Opened by the shortcut rather than by typing. */
   explicit: boolean;
   items: CompletionItem[];
+  /** There were more than `items` shows. */
+  cut: boolean;
   /** Index into `items`, or -1. */
   active: number;
   /** Why there are no dataset terms (yet). Shown only when `explicit`. */
@@ -103,7 +106,7 @@ export function useSparqlCompletion({ value, onChange, textareaRef, mirrorRef }:
         return;
       }
 
-      const local = localCompletions(text, context).slice(0, MAX_COMPLETIONS);
+      const local = localCompletions(text, context);
       const prefix = datasetPrefix(text, context);
       // A bare word is usually a keyword being typed, so look it up only when asked to.
       const lookUp = prefix !== null && (explicit || context.kind !== "word");
@@ -112,21 +115,24 @@ export function useSparqlCompletion({ value, onChange, textareaRef, mirrorRef }:
         text,
         caret,
         explicit,
-        items: local,
+        items: local.slice(0, MAX_COMPLETIONS),
+        cut: local.length > MAX_COMPLETIONS,
         active: explicit ? 0 : -1,
         note: lookUp ? "Looking up dataset terms…" : null,
       };
       show(next);
       if (!lookUp) return;
 
-      const settle = (terms: CompletionItem[], note: string | null) => {
+      const settle = (terms: DatasetTerm[], note: string | null) => {
         const now = sessionRef.current;
         if (lookupRef.current !== lookup || !now) return;
-        show({ ...now, items: [...local, ...terms].slice(0, MAX_COMPLETIONS), note });
+        const items = [...local, ...termCompletions(text, context, terms)];
+        const cut = Math.max(items.length, terms.length) > MAX_COMPLETIONS;
+        show({ ...now, items: items.slice(0, MAX_COMPLETIONS), cut, note });
       };
       const source = { storeEpoch, storeSize, serializeStore };
-      findDatasetTerms(source, prefix, MAX_COMPLETIONS, loadTermCompletion).then(
-        (terms) => settle(termCompletions(text, context, terms), null),
+      findDatasetTerms(source, prefix, MAX_COMPLETIONS + 1, loadTermCompletion).then(
+        (terms) => settle(terms, null),
         (error: unknown) => settle([], error instanceof Error ? error.message : String(error)),
       );
     },
@@ -252,7 +258,7 @@ export function useSparqlCompletion({ value, onChange, textareaRef, mirrorRef }:
   const popup = (
     <>
       <span role="status" className="sr-only">
-        {open ? (open.note ?? `${open.items.length} completions`) : ""}
+        {open ? (open.note ?? `${open.items.length} completions${open.cut ? ", type more to see others" : ""}`) : ""}
       </span>
       {open &&
         createPortal(
@@ -288,7 +294,7 @@ export function useSparqlCompletion({ value, onChange, textareaRef, mirrorRef }:
             </ul>
             <p className="border-t px-3 py-1 text-[11px] text-muted-foreground">
               {(open.explicit && (open.note ?? (open.items.length === 0 && "No completions here."))) ||
-                "↑↓ choose · Enter or Tab insert · Esc close"}
+                `↑↓ choose · Enter or Tab insert · Esc close${open.cut ? " · type more to see others" : ""}`}
             </p>
           </div>,
           document.body,

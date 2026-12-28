@@ -43,6 +43,9 @@ export interface CompletionItem {
 /** The most rows the popup shows. */
 export const MAX_COMPLETIONS = 20;
 
+/** Label characters worth rendering: a label in the data can be any length. */
+const MAX_DETAIL = 200;
+
 const NAME = "[\\p{L}\\p{N}_\\u00B7\\u0300-\\u036F\\u203F-\\u2040-]";
 const IRI_BEFORE = /<([^\s<>"{}|\\^`]*)$/;
 const VARIABLE_BEFORE = new RegExp(`(?<![\\p{L}\\p{N}_)>?$])[?$](${NAME}*)$`, "u");
@@ -196,7 +199,7 @@ export function termCompletions(
       insert = writeIri(query, term.iri);
     }
     if (insert === null || insert === query.slice(context.start, context.end)) continue;
-    items.push({ kind: "term", insert, detail: term.label });
+    items.push({ kind: "term", insert, detail: term.label?.slice(0, MAX_DETAIL) });
   }
   return items;
 }

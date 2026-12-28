@@ -142,7 +142,8 @@ fn scores_reorder_and_nan_counts_as_zero() {
 fn compares_case_folded_and_canonically_composed_text() {
     let graph = load(
         "ex:a rdfs:label \"Stra\u{df}e\" . ex:b rdfs:label \"\u{39f}\u{3b4}\u{3cc}\u{3c2}\" .
-        ex:c rdfs:label \"Cafe\u{301} Noir\" . ex:d rdfs:label \"x\u{302}y\" .",
+        ex:c rdfs:label \"Cafe\u{301} Noir\" . ex:d rdfs:label \"x\u{302}y\" .
+        ex:e rdfs:label \"\u{390}\" .",
     );
     for (typed, expected) in [
         ("STRASSE", "a"),
@@ -153,6 +154,8 @@ fn compares_case_folded_and_canonically_composed_text() {
         ("CAF\u{c9}", "c"),
         ("cafe\u{301} n", "c"),
         ("X\u{302}", "d"),
+        // Changing the case can leave a composed letter in pieces.
+        ("\u{3aa}\u{301}", "e"),
     ] {
         assert_eq!(
             iris(&graph, &CompletionQuery::new(typed, 10)),

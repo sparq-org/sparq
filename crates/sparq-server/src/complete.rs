@@ -248,7 +248,8 @@ mod tests {
 
     #[test]
     fn requests_arriving_together_build_once_and_a_new_generation_rebuilds() {
-        let state = AppState::new(Graph::load_str("<http://e/a> <http://e/p> 1 .", "nt").unwrap());
+        let state =
+            AppState::new(Graph::load_str("<http://e/a> <http://e/p> \"1\" .", "nt").unwrap());
         let pin = state.current();
         let config = ServerConfig::default();
         let results: Vec<_> = std::thread::scope(|scope| {
@@ -262,7 +263,8 @@ mod tests {
         assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
 
         // Same number, another graph: what a restore leaves behind.
-        let other = AppState::new(Graph::load_str("<http://e/b> <http://e/p> 1 .", "nt").unwrap());
+        let other =
+            AppState::new(Graph::load_str("<http://e/b> <http://e/p> \"1\" .", "nt").unwrap());
         assert_eq!(other.current().number(), pin.number());
         // A build that would start after its deadline does not start.
         let past = Some(Instant::now());
