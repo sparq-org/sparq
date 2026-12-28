@@ -2,7 +2,7 @@
 //! commitment. Incomplete Montgomery formulas are used only where the
 //! comments below exclude every exceptional case for all bit patterns.
 //! Complete twisted Edwards formulas join the incomplete runs.
-use super::*;
+use super::{hints::Inverses, *};
 use ark_ec::{twisted_edwards::MontCurveConfig, AdditiveGroup, AffineRepr, CurveGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsConfig as C};
 use ark_ff::{Field, Zero};
@@ -29,7 +29,23 @@ fn witness(cs: &Cs, f: impl FnOnce() -> Result<Fr>) -> Result<Wire> {
 }
 
 fn div(n: Fr, d: Fr) -> Result<Fr> {
-    Ok(n * d.inverse().ok_or(SynthesisError::Unsatisfiable)?)
+    div_by(n, d, &mut Inverses::default())
+}
+
+#[cfg(test)]
+thread_local! {
+    static INVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Use the next precomputed inverse only if it is one. The quotient is the
+// same field element either way.
+fn div_by(n: Fr, d: Fr, inverses: &mut Inverses) -> Result<Fr> {
+    let inverse = inverses.next().filter(|i| *i * d == Fr::ONE).or_else(|| {
+        #[cfg(test)]
+        INVERSIONS.set(INVERSIONS.get() + 1);
+        d.inverse()
+    });
+    Ok(n * inverse.ok_or(SynthesisError::Unsatisfiable)?)
 }
 
 fn half(p: EdwardsProjective) -> EdwardsProjective {
@@ -41,9 +57,13 @@ fn coords(p: EdwardsAffine) -> (Fr, Fr) {
 }
 
 // Chord rule. Callers guarantee p ≠ ±q, so the first row fixes λ.
-fn add(cs: &Cs, p: &Mont, q: &Mont) -> Result<Mont> {
+fn add(cs: &Cs, p: &Mont, q: &Mont, inverses: &mut Inverses) -> Result<Mont> {
     let l = witness(cs, || {
-        div(q.v.value()? - p.v.value()?, q.u.value()? - p.u.value()?)
+        div_by(
+            q.v.value()? - p.v.value()?,
+            q.u.value()? - p.u.value()?,
+            inverses,
+        )
     })?;
     l.mul_equals(&(&q.u - &p.u), &(&q.v - &p.v))?;
     let u = witness(cs, || {
@@ -58,13 +78,14 @@ fn add(cs: &Cs, p: &Mont, q: &Mont) -> Result<Mont> {
 }
 
 // Tangent rule. Callers guarantee v ≠ 0 (no point of order two).
-fn double(cs: &Cs, p: &Mont) -> Result<Mont> {
+fn double(cs: &Cs, p: &Mont, inverses: &mut Inverses) -> Result<Mont> {
     let xx = p.u.square()?;
     let l = witness(cs, || {
         let x = p.u.value()?;
-        div(
+        div_by(
             x.square() * Fr::from(3u64) + x * A.double() + Fr::ONE,
             p.v.value()? * B.double(),
+            inverses,
         )
     })?;
     l.mul_equals(
@@ -85,9 +106,13 @@ fn double(cs: &Cs, p: &Mont) -> Result<Mont> {
 // 2p + q as (p + q) + p without the y coordinate of p + q
 // (Eisenträger-Lauter-Montgomery). Callers guarantee p ≠ ±q and
 // p + q ≠ ±p. Then each row fixes its new witness uniquely.
-fn double_add(cs: &Cs, p: &Mont, q: &Mont) -> Result<Mont> {
+fn double_add(cs: &Cs, p: &Mont, q: &Mont, inverses: &mut Inverses) -> Result<Mont> {
     let l1 = witness(cs, || {
-        div(q.v.value()? - p.v.value()?, q.u.value()? - p.u.value()?)
+        div_by(
+            q.v.value()? - p.v.value()?,
+            q.u.value()? - p.u.value()?,
+            inverses,
+        )
     })?;
     l1.mul_equals(&(&q.u - &p.u), &(&q.v - &p.v))?;
     let u3 = witness(cs, || {
@@ -96,7 +121,8 @@ fn double_add(cs: &Cs, p: &Mont, q: &Mont) -> Result<Mont> {
     (&l1 * B).mul_equals(&l1, &(&p.u + &q.u + &u3 + A))?;
     // The chord through p + q and p has slope 2 v_p / (u_p - u_3) - λ1.
     let l2 = witness(cs, || {
-        Ok(div(p.v.value()?.double(), p.u.value()? - u3.value()?)? - l1.value()?)
+        let slope = div_by(p.v.value()?.double(), p.u.value()? - u3.value()?, inverses)?;
+        Ok(slope - l1.value()?)
     })?;
     (&l1 + &l2).mul_equals(&(&p.u - &u3), &(&p.v + &p.v))?;
     let u = witness(cs, || {
@@ -141,6 +167,8 @@ fn into_edwards(cs: &Cs, m: &Mont) -> Result<Point> {
 /// j in 0..4, and `corr` cancels the sum of the odd offsets.
 struct Table {
     xy: Vec<[(Fr, Fr); 4]>,
+    // The same points for the prover's native sums.
+    points: Vec<EdwardsAffine>,
     corr: EdwardsAffine,
 }
 
@@ -158,12 +186,14 @@ fn table(base: EdwardsProjective, windows: usize) -> Table {
         offset += step;
         step = two.double();
     }
-    let xy = EdwardsProjective::normalize_batch(&points)
+    let points = EdwardsProjective::normalize_batch(&points);
+    let xy = points
         .chunks_exact(4)
         .map(|w| std::array::from_fn(|j| coords(w[j])))
         .collect();
     Table {
         xy,
+        points,
         corr: (-offset).into_affine(),
     }
 }
@@ -203,7 +233,13 @@ pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
     }
     let t = cached(base, bits.len().div_ceil(2));
     let mut out = Point::constant(t.corr.into_group());
-    for (segment, windows) in bits.chunks(120).zip(t.xy.chunks(60)) {
+    let segments = bits.chunks(120).zip(t.xy.chunks(60));
+    for ((segment, windows), points) in segments.zip(t.points.chunks(240)) {
+        let inverses = &mut if hints::enabled(&cs) {
+            hints::chain(segment, windows, points)?
+        } else {
+            Inverses::default()
+        };
         let mut acc: Option<Mont> = None;
         for (b, xy) in segment.chunks(2).zip(windows) {
             let lo = &b[0];
@@ -220,7 +256,7 @@ pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
                 v: select(xy.map(|z| z.1)),
             };
             acc = Some(match acc {
-                Some(p) => add(&cs, &p, &q)?,
+                Some(p) => add(&cs, &p, &q, inverses)?,
                 None => q,
             });
         }
@@ -256,7 +292,9 @@ const TAIL: usize = 6;
 pub fn variable(key: &Point, point: EdwardsAffine, bits: &[Bit]) -> Result<Point> {
     assert_eq!(bits.len(), 254);
     let cs = key.cs().or(bits.cs());
-    let q = Point::new_witness(cs.clone(), || Ok(half(point.into_group())))?;
+    // Only an assignment computes this.
+    let native = std::cell::LazyCell::new(|| half(point.into_group()));
+    let q = Point::new_witness(cs.clone(), || Ok(*native))?;
     // Never feed `key` itself to ark-r1cs-std point arithmetic: its value
     // accessor panics on off-curve coordinates instead of failing.
     let two = q.double()?;
@@ -264,6 +302,12 @@ pub fn variable(key: &Point, point: EdwardsAffine, bits: &[Bit]) -> Result<Point
     let m1 = to_mont(&cs, &q)?;
     let m3 = to_mont(&cs, &(two + &q))?;
     let mut acc = m1.clone();
+    let inverses = &mut if hints::enabled(&cs) {
+        let multiples = [m1.u.value()?, m3.u.value()?];
+        hints::ladder(*native, multiples, &bits[TAIL..])?
+    } else {
+        Inverses::default()
+    };
     for w in bits[TAIL..].chunks_exact(2).rev() {
         let (lo, hi) = (Wire::from(w[0].clone()), Wire::from(w[1].clone()));
         // |d| = 3 exactly when the bits agree; the sign is the high bit.
@@ -272,7 +316,8 @@ pub fn variable(key: &Point, point: EdwardsAffine, bits: &[Bit]) -> Result<Point
             u: &m3.u + (&m1.u - &m3.u) * &differ,
             v: (&m3.v - &m1.v) * &lo + (&m1.v + &m3.v) * &hi - &m3.v,
         };
-        acc = double_add(&cs, &double(&cs, &acc)?, &d)?;
+        let two = double(&cs, &acc, inverses)?;
+        acc = double_add(&cs, &two, &d, inverses)?;
     }
     let mut p = into_edwards(&cs, &acc)?;
     for bit in bits[..TAIL].iter().rev() {

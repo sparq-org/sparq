@@ -102,6 +102,54 @@ fn fixed_base_matches_native_for_edge_scalars() {
 }
 
 #[test]
+fn precomputed_inverses_change_no_wire() {
+    use ark_relations::gr1cs::SynthesisMode;
+    let k = (EdwardsProjective::generator() * Scalar::from(77u64)).into_affine();
+    let run = |hints: bool, wrong: bool, h: Fr| {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Prove {
+            construct_matrices: false,
+            generate_lc_assignments: true,
+        });
+        if hints {
+            super::hints::enable(&cs).unwrap();
+        }
+        let key = Point::new_witness(cs.clone(), || Ok(k)).unwrap();
+        let bits = bits_of(&cs, h);
+        INVERSIONS.set(0);
+        // A native point that disagrees with the wires is only a bad hint.
+        let point = if wrong { (k + k).into_affine() } else { k };
+        let a = variable(&key, point, &bits);
+        let b = fixed(BASES[1], &bits[..251]).unwrap();
+        if !wrong {
+            assert_eq!(a.unwrap().value().unwrap(), k * residue(h));
+        }
+        assert_eq!(
+            b.value().unwrap(),
+            fixed(
+                BASES[1],
+                &bits[..251]
+                    .iter()
+                    .map(|b| Bit::constant(b.value().unwrap()))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap()
+            .value()
+            .unwrap()
+        );
+        let wires = cs.borrow().unwrap().witness_assignment().unwrap().to_vec();
+        (wires, INVERSIONS.get())
+    };
+    for h in edges() {
+        let (plain, slow) = run(false, false, h);
+        let (hinted, fast) = run(true, false, h);
+        assert_eq!(plain, hinted, "h {h}");
+        assert!(slow > 400 && fast < 20, "h {h}: {slow} {fast}");
+        assert_eq!(run(false, true, h).0, run(true, true, h).0);
+    }
+}
+
+#[test]
 fn variable_base_matches_native_for_edge_challenges() {
     let mut rng = StdRng::seed_from_u64(9);
     let mut keys = vec![EdwardsAffine::generator(), BASES[0].into_affine()];
