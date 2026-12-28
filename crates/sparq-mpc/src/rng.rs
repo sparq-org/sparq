@@ -19,14 +19,11 @@
 //! concrete RNG. There are exactly two implementors and they are NOT
 //! interchangeable by accident:
 //!
-//! - [`SecureRng`] — the **production / default** masking RNG. An **owned**
-//!   ChaCha20 CSPRNG (`crate::chacha::ChaCha20Csprng`, private to this crate)
-//!   seeded from OS entropy (`getrandom::fill`). This is what the real
+//! - [`SecureRng`] — the **production / default** masking RNG: ChaCha20 (the RustCrypto
+//!   `chacha20` crate) keyed with OS entropy (`getrandom::fill`). This is what the real
 //!   protocol uses and the only RNG reachable from the default
-//!   [`crate::shamir::ShamirBackend::new`] constructor. We own the cipher (rather
-//!   than wrapping `rand_chacha::ChaCha20Rng`) specifically so its key schedule is
-//!   zeroized on drop — see the secret-memory-hygiene note on [`SecureRng`]
-//!   (sq-it50).
+//!   [`crate::shamir::ShamirBackend::new`] constructor. Its key and buffered output are
+//!   overwritten on drop: see the note on [`SecureRng`].
 //! - `InsecureTestRng` (`#[cfg(any(test, feature = "insecure-test-rng"))]`,
 //!   so not an intra-doc link in default builds) — a **deterministic, seedable
 //!   SplitMix64** PRNG for
@@ -50,8 +47,16 @@
 //!
 //! [`next_fp`]: MpcRng::next_fp
 
-use crate::chacha::ChaCha20Csprng;
 use crate::field::{Fp, P};
+use chacha20::rand_core::{Rng, SeedableRng};
+use chacha20::ChaCha20Rng;
+
+// `chacha20` implements this marker, and the scrub behind it, only with its `zeroize` feature.
+// Both users of the generator, `SecureRng` and `prss`, rely on it.
+const _: () = {
+    const fn scrubbed_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    scrubbed_on_drop::<ChaCha20Rng>()
+};
 
 /// Source of randomness for the masking / secret-sharing path.
 ///
@@ -109,38 +114,22 @@ pub trait MpcRng {
 /// it *re-seeds* a brand-new `SecureRng` from the OS, never copies state.
 ///
 /// # Secret-memory hygiene (sq-u8a8 / sq-19ej / sq-it50, from the side-channel analysis CR-G5)
-/// The CSPRNG seed/key/keystream state is secret (it predicts every
-/// mask and Shamir coefficient). `SecureRng` redacts its [`Debug`], forbids
-/// [`Clone`], and zeroizes on drop **the entire secret state, including the key
-/// schedule**:
+/// The seed, the key and the buffered output are secret: they predict every mask and Shamir
+/// coefficient. `SecureRng` redacts its [`Debug`], forbids [`Clone`], and overwrites them:
 ///
-/// - **The sparq-held seed buffer (scrubbed).** [`from_os`](SecureRng::from_os)
-///   pulls the 32-byte ChaCha seed into a [`zeroize::Zeroizing`] buffer that this
-///   crate owns, feeds a *copy* to the owned ChaCha constructor, and the buffer is
-///   wiped when the constructor returns — so the only sparq-controlled secret byte
-///   buffer never lingers.
-/// - **The key schedule (scrubbed — sq-it50).** The inner CSPRNG is now an
-///   **owned** `crate::chacha::ChaCha20Csprng` (NOT `rand_chacha`), whose full
-///   16-word block state (the expanded ChaCha key, the block counter, and the
-///   cached 64-byte keystream block) is `#[derive(ZeroizeOnDrop)]`. Dropping
-///   `SecureRng` drops the inner cipher, which overwrites every secret word with
-///   zeros. There is no longer any sparq-reachable copy of the key material that
-///   survives drop, and no `get_seed()`-style accessor that re-exposes it.
+/// - **The seed buffer.** [`from_os`](SecureRng::from_os) reads the 32-byte seed into a
+///   [`zeroize::Zeroizing`] buffer, which is wiped when the constructor returns.
+/// - **The generator.** The `zeroize` feature of the `chacha20` crate overwrites its 16-word
+///   state (key, block counter and nonce) and its output buffer on drop. This module does not
+///   compile without that feature.
 ///
-/// ## Why we own the cipher (sq-it50)
-/// Ecosystem `rand_chacha::ChaCha20Rng` could not be scrubbed in place from this
-/// crate — verified at the latest published `0.10.0` (Feb 2026) as well as the
-/// pinned `0.9`, it exposes **no `zeroize` feature**, implements no `Drop`/`Zeroize`,
-/// and gives no `&mut` accessor to the private key words; its key schedule
-/// (recoverable via `get_seed()`) lingered on the stack after drop. Rather than
-/// fake a scrub we could not perform, sq-19ej documented that as an irreducible
-/// residual and beaded the fix; sq-it50 closes it by replacing the dependency with
-/// a minimal, fully-owned ChaCha20 keystream generator we *can* zeroize. The
-/// generator is correctness-pinned to the RFC 8439 known-answer vectors (see
-/// `crate::chacha`); RNG *behaviour* is unchanged for the protocol (a CSPRNG
-/// keyed by fresh OS entropy, drawn as uniform field elements).
+/// The values that the block function holds in registers or on the stack while it runs are not
+/// scrubbed. From them and the output of the same block, the key can be computed.
+///
+/// The nonce is always zero. That is safe because each generator has a fresh key and produces
+/// one stream; it is not a cipher for messages.
 pub struct SecureRng {
-    inner: ChaCha20Csprng,
+    inner: ChaCha20Rng,
 }
 
 impl SecureRng {
@@ -149,15 +138,8 @@ impl SecureRng {
     /// which is the correct behaviour for a security-critical seed: we must NOT
     /// silently continue with predictable randomness.
     ///
-    /// sq-19ej/sq-it50: the 32-byte seed is pulled into a [`Zeroizing`]
-    /// buffer owned by this crate and wiped when this function returns, so the only
-    /// sparq-held copy of the *seed* secret is scrubbed. The copy handed to the
-    /// owned `crate::chacha::ChaCha20Csprng` is absorbed into its block state —
-    /// which is itself `ZeroizeOnDrop`, so the expanded key schedule is scrubbed on
-    /// drop too (sq-it50 closes the residual sq-19ej had to leave open under
-    /// `rand_chacha`).
-    ///
-    /// [`Zeroizing`]: zeroize::Zeroizing
+    /// The seed buffer is wiped when this function returns, and the generator that absorbs a
+    /// copy of it is wiped on drop.
     pub fn from_os() -> Self {
         // Pull the ChaCha seed into a sparq-owned buffer we CAN scrub. `Zeroizing`
         // wipes `seed` on scope exit (incl. on an unwind), so the sparq-held seed
@@ -172,11 +154,8 @@ impl SecureRng {
         // Panicking on that failure is intended for a security seed.
         getrandom::fill(seed.as_mut())
             .expect("OS entropy source failed while seeding the masking CSPRNG (sq-1vt)");
-        // `from_seed` takes the seed by value (a copy); `seed` itself is still
-        // scrubbed by `Zeroizing` at end of scope. The inner cipher's key schedule
-        // is scrubbed on drop by its own `ZeroizeOnDrop` (sq-it50).
         SecureRng {
-            inner: ChaCha20Csprng::from_seed(*seed),
+            inner: ChaCha20Rng::from_seed(*seed),
         }
     }
 }
@@ -191,7 +170,7 @@ impl std::fmt::Debug for SecureRng {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print CSPRNG internal state.
         f.debug_struct("SecureRng")
-            .field("inner", &"ChaCha20Csprng(<redacted>)")
+            .field("inner", &"ChaCha20Rng(<redacted>)")
             .finish()
     }
 }
@@ -297,15 +276,66 @@ mod tests {
         assert_ne!(sa, sb, "scrubbed-seed CSPRNGs produced identical streams");
     }
 
+    fn keystream<const N: usize>(rng: &mut ChaCha20Rng) -> [u8; N] {
+        let mut out = [0u8; N];
+        for word in out.chunks_exact_mut(8) {
+            word.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        out
+    }
+
+    /// The generator as the crate uses it, with a zero nonce from block zero: RFC 8439
+    /// appendix A.1, test vectors 1 and 2, which are its first two blocks for a zero key.
     #[test]
-    fn secure_rng_drop_does_not_panic() {
-        // sq-it50: dropping `SecureRng` drops the owned
-        // `ChaCha20Csprng`, whose `ZeroizeOnDrop` scrubs the full key schedule +
-        // keystream. The drop must run cleanly (the key-schedule scrub is now
-        // complete, not best-effort). The actual zeroing is asserted in the
-        // `chacha` module's `key_schedule_is_zeroized_on_drop` test.
-        let rng = SecureRng::from_os();
-        drop(rng);
+    fn a_seeded_generator_matches_rfc8439_a_1() {
+        let expected: [u8; 128] = [
+            0x76, 0xb8, 0xe0, 0xad, 0xa0, 0xf1, 0x3d, 0x90, 0x40, 0x5d, 0x6a, 0xe5, 0x53, 0x86,
+            0xbd, 0x28, 0xbd, 0xd2, 0x19, 0xb8, 0xa0, 0x8d, 0xed, 0x1a, 0xa8, 0x36, 0xef, 0xcc,
+            0x8b, 0x77, 0x0d, 0xc7, 0xda, 0x41, 0x59, 0x7c, 0x51, 0x57, 0x48, 0x8d, 0x77, 0x24,
+            0xe0, 0x3f, 0xb8, 0xd8, 0x4a, 0x37, 0x6a, 0x43, 0xb8, 0xf4, 0x15, 0x18, 0xa1, 0x1c,
+            0xc3, 0x87, 0xb6, 0x69, 0xb2, 0xee, 0x65, 0x86, 0x9f, 0x07, 0xe7, 0xbe, 0x55, 0x51,
+            0x38, 0x7a, 0x98, 0xba, 0x97, 0x7c, 0x73, 0x2d, 0x08, 0x0d, 0xcb, 0x0f, 0x29, 0xa0,
+            0x48, 0xe3, 0x65, 0x69, 0x12, 0xc6, 0x53, 0x3e, 0x32, 0xee, 0x7a, 0xed, 0x29, 0xb7,
+            0x21, 0x76, 0x9c, 0xe6, 0x4e, 0x43, 0xd5, 0x71, 0x33, 0xb0, 0x74, 0xd8, 0x39, 0xd5,
+            0x31, 0xed, 0x1f, 0x28, 0x51, 0x0a, 0xfb, 0x45, 0xac, 0xe1, 0x0a, 0x1f, 0x4b, 0x79,
+            0x4d, 0x6f,
+        ];
+        let mut rng = ChaCha20Rng::from_seed([0; 32]);
+        assert_eq!(keystream(&mut rng), expected);
+    }
+
+    /// RFC 8439 sections 2.3.2 and 2.4.2: block 1 for the key `00 01 .. 1f` and two nonces.
+    /// The RFC's 96-bit nonce overlaps the high half of this generator's 64-bit counter.
+    #[test]
+    fn the_block_function_matches_rfc8439() {
+        let vectors: [([u32; 3], [u8; 64]); 2] = [
+            (
+                [0x0900_0000, 0x4a00_0000, 0],
+                [
+                    0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3,
+                    0x20, 0x71, 0xc4, 0xc7, 0xd1, 0xf4, 0xc7, 0x33, 0xc0, 0x68, 0x03, 0x04, 0x22,
+                    0xaa, 0x9a, 0xc3, 0xd4, 0x6c, 0x4e, 0xd2, 0x82, 0x64, 0x46, 0x07, 0x9f, 0xaa,
+                    0x09, 0x14, 0xc2, 0xd7, 0x05, 0xd9, 0x8b, 0x02, 0xa2, 0xb5, 0x12, 0x9c, 0xd1,
+                    0xde, 0x16, 0x4e, 0xb9, 0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e,
+                ],
+            ),
+            (
+                [0, 0x4a00_0000, 0],
+                [
+                    0x22, 0x4f, 0x51, 0xf3, 0x40, 0x1b, 0xd9, 0xe1, 0x2f, 0xde, 0x27, 0x6f, 0xb8,
+                    0x63, 0x1d, 0xed, 0x8c, 0x13, 0x1f, 0x82, 0x3d, 0x2c, 0x06, 0xe2, 0x7e, 0x4f,
+                    0xca, 0xec, 0x9e, 0xf3, 0xcf, 0x78, 0x8a, 0x3b, 0x0a, 0xa3, 0x72, 0x60, 0x0a,
+                    0x92, 0xb5, 0x79, 0x74, 0xcd, 0xed, 0x2b, 0x93, 0x34, 0x79, 0x4c, 0xba, 0x40,
+                    0xc6, 0x3e, 0x34, 0xcd, 0xea, 0x21, 0x2c, 0x4c, 0xf0, 0x7d, 0x41, 0xb7,
+                ],
+            ),
+        ];
+        for (nonce, expected) in vectors {
+            let mut rng = ChaCha20Rng::from_seed(std::array::from_fn(|i| i as u8));
+            rng.set_stream(u64::from(nonce[2]) << 32 | u64::from(nonce[1]));
+            rng.set_word_pos(16 * (u128::from(nonce[0]) << 32 | 1));
+            assert_eq!(keystream(&mut rng), expected);
+        }
     }
 
     #[test]

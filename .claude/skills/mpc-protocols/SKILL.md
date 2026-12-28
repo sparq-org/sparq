@@ -91,7 +91,7 @@ malicious-against-N−1**.
   input MPC + the RQ1 SPARQL-correctness circuit with global-IRI join keys), not
   wiring off-the-shelf parts. "The join nobody has built" = verifying a
   BBS+/EdDSA signature over a *secret-shared* witness inside a collaborative
-  proof — unsolved in the literature.
+  proof. We know of no published construction.
 
 ## Hard dependency — do not start the MPC build prematurely
 
