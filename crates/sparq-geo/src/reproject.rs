@@ -364,7 +364,7 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
         // Geographic outputs are radians in proj convention.
         Ok(Coord { x: p.0.to_degrees(), y: p.1.to_degrees() })
     })?;
-    Ok(GeoGeometry { crs: Crs::Crs84, geometry })
+    GeoGeometry { crs: Crs::Crs84, geometry }.checked()
 }
 
 /// Lexical-level mirror of [`to_crs84`]: a wktLiteral lexical form in, the
