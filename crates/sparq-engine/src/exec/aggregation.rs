@@ -82,6 +82,23 @@ pub(super) fn group_aggregate(
     group_vars: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
 ) -> Result<Bindings, String> {
+    // The opt-in columnar reducer below keeps its own eligibility test.
+    #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+    if let Some(rows) = id_groups::try_group_rows(graph, local, &b, group_vars, aggregates)? {
+        let vars = group_vars.iter().chain(aggregates.iter().map(|(v, _)| v)).cloned().collect();
+        return Ok(Bindings::unsorted(vars, rows));
+    }
+    group_aggregate_general(graph, local, b, group_vars, aggregates)
+}
+
+/// Groups by listing each group's members, then evaluates every aggregate over its list.
+pub(super) fn group_aggregate_general(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    b: Bindings,
+    group_vars: &[Variable],
+    aggregates: &[(Variable, AggregateExpression)],
+) -> Result<Bindings, String> {
     // A GROUP BY variable that is never bound anywhere in the WHERE clause has no column in
     // `b`. Per SPARQL 1.1 §11.1 the group key for such a variable evaluates to unbound for every
     // solution, so all rows share the same (unbound) key on that position — they collapse into one
@@ -132,47 +149,23 @@ pub(super) fn group_aggregate(
     #[cfg(feature = "parallel")]
     if parallel_eval {
         use rayon::prelude::*;
-        // Thread-local extension-function registry and dataset view: snapshot +
-        // per-item re-install (free when neither is installed) — see the FILTER branch.
-        let fns = functions::snapshot();
-        let vw = view::snapshot();
-        let spx = spatial::snapshot(); // sq-mg9: keep the spatial index visible under EXISTS re-entry.
-        // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-        // a worker that missed the registry would dial the IRI instead of answering it.
-        #[cfg(feature = "service-local")]
-        let lsv = local_services::snapshot();
-        // (sq-5qz9) keep a custom-aggregate registry visible off-thread, like `fns`.
-        // (`self::` because the `aggregates` *parameter* below shadows the module name.)
-        #[cfg(feature = "window-functions")]
-        let aggs = self::aggregates::snapshot();
-        #[cfg(not(target_arch = "wasm32"))]
-        let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-        let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
         // Process `members`/`order` in PAR_THRESHOLD-sized batches: evaluate + read-only
         // resolve each batch in parallel, then serially intern only that batch's genuinely
         // new terms and emit its rows. Peak `Value` footprint is one batch, not all groups.
         for (key_chunk, member_chunk) in order.chunks(PAR_THRESHOLD).zip(members.chunks(PAR_THRESHOLD)) {
             let lv: &LocalVocab = local; // immutable reborrow for the read-only parallel phase
             let bref = &b;
-            let resolved: Vec<Vec<Result<Id, Term>>> = member_chunk
+            let state = WorkerState::capture();
+            let resolved = member_chunk
                 .par_iter()
-                .map(|members| {
-                    let _fns = functions::worker_install(&fns);
-                    let _vw = view::worker_install(&vw);
-                    let _spx = spatial::worker_install(&spx);
-                    #[cfg(feature = "service-local")]
-                    let _lsv = local_services::worker_install(&lsv);
-                    #[cfg(feature = "window-functions")]
-                    let _aggs = self::aggregates::worker_install(&aggs);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _qn = query_now::worker_install(qn);
-                    let _qb = query_base_worker_install(&qb);
+                .map_init(|| state.enter(), |_, members| {
                     aggregates
                         .iter()
                         .map(|(_, agg)| eval_aggregate(graph, lv, bref, members, agg).map(|v| value_to_id_readonly(graph, lv, &v)))
                         .collect::<Result<Vec<_>, String>>()
                 })
-                .collect::<Result<Vec<_>, String>>()?;
+                .collect::<Result<Vec<_>, String>>();
+            let resolved: Vec<Vec<Result<Id, Term>>> = state.finish(resolved)?;
             for (key, res) in key_chunk.iter().zip(resolved) {
                 let mut row = Row::from_slice(key);
                 for r in res {
@@ -478,6 +471,19 @@ pub(super) fn sum_values(vals: &[Value], errored: bool) -> Option<Num> {
     Some(acc)
 }
 
+/// The order MIN and MAX give two members, each with its exact number if it has one.
+///
+/// It is the order of ORDER BY: `compare_values(..).unwrap_or(Equal)`. Two in-tower
+/// int/decimal members with a decidable, unequal exact order are settled by that order
+/// first, which `compare_values` refines but never contradicts; every other pair (a tie, a
+/// float, a scale overflow, a strict-capacity pair) goes to it.
+pub(super) fn minmax_order(x: &Value, exact_x: Option<Dec>, y: &Value, exact_y: Option<Dec>) -> Ordering {
+    let exact = exact_x.zip(exact_y).and_then(|(x, y)| x.cmp(y));
+    exact
+        .filter(|o| *o != Ordering::Equal)
+        .unwrap_or_else(|| compare_values(x, y).unwrap_or(Ordering::Equal))
+}
+
 /// MIN/MAX: an all-numeric group compares by VALUE (exact for int/decimal) and returns
 /// the selected original operand; any non-numeric member uses the total-order term
 /// comparison (which must order across types for the SPARQL MIN/MAX-over-anything case).
@@ -485,11 +491,7 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     if vals.is_empty() {
         return Value::Unbound;
     }
-    // One order for MIN/MAX and ORDER BY: `compare_values(..).unwrap_or(Equal)`, with MIN
-    // keeping the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
-    // Two in-tower int/decimal members with a decidable, unequal exact order are settled
-    // by that order first, which `compare_values` refines but never contradicts; every
-    // other pair (a tie, a float, a scale overflow, a strict-capacity pair) goes to it.
+    // MIN keeps the FIRST of equal members and MAX the LAST (`Iterator::min_by`/`max_by`).
     // Reading each member as a number also records a strict-budget capacity failure.
     let nums: Vec<Option<Num>> = vals.iter().map(as_numeric).collect();
     let decs: Vec<_> = if budget::strict_numeric() {
@@ -497,17 +499,10 @@ pub(super) fn minmax_values(mut vals: Vec<Value>, keep: Ordering) -> Value {
     } else {
         nums.iter().map(|n| n.and_then(Num::to_dec)).collect()
     };
-    let ord = |i: usize, j: usize| {
-        if let (Some(Some(x)), Some(Some(y))) = (decs.get(i), decs.get(j)) {
-            if let Some(o) = (*x).cmp(*y).filter(|o| *o != Ordering::Equal) {
-                return o;
-            }
-        }
-        compare_values(&vals[i], &vals[j]).unwrap_or(Ordering::Equal)
-    };
+    let exact = |i: usize| decs.get(i).copied().flatten();
     let mut best = 0;
     for i in 1..vals.len() {
-        let o = ord(i, best);
+        let o = minmax_order(&vals[i], exact(i), &vals[best], exact(best));
         if if keep == Ordering::Less { o == Ordering::Less } else { o != Ordering::Less } {
             best = i;
         }

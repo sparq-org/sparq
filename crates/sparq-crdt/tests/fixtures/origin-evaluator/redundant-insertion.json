@@ -1,0 +1,69 @@
+{
+  "id": "origin-evaluator/redundant-insertion",
+  "families": ["redundant add"],
+  "requirements": ["CRDT-MUT-1", "CRDT-UPD-INSERT-DATA-1"],
+  "why": "The quad is already visible. The insertion still mints a dot, once although the request names the quad twice, and removes the dot it observed.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "skolemBase": "https://ex.test/.well-known/genid/",
+  "replicas": {"A": "YQ", "B": "Yg"},
+  "steps": [
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :s :p 1 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d1}}"
+            }
+          ],
+          "removes": []
+        },
+        "as": "first"
+      }
+    },
+    {
+      "update": {
+        "at": "A",
+        "request": "PREFIX : <http://e/> INSERT DATA { :s :p 1 . :s :p 1 }",
+        "envelope": {
+          "adds": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dot": "{{d2}}"
+            }
+          ],
+          "removes": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d1}}"]
+            }
+          ]
+        },
+        "as": "second"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "second", "outcome": "applied"}},
+    {
+      "update": {
+        "at": "B",
+        "request": "PREFIX : <http://e/> DELETE DATA { :s :p 1 }",
+        "envelope": {
+          "adds": [],
+          "removes": [
+            {
+              "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+              "dots": ["{{d2}}"]
+            }
+          ]
+        },
+        "as": "remove"
+      }
+    },
+    {"receive": {"at": "B", "envelope": "first", "outcome": "applied"}},
+    {"receive": {"at": "A", "envelope": "remove", "outcome": "applied"}},
+    {"state": {"at": ["A", "B"], "store": {}}}
+  ]
+}

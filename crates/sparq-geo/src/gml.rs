@@ -79,6 +79,7 @@ use quick_xml::reader::Reader;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 
 // quick-xml 0.40 removed `BytesText::unescape()` and deprecated
 // `Attribute::unescape_value()`. Both used to decode + resolve the XML
@@ -119,11 +120,11 @@ pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
         return Ok(GeoGeometry::empty());
     }
     let node = parse_root(lex)?;
-    let crs = node.crs.clone();
+    let crs = Crs::clone(&node.crs);
     let geometry = build_geometry(&node)?;
     // EPSG:4326 is LAT/LONG; normalise to internal long/lat exactly as WKT does.
     let geometry = if crs == Crs::Epsg4326 { swap_xy(geometry) } else { geometry };
-    Ok(GeoGeometry { crs, geometry })
+    GeoGeometry { crs, geometry }.checked()
 }
 
 // ---- GeoGeometry -> GML 3 Simple Features ---------------------------------
@@ -253,6 +254,9 @@ fn write_coord(output: &mut String, coord: Coord<f64>) {
 
 // ---- Stage 1: XML -> a small geometry DOM ----------------------------------
 
+/// The deepest element nesting accepted. The geometry builders recurse per level.
+const MAX_ELEMENT_DEPTH: usize = 128;
+
 /// A parsed GML element: its local name, its `srsName`-derived CRS, the
 /// coordinate dimension in force, the whitespace-collapsed text it directly
 /// contained, and its child elements.
@@ -261,7 +265,7 @@ struct Node {
     /// Local name (namespace prefix stripped), lower-cased for matching.
     name: String,
     /// CRS resolved from the nearest `srsName` (root element's, in practice).
-    crs: Crs,
+    crs: Rc<Crs>,
     /// Coordinate dimension from the nearest `srsDimension` (`2` if none seen),
     /// inherited downward like `crs`. `3` means XYZ — Z is dropped on parse
     /// (the geometry model is 2-D). sq-47vu
@@ -361,7 +365,7 @@ fn read_element(
     e: &quick_xml::events::BytesStart<'_>,
     parent: Option<&Node>,
 ) -> Result<Node, GeoError> {
-    let mut crs = parent.map_or(Crs::Crs84, |node| node.crs.clone());
+    let mut crs = parent.map_or_else(|| Rc::new(Crs::Crs84), |node| Rc::clone(&node.crs));
     let mut dim = parent.map_or(2, |node| node.dim);
     let mut has_unchecked_attributes = parent.is_some_and(|node| node.has_unchecked_attributes);
     let mut has_position_count = false;
@@ -373,7 +377,9 @@ fn read_element(
             .is_none()
             .then(|| local_name(attr.key.as_ref()));
         match name.as_deref() {
-            Some("srsname") => crs = crs_from_srs_name(&unescape_attr_value(&attr.value)?),
+            Some("srsname") => {
+                crs = Rc::new(crs_from_srs_name(&unescape_attr_value(&attr.value)?));
+            }
             Some("srsdimension") => {
                 let val = unescape_attr_value(&attr.value)?;
                 // A malformed srsDimension is ignored (defaults stay), never a
@@ -596,6 +602,9 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
             Ok(Event::Start(e)) => {
                 if stack.is_empty() && root.is_some() {
                     return Err(GeoError::Parse("GML: multiple root elements".to_string()));
+                }
+                if stack.len() >= MAX_ELEMENT_DEPTH {
+                    return Err(GeoError::Parse("GML: elements nested too deeply".to_string()));
                 }
                 let mut node = read_element(&e, stack.last())?;
                 node.has_unchecked_attributes |= doctype_entities.is_none();
@@ -1136,7 +1145,8 @@ fn directed_sweep(from: f64, to: f64, ccw: bool) -> f64 {
 /// Densifies a `gml:CircularArcByCenterPoint` / `gml:ArcByCenterPoint`: a centre
 /// (`gml:pos`), a `gml:radius`, and `gml:startAngle` / `gml:endAngle` in degrees.
 /// GML measures these angles counter-clockwise from the +X axis. A full circle
-/// (start == end) sweeps the whole 360°.
+/// (start == end) sweeps the whole 360°. Of an arc of several turns, only the first turn
+/// and the remainder are kept.
 fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     let center_node = seg
         .child("pos")
@@ -1173,6 +1183,12 @@ fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     let mut sweep = end - start;
     if sweep.abs() < 1e-12 {
         sweep = std::f64::consts::TAU; // start == end -> full circle
+    }
+    if !sweep.is_finite() {
+        return Err(GeoError::Parse("GML ArcByCenterPoint: angles must be finite".to_string()));
+    }
+    if sweep.abs() > std::f64::consts::TAU {
+        sweep = sweep % std::f64::consts::TAU + std::f64::consts::TAU.copysign(sweep);
     }
     let step = ARC_STEP_DEG.to_radians();
     let n = (sweep.abs() / step).ceil().max(1.0) as usize;
