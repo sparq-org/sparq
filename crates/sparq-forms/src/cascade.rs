@@ -9,6 +9,9 @@ use sparq_shacl::view::GraphView;
 use sparq_shacl::{Path, ShapesModel, Target};
 use std::collections::HashSet;
 
+/// `(node, predicate)` of the composite fields a form shows.
+pub(crate) type Composite = HashSet<(Term, NamedNode)>;
+
 /// The removals that follow from `changes`, and notes on parts that were kept.
 ///
 /// Removing a value of a composite field deletes that value's own triples, and
@@ -16,13 +19,11 @@ use std::collections::HashSet;
 /// to is kept: deleting it would break that other reference.
 pub(crate) fn cascade(
     changes: &Changes,
-    form: &FormDescription,
+    composite: &Composite,
     data: &GraphView,
     shapes: &GraphView,
     model: &ShapesModel,
 ) -> (Vec<Triple>, Vec<String>) {
-    let mut composite = HashSet::new();
-    composite_fields(form, &mut composite);
     let mut queue: Vec<Term> = changes
         .removed
         .iter()
@@ -79,8 +80,8 @@ pub(crate) fn cascade(
     (out, notes)
 }
 
-/// `(node, predicate)` of every composite forward field in the form.
-fn composite_fields(form: &FormDescription, out: &mut HashSet<(Term, NamedNode)>) {
+/// Every composite forward field in the form, including its nested forms.
+pub(crate) fn composite_fields(form: &FormDescription, out: &mut Composite) {
     if let Ok(node) = form.focus.to_term() {
         for field in fields(form).filter(|field| field.composite && !field.inverse) {
             if let Some(predicate) =

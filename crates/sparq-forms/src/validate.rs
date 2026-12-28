@@ -1,5 +1,6 @@
 //! Attaches live SHACL results to a form description.
 
+use crate::cascade::{composite_fields, Composite};
 use crate::derive::{pick_literal, render_path};
 use crate::description::{FormDescription, TermRef, ValidationHint};
 use crate::suggest::Suggester;
@@ -21,7 +22,10 @@ pub(crate) fn attach(
     let mut chosen = Vec::new();
     collect(form, model, &mut nodes, &mut chosen);
     let report = validate_focus_nodes(data, model, &nodes, &chosen);
-    let mut suggester = (form.mode == Mode::Edit).then(|| Suggester::new(data, shapes, model));
+    let mut composite = Composite::new();
+    composite_fields(form, &mut composite);
+    let mut suggester =
+        (form.mode == Mode::Edit).then(|| Suggester::new(data, shapes, model, composite));
     place(form, &report.results, &mut suggester);
 }
 

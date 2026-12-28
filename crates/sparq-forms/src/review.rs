@@ -1,6 +1,6 @@
 //! Checking an edited form against the data before anything is written.
 
-use crate::cascade::cascade;
+use crate::cascade::{cascade, composite_fields, Composite};
 use crate::changes::{write_update, ChangeSet, Changes};
 use crate::derive::{pick_literal, render_path};
 use crate::description::{FormDescription, Refusal, RefusalReason, TermRef, ValidationHint};
@@ -251,7 +251,9 @@ pub fn review(
         Err(refusal) => refusals.push(refusal),
     }
     let direct = changes.effective(&view);
-    let (parts, part_notes) = cascade(&direct, &baseline, &view, &shapes_view, &model);
+    let mut composite = Composite::new();
+    composite_fields(&baseline, &mut composite);
+    let (parts, part_notes) = cascade(&direct, &composite, &view, &shapes_view, &model);
     notes.extend(part_notes);
     let mut removed = direct.removed.clone();
     removed.extend(parts);

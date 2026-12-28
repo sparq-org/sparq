@@ -6,6 +6,7 @@
 //! `DELETE`/`INSERT … WHERE` and changes nothing; the resolved triples are the
 //! suggestion. Applying a suggestion therefore never runs the generator's text.
 
+use crate::cascade::{cascade, Composite};
 use crate::changes::{write_update, Changes};
 use crate::derive::{bool_object, dash, literal_object, local_name, sh};
 use crate::description::{FormField, Suggestion, SuggestionKind};
@@ -35,6 +36,7 @@ pub(crate) struct Suggester<'a> {
     data: GraphView<'a>,
     shapes: GraphView<'a>,
     model: &'a ShapesModel,
+    composite: Composite,
     offered: usize,
     generator_runs: usize,
     /// Shared by all generator runs of one form. wasm32 has no clock.
@@ -51,12 +53,18 @@ struct Draft {
 }
 
 impl<'a> Suggester<'a> {
-    pub(crate) fn new(data: &'a Graph, shapes: &'a Graph, model: &'a ShapesModel) -> Self {
+    pub(crate) fn new(
+        data: &'a Graph,
+        shapes: &'a Graph,
+        model: &'a ShapesModel,
+        composite: Composite,
+    ) -> Self {
         Suggester {
             graph: data,
             data: GraphView::new(data),
             shapes: GraphView::new(shapes),
             model,
+            composite,
             offered: 0,
             generator_runs: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -84,7 +92,16 @@ impl<'a> Suggester<'a> {
             let Some(changes) = Changes::from_terms(draft.added, draft.removed) else {
                 continue; // a generator built a literal subject
             };
-            let changes = changes.effective(&self.data);
+            let mut changes = changes.effective(&self.data);
+            // The preview shows what applying it deletes, also the parts of a value.
+            let (parts, _) = cascade(
+                &changes,
+                &self.composite,
+                &self.data,
+                &self.shapes,
+                self.model,
+            );
+            changes.removed.extend(parts);
             if changes.is_empty() || changes.len() > MAX_SUGGESTION_CHANGES {
                 continue;
             }

@@ -394,6 +394,26 @@ fn removing_a_composite_value_deletes_its_parts() {
 }
 
 #[test]
+fn a_suggestion_to_remove_a_part_previews_all_it_deletes() {
+    let shapes = graph(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+           sh:property [ sh:path ex:address ; sh:name \"Address\" ; sh:maxCount 1 ;
+                         dash:composite true ] .",
+    );
+    let data = graph(
+        "ex:alice ex:address ex:home , ex:work . ex:home ex:city \"Oslo\" .
+         ex:work ex:city \"Bergen\" .",
+    );
+    let mut review = edit(&data, &shapes, |_| {});
+    let hints = &field(&mut review.description, "Address").validation;
+    let suggestion = &hints[0].suggestions[0];
+    assert_eq!(suggestion.kind, SuggestionKind::RemoveValue);
+    assert_eq!(suggestion.changes.removed.len(), 2);
+    let after = apply(&data, suggestion.update.as_ref().unwrap());
+    assert_eq!(triples(&after).len(), 2);
+}
+
+#[test]
 fn a_composite_part_in_use_elsewhere_is_kept_and_reported() {
     let shapes = graph(SHAPES);
     let data = graph(&format!("{HOUSE} ex:bob ex:address ex:home ."));
