@@ -146,9 +146,8 @@ fn document_message(
 /// [`crate::configuration`].
 ///
 /// # Errors
-/// Refuses malformed or unsupported documents, empty trees, and invalid proof
-/// configurations, and literals with a control character, U+FFFE or U+FFFF. Each
-/// input must fit [`CANONICALIZATION_LIMITS`].
+/// Refuses malformed or unsupported documents, empty trees and invalid proof
+/// configurations. Each input must fit [`CANONICALIZATION_LIMITS`].
 pub fn issue(
     document: &str,
     proof_config: &str,
@@ -157,7 +156,11 @@ pub fn issue(
 ) -> Result<SignedCredential, Error> {
     use ed25519_dalek::Signer;
 
-    let (document, quads) = canonical_document(document, &CANONICALIZATION_LIMITS)?;
+    let (document, quads) = canonical_document(
+        document,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
     let proof_config = canonical_config(
         proof_config,
         EDDSA_SHA256_MERKLE_SALTED_2026,
@@ -206,7 +209,11 @@ fn check_credential(
         EDDSA_SHA256_MERKLE_SALTED_2026,
         limits,
     )?;
-    let hashes = quad_hashes(&check_document(&credential.document, limits)?)?;
+    let hashes = quad_hashes(&check_document(
+        &credential.document,
+        EDDSA_SHA256_MERKLE_SALTED_2026,
+        limits,
+    )?)?;
     let message = document_message(&hashes, &credential.proof_config, salt)?;
     key.verify_strict(&message, &signature)
         .map_err(|_| Error("signature rejected"))
@@ -309,7 +316,9 @@ mod tests {
 
     #[test]
     fn canonicalization_bounds_raw_and_canonical_nquads_bytes() {
-        let text = |document: &str, limits: &_| canonical_document(document, limits).map(|d| d.0);
+        let text = |document: &str, limits: &_| {
+            canonical_document(document, EDDSA_SHA256_MERKLE_SALTED_2026, limits).map(|d| d.0)
+        };
         let input = format!("\n{DOCUMENT}");
         let limits = CanonicalizationLimits {
             max_input_bytes: DOCUMENT.len(),

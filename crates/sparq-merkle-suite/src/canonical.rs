@@ -1,5 +1,5 @@
 //! Canonical documents and proof configurations shared by every suite member.
-use crate::Error;
+use crate::{poseidon::SCHNORR_POSEIDON2_MERKLE_2026, sha256::EDDSA_SHA256_MERKLE_2026, Error};
 use oxrdf::{vocab::xsd, Literal, NamedNode, Quad, Term};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 
@@ -91,11 +91,12 @@ pub(crate) fn canonical_config(
 /// Canonicalize a document at issuance; the quads follow the order of its lines.
 pub(crate) fn canonical_document(
     document: &str,
+    suite: &str,
     limits: &CanonicalizationLimits,
 ) -> Result<(String, Vec<Quad>), Error> {
     let rejected = Error("document canonicalization rejected");
     let text = canonicalize(document, limits, rejected)?;
-    let quads = document_quads(&text)?;
+    let quads = document_quads(&text, suite)?;
     Ok((text, quads))
 }
 
@@ -103,6 +104,7 @@ pub(crate) fn canonical_document(
 /// lines; the quads keep the held order.
 pub(crate) fn check_document(
     document: &str,
+    suite: &str,
     limits: &CanonicalizationLimits,
 ) -> Result<Vec<Quad>, Error> {
     let rejected = Error("document canonicalization rejected");
@@ -116,7 +118,7 @@ pub(crate) fn check_document(
     if !sorted.into_iter().eq(canonical.split_inclusive('\n')) {
         return Err(Error("document is not canonical"));
     }
-    document_quads(document)
+    document_quads(document, suite)
 }
 
 fn canonicalize(
@@ -135,9 +137,11 @@ fn parse(text: &str) -> Result<Vec<Quad>, Error> {
     sparq_canon::parse_nquads(text).map_err(|_| Error("quad parsing rejected"))
 }
 
-fn document_quads(text: &str) -> Result<Vec<Quad>, Error> {
+/// Parse a canonical document and apply MRK-62, which names two members.
+fn document_quads(text: &str, suite: &str) -> Result<Vec<Quad>, Error> {
     let quads = parse(text)?;
-    if quads.iter().any(
+    let restricted = [EDDSA_SHA256_MERKLE_2026, SCHNORR_POSEIDON2_MERKLE_2026].contains(&suite);
+    if restricted && quads.iter().any(
         |quad| matches!(&quad.object, Term::Literal(literal) if literal.value().contains(excluded)),
     ) {
         return Err(Error("literal contains an excluded code point"));

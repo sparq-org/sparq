@@ -75,7 +75,11 @@ pub fn issue_deterministic(
     key: &sig::SecretKey,
     salt_seed: &[u8; 32],
 ) -> Result<Credential, Error> {
-    let (document, _) = canonical_document(document, &CANONICALIZATION_LIMITS)?;
+    let (document, _) = canonical_document(
+        document,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+        &CANONICALIZATION_LIMITS,
+    )?;
     let proof_config = canonical_config(
         proof_config,
         SCHNORR_POSEIDON2_MERKLE_2026,
@@ -352,7 +356,7 @@ pub(crate) fn prepare(
     suite: &str,
     salt: Fr,
 ) -> Result<Prepared, Error> {
-    let (document, quads) = canonical_document(document, &CANONICALIZATION_LIMITS)?;
+    let (document, quads) = canonical_document(document, suite, &CANONICALIZATION_LIMITS)?;
     let proof_config = canonical_config(proof_config, suite, &CANONICALIZATION_LIMITS)?;
     let mut rows = quads
         .iter()
@@ -381,7 +385,7 @@ pub(crate) fn check_tree(
     tree_root: Fr,
 ) -> Result<[u8; 32], Error> {
     check_configuration(proof_config, suite, &CANONICALIZATION_LIMITS)?;
-    let qs = check_document(document, &CANONICALIZATION_LIMITS)?
+    let qs = check_document(document, suite, &CANONICALIZATION_LIMITS)?
         .iter()
         .map(quad_hash)
         .collect::<Result<Vec<_>, _>>()?;

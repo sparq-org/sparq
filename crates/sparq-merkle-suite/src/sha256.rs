@@ -160,7 +160,8 @@ pub fn issue(
 ) -> Result<crate::SignedCredential, crate::Error> {
     use ed25519_dalek::Signer;
     let limits = &crate::CANONICALIZATION_LIMITS;
-    let (document, quads) = canonical::canonical_document(document, limits)?;
+    let (document, quads) =
+        canonical::canonical_document(document, EDDSA_SHA256_MERKLE_2026, limits)?;
     let proof_config = canonical::canonical_config(proof_config, EDDSA_SHA256_MERKLE_2026, limits)?;
     let mut leaves = Vec::new();
     for (quad, line) in quads.iter().zip(document.lines()) {
@@ -191,10 +192,11 @@ pub fn verify(credential: &crate::SignedCredential, key: &ed25519_dalek::Verifyi
         }
         let limits = &crate::CANONICALIZATION_LIMITS;
         canonical::check_configuration(&credential.proof_config, EDDSA_SHA256_MERKLE_2026, limits)?;
-        let leaves = canonical::check_document(&credential.document, limits)?
-            .iter()
-            .map(|quad| leaf(quad).ok_or(crate::Error("triple term")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let leaves =
+            canonical::check_document(&credential.document, EDDSA_SHA256_MERKLE_2026, limits)?
+                .iter()
+                .map(|quad| leaf(quad).ok_or(crate::Error("triple term")))
+                .collect::<Result<Vec<_>, _>>()?;
         let root = root(&leaves).ok_or(crate::Error("leaf order or count"))?;
         let count = u32::try_from(leaves.len())
             .map_err(|_| crate::Error("quad count exceeds member range"))?;
