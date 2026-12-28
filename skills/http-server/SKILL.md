@@ -366,8 +366,10 @@ serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph p
 join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
 the same buffered response. Without `ORDER BY` its rows can come in another order than the
 worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
-indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
-IRIs is a plain lookup under any limit. The streamed body is
+indexes always use the worker. With a row or byte limit, the inline join checks each step's
+row count and the bytes of its full ID table, including the final step. If either limit is
+exceeded, the engine evaluates the query under the same limits and decides the response.
+An `ASK` for one triple of IRIs remains a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
