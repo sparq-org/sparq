@@ -197,6 +197,15 @@ test("results and entities open in Graph view, Query and Forms", async ({ page }
   await expect(graph.locator("circle")).toHaveCount(3);
   await expect(graph).toContainText("ex:ann");
 
+  // A handed-over query is a query, so it also leaves the lens side of the tool.
+  const lens = page.locator('[data-graph-side="lens"]');
+  await lens.click();
+  await expect(graph).toBeHidden();
+  await page.locator('[data-tool="browse"]').click();
+  await panel.locator("[data-open-graph]").click();
+  await expect(lens).toHaveAttribute("aria-pressed", "false");
+  await expect(graph).toBeVisible();
+
   await page.locator('[data-tool="browse"]').click();
   await panel.locator("[data-open-forms]").click();
   await expect(page.locator("[data-form-focus]")).toContainText(`${EX}tom`);

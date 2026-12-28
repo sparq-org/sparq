@@ -168,6 +168,9 @@ ex:x ex:p ex:y {| ex:conf 0.5 |} .`,
     // One Tab stop, then arrow keys. Every node can be reached and opened without a mouse.
     await lensNode(page, ex("bob")).press("Home");
     await expect(lensNode(page, ex("alice"))).toBeFocused();
+    // A key with a modifier belongs to the browser.
+    await page.keyboard.press("Control+End");
+    await expect(lensNode(page, ex("alice"))).toBeFocused();
     await page.keyboard.press("End");
     await expect(page.locator("[data-annotation-badge]").last()).toBeFocused();
     await expect(page.locator('[data-lens-view] svg [tabindex="0"]')).toHaveCount(1);

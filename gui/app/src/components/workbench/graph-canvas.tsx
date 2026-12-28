@@ -264,6 +264,8 @@ export function GraphCanvas({
       setPopover(null);
       return;
     }
+    // Alt+Left is the browser's Back: a modified key is not ours.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
     const current = items.findIndex((it) => it.id === tabStop);
     let next = -1;
     if (ARROW_KEYS.includes(e.key)) {
