@@ -810,3 +810,94 @@ fn a_swap_keeps_the_directorys_permissions() {
     assert_intact(&dir);
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A group that could not be given the directory gets what everyone else has: no more, and no
+/// less.
+#[cfg(unix)]
+#[test]
+fn another_group_gets_what_everyone_else_has() {
+    for (mode, expected) in [
+        (0o700, 0o700),
+        (0o750, 0o700),
+        (0o755, 0o755),
+        (0o775, 0o755),
+        (0o2771, 0o2711),
+        (0o1777, 0o1777),
+    ] {
+        let got = mode_for_another_group(mode);
+        assert_eq!(got, expected, "{mode:o} became {got:o}");
+    }
+}
+
+/// The same, on a directory: `/` belongs to a group an ordinary user is not in. As root, which
+/// may give any group, only the ordinary case is checked.
+#[cfg(unix)]
+#[test]
+fn a_refused_group_leaves_the_directory_as_open_as_to_everyone() {
+    use std::os::unix::fs::MetadataExt;
+    let root = scratch("refused-group");
+    let (new, like) = (root.join("new"), Path::new("/").metadata().unwrap());
+    create_dir_like(&new, Path::new("/")).unwrap();
+    let got = new.metadata().unwrap();
+    let mut expected = (like.mode() & 0o7777) | 0o700;
+    if got.gid() != like.gid() {
+        expected = (expected & !0o070) | ((expected & 0o007) << 3);
+    }
+    assert_eq!(got.mode() & 0o7777, expected, "{:o}", got.mode());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A mode that is right already is not set again (a mount with one fixed mode refuses that):
+/// setting it would move the change time.
+#[cfg(unix)]
+#[test]
+fn a_mode_that_is_right_is_not_set_again() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = scratch("same-mode");
+    std::fs::set_permissions(&root, PermissionsExt::from_mode(0o750)).unwrap();
+    let dir = std::fs::File::open(&root).unwrap();
+    let changed = || {
+        let meta = dir.metadata().unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    let before = changed();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    take_group_and_mode(&dir, &root.metadata().unwrap()).unwrap();
+    assert_eq!(changed(), before, "the mode was set again");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The new base's directory is its owner's alone from the start, and a link put in its place
+/// before it takes the old one's permissions refuses the swap: the link's target keeps its own.
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_new_directory_is_not_followed() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = scratch("adopt-link");
+    let (dir, target) = (root.join("g"), root.join("target"));
+    let mut g = open_with_logged_update(&dir);
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, PermissionsExt::from_mode(0o700)).unwrap();
+    let link = staging_scratch(&staging_path(&dir, "compact-new"));
+    let made = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (seen, at, link_to) = (made.clone(), is(&link), target.clone());
+    fault::observe(move |step, path| {
+        if step == "adopt" && at(path) {
+            seen.set(Some(path.metadata().unwrap().mode() & 0o7777));
+            std::fs::remove_dir(path).unwrap();
+            std::os::unix::fs::symlink(&link_to, path).unwrap();
+        }
+    });
+    let swapped = g.compact();
+    fault::disarm();
+    assert_eq!(made.get(), Some(0o700), "the mode it was made with");
+    assert!(swapped.is_err(), "the link was followed");
+    assert_eq!(target.metadata().unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    drop(g);
+    // Never made by the store, so it is left for its operator to remove.
+    std::fs::remove_file(&link).unwrap();
+    assert_intact(&dir);
+    std::fs::remove_dir_all(&root).ok();
+}

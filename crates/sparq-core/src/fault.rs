@@ -15,7 +15,8 @@
 //!
 //! The steps: `rename` (a publishing rename; the path is its source), `mark` and `clear` (a
 //! staging record written or removed; the path is the directory), `create` (a staging
-//! directory about to be made; its staging path), `remove-entry` (one entry of a staging
+//! directory about to be made; its staging path), `adopt` (on Unix, a directory just made, about
+//! to take another's group and permissions), `remove-entry` (one entry of a staging
 //! directory being removed), `remove-record` and `remove-dir` (the record, then the directory,
 //! last; the path is the staging directory).
 

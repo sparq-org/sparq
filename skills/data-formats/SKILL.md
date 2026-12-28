@@ -935,8 +935,8 @@ Rules that follow:
   parent, where root-directory compaction is unavailable. It can be saved to another directory. A store made under a `077` umask has lock files only its owner can open, so other
   users cannot open it, even read-only.
 - **A swap keeps the directory's permissions** (Unix): the new base takes the group and mode
-  of the directory it replaces, so a store made private to its owner stays so. A process that
-  may not give it that group drops the group's access.
+  of the directory it replaces, so a store made private to its owner stays so. When a
+  process may not give it that group, the group it has instead gets what all other users have.
 - **A swap releases the graph's files first.** `compact`, `vacuum` and `restore_in_place`
   stage the new base, then the graph lets go of every file it has in the directory (maps, logs,
   named graphs) before the renames, since Windows refuses to rename a directory with a file in

@@ -34,7 +34,7 @@ compact-index = []
 # reads sort and allocate; forks copy retained projections. See the crate README.
 overlay-deleted-projections = []
 # Out-of-core querying: persist the indexes and memory-map them (native only).
-mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys"]
+mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:libc", "dep:winapi-util", "dep:windows-sys"]
 # sq-wihld (survey §A1): OPT-IN per-block Bloom filters on the high-NDV
 # (subject/object) leading column of a BLOCK-COMPRESSED permutation. The directory's
 # first-triple already gives an implicit min/max zone map that prunes RANGE scans, but for

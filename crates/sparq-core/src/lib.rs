@@ -5970,7 +5970,7 @@ fn staging_scratch(staging: &std::path::Path) -> std::path::PathBuf {
 /// A scratch directory a crash left there holds nothing but (part of) a record, and is removed
 /// first; anything else there is refused. On Unix it takes the group and permissions
 /// of `replaces`, the directory the swap puts it in place of, as a replaced file's successor
-/// takes its permissions; without the right to give it that group, it has no group access.
+/// takes its permissions ([`create_dir_like`]).
 #[cfg(feature = "mmap")]
 fn create_staging(
     staging: &std::path::Path,
@@ -5981,25 +5981,54 @@ fn create_staging(
     let scratch = staging_scratch(staging);
     remove_staging_scratch(staging, kind)?;
     fault_point("create", staging)?;
-    std::fs::create_dir(&scratch)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
-        let old = std::fs::metadata(replaces)?;
-        // The swap itself has to write there, whatever the old directory allowed its owner.
-        let mut mode = old.mode() | 0o700;
-        if std::fs::metadata(&scratch)?.gid() != old.gid()
-            && chown(&scratch, None, Some(old.gid())).is_err()
-        {
-            mode &= !0o070;
-        }
-        std::fs::set_permissions(&scratch, PermissionsExt::from_mode(mode))?;
-    }
+    create_dir_like(&scratch, replaces)?;
     #[cfg(not(unix))]
-    let _ = replaces;
+    {
+        let _ = replaces;
+        std::fs::create_dir(&scratch)?;
+    }
     mark_staging(&scratch, kind, id)?;
     publish_rename(&scratch, staging)?;
     fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
+}
+
+/// Makes the directory `new` with the group and permissions of the directory `like`. It is its
+/// owner's alone until then, and changed through a handle opened without following a link, so
+/// one put in its place is refused instead of its target being changed.
+#[cfg(all(feature = "mmap", unix))]
+fn create_dir_like(new: &std::path::Path, like: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().mode(0o700).create(new)?;
+    fault_point("adopt", new)?;
+    let dir = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(new)?;
+    take_group_and_mode(&dir, &std::fs::metadata(like)?)
+}
+
+/// Gives the open directory `dir` the group and permissions of `like`, and its owner full
+/// access: a swap has to write there, whatever the old directory allowed. A mode that is right
+/// already is left alone, since some mounts present one fixed mode and refuse every change.
+#[cfg(all(feature = "mmap", unix))]
+fn take_group_and_mode(dir: &std::fs::File, like: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let mut mode = (like.mode() & 0o7777) | 0o700;
+    if dir.metadata()?.gid() != like.gid() && fchown(dir, None, Some(like.gid())).is_err() {
+        mode = mode_for_another_group(mode);
+    }
+    if dir.metadata()?.mode() & 0o7777 != mode {
+        dir.set_permissions(PermissionsExt::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// `mode` for a directory that could not be given the group it was meant for: the group it has
+/// instead gets what every other user has.
+#[cfg(all(feature = "mmap", unix))]
+fn mode_for_another_group(mode: u32) -> u32 {
+    (mode & !0o070) | ((mode & 0o007) << 3)
 }
 
 /// Removes the scratch directory a crash left while `staging` was being made
