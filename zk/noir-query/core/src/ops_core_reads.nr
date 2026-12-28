@@ -270,7 +270,7 @@ fn profiled_temporal_reads_report_mixed_ordering_errors() {
         let raw=epoch(time,true);
         let other=cell(epoch(!time,true));
         let table=Table {rows:[[cell(raw)]],len:1};
-        check_profiled(table,[[raw]],[0],[profile],[other]);
+        let _=check_profiled(table,[[raw]],[0],[profile],[other]);
         for comparison in [1,2,3,4] {
             let compared=crate::ops_core_expr::evaluate(table,[other],
                 [step(0,0,0,0),step(1,0,0,0),step(2,0,1,comparison)])[0];
