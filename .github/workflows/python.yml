@@ -165,6 +165,29 @@ jobs:
         with:
           command: sdist
           args: --manifest-path crates/sparq-py/Cargo.toml --out dist
+      - name: Check that the sdist holds every patched crate
+        # Reads the patch table instead of listing names, so a new entry is covered at once.
+        # An older maturin builds an incomplete sdist without complaint.
+        run: |
+          python - <<'PY'
+          import glob, posixpath, sys, tarfile, tomllib
+
+          [sdist] = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist) as tar:
+              files = {name.split("/", 1)[-1] for name in tar.getnames()}
+          with open("Cargo.toml", "rb") as f:
+              patches = tomllib.load(f).get("patch", {})
+          wanted = {
+              posixpath.normpath(spec["path"])
+              for table in patches.values()
+              for spec in table.values()
+              if "path" in spec
+          }
+          missing = sorted(d for d in wanted if f"{d}/Cargo.toml" not in files)
+          print("patched crates:", sorted(wanted))
+          if missing:
+              sys.exit(f"::error::missing from the sdist: {missing}; see [tool.maturin] in crates/sparq-py/pyproject.toml")
+          PY
       - name: Install the sdist outside the checkout and run a query
         # From a directory with no sparq source, so nothing missing from the tarball can be
         # picked up from the checkout.

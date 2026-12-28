@@ -62,12 +62,11 @@ module-name = "sparq"
 # panic=abort, which would turn any Rust panic into a hard interpreter abort).
 # The sdist carries the workspace Cargo.toml, and cargo must be able to read every
 # [patch.crates-io] directory named there, even one this crate does not use. maturin copies
-# only real path dependencies, so list each patch directory here. `include` refuses `..`,
-# hence the links in vendor/; the files land in the sdist's own vendor/.
-include = [
-  { path = "vendor/spargebra-shim/**/*", format = "sdist" },
-  { path = "vendor/smallstr-shim/**/*", format = "sdist" },
-]
+# only real path dependencies, so take all of vendor/. `include` refuses `..`, hence the
+# `vendor` link beside this file; the files land in the sdist's own vendor/. zk-sdk is left
+# out for its size: only the separate evaluator workspaces patch it in.
+include = [{ path = "vendor/**/*", format = "sdist" }]
+exclude = [{ path = "vendor/zk-sdk/**/*", format = "sdist" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

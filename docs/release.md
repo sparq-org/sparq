@@ -575,9 +575,9 @@ The bare `sparq` distribution name is taken (see §0a), so `[project].name` is `
 [`publish.yml`](../.github/workflows/publish.yml) builds manylinux x86_64/aarch64,
 macOS arm64/x64, and Windows x64 wheels plus an sdist, then publishes through PyPI OIDC
 Trusted Publishing with native PEP-740 attestations. The upload waits for the sdist, so
-`python.yml` builds and installs it on pull requests too. A new `[patch.crates-io]` directory
-in the root `Cargo.toml` also needs a link in `crates/sparq-py/vendor/` and an `include`
-entry in that crate's `pyproject.toml`, or the sdist cannot be built. The only remaining prerequisite is
+`python.yml` builds and installs it on pull requests too. The sdist carries `vendor/`
+except `vendor/zk-sdk`, so a new `[patch.crates-io]` entry in the root `Cargo.toml` needs
+nothing more if its crate lives elsewhere in `vendor/`. The only remaining prerequisite is
 the pending publisher registration in §8b; no manual PyPI bootstrap upload is needed.
 
 <!-- [OPUS-4.8] sq-v286.11 (maintainer #758): CI publishing via OIDC trusted publishing. -->
