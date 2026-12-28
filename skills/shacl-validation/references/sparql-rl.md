@@ -21,7 +21,7 @@ assert_eq!(same, triples);
 `parse(source, base) -> Result<Document<'_>, ParseError>` retains the round 1
 borrowed syntax tree. `Document.statements` preserves BASE, PREFIX, VERSION,
 IMPORTS, DATA and RULE in document order. Rules carry name, head, `base_only` and
-ordered `Element` values (triples, FILTER, SET, NOT/NOT DATA, GROUP). GROUP carries
+ordered `Element` values (triples, FILTER, SET, NOT/NOT GROUND, GROUP). GROUP carries
 keys, inner body and `Aggregate` assignments. Source slices retain delimiters
 and spelling. The base must be absolute. Prefixes must precede use; subsequent
 BASE/prefix redefinitions do not change earlier rules. `ParseError` carries
@@ -33,13 +33,19 @@ without loading documents.
 inScope/inUse conditions. Head and expression variables must be in scope; SET
 and aggregate targets must be fresh. NOT locals do not escape. GROUP imports
 only keys and exports keys plus aggregate targets. Names marked in-use cannot
-be rebound, including inside a later GROUP.
+be rebound, including inside a later GROUP. A blank node label in a rule body may
+occur in only one triple pattern block: a FILTER, SET, NOT or GROUP ends the
+block, and the blocks inside NOT and GROUP count too. Use a variable to join
+across blocks.
+
+`WHERE GROUND` and `NOT GROUND` match only the base graph. The earlier draft
+spellings `WHERE DATA` and `NOT DATA` are syntax errors.
 
 `stratify(source, base) -> Result<Vec<usize>, RuleError>` returns a stratum number
 for each rule in source order. It checks dependency stratification independently
 of well-formedness. Closed cycles are rejected. SET, GROUP, head blank nodes and
 variable-bearing head triple terms make a rule run once; its dependencies are
-closed. WHERE DATA has no inference dependencies; NOT DATA adds no edge.
+closed. WHERE GROUND has no inference dependencies; NOT GROUND adds no edge.
 
 `infer(data, source, base) -> Result<Vec<oxrdf::Triple>, RuleError>` performs
 both preparation checks and returns only triples absent from the base graph.
@@ -76,9 +82,6 @@ changes to the input. Defaults and parser admission bounds are documented in
 `sparq_shacl::sparql_rl`'s module documentation.
 Wasm applies the deterministic budgets without a wall-clock deadline.
 
-At data-shapes `04ecbb4`, the runner records 339 passes and three failures out of
-342 entries. Three GROUP fixtures permit name reuse forbidden by the pinned
-spec's inUse definitions: `wellformed-group-04`, `wellformed-group-09`, and
-`eval-group-09`. Their failures remain visible. See the
+At data-shapes `81ce3541`, all 394 SPARQL-RL entries pass. See the
 [architecture and census](../../../research/sparql-rl.md) and
 [gap analysis](../../../research/shacl12-conformance-gap.md).
