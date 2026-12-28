@@ -604,7 +604,7 @@ This table shows what protects each part of Alice's delta:
   envelope.
 
   The client #must skip an operation object that fails a check of @sec-objects. It #must make the checks
-  of a block, and of the links in it, as soon as it holds the block, and #must skip the object at the
+  of a block, and of the links in it, as soon as it holds the block with the right digest, and #must skip the object at the
   first failure, without waiting for other blocks. Only the exact number of blocks and the sums in field 4
   of the nodes are checked when it holds all blocks. Two limits are checked at once: the links seen so far
   #mustnot name more blocks than the root declares, and no node may declare more octets than the limit for
