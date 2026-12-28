@@ -909,8 +909,10 @@ one blocking task after release. Both modes share `SparqlLimits` (`LwsConfig::sp
 `LdpState::set_sparql_limits`) and the `SOLID_SERVER_LWS_SPARQL_*` variables. Its
 `barrier_budget` defaults to 500 ms for waiting and reads together; set it with
 `SOLID_SERVER_LWS_SPARQL_BARRIER_MS`. Exhaustion returns `503`
-with `Retry-After`. The request timeout bounds the whole query (`504`), and the resource
-and byte limits its view (`507`, `413`). Independent LWS mutations retain shared leases.
+with `Retry-After`. The request timeout bounds the whole query (`504`), the resource
+and byte limits its view (`507`, `413`), and the working limit its evaluation and
+response (`413`). A listing, authorization check or body that cannot be read fails the
+query instead of leaving a graph out. Independent LWS mutations retain shared leases.
 Recovery publishes restored resource visibility through the same generation gate.
 
 See [query requests, access context and bounds](references/query.md) for examples,
@@ -1089,6 +1091,7 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_OPEN` (or `SOLID_SERVER_OPEN_MODE`) | `1` disables authorization entirely and implies `SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH`. Test-suite use only. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000. With `sparql-endpoint`, bounds readable resources assembled by one query, in Solid mode too; exceeding it returns `507`. |
 | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB). With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query, in Solid mode too; exceeding it returns `413`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; default 1073741824 (1 GiB). With `sparql-endpoint`, bounds the engine's working set estimate and a SELECT response per query, in Solid mode too; exceeding either returns `413`. |
 | `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Applies in Solid mode too. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |

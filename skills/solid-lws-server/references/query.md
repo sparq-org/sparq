@@ -29,12 +29,9 @@ protocol parameter replaces the query's complete dataset selection.
 `default-graph-uri`) expands to the union of the admitted named graphs.
 
 Solid uses the same per-resource WAC Read decision as LDP GET, with Control
-required for ACL resources. Failed enumeration, authorization, byte reads,
-media classification or parsing exclude that resource. A reclaimed version is
-re-planned and re-authorized; an exhausted race returns `503` and `Retry-After`.
-Its view comes from one server generation, as [below](#one-generation-within-bounds):
-every LDP mutation, history restore, purge and sweep moves the generation. A malformed
-document is no graph. Existing Solid responses, including its rejection of DESCRIBE and
+required for ACL resources. Its view comes from one server generation, as [below](#one-generation-within-bounds):
+every LDP mutation, history restore, purge and sweep moves the generation. A resource
+that is not RDF, or whose document is malformed, is no graph. Existing Solid responses, including its rejection of DESCRIBE and
 Update, are retained.
 
 LWS evaluates `access::allowed(Read, ...)` live per resource, using the token's
@@ -46,10 +43,16 @@ Revoking a grant changes the next query's view.
 
 LWS traverses containment, omitting `/.lws/`, `/.well-known/` and `.meta` records.
 A readable container or non-RDF resource has an empty named graph. A readable
-RDF document that cannot be parsed also has an empty named graph. Other failed
-reads or authorization checks omit the resource; a failed container enumeration
-omits that branch. No placeholder triples are added. Blank node identifiers
+RDF document that cannot be parsed also has an empty named graph. No placeholder
+triples are added. Blank node identifiers
 are scoped separately for each document, including nested triple terms.
+
+In both modes an answer never leaves out what could not be read. A failed listing,
+authorization check or body read fails the query with `500` and no storage detail. A
+version replaced while it was read is read and authorized again; when that keeps
+happening, and in LWS while a failed change is still being put back, the query gets
+`503` with `Retry-After`. A resource the caller may not read is no graph and is not
+reported.
 
 ## One generation, within bounds
 
@@ -112,6 +115,13 @@ result. LWS refusals are `application/problem+json`; Solid ones are plain text. 
 view holds readable RDF documents only, a container's stored RDF body among them, so other
 resources count in LWS mode alone.
 
+`SparqlLimits::max_working_bytes` (`SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES`, a positive
+integer) defaults to 1073741824 bytes, and to 268435456 in the WebAssembly build. It bounds
+the engine's estimate of what a query holds while it is evaluated, and separately the bytes of
+a SELECT response. Past either, the query gets `413`. The estimate leaves allocator overhead
+out, so a process needs more memory than the limit. Reading a graph copies its terms, so keep
+this limit several times `max_bytes`.
+
 `SparqlLimits::timeout` defaults to the server request timeout. `from_env`
 uses `SOLID_SERVER_REQUEST_TIMEOUT_SECS` (default 30 seconds; `0` disables it).
 Embedders may set an optional duration directly. The deadline covers snapshot
@@ -123,4 +133,4 @@ evaluation is cancelled at the engine's next budget check. Expiry returns `504`.
 
 The server binary applies the environment in both modes; the `SOLID_SERVER_LWS_` names are
 shared. The WebAssembly build has neither a clock nor an environment: its `/sparql` keeps the
-default resource and byte limits and runs without a deadline or a barrier budget.
+default resource, byte and working limits and runs without a deadline or a barrier budget.

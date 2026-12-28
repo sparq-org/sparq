@@ -360,7 +360,7 @@ pub(crate) async fn answer<V: ViewSource>(
             if lws {
                 query.restrict_named(&dataset.graph_names);
             }
-            Ok(protocol::evaluate(query, &dataset, &headers, &budget, lws)?)
+            protocol::evaluate(query, &dataset, &headers, &budget, lws)
         })
         .await;
         if deadline.passed() {
