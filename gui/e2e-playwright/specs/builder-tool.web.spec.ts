@@ -310,7 +310,7 @@ test("the draft belongs to its workspace and is there after a reload", async ({ 
   const query = await sparql(page).inputValue();
   const place = await panel.locator('[data-canvas-node="?name"]').locator("xpath=..").getAttribute("transform");
   // Closing the tab saves at once.
-  await page.getByRole("button", { name: "Close Builder" }).click();
+  await page.locator('[data-close-tab="builder"]').click();
   await openBuilder(page);
   await expect(sparql(page)).toHaveValue(query);
 
