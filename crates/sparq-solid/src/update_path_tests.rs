@@ -950,3 +950,20 @@ fn without_a_root_journal_a_variable_target_is_sent_on_its_own() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A refused `CLEAR`/`DROP` of every graph names no graph, like the request.
+#[test]
+fn refused_wildcard_updates_name_no_graph() {
+    use crate::fixture::{ALICE, BOB, CAROL, DAVE};
+    let graph = Graph::load_dataset(&crate::wac_fixture(), "nquads").expect("fixture loads");
+    let mut store = PodStore::new(graph);
+    store.materialize_wac().expect("wac materializes");
+    for agent in [None, Some(ALICE), Some(BOB), Some(CAROL), Some(DAVE)] {
+        let session = Session { agent, ..Session::default() };
+        for op in ["CLEAR NAMED", "DROP NAMED", "CLEAR ALL", "DROP ALL"] {
+            let e = store.update_as(&session, op).expect_err("nobody may write every graph");
+            assert!(e.starts_with("update denied: "), "{agent:?} {op}: {e}");
+            assert!(!e.contains('<'), "{agent:?} {op}: {e}");
+        }
+    }
+}

@@ -335,6 +335,35 @@ POSITIVE = {
     ),
 }
 
+listed = req["trustedIssuers"][0]
+raw_key = {
+    "id": listed["verificationMethod"][0]["id"],
+    "type": "NativeIssuerKey",
+    "controller": listed["verificationMethod"][0]["controller"],
+    "publicKeyMultibase": "uAAEC",
+}
+registry_key = dict(
+    raw_key,
+    type="RegistryIssuerKey",
+    registryRoot="uAAEC",
+    registryEpoch=1,
+    registrySize=4,
+    registrySignature="uAAEC",
+)
+
+
+def with_key(key, *more):
+    """The Example 1 request with other keys in its listed-keys requirement (VCQ-REQ-10)."""
+    return merged(req, trustedIssuers=[dict(listed, verificationMethod=[key, *more])])
+
+
+def without(key, member):
+    return {k: v for k, v in key.items() if k != member}
+
+
+POSITIVE["derived: listed NativeIssuerKey (VCQ-REQ-10)"] = with_key(raw_key)
+POSITIVE["derived: listed RegistryIssuerKey (VCQ-REQ-10)"] = with_key(registry_key)
+
 entry = req["proofMethod"][0]
 record = ex["ex3-open-issuers-record-fragment.json"]["revealedSignature"][0]
 NEGATIVE = {
@@ -407,6 +436,40 @@ NEGATIVE = {
             )
         ],
     ),
+    "Multikey with registry members (VCQ-REQ-10)": with_key(
+        dict(registry_key, type="Multikey")
+    ),
+    "issuer key of type NativeIssuerKey with a registry member": with_key(
+        dict(raw_key, registryRoot="uAAEC")
+    ),
+    "issuer key of type NativeIssuerKey without controller": with_key(
+        without(raw_key, "controller")
+    ),
+    **{
+        f"issuer key of type RegistryIssuerKey without {m}": with_key(
+            without(registry_key, m)
+        )
+        for m in ("publicKeyMultibase", "registryRoot", "registryEpoch", "registrySize",
+                  "registrySignature")
+    },
+    "issuer key of type RegistryIssuerKey with a negative epoch": with_key(
+        dict(registry_key, registryEpoch=-1)
+    ),
+    "issuer key of type RegistryIssuerKey with a string size": with_key(
+        dict(registry_key, registrySize="many")
+    ),
+    "issuer key of type RegistryIssuerKey with an extra defined member (issuer)": with_key(
+        dict(registry_key, issuer="https://www.mcw.gov.cy/mcw/rtd/")
+    ),
+    "issuer key of two types": with_key(
+        dict(raw_key, type=["Multikey", "NativeIssuerKey"])
+    ),
+    "issuer key with one id and two registry states": with_key(
+        registry_key, dict(registry_key, registryEpoch=2)
+    ),
+    "issuer key with one id and two types": with_key(
+        raw_key, dict(raw_key, type="Multikey")
+    ),
     "trust requirement with an extra defined member (query)": merged(
         req, trustedIssuers=[dict(req["trustedIssuers"][0], query="ASK {}")]
     ),
@@ -415,6 +478,12 @@ NEGATIVE = {
     ),
     "request without cryptosuite for a Data Integrity profile": merged(
         req, cryptosuite=None
+    ),
+    "request with the retired signatureMode disclosed": merged(
+        req, signatureMode=["disclosed"]
+    ),
+    "request with signatureMode hidden and the retired disclosed": merged(
+        req, signatureMode=["hidden", "disclosed"]
     ),
     "request with reuseMode lacking freshProof": merged(req, reuseMode=["linkedReuse"]),
     "request with a non-boolean allowMissingStatus": merged(
@@ -425,6 +494,9 @@ NEGATIVE = {
     "presentation without requestDigest": merged(pres, requestDigest=None),
     "presentation with an extra defined member (query)": merged(pres, query="ASK {}"),
     "presentation with an unknown signatureMode": merged(pres, signatureMode="bogus"),
+    "presentation with the retired signatureMode disclosed": merged(
+        pres, signatureMode="disclosed"
+    ),
     "presentation with result and resultGraph": merged(
         construct_pres, result={"head": {}, "boolean": True}
     ),
@@ -541,7 +613,7 @@ STEP3 = [n for n in NEGATIVE if n.startswith("request")]
 STEP5_STRUCTURE = [
     n
     for n in NEGATIVE
-    if n.startswith(("listed keys", "trust requirement", "trust-list", "Multikey"))
+    if n.startswith(("listed keys", "trust requirement", "trust-list", "Multikey", "issuer key"))
 ]
 
 # ---- 2. and 3. expansion ------------------------------------------------------------------------
@@ -755,7 +827,12 @@ NESTED = {
     "statusPolicy": "vcqsh:StatusPolicyShape",
     "revealedSignature": "vcqsh:RevealedSignatureRecordShape",
     "proof": "vcqsh:QueryAnswerProofShape",
-    "verificationMethod": "vcqsh:MultikeyShape",
+}
+# The issuer key types of a listed-keys requirement (VCQ-REQ-10). An object of another type is
+# measured as a Multikey, whose `type` it then lacks.
+KEY_TYPES = {
+    "NativeIssuerKey": "vcqsh:NativeIssuerKeyShape",
+    "RegistryIssuerKey": "vcqsh:RegistryIssuerKeyShape",
 }
 
 
@@ -781,6 +858,26 @@ def repeats(v, where, exempt=False):
             if k not in ("result", "parameters", "resultGraph"):
                 errs += repeats(x, f"{where}.{k}")
     return errs
+
+
+# The request terms of the issuance profiles that the vocabulary defines (Table 4).
+PROFILE_TERMS = {str(p)[len(VCQ):] for p in
+                 vocab.subjects(rdflib.RDF.type, rdflib.URIRef(VCQ + "IssuanceProfile"))}
+
+
+# The prefixes that the context maps to a namespace. An IRI string that starts with one is a
+# compact IRI, which expansion changes (VCQ-DOC-13).
+CONTEXT_PREFIXES = tuple(
+    term + ":" for term, defn in ctx.items()
+    if isinstance(defn, str) and defn.startswith("http") and defn.endswith(("#", "/")))
+if "vcq:" not in CONTEXT_PREFIXES:
+    fail("v1.jsonld: the prefix vcq is not found among the context's prefixes")
+
+
+def external_iri(v):
+    """An absolute IRI that expansion leaves unchanged, outside the vcq namespace, whose names have
+    request terms instead (VCQ-DOC-13, VCQ-REQ-11)."""
+    return bool(ABSOLUTE_IRI.match(v)) and not v.startswith((VCQ, *CONTEXT_PREFIXES))
 
 
 def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False):
@@ -858,6 +955,9 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False)
                     sub = FORMS.get(t) if isinstance(t, str) else None
                     if sub is None:
                         errs.append(f"{where}.{m}: type {t!r} is not one term of Table 2")
+                elif m == "verificationMethod":
+                    t = x.get("type")
+                    sub = KEY_TYPES.get(t if isinstance(t, str) else None, "vcqsh:MultikeyShape")
                 else:
                     sub = NESTED.get(m)
                 if sub:
@@ -870,6 +970,9 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False)
                     errs.append(f"{where}.{m}: boolean expected")
             elif not isinstance(x, str):
                 errs.append(f"{where}.{m}: string expected")
+            elif m == "securingMechanism" and x not in PROFILE_TERMS and not external_iri(x):
+                errs.append(f"{where}.{m}: {x!r} is neither a Table 4 term nor an external "
+                            "profile's absolute IRI")
     return errs
 
 
@@ -904,6 +1007,9 @@ def doc_json_errors(doc, request=None, step3=False):
 
 JSON_POSITIVE = {
     "Example 1 request": (req, None),
+    "securingMechanism as an external profile IRI (VCQ-REQ-11)": (
+        merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], securingMechanism=[
+            "https://profiles.example/custom"])]), None),
     "Example 1 presentation": (pres, req),
     "Example 3 request (open issuers)": (open_req, None),
     "Example 3 record: Multikey object under open issuers": (open_pres, open_req),
@@ -1114,6 +1220,15 @@ SINGLE = {
         merged(open_req, trustedIssuers=[dict(open_tr, type=["OpenIssuers"])]), UNSUPPORTED),
     "second Multikey object for one id without controller (VCQ-DOC-13)": (
         JSON_NEGATIVE["second Multikey object for one id without controller"][0], MALFORMED),
+    "securingMechanism as the full IRI of a Table 4 profile (VCQ-REQ-11)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=[
+            VCQ + "DataIntegrityRdfc"])]), MALFORMED),
+    "securingMechanism as a compact IRI (VCQ-REQ-11)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=["vcq:Columns"])]),
+        MALFORMED),
+    "securingMechanism as a compact IRI of another context prefix (VCQ-DOC-13)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, securingMechanism=["sec:Foo"])]),
+        MALFORMED),
     "listed-keys Multikey id as a blank node identifier (VCQ-DOC-13)": (
         merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], verificationMethod=[
             dict(mk, id="_:k")])]), MALFORMED),
@@ -1130,6 +1245,8 @@ for name, (doc, want) in SINGLE.items():
 # Requests that the baseline accepts: Validate Query Request returns them.
 for name in (SAME_ID, "derived: open-issuers request with an absolute HTTPS id",
              "Example 1 request (listed keys)",
+             "derived: listed NativeIssuerKey (VCQ-REQ-10)",
+             "derived: listed RegistryIssuerKey (VCQ-REQ-10)",
              "Example 3 request fragment in Example 1 (open issuers)",
              "Example 4 request fragment in Example 1 (trust list, checks)"):
     got = validate_error(POSITIVE[name])
@@ -1206,6 +1323,9 @@ RECORDS = {
         merged(two_pres, revealedSignature=[rec0, dict(rec1, issuer="https://other.example/")]),
         REVEALED),
     "record without signatureValue": (NEGATIVE["record without signatureValue"], REVEALED),
+    "record whose securingMechanism is the full IRI of a Table 4 profile": (
+        merged(open_pres, revealedSignature=[dict(record, securingMechanism=VCQ + "Columns")]),
+        REVEALED),
     "record whose Multikey has another type": (
         NEGATIVE["record whose Multikey has another type (VCQ-PRE-6)"], REVEALED),
     "record whose Multikey type is spelled as a compact IRI": (

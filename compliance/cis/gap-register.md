@@ -21,7 +21,7 @@ maturity/nice-to-have.
 
 | ID | Gap | CIS mapping | Resolution | Bead |
 |---|---|---|---|---|
-| **GX-13** | No `HEALTHCHECK` instruction in the `Dockerfile`. | Docker Bench **§4.6**. | **RESOLVED.** The `Dockerfile` now declares `HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["/usr/local/bin/sparq-server", "--health-probe"]`. **Distroless constraint:** the runtime stage (`gcr.io/distroless/cc-debian12`) has *no shell and no `wget`/`curl`*, so the check could not be a shell/curl command — instead the server binary probes itself. `sparq-server --health-probe` (`crates/sparq-server/src/health_probe.rs`) opens a TCP connection to the loopback `/health` and exits 0 (healthy) / non-zero (unhealthy); exec-form is required (no shell to interpret a string CMD). Probed address defaults to `127.0.0.1:3030`, overridable via `--health-probe-addr` / `SPARQ_HEALTH_PROBE_ADDR`. Orchestrators (k8s) typically use their own probes and ignore the image HEALTHCHECK, hence the original P3. | **sq-toze.36** |
+| **GX-13** | No `HEALTHCHECK` instruction in the `Dockerfile`. | Docker Bench **§4.6**. | **RESOLVED.** The `Dockerfile` now declares `HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD ["/usr/local/bin/sparq-server", "--health-probe"]`. **Distroless constraint:** the runtime stage (`gcr.io/distroless/cc-debian13`) has *no shell and no `wget`/`curl`*, so the check could not be a shell/curl command — instead the server binary probes itself. `sparq-server --health-probe` (`crates/sparq-server/src/health_probe.rs`) opens a TCP connection to the loopback `/health` and exits 0 (healthy) / non-zero (unhealthy); exec-form is required (no shell to interpret a string CMD). Probed address defaults to `127.0.0.1:3030`, overridable via `--health-probe-addr` / `SPARQ_HEALTH_PROBE_ADDR`. Orchestrators (k8s) typically use their own probes and ignore the image HEALTHCHECK, hence the original P3. | **sq-toze.36** |
 
 ## Explicitly NOT gaps (architectural decisions / operator responsibility)
 
@@ -66,10 +66,10 @@ These are **not** CIS-owned; they back CIS rows and are already closed/tracked e
   `.trivyignore` allowlist and a SARIF upload to code-scanning.
   Runs on push-to-main (path-filtered), nightly and on dispatch to re-scan the
   unchanged base. Covers Docker Bench **§4.4** and the image-OS half of CIS v8 **7.5/7.6**.
-  The `.trivyignore` allowlist carries the **unfixable** distroless-base OS CVEs (16 glibc/libssl
-  findings, all LOW/MEDIUM with no Debian-12 fix and non-reachable in sparq-server's code path —
-  each justified per-line in the file; `chore-codescanning-triage`, [OPUS-4.8]); these are the only
-  Trivy code-scanning alerts and are now suppressed at scan time so they no longer report. NO
+  The `.trivyignore` allowlist carries the **unfixable** distroless-base OS CVEs (7 glibc
+  findings, all LOW with no Debian 13 fix and non-reachable in sparq-server's code path —
+  each justified per-line in the file; `chore-codescanning-triage`, [OPUS-4.8]); these are
+  suppressed at scan time so they no longer report; other unfixed findings still reach code-scanning. NO
   fixable HIGH/CRITICAL is silenced — the honesty rule still holds.
   All third-party actions SHA-pinned. *(Trivy/Hadolint were not run end-to-end locally — no docker
   daemon in the authoring env — but hadolint ran clean against the real Dockerfile with the config,

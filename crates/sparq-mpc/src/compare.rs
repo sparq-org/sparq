@@ -505,7 +505,8 @@ fn deal_random_solved_bits(dealer: &mut ShamirDealer) -> (Vec<Share>, Vec<Vec<Sh
 /// — legitimate ONLY because one process plays all parties, but a REAL deployment
 /// has no party allowed to know the mask `r` (it would then learn `value = c − r`
 /// from the opened `c = value + r`). The square-protocol generates `[b]` from a
-/// jointly-random `[a]` and opens ONLY `c = a²`, which is independent of the bit:
+/// jointly-random `[a]` and opens ONLY `c = a²` ([`shamir::open_product`], which
+/// hides the product polynomial), which is independent of the bit:
 /// `a` and `−a` give the same `c`, so the "sign" of `a` — and hence `b` — stays
 /// information-theoretically hidden by the open. No party ever sees `b`.
 ///
@@ -518,9 +519,9 @@ fn deal_random_solved_bits(dealer: &mut ShamirDealer) -> (Vec<Share>, Vec<Vec<Sh
 ///    (a fresh degree-`t` random sharing nobody can open) — the routine opens
 ///    NOTHING about `a`, so the simulation and the deployed generator are
 ///    interchangeable here. `a` is never reconstructed.
-/// 2. `[a²]` via one secure multiplication ([`shamir::mul_shares_raw`]) opened at
-///    degree `2t` ([`shamir::reconstruct_degree`]) to the PUBLIC `c = a²`. This is
-///    the ONLY opening; `c` is a uniform random quadratic residue and reveals
+/// 2. `[a²]` via one secure multiplication, opened at degree `2t` with a random
+///    sharing of zero added ([`shamir::open_product`]) to the PUBLIC `c = a²`. This
+///    is the ONLY opening; `c` is a uniform random quadratic residue and reveals
 ///    nothing about the sign of `a`.
 /// 3. `c == 0` (probability `1/p`, ~`2^{-61}`) ⇒ retry with fresh `[a]`.
 /// 4. Public square root `d = c^((p+1)/4)` ([`Fp::sqrt_residue`]); `d² = c` is
@@ -549,8 +550,7 @@ fn square_protocol_random_bit(
         let a = checked_shared_nonzero_mask(source, n)?;
         // 2. Open ONLY c = a² (degree-2t product). This is the single disclosure,
         //    and it is independent of the sign bit of a.
-        let a_sq_2t = shamir::mul_shares_raw(&a, &a)?;
-        let c = shamir::reconstruct_degree(&a_sq_2t, 2 * t)?;
+        let c = shamir::open_product(source, &a, &a)?;
         // 3. c == 0 (a was 0; probability 1/p) ⇒ discard and retry with fresh [a].
         if c == Fp::zero() {
             continue;
@@ -1077,9 +1077,9 @@ fn verify_value_in_range_rabbit(
 ///
 /// Soundness of the disclosure: if `v == 0` then `m == 0` regardless of `r`. If
 /// `v != 0` then `v·r` is a **uniform nonzero** field element (a nonzero times a
-/// uniform nonzero is uniform nonzero), so opening `m` reveals ONLY the single bit
-/// "was `v` zero?" — it leaks nothing about `v`'s magnitude or any other value that
-/// went into `v`. The nonzero mask is essential: a zero mask would open `m = 0`
+/// uniform nonzero is uniform nonzero), so opening `m` with
+/// [`shamir::open_product`] reveals ONLY the single bit "was `v` zero?" — it leaks
+/// nothing about `v`'s magnitude or any other value that went into `v`. The nonzero mask is essential: a zero mask would open `m = 0`
 /// even for `v != 0` (a false "in-range"). Honest-majority, semi-honest.
 fn secret_is_zero(source: &mut dyn DistributedRandomness, v: &[Share]) -> Result<bool, MpcError> {
     // Read the source's (n, t) once and guard it before any arithmetic uses `t`.
@@ -1090,11 +1090,10 @@ fn secret_is_zero(source: &mut dyn DistributedRandomness, v: &[Share]) -> Result
     // load-bearing and is the seam method's structural contract: m = v·0 = 0
     // would falsely report v == 0.
     let mask = checked_shared_nonzero_mask(source, n)?;
-    let m_shares = shamir::mul_shares_raw(v, &mask)?;
-    // Open the degree-2t product through the SAME robust path as every other open
-    // (mirrors `HiddenValueJoin::secure_equal`); m == 0 ⇔ v == 0. `v` itself is
-    // never reconstructed.
-    let m = shamir::reconstruct_degree(&m_shares, 2 * t)?;
+    // Open the degree-2t product, hidden by a random sharing of zero, through the
+    // SAME robust path as every other open (mirrors `HiddenValueJoin::secure_equal`);
+    // m == 0 ⇔ v == 0. `v` itself is never reconstructed.
+    let m = shamir::open_product(source, v, &mask)?;
     Ok(m == Fp::zero())
 }
 
@@ -1426,7 +1425,22 @@ pub fn open_verdict(backend: &ShamirBackend, verdict: &[Share]) -> Result<bool, 
 ///
 /// `sum_shares` is the degree-`t` sharing of the cumulative aggregate (e.g. from
 /// [`crate::backend::MpcBackend::run_secure`]); `public_threshold` is the public
-/// bar (e.g. £100k). Only the 1-bit verdict ever leaves the computation.
+/// bar (e.g. £100k).
+///
+/// ## What a caller learns: the verdict, and whether the sum was in range
+///
+/// The sum is never opened, but a run has two observable outcomes, not one. Besides the
+/// verdict bit `1{sum > threshold}`, the range proof below either passes or aborts, and
+/// that reveals `1{sum < 2^60}`. For an honest run on an in-range sum the second bit is
+/// always `1` and tells nobody anything. It matters in two cases:
+///
+/// - a later stage composed with this one must model both outputs, not a one-bit
+///   functionality;
+/// - an adversary who can push the sum past the bound learns something from whether the run
+///   aborts (selective failure).
+///
+/// The formal version is `F_thresh` in `research/mpc-simulator-sketch.md` §3.5, and the
+/// open obligation is O6 in §5 there.
 ///
 /// ## sq-g7t5/sq-bgsn — the sum is bit-decomposed IN-MPC, never reconstructed
 ///
@@ -1555,8 +1569,9 @@ mod tests {
     //! sq-rrz4 + sq-g7t5 acceptance suite. The load-bearing ones are:
     //! - `differential_*`: across many (a,b)/(sum,threshold) pairs incl. edges,
     //!   the reconstructed verdict equals the plaintext `a > b` / `sum > threshold`.
-    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: only the
-    //!   1-bit verdict ever LEAVES the computation. sq-g7t5: the
+    //! - `disclosure_minimisation_*` / `disclose_threshold_in_mpc_*`: a run
+    //!   that completes outputs the 1-bit verdict and nothing else about the sum (an
+    //!   out-of-range sum aborts, which is a second observable). sq-g7t5: the
     //!   `disclose_threshold_verdict` path now bit-decomposes the EXISTING sum
     //!   sharing IN-MPC (`secure_bit_decompose`) and NEVER calls
     //!   `reconstruct(sum_shares)` — the local-reconstruct shortcut is GONE. The
@@ -3169,15 +3184,15 @@ mod randomness_seam_tests {
 
     /// The two helpers whose draw SHAPE changed the most: `share_bits` (now
     /// `vss_own_input` per bit), `secret_is_zero` and `square_protocol_random_bit`
-    /// (now one `shared_nonzero_mask` instead of `draw_nonzero_fp` + `share`).
-    /// Same pinning discipline as above.
+    /// (now one `shared_nonzero_mask` instead of `draw_nonzero_fp` + `share`, and one
+    /// `shared_zero_2t` before the product is opened).
     #[test]
-    fn seeded_helpers_draw_exactly_what_the_dealer_drew_before_the_seam() {
+    fn seeded_helper_draws_are_pinned() {
         let backend = ShamirBackend::new_seeded(5, 0x5EED4).unwrap();
         let mut dealer = backend.dealer();
         let v = dealer.share(Fp::zero());
         assert!(secret_is_zero(&mut dealer, &v).unwrap());
-        assert_eq!(dealer.draw_fp().value(), 841836279402472391);
+        assert_eq!(dealer.draw_fp().value(), 1138671306988692780);
 
         let mut dealer = ShamirBackend::new_seeded(5, 0x5EED5).unwrap().dealer();
         let bit = square_protocol_random_bit(&mut dealer).unwrap();
@@ -3191,7 +3206,7 @@ mod randomness_seam_tests {
                 1228039392316299667
             ]
         );
-        assert_eq!(dealer.draw_fp().value(), 314803855971477989);
+        assert_eq!(dealer.draw_fp().value(), 1318401701389628359);
 
         let mut dealer = ShamirBackend::new_seeded(5, 0x5EED8).unwrap().dealer();
         let bits = share_bits(&mut dealer, 5, Fp::new(0xABCD), COMPARE_BITS).unwrap();

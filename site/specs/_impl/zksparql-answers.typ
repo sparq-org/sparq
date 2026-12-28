@@ -6,7 +6,7 @@
 === From Appendix C, Test-vector index (#link("../zksparql-answers/#sec-vectors")[sec-vectors])
 
 Test vectors are files, each keyed to the requirement identifiers that it exercises.
-The SHACL shapes of the main specification
+The SHACL shapes of Answers
 (#link("../zksparql-answers/#sec-shapes")[A.6 Shapes]), with the vocabulary, are normative
 for the structure of the nodes of type `vcq:QueryRequest` and `vcq:QueryAnswerPresentation`,
 and vector files that contain requests or presentations exercise those shapes. An
@@ -113,7 +113,7 @@ which the `prefixes` member of each published vector of such a query gives.
     mismatch and `RESULT_NOT_PROVABLE_ERROR` for a listed exclusion. Build rejects
     duplicate credentials across P-256 and P-384 issuance with
     `CREDENTIAL_NOT_ADMITTED_ERROR`. For #link("../zksparql-disclosure-methods/#tab-limits")[full disclosure]
-    in `disclosed` mode, one credential passes the count check. With zero
+    in `revealed` mode, one credential passes the count check. With zero
     credentials, Build step 3 raises `BOUND_EXCEEDED_ERROR` before
     `decide`], [#link("../zksparql-answers/#req-vcq-alg-5")[VCQ-ALG-5], #link("../zksparql-answers/#req-vcq-alg-6")[VCQ-ALG-6], #link("../zksparql-answers/#req-vcq-ans-6")[VCQ-ANS-6], #link("../zksparql-answers/#req-vcq-dat-5")[VCQ-DAT-5]],
   [Acceptance], [Sequences of Accept calls with clock readings and outcomes, among them a
