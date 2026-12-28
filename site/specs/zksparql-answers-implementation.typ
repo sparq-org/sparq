@@ -410,7 +410,7 @@ Graph names use `term::credential_graph` with the public request digest's exact 
 big-endian halves and the credential index. No private graph scope is accepted by the envelope
 entry. The same request and index repeat the graph name; changing either changes it. Generated
 wiring MUST pass the same credential-index binding to the bounded opener and
-`from_authenticated_bounded`, which also takes the public request digest.
+`convert_authenticated`, which also takes the public request digest.
 `credential_dataset(credential, issuer, view)` consumes that direct converted view and the
 verified issuer result; it accepts no second index or private graph scope. The converted view
 MUST NOT be supplied as independent witness data. Value and metadata reads keep their own

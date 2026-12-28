@@ -181,7 +181,7 @@ pub fn term_identity(term: &Term) -> Result<Fr, Error> {
 
 /// The framed digest a digest opening supplies for a subject, predicate or
 /// named graph: `hash_bytes(TERM_DOMAIN, framed_bytes)`. The default graph uses
-/// zero. Literals keep their bytes in the opening and are refused here.
+/// zero. Literals also carry a key and metadata and are refused here.
 pub fn resource_digest(term: &Term) -> Result<Fr, Error> {
     if matches!(term, Term::Literal(_)) {
         return Err(Error("literals are opened by bytes"));

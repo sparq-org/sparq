@@ -202,38 +202,22 @@ fn nested_exists_corpus_results_and_hidden_matches_are_bound() {
 }
 #[test]
 fn closed_string_reads_follow_the_shared_equality_contract() {
-    for (body, value, identities, lexical_len) in [
+    for (body, value) in [
         (
             "FILTER(?x = \"other\")",
             "\"a plain string longer than the scalar key bucket\"",
-            true,
-            0,
         ),
         (
             "FILTER(?x IN (\"other\", \"missing\"))",
             "\"a plain string longer than the scalar key bucket\"",
-            true,
-            0,
         ),
-        ("BIND(?x = \"other\" AS ?ok)", "\"short\"", true, 0),
-        (
-            "OPTIONAL {?s <urn:q> ?y FILTER(?x = ?y)}",
-            "\"short\"",
-            true,
-            0,
-        ),
-        ("FILTER(?x < \"z\")", "\"short\"", false, 5),
-        (
-            "FILTER(?x = \"other\" && ?x < \"z\")",
-            "\"short\"",
-            false,
-            5,
-        ),
+        ("BIND(?x = \"other\" AS ?ok)", "\"short\""),
+        ("OPTIONAL {?s <urn:q> ?y FILTER(?x = ?y)}", "\"short\""),
+        ("FILTER(?x < \"z\")", "\"short\""),
+        ("FILTER(?x = \"other\" && ?x < \"z\")", "\"short\""),
         (
             "FILTER(?x = 2)",
             "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-            true,
-            1,
         ),
     ] {
         // Keep the string operand private for the in-circuit BIND control.
@@ -255,16 +239,8 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
         let trace = graphs::evaluate(&plan, &credentials).unwrap();
         let package = codegen::generate_suite_fixture(&plan).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
-        // Identity-mode sites never compile the string value branch, so they are profiled.
-        let checkers: &[&str] = if identities {
-            &["check_identity_profiled"]
-        } else {
-            &["check_with_parameters", "check_profiled"]
-        };
         assert!(
-            checkers
-                .iter()
-                .any(|c| source.contains(&format!("core::ops_core_reads::{c}("))),
+            source.contains("core::ops_core_reads::check_profiled("),
             "{body}"
         );
         let witness = witness_closed::prover_toml(
@@ -286,18 +262,12 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             .flat_map(|line| line.split("lexical_len=").skip(1))
             .map(|value| value.split([',', '}']).next().unwrap().parse().unwrap())
             .collect();
+        let lexical_len = value.split('"').nth(1).unwrap().len();
         assert!(lengths.contains(&lexical_len), "{body}: {reads:?}");
-        if lexical_len == 0 {
-            assert!(
-                reads.iter().all(|line| !line.contains("bound=true")),
-                "{body}"
-            );
-        } else {
-            assert!(
-                reads.iter().any(|line| line.contains("bound=true")),
-                "{body}"
-            );
-        }
+        assert!(
+            reads.iter().any(|line| line.contains("bound=true")),
+            "{body}"
+        );
     }
 }
 #[test]

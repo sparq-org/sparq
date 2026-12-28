@@ -127,11 +127,16 @@ fn suite_program_checks_authentication_membership_keys_and_credential_limits() {
     assert!(driver
         .execute(&render(&changed), "altered_resource_digest")
         .is_err());
-    let mut changed = parsed.clone();
-    changed["credential_0"][0]["object"]["lexical"][0] = json!(1);
-    assert!(driver
-        .execute(&render(&changed), "altered_lexical")
-        .is_err());
+    for field in ["framed", "key"] {
+        let mut changed = parsed.clone();
+        change_field(&mut changed["credential_0"][0]["object"][field]);
+        assert!(
+            driver
+                .execute(&render(&changed), "altered_object_digest")
+                .is_err(),
+            "altered object {field} accepted"
+        );
+    }
     let mut changed = parsed.clone();
     let padding = data[0].credential.count as usize;
     change_field(&mut changed["credential_0"][padding]["subject"]["framed"]);
@@ -347,10 +352,30 @@ fn long_object_profile_executes_a_suite_multikey_opening() {
         authenticated::issuer_root(),
     )
     .unwrap();
-    check_signed_object_opening(&plan, &input, 0);
+    check_signed_object(
+        &plan,
+        &input,
+        &oxrdf::Literal::new_simple_literal("other").into(),
+    );
 }
 
-fn check_signed_object_opening(plan: &sparq_zk_query::plan::Plan, input: &str, byte: usize) {
+/// The object of a credential quad as its signed leaf and its readers see it.
+fn object_digest(term: &oxrdf::Term) -> Value {
+    use sparq_merkle_suite::poseidon as suite;
+    use sparq_zk::field::field_to_hex;
+    let cell = suite::term_cell(term, 0).unwrap();
+    json!({
+        "kind": cell.kind,
+        "framed": field_to_hex(&suite::hash_bytes(suite::TERM_DOMAIN, &cell.bytes)),
+        "key": field_to_hex(&cell.key),
+        "key_class": cell.key_class,
+        "datatype": field_to_hex(&cell.dt),
+        "language": field_to_hex(&cell.lang),
+    })
+}
+
+/// The program refuses another object under the original signature.
+fn check_signed_object(plan: &sparq_zk_query::plan::Plan, input: &str, other: &oxrdf::Term) {
     let package = sparq_zk_query::codegen::generate_suite_fixture(plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -362,13 +387,12 @@ fn check_signed_object_opening(plan: &sparq_zk_query::plan::Plan, input: &str, b
         .unwrap();
     driver.execute(input, "signed_object_honest").unwrap();
     let mut altered = parse(input);
-    let target = &mut altered["credential_0"][0]["object"]["lexical"][byte];
-    *target = json!(target.as_u64().unwrap() ^ 1);
+    altered["credential_0"][0]["object"] = object_digest(other);
     assert!(
         driver
             .execute(&render(&altered), "signed_object_changed")
             .is_err(),
-        "altered signed object byte {byte} accepted"
+        "altered signed object accepted"
     );
 }
 
@@ -421,7 +445,12 @@ fn wide_profile_checks_the_last_signed_iri_byte() {
         return;
     };
     let (plan, input) = wide_iri_witness();
-    check_signed_object_opening(&plan, &input, 255);
+    let other = format!("urn:{}s", "r".repeat(251));
+    check_signed_object(
+        &plan,
+        &input,
+        &oxrdf::NamedNode::new_unchecked(other).into(),
+    );
     support::complete(gate);
 }
 
@@ -516,6 +545,74 @@ fn check_numeric_metadata(query: &str, read_prefix: &str) {
             "challenge reduction not bound to its preimage",
         );
     }
+    // The signed leaf does not bind the metadata of a literal by itself. Claim
+    // another value in the credential and in every table that carries the cell.
+    let integer = object_digest(&oxrdf::Literal::from(1).into());
+    for (i, field, column) in [
+        (0, "language", "lang"),
+        (1, "datatype", "dt"),
+        (3, "key_class", "key_class"),
+    ] {
+        let mut forged = parse(&witnesses[i]);
+        let object = &mut forged["credential_0"][0]["object"];
+        let honest = object[field].clone();
+        assert_ne!(honest, integer[field]);
+        object[field] = integer[field].clone();
+        let mut cells = 0;
+        for (_, table) in forged.iter_mut().filter(|(name, _)| {
+            name.strip_prefix('t')
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+        }) {
+            for cell in table["rows"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .flat_map(|row| row.as_array_mut().unwrap())
+                .filter(|cell| cell["kind"] == json!(3) && cell[column] == honest)
+            {
+                cell[column] = integer[field].clone();
+                cells += 1;
+            }
+        }
+        assert!(cells > 0, "no table carries the claimed {field}");
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&forged),
+            "claimed_object_metadata",
+            "read opening differs from input cell",
+        );
+    }
+}
+
+/// Overwrite a read opening, keeping the widths of its arrays.
+fn write_opening(opening: &mut Value, source: Option<(&oxrdf::Term, &Vec<u8>)>) {
+    let (value, datatype, language, key) = match source {
+        Some((oxrdf::Term::Literal(l), key)) => (
+            l.value(),
+            l.datatype().as_str(),
+            l.language().unwrap_or(""),
+            key.as_slice(),
+        ),
+        Some(_) => panic!("only literals are read"),
+        None => ("", "", "", &[][..]),
+    };
+    opening["bound"] = json!(source.is_some());
+    opening["kind"] = json!(if source.is_some() { 3 } else { 0 });
+    for (field, bytes) in [
+        ("lexical", value.as_bytes()),
+        ("datatype", datatype.as_bytes()),
+        ("language", language.as_bytes()),
+        ("key", key),
+    ] {
+        let target = opening[field].as_array_mut().unwrap();
+        assert!(bytes.len() <= target.len());
+        for (i, byte) in target.iter_mut().enumerate() {
+            *byte = json!(bytes.get(i).copied().unwrap_or(0));
+        }
+        if field != "key" {
+            opening[format!("{field}_len")] = json!(bytes.len());
+        }
+    }
 }
 
 fn incorrect_key_signed_witness(
@@ -553,19 +650,28 @@ fn signed_key_witness(
         let quad = quad.unwrap();
         let mut cells = suite::quad_cells(&quad, 1).unwrap();
         let mut raw = changed["credential_0"][i].clone();
+        let mut key = suite::field_bytes(cells[2].key)[1..].to_vec();
         if matches!(&quad.object,oxrdf::Term::Literal(l) if l.value()==target) {
-            let key = sparq_merkle_suite::comparison_key(&replacement);
+            key = sparq_merkle_suite::comparison_key(&replacement).to_vec();
             let key_hex = key.iter().map(|b| format!("{b:02x}")).collect::<String>();
             cells[2].key = field_from_hex_str_strict(&key_hex).unwrap();
+            cells[2].key_class = key[0];
             cells[2].enc = poseidon2::hash(&[
                 sparq_merkle_suite::Fr::from(3u64),
                 suite::hash_bytes(suite::TERM_DOMAIN, &cells[2].bytes),
                 cells[2].key,
             ]);
-            raw["object"]["key"] = json!(key.as_slice());
+            raw["object"]["key"] = json!(field_to_hex(&cells[2].key));
+            raw["object"]["key_class"] = json!(key[0]);
         }
         let hash = suite::hash_quad(cells.clone().map(|c| c.enc));
-        rows.push((suite::field_bytes(hash), hash, cells, raw));
+        rows.push((
+            suite::field_bytes(hash),
+            hash,
+            cells,
+            raw,
+            (quad.object, key),
+        ));
     }
     rows.sort_by_key(|r| r.0);
     let hash_root = suite::root(
@@ -591,7 +697,7 @@ fn signed_key_witness(
     changed["credential_proof_0"]["r"] = json!({"x":field_to_hex(&w.r_x),"y":field_to_hex(&w.r_y)});
     let mut operator_rows = vec![];
     let mut read_sources = vec![];
-    for (i, (_, _, cells, raw)) in rows.into_iter().enumerate() {
+    for (i, (_, _, cells, raw, literal)) in rows.into_iter().enumerate() {
         changed["credential_0"][i] = raw.clone();
         let convert = |c: suite::TermCell| sparq_zk_query::interp::Cell {
             bound: c.bound,
@@ -605,9 +711,7 @@ fn signed_key_witness(
             opening: Default::default(),
         };
         let object = convert(cells[2].clone());
-        let mut opening = raw["object"].clone();
-        opening["bound"] = json!(true);
-        read_sources.push((object, opening));
+        read_sources.push((object, literal));
         operator_rows.push([
             convert(cells[0].clone()),
             convert(cells[1].clone()),
@@ -631,41 +735,15 @@ fn signed_key_witness(
             for (r, row) in trace.tables[input as usize].rows.iter().enumerate() {
                 let value = *row.iter().find(|c| c.bound && c.kind == 3).unwrap();
                 use sparq_zk_query::interp::EncodeTerm;
-                let public = (sparq_zk_query::codegen::generate_suite_fixture(plan)
-                    .unwrap()
-                    .files
-                    .values()
-                    .any(|source| source.contains("ops_core_reads::check_identity_"))
-                    && value.dt
-                        == SuiteEncoder
-                            .encode(&oxrdf::Literal::new_simple_literal("").into())
-                            .unwrap()
-                            .dt)
-                    || plan.parameters().iter().any(|p| {
-                        if let sparq_zk_query::plan::Parameter::Term(t) = p {
-                            SuiteEncoder.encode(t).unwrap() == value
-                        } else {
-                            false
-                        }
-                    });
-                let mut opening = read_sources
-                    .iter()
-                    .find(|(c, _)| *c == value)
-                    .unwrap()
-                    .1
-                    .clone();
-                if public {
-                    opening["bound"] = json!(false);
-                    for key in ["kind", "lexical_len", "datatype_len", "language_len"] {
-                        opening[key] = json!(0);
+                let public = plan.parameters().iter().any(|p| {
+                    if let sparq_zk_query::plan::Parameter::Term(t) = p {
+                        SuiteEncoder.encode(t).unwrap() == value
+                    } else {
+                        false
                     }
-                    for key in ["lexical", "datatype", "language", "key"] {
-                        for byte in opening[key].as_array_mut().unwrap() {
-                            *byte = json!(0);
-                        }
-                    }
-                }
-                reads[r][0] = opening;
+                });
+                let (_, (term, key)) = read_sources.iter().find(|(c, _)| *c == value).unwrap();
+                write_opening(&mut reads[r][0], (!public).then_some((term, key)));
             }
         }
     }

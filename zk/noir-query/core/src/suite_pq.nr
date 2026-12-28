@@ -24,7 +24,7 @@ use compose::hbs::{HbsPublicKey, SuiteSignature, suite_verify};
 use compose::holder::holder_preimage_pok;
 use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_predicate, contains, required_property, set_merkle_root, trust_leaf};
 use crate::ops_core_envelope::{CredentialEvidence, select_policy, status_evidence};
-use crate::ops_core_profile::{BoundedQuadOpening, QuadOpening, ResourceOpening};
+use crate::ops_core_profile::{QuadOpening, ResourceOpening};
 use crate::suite_entry::BoundedTermOpening;
 use crate::suite_metadata::OpenedCredential;
 use crate::term::{TermCell, same_term};
@@ -113,8 +113,8 @@ fn same_key(cell: TermCell, expected: TermCell) -> bool {
 }
 
 /// Complete opening plus the in-circuit hash-based signature check.
-pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32, let D: u32, let G: u32>(
-    credentials: [BoundedQuadOpening<R, L, D, G>; N], proof: HbsCredentialProof<N>,
+pub fn authenticate<let N: u32, let M: u32>(
+    credentials: [QuadOpening; N], proof: HbsCredentialProof<N>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
     revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
@@ -131,8 +131,8 @@ pub fn authenticate<let N: u32, let R: u32, let L: u32, let M: u32, let D: u32, 
 
 /// Complete opening that releases the signed message, key and method encodings; the
 /// verifier checks the ML-DSA-44 signature on that message outside the proof.
-pub fn authenticate_released<let N: u32, let R: u32, let L: u32, let M: u32, let D: u32, let G: u32>(
-    credentials: [BoundedQuadOpening<R, L, D, G>; N], proof: MlDsaCredentialProof<N>,
+pub fn authenticate_released<let N: u32, let M: u32>(
+    credentials: [QuadOpening; N], proof: MlDsaCredentialProof<N>,
     count: u32, quad_bound: u32, credential_index: u32, mode: u8,
     revealed: crate::ops_core_suite::RevealedWords,
 ) -> OpenedCredential<N> {
@@ -188,7 +188,7 @@ pub fn check_selected_holders<let H: u32, let C: u32>(used: [bool; C], evidence:
     }
 }
 
-fn check_inactive_quads<let N: u32, let R: u32, let L: u32, let D: u32, let G: u32>(credentials: [BoundedQuadOpening<R, L, D, G>; N],
+fn check_inactive_quads<let N: u32>(credentials: [QuadOpening; N],
     created: BoundedTermOpening<32, 41, 1>, method: ResourceOpening<128>, count: u32, credential_index: u32) {
     assert(count == 0, "credential padding count");
     assert(credential_index < 0xffffffff, "credential scope capacity");
@@ -199,8 +199,8 @@ fn check_inactive_quads<let N: u32, let R: u32, let L: u32, let D: u32, let G: u
 }
 
 /// Envelope consumers after a member-specific opening; as in `ops_core_envelope`.
-fn consume<let N: u32, let R: u32, let L: u32, let C: u32, let H: u32, let S: u32, let V: u32, let F: u32, let D: u32, let G: u32>(
-    c: OpenedCredential<N>, raw: [BoundedQuadOpening<R, L, D, G>; N], credential_index: u32, digest: [u8; 32],
+fn consume<let N: u32, let C: u32, let H: u32, let S: u32, let V: u32, let F: u32>(
+    c: OpenedCredential<N>, credential_index: u32, digest: [u8; 32],
     policy: PublicPolicy, key_cell: TermCell, key_word: Field, membership: Membership<4>,
     evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
 ) -> (crate::ops_core_suite::OpenedCredential<N>, TermCell, [bool; C]) {
@@ -221,13 +221,13 @@ fn consume<let N: u32, let R: u32, let L: u32, let C: u32, let H: u32, let S: u3
             until: BoundedVec::from_parts_unchecked(evidence.validity.until, evidence.validity.until_len) });
     }
     if F == 1 { crate::envelope::check_freshness(c, policy.freshness_required, policy.earliest_created); }
-    (crate::ops_core_suite::from_authenticated_profile::<N, R, L, 0, D, G>(c, raw, credential_index, digest), issuer, used)
+    (crate::ops_core_suite::convert_authenticated(c, credential_index, digest), issuer, used)
 }
 
 /// In-circuit member: the counterpart of `ops_core_envelope::open_slot_selected`.
-pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C: u32,
-    let H: u32, let S: u32, let V: u32, let F: u32, let D: u32, let G: u32>(
-    raw: [BoundedQuadOpening<R, L, D, G>; N], proof: HbsCredentialProof<N>,
+pub fn open_slot_selected<let N: u32, let M: u32, let C: u32,
+    let H: u32, let S: u32, let V: u32, let F: u32>(
+    raw: [QuadOpening; N], proof: HbsCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
     digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
@@ -236,9 +236,9 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate::<N, R, L, M, D, G>(raw, proof, count, quad_bound, credential_index, mode,
+        let c = authenticate::<N, M>(raw, proof, count, quad_bound, credential_index, mode,
             revealed);
-        result = consume::<N, R, L, C, H, S, V, F, D, G>(c, raw, credential_index, digest, policy,
+        result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
             issuer_key_cell(proof.pk), key_word(proof.pk),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
     } else {
@@ -254,9 +254,9 @@ pub fn open_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C:
 }
 
 /// Out-of-circuit member: the same envelope with released message, key, method and issuer words.
-pub fn open_released_slot_selected<let N: u32, let R: u32, let L: u32, let M: u32, let C: u32,
-    let H: u32, let S: u32, let V: u32, let F: u32, let D: u32, let G: u32>(
-    raw: [BoundedQuadOpening<R, L, D, G>; N], proof: MlDsaCredentialProof<N>,
+pub fn open_released_slot_selected<let N: u32, let M: u32, let C: u32,
+    let H: u32, let S: u32, let V: u32, let F: u32>(
+    raw: [QuadOpening; N], proof: MlDsaCredentialProof<N>,
     count: u32, active: bool, quad_bound: u32, credential_index: u32,
     digest: [u8; 32], mode: u8, revealed: crate::ops_core_suite::RevealedWords,
     policy: PublicPolicy, evidence: CredentialEvidence<N>, holders: [HashHolderEvidence; C],
@@ -265,9 +265,9 @@ pub fn open_released_slot_selected<let N: u32, let R: u32, let L: u32, let M: u3
     crate::ops_core_suite::check_limits::<N>(count, quad_bound);
     let mut result = (crate::ops_core_suite::empty_view::<N>(), crate::term::padding(), [false; C]);
     if active {
-        let c = authenticate_released::<N, R, L, M, D, G>(raw, proof, count, quad_bound, credential_index, mode,
+        let c = authenticate_released::<N, M>(raw, proof, count, quad_bound, credential_index, mode,
             revealed);
-        result = consume::<N, R, L, C, H, S, V, F, D, G>(c, raw, credential_index, digest, policy,
+        result = consume::<N, C, H, S, V, F>(c, credential_index, digest, policy,
             mldsa_key_cell(proof.key), mldsa_key_word(proof.key),
             Membership { index: proof.issuer_index, siblings: proof.issuer_siblings }, evidence, holders);
         crate::ops_core_suite::check_revealed_issuer(mode, active, result.1.enc(), revealed[3]);
@@ -290,13 +290,13 @@ fn multikeys_have_the_member_lengths() {
 }
 #[test(should_fail_with = "hash-based suite signature mode")]
 fn revealed_mode_is_refused() {
-    let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate::<1, 4, 32, 128, 41, 1>(raw, std::mem::zeroed(), 1, 1, 0, 0, [0; 4]);
+    let raw: [QuadOpening; 1] = std::mem::zeroed();
+    let _c = authenticate::<1, 128>(raw, std::mem::zeroed(), 1, 1, 0, 0, [0; 4]);
 }
 #[test(should_fail_with = "ML-DSA suite signature mode")]
 fn hidden_mode_is_refused_for_the_released_member() {
-    let raw: [QuadOpening<4, 32>; 1] = std::mem::zeroed();
-    let _c = authenticate_released::<1, 4, 32, 128, 41, 1>(raw, std::mem::zeroed(), 1, 1, 0, 1, [0; 4]);
+    let raw: [QuadOpening; 1] = std::mem::zeroed();
+    let _c = authenticate_released::<1, 128>(raw, std::mem::zeroed(), 1, 1, 0, 1, [0; 4]);
 }
 #[test]
 fn member_key_cells_differ() {

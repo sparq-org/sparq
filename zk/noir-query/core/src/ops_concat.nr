@@ -105,31 +105,35 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
 }
 
 // Return a checked opening for each argument once. The column sentinel is
-// the ABI width and denotes an absent variable. Non-strings yield an
-// expression error, so neither their key nor their spelling is consumed.
+// the ABI width and denotes an absent variable. The opening of a literal
+// establishes its datatype. A term that is not a plain string yields an
+// expression error, which an unbound result denotes.
 pub fn string_column<let A: u32, let V: u32, let L: u32, let D: u32, let T: u32>(
     input: Table<A,V>, column: u32, reads: [BoundedTermOpening<L,D,T>; A],
 ) -> [BoundedTermOpening<L,D,T>; A] {
     assert(column <= V, "string filter column");
+    let mut strings = reads;
     for i in 0..A {
         let cell = if column < V { input.rows[i][column] } else { crate::table::unbound() };
-        check_string(cell, reads[i]);
+        strings[i] = checked_string(cell, reads[i]);
     }
-    reads
+    strings
 }
 
-fn check_string<let L: u32, let D: u32, let T: u32>(
+fn checked_string<let L: u32, let D: u32, let T: u32>(
     cell: TermCell, raw: BoundedTermOpening<L,D,T>,
-) {
-    let valid = cell.bound & (cell.kind == 3) & (cell.dt == crate::suite_constants::DT_STRING);
-    crate::ops_lexical::check_read(if valid { cell } else { crate::table::unbound() }, raw);
+) -> BoundedTermOpening<L,D,T> {
+    let literal = cell.bound & (cell.kind == 3);
+    crate::ops_lexical::check_read(if literal { cell } else { crate::table::unbound() }, raw);
+    let mut string = raw;
+    string.bound = literal & (cell.dt == crate::suite_constants::DT_STRING);
+    string
 }
 
 pub fn string_parameter<let L: u32, let D: u32, let T: u32>(
     parameter: TermCell, raw: BoundedTermOpening<L,D,T>,
 ) -> BoundedTermOpening<L,D,T> {
-    check_string(parameter, raw);
-    raw
+    checked_string(parameter, raw)
 }
 
 // Both openings were checked against their source cells. Preserve the
@@ -150,8 +154,8 @@ pub fn compare_openings<let A: u32, let L: u32, let D: u32, let T: u32>(
 
 #[test]
 fn order_concat_profile_wide_language() {
-    let mut credentials: [crate::ops_core_profile::BoundedQuadOpening<256,256,256,128>; 1] = std::mem::zeroed();
-    let mut object = credentials[0].object;
+    let mut object: BoundedTermOpening<256,256,128> = std::mem::zeroed();
+    object.bound = true;
     object.kind = 3;
     let dt = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".as_bytes();
     for i in 0..53 { object.datatype[i] = dt[i]; }
@@ -170,11 +174,27 @@ fn order_concat_profile_wide_language() {
         expected[129+i] = object.lexical[i];
     }
     expected[128] = 44;
-    credentials[0].object = object;
-    let raw = crate::ops_core_profile::normalize(credentials, 1)[0].object;
+    let raw = object;
     let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
     let result = string_cell(BoundedVec::from_parts_unchecked(expected, 257));
     let unit = Table { len: 1, rows: [[crate::table::unbound()]] };
     concat(Table { len: 2, rows: [[cell]; 2] }, unit, [], 0, false, [44], false, [0,1],
         [raw; 2], Table { len: 1, rows: [[result]] });
+}
+
+fn filtered(datatype: Field) -> bool {
+    let raw = crate::ops_core_reads::integer(1);
+    let mut cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    if datatype != 0 { cell.dt = datatype; }
+    string_column(Table { len: 1, rows: [[cell]] }, 0, [raw])[0].bound
+}
+#[test]
+fn a_string_filter_opens_a_number_as_an_error() { assert(!filtered(0)); }
+#[test(should_fail_with="lexical opening differs from input cell")]
+fn a_string_filter_refuses_a_claimed_string() { let _strings = filtered(crate::suite_constants::DT_STRING); }
+#[test(should_fail_with="lexical opening differs from input cell")]
+fn a_string_filter_refuses_an_omitted_literal() {
+    let raw = crate::ops_core_reads::integer(1);
+    let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    let _strings = string_column(Table { len: 1, rows: [[cell]] }, 0, [crate::ops_core_profile::empty::<65>()]);
 }

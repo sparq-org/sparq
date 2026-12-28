@@ -188,7 +188,7 @@ fn prover_toml_with_scan_dataset(
         if let Some(site) = &widths[i].text {
             use crate::plan_reads::TextOperand;
             let read =
-                |cell: Cell| lexical_read(cell.string_operand(), widths[i].widths, &trace.lexical);
+                |cell: Cell| lexical_read(cell.literal_operand(), widths[i].widths, &trace.lexical);
             let n = plan.nodes()[site.input as usize].output.capacity as usize;
             let members = &trace.tables[site.input as usize].rows;
             for (k, operand) in site.operands.iter().enumerate() {
@@ -634,7 +634,6 @@ fn prover_toml_authenticated_mode(
     plan.check_credential_counts(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let capacities = plan.credential_quad_capacities();
-    let opening = plan.opening_profile().limits();
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in capacities.iter().enumerate() {
@@ -643,7 +642,7 @@ fn prover_toml_authenticated_mode(
             .map(crate::credential::Credential::quads)
             .transpose()?
             .unwrap_or_default();
-        raw.push(quad_openings(quads, capacity, opening)?);
+        raw.push(quad_openings(quads, capacity)?);
         if let Some(credential) = credential {
             if !canonical_envelope && credential.issuer_root()? != issuer_root {
                 return Err(Error::Invalid("issuer membership root".into()));
@@ -866,9 +865,6 @@ fn render_slots(
             public_literals.push(SuiteEncoder.encode(term)?);
         }
     }
-    let string_datatype = SuiteEncoder
-        .encode(&oxrdf::Literal::new_simple_literal("").into())?
-        .dt;
     for (i, node) in plan.nodes().iter().enumerate() {
         if widths[i].text.is_some() {
             continue;
@@ -885,25 +881,19 @@ fn render_slots(
                 let mut row = Vec::new();
                 for &column in &columns {
                     let cell = trace.tables[input].rows.get(r).map(|row| row[column]);
-                    let term = if let Some(cell) = cell.filter(|c| {
-                        needs_opening(
-                            *c,
-                            &public_literals,
-                            crate::codegen::identity_string_reads(expr),
-                            string_datatype,
-                        )
-                    }) {
-                        Some(
-                            crate::witness_closed::recover(cell, &literals, trace).map_err(
-                                |e| match e {
-                                    Error::Capacity(_) => e,
-                                    _ => Error::Invalid("expression read opening".into()),
-                                },
-                            )?,
-                        )
-                    } else {
-                        None
-                    };
+                    let term =
+                        if let Some(cell) = cell.filter(|c| needs_opening(*c, &public_literals)) {
+                            Some(
+                                crate::witness_closed::recover(cell, &literals, trace).map_err(
+                                    |e| match e {
+                                        Error::Capacity(_) => e,
+                                        _ => Error::Invalid("expression read opening".into()),
+                                    },
+                                )?,
+                            )
+                        } else {
+                            None
+                        };
                     row.push(object_opening(term.as_ref(), opening)?);
                 }
                 reads.push(serde_json::Value::Array(row));
@@ -922,20 +912,12 @@ fn render_slots(
     Ok(out)
 }
 
-// The signed object, its padding and any later value read share the request's
-// public dimensions. Proof metadata has its own fixed ABI.
 // Equality with a public cell establishes the key. A literal without a
 // compact key still needs its lexical bytes to be compared.
-pub(crate) fn needs_opening(
-    cell: Cell,
-    parameters: &[Cell],
-    identity_strings: bool,
-    string_datatype: crate::interp::Word,
-) -> bool {
+pub(crate) fn needs_opening(cell: Cell, parameters: &[Cell]) -> bool {
     cell.bound
         && cell.kind == 3
         && (matches!(cell.key_class, 0 | 0x7f) || !parameters.contains(&cell))
-        && !(identity_strings && cell.dt == string_datatype)
 }
 
 pub(crate) fn object_opening(
@@ -950,34 +932,53 @@ pub(crate) fn object_opening(
     )
 }
 
-fn quad_openings(
-    quads: Vec<oxrdf::Quad>,
-    capacity: u32,
-    opening: OpeningLimits,
-) -> Result<serde_json::Value, Error> {
+fn quad_openings(quads: Vec<oxrdf::Quad>, capacity: u32) -> Result<serde_json::Value, Error> {
     use serde_json::{json, Value};
     if quads.len() > capacity as usize {
         return Err(Error::Capacity("credential quad openings".into()));
     }
-    let object = |term: Option<&oxrdf::Term>| -> Result<Value, Error> {
-        let mut raw = object_opening(term, opening)?;
-        raw.as_object_mut().unwrap().remove("bound");
-        Ok(raw)
-    };
     let mut raw = Vec::with_capacity(capacity as usize);
     for q in quads {
         raw.push(json!({
             "subject": resource_digest(Some(&oxrdf::Term::from(q.subject)))?,
             "predicate": resource_digest(Some(&oxrdf::Term::NamedNode(q.predicate)))?,
-            "object": object(Some(&q.object))?,
+            "object": object_digest(Some(&q.object))?,
         }));
     }
     let resource = resource_digest(None)?;
     raw.resize(
         capacity as usize,
-        json!({"subject": resource, "predicate": resource, "object": object(None)?}),
+        json!({"subject": resource, "predicate": resource, "object": object_digest(None)?}),
     );
     Ok(Value::Array(raw))
+}
+
+/// A credential object as the values its signed leaf binds (kind, framed term
+/// digest and comparison key) and the literal metadata its readers open.
+fn object_digest(term: Option<&oxrdf::Term>) -> Result<serde_json::Value, Error> {
+    use sparq_merkle_suite::poseidon as suite;
+    use sparq_zk::field::field_to_hex;
+    let Some(term) = term else {
+        return Ok(
+            serde_json::json!({"kind":0,"framed":"0","key":"0","key_class":0,
+            "datatype":"0","language":"0"}),
+        );
+    };
+    let cell = suite::term_cell(term, 0).map_err(|e| Error::Invalid(e.to_string()))?;
+    let key = match term {
+        oxrdf::Term::Literal(l) => crate::temporal::comparison_key(l),
+        _ => [0; 31],
+    };
+    let mut word = [0; 32];
+    word[1..].copy_from_slice(&key);
+    Ok(serde_json::json!({
+        "kind": cell.kind,
+        "framed": field_to_hex(&suite::hash_bytes(suite::TERM_DOMAIN, &cell.bytes)),
+        "key": crate::statement::hex(word),
+        "key_class": key[0],
+        "datatype": field_to_hex(&cell.dt),
+        "language": field_to_hex(&cell.lang),
+    }))
 }
 
 /// A credential subject or predicate as `{kind, framed}`: the suite's framed term

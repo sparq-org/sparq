@@ -2,9 +2,9 @@
 use envelope_core::envelope::{
     CredentialOpening, Membership, OpenedCredential, Snapshot, StatusEvidence,
 };
-use envelope_core::ops_core_profile::{digest, ObjectOpening, QuadOpening, ResourceOpening};
+use envelope_core::ops_core_profile::{digest, object_digest, QuadOpening, ResourceOpening};
 use envelope_core::ops_core_suite::{
-    authenticate_profile_bounded, BoundedCredentialProof, from_authenticated_bounded,
+    authenticate_profile_bounded, BoundedCredentialProof, convert_authenticated,
 };
 use envelope_core::suite_entry::{BoundedTermOpening, TermOpening};
 use std::collections::bounded_vec::BoundedVec;
@@ -42,27 +42,17 @@ fn bounded<let L: u32>(raw: TermOpening<L>) -> BoundedTermOpening<L, 41, 1> {
         key: raw.key,
     }
 }
-fn quad<let L: u32>(raw: [TermOpening<L>; 4]) -> QuadOpening<L, L> {
-    let object = bounded(raw[2]);
+fn quad<let L: u32>(raw: [TermOpening<L>; 4]) -> QuadOpening {
     assert(raw[3].kind == 0, "credential named graph");
     assert((raw[3].lexical == [0; L]) & (raw[3].lexical_len == 0), "graph padding");
     let _graph = resource(raw[3]);
     QuadOpening {
         subject: digest(resource(raw[0])),
         predicate: digest(resource(raw[1])),
-        object: ObjectOpening {
-            kind: object.kind,
-            lexical: object.lexical,
-            lexical_len: object.lexical_len,
-            datatype: object.datatype,
-            datatype_len: object.datatype_len,
-            language: object.language,
-            language_len: object.language_len,
-            key: object.key,
-        },
+        object: object_digest(bounded(raw[2])),
     }
 }
-fn raw_quads<let N: u32, let L: u32>(proof: CredentialOpening<N, L>) -> [QuadOpening<L, L>; N] {
+fn raw_quads<let N: u32, let L: u32>(proof: CredentialOpening<N, L>) -> [QuadOpening; N] {
     let mut raw = [quad(proof.raw[0]); N];
     for i in 0..N {
         raw[i] = quad(proof.raw[i]);
@@ -92,7 +82,7 @@ pub fn open<let N: u32, let L: u32>(
     proof: CredentialOpening<N, L>,
     credential_index: u32,
 ) -> OpenedCredential<N> {
-    let c = authenticate_profile_bounded::<N, L, L, 128>(
+    let c = authenticate_profile_bounded::<N, 128>(
         raw_quads(proof),
         proof_fields(proof),
         proof.count,
@@ -108,9 +98,8 @@ pub fn open_and_convert<let N: u32, let L: u32>(
     credential_index: u32,
     request_digest: [u8; 32],
 ) -> (OpenedCredential<N>, envelope_core::ops_core_suite::OpenedCredential<N>) {
-    let raw = raw_quads(proof);
-    let c = authenticate_profile_bounded::<N, L, L, 128>(
-        raw,
+    let c = authenticate_profile_bounded::<N, 128>(
+        raw_quads(proof),
         proof_fields(proof),
         proof.count,
         N,
@@ -118,7 +107,7 @@ pub fn open_and_convert<let N: u32, let L: u32>(
     );
     envelope_core::envelope::check_credential(c);
     // Value consumers perform their own checked reads; this conversion makes no global key claim.
-    let view = from_authenticated_bounded::<N, L, L, 0>(c, raw, credential_index, request_digest);
+    let view = convert_authenticated(c, credential_index, request_digest);
     (c, view)
 }
 

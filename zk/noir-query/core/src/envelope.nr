@@ -806,7 +806,7 @@ fn sort_dataset<let M: u32, let O: u32, let G: u32>(
 }
 /// Consume B's conversion made with the opener's generated index binding.
 /// Its graph already binds that index to the public request digest. Callers must
-/// obtain this view from from_authenticated_bounded, never from a witness.
+/// obtain this view from `convert_authenticated`, never from a witness.
 /// No independent index or graph-name computation enters this consumer.
 pub fn credential_dataset<let N: u32, let O: u32, let G: u32>(
     c: OpenedCredential<N>,

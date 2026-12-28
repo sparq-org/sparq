@@ -1,41 +1,23 @@
-//! Lexical key checks over the complete input of a value-consuming operator.
-//! The authenticated term encoding binds each opening directly to its row;
-//! there is no private source index or witness-selected subset of active rows.
+//! Value reads over the complete input of an operator.
+//! A table cell authenticates the identity of its term: kind, encoding and scope.
+//! The datatype, language and key of a literal cell are claims until they are
+//! opened. The checks here and `ops_lexical::check_read` rebuild the cell from its
+//! bytes, on every active row; there is no private source index or
+//! witness-selected subset of active rows. A consumer that inspects no more than
+//! the identity needs no read.
 use crate::table::{Table, equal_cell};
 use crate::suite_entry::BoundedTermOpening;
 
 pub fn check<let R:u32,let V:u32,let K:u32,let L:u32,let D:u32,let G:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K]) {
-    check_with_parameters(input,raw,columns,[crate::table::unbound()]);
+    check_profiled(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],[crate::table::unbound()]);
 }
 
-/// Public parameter cells are re-encoded by the verifier from its stored request.
-/// Exact equality establishes their canonical key without a private lexical input.
-pub fn check_with_parameters<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_mode::<R,V,K,L,P,0,D,G>(input,raw,columns,parameters);
-}
-
-/// Equality and membership of plain strings use authenticated RDF identity.
-/// Typed literals remain value consumers on every active input row.
-pub fn check_identity_equalities<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_mode::<R,V,K,L,P,1,D,G>(input,raw,columns,parameters);
-}
 /// Reads whose columns carry compile-time datatype profiles (`ops_core_suite::READ_*`).
+/// Public parameter cells are re-encoded by the verifier from its stored request.
+/// Exact equality establishes the metadata and key of a cell without a private
+/// lexical input.
 pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,0,D,G>(input,raw,columns,profiles,parameters);
-}
-pub fn check_identity_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,1,D,G>(input,raw,columns,profiles,parameters);
-}
-fn check_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32,let D:u32,let G:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,IDENTITY_STRINGS,D,G>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
-}
-fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32,let D:u32,let G:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
     assert(input.len<=R,"read table capacity");
     for k in 0..K {
@@ -47,22 +29,9 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
             // Matching a parameter with an unavailable key does not
             // supply the spelling that its comparisons read.
             public = public & (cell.key_class != 0x7f) & (cell.key_class != 0);
-            let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
-            if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
-                let keys = profiles[k] & crate::ops_core_suite::READ_ALL;
-                let numeric = (profiles[k] & crate::ops_core_suite::READ_NUMERIC_VALID) != 0;
-                if numeric {
-                    let checked = crate::ops_core_suite::numeric_class_opening(raw[r][k]);
-                    assert(equal_cell(checked,cell),"read opening differs from input cell");
-                }
-                if !numeric | (keys != 0) {
-                    let checked=if keys==crate::ops_core_suite::READ_ALL {
-                        crate::ops_core_suite::checked_bounded_literal(cell,raw[r][k])
-                    } else {
-                        crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],keys)
-                    };
-                    assert(equal_cell(checked,cell),"read opening differs from input cell");
-                }
+            if (r<input.len) & cell.bound & (cell.kind==3) & !public {
+                let checked=crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k]);
+                assert(equal_cell(checked,cell),"read opening differs from input cell");
             } else {
                 let opening=raw[r][k];
                 assert(!opening.bound & (opening.kind==0) & (opening.lexical_len==0)
@@ -106,18 +75,18 @@ fn reads_accept_empty_unbound_and_identity_only_cells() {
 #[test]
 fn reads_accept_exact_verifier_parameter_cells() {
     let raw=[[crate::ops_core_profile::empty::<65>()];2];
-    check_with_parameters(input(),raw,[0],[cell(integer(1)),cell(integer(2))]);
+    check_profiled(input(),raw,[0],[crate::ops_core_suite::READ_ALL],[cell(integer(1)),cell(integer(2))]);
 }
 #[test(should_fail_with="key requires literal")]
 fn reads_cannot_reuse_a_parameter_for_a_different_cell() {
     let raw=[[crate::ops_core_profile::empty::<65>()];2];
-    check_with_parameters(input(),raw,[0],[cell(integer(2))]);
+    check_profiled(input(),raw,[0],[crate::ops_core_suite::READ_ALL],[cell(integer(2))]);
 }
 #[test(should_fail_with="key requires literal")]
 fn reads_public_match_includes_value_metadata() {
     let raw=[[crate::ops_core_profile::empty::<65>()];2];
     let mut parameter=cell(integer(1));parameter.key=parameter.key+1;
-    check_with_parameters(input(),raw,[0],[parameter,cell(integer(2))]);
+    check_profiled(input(),raw,[0],[crate::ops_core_suite::READ_ALL],[parameter,cell(integer(2))]);
 }
 #[test(should_fail_with="key disagrees with lexical form")]
 fn reads_refuse_swapped_lexical() {
@@ -162,14 +131,38 @@ fn reads_cannot_select_another_column() {check(input(),[[integer(1)],[integer(2)
 
 #[test]
 fn reads_plain_string_identity_needs_no_value_key() {
-    let mut string=crate::table::unbound();string.bound=true;string.kind=3;
-    string.dt=crate::suite_constants::DT_STRING;string.enc=7;string.key_class=6;string.key=17;
-    check_identity_equalities(Table{rows:[[string]],len:1},[[crate::ops_core_profile::empty::<65>()]],[0],[crate::table::unbound()]);
+    // The signed key of this string is not the key of its lexical form.
+    let mut raw=string_raw();raw.key[0]=6;raw.key[1]=57;
+    check_profiled(Table{rows:[[cell(raw)]],len:1},[[raw]],[0],[STRINGS_BY_IDENTITY],[crate::table::unbound()]);
 }
 #[test(should_fail_with="key requires literal")]
 fn reads_typed_membership_still_needs_a_value_key() {
-    check_identity_equalities(input(),[[crate::ops_core_profile::empty::<65>()];2],[0],[crate::table::unbound()]);
+    check_profiled(input(),[[crate::ops_core_profile::empty::<65>()];2],[0],[STRINGS_BY_IDENTITY],[crate::table::unbound()]);
 }
+global STRINGS_BY_IDENTITY:u32=crate::ops_core_suite::READ_ALL-crate::ops_core_suite::READ_STRING;
+// A number and a string differ, but equal strings with other spellings do too.
+#[test(should_fail_with="read opening differs from input cell")]
+fn identity_strings_cannot_claim_the_datatype() {
+    let mut table=input();
+    table.rows[0][0].dt=crate::suite_constants::DT_STRING;
+    check_profiled(table,[[integer(1)],[integer(2)]],[0],[STRINGS_BY_IDENTITY],[crate::table::unbound()]);
+}
+fn claimed(change:fn(&mut crate::table::TermCell),profile:u32) {
+    let mut table=input();
+    let mut second=table.rows[1][0];change(&mut second);table.rows[1][0]=second;
+    check_profiled(table,[[integer(1)],[integer(2)]],[0],[profile],[crate::table::unbound()]);
+}
+// The read's profile does not cover the claimed datatype.
+#[test(should_fail_with="read opening differs from input cell")]
+fn reads_refuse_a_claimed_datatype_outside_the_profile() {
+    claimed(|c| {c.dt=crate::suite_constants::DT_DATE;},crate::ops_core_suite::READ_INTEGER);
+}
+#[test(should_fail_with="read opening differs from input cell")]
+fn reads_refuse_an_unknown_claimed_datatype() {claimed(|c| {c.dt=99;},crate::ops_core_suite::READ_ALL);}
+#[test(should_fail_with="read opening differs from input cell")]
+fn reads_refuse_a_claimed_language() {claimed(|c| {c.lang=1;},crate::ops_core_suite::READ_INTEGER);}
+#[test(should_fail_with="read opening differs from input cell")]
+fn reads_refuse_a_claimed_key_class() {claimed(|c| {c.key_class=0;},crate::ops_core_suite::READ_INTEGER);}
 fn string_raw() -> BoundedTermOpening<65,41,1> {
     let mut raw=crate::ops_core_profile::empty::<65>();raw.bound=true;raw.kind=3;
     raw.lexical[0]=55;raw.lexical_len=1;
@@ -198,7 +191,7 @@ fn profiled_reads_leave_a_supported_datatype_outside_the_profile_unchecked() {
 fn profiled_reads_leave_a_string_in_a_numeric_column_unchecked() {
     let numeric=crate::ops_core_suite::READ_INTEGER+crate::ops_core_suite::READ_DECIMAL;
     let mut table=input();
-    table.rows[1][0]=crate::table::TermCell {bound:true,kind:3,enc:7,key_class:6,key:0,dt:crate::suite_constants::DT_STRING,lang:0,scope:0};
+    table.rows[1][0]=cell(string_raw());
     check_profiled(table,[[integer(1)],[string_raw()]],[0],[numeric],[crate::table::unbound()]);
 }
 #[test(should_fail_with="datatype specialization differs")]
@@ -285,7 +278,7 @@ fn epoch(time:bool, valid:bool) -> BoundedTermOpening<65,41,1> {
 fn equality_read(raw:BoundedTermOpening<65,41,1>, other:crate::table::TermCell) -> Table<1,1> {
     let table=Table {rows:[[cell(raw)]],len:1};
     let profile=crate::ops_core_suite::READ_ALL & !crate::ops_core_suite::READ_STRING;
-    check_identity_profiled(table,[[raw]],[0],[profile],[other]);
+    check_profiled(table,[[raw]],[0],[profile],[other]);
     table
 }
 

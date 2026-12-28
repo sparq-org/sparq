@@ -503,9 +503,6 @@ pub(super) fn generate(
                         .iter()
                         .map(|(a, b)| format!("[{},{}]", term(*a, ids), term(*b, ids))),
                 );
-                for c in 0..plan.capacity().credentials {
-                    writeln!(out,"    core::ops_closed_opening::profile_literal_capacity(credential_{c}, counts[{c}], {literal_capacity});").unwrap();
-                }
                 let capacities = &wiring.capacities;
                 let mut offset = 0;
                 for (c, n) in capacities.iter().enumerate() {
@@ -1446,32 +1443,13 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
             &site.columns,
         )?;
         let columns = array(site.columns.iter().map(usize::to_string));
-        if site.profiled() {
-            let checker = if site.identity_strings {
-                "check_identity_profiled"
-            } else {
-                "check_profiled"
-            };
-            writeln!(
-                out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, {}, parameters);",
-                site.input,
-                array(site.profiles.iter().map(u32::to_string))
-            )
-            .unwrap();
-        } else {
-            let checker = if site.identity_strings {
-                "check_identity_equalities"
-            } else {
-                "check_with_parameters"
-            };
-            writeln!(
-                out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, parameters);",
-                site.input
-            )
-            .unwrap();
-        }
+        writeln!(
+            out,
+            "    core::ops_core_reads::check_profiled(t{}, {name}, {columns}, {}, parameters);",
+            site.input,
+            array(site.profiles.iter().map(u32::to_string))
+        )
+        .unwrap();
     }
     Ok(())
 }

@@ -135,11 +135,22 @@ pub struct ResourceDigest {
     pub kind: u8,
     pub framed: Field,
 }
-/// Quad opening whose resources enter by digest; the object keeps its bytes.
-pub struct DigestQuadOpening<let L: u32, let D: u32, let G: u32> {
+/// An object held as its framed term digest and signed key. The key class and the
+/// datatype and language identifiers are claims that a value consumer opens.
+pub struct ObjectDigest {
+    pub bound: bool,
+    pub kind: u8,
+    pub framed: Field,
+    pub key: Field,
+    pub key_class: u8,
+    pub dt: Field,
+    pub lang: Field,
+}
+/// Quad opening whose terms all enter by digest.
+pub struct DigestQuadOpening {
     pub subject: ResourceDigest,
     pub predicate: ResourceDigest,
-    pub object: BoundedTermOpening<L, D, G>,
+    pub object: ObjectDigest,
     pub graph: ResourceDigest,
 }
 fn open_resource_cell<let P: u32>(raw: ResourceDigest, credential: u32) -> TermCell {
@@ -151,14 +162,23 @@ fn open_resource_cell<let P: u32>(raw: ResourceDigest, credential: u32) -> TermC
         padding()
     }
 }
-pub(crate) fn open_credential_digest_quads<let N: u32, let L: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], credential: u32,
+fn open_object_cell(raw: ObjectDigest, credential: u32) -> TermCell {
+    if raw.bound {
+        crate::term::open_object_digest(raw, credential)
+    } else {
+        assert((raw.kind == 0) & (raw.framed == 0) & (raw.key == 0) & (raw.key_class == 0)
+            & (raw.dt == 0) & (raw.lang == 0), "non-zero padding");
+        padding()
+    }
+}
+pub(crate) fn open_credential_digest_quads<let N: u32>(
+    raw: [DigestQuadOpening; N], credential: u32,
 ) -> [[TermCell; 4]; N] {
     let mut quads = [[padding(); 4]; N];
     for i in 0..N {
         let row = raw[i];
         let quad = [open_resource_cell::<0>(row.subject, credential), open_resource_cell::<1>(row.predicate, credential),
-            open_bounded_cell(row.object, credential), open_resource_cell::<3>(row.graph, credential)];
+            open_object_cell(row.object, credential), open_resource_cell::<3>(row.graph, credential)];
         quads[i] = quad;
     }
     quads

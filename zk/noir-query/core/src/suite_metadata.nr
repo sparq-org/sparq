@@ -131,9 +131,8 @@ fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Fie
 /// Digest opening for another suite member: the caller supplies the member's
 /// verification-key cell and suite identifier and verifies its signature on
 /// the returned message.
-pub fn open_digest_credential_keyed<let N: u32, let L: u32, let C: u32, let V: u32,
-    let D: u32, let G: u32, let OD: u32, let OG: u32>(
-    raw: [DigestQuadOpening<L, OD, OG>; N], salts: [Field; N], salt: Field, count: u32,
+pub fn open_digest_credential_keyed<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32,
     configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
     key: TermCell, suite: Field, credential_index: u32,
 ) -> OpenedCredential<N> {
@@ -278,13 +277,11 @@ fn finish_bounded<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(qu
         crate::suite_entry::open_bounded_method(method_raw), pk, credential_index)
 }
 
-/// Complete opening whose subjects, predicates and graph names enter by framed
-/// digest; objects keep their bytes. Leaves, root, identities and the returned
-/// opening equal the byte opening. Read resource bytes, if ever needed, with
+/// Complete opening whose terms enter by framed digest. Leaves, root, identities
+/// and the returned opening equal the byte opening. Read the bytes of a term with
 /// `term::open_lexical` against the returned cell.
-pub fn open_digest_credential_revealed<let N: u32, let L: u32, let C: u32, let V: u32,
-    let D: u32, let G: u32, let OD: u32, let OG: u32>(
-    raw: [DigestQuadOpening<L, OD, OG>; N], salts: [Field; N], salt: Field, count: u32,
+pub fn open_digest_credential_revealed<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32,
     configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
     pk: Point, credential_index: u32,
 ) -> OpenedCredential<N> {
@@ -293,42 +290,14 @@ pub fn open_digest_credential_revealed<let N: u32, let L: u32, let C: u32, let V
         created_raw, method_raw, pk, credential_index)
 }
 /// Hidden signature mode over the digest opening.
-pub fn open_digest_credential_hidden<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
+pub fn open_digest_credential_hidden<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
+    raw: [DigestQuadOpening; N], salts: [Field; N], salt: Field, count: u32,
     configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
     pk: Point, credential_index: u32, r: Point, s: Field, e: Field, e_k: Field,
 ) -> OpenedCredential<N> {
     let opened = open_digest_credential_revealed(raw, salts, salt, count, configuration, created_raw, method_raw, pk, credential_index);
     authenticate_signature(opened, pk, r, s, e, e_k)
 }
-/// Digest opening with S short-bound and K long-bound objects; placement as in
-/// `open_bounded_credential_mixed_revealed`.
-pub fn open_digest_credential_mixed_revealed<let N: u32, let S: u32, let K: u32, let L: u32, let LL: u32,
-    let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw_short: [DigestQuadOpening<L, D, G>; S], raw_long: [DigestQuadOpening<LL, D, G>; K],
-    long_index: [u32; K], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
-    pk: Point, credential_index: u32,
-) -> OpenedCredential<N> {
-    assert(credential_index < 0xffffffff, "credential scope capacity");
-    let scope = credential_index + 1;
-    let quads = merge_mixed_rows(open_credential_digest_quads(raw_short, scope),
-        open_credential_digest_quads(raw_long, scope), long_index);
-    finish_bounded(quads, salts, salt, count, configuration, created_raw, method_raw, pk, credential_index)
-}
-/// Hidden signature mode over the mixed digest opening.
-pub fn open_digest_credential_mixed_hidden<let N: u32, let S: u32, let K: u32, let L: u32, let LL: u32,
-    let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw_short: [DigestQuadOpening<L, D, G>; S], raw_long: [DigestQuadOpening<LL, D, G>; K],
-    long_index: [u32; K], salts: [Field; N], salt: Field, count: u32,
-    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
-    pk: Point, credential_index: u32, r: Point, s: Field, e: Field, e_k: Field,
-) -> OpenedCredential<N> {
-    let opened = open_digest_credential_mixed_revealed(raw_short, raw_long, long_index, salts, salt, count,
-        configuration, created_raw, method_raw, pk, credential_index);
-    authenticate_signature(opened, pk, r, s, e, e_k)
-}
-
 pub(crate) fn property<let N: u32>(quads: [[TermCell;4];N], count: u32, subject: TermCell, predicate: TermCell) -> TermCell {
     let mut value = padding(); let mut matches: u32 = 0;
     for i in 0..N {

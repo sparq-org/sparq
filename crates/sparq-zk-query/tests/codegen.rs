@@ -183,7 +183,7 @@ fn join_values_membership_and_ask_are_gadget_calls() {
         assert!(source.contains(&format!("ops_core::{op}(")));
     }
     assert!(source.contains("ops_core_expr::evaluate_opened("));
-    assert!(source.contains("ops_core_reads::check_identity_profiled("));
+    assert!(source.contains("ops_core_reads::check_profiled("));
     assert_eq!(p.files.len(), 3);
 }
 
@@ -222,12 +222,12 @@ fn source_identity_binding_uses_authenticated_identity_and_consumer_checks() {
     ] {
         let package = generate(&lower(query, B).unwrap()).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
-        assert!(source.contains("open_slot_selected::<4,64,65,32,2,0,0,0,0>"));
-        assert!(!source.contains("ops_core_reads::check_with_parameters("));
+        assert!(source.contains("open_slot_selected::<4,32,2,0,0,0,0>"));
+        assert!(!source.contains("ops_core_reads::check_profiled("));
     }
     let package = generate(&lower("ASK {}", B).unwrap()).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(source.contains("open_slot_selected::<4,64,65,32,2,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<4,32,2,0,0,0,0>"));
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn expression_reads_cover_the_entire_consumer_input_before_filtering() {
     let eval = source.find(&format!("let predicate_{i} =")).unwrap();
     let filter = source.find(&format!("ops_core::filter(t{input},")).unwrap();
     assert!(check < eval && eval < filter);
-    assert!(source.contains("open_slot_selected::<64,64,65,32,1,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<64,32,1,0,0,0,0>"));
     assert!(!source.contains("source_index"));
 }
 
@@ -276,7 +276,7 @@ fn absent_expression_variables_stay_unbound_without_read_witnesses() {
     let plan = lower("ASK { FILTER(?absent > 1) }", B).unwrap();
     let package = generate(&plan).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(!source.contains("ops_core_reads::check_with_parameters("));
+    assert!(!source.contains("ops_core_reads::check_profiled("));
     assert!(!source.contains("reads_"));
     assert!(source.contains("ops_core_expr::evaluate_indexed("));
 }
@@ -356,14 +356,14 @@ fn verifier_selects_opening_profile_and_one_index_binding_per_slot() {
     assert_ne!(compact.hash(), long.hash());
     let p = generate(&long).unwrap();
     assert!(p.files[&format!("{}/src/main.nr", p.name)]
-        .contains("open_slot_selected::<4,64,137,32,2,0,0,0,0>"));
+        .contains("open_slot_selected::<4,32,2,0,0,0,0>"));
     let wide = compact
         .clone()
         .with_opening_profile(OpeningProfile::Extended);
     assert_ne!(compact.hash(), wide.hash());
     let package = generate(&wide).unwrap();
     let source = &package.files[&format!("{}/src/main.nr", package.name)];
-    assert!(source.contains("open_slot_selected::<4,128,160,128,2,0,0,0,0>"));
+    assert!(source.contains("open_slot_selected::<4,128,2,0,0,0,0>"));
     for i in 0..2 {
         assert_eq!(
             source

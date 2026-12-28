@@ -290,7 +290,6 @@ pub(crate) fn render(
 ) -> Result<String, Error> {
     let credentials = &opening.credentials;
     let member = plan.issuer_suite();
-    let limits = plan.opening_profile().limits();
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in plan.credential_quad_capacities().iter().enumerate() {
@@ -299,7 +298,7 @@ pub(crate) fn render(
             .map(PqCredential::quads)
             .transpose()?
             .unwrap_or_default();
-        raw.push(quad_openings(quads, capacity, limits)?);
+        raw.push(quad_openings(quads, capacity)?);
         proofs.push(match credential {
             Some(credential) => proof(credential, capacity)?,
             None => padding_proof(member, capacity)?,

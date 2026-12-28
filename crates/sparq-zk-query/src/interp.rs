@@ -149,6 +149,14 @@ impl Cell {
         }
     }
 
+    pub(crate) fn literal_operand(self) -> Self {
+        if self.bound && self.kind == 3 {
+            self
+        } else {
+            Self::default()
+        }
+    }
+
     pub(crate) fn string_operand(self) -> Self {
         if self.bound && self.kind == 3 && self.dt == *STRING_DATATYPE {
             self

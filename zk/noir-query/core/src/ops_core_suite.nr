@@ -6,7 +6,7 @@ use crate::suite::open_credential_hidden;
 use crate::suite_constants::{DT_INTEGER, DT_DECIMAL, DT_DATE, DT_DATETIME, DT_BOOLEAN, DT_STRING};
 use crate::table::{TermCell, unbound};
 use crate::ops_core::Dataset;
-use crate::ops_core_profile::{BoundedQuadOpening, ResourceOpening, ObjectOpening, QuadOpening};
+use crate::ops_core_profile::{ResourceOpening, QuadOpening};
 
 pub global VERIFIED_ISSUER_ENCODING: Field = 0x123638c7d0d692091a7783e94d513e977d9c478fd3fe9a6a6f735080310f0bcf;
 fn check_input_predicate(enc:Field) { assert(enc != VERIFIED_ISSUER_ENCODING, "credential verifiedIssuer assertion"); }
@@ -163,14 +163,16 @@ pub fn authenticate<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4];N],
         proof.created,proof.method,proof.pk,credential_index,proof.r,proof.s,proof.e,proof.e_k)
 }
 
-/// Convert after the envelope has consumed the authenticated metadata/properties.
+/// Check the value keys of a byte opening and convert it.
 pub fn from_authenticated<let N:u32, let L:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
     credentials:[[TermOpening<L>;4];N],credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
     let quads=authenticated.quads();
     for n in 0..N {if (n < authenticated.count()) & (quads[n][2].kind()==3) {checked_literal(quads[n][2],credentials[n][2]);}}
     convert_authenticated(authenticated,credential_index,request_digest)
 }
-fn convert_authenticated<let N:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
+/// Convert after the envelope has consumed the authenticated metadata/properties.
+/// The metadata of a literal cell remains a claim; see `ops_core_reads`.
+pub fn convert_authenticated<let N:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
     credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
     from_quads(authenticated.quads(), authenticated.count(), authenticated.message(), [authenticated.content(), 0], credential_index, request_digest)
 }
@@ -269,17 +271,6 @@ pub struct BoundedCredentialProof<let N:u32> {
     pub pk:Point, pub r:Point, pub s:Field, pub e:Field, pub e_k:Field,
     pub issuer_index:Field, pub issuer_siblings:[Field;4],
 }
-fn literal_profile<let L:u32,let D:u32,let G:u32>(cell:crate::term::TermCell,raw:BoundedTermOpening<L,D,G>) {
-    let dt=cell.datatype();
-    assert((dt==DT_INTEGER)|(dt==DT_DECIMAL)|(dt==DT_DATE)|(dt==DT_DATETIME)|(dt==DT_BOOLEAN)|(dt==DT_STRING),
-        "N0 credential literal datatype");
-    assert(raw.lexical_len <= L, "credential scalar lexical capacity");
-}
-/// Reopen a literal through the suite's fixed-datatype constructors.
-/// The caller binds the returned cell to its authenticated input table.
-pub fn checked_bounded_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>) -> TermCell {
-    checked_profiled_literal(cell, raw, READ_ALL)
-}
 /// Value-read datatype profile bits; the compiler derives one per read column from its
 /// consumers (crates/sparq-zk-query codegen::read_profiles). Keep the values equal.
 pub global READ_STRING:u32=1;
@@ -291,77 +282,53 @@ pub global READ_BOOLEAN:u32=32;
 pub global READ_ALL:u32=63;
 pub global READ_NUMERIC_VALID:u32=64;
 
-/// ISNUMERIC only consumes lexical validity. Bind the complete raw opening
-/// to the row before checking that one bit, including for out-of-range keys.
-pub(crate) fn numeric_class_opening<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L,D,G>) -> TermCell {
-    let cell = table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
-    assert(cell.kind == 3, "numeric read requires a literal");
-    let bytes = std::collections::bounded_vec::BoundedVec::from_parts_unchecked(
-        raw.lexical, raw.lexical_len,
-    );
-    let valid = crate::expr_term::numeric_lexical(cell.dt, bytes, true);
-    assert(valid == crate::ops_core_expr::numeric_class(cell), "numeric class disagrees with lexical form");
-    cell
-}
+/// Open a literal cell of a table row and derive the values its consumers use.
+/// The complete raw opening gives the cell, so its datatype, language and key
+/// class are authenticated with its identity on every read.
+///
+/// `profile` selects the keys that are recomputed from the lexical form.
 /// Ordering against a temporal constant checks both date and dateTime keys.
 /// Equality and membership require all typed keys, even across families, since
 /// the lexical form determines whether a literal is ill-typed. Plain strings
-/// can use authenticated identity at identity-only sites. A datatype
-/// outside the requested family does not need a value-key interpretation.
+/// need no key at identity-only sites. A datatype outside the requested family
+/// does not need a value-key interpretation. ISNUMERIC consumes only lexical
+/// validity, including for out-of-range keys.
 pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,profile:u32) -> TermCell {
-    let mut checked=cell;
-    if (profile & READ_STRING)!=0 {
-        if cell.dt==DT_STRING {checked=table_cell(crate::term::open_key_checked(raw,0,DT_STRING).cell());}
+    let opened=crate::term::open_literal_for_key_check(raw,0);
+    let actual=table_cell(opened.cell());
+    let text=BoundedVec::from_parts_unchecked(raw.lexical,raw.lexical_len);
+    if (profile & READ_NUMERIC_VALID)!=0 {
+        let valid=crate::expr_term::numeric_lexical(actual.dt,text,true);
+        assert(valid==crate::ops_core_expr::numeric_class(actual),"numeric class disagrees with lexical form");
     }
-    if (profile & (READ_ALL-READ_STRING))!=0 {
-        if cell.dt!=DT_STRING {
-            // Hash, validate padding and derive the key over exactly the
-            // same backing selected by the public opening profile.
-            let opened=crate::term::open_literal_for_key_check(raw,0);
-            if (profile & (READ_INTEGER | READ_DECIMAL)) != 0 {
-                // Use the actual integer facet and IEEE width. A single
-                // conversion checks both floating datatypes, including NaN.
-                let integer = crate::term_key::integer_datatype(cell.dt);
-                let single = cell.dt == crate::suite_constants::DT_FLOAT;
-                let ieee = single | (cell.dt == crate::suite_constants::DT_DOUBLE);
-                if integer | (cell.dt == DT_DECIMAL) | ieee {
-                    let actual = table_cell(opened.cell());
-                    assert(actual.dt == cell.dt, "datatype specialization differs");
-                    let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
-                    let key = if ieee {
-                        let (valid, nan, bits) = crate::term_float::parse(text, single);
-                        crate::term_key::float_key(valid, nan, bits).1
-                    } else {
-                        crate::term_key::decimal(text, cell.dt, integer).1
-                    };
-                    assert(actual.key == key, "key disagrees with lexical form");
-                    checked = actual;
-                }
-            }
-            if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATE).cell());}}
-            if (profile & READ_DATETIME) != 0 {
-                if cell.dt == DT_DATETIME {
-                    checked = table_cell(crate::term::check_literal_key_for(opened, DT_DATETIME).cell());
-                }
-                // Stamps have no compact comparison key. Bind the lexical
-                // opening to the row before the temporal comparison uses it.
-                if cell.dt == crate::suite_constants::DT_DATETIMESTAMP {
-                    checked = table_cell(opened.cell());
-                }
-            }
-            if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {checked=table_cell(crate::term::check_literal_key_for(opened,DT_BOOLEAN).cell());}}
+    if (profile & READ_STRING)!=0 {
+        if cell.dt==DT_STRING {let _checked=crate::term::check_literal_key_for(opened,DT_STRING);}
+    }
+    if (profile & (READ_INTEGER | READ_DECIMAL)) != 0 {
+        // Use the actual integer facet and IEEE width. A single
+        // conversion checks both floating datatypes, including NaN.
+        let integer = crate::term_key::integer_datatype(cell.dt);
+        let single = cell.dt == crate::suite_constants::DT_FLOAT;
+        let ieee = single | (cell.dt == crate::suite_constants::DT_DOUBLE);
+        if integer | (cell.dt == DT_DECIMAL) | ieee {
+            assert(actual.dt == cell.dt, "datatype specialization differs");
+            let key = if ieee {
+                let (valid, nan, bits) = crate::term_float::parse(text, single);
+                crate::term_key::float_key(valid, nan, bits).1
+            } else {
+                crate::term_key::decimal(text, cell.dt, integer).1
+            };
+            assert(actual.key == key, "key disagrees with lexical form");
         }
     }
-    checked
+    if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {let _checked=crate::term::check_literal_key_for(opened,DT_DATE);}}
+    if (profile & READ_DATETIME)!=0 {if cell.dt==DT_DATETIME {let _checked=crate::term::check_literal_key_for(opened,DT_DATETIME);}}
+    if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {let _checked=crate::term::check_literal_key_for(opened,DT_BOOLEAN);}}
+    actual
 }
 /// The complete bounded suite opening is shared with the envelope consumer.
-pub fn authenticate_bounded<let N:u32,let R:u32,let L:u32>(
-    credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
-    count:u32,quad_bound:u32,credential_index:u32) -> crate::suite_metadata::OpenedCredential<N> {
-    authenticate_profile_bounded::<N,R,L,128>(credentials,proof,count,quad_bound,credential_index)
-}
-pub fn authenticate_profile_bounded<let N:u32,let R:u32,let L:u32,let M:u32>(
-    credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
+pub fn authenticate_profile_bounded<let N:u32,let M:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,quad_bound:u32,credential_index:u32) -> crate::suite_metadata::OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
     let raw=crate::ops_core_profile::normalize(credentials,count);
@@ -369,27 +336,8 @@ pub fn authenticate_profile_bounded<let N:u32,let R:u32,let L:u32,let M:u32>(
         proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index,
         proof.r,proof.s,proof.e,proof.e_k)
 }
-pub fn from_authenticated_bounded<let N:u32,let R:u32,let L:u32,let CHECK:u32>(
-    authenticated:crate::suite_metadata::OpenedCredential<N>,
-    credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-    from_authenticated_profile::<N,R,L,CHECK,41,1>(authenticated,credentials,credential_index,request_digest)
-}
-pub(crate) fn from_authenticated_profile<let N:u32,let R:u32,let L:u32,let CHECK:u32,let D:u32,let G:u32>(
-    authenticated:crate::suite_metadata::OpenedCredential<N>,
-    credentials:[BoundedQuadOpening<R,L,D,G>;N],credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-    std::static_assert(CHECK <= 1,"value key consumption mode");
-    let raw=crate::ops_core_profile::normalize(credentials,authenticated.count());
-    let quads=authenticated.quads();
-    for n in 0..N {if (n < authenticated.count()) & (quads[n][2].kind()==3) {
-        if CHECK==1 {
-            literal_profile(quads[n][2],raw[n].object);
-            let _checked=checked_bounded_literal(table_cell(quads[n][2]),raw[n].object);
-        }
-    }}
-    convert_authenticated(authenticated,credential_index,request_digest)
-}
-fn check_inactive_bounded<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
-    credentials:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,count:u32,credential_index:u32) {
+fn check_inactive_bounded<let N:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,count:u32,credential_index:u32) {
     assert(count==0,"credential padding count");
     assert(credential_index < 0xffffffff,"credential scope capacity");
     let quads=crate::suite_entry::open_credential_digest_quads(crate::ops_core_profile::normalize(credentials,0),credential_index+1);
@@ -400,8 +348,8 @@ fn check_inactive_bounded<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
         proof.issuer_index,proof.issuer_siblings);
 }
 /// Canonical inactive view; active slots defer their opening to the caller.
-pub fn inactive_bounded<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
-    raw:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
+pub fn inactive_bounded<let N:u32>(
+    raw:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,quad_bound:u32,credential_index:u32,active:bool,revealed:RevealedWords,
 ) -> OpenedCredential<N> {
     check_limits::<N>(count,quad_bound);
@@ -417,30 +365,11 @@ pub(crate) fn empty_view<let N:u32>() -> OpenedCredential<N> {
     OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()}
 }
 
-/// Thin lifecycle dispatch; the suite owns the only credential opener.
-pub fn open_bounded_one<let N:u32,let R:u32,let L:u32,let CHECK:u32>(
-    credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
-    count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32]) -> OpenedCredential<N> {
-    open_profile_one::<N,R,L,CHECK,128>(credentials,proof,count,active,quad_bound,credential_index,issuer_root,request_digest)
-}
-pub fn open_profile_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32>(
-    credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
-    count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32]) -> OpenedCredential<N> {
-    check_limits::<N>(count,quad_bound);
-    let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
-    if active {
-        let authenticated=authenticate_profile_bounded::<N,R,L,M>(credentials,proof,count,quad_bound,credential_index);
-        key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
-        opened=from_authenticated_bounded::<N,R,L,CHECK>(authenticated,credentials,credential_index,request_digest);
-    } else {check_inactive_bounded(credentials,proof,count,credential_index);}
-    opened
-}
-
 /// Open once and check the public signature words of the selected mode. In
 /// hidden mode the caller must also pass the message to check_signature. The
 /// caller checks the issuer entry once the trust leaf fixes the issuer.
-pub(crate) fn open_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32,let D:u32,let G:u32>(
-    credentials:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
+pub(crate) fn open_profile_bounded_mode<let N:u32,let M:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,quad_bound:u32,credential_index:u32,signature_mode:u8,
     revealed:RevealedWords) -> crate::suite_metadata::OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
@@ -473,8 +402,8 @@ fn signed_issuer<let N:u32>(c:crate::suite_metadata::OpenedCredential<N>) -> Fie
 }
 
 /// Shared complete opening; the selected signature mode consumes it once.
-pub fn open_profile_mode_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u32,let D:u32,let G:u32>(
-    credentials:[BoundedQuadOpening<R,L,D,G>;N],proof:BoundedCredentialProof<N>,
+pub fn open_profile_mode_one<let N:u32,let M:u32>(
+    credentials:[QuadOpening;N],proof:BoundedCredentialProof<N>,
     count:u32,active:bool,quad_bound:u32,credential_index:u32,issuer_root:Field,request_digest:[u8;32],
     signature_mode:u8,revealed:RevealedWords) -> OpenedCredential<N> {
     assert(signature_mode<=1,"suite signature mode");
@@ -482,12 +411,12 @@ pub fn open_profile_mode_one<let N:u32,let R:u32,let L:u32,let CHECK:u32,let M:u
     let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,content:[0;2],graph:unbound()};
     let mut message=0;
     if active {
-        let authenticated=open_profile_bounded_mode::<N,R,L,M,D,G>(credentials,proof,count,quad_bound,credential_index,
+        let authenticated=open_profile_bounded_mode::<N,M>(credentials,proof,count,quad_bound,credential_index,
             signature_mode,revealed);
         key_set_membership(proof.pk,issuer_root,proof.issuer_index,proof.issuer_siblings);
         check_revealed_issuer(signature_mode,active,signed_issuer(authenticated),revealed[3]);
         message=authenticated.message();
-        opened=from_authenticated_profile::<N,R,L,CHECK,D,G>(authenticated,credentials,credential_index,request_digest);
+        opened=convert_authenticated(authenticated,credential_index,request_digest);
     } else {
         assert_unrevealed(revealed);
         check_inactive_bounded(credentials,proof,count,credential_index);
@@ -655,45 +584,39 @@ fn bounded_empty_proof<let N:u32>() -> BoundedCredentialProof<N> {
         method:crate::ops_core_profile::ResourceOpening {kind:0,lexical:[0;128],lexical_len:0},
         pk:Point{x:0,y:0},r:Point{x:0,y:0},s:0,e:0,e_k:0,issuer_index:0,issuer_siblings:[0;4]}
 }
-fn bounded_empty_quad() -> crate::ops_core_profile::QuadOpening<4,32> {
-    crate::ops_core_profile::QuadOpening {
-        subject:crate::ops_core_profile::ResourceDigestOpening {kind:0,framed:0},
-        predicate:crate::ops_core_profile::ResourceDigestOpening {kind:0,framed:0},
-        object:crate::ops_core_profile::ObjectOpening {kind:0,lexical:[0;32],lexical_len:0,
-            datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}}
-}
+fn bounded_empty_quad() -> QuadOpening {std::mem::zeroed()}
 #[test]
 fn bounded_inactive_slot_is_canonical() {
-    let opened=open_bounded_one::<1,4,32,1>([bounded_empty_quad()],bounded_empty_proof(),0,false,0,0,0,[0;32]);
+    let opened=inactive_bounded([bounded_empty_quad()],bounded_empty_proof(),0,0,0,false,[0;4]);
     assert(crate::table::equal_row(opened.rows[0],[unbound();3]));
     assert(!opened.active[0] & (opened.message==0) & !opened.graph.bound);
 }
 #[test(should_fail_with="credential padding count")]
 fn bounded_inactive_count_is_zero() {
-    let _opened=open_bounded_one::<1,4,32,1>([bounded_empty_quad()],bounded_empty_proof(),1,false,1,0,0,[0;32]);
+    let _opened=inactive_bounded([bounded_empty_quad()],bounded_empty_proof(),1,1,0,false,[0;4]);
 }
 #[test(should_fail_with="credential signature padding")]
 fn bounded_inactive_signature_is_zero() {
     let mut proof=bounded_empty_proof();proof.e=1;
-    let _opened=open_bounded_one::<1,4,32,1>([bounded_empty_quad()],proof,0,false,0,0,0,[0;32]);
+    let _opened=inactive_bounded([bounded_empty_quad()],proof,0,0,0,false,[0;4]);
 }
 #[test(should_fail_with="non-zero padding")]
 fn bounded_inactive_resource_digests_are_zero() {
     let mut raw=bounded_empty_quad();raw.subject.framed=1;
-    let _opened=open_bounded_one::<1,4,32,1>([raw],bounded_empty_proof(),0,false,0,0,0,[0;32]);
+    let _opened=inactive_bounded([raw],bounded_empty_proof(),0,0,0,false,[0;4]);
 }
 #[test(should_fail_with="non-zero padding")]
 fn bounded_inactive_method_rejects_hidden_bytes() {
     let mut proof=bounded_empty_proof();
     proof.method.lexical[127]=1;
-    let _opened=open_bounded_one::<1,4,32,1>([bounded_empty_quad()],proof,0,false,0,0,0,[0;32]);
+    let _opened=inactive_bounded([bounded_empty_quad()],proof,0,0,0,false,[0;4]);
 }
 fn checked_bounded_test<let T:u32>(byte:u8,datatype:[u8;T],key_class:u8) {
     let mut raw=empty_opening::<32>();raw.bound=true;raw.kind=3;
     raw.lexical[0]=byte;raw.lexical_len=1;raw.datatype_len=T;raw.key[0]=key_class;
     for i in 0..T {raw.datatype[i]=datatype[i];}
     let bounded=bounded_raw(raw);let cell=crate::suite_entry::open_bounded_cell(bounded,0);
-    literal_profile(cell,bounded);let _checked=checked_bounded_literal(table_cell(cell),bounded);
+    let _checked=checked_profiled_literal(table_cell(cell),bounded,READ_ALL);
 }
 #[test]
 fn bounded_invalid_integer_keeps_its_exact_none_key() {
@@ -707,11 +630,6 @@ fn bounded_decimal_key_is_recomputed() {checked_bounded_test(49,"http://www.w3.o
 fn bounded_boolean_key_is_recomputed() {checked_bounded_test(49,"http://www.w3.org/2001/XMLSchema#boolean".as_bytes(),0);}
 #[test(should_fail_with="key disagrees with lexical form")]
 fn bounded_string_key_is_recomputed() {checked_bounded_test(97,"http://www.w3.org/2001/XMLSchema#string".as_bytes(),6);}
-#[test(should_fail_with="N0 credential literal datatype")]
-fn bounded_profile_refuses_unadmitted_datatypes() {
-    let raw=bounded_raw(raw_literal(49,"http://www.w3.org/2001/XMLSchema#double".as_bytes()));
-    literal_profile(crate::suite_entry::open_bounded_cell(raw,0),raw);
-}
 #[test]
 fn bounded_scalar_uses_the_whole_opening() {
     let mut raw = crate::ops_core_reads::integer(1);
@@ -719,7 +637,7 @@ fn bounded_scalar_uses_the_whole_opening() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 49;
     raw.lexical_len = 65;
-    let checked = checked_bounded_literal(table_cell(expected), raw);
+    let checked = checked_profiled_literal(table_cell(expected), raw, READ_ALL);
     assert(checked.key == table_cell(expected).key);
 }
 
@@ -729,7 +647,7 @@ fn bounded_scalar_rechecks_digits_beyond_the_compact_key() {
     raw.lexical = [48; 65];
     raw.lexical[64] = 50;
     raw.lexical_len = 65;
-    let _checked = checked_bounded_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw);
+    let _checked = checked_profiled_literal(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, READ_ALL);
 }
 
 #[test(should_fail_with="key disagrees with lexical form")]
@@ -742,19 +660,21 @@ fn bounded_resource_fixture<let T:u32>(text:[u8;T]) -> crate::ops_core_profile::
     let mut lexical=[0;64];for i in 0..T {lexical[i]=text[i];}
     crate::ops_core_profile::ResourceOpening {kind:1,lexical,lexical_len:T}
 }
+fn resource_quad(subject:crate::ops_core_profile::ResourceDigestOpening,predicate:crate::ops_core_profile::ResourceDigestOpening,
+    object:crate::ops_core_profile::ResourceDigestOpening) -> QuadOpening {
+    QuadOpening {subject,predicate,object:crate::ops_core_profile::ObjectDigestOpening {
+        kind:object.kind,framed:object.framed,key:0,key_class:0,datatype:0,language:0}}
+}
 fn bounded_converted_fixture<let T:u32>(predicate:[u8;T]) -> OpenedCredential<1> {
-    let mut object=crate::ops_core_profile::ObjectOpening {kind:1,lexical:[0;64],lexical_len:5,
-        datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]};
-    let bytes="urn:o".as_bytes();for i in 0..5 {object.lexical[i]=bytes[i];}
-    let raw=[crate::ops_core_profile::QuadOpening {
-        subject:crate::ops_core_profile::digest(bounded_resource_fixture("urn:s".as_bytes())),
-        predicate:crate::ops_core_profile::digest(bounded_resource_fixture(predicate)),object}];
+    let raw=[resource_quad(crate::ops_core_profile::digest(bounded_resource_fixture("urn:s".as_bytes())),
+        crate::ops_core_profile::digest(bounded_resource_fixture(predicate)),
+        crate::ops_core_profile::digest(bounded_resource_fixture("urn:o".as_bytes())))];
     let authenticated=crate::suite::open_digest_credential_revealed(
         crate::ops_core_profile::normalize(raw,1),[crate::suite::leaf_salt(7,0)],7,1,[0;2],
         crate::ops_core_profile::empty::<32>(),crate::ops_core_profile::empty::<128>(),
         Point {x:0x1bb873421a895ca8c8d9fc0b44dd35be1d65592564942523f49590264f03d5a9,
             y:0x0d9fd8a464e1fc3e79175f0729533a1b865b70848c2f90d9c037d4d6949c9b55},0);
-    from_authenticated_bounded::<1,64,64,0>(authenticated,raw,0,[7;32])
+    convert_authenticated(authenticated,0,[7;32])
 }
 #[test]
 fn bounded_suite_conversion_retains_rows_message_and_request_graph() {
@@ -768,22 +688,18 @@ fn bounded_suite_conversion_refuses_the_reserved_input_predicate() {
     let _opened=bounded_converted_fixture("https://w3id.org/sparq/vcq#verifiedIssuer".as_bytes());
 }
 
-fn index_fixture() -> ([crate::ops_core_profile::QuadOpening<8,32>;1],crate::suite_metadata::OpenedCredential<1>) {
-    let raw=[QuadOpening {
-        subject:crate::ops_core_profile::digest(ResourceOpening {kind:2,lexical:[98,0,0,0,0,0,0,0],lexical_len:1}),
-        predicate:crate::ops_core_profile::digest(ResourceOpening {kind:1,lexical:[117,114,110,58,112,0,0,0],lexical_len:5}),
-        object:ObjectOpening {kind:1,lexical:[117,114,110,58,111,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],lexical_len:5,
-            datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]},
-    }];
-    let opened=crate::suite::open_digest_credential_revealed(crate::ops_core_profile::normalize(raw,1),
+fn index_fixture() -> crate::suite_metadata::OpenedCredential<1> {
+    let raw=[resource_quad(crate::ops_core_profile::digest(ResourceOpening {kind:2,lexical:[98],lexical_len:1}),
+        crate::ops_core_profile::digest(ResourceOpening {kind:1,lexical:"urn:p".as_bytes(),lexical_len:5}),
+        crate::ops_core_profile::digest(ResourceOpening {kind:1,lexical:"urn:o".as_bytes(),lexical_len:5}))];
+    crate::suite::open_digest_credential_revealed(crate::ops_core_profile::normalize(raw,1),
         [crate::suite::leaf_salt(7,0)],7,1,[0;2],crate::ops_core_profile::empty::<32>(),
-        crate::ops_core_profile::empty::<32>(),Point{x:compose::issuer::BJJ_GX,y:compose::issuer::BJJ_GY},0);
-    (raw,opened)
+        crate::ops_core_profile::empty::<32>(),Point{x:compose::issuer::BJJ_GX,y:compose::issuer::BJJ_GY},0)
 }
 #[test]
 fn dataset_conversion_reuses_the_opening_index_and_request_scope() {
-    let (raw,opened)=index_fixture();
-    let converted=from_authenticated_bounded::<1,8,32,0>(opened,raw,0,
+    let opened=index_fixture();
+    let converted=convert_authenticated(opened,0,
         [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]);
     assert(converted.rows[0][0].scope==1);assert(converted.graph.scope==1);
     assert(crate::table::equal_cell(converted.graph,table_cell(crate::term::credential_graph([
@@ -791,8 +707,8 @@ fn dataset_conversion_reuses_the_opening_index_and_request_scope() {
 }
 #[test(should_fail_with="dataset credential index")]
 fn dataset_conversion_refuses_a_different_credential_index() {
-    let (raw,opened)=index_fixture();
-    let _converted=from_authenticated_bounded::<1,8,32,0>(opened,raw,1,[7;32]);
+    let opened=index_fixture();
+    let _converted=convert_authenticated(opened,1,[7;32]);
 }
 
 #[test]
@@ -843,12 +759,12 @@ fn revealed_issuer_refuses_a_different_issuer() {check_revealed_issuer(0,true,7,
 fn revealed_issuer_refuses_a_hidden_value() {check_revealed_issuer(1,true,7,7);}
 #[test]
 fn revealed_words_match_the_opened_credential() {
-    let (_raw,opened)=index_fixture();
+    let opened=index_fixture();
     assert_revealed(opened,[opened.message(),opened.verification_key().enc(),opened.verification_method().enc(),0]);
 }
 #[test(should_fail_with="revealed credential method")]
 fn revealed_words_refuse_a_different_method() {
-    let (_raw,opened)=index_fixture();
+    let opened=index_fixture();
     assert_revealed(opened,[opened.message(),opened.verification_key().enc(),opened.verification_method().enc()+1,0]);
 }
 

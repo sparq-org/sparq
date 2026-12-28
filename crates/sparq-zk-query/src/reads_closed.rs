@@ -11,14 +11,10 @@ pub(crate) struct ReadSite {
     pub columns: Vec<usize>,
     /// One datatype profile per column (`codegen::READ_*` bits).
     pub profiles: Vec<u32>,
-    pub identity_strings: bool,
 }
 impl ReadSite {
     pub fn name(&self, node: usize) -> String {
         format!("closed_reads_{node}_{}", self.input)
-    }
-    pub fn profiled(&self) -> bool {
-        self.profiles.iter().any(|&p| p != READ_ALL)
     }
 }
 fn profiles(p: &Predicate, plan: &Plan, out: &mut BTreeMap<Var, u32>) {
@@ -152,7 +148,6 @@ pub(crate) fn sites(
                 input,
                 columns,
                 profiles,
-                identity_strings: identities,
             })
         })
         .collect()
@@ -369,7 +364,6 @@ mod tests {
                 if contextual && table == input {
                     assert_eq!(profiles["flag"], READ_ALL);
                 }
-                assert!(!site.identity_strings);
             }
             assert_eq!(
                 blake3::Hash::from(plan.hash()).to_hex().as_str(),

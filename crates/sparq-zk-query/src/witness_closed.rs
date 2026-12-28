@@ -81,9 +81,6 @@ pub(crate) fn append_reads(
             _ => None,
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let string_datatype = SuiteEncoder
-        .encode(&Literal::new_simple_literal("").into())?
-        .dt;
     for (i, shape) in widths.iter().enumerate() {
         for site in &shape.sites {
             let opening = widths[site.input as usize].limits(&site.columns);
@@ -95,14 +92,9 @@ pub(crate) fn append_reads(
                         .rows
                         .get(r)
                         .map(|row| row[column]);
-                    let term = if let Some(cell) = cell.filter(|c| {
-                        crate::witness::needs_opening(
-                            *c,
-                            &parameters,
-                            site.identity_strings,
-                            string_datatype,
-                        )
-                    }) {
+                    let term = if let Some(cell) =
+                        cell.filter(|c| crate::witness::needs_opening(*c, &parameters))
+                    {
                         Some(recover(cell, literals, trace)?)
                     } else {
                         None

@@ -109,18 +109,17 @@ fn digest_of<let L: u32>(cell: BoundedTermOpening<L, 64, 8>) -> crate::suite_ent
     } else { 0 };
     crate::suite_entry::ResourceDigest { bound: cell.bound, kind: cell.kind, framed }
 }
-fn digest_row<let L: u32>(row: [BoundedTermOpening<L, 64, 8>; 4]) -> crate::suite_entry::DigestQuadOpening<L, 64, 8> {
-    crate::suite_entry::DigestQuadOpening { subject: digest_of(row[0]), predicate: digest_of(row[1]), object: row[2], graph: digest_of(row[3]) }
+fn digest_row<let L: u32>(row: [BoundedTermOpening<L, 64, 8>; 4]) -> crate::suite_entry::DigestQuadOpening {
+    let o = crate::ops_core_profile::object_digest(row[2]);
+    crate::suite_entry::DigestQuadOpening { subject: digest_of(row[0]), predicate: digest_of(row[1]), graph: digest_of(row[3]),
+        object: crate::suite_entry::ObjectDigest { bound: row[2].bound, kind: o.kind, framed: o.framed, key: o.key,
+            key_class: o.key_class, dt: o.datatype, lang: o.language } }
 }
 #[test]
 fn digest_openings_match_the_byte_opening() {
-    let (s, l) = (ordered::<32>(), ordered::<64>());
+    let l = ordered::<64>();
     let uniform_digest = crate::suite::open_digest_credential_revealed(
-        [digest_row(l[0]), digest_row(l[1]), digest_row(pad()), digest_row(pad())], salts(), 7, 2,
+        [digest_row(l[0]), digest_row(l[1]), digest_row(pad::<64>()), digest_row(pad::<64>())], salts(), 7, 2,
         [0x09090909090909090909090909090909; 2], created::<32>(), method::<32>(), pk(), 0);
     same(uniform_digest, uniform());
-    let mixed_digest = crate::suite::open_digest_credential_mixed_revealed(
-        [digest_row(s[0]), digest_row(pad()), digest_row(pad())], [digest_row(l[1])], [1], salts(), 7, 2,
-        [0x09090909090909090909090909090909; 2], created::<32>(), method::<32>(), pk(), 0);
-    same(mixed_digest, uniform());
 }

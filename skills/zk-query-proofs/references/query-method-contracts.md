@@ -371,7 +371,7 @@ uses `ops_core_suite::authenticate_profile_bounded_mode` for a shared signed ope
 That helper checks the issuer signature in hidden mode and binds the opened message,
 signer key and verification method to the public inputs in revealed mode. The envelope
 consumer binds the issuer that it checked. The same authenticated suite
-object supplies the envelope checks and `from_authenticated_bounded`. Inactive
+object supplies the envelope checks and `convert_authenticated`. Inactive
 slots use `inactive_bounded`. `Dataset` retains
 triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
@@ -436,9 +436,10 @@ entry. A credential with more entries has no proof; witness rendering returns
 a capacity error. The slot count is committed with the status feature.
 Fixture entry points retain their explicit contracts.
 
-The additive envelope seam is `authenticate_bounded` followed by its consumer
-and `from_authenticated_bounded`. Existing unbounded fixture entry points remain
-available, with the same suite authentication relation.
+The envelope seam is `authenticate_profile_bounded_mode` followed by its consumer
+and `convert_authenticated`. Credential quads enter by term digest. A literal's
+datatype, language and key class are checked where they are read: every value
+read opens the literal's bytes on all active rows of its input table.
 
 For two distinct literal terms, equality raises an expression error if either
 literal has an unsupported datatype or its lexical form is invalid for its

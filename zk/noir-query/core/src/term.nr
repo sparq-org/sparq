@@ -67,6 +67,14 @@ fn open_metadata_term<let L: u32, let D: u32, let G: u32>(
     kind: u8, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>,
     language: BoundedVec<u8, G>, key: [u8; 31], credential: u32,
 ) -> TermCell {
+    open_framed_term(kind, lexical, datatype, language, key, credential).0
+}
+
+/// A term cell with its framed term digest; the default graph has digest zero.
+pub(crate) fn open_framed_term<let L: u32, let D: u32, let G: u32>(
+    kind: u8, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>,
+    language: BoundedVec<u8, G>, key: [u8; 31], credential: u32,
+) -> (TermCell, Field) {
     assert(kind <= KIND_LITERAL, "term kind");
     let length = 1 + if kind == KIND_DEFAULT_GRAPH { 0 } else { 4 + lexical.len() }
         + if kind == KIND_LITERAL { 8 + datatype.len() + language.len() } else { 0 };
@@ -94,13 +102,13 @@ fn open_metadata_term<let L: u32, let D: u32, let G: u32>(
         check_bytes(language);
     }
     // The framed prefix checks lexical backing storage in every term kind.
-    let (enc, identity) = if kind == KIND_DEFAULT_GRAPH { (DEFAULT_GRAPH_ENC, DEFAULT_GRAPH_ENC) } else {
+    let (framed, enc, identity) = if kind == KIND_DEFAULT_GRAPH { (0, DEFAULT_GRAPH_ENC, DEFAULT_GRAPH_ENC) } else {
         // The shared frame includes kind, lexical bytes, datatype and language.
         let framed = encoded.finish();
-        (Poseidon2::hash([kind as Field, framed, key_field], 3), Poseidon2::hash([kind as Field, framed], 2))
+        (framed, Poseidon2::hash([kind as Field, framed, key_field], 3), Poseidon2::hash([kind as Field, framed], 2))
     };
-    TermCell { constructed: [], bound: true, kind, enc, identity, key_class: key[0], key: key_field, dt, lang,
-        credential: if kind == KIND_BLANK_NODE { credential } else { 0 } }
+    (TermCell { constructed: [], bound: true, kind, enc, identity, key_class: key[0], key: key_field, dt, lang,
+        credential: if kind == KIND_BLANK_NODE { credential } else { 0 } }, framed)
 }
 
 /// Bind optional lexical bytes and metadata to a cell's term identity.
@@ -253,6 +261,23 @@ pub(crate) fn open_resource_digest<let P: u32>(kind: u8, framed: Field, credenti
         (Poseidon2::hash([kind as Field, framed, 0], 3), Poseidon2::hash([kind as Field, framed], 2))
     };
     TermCell { constructed: [], bound: true, kind, enc, identity, key_class: 0, key: 0, dt: 0, lang: 0,
+        credential: if kind == KIND_BLANK_NODE { credential } else { 0 } }
+}
+
+/// Credential object from its framed term digest, without bytes. The signed root
+/// binds enc = P(kind, framed, key), which fixes the kind, the identity and the
+/// key. The key class and the datatype and language identifiers of a literal are
+/// claims: a consumer opens the literal's bytes against the cell before using
+/// them. Other kinds have no metadata.
+pub(crate) fn open_object_digest(raw: crate::suite_entry::ObjectDigest, credential: u32) -> TermCell {
+    let kind = raw.kind;
+    assert((kind > KIND_DEFAULT_GRAPH) & (kind <= KIND_LITERAL), "object kind");
+    assert((kind == KIND_LITERAL) | ((raw.key == 0) & (raw.key_class == 0) & (raw.dt == 0) & (raw.lang == 0)),
+        "non-literal metadata");
+    TermCell { constructed: [], bound: true, kind,
+        enc: Poseidon2::hash([kind as Field, raw.framed, raw.key], 3),
+        identity: Poseidon2::hash([kind as Field, raw.framed], 2),
+        key_class: raw.key_class, key: raw.key, dt: raw.dt, lang: raw.lang,
         credential: if kind == KIND_BLANK_NODE { credential } else { 0 } }
 }
 

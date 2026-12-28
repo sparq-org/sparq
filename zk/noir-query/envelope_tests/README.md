@@ -32,7 +32,7 @@ The generator uses the suite's seeded key and deterministic issuance functions, 
 issued credential, and emits raw signed openings plus Schnorr evidence. Tests call the actual
 hidden suite opener. Dataset cases and measurement probes use the compiler bounded opener;
 `open_and_convert` passes the same credential index to authentication and
-`from_authenticated_bounded`. The resulting converted view goes directly to
+`convert_authenticated`. The resulting converted view goes directly to
 `credential_dataset(c, issuer, view)` and is never an independent witness.
 They do not supply a separate metadata transport. Creation, verification
 method and key come from the signed proof metadata; status purpose/index and validity lexical
