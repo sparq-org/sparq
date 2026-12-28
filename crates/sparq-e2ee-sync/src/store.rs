@@ -86,7 +86,11 @@ mod file {
         /// it is in use, here or in another process.
         pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
             let dir = dir.into();
+            let parents = parents_of_new(&dir);
             fs::create_dir_all(&dir)?;
+            for parent in parents {
+                sync_dir(parent)?;
+            }
             let lock = OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -122,7 +126,19 @@ mod file {
         }
     }
 
-    /// Make a renaming in `dir` durable.
+    /// The directories that get a new entry when `dir` is created.
+    fn parents_of_new(dir: &Path) -> Vec<&Path> {
+        let new = dir.ancestors().take_while(|d| !d.is_dir());
+        let parents = new.filter_map(Path::parent);
+        parents
+            .map(|p| match p.as_os_str().is_empty() {
+                true => Path::new("."),
+                false => p,
+            })
+            .collect()
+    }
+
+    /// Make a new entry or a renaming in `dir` durable.
     fn sync_dir(dir: &Path) -> io::Result<()> {
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
@@ -187,6 +203,17 @@ mod file {
             names.sort();
             assert_eq!(names, ["commit-2", "own-1"]);
             assert_eq!(a.read("own-1").unwrap(), b"new");
+        }
+
+        #[test]
+        fn a_new_directory_is_made_durable_in_each_of_its_parents() {
+            let tmp = tempfile::tempdir().unwrap();
+            let (a, b, c) = (tmp.path(), tmp.path().join("b"), tmp.path().join("b/c"));
+            assert_eq!(parents_of_new(&c), [&b, a]);
+            assert!(parents_of_new(a).is_empty());
+            let here = Path::new(".");
+            let expected = [Path::new("no-such-dir"), here];
+            assert_eq!(parents_of_new(Path::new("no-such-dir/x")), expected);
         }
 
         #[test]

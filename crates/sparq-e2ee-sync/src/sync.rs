@@ -1,6 +1,6 @@
 //! The exchange with a broker.
 
-use crate::client::{remember, Changes, Held, TopicKey};
+use crate::client::{remember, Changes, Held, Topic, TopicKey, MAX_PENDING};
 use crate::connection::{is_local, unexpected, Connection};
 use crate::{Client, Error, Gaps, Store};
 use sparq_e2ee_ng::broker_protocol::{
@@ -8,7 +8,7 @@ use sparq_e2ee_ng::broker_protocol::{
 };
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BlockId, CommitId, Epoch};
-use sparq_e2ee_ng::repo::{Missing, Rejection, SealedCommit};
+use sparq_e2ee_ng::repo::{Inbox, Missing, Rejection, SealedCommit};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What one [`Client::sync`] did.
@@ -26,9 +26,10 @@ pub struct SyncReport {
     pub published: BTreeSet<CommitId>,
     /// Epochs whose topic the broker refused to serve, or to take uploads for.
     pub refused: BTreeMap<Epoch, ErrorCode>,
-    /// Whether everything was exchanged that the broker offered or lacked. If not,
-    /// call [`Client::sync`] again, after a while if the broker is
-    /// [rate-limiting](ErrorCode::RateLimited).
+    /// Whether everything was exchanged that the broker offered or lacked, and nothing
+    /// is [unpublished](Client::unpublished). If not, call [`Client::sync`] again, after a
+    /// while if the broker is [rate-limiting](ErrorCode::RateLimited), and on a new
+    /// connection if that changes nothing.
     pub complete: bool,
     /// What is known to be missing now, whatever the broker claims to have.
     pub gaps: Gaps,
@@ -41,8 +42,8 @@ struct Run {
     changes: Changes,
     published: BTreeSet<CommitId>,
     refused: BTreeMap<TopicKey, ErrorCode>,
-    /// What was asked for since the last commit was completed.
-    asked: BTreeSet<(TopicKey, Missing)>,
+    /// More was announced than there is room to look for.
+    overflow: bool,
 }
 
 impl<S: Store> Client<S> {
@@ -87,13 +88,17 @@ impl<S: Store> Client<S> {
             accepted,
             superseded,
             rejected,
+            ..
         } = run.changes;
         Ok(SyncReport {
             accepted,
             superseded,
             rejected,
             published: run.published,
-            complete: finished && refused.is_empty(),
+            complete: finished
+                && !run.overflow
+                && refused.is_empty()
+                && self.unpublished().is_empty(),
             refused,
             gaps: self.gaps(),
         })
@@ -104,14 +109,25 @@ impl<S: Store> Client<S> {
         conn: &mut Connection<T>,
         run: &mut Run,
     ) -> Result<(), Error> {
+        if conn.remotes.is_empty() {
+            // Another broker may have what the last one did not, and lists it again.
+            self.drop_hearsay(MAX_PENDING);
+        }
+        for topic in self.topics.values_mut() {
+            topic.inbox.retry();
+        }
         loop {
-            let before = run.changes.len();
-            for (id, key) in &self.evicted {
+            let before = run.changes.settled;
+            let keys: Vec<TopicKey> = self.topics.keys().copied().collect();
+            for (id, key) in self.evicted.iter().chain(&self.unstored) {
+                // An own one is here, and no broker may have it.
+                if self.kept.contains_key(id) {
+                    continue;
+                }
                 if let Some(topic) = self.topics.get_mut(key) {
                     topic.want(*id);
                 }
             }
-            let keys: Vec<TopicKey> = self.topics.keys().copied().collect();
             for key in &keys {
                 if self.concerns(key) {
                     self.pull(conn, *key, run)?;
@@ -127,44 +143,33 @@ impl<S: Store> Client<S> {
                 }
             }
             if self.enter()? || self.replace_start()? {
-                // What came before could not be placed.
                 conn.remotes
                     .values_mut()
                     .for_each(|remote| remote.cursor = None);
-                for topic in self.topics.values_mut() {
-                    topic.seen.clear();
-                    topic.settled.clear();
-                }
+                self.start_topics_over();
                 continue;
             }
-            // There is new room in the quarantine only if something was settled.
-            if self.evicted.is_empty() || run.changes.len() == before {
+            // Of those that found no room, the oldest did now, and there is room for others.
+            if self.evicted.is_empty() || run.changes.settled == before {
                 break;
             }
         }
-        self.drop_hearsay();
+        self.drop_hearsay(usize::MAX);
         self.push(conn, run)?;
         self.advance(conn, run)?;
         self.subscribe(conn)
     }
 
     /// Whether a topic can hold anything of interest. One of an earlier epoch can if
-    /// something is missing there, or if the transition to it is not here: it may
-    /// win against the one that this client followed.
+    /// something is missing there, or if the transition to it is not here: it may win
+    /// against the one that this client followed, or against one before that.
     fn concerns(&self, key: &TopicKey) -> bool {
         let Some((current, _)) = self.current_topic() else {
             return true;
         };
-        // A client that started from a snapshot knows of no epoch before it.
-        let started = self.transitions.values().map(|t| t.new_epoch).min();
-        let first = if self.branch.first.is_some() {
-            Some(Epoch(1))
-        } else {
-            started
-        };
         let known = || self.transitions.values().any(|t| t.new_topic == key.1);
         key.0 >= current
-            || (first.is_some_and(|first| key.0 >= first) && !known())
+            || (key.0 > Epoch::ZERO && !known())
             || self.topics.get(key).is_some_and(|t| !t.wanted.is_empty())
     }
 
@@ -265,8 +270,13 @@ impl<S: Store> Client<S> {
             for event in events.iter().filter(|e| (e.epoch, e.topic) == key) {
                 let id = event.commit;
                 remember(&mut remote.announced, id);
-                if !self.kept.contains_key(&id) && !topic.settled.contains(&id) {
-                    topic.announce(id, event.publisher);
+                if !self.kept.contains_key(&id)
+                    && !topic.settled.contains(&id)
+                    && !topic.announce(id, event.publisher)
+                {
+                    // Look at this page again when there is room.
+                    run.overflow = true;
+                    return Ok(());
                 }
             }
             let new = |id: &BlockId| !self.kept_blocks.contains(id) && !topic.seen.contains(id);
@@ -274,7 +284,7 @@ impl<S: Store> Client<S> {
             block_ids
                 .into_iter()
                 .for_each(|id| remember(&mut remote.blocks, id));
-            self.fetch(conn, key, fetch, Vec::new())?;
+            self.fetch(conn, key, main_inbox, fetch, Vec::new())?;
             self.take_in(key, run)?;
             if let Some(remote) = conn.remotes.get_mut(&key.1) {
                 remote.cursor = Some(cursor);
@@ -285,110 +295,176 @@ impl<S: Store> Client<S> {
         }
     }
 
+    /// Returns whether any of the blocks was one that a commit waited for whose turn it is.
     fn fetch<T: BrokerTransport>(
         &mut self,
         conn: &mut Connection<T>,
         key: TopicKey,
+        into: fn(&mut Topic) -> &mut Inbox,
         ids: Vec<BlockId>,
         digests: Vec<CommitId>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let Some(topic) = self.topics.get_mut(&key) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut awaited = false;
         let mut take = |block: OpaqueBlock| {
             remember(&mut topic.seen, block.id());
             // The broker checks that it is a block, and so did the connection.
-            let _ = topic.inbox.add_block(block.bytes());
+            awaited |= into(topic).add_block(block.bytes()).unwrap_or(false);
         };
         conn.by_digest(key.1, digests, &mut take)?;
-        conn.blocks(key.1, ids, &mut take)
+        conn.blocks(key.1, ids, &mut take)?;
+        Ok(awaited)
     }
 
-    /// Admit the commits that are complete.
-    fn take_in(&mut self, key: TopicKey, run: &mut Run) -> Result<(), Error> {
-        let Some(topic) = self.topics.get_mut(&key) else {
-            return Ok(());
-        };
-        for (sealed, opened) in topic.inbox.take_ready() {
-            run.asked.clear();
-            let id = opened.id();
-            self.evicted.remove(&id);
-            let held = Held {
-                topic: key,
-                sealed,
-                opened,
-            };
-            if let Some(topic) = self.topics.get_mut(&key) {
-                topic.wanted.remove(&id);
-                if self.repo.is_some() {
-                    remember(&mut topic.settled, id);
-                }
-            }
-            if self.repo.is_some() {
-                self.admit(held, &mut run.changes)?;
-            } else if self.is_entry(&held) {
-                self.entries.insert(id, held);
-            }
-        }
-        Ok(())
-    }
-
-    /// Ask for what is incomplete on a topic. Returns whether anything came of it.
-    fn repair<T: BrokerTransport>(
+    /// Ask for blocks by the names that an inbox gives them.
+    fn fetch_missing<T: BrokerTransport>(
         &mut self,
         conn: &mut Connection<T>,
         key: TopicKey,
-        run: &mut Run,
+        into: fn(&mut Topic) -> &mut Inbox,
+        missing: Vec<Missing>,
     ) -> Result<bool, Error> {
-        let limits = self.snapshot_limits();
-        let Some(topic) = self.topics.get(&key) else {
-            return Ok(false);
-        };
-        let mut missing = topic.inbox.missing();
-        let mut progress = false;
-        self.entries.retain(|_, entry| {
-            if entry.topic != key || entry.sealed.snapshot.is_some() {
-                return true;
-            }
-            match topic.inbox.snapshot(&entry.opened, limits) {
-                Ok(Ok((object, _))) => {
-                    entry.sealed.snapshot = Some(object);
-                    progress = true;
-                }
-                Ok(Err(parts)) => missing.extend(parts),
-                // Unusable, so there is no way to start here.
-                Err(_) => return false,
-            }
-            true
-        });
-        missing.retain(|m| run.asked.insert((key, *m)));
         let (mut ids, mut digests) = (Vec::new(), Vec::new());
-        for m in missing {
-            match m {
+        for name in missing {
+            match name {
                 Missing::Commit(id) => digests.push(id),
                 Missing::Object(root) => digests.push(CommitId(root.0)),
                 Missing::Block(id) => ids.push(id),
                 Missing::ReadSecret(_) => {}
             }
         }
-        if (ids.is_empty() && digests.is_empty()) || !self.open_topic(conn, key, run)? {
-            return Ok(progress);
-        }
-        self.fetch(conn, key, ids, digests)?;
-        self.take_in(key, run)?;
-        Ok(true)
+        self.fetch(conn, key, into, ids, digests)
     }
 
-    /// Stop looking for commits that only the broker says exist.
-    fn drop_hearsay(&mut self) {
-        if self.repo.is_none() {
-            return;
+    /// Admit the commits that are complete. Returns whether there are any.
+    fn take_in(&mut self, key: TopicKey, run: &mut Run) -> Result<bool, Error> {
+        let Some(topic) = self.topics.get_mut(&key) else {
+            return Ok(false);
+        };
+        let mut commits = Vec::new();
+        for (sealed, opened) in topic.inbox.take_ready() {
+            let id = opened.id();
+            topic.wanted.remove(&id);
+            self.evicted.remove(&id);
+            commits.push(Held {
+                topic: key,
+                sealed,
+                opened,
+            });
+            if self.repo.is_some() {
+                remember(&mut topic.settled, id);
+            }
         }
-        let needed = self.gaps().missing;
+        let any = !commits.is_empty();
+        if self.repo.is_some() {
+            self.admit(commits, &mut run.changes)?;
+        } else {
+            let entries = commits.into_iter().filter(|held| self.is_entry(held));
+            let entries: Vec<_> = entries.map(|held| (held.opened.id(), held)).collect();
+            self.entries.extend(entries);
+        }
+        Ok(any)
+    }
+
+    /// Ask for what is incomplete on a topic. Returns whether anything was completed.
+    ///
+    /// Each commit has its turn once in an [`Self::exchange`]: a broker need not have it,
+    /// and may lie about it. Between turns, blocks that somebody else needs may take the
+    /// place of what arrived, so the same block can be asked for more than once.
+    fn repair<T: BrokerTransport>(
+        &mut self,
+        conn: &mut Connection<T>,
+        key: TopicKey,
+        run: &mut Run,
+    ) -> Result<bool, Error> {
+        // All blocks of what was asked for last may have been here.
+        let mut any = self.take_in(key, run)?;
+        while let Some(topic) = self.topics.get_mut(&key) {
+            let missing = topic.inbox.missing();
+            let nothing = missing.iter().all(|m| matches!(m, Missing::ReadSecret(_)));
+            if nothing || !self.open_topic(conn, key, run)? {
+                break;
+            }
+            let awaited = self.fetch_missing(conn, key, main_inbox, missing)?;
+            any |= self.take_in(key, run)?;
+            let Some(topic) = self.topics.get_mut(&key) else {
+                break;
+            };
+            if !awaited && !topic.inbox.postpone() {
+                break;
+            }
+        }
+        let entries: Vec<CommitId> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.topic == key && entry.sealed.snapshot.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in entries {
+            // Other blocks can push parts of a large snapshot out of the first inbox.
+            any |= self.fetch_snapshot(conn, key, main_inbox, &id, run)?
+                || self.fetch_snapshot(conn, key, snapshot_inbox, &id, run)?;
+        }
+        Ok(any)
+    }
+
+    /// Fetch the snapshot of a transition to start from. Returns whether it is here now.
+    fn fetch_snapshot<T: BrokerTransport>(
+        &mut self,
+        conn: &mut Connection<T>,
+        key: TopicKey,
+        inbox: fn(&mut Topic) -> &mut Inbox,
+        id: &CommitId,
+        run: &mut Run,
+    ) -> Result<bool, Error> {
+        let limits = self.snapshot_limits();
+        let mut asked = BTreeSet::new();
+        loop {
+            let (Some(topic), Some(entry)) = (self.topics.get_mut(&key), self.entries.get_mut(id))
+            else {
+                return Ok(false);
+            };
+            let mut missing = match inbox(topic).snapshot(&entry.opened, limits) {
+                Ok(Ok((object, _))) => {
+                    entry.sealed.snapshot = Some(object);
+                    return Ok(true);
+                }
+                Ok(Err(missing)) => missing,
+                Err(_) => {
+                    // Unusable, so there is no way to start here.
+                    self.entries.remove(id);
+                    return Ok(false);
+                }
+            };
+            missing.retain(|name| asked.insert(*name));
+            if missing.is_empty() || !self.open_topic(conn, key, run)? {
+                return Ok(false);
+            }
+            self.fetch_missing(conn, key, inbox, missing)?;
+        }
+    }
+
+    /// Stop looking for commits that only the broker says exist, and for all but `most`
+    /// of those that a member announced and nothing builds on.
+    pub(crate) fn drop_hearsay(&mut self, most: usize) {
+        let mut needed = BTreeSet::new();
+        let mut announced = BTreeSet::new();
+        if let Some(repo) = &self.repo {
+            let again = self.evicted.keys().chain(self.unstored.keys());
+            needed.extend(repo.missing().chain(again.copied()));
+            let known = |id: &CommitId| !needed.contains(id);
+            announced = self
+                .announced_by_members()
+                .filter(known)
+                .take(most)
+                .collect();
+        }
         for topic in self.topics.values_mut() {
             let inbox = &mut topic.inbox;
             topic.wanted.retain(|id, _| {
-                let keep = needed.contains(id);
+                let keep = needed.contains(id) || announced.contains(id);
                 if !keep {
                     inbox.forget(id);
                 }
@@ -417,7 +493,11 @@ impl<S: Store> Client<S> {
             .collect();
         // Parents first, as others can use nothing without them.
         commits.sort_unstable();
-        let mut may_write = self.is_latest_epoch() && self.check_author().is_ok();
+        // Whoever was removed can still read this topic. But the admin has to publish what
+        // the transition will name.
+        let mut may_write = self.check_author().is_ok()
+            && !self.is_closed()
+            && (self.admin.is_some() || self.is_latest_epoch());
         if may_write {
             if let Some(code) = self.claim(conn, key)? {
                 run.refused.insert(key, code);
@@ -574,6 +654,14 @@ impl<S: Store> Client<S> {
         }
         Ok(())
     }
+}
+
+fn main_inbox(topic: &mut Topic) -> &mut Inbox {
+    &mut topic.inbox
+}
+
+fn snapshot_inbox(topic: &mut Topic) -> &mut Inbox {
+    &mut topic.snapshots
 }
 
 /// Split off a refusal that concerns one topic only.

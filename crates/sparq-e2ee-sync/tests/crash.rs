@@ -216,6 +216,165 @@ fn a_store_restored_from_an_old_copy_gets_a_new_replica_id() {
     assert!(b.gaps().is_empty(), "{:?}", b.skipped());
 }
 
+/// The backup has one lost edit, and the store it was taken from has made another edit
+/// since. Making the lost one again must not use the identity of that one.
+#[test]
+fn a_restored_store_makes_a_lost_edit_again_under_another_replica_id() {
+    for insert_it in [false, true] {
+        for newer_counts in [false, true] {
+            let disk = Disk::default();
+            let (world, broker, mut a) = lost_edit(&disk, insert_it);
+            let backup = disk.copy();
+            let other = common::broker();
+            // Either in the epoch that is over, which it has not heard of, or in the next.
+            let mut b = if newer_counts {
+                reopen(&world, &disk)
+            } else {
+                world.open(disk.clone(), 1)
+            };
+            if newer_counts {
+                sync(&mut b, &broker);
+            }
+            insert(&mut b, 5, 5);
+            sync(&mut b, &other);
+            drop(b);
+
+            let mut b = reopen(&world, &backup);
+            sync(&mut b, &other);
+            sync(&mut b, &broker);
+            let replica = || backup.read("client").unwrap();
+            let before = replica();
+            assert_eq!(b.reissue_lost().unwrap().len(), 1);
+            // If the other store had changed its replica id, the old one is free.
+            assert!(replica() != before || (insert_it && newer_counts));
+            assert_eq!(b.lost_writes().unwrap(), vec![]);
+            let b_again = reopen(&world, &backup);
+            assert_eq!(b_again.lost_writes().unwrap(), vec![]);
+            assert_eq!(b.reissue_lost().unwrap(), vec![]);
+            sync(&mut b, &broker);
+            sync(&mut a, &broker);
+            assert!(a.skipped().is_empty() && b.skipped().is_empty());
+            let expected = usize::from(newer_counts) + if insert_it { 2 } else { 0 };
+            assert_eq!(rows(&a).len(), expected);
+            assert_eq!(rows(&b), rows(&a));
+        }
+    }
+}
+
+/// As above, with two lost edits of which one removes what the other adds.
+#[test]
+fn a_restored_store_keeps_the_order_of_lost_edits() {
+    let (mut world, broker, disk) = (World::new(2), broker(), Disk::default());
+    let (mut a, mut b) = (world.client(0), world.open(disk.clone(), 1));
+    insert(&mut b, 1, 1);
+    b.edit([quad(2, 2)], [quad(1, 1)]).unwrap();
+    let backup = disk.copy();
+    insert(&mut b, 3, 3);
+    sync(&mut b, &common::broker());
+    let other = common::broker();
+    sync(&mut b, &other);
+    let keys = world.add_epoch(1);
+    let policy = HistoryPolicy::ForwardOnly;
+    world.begin(&mut a, keys, &[0, 1], policy).unwrap();
+    sync(&mut a, &broker);
+
+    let mut b = reopen(&world, &backup);
+    sync(&mut b, &other);
+    sync(&mut b, &broker);
+    let before = backup.read("client").unwrap();
+    assert_eq!(b.reissue_lost().unwrap().len(), 2);
+    assert_ne!(backup.read("client").unwrap(), before);
+    assert_eq!(rows(&b).len(), 1);
+    assert_eq!(b.lost_writes().unwrap(), vec![]);
+    sync(&mut b, &broker);
+    sync(&mut a, &broker);
+    assert_eq!(rows(&a), rows(&b));
+}
+
+/// What has to be found again after a crash is not lost.
+#[test]
+fn an_edit_whose_parent_is_gone_is_not_lost() {
+    let world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    sync(&mut a, &broker);
+    let mut b = world.open(disk.clone(), 1);
+    sync(&mut b, &broker);
+    insert(&mut b, 2, 2);
+    drop(b);
+    lose_what_others_wrote(&disk);
+    let mut b = world.open(disk, 1);
+    assert_eq!(b.gaps().missing.len(), 1);
+    assert_eq!(b.lost_writes().unwrap(), vec![]);
+    b.discard_lost().unwrap();
+    sync(&mut b, &broker);
+    assert_eq!(rows(&b).len(), 2);
+}
+
+/// The records of other members' commits are not written durably.
+fn lose_what_others_wrote(disk: &Disk) {
+    for name in disk.names() {
+        if name.starts_with("commit-") {
+            disk.clone().write(&name, b"", true).unwrap();
+        }
+    }
+}
+
+#[test]
+fn lost_writes_can_be_listed_while_an_own_transition_waits_for_its_parent() {
+    let mut world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut b = world.client(1);
+    insert(&mut b, 1, 1);
+    sync(&mut b, &broker);
+    let mut a = world.open(disk.clone(), 0);
+    sync(&mut a, &broker);
+    let keys = world.add_epoch(1);
+    let policy = HistoryPolicy::ForwardOnly;
+    world.begin(&mut a, keys, &[0, 1], policy).unwrap();
+    let label = a.frontier().cloned();
+    drop(a);
+    lose_what_others_wrote(&disk);
+    let access = [
+        world.publisher(0, 0),
+        world.administration(0),
+        world.publisher(keys, 0),
+    ];
+    let mut a = Client::open(disk, world.branch(), &access, Settings::default()).unwrap();
+    assert_eq!(a.lost_writes().unwrap(), vec![]);
+    a.discard_lost().unwrap();
+    sync(&mut a, &broker);
+    assert_eq!(a.frontier(), label.as_ref());
+    assert_eq!(a.lost_writes().unwrap(), vec![]);
+}
+
+/// An own commit that had no room while its parent was missing is on the disk, and no
+/// broker has it.
+#[test]
+fn an_own_edit_that_had_no_room_is_taken_from_the_store() {
+    let world = World::new(2);
+    let (broker, disk) = (broker(), Disk::default());
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    sync(&mut a, &broker);
+    let mut b = world.open(disk.clone(), 1);
+    sync(&mut b, &broker);
+    for i in 0..6 {
+        insert(&mut b, 10 + i, i);
+    }
+    drop(b);
+    lose_what_others_wrote(&disk);
+    let mut settings = Settings::default();
+    settings.repo.max_quarantined = 2;
+    let access = [world.publisher(0, 1)];
+    let mut b = Client::open(disk, world.branch(), &access, settings).unwrap();
+    assert!(!b.gaps().is_empty());
+    let report = sync(&mut b, &broker);
+    assert!(report.complete && report.gaps.is_empty(), "{report:?}");
+    assert_eq!(rows(&b).len(), 7);
+}
+
 #[test]
 fn a_damaged_record_is_fetched_again_unless_it_is_the_only_copy() {
     let world = World::new(2);

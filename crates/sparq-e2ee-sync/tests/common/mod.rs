@@ -2,7 +2,7 @@
 #![allow(dead_code)] // each test file uses a part of this
 
 use oxrdf::{GraphName, Literal, NamedNode, Quad};
-use sparq_e2ee_ng::broker_protocol::BrokerTransport;
+use sparq_e2ee_ng::broker_protocol::{BrokerTransport, OpaqueBlock, Response, WireLimits};
 use sparq_e2ee_ng::capability::{base_grant, PublicGrant, Validity};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{BranchId, CommitId, Epoch, RepoId, Secret32, TopicId};
@@ -71,6 +71,11 @@ impl World {
             k_read: Secret32::random(),
         });
         self.epochs.len() - 1
+    }
+
+    /// Give up the keys that were made up last, for an epoch that never began.
+    pub fn drop_last_epoch(&mut self) {
+        self.epochs.pop();
     }
 
     fn grant(&self, keys: usize) -> PublicGrant {
@@ -271,6 +276,68 @@ pub fn sync_unreliably<S: Store>(
         }
     }
     panic!("no connection got through")
+}
+
+// ----- a broker that lies ------------------------------------------------
+
+/// Passes on what `lie` makes of each answer.
+pub struct Lying<T, F> {
+    pub link: T,
+    pub lie: F,
+}
+
+impl<T: BrokerTransport, F: FnMut(&mut Response)> BrokerTransport for Lying<T, F> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.link.send(frame)
+    }
+
+    fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let Some(frame) = self.link.recv()? else {
+            return Ok(None);
+        };
+        let limits = WireLimits::default().parser_limits();
+        let (id, mut response) = Response::decode(&frame, limits).unwrap();
+        (self.lie)(&mut response);
+        Ok(Some(response.encode(id)))
+    }
+}
+
+pub fn sync_with<S: Store>(
+    client: &mut Client<S>,
+    broker: &SharedBroker,
+    lie: impl FnMut(&mut Response),
+) -> Result<SyncReport, Error> {
+    let link = Lying {
+        link: link(broker),
+        lie,
+    };
+    let limits = ConnectionLimits {
+        max_requests_per_sync: 5000,
+        ..ConnectionLimits::default()
+    };
+    client.sync(&mut Connection::open(link, limits)?, NOW)
+}
+
+/// Deny that a commit exists.
+pub fn hide(commit: CommitId) -> impl FnMut(&mut Response) {
+    move |response| match response {
+        Response::SyncResp { events, .. } => events.retain(|e| e.commit != commit),
+        Response::Blocks { found, missing, .. } => {
+            let (gone, rest) = std::mem::take(found)
+                .into_iter()
+                .partition(|b| b.commit_id() == commit);
+            *found = rest;
+            missing.extend(gone.iter().map(OpaqueBlock::id));
+        }
+        Response::Commits { found, missing, .. } => {
+            let before = found.len();
+            found.retain(|b| b.commit_id() != commit);
+            if found.len() < before {
+                missing.push(commit);
+            }
+        }
+        _ => {}
+    }
 }
 
 // ----- store ---------------------------------------------------------------

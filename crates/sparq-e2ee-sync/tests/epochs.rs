@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use sparq_e2ee_ng::broker_protocol::Response;
 use sparq_e2ee_ng::capability::Capability;
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::Secret32;
@@ -118,6 +119,22 @@ fn a_commit_by_someone_who_is_not_a_publisher_is_rejected() {
         [commit]
     );
     assert!(rows(&a).is_empty());
+}
+
+/// The same with an unknown parent: it is not worth waiting for.
+#[test]
+fn a_commit_that_can_never_count_leaves_no_gap() {
+    let mut world = World::new(2);
+    let (broker, mistaken) = (broker(), world.branch());
+    world.first = [0].into();
+    let (access, store) = ([world.publisher(0, 1)], MemoryStore::default());
+    let mut b = Client::open(store, mistaken, &access, Settings::default()).unwrap();
+    let hidden = insert(&mut b, 6, 6);
+    insert(&mut b, 7, 7);
+    sync(&mut b, &broker);
+    let mut a = world.client(0);
+    let report = sync_with(&mut a, &broker, hide(hidden)).unwrap();
+    assert!(report.gaps.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -393,4 +410,133 @@ fn a_rival_of_an_earlier_epoch_is_found_late() {
         assert_eq!(a.conflicting_transitions(), twin.conflicting_transitions());
         outcomes[usize::from(a.lost_writes().unwrap().is_empty())] += 1;
     }
+}
+
+/// Another device of the admin went on from an epoch that lost, and this one was given
+/// the access to both of its epochs. Nothing of that ends the epoch that won.
+#[test]
+fn the_grants_of_a_losing_line_do_not_close_the_winning_epoch() {
+    let mut twin_won = 0;
+    while twin_won < 3 {
+        let mut world = World::new(1);
+        let broker = broker();
+        let (mut a, mut twin) = (world.client(0), world.client(0));
+        insert(&mut a, 1, 1);
+        sync(&mut a, &broker);
+        sync(&mut twin, &broker);
+        let keys = [1, 2, 1, 2].map(|epoch| world.add_epoch(epoch));
+        for keys in &keys[..2] {
+            world.begin(&mut a, *keys, &[0], FORWARD).unwrap();
+            sync(&mut a, &broker);
+        }
+        world.begin(&mut twin, keys[2], &[0], FORWARD).unwrap();
+        sync(&mut twin, &broker);
+        insert(&mut twin, 5, 5);
+        for keys in &keys[..2] {
+            twin.import(&world.publisher(*keys, 0)).unwrap();
+        }
+        let report = sync(&mut twin, &broker);
+        assert!(report.complete, "{report:?}");
+        if twin.frontier().unwrap().epoch.0 != 1 {
+            assert_eq!(twin.lost_writes().unwrap().len(), 1);
+            continue;
+        }
+        twin_won += 1;
+        assert!(report.gaps.is_empty(), "{report:?}");
+        assert!(twin.unpublished().is_empty());
+        insert(&mut twin, 6, 6);
+        sync(&mut twin, &broker);
+        world.begin(&mut twin, keys[3], &[0], FORWARD).unwrap();
+        sync(&mut twin, &broker);
+        a.import(&world.publisher(keys[2], 0)).unwrap();
+        a.import(&world.publisher(keys[3], 0)).unwrap();
+        sync(&mut a, &broker);
+        assert_eq!(rows(&a), rows(&twin));
+        assert_eq!(rows(&a).len(), 3);
+    }
+}
+
+/// The store failed while an epoch began, so the admin opens it again with the access
+/// that was kept, as it has to. The broker may have lost everything meanwhile.
+#[test]
+fn an_epoch_can_begin_with_its_access_already_known() {
+    for broker_is_new in [false, true] {
+        let mut world = World::new(2);
+        let (mut broker, disk) = (broker(), Disk::default());
+        let mut a = world.open(disk.clone(), 0);
+        insert(&mut a, 1, 1);
+        sync(&mut a, &broker);
+        let keys = world.add_epoch(1);
+        disk.fail_after(Some(0));
+        let begun = world.begin(&mut a, keys, &[0, 1], FORWARD);
+        assert!(matches!(begun, Err(Error::StoreIo(_))));
+        disk.fail_after(None);
+        drop(a);
+
+        let access = [
+            world.publisher(0, 0),
+            world.administration(0),
+            world.publisher(keys, 0),
+        ];
+        let mut a = Client::open(disk, world.branch(), &access, Settings::default()).unwrap();
+        assert!(matches!(a.edit([quad(2, 2)], []), Err(Error::EpochClosed)));
+        if broker_is_new {
+            broker = common::broker();
+        }
+        let report = sync(&mut a, &broker);
+        assert_eq!(report.published.len(), usize::from(broker_is_new));
+        assert!(report.complete && a.unpublished().is_empty(), "{report:?}");
+        world.begin(&mut a, keys, &[0, 1], FORWARD).unwrap();
+        insert(&mut a, 2, 2);
+        assert_eq!(sync(&mut a, &broker).published.len(), 2);
+
+        let mut b = world.client(1);
+        b.import(&world.publisher(keys, 1)).unwrap();
+        assert!(sync(&mut b, &broker).gaps.is_empty());
+        assert_eq!(rows(&b), rows(&a));
+        assert_eq!(rows(&b).len(), 2);
+    }
+}
+
+/// A member that was told of the next epoch keeps its late edit to itself: whoever was
+/// removed can still read the old topic.
+#[test]
+fn an_edit_that_comes_too_late_is_not_uploaded() {
+    let (world, broker, [_, mut b, _]) = removal();
+    let late = insert(&mut b, 5, 5);
+    b.import(&world.publisher(1, 1)).unwrap();
+    let next = world.topic(1);
+    let withhold = |response: &mut Response| {
+        if let Response::SyncResp { events, .. } = response {
+            events.retain(|e| e.topic != next);
+        }
+    };
+    // A broker that says that the old topic is retired, and one that knows nothing.
+    for broker in [&broker, &common::broker()] {
+        let report = sync_with(&mut b, broker, withhold).unwrap();
+        assert!(report.published.is_empty());
+        assert!(!report.complete && report.gaps.epoch_closed, "{report:?}");
+    }
+    assert!(b.unpublished().contains(&late));
+    assert!(sync(&mut b, &broker).complete);
+    assert_eq!(b.lost_writes().unwrap().len(), 1);
+}
+
+/// Two transitions out of one epoch would compete, so one device must not begin what
+/// another one has begun.
+#[test]
+fn an_epoch_that_is_known_to_exist_is_not_begun_again() {
+    let mut world = World::new(1);
+    let broker = broker();
+    let (mut a, mut twin) = (world.client(0), world.client(0));
+    let keys = [world.add_epoch(1), world.add_epoch(1)];
+    world.begin(&mut a, keys[0], &[0], FORWARD).unwrap();
+    twin.import(&world.publisher(keys[0], 0)).unwrap();
+    // It was told of the epoch, but the transition is not here yet.
+    let begun = world.begin(&mut twin, keys[1], &[0], FORWARD);
+    assert!(matches!(begun, Err(Error::EpochClosed)), "{begun:?}");
+    sync(&mut a, &broker);
+    sync(&mut twin, &broker);
+    assert_eq!(twin.frontier(), a.frontier());
+    assert!(twin.conflicting_transitions().is_empty());
 }

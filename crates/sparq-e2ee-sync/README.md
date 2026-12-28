@@ -65,12 +65,14 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   to leaves no trace. A broker that lost everything gets the current epoch back from any
   publisher; commits of earlier epochs are not uploaded again.
 - **Query.** The sparq engine runs over the local dataset and never waits for a broker. Each
-  answer names its epoch and frontier.
+  answer names its epoch and frontier. `query` and `update` refuse `SERVICE` and `LOAD`, however the
+  engine was built. Entry points that you call on `Client::graph` do not refuse `SERVICE`.
 - **Edit.** A SPARQL Update is evaluated once, here, and becomes the quads it deletes and
   inserts. It is stored before it counts, and it counts before it is published.
 - **Epochs.** `begin_epoch` removes and admits members. Edits that the admin had not received
   by then do not count. `lost_writes` lists them, and only `reissue_lost` makes them again.
   Members that begin at a later epoch start from the snapshot of a `HistoryRekeyed` transition.
+  If two devices of the admin began the same epoch, all members end up in the same one.
 
 ### What is stored, and what is not
 
@@ -81,15 +83,19 @@ assert!(answer.gaps.is_empty());            // nothing is known to be missing
   application keeps it. An own commit whose epoch has no access is an error.
 - **In memory only:** the dataset in plaintext, and query results. Opening a store replays all
   commits. The dataset is not erased when it is dropped.
+- An opened store has the dataset and lost writes that it had before. Copies of a commit that
+  somebody sealed again are stored only if other commits build on them.
 - A store that was copied, or restored from a backup, goes on under a new replica id once the
-  branch shows edits it does not know. Run only one of two copies: edits that both make before
-  they learn of each other can be skipped, which `Gaps::skipped` reports.
+  branch shows edits it does not know, also for `reissue_lost`. Sync before the first edit, and run
+  only one of two copies: edits that both make before they learn of each other can be skipped, which
+  `Gaps::skipped` reports.
 
 ### Limits
 
+- Access to an epoch closes the one before it. So give it out only after the transition was synced:
+  if the transition is lost, open the other stores without that access, and begin the epoch again.
 - The whole history of the epochs a client has access to is kept. Nothing is pruned.
-- A joining member compares nothing with the admin's snapshot, so it relies on the admin for
-  what came before.
+- A joining member relies on the admin's snapshot for what came before it.
 - A branch takes edits under at most 4096 replica ids. Each store has one, and gets another
   when it edits after an edit was lost, or after it was copied or restored.
 - Every edit is one commit, published at the next sync. The broker sees when and how much.

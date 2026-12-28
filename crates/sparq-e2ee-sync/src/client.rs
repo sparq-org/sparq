@@ -38,8 +38,10 @@ pub struct Branch {
 /// result.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
-    /// Blocks held per epoch while their commit is incomplete, in bytes. It has to
-    /// exceed the size of the largest commit and snapshot.
+    /// Blocks held per epoch while their commit is incomplete, in bytes, and as many again
+    /// while a client without epoch 0 fetches the snapshot to start from. 40 MiB are enough
+    /// for every valid commit; with less, one that does not fit is asked for until the
+    /// connection allows no more requests. A snapshot has to fit, too.
     pub max_inbox_bytes: usize,
     /// Commits held while a parent is missing.
     pub repo: RepoLimits,
@@ -102,6 +104,10 @@ const MAX_REMEMBERED: usize = 1 << 20;
 /// them soon after it lists them, so only invented ones add up.
 const MAX_ANNOUNCED: usize = 1 << 16;
 
+/// How many of them to still look for on another connection. The rest is announced
+/// there again, if it exists.
+pub(crate) const MAX_PENDING: usize = 1 << 10;
+
 pub(crate) fn remember<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, item: T) {
     if set.len() < MAX_REMEMBERED {
         set.insert(item);
@@ -114,6 +120,8 @@ pub(crate) struct Topic {
     pub(crate) grant: PublicGrant,
     pub(crate) writer: Option<Writer>,
     pub(crate) inbox: Inbox,
+    /// For the blocks of a snapshot that find no room in `inbox`.
+    pub(crate) snapshots: Inbox,
     /// The commits the inbox looks for, and who announced them.
     pub(crate) wanted: BTreeMap<CommitId, BTreeSet<[u8; PUBLIC_KEY_LEN]>>,
     /// Commits that were taken in and are not stored, since they do not count.
@@ -123,12 +131,13 @@ pub(crate) struct Topic {
 }
 
 impl Topic {
-    fn new(k_read: Secret32, grant: PublicGrant, inbox: Inbox) -> Self {
+    fn new(k_read: Secret32, grant: PublicGrant, [inbox, snapshots]: [Inbox; 2]) -> Self {
         Topic {
             k_read,
             grant,
             writer: None,
             inbox,
+            snapshots,
             wanted: BTreeMap::new(),
             settled: HashSet::new(),
             seen: HashSet::new(),
@@ -141,11 +150,14 @@ impl Topic {
         self.wanted.entry(id).or_default()
     }
 
-    /// Look for a commit because `publisher` announced it.
-    pub(crate) fn announce(&mut self, id: CommitId, publisher: [u8; PUBLIC_KEY_LEN]) {
-        if self.wanted.len() < MAX_ANNOUNCED || self.wanted.contains_key(&id) {
+    /// Look for a commit because `publisher` announced it. Returns whether there is room.
+    #[must_use]
+    pub(crate) fn announce(&mut self, id: CommitId, publisher: [u8; PUBLIC_KEY_LEN]) -> bool {
+        let room = self.wanted.len() < MAX_ANNOUNCED || self.wanted.contains_key(&id);
+        if room {
             self.want(id).insert(publisher);
         }
+        room
     }
 }
 
@@ -164,7 +176,8 @@ pub(crate) struct Kept {
     pub(crate) content: Option<(u64, ContentId)>,
 }
 
-/// A commit in memory. It is stored once it counts.
+/// A commit in memory. It is stored once it counts, and a transition also if it lost, as
+/// it may win later.
 #[derive(Clone)]
 pub(crate) struct Held {
     pub(crate) topic: TopicKey,
@@ -176,6 +189,12 @@ impl Held {
     fn content(&self) -> Option<(u64, ContentId)> {
         self.opened.commit().map(|c| (c.clock, c.content_id()))
     }
+
+    /// Where its parents are.
+    fn parent_topic(&self) -> TopicKey {
+        let transition = self.opened.transition();
+        transition.map_or(self.topic, |t| (t.old_epoch, t.old_topic))
+    }
 }
 
 /// What admitting commits led to.
@@ -184,12 +203,8 @@ pub(crate) struct Changes {
     pub(crate) accepted: BTreeSet<CommitId>,
     pub(crate) superseded: BTreeSet<CommitId>,
     pub(crate) rejected: Vec<(CommitId, Rejection)>,
-}
-
-impl Changes {
-    pub(crate) fn len(&self) -> usize {
-        self.accepted.len() + self.superseded.len() + self.rejected.len()
-    }
+    /// How many commits were settled, also again.
+    pub(crate) settled: usize,
 }
 
 /// A member's replica of one encrypted branch.
@@ -201,7 +216,8 @@ pub struct Client<S> {
     settings: Settings,
     pub(crate) branch: Branch,
     pub(crate) admin: Option<SecretSigningKey>,
-    latest_grant: Option<PublicGrant>,
+    /// The epochs of this branch that the admin gave access to.
+    grants: BTreeSet<TopicKey>,
     pub(crate) topics: BTreeMap<TopicKey, Topic>,
     /// `None` until a member without epoch 0 has found where to start.
     pub(crate) repo: Option<Repo>,
@@ -209,9 +225,18 @@ pub struct Client<S> {
     pub(crate) kept: HashMap<CommitId, Kept>,
     pub(crate) kept_blocks: HashSet<BlockId>,
     held: HashMap<CommitId, Held>,
-    /// Pushed out of a full quarantine; to be fetched again.
+    /// Found no room in the quarantine; to be admitted again.
     pub(crate) evicted: BTreeMap<CommitId, TopicKey>,
-    pub(crate) counted: HashSet<ContentId>,
+    /// Whether a commit counts, if that is known. One that waits for a parent is not
+    /// in it.
+    verdicts: HashMap<ContentId, bool>,
+    /// Commits to fetch again although they are settled, and where: a stored one names
+    /// them, and the store cannot be read again without them.
+    pub(crate) unstored: BTreeMap<CommitId, TopicKey>,
+    /// What own commits contain.
+    own_contents: HashSet<ContentId>,
+    /// Own replica ids under which a commit is known that this store did not make.
+    pub(crate) shared: BTreeSet<ReplicaId>,
     /// Transitions that count or did.
     pub(crate) transitions: BTreeMap<CommitId, EpochTransition>,
     /// Transitions that this client can start from once it has their snapshot.
@@ -285,7 +310,7 @@ impl<S: Store> Client<S> {
             settings,
             branch,
             admin: None,
-            latest_grant: None,
+            grants: BTreeSet::new(),
             topics: BTreeMap::new(),
             repo: None,
             data: Materialized::new(dataset),
@@ -296,7 +321,10 @@ impl<S: Store> Client<S> {
             kept,
             held: HashMap::new(),
             evicted: BTreeMap::new(),
-            counted: HashSet::new(),
+            verdicts: HashMap::new(),
+            unstored: BTreeMap::new(),
+            own_contents: HashSet::new(),
+            shared: BTreeSet::new(),
             transitions: BTreeMap::new(),
             entries: BTreeMap::new(),
             replica,
@@ -361,16 +389,7 @@ impl<S: Store> Client<S> {
         if let Some(k_read) = capability.read_secret_for(&trust.branch, grant.epoch) {
             self.add_topic((grant.epoch, topic), k_read, grant, writer)?;
         }
-        if let Some(repo) = &mut self.repo {
-            repo.note_grant(grant)?;
-        }
-        if self
-            .latest_grant
-            .as_ref()
-            .is_none_or(|g| g.epoch < grant.epoch)
-        {
-            self.latest_grant = Some(grant.clone());
-        }
+        self.grants.insert((grant.epoch, topic));
         self.admin = capability.admin_key().or(self.admin.take());
         Ok(())
     }
@@ -382,13 +401,9 @@ impl<S: Store> Client<S> {
         grant: &PublicGrant,
         writer: Option<Writer>,
     ) -> Result<(), Error> {
-        let BranchTrust { repo, branch, .. } = self.branch.trust;
-        let bytes = self.settings.max_inbox_bytes;
-        let topic = self.topics.entry(key).or_insert_with(|| {
-            let mut inbox = Inbox::new(repo, branch, bytes);
-            inbox.add_read_secret(key.0, k_read.clone());
-            Topic::new(k_read.clone(), grant.clone(), inbox)
-        });
+        let inboxes = [(); 2].map(|()| self.new_inbox(key.0, k_read));
+        let topic = self.topics.entry(key);
+        let topic = topic.or_insert_with(|| Topic::new(k_read.clone(), grant.clone(), inboxes));
         if topic.k_read.expose() != k_read.expose() {
             return Err(schema("another read secret is known for this topic"));
         }
@@ -397,6 +412,28 @@ impl<S: Store> Client<S> {
             topic.writer = writer.or(topic.writer.take());
         }
         Ok(())
+    }
+
+    fn new_inbox(&self, epoch: Epoch, k_read: &Secret32) -> Inbox {
+        let BranchTrust { repo, branch, .. } = self.branch.trust;
+        let mut inbox = Inbox::new(repo, branch, self.settings.max_inbox_bytes);
+        inbox.add_read_secret(epoch, k_read.clone());
+        inbox
+    }
+
+    /// Fetch everything again that was listed, because what came before could not be
+    /// placed.
+    pub(crate) fn start_topics_over(&mut self) {
+        for key in self.topics.keys().copied().collect::<Vec<_>>() {
+            let k_read = self.topics.get(&key).map(|t| t.k_read.clone());
+            let snapshots = k_read.map(|k_read| self.new_inbox(key.0, &k_read));
+            if let (Some(topic), Some(snapshots)) = (self.topics.get_mut(&key), snapshots) {
+                topic.snapshots = snapshots;
+                topic.seen.clear();
+                topic.settled.clear();
+                topic.inbox.retry();
+            }
+        }
     }
 
     // preflight-allow: guard-untested — tests/crash.rs fails without it, by behaviour
@@ -444,34 +481,32 @@ impl<S: Store> Client<S> {
                 self.kept_blocks.remove(&block);
             }
         }
-        // Parents first, so that none has to wait in quarantine.
-        found.sort_by_key(|held| held.content().map(|(clock, _)| clock));
+        // Parents first, so that none has to wait in quarantine without need.
+        found.sort_by_key(|held| (held.content().map(|(clock, _)| clock), held.opened.id()));
+        for held in &found {
+            let own = self.kept.get(&held.opened.id()).map(|k| k.own.is_some());
+            if let (Some(true), Some((_, content))) = (own, held.content()) {
+                self.own_contents.insert(content);
+            }
+        }
         if self.repo.is_none() {
             if let Some(first) = &self.branch.first {
                 let repo = Repo::new(self.branch.trust, first.clone(), self.settings.repo)?;
-                self.start(repo)?;
+                self.repo = Some(repo);
             } else {
                 let entries = found.iter().filter(|held| self.is_entry(held));
                 self.entries = entries
                     .map(|held| (held.opened.id(), held.clone()))
                     .collect();
-                self.enter()?;
+                if self.enter()? {
+                    return Ok(());
+                }
             }
         }
         if self.repo.is_some() {
-            for held in found {
-                self.admit(held, &mut Changes::default())?;
-            }
+            self.admit(found, &mut Changes::default())?;
         }
         self.refresh()
-    }
-
-    fn start(&mut self, mut repo: Repo) -> Result<(), Error> {
-        if let Some(grant) = &self.latest_grant {
-            repo.note_grant(grant)?;
-        }
-        self.repo = Some(repo);
-        Ok(())
     }
 
     /// Whether this is a transition that a client without epoch 0 can start from.
@@ -504,12 +539,15 @@ impl<S: Store> Client<S> {
             let Some(repo) = self.join_at(&held) else {
                 continue;
             };
-            self.start(repo)?;
+            self.repo = Some(repo);
             self.entries.clear();
             self.transitions
                 .extend(held.opened.transition().map(|t| (id, t.clone())));
-            self.keep(held, None)?;
-            self.settle(id, true);
+            self.verdicts
+                .extend(held.content().map(|(_, content)| (content, true)));
+            self.keep_start(held)?;
+            // What is here already can be placed now.
+            self.load()?;
             return Ok(true);
         }
         Ok(false)
@@ -528,27 +566,66 @@ impl<S: Store> Client<S> {
         Repo::join_transition(self.branch.trust, &held.opened, snapshot, limits).ok()
     }
 
-    /// Take one commit into the history, and store what counts.
-    pub(crate) fn admit(&mut self, held: Held, changes: &mut Changes) -> Result<(), Error> {
-        let parents = held.opened.commit().map(|c| c.parents.clone());
-        if self.admit_one(held, changes)? == Some(Status::Quarantined) {
-            // The history does not remember every id of a commit that was sealed
-            // more than once, so a parent can be here and missing all the same.
-            for parent in parents.into_iter().flatten() {
-                if let Some(parent) = self.find(&parent)? {
-                    self.admit_one(parent, changes)?;
-                }
+    /// Take commits into the history, and store what counts. In the end the history has
+    /// all that is here and that it can use, whatever the order.
+    pub(crate) fn admit(&mut self, commits: Vec<Held>, changes: &mut Changes) -> Result<(), Error> {
+        let before = changes.settled;
+        for held in commits {
+            self.admit_one(held, changes)?;
+        }
+        self.recall(changes.settled > before, changes)?;
+        self.want_missing();
+        let rival = self.repo.as_ref().and_then(Repo::rebuild_required);
+        if let Some(id) = rival.filter(|id| !self.entries.contains_key(id)) {
+            // It takes the place of the transition this client started from.
+            if let Some(held) = self.find(&id)?.filter(|held| self.is_entry(held)) {
+                self.entries.insert(id, held);
             }
         }
         Ok(())
     }
 
-    /// A commit that was admitted before.
+    /// Admit again what the history lacks although it is here. It forgets commits that come
+    /// too late, and a transition that is learnt later can need them after all; it does not
+    /// remember every id of a commit that was sealed more than once; and it may have had no
+    /// `room` for some.
+    fn recall(&mut self, mut room: bool, changes: &mut Changes) -> Result<(), Error> {
+        let mut tried = BTreeSet::new();
+        loop {
+            let Some(repo) = &self.repo else {
+                return Ok(());
+            };
+            let here = |id: &CommitId| !tried.contains(id) && self.is_here(id);
+            let evicted = self.evicted.keys().copied().filter(|_| room);
+            let Some(id) = repo.missing().chain(evicted).find(here) else {
+                return Ok(());
+            };
+            tried.insert(id);
+            let Some(held) = self.find(&id)? else {
+                continue;
+            };
+            let before = changes.settled;
+            self.evicted.remove(&id);
+            self.admit_one(held, changes)?;
+            if changes.settled > before {
+                // Now there is more room, and others can be placed.
+                room = true;
+                tried.clear();
+            }
+        }
+    }
+
+    /// Whether [`Self::find`] would find a commit.
+    fn is_here(&self, id: &CommitId) -> bool {
+        let kept = || self.kept.get(id).map(|k| &k.topic);
+        self.held.contains_key(id) || kept().is_some_and(|topic| self.topics.contains_key(topic))
+    }
+
     fn find(&self, id: &CommitId) -> Result<Option<Held>, Error> {
         if let Some(held) = self.held.get(id) {
             return Ok(Some(held.clone()));
         }
-        let Some(kept) = self.kept.get(id).filter(|k| k.content.is_some()) else {
+        let Some(kept) = self.kept.get(id) else {
             return Ok(None);
         };
         let Some(topic) = self.topics.get(&kept.topic) else {
@@ -564,27 +641,30 @@ impl<S: Store> Client<S> {
         }))
     }
 
-    fn admit_one(&mut self, held: Held, changes: &mut Changes) -> Result<Option<Status>, Error> {
+    fn admit_one(&mut self, held: Held, changes: &mut Changes) -> Result<(), Error> {
+        self.look_for_other_store(&held)?;
         let Some(repo) = &mut self.repo else {
-            return Ok(None);
+            return Ok(());
         };
         let id = held.opened.id();
         let report = repo.admit(held.opened.clone());
         if let (Some(kept), Some(content)) = (self.kept.get_mut(&id), held.content()) {
             kept.content = Some(content);
         }
-        if self.branch.first.is_none() && repo.rebuild_required() == Some(id) {
-            // It takes the place of the transition this client started from.
-            self.entries.insert(id, held.clone());
-        }
-        // Anyone can seal a commit again, and others may name either as a parent. The
-        // history cannot be read again without both.
-        let store = report.status == Status::Duplicate || held.opened.transition().is_some();
+        changes.settled += report.accepted.len()
+            + report.superseded.len()
+            + report.rejected.len()
+            + report.before_base.len();
         self.held.insert(id, held);
         for id in report.superseded {
-            self.settle(id, false);
+            let is_transition = self.settle(id, false);
             changes.accepted.remove(&id);
             changes.superseded.insert(id);
+            if self.kept.contains_key(&id) || is_transition && !self.is_copy_of_stored(&id) {
+                // Without its ancestors nobody could tell this again, and a transition may
+                // still win.
+                self.keep_with_parents(id)?;
+            }
         }
         for id in report.accepted {
             self.settle(id, true);
@@ -592,73 +672,162 @@ impl<S: Store> Client<S> {
             changes.accepted.insert(id);
             self.keep_with_parents(id)?;
         }
+        for id in report.before_base {
+            // If it has an effect, that is in the snapshot this client started from.
+            self.note_verdict(&id, false);
+            self.held.remove(&id);
+        }
         for (id, why) in report.rejected {
+            self.note_verdict(&id, false);
             self.held.remove(&id);
             changes.rejected.push((id, why));
         }
         let evicted = (report.status == Status::Evicted).then_some(id);
         for id in report.evicted.into_iter().chain(evicted) {
-            if let Some(held) = self.held.remove(&id) {
-                self.evicted.insert(id, held.topic);
-            }
+            self.evict(id);
         }
-        match &report.status {
-            Status::Quarantined => self.want_parents(&id),
-            Status::Accepted | Status::Evicted | Status::Rejected(_) => {}
-            _ if store => self.keep_with_parents(id)?,
-            // The repo has it, in case a transition learnt later counts it.
-            _ if self
-                .repo
-                .as_ref()
-                .is_some_and(|r| r.payloads(&id).is_some()) => {}
-            _ => {
-                self.held.remove(&id);
-            }
+        // The rest is held as long as it is of use: the history has it, in case a
+        // transition learnt later counts it, or something here builds on it. Copies of a
+        // commit are neither, and everybody who can read it can make them.
+        let settled = matches!(report.status, Status::Duplicate | Status::Superseded);
+        let known = self.repo.as_ref().is_some_and(|r| r.contains(&id));
+        if self.unstored.remove(&id).is_some() {
+            self.keep_with_parents(id)?;
         }
-        Ok(Some(report.status))
+        let kept = self.kept.contains_key(&id);
+        if settled && (kept || !known) && !self.is_parent_of_held(&id) {
+            self.held.remove(&id);
+        }
+        Ok(())
     }
 
-    fn want_parents(&mut self, id: &CommitId) {
-        let Some(held) = self.held.get(id) else {
+    fn is_parent_of_held(&self, id: &CommitId) -> bool {
+        let mut held = self.held.values().filter_map(|h| h.opened.commit());
+        held.any(|commit| commit.parents.contains(id))
+    }
+
+    /// Take note if this store does not know a commit that was made with the same replica
+    /// id: another store was a copy of this one, or this one was replaced by an old copy.
+    /// Only such commits are stored before they count.
+    fn look_for_other_store(&mut self, held: &Held) -> Result<(), Error> {
+        let (Some(commit), Some((_, content))) = (held.opened.commit(), held.content()) else {
+            return Ok(());
+        };
+        let topic = self.topics.get(&held.topic);
+        let writer = topic.and_then(|t| t.writer.as_ref());
+        if writer.is_none_or(|w| w.key.public().to_bytes() != *commit.author.as_bytes())
+            || self.own_contents.contains(&content)
+        {
+            return Ok(());
+        }
+        // What cannot be read uses up nothing.
+        let Ok(Some(envelope)) = self.envelope(held.topic, &held.sealed) else {
+            return Ok(());
+        };
+        let origin = envelope.origin();
+        if *origin == self.replica || self.used.contains_key(origin) {
+            self.shared.insert(origin.clone());
+            self.keep(held.clone(), None)?;
+        }
+        Ok(())
+    }
+
+    /// There was no room for a commit.
+    fn evict(&mut self, id: CommitId) {
+        let Some(held) = self.held.remove(&id) else {
             return;
         };
-        let transition = held.opened.transition();
-        let source = transition.map_or(held.topic, |t| (t.old_epoch, t.old_topic));
-        let Some(topic) = self.topics.get_mut(&source) else {
+        let author = held.opened.commit().map(|c| c.author);
+        let can_count = held.opened.transition().is_some()
+            || author.is_none_or(|key| self.can_publish(&held.topic, key.as_bytes()));
+        if can_count {
+            self.evicted.insert(id, held.topic);
+        }
+    }
+
+    /// Whether a key belongs to a publisher of an epoch, as far as is known.
+    fn can_publish(&self, (_, topic): &TopicKey, key: &[u8; PUBLIC_KEY_LEN]) -> bool {
+        let first = self.branch.first.iter();
+        let first = first.map(|f| (f.topic, f.publishers.contains(key)));
+        let next = self.transitions.values();
+        let next = next.map(|t| (t.new_topic, t.new_publishers.contains(key)));
+        let mut known = first.chain(next).filter(|(t, _)| t == topic).peekable();
+        known.peek().is_none() || known.any(|(_, publishes)| publishes)
+    }
+
+    /// Whether another sealing of the same commit is stored.
+    fn is_copy_of_stored(&self, id: &CommitId) -> bool {
+        let content = self.held.get(id).and_then(Held::content);
+        self.kept.values().any(|kept| kept.content == content)
+    }
+
+    /// Look for what the history lacks and is not here either, where it has to be.
+    fn want_missing(&mut self) {
+        let Some(repo) = &self.repo else {
             return;
         };
-        for parent in held.opened.commit().iter().flat_map(|c| &c.parents) {
-            if !self.kept.contains_key(parent) && !self.held.contains_key(parent) {
-                topic.want(*parent);
+        let missing: HashSet<CommitId> = repo.missing().filter(|id| !self.is_here(id)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        for held in self.held.values() {
+            let Some(topic) = self.topics.get_mut(&held.parent_topic()) else {
+                continue;
+            };
+            for parent in held.opened.commit().iter().flat_map(|c| &c.parents) {
+                if missing.contains(parent) && !topic.wanted.contains_key(parent) {
+                    topic.want(*parent);
+                }
             }
         }
     }
 
-    /// Note whether a commit counts.
-    fn settle(&mut self, id: CommitId, counts: bool) {
-        let held = self.held.get(&id);
-        if let Some(t) = held.and_then(|h| h.opened.transition()) {
+    /// Note whether a commit counts. Returns whether it is a transition that was held.
+    fn settle(&mut self, id: CommitId, counts: bool) -> bool {
+        self.note_verdict(&id, counts);
+        let transition = self.held.get(&id).and_then(|h| h.opened.transition());
+        if let Some(t) = transition {
             self.transitions.insert(id, t.clone());
         }
-        let kept = || self.kept.get(&id)?.content;
-        let Some((_, content)) = held.and_then(Held::content).or_else(kept) else {
-            return;
-        };
-        if counts {
-            self.counted.insert(content);
-        } else {
-            self.counted.remove(&content);
+        transition.is_some()
+    }
+
+    fn note_verdict(&mut self, id: &CommitId, counts: bool) {
+        let kept = || self.kept.get(id)?.content;
+        let content = self.held.get(id).and_then(Held::content).or_else(kept);
+        if let Some((_, content)) = content {
+            self.verdicts.insert(content, counts);
         }
     }
 
-    /// Store a commit, and the parents that are only held: those are second sealings
-    /// of commits that count, and the history cannot be read again without them.
+    /// Store a commit, and its ancestors that are only held: other sealings of commits
+    /// that count, or commits that came too late. The history cannot be read again
+    /// without them.
     fn keep_with_parents(&mut self, id: CommitId) -> Result<(), Error> {
-        let mut work = vec![id];
-        while let Some(held) = work.pop().and_then(|id| self.held.remove(&id)) {
-            work.extend(held.opened.commit().iter().flat_map(|c| &c.parents));
-            work.retain(|id| self.held.contains_key(id));
-            self.keep(held, None)?;
+        let (mut work, mut waiting, mut named) = (vec![id], Vec::new(), Vec::new());
+        while let Some(id) = work.pop() {
+            let Some(held) = self.held.remove(&id) else {
+                continue;
+            };
+            let parents = held.opened.commit().map(|c| &c.parents[..]);
+            work.extend(parents.into_iter().flatten());
+            named.extend(work.iter().map(|id| (*id, held.parent_topic())));
+            let settled = |(_, content)| self.verdicts.contains_key(&content);
+            if held.content().is_some_and(settled) {
+                self.keep(held, None)?;
+            } else {
+                // It still waits for a parent of its own.
+                self.keep(held.clone(), None)?;
+                waiting.push(held);
+            }
+        }
+        for held in waiting {
+            self.held.insert(held.opened.id(), held);
+        }
+        for (id, topic) in named {
+            if !self.is_here(&id) {
+                self.unstored.insert(id, topic);
+            }
         }
         Ok(())
     }
@@ -682,6 +851,9 @@ impl<S: Store> Client<S> {
             own,
         };
         let own = record.own.is_some();
+        if let Some((_, content)) = content.filter(|_| own) {
+            self.own_contents.insert(content);
+        }
         self.save(&commit_name(&id, own), &record.encode(), own)?;
         let kept = Kept {
             content,
@@ -690,6 +862,12 @@ impl<S: Store> Client<S> {
         self.kept_blocks.extend(kept.blocks.iter().copied());
         self.kept.insert(id, kept);
         Ok(())
+    }
+
+    /// Store a transition with its snapshot. It may be stored without.
+    fn keep_start(&mut self, held: Held) -> Result<(), Error> {
+        let own = self.kept.remove(&held.opened.id()).and_then(|k| k.own);
+        self.keep(held, own)
     }
 
     /// Start again at a transition that counts instead of the one this client
@@ -701,15 +879,14 @@ impl<S: Store> Client<S> {
             return Ok(false);
         };
         if let Some(held) = self.entries.remove(&id) {
-            // It may be stored without its snapshot.
-            let own = self.kept.remove(&id).and_then(|k| k.own);
-            self.keep(held, own)?;
+            self.keep_start(held)?;
         }
         self.repo = None;
         self.entries.clear();
         self.held.clear();
         self.evicted.clear();
-        self.counted.clear();
+        self.verdicts.clear();
+        self.unstored.clear();
         self.transitions.clear();
         self.kept.values_mut().for_each(|k| k.content = None);
         self.load()?;
@@ -743,10 +920,14 @@ impl<S: Store> Client<S> {
         Ok(CommitRecord::decode(&bytes)?)
     }
 
-    /// Whether a stored commit counts.
+    /// Whether a stored commit counts. `None` as long as that is not known.
+    pub(crate) fn verdict(&self, kept: &Kept) -> Option<bool> {
+        self.verdicts.get(&kept.content?.1).copied()
+    }
+
+    /// Whether a stored commit is known to count.
     pub(crate) fn counts(&self, kept: &Kept) -> bool {
-        kept.content
-            .is_some_and(|(_, content)| self.counted.contains(&content))
+        self.verdict(kept) == Some(true)
     }
 
     pub(crate) fn snapshot_limits(&self) -> ObjectLimits {
@@ -756,11 +937,11 @@ impl<S: Store> Client<S> {
     // ----- reading ---------------------------------------------------------
 
     /// Evaluate a SPARQL `SELECT` or `ASK` query over the local dataset. Nothing is
-    /// sent anywhere.
+    /// sent anywhere: a query with `SERVICE` is an error.
     pub fn query(&self, sparql: &str, budget: &QueryBudget) -> Result<Answer, Error> {
         let at = self.frontier().ok_or(Error::NotReady)?.clone();
-        let result =
-            sparq_engine::query_with_budget(self.graph(), sparql, budget).map_err(Error::Query)?;
+        let view = self.data.state().view();
+        let result = view.query(sparql, budget).map_err(Error::Query)?;
         Ok(Answer {
             result,
             at,
@@ -769,7 +950,9 @@ impl<S: Store> Client<S> {
     }
 
     /// The local dataset, for other entry points of the engine. Label what you derive
-    /// from it with [`Self::frontier`] and [`Self::gaps`].
+    /// from it with [`Self::frontier`] and [`Self::gaps`]. These entry points do not
+    /// refuse `SERVICE`: if the engine is built with its `service` feature, such a query
+    /// sends decrypted data to the endpoint it names.
     pub fn graph(&self) -> &Graph {
         self.data.state().graph()
     }
@@ -788,21 +971,30 @@ impl<S: Store> Client<S> {
                 ..Gaps::default()
             };
         };
-        let authority = repo.authority();
-        let current = self.topics.get(&(authority.epoch, authority.topic));
-        let announced = current.into_iter().flat_map(|t| &t.wanted);
-        let by_member = announced
-            .filter(|(_, by)| by.iter().any(|key| authority.publishers.contains(key)))
-            .map(|(id, _)| *id);
         Gaps {
             missing: repo
                 .missing()
-                .chain(by_member)
+                .chain(self.announced_by_members())
                 .chain(self.evicted.keys().copied())
                 .collect(),
             skipped: self.data.skipped().iter().map(|(id, _)| *id).collect(),
             epoch_closed: !self.is_latest_epoch(),
         }
+    }
+
+    /// Commits of the current epoch that one of its publishers announced and that are not
+    /// here.
+    pub(crate) fn announced_by_members(&self) -> impl Iterator<Item = CommitId> + '_ {
+        let authority = self.repo.as_ref().map(Repo::authority);
+        let topic = authority.and_then(|a| Some((a, self.topics.get(&(a.epoch, a.topic))?)));
+        topic.into_iter().flat_map(|(authority, topic)| {
+            let by_member =
+                |by: &BTreeSet<_>| by.iter().any(|key| authority.publishers.contains(key));
+            let wanted = topic.wanted.iter();
+            wanted
+                .filter(move |(_, by)| by_member(by))
+                .map(|(id, _)| *id)
+        })
     }
 
     /// Why each of [`Gaps::skipped`] was skipped.
@@ -842,9 +1034,23 @@ impl<S: Store> Client<S> {
 
     /// Whether no later epoch is known, and the topic is not said to be retired.
     pub(crate) fn is_latest_epoch(&self) -> bool {
-        self.repo.as_ref().is_some_and(|r| {
-            r.draft(Vec::new()).is_ok() && !self.retired.contains(&r.authority().topic)
+        !self.is_closed() && self.awaited_epochs().next().is_none()
+    }
+
+    /// Whether a transition out of the current epoch is known to exist, or said to.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.repo.as_ref().is_none_or(|r| {
+            r.draft(Vec::new()).is_err() || self.retired.contains(&r.authority().topic)
         })
+    }
+
+    /// Later epochs that there is access to, but whose transition was not placed yet. An
+    /// epoch after a transition that lost is none of them.
+    pub(crate) fn awaited_epochs(&self) -> impl Iterator<Item = &TopicKey> {
+        let current = self.current_topic().map(|(epoch, _)| epoch);
+        let begun = |topic| self.transitions.values().any(|t| t.new_topic == topic);
+        let later = self.grants.iter().filter(move |g| Some(g.0) > current);
+        later.filter(move |(_, topic)| !begun(*topic))
     }
 }
 
@@ -950,7 +1156,7 @@ mod tests {
             sealed,
             opened,
         };
-        client.admit(held, &mut Changes::default()).unwrap();
+        client.admit(vec![held], &mut Changes::default()).unwrap();
         client.refresh().unwrap();
     }
 
@@ -960,13 +1166,23 @@ mod tests {
         let mut client = keys.open(MemoryStore::default());
         let topic = client.topics.values_mut().next().unwrap();
         let first = CommitId::random();
-        topic.announce(first, [0; 32]);
-        for _ in 0..MAX_ANNOUNCED + 9 {
-            topic.announce(CommitId::random(), [0; 32]);
+        assert!(topic.announce(first, [0; 32]));
+        for n in 1..MAX_ANNOUNCED + 9 {
+            let room = topic.announce(CommitId::random(), [0; 32]);
+            assert_eq!(room, n < MAX_ANNOUNCED);
         }
-        topic.announce(first, [1; 32]);
+        assert!(topic.announce(first, [1; 32]));
         assert_eq!(topic.wanted.len(), MAX_ANNOUNCED);
         assert_eq!(topic.wanted[&first].len(), 2);
+
+        // Some room is left on the next connection, even if a member signed them all.
+        let member = keys.member.public().to_bytes();
+        let ids: Vec<CommitId> = topic.wanted.keys().copied().collect();
+        ids.iter()
+            .for_each(|id| assert!(topic.announce(*id, member)));
+        client.drop_hearsay(MAX_PENDING);
+        let topic = client.topics.values().next().unwrap();
+        assert_eq!(topic.wanted.len(), MAX_PENDING);
     }
 
     /// Whoever can read a commit can seal it again, and then it has another id that
@@ -1011,6 +1227,11 @@ mod tests {
                 }
                 let mut c = keys.open(MemoryStore::default());
                 order.iter().for_each(|i| admit(&mut c, commits[*i]));
+                // A copy that nothing named yet was not kept.
+                for id in c.gaps().missing {
+                    let copy = commits.iter().find(|c| c.sealed.id().unwrap() == id);
+                    admit(&mut c, copy.unwrap());
+                }
                 for _ in 0..2 {
                     assert_eq!(c.graph().len(), 3, "{order:?}");
                     assert_eq!(c.frontier(), b.frontier(), "{order:?}");

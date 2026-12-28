@@ -1,22 +1,23 @@
 //! Edits, lost writes and epochs.
 
 use crate::access::Access;
-use crate::client::{note_used, random_replica, schema, Changes, Held, Kept, TopicKey};
+use crate::client::{note_used, random_replica, schema, Changes, Held, TopicKey};
 use crate::record::{commit_name, ClientRecord, Used, CLIENT};
 use crate::{Client, Error, Store};
 use oxrdf::Quad;
 use sparq_crdt::{
     Admission, CanonicalQuad, DeltaEnvelope, Dot, EnvelopeId, EvaluationContext, LocalDelta,
-    SkolemBase,
+    ReplicaId, SkolemBase,
 };
 use sparq_e2ee_ng::crdt::DELTA_LIMITS;
 use sparq_e2ee_ng::envelope::{BlockContext, ObjectKind};
 use sparq_e2ee_ng::epoch::HistoryPolicy;
 use sparq_e2ee_ng::ids::{CommitId, Epoch};
 use sparq_e2ee_ng::object::ObjectLimits;
-use sparq_e2ee_ng::repo::{CommitDraft, CommitScope, MAX_OPERATION_LEN};
+use sparq_e2ee_ng::repo::{CommitDraft, SealedCommit, MAX_OPERATION_LEN};
 use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use sparq_engine::QueryBudget;
+use std::collections::BTreeMap;
 
 /// The namespace of the IRIs that stand for blank nodes. All members have to use the
 /// same one, and nobody may make up IRIs in it.
@@ -65,7 +66,8 @@ impl<S: Store> Client<S> {
     ///
     /// New blank nodes become IRIs under [`SKOLEM_BASE`]. They contain the ids of the
     /// repository, the branch and this client's replica, so mind where you export
-    /// them to. Graph management (`CLEAR`, `DROP`, `LOAD` and the like) is refused.
+    /// them to. Graph management (`CLEAR`, `DROP`, `LOAD` and the like) and
+    /// `SERVICE` are refused.
     pub fn update(
         &mut self,
         request: &str,
@@ -173,7 +175,7 @@ impl<S: Store> Client<S> {
         );
         note_used(&mut self.used, &own);
         self.keep(held.clone(), Some(own))?;
-        self.admit(held, &mut Changes::default())?;
+        self.admit(vec![held], &mut Changes::default())?;
         self.refresh()?;
         Ok(id)
     }
@@ -211,17 +213,23 @@ impl<S: Store> Client<S> {
     /// an old copy. If it lacks some, each later edit would have to list what it does
     /// have, until that no longer fits.
     fn check_lineage(&mut self) -> Result<(), Error> {
-        let (sequence, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
-        let crdt = self.data.state().crdt();
-        let context = crdt.state().context();
-        let unbroken = context.clock().get(&self.replica).copied().unwrap_or(0);
-        if crdt.frontier().max_counter(&self.replica) > sequence
-            || context.max_counter(&self.replica) > counter
-            || unbroken < counter
-        {
+        let (_, counter) = self.used.get(&self.replica).copied().unwrap_or_default();
+        let clock = self.data.state().crdt().state().context().clock();
+        let unbroken = clock.get(&self.replica).copied().unwrap_or(0);
+        if unbroken < counter || !self.is_only_ours(&self.replica) {
             self.renew_replica()?;
         }
         Ok(())
+    }
+
+    /// Whether nothing is known that another store did under an own replica id. If there
+    /// is, identities that are unused here can be used there.
+    fn is_only_ours(&self, replica: &ReplicaId) -> bool {
+        let (sequence, counter) = self.used.get(replica).copied().unwrap_or_default();
+        let crdt = self.data.state().crdt();
+        !self.shared.contains(replica)
+            && crdt.frontier().max_counter(replica) <= sequence
+            && crdt.state().context().max_counter(replica) <= counter
     }
 
     fn renew_replica(&mut self) -> Result<(), Error> {
@@ -259,8 +267,10 @@ impl<S: Store> Client<S> {
     fn lost(&self) -> Result<Vec<(CommitId, DeltaEnvelope)>, Error> {
         let mut lost = Vec::new();
         for (id, kept) in &self.kept {
-            if kept.own.as_ref().is_some_and(|own| !own.discarded) && !self.counts(kept) {
-                let envelope = self.own_envelope(id, kept)?;
+            let undecided = kept.own.as_ref().is_some_and(|own| !own.discarded);
+            // One that waits for its parents is not lost.
+            if undecided && self.verdict(kept) == Some(false) {
+                let envelope = self.envelope(kept.topic, &self.record(id)?.sealed)?;
                 lost.extend(envelope.filter(|e| self.would_change(e)).map(|e| (*id, e)));
             }
         }
@@ -268,33 +278,33 @@ impl<S: Store> Client<S> {
         Ok(lost)
     }
 
-    /// The change in an own commit; `None` for a transition or an empty commit.
-    fn own_envelope(&self, id: &CommitId, kept: &Kept) -> Result<Option<DeltaEnvelope>, Error> {
-        if self.transitions.contains_key(id) {
-            return Ok(None);
-        }
-        let record = self.record(id)?;
-        let [operation] = &record.sealed.operations[..] else {
+    /// The change in a commit; `None` for a transition or an empty commit.
+    pub(crate) fn envelope(
+        &self,
+        key: TopicKey,
+        sealed: &SealedCommit,
+    ) -> Result<Option<DeltaEnvelope>, Error> {
+        let topic = self.topics.get(&key).ok_or(Error::ReadOnly)?;
+        let scope = self.scope(key.0);
+        let opened = sealed.open(&topic.k_read, &scope)?;
+        let [operation] = &sealed.operations[..] else {
             return Ok(None);
         };
-        let CommitScope {
-            repo,
-            branch,
-            epoch,
-        } = self.scope(kept.topic.0);
+        if opened.transition().is_some() {
+            return Ok(None);
+        }
         let ctx = BlockContext {
-            repo,
-            branch,
-            epoch,
+            repo: scope.repo,
+            branch: scope.branch,
+            epoch: scope.epoch,
             kind: ObjectKind::Operation,
         };
         let limits = ObjectLimits {
             max_plaintext_len: MAX_OPERATION_LEN,
             ..ObjectLimits::default()
         };
-        let topic = self.topics.get(&kept.topic).ok_or(Error::ReadOnly)?;
         let payload = operation.open(&topic.k_read, &ctx, limits)?;
-        Ok(Some(self.data.state().crdt().decode(epoch, &payload)?))
+        Ok(Some(self.data.state().crdt().decode(key.0, &payload)?))
     }
 
     /// Whether the dataset lacks some effect of a change.
@@ -316,26 +326,53 @@ impl<S: Store> Client<S> {
     /// new commits.
     pub fn reissue_lost(&mut self) -> Result<Vec<CommitId>, Error> {
         self.check_writable()?;
+        if !self.is_only_ours(&self.replica) {
+            self.renew_replica()?;
+        }
         let (epoch, _) = self.current_topic().ok_or(Error::NotReady)?;
         let mut commits = Vec::new();
-        for (_, lost) in self.lost()? {
+        let mut moved = BTreeMap::new();
+        for (id, lost) in self.lost()? {
             // Competing epochs can both have closed without the same change.
             if !self.would_change(&lost) {
                 continue;
             }
-            let (sequence, _) = self.used.get(lost.origin()).copied().unwrap_or_default();
+            let ours = self.is_only_ours(lost.origin());
+            let origin = if ours { lost.origin() } else { &self.replica };
+            let (sequence, mut counter) = self.used.get(origin).copied().unwrap_or_default();
+            let mut adds = lost.adds().to_vec();
+            if !ours {
+                // Another store can have used the same dots for something else.
+                for add in &mut adds {
+                    counter = next(counter)?;
+                    let dot = Dot::new(origin.clone(), counter)?;
+                    moved.insert(std::mem::replace(&mut add.dot, dot.clone()), dot);
+                }
+            }
+            let (mut basis, mut removes) = (lost.basis().clone(), lost.removes().to_vec());
+            for remove in &mut removes {
+                // It may remove what an earlier one of these edits added.
+                let new = remove.dots.iter().filter_map(|dot| moved.get(dot));
+                let new: Vec<Dot> = new.cloned().collect();
+                new.iter().for_each(|dot| basis.insert(dot.clone()));
+                remove.dots.extend(new);
+            }
             let envelope = DeltaEnvelope::new(
                 lost.dataset().clone(),
                 epoch.0,
-                lost.origin().clone(),
+                origin.clone(),
                 next(sequence)?,
-                lost.basis().clone(),
-                lost.adds().to_vec(),
-                lost.removes().to_vec(),
+                basis,
+                adds,
+                removes,
             )?;
             // What fails here would be skipped by every replica.
             self.data.state().crdt().decode(epoch, &envelope.encode())?;
             commits.push(self.write(&envelope)?);
+            if !ours {
+                // The dataset does not show that this one was made again.
+                self.discard(&id)?;
+            }
         }
         Ok(commits)
     }
@@ -344,14 +381,19 @@ impl<S: Store> Client<S> {
     pub fn discard_lost(&mut self) -> Result<(), Error> {
         self.check_usable()?;
         for (id, _) in self.lost()? {
-            let mut record = self.record(&id)?;
-            if let Some(own) = &mut record.own {
-                own.discarded = true;
-            }
-            self.save(&commit_name(&id, true), &record.encode(), true)?;
-            if let Some(kept) = self.kept.get_mut(&id) {
-                kept.own = record.own;
-            }
+            self.discard(&id)?;
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self, id: &CommitId) -> Result<(), Error> {
+        let mut record = self.record(id)?;
+        if let Some(own) = &mut record.own {
+            own.discarded = true;
+        }
+        self.save(&commit_name(id, true), &record.encode(), true)?;
+        if let Some(kept) = self.kept.get_mut(id) {
+            kept.own = record.own;
         }
         Ok(())
     }
@@ -362,6 +404,10 @@ impl<S: Store> Client<S> {
     /// members are removed and publishers admitted. `next` is the admin's own access
     /// to publish in it, with a fresh topic and read secret. **Keep it safely before
     /// this call**: the store has no keys, and does not open without it.
+    ///
+    /// It fails with [`Error::EpochClosed`] if another device began the next epoch, as far
+    /// as is known here. After a failed write open the client again, with `next` as well,
+    /// then sync and call this again.
     ///
     /// Then sync, and give the remaining members their access to the new epoch.
     /// Sync before this call, too: edits that have not arrived here will not count,
@@ -401,6 +447,10 @@ impl<S: Store> Client<S> {
                 .ok_or(schema("capability does not cover this branch"))?
                 .topic,
         );
+        if self.awaited_epochs().any(|granted| *granted != key) {
+            // Another device of the admin began it.
+            return Err(Error::EpochClosed);
+        }
         let repo = self.repo.as_ref().ok_or(Error::NotReady)?;
         let mut draft = repo.draft_transition(&admin, key.1, k_read, publishers, policy)?;
         if policy == HistoryPolicy::HistoryRekeyed {

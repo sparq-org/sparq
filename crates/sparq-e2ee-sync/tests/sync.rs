@@ -190,3 +190,42 @@ fn a_new_member_replays_all_epochs() {
     assert_eq!(rows(&b).len(), 4);
     assert_eq!(b.frontier(), a.frontier());
 }
+
+/// The engine contacts other servers for `SERVICE` if some crate in the build turns that
+/// on, and would send them rows. So no request with one gets that far.
+#[test]
+fn a_request_that_would_leave_the_machine_is_refused() {
+    let world = World::new(1);
+    let mut a = world.client(0);
+    insert(&mut a, 1, 1);
+    let service = "SERVICE SILENT <http://127.0.0.1:1/> { ?s ?p ?o }";
+    for pattern in [
+        service.to_owned(),
+        format!("?s ?p ?o {{ SELECT ?s {{ {service} }} }}"),
+        format!("GRAPH ?g {{ {{ ?s ?p ?o }} UNION {{ {service} }} }}"),
+        format!("?s ?p ?o FILTER(1 = 2 || NOT EXISTS {{ {service} }})"),
+        format!("?s ?p ?o OPTIONAL {{ ?o ?p ?x FILTER EXISTS {{ {service} }} }}"),
+        format!("?s ?p ?o MINUS {{ {service} }}"),
+        format!("?s ?p ?o BIND(IF(EXISTS {{ {service} }}, 1, 2) AS ?x)"),
+    ] {
+        for query in ["SELECT * WHERE", "ASK"] {
+            let e = a.query(&format!("{query} {{ {pattern} }}"), &unlimited());
+            assert!(e.unwrap_err().to_string().contains("SERVICE"), "{pattern}");
+        }
+        let request = format!(
+            "INSERT DATA {{ <urn:a> <urn:b> 1 }} ; DELETE {{ ?s ?p ?o }} WHERE {{ {pattern} }}"
+        );
+        let e = a.update(&request, &unlimited()).unwrap_err();
+        assert!(e.to_string().contains("SERVICE"), "{request}: {e}");
+    }
+    let order = format!("SELECT ?s {{ ?s ?p ?o }} GROUP BY ?s ORDER BY (EXISTS {{ {service} }})");
+    let e = a.query(&order, &unlimited()).unwrap_err();
+    assert!(e.to_string().contains("SERVICE"), "{e}");
+    let e = a.update("LOAD SILENT <http://127.0.0.1:1/>", &unlimited());
+    assert!(e.unwrap_err().to_string().contains("LOAD"));
+
+    // The word alone is no reason.
+    let query = "SELECT ?SERVICE { ?SERVICE ?p ?o FILTER(?o != 'SERVICE <x> { }') } # SERVICE";
+    assert_eq!(a.query(query, &unlimited()).unwrap().result.rows.len(), 1);
+    assert_eq!(rows(&a).len(), 1);
+}
