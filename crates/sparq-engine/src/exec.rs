@@ -656,6 +656,10 @@ use self::antijoin::*;
 
 mod aggregation;
 pub(crate) use self::aggregation::*;
+#[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
+mod id_groups;
+#[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
+mod id_groups_tests;
 
 mod modifiers;
 use self::modifiers::*;
