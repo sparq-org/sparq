@@ -5,6 +5,11 @@
 //! congruent to the exact one and below 2^384, but the zkVM does not prove that
 //! it is below the modulus: a dishonest prover may add multiples of it. The
 //! software version for tests does the same.
+//!
+//! For each operation the prover supplies the result and a quotient q >= 0,
+//! and the zkVM proves an equation of integers, which holds for all inputs of
+//! 384 bits: out + q p equals a + b, a - b + p or a b. An honest prover returns
+//! values below p, for which every quotient exists.
 
 pub(super) type Limbs = [u32; 12];
 
@@ -88,7 +93,7 @@ mod zkvm {
         bigint::modmul_384(a, b, &MODULUS, out);
     }
 
-    /// The zkVM proves a * out = 1, so there is no proof for a zero input.
+    /// The zkVM proves a out = 1 + q p, so a multiple of p has no proof.
     pub(in super::super) fn invert(a: &Limbs, out: &mut Limbs) {
         bigint::modinv_384(a, &MODULUS, out);
     }
@@ -119,15 +124,17 @@ mod zkvm {
     }
 
     /// Adds to a point of the curve of the first group another with distinct
-    /// x, both with reduced coordinates. The zkVM checks that the result is
-    /// reduced.
+    /// x, both with reduced coordinates. The zkVM proves that the difference
+    /// of the x is invertible, which fixes the slope, and `add` checks that the
+    /// result is reduced.
     pub(in super::super) fn g1_add(p: &mut [Limbs; 2], q: &[Limbs; 2]) {
         let mut sum = AffinePoint::IDENTITY;
         point(p).add(&point(q), &mut sum);
         *p = *sum.as_u32s().expect("distinct x");
     }
 
-    /// Doubles a point with reduced coordinates and y other than zero.
+    /// Doubles a point with reduced coordinates and y other than zero, which
+    /// fixes the slope. `double` checks that the result is reduced.
     pub(in super::super) fn g1_double(p: &mut [Limbs; 2]) {
         let mut double = AffinePoint::IDENTITY;
         point(p).double(&mut double);
