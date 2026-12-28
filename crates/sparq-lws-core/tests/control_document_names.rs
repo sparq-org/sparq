@@ -396,12 +396,12 @@ async fn a_restore_recreates_such_a_name_only_with_control() {
             r#"{{"restore":"{}"}}"#,
             headers["location"].to_str().unwrap()
         );
-        let (status, ..) = pod.call(WRITER, "POST", "/.trash/", &json, &restore).await;
-        assert_eq!(status, by_writer, "{path}");
         let (status, ..) = pod
             .call(CONTROLLER, "POST", "/.trash/", &json, &restore)
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        let (status, ..) = pod.call(WRITER, "POST", "/.trash/", &json, &restore).await;
+        assert_eq!(status, by_writer, "{path}");
         if by_writer != StatusCode::CREATED {
             let (status, ..) = pod.call(OWNER, "POST", "/.trash/", &json, &restore).await;
             assert_eq!(status, StatusCode::CREATED, "{path}");
