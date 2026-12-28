@@ -815,13 +815,14 @@ fn a_swap_keeps_the_directorys_permissions() {
 /// less.
 #[cfg(unix)]
 #[test]
-fn another_group_gets_what_everyone_else_has() {
+fn another_group_gets_no_more_than_everyone_had() {
     for (mode, expected) in [
         (0o700, 0o700),
         (0o750, 0o700),
         (0o755, 0o755),
         (0o775, 0o755),
-        (0o2771, 0o2711),
+        (0o2771, 0o711),
+        (0o705, 0o700),
         (0o1777, 0o1777),
     ] {
         let got = mode_for_another_group(mode);
@@ -841,7 +842,7 @@ fn a_refused_group_leaves_the_directory_as_open_as_to_everyone() {
     let got = new.metadata().unwrap();
     let mut expected = (like.mode() & 0o7777) | 0o700;
     if got.gid() != like.gid() {
-        expected = (expected & !0o070) | ((expected & 0o007) << 3);
+        expected = mode_for_another_group(expected);
     }
     assert_eq!(got.mode() & 0o7777, expected, "{:o}", got.mode());
     std::fs::remove_dir_all(&root).ok();

@@ -6019,16 +6019,21 @@ fn take_group_and_mode(dir: &std::fs::File, like: &std::fs::Metadata) -> std::io
         mode = mode_for_another_group(mode);
     }
     if dir.metadata()?.mode() & 0o7777 != mode {
-        dir.set_permissions(PermissionsExt::from_mode(mode))?;
+        let set = |mode| dir.set_permissions(PermissionsExt::from_mode(mode));
+        // Some systems and service sandboxes refuse only the setgid bit, and that is no reason
+        // to refuse the swap.
+        set(mode).or_else(|e| if mode & 0o2000 != 0 { set(mode & !0o2000) } else { Err(e) })?;
     }
     Ok(())
 }
 
-/// `mode` for a directory that could not be given the group it was meant for: the group it has
-/// instead gets what every other user has.
+/// `mode` for a directory that could not be given the group it was meant for. That group's
+/// members are now among the other users, so those and the group it has instead get only what
+/// both had. The setgid bit was for the group it lost.
 #[cfg(all(feature = "mmap", unix))]
 fn mode_for_another_group(mode: u32) -> u32 {
-    (mode & !0o070) | ((mode & 0o007) << 3)
+    let both = (mode >> 3) & mode & 0o007;
+    (mode & !0o2077) | (both << 3) | both
 }
 
 /// Removes the scratch directory a crash left while `staging` was being made

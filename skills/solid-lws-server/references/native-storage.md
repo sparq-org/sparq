@@ -65,10 +65,11 @@ Directories that already exist keep the mode the operator set. When an existing
 data directory is accessible by users other than its owner and group, boot logs
 one warning naming the directory and its mode, and continues. Remove that access
 with `chmod o-rwx <data>`. Group access is not reported, because Kubernetes grants
-it through `fsGroup`, which the Helm chart sets. That covers everything in the volume,
-so `index/`, `blobs/` and `snapshots/` do not stay `0700` there. By default it is
-applied at every mount; with the chart's `fsGroupChangePolicy: OnRootMismatch`, only
-when the volume root does not already have the expected group and access.
+it through `fsGroup`, which the Helm chart sets. By default Kubernetes adds that access to
+everything in the volume at every mount, so `index/`, `blobs/` and `snapshots/` do not
+stay `0700`. With the chart's `fsGroupChangePolicy: OnRootMismatch` they do, unless a
+volume that already holds data is mounted with a root that lacks the expected group or
+access, such as a restored copy.
 
 `index/` is made owner-only just after it is first created. If the server stops between
 those two steps, `index/` keeps the default mode, and later boots treat that as the

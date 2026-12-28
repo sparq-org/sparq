@@ -936,7 +936,8 @@ Rules that follow:
   users cannot open it, even read-only.
 - **A swap keeps the directory's permissions** (Unix): the new base takes the group and mode
   of the directory it replaces, so a store made private to its owner stays so. When a
-  process may not give it that group, the group it has instead gets what all other users have.
+  process may not give it that group, the group it has instead and all other users get only
+  what both had. ACL entries are not carried over, and the mode's group bits then apply to the group.
 - **A swap releases the graph's files first.** `compact`, `vacuum` and `restore_in_place`
   stage the new base, then the graph lets go of every file it has in the directory (maps, logs,
   named graphs) before the renames, since Windows refuses to rename a directory with a file in

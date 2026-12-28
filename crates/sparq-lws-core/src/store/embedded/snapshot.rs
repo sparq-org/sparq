@@ -128,7 +128,8 @@ fn open_index(data: &Path) -> io::Result<Graph> {
     #[cfg(unix)]
     if fresh {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&index)?.permissions().mode() & !0o077;
+        // Without the setgid bit too, which some service sandboxes refuse to set.
+        let mode = fs::metadata(&index)?.permissions().mode() & !0o2077;
         if let Err(error) = fs::set_permissions(&index, PermissionsExt::from_mode(mode)) {
             eprintln!("  WARNING: cannot make the index directory owner-only: {error}");
         }
