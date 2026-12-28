@@ -66,7 +66,7 @@ create_bucket() {
 }
 
 setup_key() {
-  local hwmodel=${HWMODEL:-GCP_INTEL_TDX} number state provider
+  local hwmodel=${HWMODEL:-GCP_INTEL_TDX} number state policy provider
   [[ $hwmodel =~ ^GCP_(INTEL_TDX|AMD_SEV)$ ]] || { echo "unsupported HWMODEL $hwmodel" >&2; exit 2; }
   number=$(key projects describe "$KEY_PROJECT" --format 'value(projectNumber)')
   key services enable cloudkms.googleapis.com iam.googleapis.com sts.googleapis.com \
@@ -80,6 +80,13 @@ setup_key() {
   state=$(key kms keys describe kek --keyring sparq-lws --location "$REGION" \
     --format 'value(primary.state)')
   if [[ $state != ENABLED ]]; then
+    # Digests allowed on the old version would apply to a new one.
+    policy=$(key kms keys get-iam-policy kek --keyring sparq-lws --location "$REGION" --format json)
+    if grep -o 'attribute\.image_digest/[^"]*' <<<"$policy" >&2; then
+      echo "the key has no enabled primary version but still allows the digests above; revoke them" \
+        "with policy.sh, or run teardown.sh key until it exits 0, then rerun" >&2
+      exit 1
+    fi
     key kms keys versions create --key kek --keyring sparq-lws --location "$REGION" --primary
   fi
   ensure bucket create_bucket

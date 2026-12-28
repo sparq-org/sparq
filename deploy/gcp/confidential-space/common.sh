@@ -82,13 +82,14 @@ state_of() {
 # A deleted pool stays visible, and keeps its name, for a while.
 pool_state() { key iam workload-identity-pools describe sparq-lws --location global --format 'value(state)'; }
 
-# A key that is absent usually means a wrong REGION, not one already removed:
-# Cloud KMS never deletes a key.
+# teardown.sh leaves the key itself, so one that is absent means a wrong REGION, or
+# that its owner deleted it.
 require_kek() {
   local state
   state=$(state_of kek)
   if [[ $state != ours ]]; then
-    echo "no key created by this recipe in $KEY_PROJECT, $REGION ($state); nothing changed" >&2
+    echo "no key created by this recipe in $KEY_PROJECT, $REGION ($state); nothing changed." \
+      "REGION may be wrong, or the key was deleted" >&2
     exit 1
   fi
 }

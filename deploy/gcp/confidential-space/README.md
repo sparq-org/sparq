@@ -129,8 +129,10 @@ the VM runs. Checks 1 and 4 end in a stopped VM whose disk is still billed. Run
 `"$RECIPE/teardown.sh" vms` when you finish, or delete each VM with the command `run.sh` prints.
 
 Server output stays inside the VM by default. To debug the shim with synthetic data, rebuild with
-`--build-arg LOG_REDIRECT=always` and add `tee-container-log-redirect=true` to the VM metadata;
-that image has a different digest and must be allowed separately.
+`--build-arg LOG_REDIRECT=always` and edit `run.sh` to append `,tee-container-log-redirect=serial` to its
+`--metadata` value. That image has a different digest and must be allowed separately. While the VM runs,
+follow its output with
+`gcloud --project "$VM_PROJECT" compute instances tail-serial-port-output <vm> --zone "$ZONE"`.
 
 ## Upgrade
 
@@ -139,8 +141,14 @@ Build the new image, `policy.sh allow` its digest, start it, check it, delete th
 off-host snapshots.
 
 If the old image is withdrawn for a security defect, revoking it is not enough, because it may have
-exposed the KEK. Delete its VMs, run `teardown.sh key` and then `setup.sh key`, and allow the good digest.
-Use the `REGION` that holds the key: `teardown.sh key` fails, without deleting anything, if the key is not there.
+exposed the KEK. Instead:
+
+1. Delete its VMs.
+2. Run `teardown.sh key` with the `REGION` that holds the key; it fails, without deleting anything, if the
+   key is not there. Continue only when it exits 0; otherwise resolve what it reports and rerun it.
+3. Run `setup.sh key`. It stops if the key has no enabled primary version but still allows a digest.
+4. Allow the good digest.
+
 That destroys the old key versions and wrapped KEK, and the next boot creates a new KEK.
 
 ## Conformance leg
@@ -161,6 +169,11 @@ server on confidential hardware; the steps above cover key release. Neither cove
 Each prints every command it will run and then runs them; set `LIST_ONLY=1` to stop after the list. They
 skip what is already gone, leave unmarked resources and a bucket of another project alone, try every
 step, and exit non-zero if anything failed or was left. A VM's boot disk goes with it. A data disk that
-you attached stays, unless you set it to be deleted with the VM. Cloud KMS keeps the
-empty key and key ring, which cannot be deleted, and destroys key versions after its scheduled delay.
+you attached stays, unless you set it to be deleted with the VM. `vm` looks for a registry in every region,
+and reports one outside `REGION` instead of deleting it.
 A deleted identity pool keeps its name reserved for a while; `setup.sh key` restores it.
+
+Cloud KMS destroys key versions after its scheduled delay. The scripts leave the empty key and key ring,
+which their owner can delete once every version is destroyed and deleted. Deleting the key retires its
+name: `setup.sh key` can then no longer create it in that project and region, and `teardown.sh key` stops
+without removing anything, so let `teardown.sh key` exit 0 first.

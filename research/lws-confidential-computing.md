@@ -37,9 +37,9 @@ All sources were accessed on 2026-12-24. The session could not open `docs.aws.am
   the exact wording or value.
 - **[U]** not confirmed. Section 10 lists these in one place.
 
-In-repository facts were read at `fb56ebcab`, which includes online snapshots (#7557). Several inputs
-are open pull requests and may change: key rotation (#7556), KMS providers (#7559), the Azure VBS
-enclave (#7560) and drain/handover (#7548).
+In-repository facts were read at `fb56ebcab`, which includes online snapshots (#7557). The KMS providers
+(#7559) have merged since. Three inputs are open pull requests and may change: key rotation (#7556), the
+Azure VBS enclave (#7560) and drain/handover (#7548).
 
 ## 3. Platform fit
 
@@ -237,7 +237,7 @@ impl<R: AttestedRelease> AttestedKeyProvider<R> {
 owns timing and failure rules only.
 
 - **`id()` returns the inner provider's id.** Startup rejects any DEK record whose `provider_id`
-  differs (`crates/sparq-lws-core/src/store/blob_crypt.rs:347`), so a separate `attested` id would
+  differs (`crates/sparq-lws-core/src/store/blob_crypt.rs:349`), so a separate `attested` id would
   force a rewrap just to turn attestation on. Azure is the exception: locally wrapped keys have a
   different payload from `wrapKey`, so that backend needs its own id and a migration.
 - **`check_kek` and `rewrap` must be forwarded explicitly.** If the wrapper inherits the defaults, a
@@ -682,8 +682,8 @@ Each is scoped to one crate or directory. File them as issues after this record 
 | 11 | `crates/sparq-lws-core` | Generation record for volumes and snapshots. | Refused: an older snapshot, a volume older than the record, a missing record and an unapproved empty start. An approved older restore is logged. The volume window is measured, and whether revocations wait for the record is decided. |
 | 12 | `crates/sparq-lws-core`, `deploy/aws` | Procedure for withdrawing a defective measurement. | On AWS, a server with the new and previous keys boots on old records, reseals them, and then boots without the previous key. After it, neither the old KEK nor a DEK or volume key from before it opens any live data or retained snapshot. |
 
-Tasks 4 to 6 and 12 depend on #7556 and #7559. Task 9 builds on #7557, which has merged, and is not safe to
-rely on before task 11. Task 10 depends on #7548.
+Tasks 4 to 6 and 12 depend on #7556 and build on #7559. Task 9 builds on #7557, and is not safe to rely on
+before task 11. Both #7557 and #7559 have merged. Task 10 depends on #7548.
 
 ## 10. Not confirmed
 

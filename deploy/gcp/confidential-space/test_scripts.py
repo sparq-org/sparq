@@ -233,6 +233,23 @@ class Scripts(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assert_order(calls, "versions create", "pools undelete", "update-oidc")
 
+    def test_setup_adds_no_key_version_while_digests_are_still_allowed(self):
+        off = ["primary.state", 0, "DESTROY_SCHEDULED", ""]
+        member = f"principalSet://iam.googleapis.com/projects/42/attribute.image_digest/{DIGEST}"
+        for result, code, text in (
+            ([0, json.dumps({"bindings": [{"members": [member]}]}, indent=2), ""], 1, f"image_digest/{DIGEST}\nthe key has no enabled"),
+            ([1, "", "PERMISSION_DENIED: no"], 1, "PERMISSION_DENIED"),
+            ([0, json.dumps({"bindings": [{"members": ["user:someone"]}]}), ""], 0, "KMS_KEY="),
+        ):
+            with self.subTest(text):
+                done, output, calls = self.run_script(
+                    "setup.sh", "key", rules=[off, ["keys get-iam-policy", *result], *MARKED])
+                self.assertEqual(done, code, output)
+                self.assertIn(text, output)
+                self.assertEqual(any("versions create" in c for c in calls), code == 0)
+                if code:
+                    self.assertIn("kms keys get-iam-policy kek --keyring sparq-lws --location europe-west4", calls[-1])
+
     def test_revoke_reaches_the_bucket_when_the_key_binding_is_already_gone(self):
         absent = ["keys remove-iam", 1, "", "Policy bindings with the specified principal and role not found!"]
         code, output, calls = self.run_script("policy.sh", "revoke", DIGEST, rules=[absent, *MARKED])
@@ -271,6 +288,7 @@ class Scripts(unittest.TestCase):
                     code, output, calls = self.run_script(*command, rules=[key, *MARKED])
                     self.assertEqual(code, 1)
                     self.assertIn("no key created by this recipe in key-proj, europe-west4", output)
+                    self.assertIn("REGION may be wrong, or the key was deleted", output)
                     self.assertEqual(self.changes("key-proj", calls), [])
 
     def test_teardown_deletes_every_marked_vm_and_no_other(self):
@@ -303,7 +321,8 @@ class Scripts(unittest.TestCase):
              "kms keys versions destroy 1 --key kek --keyring sparq-lws --location europe-west4",
              "kms keys versions destroy 2 --key kek --keyring sparq-lws --location europe-west4"]),
     }
-    LISTED = [["instances list", 0, f"one\tzone-a\t{MARK}", ""], ["versions list", 0, "1\n2", ""], *MARKED]
+    LISTED = [["instances list", 0, f"one\tzone-a\t{MARK}", ""], ["versions list", 0, "1\n2", ""],
+              ["repositories list", 0, f"europe-west4\t{MARK}\nus-east1\t\nasia\tsomeone", ""], *MARKED]
 
     def teardown_changes(self, half, calls):
         return [re.sub(r"kek /tmp/\S+", "kek POLICY", c) for c in self.changes(half + "-proj", calls)]
@@ -337,6 +356,15 @@ class Scripts(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("left alone: the ", output)
                     self.assertEqual(self.teardown_changes(half, calls), [c for c in deletions if text not in c])
+
+    def test_teardown_reports_the_recipes_registry_in_another_region(self):
+        elsewhere = ["repositories list", 0, f"us-east1\t{MARK}", ""]
+        code, output, calls = self.run_script("teardown.sh", "vm", rules=[elsewhere, *FRESH])
+        self.assertEqual(code, 1)
+        self.assertIn("rerun with REGION=us-east1", output)
+        self.assertEqual(self.changes("vm-proj", calls), [])
+        self.assertIn("--project vm-proj --quiet artifacts repositories list --location all "
+                      "--format value(name.segment(3),labels.created-by)", calls)
 
     def test_teardown_leaves_a_bucket_of_another_project_alone(self):
         foreign = ["buckets describe", 0, f"name\t7\t{MARK}", ""]

@@ -17,7 +17,7 @@
 #
 #   LIST_ONLY=1  stop after printing the list
 #
-# Cloud KMS keeps the empty key and key ring; neither can be deleted.
+# The empty key and key ring stay. README.md says what deleting them later means.
 # shellcheck source=deploy/gcp/confidential-space/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 WORK=$(mktemp -d /tmp/sparq-teardown.XXXXXX)
@@ -48,8 +48,26 @@ plan_vms() {
   done <<<"$list"
 }
 
+# A registry left in another region keeps its images, and no other step would fail
+# because of it.
+check_other_regions() {
+  local list location creator
+  if ! list=$(vm artifacts repositories list --location all \
+    --format 'value(name.segment(3),labels.created-by)'); then
+    FAILED=1
+    return
+  fi
+  while IFS=$'\t' read -r location creator; do
+    if [[ $creator == "$MARK" && $location != "$REGION" ]]; then
+      echo "left alone: a registry of this recipe in $location; rerun with REGION=$location" >&2
+      FAILED=1
+    fi
+  done <<<"$list"
+}
+
 plan_vm_project() {
   plan_vms
+  check_other_regions
   if ours firewall; then add vm compute firewall-rules delete sparq-lws-iap; fi
   if ours subnet; then add vm compute networks subnets delete sparq-lws --region "$REGION"; fi
   if ours network; then add vm compute networks delete sparq-lws; fi
