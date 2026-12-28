@@ -114,7 +114,7 @@ jobs:
           # ---- Apple ----
           # Apple silicon (M1-M4): ONE binary, no target-cpu (Darwin baseline already enables
           # every Apple-silicon feature - measured; see research/hardware/optimization-findings.md).
-          - { tier: arm64-darwin,     os: macos-14,         target: aarch64-apple-darwin,      cpu: "",          ext: "", soft: false }
+          - { tier: arm64-darwin,     os: macos-15,         target: aarch64-apple-darwin,      cpu: "",          ext: "", soft: false }
           # Intel Macs: x86-64-v3 (every Intel Mac since ~2015 / Haswell has AVX2).
           # macos-*-intel is the supported Intel runner line (the retired macos-13 label is gone).
           - { tier: x64-darwin,       os: macos-15-intel,   target: x86_64-apple-darwin,       cpu: x86-64-v3,   ext: "", soft: false }
