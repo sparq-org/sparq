@@ -1,5 +1,5 @@
 //! Expression-level acceptance cases. Aggregate and absence inputs come from lane C.
-use super::expr::{Gadget, LaneType, from_spargebra_with_boolean_inputs, lower_bind};
+use super::expr::{from_spargebra_with_boolean_inputs, lower_bind, Gadget, LaneType};
 use super::expr_semantics::{self as mirror, Error};
 use oxrdf::Term;
 use spargebra::algebra::{Expression, GraphPattern};
@@ -63,12 +63,11 @@ fn check(text: &str, bindings: &[(&str, Option<Term>)], absent: bool, expected: 
     let ir = from_spargebra_with_boolean_inputs(&ast, &slots, &booleans).unwrap();
     let dag = lower_bind(&ir).unwrap();
     assert_eq!(dag.nodes[dag.root].gadget, Gadget::ToTerm);
-    assert!(
-        dag.nodes
-            .iter()
-            .enumerate()
-            .all(|(i, n)| n.inputs.iter().all(|&j| j < i))
-    );
+    assert!(dag
+        .nodes
+        .iter()
+        .enumerate()
+        .all(|(i, n)| n.inputs.iter().all(|&j| j < i)));
     assert_eq!(
         dag.constants.len(),
         dag.nodes

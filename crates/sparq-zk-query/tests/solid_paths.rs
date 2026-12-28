@@ -1712,7 +1712,10 @@ mod post_quantum {
         witness::{prover_toml_pq, HashHolderWitness, PqInput},
     };
     const HOLDER_SECRET: u64 = 0x5eed_4a11;
-    const METHOD: &str = "urn:method";
+    /// One verification method per issuer.
+    fn method(issuer: usize) -> oxrdf::NamedNode {
+        oxrdf::NamedNode::new(format!("urn:method:{issuer}")).unwrap()
+    }
     /// Holder-key node quads per credential.
     pub const HOLDER_QUADS: u32 = 3;
 
@@ -1748,7 +1751,7 @@ mod post_quantum {
             (0..ISSUERS.len())
                 .map(|i| PqTrustMember {
                     issuer: oxrdf::NamedNode::new_unchecked(ISSUERS[i]),
-                    verification_method: oxrdf::NamedNode::new_unchecked(METHOD),
+                    verification_method: method(i),
                     key_word: match self {
                         Self::HashBased(k) => member_hbs::key_word(&k[i].public_key()),
                         Self::MlDsa(k) => member_mldsa::key_word(&member_mldsa::public_key(&k[i])),
@@ -1759,7 +1762,7 @@ mod post_quantum {
         fn issue(&mut self, document: &str, issuer: usize, salt: Fr) -> PqCredential {
             match self {
                 Self::HashBased(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026);
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026, method(issuer));
                     let key = &mut keys[issuer];
                     let public = key.public_key();
                     PqCredential::hash_based(
@@ -1768,7 +1771,7 @@ mod post_quantum {
                     )
                 }
                 Self::MlDsa(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026);
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026, method(issuer));
                     PqCredential::ml_dsa(
                         member_mldsa::issue(document, &config, &keys[issuer], salt).unwrap(),
                         member_mldsa::public_key(&keys[issuer]),
@@ -1990,6 +1993,7 @@ mod post_quantum {
         let member = data[0].trust_member().unwrap();
         let mut other = member.clone();
         other.issuer = oxrdf::NamedNode::new_unchecked(ISSUERS[1]);
+        other.verification_method = method(1);
         let members = vec![member, other];
         let plan = sparq_zk_query::lower::lower(
             "ASK {}",
@@ -2078,13 +2082,13 @@ mod post_quantum {
         );
     }
 
-    pub fn change_release(case: &Case, input: &str, message: bool) -> String {
+    pub fn change_release(case: &Case, input: &str, block: &str) -> String {
         use sparq_zk_query::statement::{binding, hex, Layout, Statement};
         let plan = &case.plan;
         let envelope =
             sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
         let signatures = credential_pq::released_signatures(&case.data).unwrap();
-        let revealed = credential_pq::verify_released(&signatures).unwrap();
+        let revealed = credential_pq::verify_released(&signatures, &case.members).unwrap();
         let statement = Statement {
             request_digest: DIGEST,
             input_commitment: plan
@@ -2093,19 +2097,26 @@ mod post_quantum {
                 .unwrap(),
             signature_mode: 0,
             result: case.trace.witness_result(plan).unwrap(),
+            result_digest: [0; 32],
         };
         let mut words = Layout::new(plan)
             .reconstruct_revealed(plan, &statement, &envelope, &revealed)
             .unwrap();
-        // In a one-slot statement the final words are message, key, binding.
-        // Rebind the altered public input so only the opening check can reject it.
+        // In a one-slot statement the final words are the message, key, method
+        // and issuer, then the binding. Rebind the altered public input so only
+        // the opening check can reject it.
+        let blocks = ["messages", "keys", "methods", "issuers"];
         let old_binding = words.pop().unwrap();
-        let i = words.len() - if message { 2 } else { 1 };
+        let i = words.len() - blocks.len() + blocks.iter().position(|b| *b == block).unwrap();
         let old = words[i];
         words[i][31] ^= 1;
-        assert_eq!(input.matches(&hex(old)).count(), 1);
+        let line = input
+            .lines()
+            .find(|line| line.starts_with(&format!("revealed_{block} = ")))
+            .unwrap();
+        assert_eq!(line.matches(&hex(old)).count(), 1);
         input
-            .replace(&hex(old), &hex(words[i]))
+            .replace(line, &line.replace(&hex(old), &hex(words[i])))
             .replace(&hex(old_binding), &hex(binding(&words).unwrap()))
     }
 
@@ -2128,6 +2139,7 @@ mod post_quantum {
         let default = canonical_plan(target, Size::Small);
         // The insurance-count shape at 2/8/2 is unchanged from 18700d3bb.
         // The third numeric read checks ?v2 = 0 alongside the two range tests.
+        // The insurance-count program with bounds 2/8/2.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -2194,9 +2206,22 @@ mod post_quantum {
     fn released_signatures_are_checked_natively() {
         let case = case(TARGETS[0], IssuerSuite::MlDsa44);
         let mut signatures = credential_pq::released_signatures(&case.data).unwrap();
-        credential_pq::verify_released(&signatures).unwrap();
+        credential_pq::verify_released(&signatures, &case.members).unwrap();
+        let honest = signatures[0].clone();
         signatures[0].message[31] ^= 1;
-        assert!(credential_pq::verify_released(&signatures).is_err());
+        assert!(credential_pq::verify_released(&signatures, &case.members).is_err());
+        // Each identifier must agree with the policy entry.
+        let other = oxrdf::NamedNode::new("urn:other").unwrap();
+        for change in [
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.verification_method = o,
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.issuer = Some(o),
+            |r: &mut credential_pq::ReleasedSignature, o| r.identifiers.securing_mechanism = o,
+            |r: &mut credential_pq::ReleasedSignature, _| r.identifiers.cryptosuite.clear(),
+        ] {
+            let mut record = honest.clone();
+            change(&mut record, other.clone());
+            assert!(credential_pq::verify_released(&[record], &case.members).is_err());
+        }
     }
 }
 
@@ -2253,7 +2278,7 @@ fn pq_checks_released_message() {
         &gate,
         sparq_zk_query::plan::IssuerSuite::MlDsa44,
         "revealed credential message",
-        |case, input| post_quantum::change_release(case, input, true),
+        |case, input| post_quantum::change_release(case, input, "messages"),
     );
     support::complete(gate);
 }
@@ -2267,7 +2292,35 @@ fn pq_checks_released_key() {
         &gate,
         sparq_zk_query::plan::IssuerSuite::MlDsa44,
         "revealed credential key",
-        |case, input| post_quantum::change_release(case, input, false),
+        |case, input| post_quantum::change_release(case, input, "keys"),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_method() {
+    let Some(gate) = support::gate("pq_checks_released_method", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential method",
+        |case, input| post_quantum::change_release(case, input, "methods"),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_issuer() {
+    let Some(gate) = support::gate("pq_checks_released_issuer", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential issuer",
+        |case, input| post_quantum::change_release(case, input, "issuers"),
     );
     support::complete(gate);
 }

@@ -750,7 +750,10 @@ mod tests {
                     let folded = crate::interp::constant_ebv(&expr, &parameters);
                     let Ok(expected) = crate::numeric::direct(op, source(a), source(b)) else {
                         // A date without an instant has no order, even with itself.
-                        assert!(needed && !matches!(folded, Ok((_, false))), "{a} {op:?} {b}");
+                        assert!(
+                            needed && !matches!(folded, Ok((_, false))),
+                            "{a} {op:?} {b}"
+                        );
                         continue;
                     };
                     match folded {

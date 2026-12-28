@@ -98,12 +98,14 @@ pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Val
         proof: vec![],
     };
     let revealed = request.revealed_inputs(&presentation).map_err(err)?;
-    let statement = Statement {
-        request_digest: request.digest(),
-        input_commitment: commitment,
-        signature_mode: request.signature_mode().word(),
-        result: presentation.result.encode_for_plan(&plan).map_err(err)?,
-    };
+    let statement = Statement::for_answer(
+        &plan,
+        request.digest(),
+        commitment,
+        request.signature_mode().word(),
+        &presentation.result,
+    )
+    .map_err(err)?;
     let envelope = request.envelope_inputs().map_err(err)?;
     let public = Layout::new(&plan)
         .reconstruct_authenticated_mode(&plan, &statement, &envelope, revealed.as_ref())

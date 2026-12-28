@@ -222,16 +222,8 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
         cell.key = [0; 32];
         cell
     };
-    assert!(rows.contains(&vec![
-        iri("urn:s1"),
-        released_number(1),
-        released_number(2),
-    ]));
-    assert!(rows.contains(&vec![
-        iri("urn:s2"),
-        released_number(3),
-        released_number(4),
-    ]));
+    assert!(rows.contains(&vec![iri("urn:s1"), released_number(1), released_number(2),]));
+    assert!(rows.contains(&vec![iri("urn:s2"), released_number(3), released_number(4),]));
     let package = codegen::generate_operator_fixture(&p).unwrap();
     let workspace = closed_native::Workspace::new(&package);
     let render = |t: &Trace| {

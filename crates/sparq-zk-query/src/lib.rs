@@ -1,6 +1,7 @@
 //! Bounded query plans for the research query method. Not externally audited.
 
 pub mod answer;
+mod canonical_result;
 pub mod capacity;
 pub mod closed_arith;
 pub mod codegen;
@@ -33,6 +34,7 @@ mod plan_reads;
 pub mod presentation;
 mod reads_closed;
 pub mod request;
+pub mod revealed;
 pub mod statement;
 mod temporal;
 mod unicode;

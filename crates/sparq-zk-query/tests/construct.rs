@@ -74,6 +74,7 @@ fn template_constant_values_are_public_inputs_to_the_same_program() {
         input_commitment: [2; 32],
         signature_mode: 0,
         result: ResultValue::Construct(vec![]),
+        result_digest: [0; 32],
     };
     let layout = Layout::new(&a);
     assert_ne!(

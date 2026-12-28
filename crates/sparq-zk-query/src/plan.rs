@@ -1153,9 +1153,7 @@ impl Plan {
                 // When a private bag can outgrow both sources, avoid
                 // rescanning the expanded output once for every pair.
                 let expanded = self.member_scans.contains_key(&i) && rows > a.max(b);
-                if expanded
-                    || (published && a.max(b).max(rows) > 4)
-                    || !Self::fits_join(a, b, rows)
+                if expanded || (published && a.max(b).max(rows) > 4) || !Self::fits_join(a, b, rows)
                 {
                     self.nodes[i].operator = Operator::Closed(C::Join { left, right });
                 }

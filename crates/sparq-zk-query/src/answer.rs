@@ -1,6 +1,7 @@
 //! RDF answers reconstructed into the stored plan's public statement.
 
 use crate::{
+    canonical_result::term_key,
     credential::SuiteEncoder,
     interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
     interp_closed_order::OrderKey,
@@ -52,14 +53,16 @@ impl Answer {
             crate::construct::check_rows(plan, rows)?;
             return Ok(value);
         }
-        if !plan.released_distinct()
-            && plan.disclosure.bindings.is_empty()
-            && plan.disclosure.order.is_empty()
-        {
-            return self.encode(&SuiteEncoder);
+        if plan.form() == crate::plan::ResultForm::Ask {
+            return match self {
+                Self::Ask(value) => Ok(ResultValue::Ask(*value)),
+                _ => Err(Error::Invalid("result form".into())),
+            };
         }
         let mut value = self.keyed(&SuiteEncoder)?;
-        let ResultValue::Select { variables, rows } = &mut value else {
+        let (ResultValue::Select { variables, rows }, Self::Select { rows: terms, .. }) =
+            (&mut value, self)
+        else {
             return Err(Error::Invalid("result form".into()));
         };
         plan.check_release(variables, rows)?;
@@ -86,10 +89,8 @@ impl Answer {
         let ordered = if plan.result_schema().order == CanonicalOrder::Sequence {
             // The circuit proves the whole sequence.
             true
-        } else if plan.disclosure.order.is_empty() {
-            rows.windows(2).all(|r| row_key(&r[0]) <= row_key(&r[1]))
         } else {
-            let order = self.release_order(rows, &plan.disclosure.order)?;
+            let order = release_order(terms, rows, &plan.disclosure.order)?;
             order.into_iter().eq(0..rows.len())
         };
         if !ordered {
@@ -98,9 +99,8 @@ impl Answer {
         for cell in rows.iter_mut().flatten() {
             *cell = released_cell(*cell);
         }
-        if plan.disclosure.bindings.is_empty() && plan.disclosure.order.is_empty() {
-            return Ok(value);
-        }
+        // Presented rows follow the canonical result. The statement sorts the
+        // proved columns by identity.
         Ok(plan.project_result(rows))
     }
 
@@ -121,7 +121,7 @@ impl Answer {
                                         .as_str()
                                         .strip_prefix('b')
                                         .and_then(|s| s.parse::<u32>().ok())
-                                        .filter(|n| *n > 0)
+                                        .filter(|n| *n < u32::MAX)
                                         .ok_or_else(|| {
                                             Error::Invalid("result blank-node label".into())
                                         })?;
@@ -133,7 +133,8 @@ impl Answer {
                                     Ok(Cell {
                                         bound: true,
                                         kind: 2,
-                                        enc: number(u64::from(label)),
+                                        // CIRC-13 numbers label b<j> as j + 1.
+                                        enc: number(u64::from(label) + 1),
                                         ..Cell::default()
                                     })
                                 }
@@ -197,7 +198,7 @@ impl Answer {
                     return Err(Error::Invalid("result blank-node label".into()));
                 }
                 return Ok(Some(Term::BlankNode(
-                    BlankNode::new(format!("b{label}"))
+                    BlankNode::new(format!("b{}", label - 1))
                         .map_err(|e| Error::Invalid(e.to_string()))?,
                 )));
             }
@@ -229,58 +230,61 @@ impl Answer {
                     .collect::<Result<_, Error>>()?,
             },
         };
-        if !plan.disclosure.order.is_empty() {
-            let ResultValue::Select { rows, .. } = answer.keyed(encoder)? else {
-                return Err(Error::Invalid("ORDER BY result form".into()));
-            };
-            let order = answer.release_order(&rows, &plan.disclosure.order)?;
-            let Self::Select { rows: terms, .. } = &mut answer else {
-                unreachable!()
-            };
-            let mut original = std::mem::take(terms);
-            *terms = order
-                .into_iter()
-                .map(|i| std::mem::take(&mut original[i]))
-                .collect();
+        if plan.result_schema().order == CanonicalOrder::TermEncoding {
+            if let ResultValue::Select { rows, .. } = answer.keyed(encoder)? {
+                let Self::Select { rows: terms, .. } = &mut answer else {
+                    unreachable!()
+                };
+                let order = release_order(terms, &rows, &plan.disclosure.order)?;
+                let mut original = std::mem::take(terms);
+                *terms = order
+                    .into_iter()
+                    .map(|i| std::mem::take(&mut original[i]))
+                    .collect();
+            }
         }
         Ok(answer)
     }
+}
 
-    // The statement is canonical by identity. Sort it stably from the last
-    // key to the first so only genuine ties retain that canonical order.
-    fn release_order(&self, rows: &[Row], keys: &[OrderKey]) -> Result<Vec<usize>, Error> {
-        let Self::Select { rows: terms, .. } = self else {
-            return Err(Error::Invalid("ORDER BY result form".into()));
-        };
-        let mut order: Vec<_> = (0..rows.len()).collect();
-        order.sort_by_cached_key(|&i| row_key(&rows[i]));
-        for key in keys.iter().rev() {
-            let mut column = Vec::with_capacity(rows.len());
-            for (row, terms) in rows.iter().zip(terms) {
-                let i = key.column;
-                let cell = row
-                    .get(i)
-                    .ok_or_else(|| Error::Invalid("ORDER BY column".into()))?;
-                let lexical = match terms[i].as_ref() {
-                    Some(Term::BlankNode(b)) => b.as_str(),
-                    Some(Term::NamedNode(iri)) => iri.as_str(),
-                    Some(Term::Literal(l)) => l.value(),
-                    _ => "",
-                };
-                let term = ReleasedKey::new(cell, lexical, false)?;
-                column.push(term);
-            }
-            order.sort_by(|&a, &b| {
-                let cmp = compare_terms(&column[a], &column[b]).expect("validated scalar keys");
-                if key.descending {
-                    cmp.reverse()
-                } else {
-                    cmp
-                }
-            });
+/// Canonical row order: the ORDER BY conditions, then the released columns by
+/// canonical term order. Blank nodes tie, because their labels follow the rows.
+fn release_order(
+    terms: &[Vec<Option<Term>>],
+    rows: &[Row],
+    keys: &[OrderKey],
+) -> Result<Vec<usize>, Error> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        terms[i]
+            .iter()
+            .map(|t| term_key(t.as_ref()))
+            .collect::<Vec<_>>()
+    });
+    // Stable sorts from the last key to the first keep that order for ties.
+    for key in keys.iter().rev() {
+        let mut column = Vec::with_capacity(rows.len());
+        for (row, terms) in rows.iter().zip(terms) {
+            let (Some(cell), Some(term)) = (row.get(key.column), terms.get(key.column)) else {
+                return Err(Error::Invalid("ORDER BY column".into()));
+            };
+            let lexical = match term {
+                Some(Term::NamedNode(iri)) => iri.as_str(),
+                Some(Term::Literal(l)) => l.value(),
+                _ => "",
+            };
+            column.push(ReleasedKey::new(cell, lexical, false)?);
         }
-        Ok(order)
+        order.sort_by(|&a, &b| {
+            let cmp = compare_terms(&column[a], &column[b]).expect("validated scalar keys");
+            if key.descending {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        });
     }
+    Ok(order)
 }
 
 /// Adapter for the engine's total order. Value keys come from re-encoding

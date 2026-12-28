@@ -285,6 +285,9 @@ pub struct Trace {
     pub result: ResultValue,
     pub(crate) graph_labels: Vec<[u32; 2]>,
     pub(crate) lexical: crate::lexical::Terms,
+    /// Digest of the released canonical result for the authenticated statement.
+    /// `Trace::release` sets it. It is zero before that.
+    pub result_digest: Word,
 }
 
 impl Trace {
@@ -650,6 +653,7 @@ pub fn evaluate_dataset(
         result,
         graph_labels,
         lexical,
+        result_digest: [0; 32],
     })
 }
 
