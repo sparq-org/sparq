@@ -79,8 +79,8 @@ all of it:
   been part of the required set. Each leg is a different `RUSTFLAGS`, hence a different
   build fingerprint, so it cannot share the one target directory the pull-request job is
   built around — running both legs there would rebuild the dependency graph twice over
-  and thrash the shared cache. It runs on every push to `main`, where a red stops merging
-  until it is fixed or reverted.
+  and thrash the shared cache. It runs on every push to `main`, so a backing regression is
+  attributed to the commit that introduced it rather than caught before it.
 - **Clippy outside the workspace.** A changed path that is no workspace member
   (`vendor/**`, `fuzz/`, `gui/src-tauri/`, `zk/**`) cannot be named with `-p`, and the
   non-host feature legs (the wasm32-target clippy runs) stay in `ci.yml`. `vendor/**` and

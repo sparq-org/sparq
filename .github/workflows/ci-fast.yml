@@ -243,11 +243,17 @@ jobs:
         run: >-
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "$FILTERSET"
+      # `-E` and not the profile alone: under `--profile ci` nothing would otherwise keep
+      # the slow list out of this leg, and those binaries fork real servers and must run
+      # single-threaded in the dedicated step below. The expression is rendered from the
+      # same `[sparq.slow-tests]` table, so there is still one list.
       - name: Tests (LWS server with the SAML suite)
         if: steps.plan.outputs.lws_saml == 'true'
+        env:
+          SLOW: ${{ steps.plan.outputs.slow }}
         run: >-
           cargo nextest run -p sparq-lws-core --features authn-saml
-          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast
+          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "not ($SLOW)"
       # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
       # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
       # only the full tier and main run them. The shared boot helpers stay covered by

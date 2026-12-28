@@ -403,6 +403,17 @@ class Wiring(unittest.TestCase):
         self.assertEqual(step["env"], {"FILTERSET": "${{ steps.plan.outputs.filterset }}"})
         self.assertIn('-E "$FILTERSET"', step["run"])
 
+    def test_the_saml_leg_excludes_the_slow_list_from_the_same_one_table(self):
+        """It has no filterset of its own, and under `--profile ci` nothing else would
+        keep the real-process binaries out of a multi-threaded nextest run."""
+        step = next(s for s in self.gate["steps"]
+                    if s.get("name") == "Tests (LWS server with the SAML suite)")
+        self.assertEqual(step["env"], {"SLOW": "${{ steps.plan.outputs.slow }}"})
+        self.assertIn('-E "not ($SLOW)"', step["run"])
+        self.assertEqual(
+            ci_fast_scope.outputs(ci_fast_scope.Plan("gate", "full", True, ""))["slow"],
+            ci_fast_scope.slow_filterset())
+
     def test_the_slow_list_still_runs_on_main(self):
         """The dedicated step for the slow list must be in main's layout, not only in the
         gate's full tier."""

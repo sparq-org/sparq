@@ -324,6 +324,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "packages": _packages(packages),
         "filterset": expression,
         "tests_any": str(bool(packages)).lower(),
+        # The slow list as a filterset, for a leg that has no `filterset` of its own.
+        "slow": slow_filterset(root),
         # Legs with their own command line, each keyed on one crate as today.
         "lws_saml": str("sparq-lws-core" in scope).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),

@@ -45,6 +45,9 @@ KEY_RE = r"^\s*{}\s*=\s*(?P<value>.+?)\s*$"
 JOB_RE = re.compile(r"(?m)^  (?P<id>[A-Za-z0-9_-]+):\s*$")
 STEP_NAME_RE = re.compile(r"(?m)^      - name: (?P<name>.+?)\s*$")
 NOT_PR = "if: github.event_name != 'pull_request'"
+# A `cargo nextest run` command line, to the end of its (possibly folded) run: block.
+NEXTEST_RUN_RE = re.compile(r"(?s)cargo nextest run .*?(?=\n *(?:- name:|- uses:|#|\w+:))")
+FILTER_FLAG_RE = re.compile(r"(?:-E|--filter-expr) ")
 
 
 def _entries(text: str) -> list[dict[str, str]]:
@@ -113,6 +116,20 @@ def problems(root: Path = ROOT) -> list[str]:
                            "run would wear the required check's name with another flake posture")
 
     jobs = _jobs(workflow)
+
+    # The required job's own nextest legs select the profile from the plan, so on a FULL
+    # tier they select `ci` — under which NOTHING filters the slow list out. Each of them
+    # must therefore pass a filter expression; what each expression SAYS is rendered from
+    # this same table by scripts/ci_fast_scope.py and pinned by test_ci_fast_scope.py. A
+    # leg with no `-E` at all would run these tests multi-threaded under nextest as well
+    # as in their single-threaded dedicated step, which is how they were segregated in the
+    # first place. (Main's own jobs are not checked here: main is meant to run everything.)
+    for command in NEXTEST_RUN_RE.findall(jobs.get("ci-fast", "")):
+        if not FILTER_FLAG_RE.search(command):
+            bad.append("a `cargo nextest run` in the required `ci-fast` job passes no "
+                       "filter expression, so a full tier would run the slow list under "
+                       "nextest too: {}".format(" ".join(command.split())))
+
     on_main = {name: block for name, block in jobs.items() if NOT_PR in block}
     if not on_main:
         bad.append(f"{WORKFLOW}: no job carries `{NOT_PR}`, so nothing here runs only on main")
@@ -144,6 +161,9 @@ def _self_test() -> None:
             base_workflow),
         "a renamed main step": (
             base_nextest, base_workflow.replace(first["main_step"], "Renamed")),
+        "a gate nextest leg with no filter expression": (
+            base_nextest,
+            base_workflow.replace('--no-fail-fast -E "not ($SLOW)"', "--no-fail-fast", 1)),
     }
     for label, (nextest, workflow) in cases.items():
         with tempfile.TemporaryDirectory() as tmp:
