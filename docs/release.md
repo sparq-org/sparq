@@ -438,8 +438,8 @@ python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a mem
 cargo publish --workspace --dry-run --allow-dirty  # all 13 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
-cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
 cargo publish --allow-dirty -p sparq-hdt

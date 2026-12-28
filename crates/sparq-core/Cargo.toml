@@ -87,7 +87,7 @@ spqcprm2 = ["mmap"]
 # NOT link `oxjsonld` and stays under the wasm_bundle_bytes floor. JSON-LD is a
 # whole-document JSON parse (not chunkable), so it has no parallel/streaming variant to
 # gate further. Consumers that want JSON-LD (the site REPL upload/URL path) enable this.
-jsonld = ["dep:oxjsonld"]
+jsonld = ["dep:oxjsonld", "dep:sparq-jsonld"]
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders
 # (`load_str` / `load_str_with_base` / `parse_to_triples`). OPT-IN and OFF by default,
 # mirroring `jsonld`, so the DEFAULT lean wasm bundle (which the perf-gate tracks via
@@ -95,7 +95,11 @@ jsonld = ["dep:oxjsonld"]
 # and stays under the wasm_bundle_bytes floor. RDF/XML is a whole-document XML parse (not
 # line-delimited / chunkable), so it has no parallel/streaming variant to gate further.
 # The dependency is already proven in-tree (sparq-server's GSP + conformance paths use it).
-rdfxml = ["dep:oxrdfxml"]
+rdfxml = ["dep:oxrdfxml", "untrusted-rdf"]
+# The `untrusted` module: bounds on the memory and stack that a document takes to read, run before a
+# parser sees untrusted input. Its own feature so that sparq-server, which calls `oxrdfxml`
+# directly, can use it without turning on the RDF/XML loaders.
+untrusted-rdf = ["dep:quick-xml", "dep:sparq-jsonld"]
 # Spillable BUILD-time term dictionary (native only, off by default): bound the peak
 # build RSS by a configurable memory budget — term occurrences spill to disk and are
 # externally sorted/deduplicated into the SAME ids (byte-identical output) as the
@@ -141,11 +145,18 @@ oxiri = { version = "=0.2.11", optional = true }
 # `jsonld` feature (OFF by default) so the tracked lean wasm bundle never links it and
 # stays under the wasm_bundle_bytes perf floor — the site REPL enables the feature.
 oxjsonld = { workspace = true, optional = true }
+# The dependency-free JSON-LD crate, only for its iterative nesting check: `oxjsonld` recurses
+# per nesting level, so every JSON-LD loader bounds the depth before parsing. Same feature.
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.9", optional = true, default-features = false }
 # sq-f47w1 (survey §B1): RDF/XML ingest for the in-memory loaders. Same
 # oxigraph family as oxrdf/oxttl, OPT-IN behind the `rdfxml` feature (OFF by default) so
 # the tracked lean wasm bundle never links it (it pulls `quick-xml`) and stays under the
 # wasm_bundle_bytes perf floor. Already proven in-tree (sparq-server pins the same version).
 oxrdfxml = { workspace = true, optional = true }
+# Must stay the version `oxrdfxml` uses: the entity check relies on tokenizing exactly as it does.
+# Already in-tree through `oxrdfxml`. The check uses neither `NsReader` nor duplicate-attribute
+# checking, so the two advisories against this version (see deny.toml) do not reach it.
+quick-xml = { version = "0.37", optional = true, default-features = false }
 rustc-hash.workspace = true
 hashbrown.workspace = true
 rayon = { workspace = true, optional = true }
