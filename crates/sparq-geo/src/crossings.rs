@@ -541,8 +541,9 @@ pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), G
         place.then(v.x.total_cmp(&w.x)).then(v.y.total_cmp(&w.y))
     });
     near.dedup_by_key(|n| (n.0, n.2));
-    // An edge that a ring repeats gets its vertices each time, so the total is counted.
-    let most = max.max(near.len());
+    // Each occurrence of an edge gets its vertices, so the total is counted. Without repeats
+    // inside an operand, an edge occurs at most twice.
+    let most = max.max(2 * near.len());
     let mut added = 0;
     for ring in operands.iter_mut().flatten() {
         let mut path = Vec::with_capacity(ring.len());
