@@ -724,6 +724,28 @@ async fn a_transient_service_failure_is_retried() {
     }
 }
 
+/// The credential endpoint can refuse connections while a container starts.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_to_the_credential_endpoint_is_retried() {
+    let answer = r#"{"Plaintext":"ERERERERERERERERERERERERERERERERERERERERERE="}"#;
+    let alice = context("https://pods.example/alice/");
+    let service = Script::new(&[(200, answer)]);
+    let metadata = Script::slow(vec![Err(unavailable()), Ok(CREDENTIALS)], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    let key = provider.unwrap(&stored(), &alice).await.unwrap();
+    assert_eq!(key.as_bytes(), &[0x11; 32]);
+    assert_eq!((service.calls(), metadata.calls()), (1, 2));
+
+    let service = Script::new(&[(200, answer)]);
+    let metadata = Script::slow(vec![Err(unavailable())], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    assert_eq!(
+        provider.unwrap(&stored(), &alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 4));
+}
+
 fn unavailable() -> Error {
     Error::ProviderUnavailable
 }

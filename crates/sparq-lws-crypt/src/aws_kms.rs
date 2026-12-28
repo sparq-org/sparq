@@ -281,7 +281,7 @@ impl AwsKmsKeyProvider {
                 body: Zeroizing::default(),
             })
             .await
-            .map_err(|_| Error::CredentialsUnavailable)?;
+            .map_err(|_| Failure::Transient(Error::CredentialsUnavailable))?;
         let json = SecretJson::parse(&response.body);
         if response.status != 200 {
             let code = json.as_ref().ok().and_then(|json| json.text("code"));

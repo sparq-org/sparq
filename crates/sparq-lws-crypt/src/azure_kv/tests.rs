@@ -419,6 +419,33 @@ async fn service_refusals_are_classified_and_only_transient_ones_repeated() {
     assert_eq!((service.calls(), metadata.calls()), (0, 1));
 }
 
+/// The identity endpoint can refuse connections while a container starts.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_to_the_identity_endpoint_is_retried() {
+    let alice = context("https://pods.example/alice/");
+    let lost = || Err(Error::ProviderUnavailable);
+    let metadata = Script::slow(vec![lost(), Ok(TOKEN)], Duration::ZERO);
+    let provider = AzureKeyVaultKeyProvider::with_transports(
+        AzureKeyVaultOptions::new(KEY_URL, WrapAlgorithm::A256Kw),
+        AzureIdentitySource::InstanceMetadata,
+        Box::new(FakeVault::new()),
+        Box::new(metadata.clone()),
+    )
+    .unwrap()
+    .with_fixed_time(FIXED_TIME);
+    provider.generate_data_key(&alice).await.unwrap();
+    assert_eq!(metadata.calls(), 2);
+
+    let service = Script::new(&[(500, "")]);
+    let metadata = Script::slow(vec![lost()], Duration::ZERO);
+    let provider = scripted(service.clone(), metadata.clone());
+    assert_eq!(
+        provider.generate_data_key(&alice).await.unwrap_err(),
+        Error::CredentialsUnavailable
+    );
+    assert_eq!((service.calls(), metadata.calls()), (0, 4));
+}
+
 /// One throttled, failed or lost answer must not fail a key operation, and so a boot.
 #[tokio::test(start_paused = true)]
 async fn a_transient_service_failure_is_retried() {
