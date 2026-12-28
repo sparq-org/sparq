@@ -10,12 +10,15 @@ It is a vendored, trimmed copy of the R1CS layer of ProveKit 1.2.1 (MIT, see
 
 ```rust,ignore
 let circuit = std::sync::Arc::new(Circuit::from_rows(&a, &b, &c, num_variables, num_public)?);
-let key = Key::new(circuit, Params::default())?;
+let params = Params::for_circuit(&circuit);
+let key = Key::new(circuit, params)?;
 let proof = key.prove(&z, context)?;
 key.verify(&public, context, &proof)?;
 ```
 
-Run `examples/bench.rs` on a circuit file for timings and sizes.
+`prove` takes the full assignment `[1, public…, private…]` and `verify` only the public
+values. [Exact answers](../sparq-zk-exact/README.md#post-quantum-method) pass their
+method URN as `context`. Run `examples/bench.rs` on a circuit file for timings and sizes.
 
 ## ✨ Differences from upstream ProveKit
 
@@ -24,6 +27,8 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
   `Circuit::from_rows` compiles the caller's rows into an equivalent system over the
   row identity `a·b − c + d⁵ + q(e) = 0`, `q(e) = e(e−1)(e−2)(e−3)`, with two extra
   sparse matrices `D`, `E`:
+  - *pruning*: repeated products and equivalent zero tests merge, and rows whose private
+    outputs have no other use are dropped;
   - *fifth powers*: `x·x = x2`, `x2·x2 = x4`, `x4·x = x5` (`x` any linear
     combination, coefficients general) whose private `x2`, `x4` occur nowhere else
     become one row `−x5 + x⁵ = 0`;
@@ -63,7 +68,13 @@ Run `examples/bench.rs` on a circuit file for timings and sizes.
 - **Single commitment only**; no logup challenge path, no ACIR/Noir code.
 - **Per-circuit precomputation.** The circuit hash and one merged transpose of all
   claimed matrices are computed once in `Key::new` (upstream recomputes both on every
-  verify); unit coefficients skip the field multiplication.
+  verify); unit coefficients skip the field multiplication. The prover's row check and
+  its sumcheck share one evaluation of the matrices.
+- **Own Reed–Solomon encoder.** `provekit-whir` looks its encoder up in a registry.
+  `src/ntt.rs` registers one for `Fr` that returns the generic engine's codewords bit
+  for bit (its tests compare the two), with twiddles that are computed once per size.
+- **Delayed reduction.** Inner products and round polynomials add unreduced products
+  and reduce the sum once (`src/field.rs`, safe Rust only).
 - **Transcript binding.** The protocol id binds a version label, the key digest
   (circuit hash including the compiled system, params, sizes, derived WHIR config and
   proof length) and that config again; the instance binds the key digest, the caller's `context` and the public
@@ -93,8 +104,12 @@ parameters to catch it).
 - Field arithmetic dominates both sides. arkworks only uses its x86-64 assembly
   multiplication when the build enables the `bmi2` and `adx` target features (for
   example `-C target-cpu=native`); the crate cannot set this itself.
-- Circuits smaller than the WHIR minimum size (as in ProveKit) are padded up, so
-  proving a tiny circuit costs about as much as a mid-sized one.
+- WebAssembly. Proving and verifying work on `wasm32-unknown-unknown`, on the calling
+  thread, and give the same keys as x86-64. The logarithms and powers behind the WHIR
+  layout may differ in their last bit between maths libraries; only the integers
+  derived from them are kept, and the key digest covers those. The tests pin the
+  digests and `wasm-pack test --node` checks them there.
+- Circuits smaller than the minimum size of 2^12 values are padded up to it.
 
 ## License
 

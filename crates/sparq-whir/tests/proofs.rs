@@ -1,11 +1,12 @@
 //! Completeness and soundness-facing checks for the R1CS proof system.
+//!
+//! `wasm-pack test --node` runs the tests marked for wasm32 there as well.
 
 use std::sync::Arc;
 
 use ark_ff::{Field, One, UniformRand};
-use ark_serialize::CanonicalDeserialize;
 use ark_std::rand::{rngs::StdRng, Rng, SeedableRng};
-use sparq_whir::{Circuit, Error, Fr, Hash, Key, Params};
+use sparq_whir::{Circuit, Error, Fr, Hash, Key, Params, Rewrite};
 
 type Rows = Vec<Vec<(Fr, usize)>>;
 
@@ -63,14 +64,16 @@ fn setup(seed: u64, constraints: usize, num_public: usize) -> (Key, Vec<Fr>) {
     let (a, b, c, n, z) = random_circuit(&mut rng, constraints, num_public);
     let circuit = Arc::new(Circuit::from_rows(&a, &b, &c, n, num_public).unwrap());
     assert!(circuit.is_satisfied(&z));
-    (Key::new(circuit, Params::default()).unwrap(), z)
+    let params = Params::for_circuit(&circuit);
+    (Key::new(circuit, params).unwrap(), z)
 }
 
 fn public(key: &Key, z: &[Fr]) -> Vec<Fr> {
     z[1..=key.circuit().public_inputs()].to_vec()
 }
 
-#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn completeness_on_random_circuits() {
     for (seed, constraints, num_public) in [(1, 40, 0), (2, 300, 1), (3, 1500, 3), (4, 1, 1)] {
         let (key, z) = setup(seed, constraints, num_public);
@@ -86,9 +89,9 @@ fn completeness_across_params() {
     let mut rng = StdRng::seed_from_u64(9);
     let (a, b, c, n, z) = random_circuit(&mut rng, 200, 2);
     let circuit = Arc::new(Circuit::from_rows(&a, &b, &c, n, 2).unwrap());
-    for rate in [1, 2, 3] {
-        for folds in [[3, 3], [4, 4], [4, 3]] {
-            for (knee, hash) in [(0.5, Hash::Sha2), (1.0, Hash::Blake3)] {
+    for rate in 1..=5 {
+        for folds in [[3, 3], [3, 2], [4, 3]] {
+            for (knee, hash) in [(0.05, Hash::Sha2), (1.0, Hash::Blake3)] {
                 let params = Params {
                     rate,
                     folds,
@@ -111,23 +114,6 @@ fn proofs_have_constant_length() {
     let (key, z) = setup(5, 500, 1);
     let lengths: Vec<usize> = (0..4).map(|_| key.prove(&z, b"x").unwrap().len()).collect();
     assert!(lengths.iter().all(|&l| l == key.proof_bytes()));
-}
-
-#[test]
-fn completeness_on_base_circuit() {
-    let Ok(bytes) = std::fs::read("/home/user/pqproto/base.bin") else {
-        return;
-    };
-    let mut reader = &bytes[..];
-    let n = u64::deserialize_compressed(&mut reader).unwrap() as usize;
-    let m: Vec<Rows> = Vec::deserialize_compressed_unchecked(&mut reader).unwrap();
-    let z: Vec<Fr> = Vec::deserialize_compressed_unchecked(&mut reader).unwrap();
-    let circuit = Arc::new(Circuit::from_rows(&m[0], &m[1], &m[2], n, 1).unwrap());
-    let key = Key::new(circuit, Params::default()).unwrap();
-    let proof = key.prove(&z, b"base").unwrap();
-    key.verify(&z[1..2], b"base", &proof).unwrap();
-    let wrong = [z[1] + Fr::one()];
-    assert_eq!(key.verify(&wrong, b"base", &proof), Err(Error::Rejected));
 }
 
 #[test]
@@ -344,36 +330,45 @@ fn circuit_accessors_report_caller_sizes() {
 
 /// The derived layout uses floating-point logarithms. These values must be the same on
 /// every platform, or a prover and a verifier would derive different keys.
-#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn layout_is_the_same_on_every_platform() {
     let one = Fr::one();
     for (rows, bytes, digest) in [
         (
             3usize,
-            176_392usize,
-            "7ddac2fe269d89f39af629ba180e41ec9886e0da9b2c360f384e3c891cceb530",
+            123_176usize,
+            "c76658d10de816f93a24afc2ca5c71129e692c3a71b36dcbd84962af8a4ae835",
         ),
         (
             1 << 10,
-            177_160,
-            "e1fdb255d7a085d9994f5cf61ec48a41238504f33c259d4e7870fe9a976a0d39",
+            123_944,
+            "0fbb3a54edcf89c5717f91b2bcc28e3419c7d4b2fe4e13eb3d85edda3f87bff0",
         ),
         (
             1 << 13,
-            177_448,
-            "ba922d3cbb65f1c1a34bf322e694f3b27f1af1d7df7c36f47cfd46453302db6e",
+            154_696,
+            "2eaf24ca8e307290fffea670daf3bd484016fca0a798bb1c8bd892a1e29844a7",
         ),
         (
             1 << 16,
-            241_800,
-            "8b1cf3c906b38dd2217758dc5ea6af939954953623b2ef55b5b63042956906ee",
+            207_400,
+            "653e292f62f232da0afa63648eaf365fd3e57473ccee2d3dce70fc34f3fe1254",
         ),
     ] {
         let a: Rows = (0..rows).map(|i| vec![(one, i + 1)]).collect();
         let b: Rows = (0..rows).map(|i| vec![(one, 0), (one, i + 1)]).collect();
         let c: Rows = (0..rows).map(|i| vec![(one, i + 2)]).collect();
-        let circuit = Arc::new(Circuit::from_rows(&a, &b, &c, rows + 2, 1).unwrap());
-        let key = Key::new(circuit, Params::default()).unwrap();
+        // The last column has no other use, so the rewrite would remove the chain.
+        let fixed = Rewrite::Fixed {
+            prune: false,
+            triples: false,
+            linear: false,
+            digits: false,
+        };
+        let circuit = Circuit::from_rows_with(&a, &b, &c, rows + 2, 1, fixed).unwrap();
+        let params = Params::for_circuit(&circuit);
+        let key = Key::new(Arc::new(circuit), params).unwrap();
         let hex: String = key.digest().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!((key.proof_bytes(), &*hex), (bytes, digest), "{rows} rows");
     }

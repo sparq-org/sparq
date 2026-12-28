@@ -1,6 +1,6 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v12` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v13` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Upgrade holders and
 verifiers together, regenerate setup and pins for the ordered constraint factors
 and recreate all stored requests. Include in-circuit dateTime comparisons, graph
@@ -110,7 +110,8 @@ SELECT (IF(BOUND(?y),"Y","N") AS ?k) {
 Complete tie order and the resource bounds still apply and refuse many
 cuts of joins and groups, for example one that projects a quantity from a
 join. Direct subjects of a `NUMERIC4` quantity scan and their copies sort by
-the issuer's complete IRI words, up to 256 bytes. Other private IRI keys are
+the issuer's complete IRI words, up to 256 bytes. With several credentials this order
+relies on each listed issuer signing words that match its subjects. Other private IRI keys are
 limited to 30 bytes. Setup decoding recompiles the query. Pin the same compiler revision
 on both sides and recheck setup loading before upgrading.
 
@@ -284,7 +285,7 @@ deterministic output or a supported proof.
 
 The exact planner checks the original query before using the age shortcut,
 rebuilding a setup or choosing a layout. On every form and schema omit
-VERSION or use only `1.1`. ADJUST calls refuse even in a skipped arm of a
+VERSION or use only `1.2`, the semantics the method applies. ADJUST calls refuse even in a skipped arm of a
 data-reading query. The exact planner passes the original bytes to the
 production parser. Use `\u` and `\U` codepoint escapes in strings and
 IRI references only. They refuse outside those tokens, including in
@@ -304,9 +305,9 @@ cut, requires a positive credential minimum.
 ```rust
 use sparq_zk_exact::{ClosedSelectPreview, SelectClassification};
 let SelectClassification::Admitted(preview) = ClosedSelectPreview::classify(
-    "VERSION '1.1' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
+    "VERSION '1.2' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
 ).unwrap() else { panic!("expected a constant query") };
-assert_eq!(preview.versions, ["1.1"]);
+assert_eq!(preview.versions, ["1.2"]);
 assert_eq!(preview.row_bound, 2);
 assert_eq!(preview.descending, Some(false));
 assert!(preview.engine_budget().strict_numeric_capacity);
@@ -319,8 +320,11 @@ profile, including UNION of VALUES. Syntax errors, unsupported labels,
 over-limit source nesting and non-SELECT forms return an error.
 
 `versions` preserves declarations in order. `ebv` identifies only the
-effective Boolean value rule. The default and 1.1 give `Rec2013`. Both
-1.2 and 1.2-basic give `Draft20260912`. Conflicting or unknown labels
+effective Boolean value rule that the native engine applies to the text.
+The default and 1.1 give `Rec2013`. Both 1.2 and 1.2-basic give
+`Draft20260912`. The exact method itself always evaluates under 1.2 and
+refuses 1.1 and 1.2-basic, so declare `VERSION '1.2'` when the preview
+should agree with the method on language-tagged strings. Conflicting or unknown labels
 and Unicode escape markers anywhere in the source refuse.
 
 Start with the empty pattern or constant VALUES. Projection, aliases,

@@ -458,6 +458,7 @@ impl Table {
         rows: &[Quad],
         schema: u64,
         holder: super::ParseHolder,
+        registry: bool,
     ) -> Result<Self, Error> {
         let wide = schema != super::SCHEMA;
         let mut table = Self::default();
@@ -564,7 +565,7 @@ impl Table {
             }
         }
         if schema == super::TEXT_SCHEMA {
-            table.text.finish();
+            table.text.finish(registry);
         } else if schema == super::REFERENCE_SCHEMA {
             table.references.finish();
         }
@@ -577,8 +578,8 @@ impl Table {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             table.directories = [
-                super::directory::Directory::build(0, &table.pages[0], &[])?,
-                super::directory::Directory::build(1, &table.pages[0], &skip)?,
+                super::directory::Directory::build(0, &table.pages[0], &[], registry)?,
+                super::directory::Directory::build(1, &table.pages[0], &skip, registry)?,
             ];
         }
         for (i, (name, _)) in PAGES.iter().enumerate() {
@@ -587,14 +588,21 @@ impl Table {
             let mut words = vec![TAG.into(), Fr::from(i as u64), Fr::from(page.len() as u64)];
             page.resize(cap, Default::default());
             words.extend(page.iter().flatten());
+            let mut keys = vec![];
             if ordered_subject(i, schema) {
                 table.subject_keys[i].resize(cap, Default::default());
-                words.extend(table.subject_keys[i].iter().flatten());
+                keys.extend(table.subject_keys[i].iter().flatten());
             }
             if quantity(name, schema) {
                 table.quantity_keys[i].resize(cap, Default::default());
-                words.extend(table.quantity_keys[i].iter().flatten());
+                keys.extend(table.quantity_keys[i].iter().flatten());
             }
+            if registry {
+                use super::registry;
+                table.roots[i] = registry::chain(&registry::page(i, page, keys.into_iter()));
+                continue;
+            }
+            words.extend(keys);
             table.roots[i] = hash(&words);
         }
         Ok(table)

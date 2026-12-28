@@ -24,6 +24,27 @@ fn rejects_wrong_root_and_nonzero_top_coefficient() {
     rows.2[0] = Fr::ONE;
     assert_eq!(plan.quotient(rows), Err(Error::Proof));
 }
+#[test]
+fn transforms_match_arkworks_at_every_small_size() {
+    use ark_ff::UniformRand;
+    use ark_poly::{EvaluationDomain, Radix2EvaluationDomain as Domain};
+    let mut rng = rand::thread_rng();
+    for k in 1..15 {
+        let n = 1 << k;
+        let domain = Domain::<Fr>::new(n).unwrap();
+        let plan = Plan::new(n, domain.group_gen).unwrap();
+        let coefficients: Vec<_> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        let expected = domain.fft(&coefficients);
+        let mut x: Vec<_> = (0..n).map(|i| coefficients[rev(i, n)]).collect();
+        butterfly::<false>(&mut x, &plan.forward);
+        assert_eq!(x, expected, "{n}");
+        butterfly::<true>(&mut x, &plan.inverse);
+        let scale = Fr::from(n as u64);
+        for (i, v) in x.into_iter().enumerate() {
+            assert_eq!(v, coefficients[rev(i, n)] * scale, "{n}");
+        }
+    }
+}
 fn rev(i: usize, n: usize) -> usize {
     i.reverse_bits() >> (usize::BITS - n.trailing_zeros())
 }
@@ -65,15 +86,38 @@ fn layer<const INVERSE: bool>(a: &mut [Fr], b: &mut [Fr], w: &[Fr]) {
         }
     }
 }
+// The two layers with the smallest blocks need only one root of unity i,
+// at one of four positions. Run them in one pass.
+fn quads<const INVERSE: bool>(x: &mut [Fr], i: Fr) {
+    for row in x.chunks_exact_mut(4) {
+        let [a, b, c, d] = [row[0], row[1], row[2], row[3]];
+        let out = if INVERSE {
+            let (p, q, r, s) = (a + c, b + d, a - c, (b - d) * i);
+            [p + q, p - q, r + s, r - s]
+        } else {
+            let (p, q, r, s) = (a + b, a - b, c + d, (c - d) * i);
+            [p + r, q + s, p - r, q - s]
+        };
+        row.copy_from_slice(&out);
+    }
+}
 fn butterfly<const INVERSE: bool>(x: &mut [Fr], w: &[Fr]) {
     let n = x.len();
     if n <= BLOCK {
-        for k in 0..n.trailing_zeros() {
-            let size = if INVERSE { n >> k } else { 2 << k };
+        let quad = n >= 4;
+        if quad && !INVERSE {
+            quads::<INVERSE>(x, w[3]);
+        }
+        let skip = if quad { 2 } else { 0 };
+        for k in skip..n.trailing_zeros() {
+            let size = if INVERSE { (n << skip) >> k } else { 2 << k };
             for row in x.chunks_exact_mut(size) {
                 let (a, b) = row.split_at_mut(size / 2);
                 layer::<INVERSE>(a, b, &w[size / 2..size])
             }
+        }
+        if quad && INVERSE {
+            quads::<INVERSE>(x, w[3]);
         }
         return;
     }

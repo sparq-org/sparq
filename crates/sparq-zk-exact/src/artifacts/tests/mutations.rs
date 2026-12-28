@@ -105,6 +105,12 @@ fn matching_pin_still_requires_the_complete_body_and_local_shape() {
     let end = 7 + encode(&setup.0.pk.vk).len();
     let (_, prefixes) = layout(&bytes[7..]);
     bytes[7 + prefixes[0]] = 1;
+    let whole = Sha256::digest(&bytes[7..end]).into();
+    assert!(matches!(cache.prefetch(whole, &bytes), Err(Error::Key)));
+    assert_eq!(decode::BODY_DECODES.get(), 3);
+    // The verifier key now ends after that one point. The misplaced body
+    // still has to pass the checked reader.
+    let end = 7 + prefixes[0] + 8 + 32;
     let malformed = Sha256::digest(&bytes[7..end]).into();
     assert!(matches!(cache.prefetch(malformed, &bytes), Err(Error::Key)));
     assert_eq!(decode::BODY_DECODES.get(), 4);

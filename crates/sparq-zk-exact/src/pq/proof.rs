@@ -48,9 +48,10 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
     let [a, b, c] = t.matrices.as_slice() else {
         return Err(Error::Plan);
     };
-    let circuit =
-        sparq_whir::Circuit::from_rows(a, b, c, t.variables, 1).map_err(|_| Error::Plan)?;
-    let key = Arc::new(Key::new(Arc::new(circuit), Default::default()).map_err(|_| Error::Plan)?);
+    let circuit = sparq_whir::Circuit::from_rows(a, b, c, t.variables, t.inputs - 1)
+        .map_err(|_| Error::Plan)?;
+    let params = sparq_whir::Params::for_circuit(&circuit);
+    let key = Arc::new(Key::new(Arc::new(circuit), params).map_err(|_| Error::Plan)?);
     if key.proof_bytes() > PROOF_BOUND {
         return Err(Error::Capacity);
     }
@@ -72,7 +73,7 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
     Ok(key)
 }
 
-/// Drop every compiled shape this process holds.
+/// Drop every compiled shape this process holds, with the prover's encoding tables.
 ///
 /// Compiled shapes are kept for reuse, keyed by query and parameters. A later
 /// request of a kept shape is answered faster, so its timing can reveal that
@@ -81,6 +82,7 @@ fn key(shape: &Shape) -> Result<Arc<Key>> {
 /// a request that is still compiling keeps its shape afterwards.
 pub fn forget_keys() {
     KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    sparq_whir::forget_tables();
 }
 
 /// The request's verification key: a digest of the locally compiled
@@ -90,6 +92,14 @@ pub fn verification_key(req: &Request) -> Result<Digest> {
         return Err(Error::Key);
     }
     Ok(key(&req.shape_for_generation()?)?.digest())
+}
+
+/// Admit a request under the key that this process derives for it.
+fn admit(req: &Request) -> Result<crate::Plan> {
+    if !req.is_pq() {
+        return Err(Error::Key);
+    }
+    req.admit_derived(|shape| Ok(key(shape)?.digest()))
 }
 
 /// Prove one request over a holder-selected set of registry credentials.
@@ -105,9 +115,7 @@ pub fn prove(
     if !req.is_pq() || origin != req.domain {
         return Err(Error::Refused);
     }
-    let plan = verification_key(req)
-        .and_then(|key| req.admit(key))
-        .map_err(|_| Error::Refused)?;
+    let plan = admit(req).map_err(|_| Error::Refused)?;
     // The holder's own anonymity floor on every listed registry root. Zero
     // means that none was chosen.
     if inputs.min_registry == 0 || !req.issuers.iter().all(|k| {
@@ -153,14 +161,18 @@ fn prove_selected(
         commitment,
         proof,
     };
-    verify(req, &evidence)?;
+    // The plan is a function of the borrowed request alone, so admitting the
+    // request a second time could only repeat the same answer.
+    verify_admitted(req, plan, &evidence)?;
     Ok(evidence)
 }
 
 /// Verify a post-quantum presentation against its stored request.
 pub fn verify(req: &Request, e: &Evidence) -> Result<()> {
-    let digest = verification_key(req)?;
-    let plan = req.admit(digest)?;
+    verify_admitted(req, &admit(req)?, e)
+}
+
+fn verify_admitted(req: &Request, plan: &crate::Plan, e: &Evidence) -> Result<()> {
     if req.input_commitment.is_some_and(|k| e.commitment != k) {
         return Err(Error::Commitment);
     }
@@ -172,12 +184,12 @@ pub fn verify(req: &Request, e: &Evidence) -> Result<()> {
     } else {
         Default::default()
     };
-    let mut statement = Statement::new(req, &plan, e.answer, Default::default(), release);
+    let mut statement = Statement::new(req, plan, e.answer, Default::default(), release);
     statement.pq_commitment = k;
     let key = key(&statement.shape)?;
     if e.proof.len() != key.proof_bytes() {
         return Err(Error::Encoding);
     }
-    key.verify(&[statement.public()], METHOD.as_bytes(), &e.proof)
+    key.verify(&statement.public(), METHOD.as_bytes(), &e.proof)
         .map_err(|_| Error::Proof)
 }

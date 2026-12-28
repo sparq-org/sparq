@@ -58,7 +58,8 @@ pub(in crate::plan) fn public_sample_input(mut g: &G) -> bool {
 pub struct ClosedSelectPreview {
     /// Decoded VERSION declarations in source order. Empty means the default.
     pub versions: Vec<String>,
-    /// Effective Boolean value rules only.
+    /// Effective Boolean value rules only, as the native engine applies them to
+    /// this text. The exact method always uses the SPARQL 1.2 rules.
     pub ebv: sparq_engine::EbvSemantics,
     /// Upper bound on final rows, including duplicates.
     pub row_bound: usize,
@@ -187,9 +188,11 @@ impl<'a> ExactQuery<'a> {
             return Err(NO);
         }
         let (query, versions) = parse_source(source)?;
-        if versions.iter().any(|v| v != "1.1") {
+        // The method evaluates every query under SPARQL 1.2.
+        if versions.iter().any(|v| v != "1.2") {
             return Err(NO);
         }
+        let versions = vec!["1.2".into()];
         let (pattern, select) = match &query {
             Query::Select {
                 pattern,

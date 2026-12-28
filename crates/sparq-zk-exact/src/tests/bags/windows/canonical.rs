@@ -2580,7 +2580,7 @@ fn ordered_pages_enforce_signed_times_and_issuer_selection() {
     // Keep the signed entries and the holder proof intact. Only the
     // membership path for the accepted snapshot changes.
     let mut path = good.clone();
-    path.slots[0].paths[0].siblings[0] += Fr::from(1);
+    path.slots[0].paths[0].nodes[0][1] += Fr::from(1);
     assert!(!valid(&template, path));
     let mut missing = good.clone();
     missing.slots[0].entries[0] = None;

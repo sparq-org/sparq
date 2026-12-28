@@ -196,6 +196,8 @@ pub(crate) struct Program {
     text: Option<text::Transform>,
     pub limit: usize,
     label_capacity: usize,
+    // Which output columns can hold a blank node.
+    blanks: Vec<bool>,
     output: Vec<Var>,
     slots: usize,
 }
@@ -220,14 +222,98 @@ impl PartialEq for Program {
             && self.output == b.output
             && self.limit == b.limit
             && self.label_capacity == b.label_capacity
+            && self.blanks == b.blanks
             && self.slots == b.slots
             && self.names.is_some() == b.names.is_some()
+            // The relation scopes IRI constants, so their positions count.
             && self.params.len() == b.params.len()
+            && self
+                .params
+                .iter()
+                .zip(&b.params)
+                .all(|(a, b)| a.is_named_node() == b.is_named_node())
     }
 }
 impl Eq for Program {}
 
+impl Test {
+    fn reads_values(&self) -> bool {
+        match self {
+            Self::Exists(n) => n.reads_values(),
+            Self::Not(t) => t.reads_values(),
+            Self::And(a, b) | Self::Or(a, b) => a.reads_values() || b.reads_values(),
+            Self::Bound(_) | Self::Compare(Comparison::Same, Expr::Term(_), Expr::Term(_)) => false,
+            Self::In(..) | Self::Ebv(_) | Self::Compare(..) => true,
+        }
+    }
+}
+impl Node {
+    // Everything not listed as reading identities alone may read a value.
+    fn reads_values(&self) -> bool {
+        match &self.op {
+            Op::Values(_) | Op::Scan(..) => false,
+            Op::Binary(op, a, b) => {
+                matches!(op, Binary::Optional(Some(t)) if t.reads_values())
+                    || a.reads_values()
+                    || b.reads_values()
+            }
+            Op::Filter(t, a) => t.reads_values() || a.reads_values(),
+            Op::Extend(_, e, a) => !matches!(e, Expr::Term(_)) || a.reads_values(),
+            Op::Group(_, aggs, a) => {
+                aggs.iter().any(|agg| {
+                    agg.name != F::Count || !matches!(agg.arg, None | Some(Expr::Term(_)))
+                }) || a.reads_values()
+            }
+            // Signed order keys replace the values in these two.
+            Op::Distinct(_, a) | Op::Slice(_, _, _, a) => a.reads_values(),
+            Op::Project(a)
+            | Op::Hide(_, _, a)
+            | Op::Closure(.., a)
+            | Op::Construct(_, a)
+            | Op::Graph(_, a) => a.reads_values(),
+            Op::Order(..) => true,
+        }
+    }
+}
+
+impl Node {
+    // How many different terms a variable can take, at most. A join keeps
+    // the terms that occur on both sides.
+    fn distinct(&self, v: Var) -> usize {
+        let count = match &self.op {
+            _ if !self.schema.contains(&v) => 0,
+            Op::Binary(Binary::Semi | Binary::Minus, a, _) => a.distinct(v),
+            Op::Binary(op, a, b) => {
+                let (left, right) = (a.distinct(v), b.distinct(v));
+                let bound = |n: &Self| n.guaranteed().contains(&v);
+                match op {
+                    Binary::Join if bound(a) && bound(b) => left.min(right),
+                    Binary::Optional(_) if bound(a) => left,
+                    _ => left + right,
+                }
+            }
+            Op::Extend(w, Expr::Term(Atom::Var(source)), a) if *w == v => a.distinct(*source),
+            Op::Extend(w, ..) if *w == v => self.bound,
+            Op::Group(keys, _, a) if keys.contains(&v) => a.distinct(v),
+            Op::Filter(_, a)
+            | Op::Extend(_, _, a)
+            | Op::Project(a)
+            | Op::Order(_, a)
+            | Op::Distinct(_, a)
+            | Op::Slice(_, _, _, a)
+            | Op::Hide(_, _, a) => a.distinct(v),
+            _ => self.bound,
+        };
+        count.min(self.bound)
+    }
+}
+
 impl Program {
+    // Whether evaluation or release looks at the comparison value of a
+    // signed term. Otherwise the values only pass through the page hash.
+    fn reads_values(&self) -> bool {
+        self.product.is_some() || self.root.reads_values()
+    }
     // Compare the parts deliberately omitted from structural equality.
     // Even a different spelling must go through a fresh matrix check.
     pub(crate) fn same_parameters(&self, other: &Self) -> bool {
@@ -268,6 +354,7 @@ fn structurally_equal_programs_can_have_different_parameters() {
             resolver: _,
             limit: _,
             label_capacity: _,
+            blanks: _,
             output: _,
             slots: _,
             params,
@@ -1176,7 +1263,7 @@ impl<'a> Compiler<'a> {
             F::GroupConcat { .. } => 129 + rows * 8,
             _ => 1,
         };
-        self.charge(candidates * work)?;
+        self.charge(candidates.saturating_mul(work))?;
         if aggregate.distinct {
             self.charge(rows * rows)?;
         }
@@ -1794,54 +1881,150 @@ impl Node {
         }
     }
 }
+/// What an expression can depend on.
+enum Mention<'a> {
+    Variable(Var),
+    /// The plan of an EXISTS.
+    Plan(&'a Node),
+}
 impl Expr {
     fn reads(&self, set: &mut BTreeSet<usize>) {
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
+            }
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
         match self {
-            Self::Truth(t) => t.reads(set),
-            Self::Plus(a) => a.reads(set),
+            Self::Truth(t) => t.mentions(f),
+            Self::Plus(a) => a.mentions(f),
             Self::If(t, a, b) => {
-                t.reads(set);
-                a.reads(set);
-                b.reads(set);
+                t.mentions(f);
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::Coalesce(args) | Self::Call(_, args) => {
                 for a in args {
-                    a.reads(set);
+                    a.mentions(f);
                 }
             }
             Self::Math(_, a, b, _) => {
-                a.reads(set);
-                b.reads(set);
+                a.mentions(f);
+                b.mentions(f);
             }
-            Self::Term(_) => (),
+            Self::Term(Atom::Var(v)) => f(Mention::Variable(*v)),
+            Self::Term(Atom::Param(_)) => (),
         }
     }
 }
 impl Test {
     fn reads(&self, set: &mut BTreeSet<usize>) {
-        match self {
-            Self::Not(a) => a.reads(set),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.reads(set);
-                b.reads(set);
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
             }
-            Self::Exists(n) => set.extend(&n.reads),
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
+        match self {
+            Self::Not(a) => a.mentions(f),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.mentions(f);
+                b.mentions(f);
+            }
+            Self::Exists(n) => f(Mention::Plan(n)),
             Self::Compare(_, a, b) => {
-                a.reads(set);
-                b.reads(set);
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::In(a, items) => {
-                a.reads(set);
+                a.mentions(f);
                 for x in items {
-                    x.reads(set);
+                    x.mentions(f);
                 }
             }
-            Self::Ebv(a) => a.reads(set),
+            Self::Ebv(a) => a.mentions(f),
+            Self::Bound(v) => f(Mention::Variable(*v)),
+        }
+    }
+    /// The variables the test depends on, unless it evaluates another plan.
+    fn variables(&self) -> Option<Scope> {
+        let mut set = Some(Scope::new());
+        self.mentions(&mut |m| match m {
+            Mention::Variable(v) => {
+                if let Some(set) = &mut set {
+                    set.insert(v);
+                }
+            }
+            Mention::Plan(_) => set = None,
+        });
+        set
+    }
+}
+impl Node {
+    /// Pages of the default graph whose repeated triples can change the
+    /// result. The rows of several credentials merge into one set of triples,
+    /// so a scan has to skip the copies when `bag` holds: something above
+    /// counts, ranks or releases its rows. Where only the existence of a row
+    /// matters, a copy of a row changes nothing.
+    fn counted(&self, bag: bool, set: &mut BTreeSet<usize>) {
+        let mut nested = |n: &Node| n.counted(false, set);
+        match &self.op {
+            Op::Binary(Binary::Optional(Some(t)), ..) | Op::Filter(t, _) => t.nested(&mut nested),
+            Op::Extend(_, e, _) => e.nested(&mut nested),
+            Op::Order(keys, _) => keys.iter().for_each(|(e, _)| e.nested(&mut nested)),
+            Op::Group(_, aggs, _) => {
+                let args = aggs.iter().filter_map(|a| a.arg.as_ref());
+                args.for_each(|e| e.nested(&mut nested));
+            }
             _ => (),
+        }
+        match &self.op {
+            Op::Values(_) => (),
+            // One named graph is one credential, whose rows are distinct.
+            Op::Graph(..) => (),
+            Op::Scan(page, _) => {
+                if bag {
+                    set.insert(*page);
+                }
+            }
+            Op::Binary(kind, a, b) => {
+                a.counted(bag, set);
+                b.counted(bag && !matches!(kind, Binary::Semi | Binary::Minus), set);
+            }
+            Op::Filter(_, a) | Op::Project(a) | Op::Hide(_, _, a) | Op::Extend(_, _, a) => {
+                a.counted(bag, set)
+            }
+            // The first of equal rows survives. With an order its rank would
+            // count the copies.
+            Op::Distinct(rank, a) => a.counted(rank.is_some() || a.order().is_some(), set),
+            Op::Order(_, a) | Op::Slice(_, _, _, a) | Op::Group(_, _, a) | Op::Construct(_, a) => {
+                a.counted(true, set)
+            }
+            Op::Closure(.., edge) => {
+                edge.counted(true, set);
+                set.insert(0);
+            }
         }
     }
 }
 impl Program {
+    /// See [`Node::counted`]. ASK observes only whether a row exists.
+    fn counted(&self) -> BTreeSet<usize> {
+        let mut set = BTreeSet::new();
+        self.root.counted(!self.asks(), &mut set);
+        set
+    }
+    fn asks(&self) -> bool {
+        self.names.is_none() && !self.construct()
+    }
     pub(crate) fn ordered_result(&self) -> bool {
         self.ordered || self.public_order.is_some()
     }
@@ -2223,6 +2406,7 @@ impl Program {
             public_order,
             projection,
             label_capacity: 5,
+            blanks: vec![true; output.len()],
             requires_selection: compiler.requires_selection,
             ordered,
             release_scan,
@@ -2235,11 +2419,11 @@ impl Program {
             output,
             slots: compiler.slots,
         };
-        let (blank_columns, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
+        let (blanks, object_tie) = bounds::check(&program, compiler.report, is_folded)?;
         program.object_tie = object_tie;
         if !is_folded && !public {
+            let blank_columns = blanks.iter().filter(|b| **b).count();
             let labels = blank_columns * program.limit;
-            compiler.report.blank_labels = labels;
             // More than one possible blank per triple can form
             // arbitrary incident blank graphs during canonicalization.
             if blank_columns > 1 {
@@ -2253,13 +2437,21 @@ impl Program {
             {
                 0
             } else {
-                labels.max(5)
+                program
+                    .output
+                    .iter()
+                    .zip(&blanks)
+                    .filter(|(_, blank)| **blank)
+                    .map(|(v, _)| program.root.distinct(*v).min(program.limit))
+                    .sum()
             };
+            compiler.report.blank_labels = program.label_capacity;
+            program.blanks = blanks;
         }
         let public_answer = if public {
             Some(
                 program
-                    .evaluate(&[])
+                    .evaluate_public()
                     .map_err(|e| match e {
                         Error::Capacity => Error::Capacity,
                         _ => NO,

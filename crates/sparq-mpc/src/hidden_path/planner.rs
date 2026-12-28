@@ -277,7 +277,7 @@ impl BoundedPathPlan {
     ///
     /// 1. **The `k×`-join secure equalities.** Each internal-hop equality is one
     ///    secret-shared `secure_equal_to_bit` — modelled here as one independent
-    ///    secure equality (3 deals + 1 mult + 1 open), exactly as the hidden-join
+    ///    secure equality (4 deals + 1 mult + 1 open), exactly as the hidden-join
     ///    cost cell models its all-pairs equalities. There are
     ///    [`Self::secure_equalities`] of them across the whole enumeration.
     /// 2. **The `O(k)`-depth AND/OR reduction rounds.** The `ℓ−1` hop bits of a
@@ -300,7 +300,8 @@ impl BoundedPathPlan {
     ///    which this planner does not have — it plans over the hop structure, not
     ///    over the payload bytes — so the counter charges the tag column only and
     ///    is a lower bound on the output stage. The stage's own
-    ///    [`crate::oblivious_join::ObliviousOutputCost`] reports the full count.
+    ///    [`crate::oblivious_join::ObliviousOutputCost`] counts the payload limbs
+    ///    too, within the scope its module docs state.
     ///
     /// `bound` is the PUBLIC padded output bound `B` (the operator reveals exactly
     /// `B` slots). `parties` is the compute-party count `n`.

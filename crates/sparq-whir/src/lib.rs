@@ -66,6 +66,8 @@
 #![forbid(unsafe_code)]
 
 mod covector;
+mod field;
+mod ntt;
 mod prover;
 mod r1cs;
 mod reduce;
@@ -102,8 +104,10 @@ type TranscriptSponge = spongefish::instantiations::Hash<sha2::Sha256>;
 /// protocol, not the crate release: change it only with the proof format.
 const VERSION_LABEL: &str = "sparq-whir/v1/gates-d5-e4/provekit-r1cs-1.2.1/provekit-whir-0.3.0";
 
-/// Smallest WHIR witness size (log2), as in ProveKit's scheme builder.
-pub(crate) const MIN_WHIR_NUM_VARIABLES: usize = 14;
+/// Smallest WHIR witness size (log2). The derivation checks every soundness and
+/// masking bound for the size it is given and moves to a larger one when a mask
+/// does not fit, so this only keeps trivial circuits away from its edge cases.
+pub(crate) const MIN_WHIR_NUM_VARIABLES: usize = 12;
 
 /// Fresh proofs drawn when the Merkle hints exceed the per-key budget, which each
 /// attempt does with probability at most 2⁻⁴⁰.
@@ -150,20 +154,33 @@ pub struct Params {
 }
 
 // The default weighs proving time, verification time and proof size together on the
-// rewritten circuits. Rate 2 proves slightly faster with larger proofs; a higher
-// rate or a lower knee shrinks proofs at a steep proving cost.
+// rewritten circuits. Rate 3 proves faster with larger proofs that also take longer
+// to verify; rate 5 shrinks proofs a little more at a steep proving cost.
 impl Default for Params {
     fn default() -> Self {
         Self {
-            rate: 3,
+            rate: 4,
             folds: [3, 3],
-            knee: 0.25,
+            knee: 0.05,
             hash: Hash::Blake3,
         }
     }
 }
 
 impl Params {
+    /// The recommended parameters for `circuit`: the default, except that a
+    /// circuit of the smallest witness size folds less in the later rounds, which
+    /// is better there in proving time, verification time and proof size.
+    pub fn for_circuit(circuit: &Circuit) -> Self {
+        let rows = circuit.rewritten();
+        let (_, m) = layout(circuit.gates, rows.variables, rows.constraints);
+        let mut params = Self::default();
+        if m == MIN_WHIR_NUM_VARIABLES {
+            params.folds = [3, 2];
+        }
+        params
+    }
+
     fn whir_params(&self, size: usize) -> whir::Params {
         whir::Params {
             mode: Mode::ZeroKnowledge,
@@ -256,10 +273,15 @@ impl std::error::Error for Error {}
 fn register_ntt() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let ntt: Arc<dyn whir::algebra::ntt::ReedSolomon<Fr>> =
-            Arc::new(whir::algebra::ntt::NttEngine::<Fr>::new_from_fftfield());
+        let ntt: Arc<dyn whir::algebra::ntt::ReedSolomon<Fr>> = Arc::new(ntt::Encoder::new());
         whir::algebra::ntt::NTT.insert(ntt);
     });
+}
+
+/// Free the encoding tables that proofs of earlier circuits left behind. They depend
+/// only on circuit sizes, and the next proof computes what it needs again.
+pub fn forget_tables() {
+    ntt::forget_tables();
 }
 
 /// Everything prover and verifier need for one circuit, precomputed once.
@@ -293,22 +315,33 @@ fn assert_send_sync() {
 /// Per-phase verifier timings (see [`Key::verify_profiled`]).
 #[doc(hidden)]
 pub struct Timer {
-    last: Instant,
+    /// `None` when not profiling. The clock is then never read:
+    /// `wasm32-unknown-unknown` has none, and `Instant::now` panics there.
+    last: Option<Instant>,
     laps: Vec<(&'static str, Duration)>,
 }
 
 impl Timer {
-    fn new() -> Self {
+    fn off() -> Self {
         Self {
-            last: Instant::now(),
+            last: None,
+            laps: Vec::new(),
+        }
+    }
+
+    fn started() -> Self {
+        Self {
+            last: Some(Instant::now()),
             laps: Vec::new(),
         }
     }
 
     fn lap(&mut self, name: &'static str) {
-        let now = Instant::now();
-        self.laps.push((name, now - self.last));
-        self.last = now;
+        if let Some(last) = &mut self.last {
+            let now = Instant::now();
+            self.laps.push((name, now - *last));
+            *last = now;
+        }
     }
 }
 
@@ -431,11 +464,11 @@ impl Key {
     /// value in a column that is not committed is refused as well.
     pub fn prove(&self, z: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
         self.check_shape(z)?;
-        let zr = self
+        let (zr, tables) = self
             .circuit
             .reduced_assignment(z)
             .ok_or(Error::Unsatisfied)?;
-        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, context)
+        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, tables, context)
     }
 
     /// [`Key::prove`] without the satisfaction check, for benchmarking circuits
@@ -444,7 +477,8 @@ impl Key {
     pub fn prove_unchecked(&self, z: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
         self.check_shape(z)?;
         let zr = self.circuit.project(z);
-        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, context)
+        let tables = self.circuit.tables(&zr);
+        self.prove_reduced(&z[1..=self.circuit.num_public], &zr, tables, context)
     }
 
     fn check_shape(&self, z: &[Fr]) -> Result<(), Error> {
@@ -461,11 +495,20 @@ impl Key {
         Ok(())
     }
 
-    fn prove_reduced(&self, public: &[Fr], zr: &[Fr], context: &[u8]) -> Result<Vec<u8>, Error> {
+    /// `tables` are [`Circuit::tables`] of `zr`.
+    fn prove_reduced(
+        &self,
+        public: &[Fr],
+        zr: &[Fr],
+        tables: Vec<Vec<Fr>>,
+        context: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let instance = self.instance(public, context);
+        let mut tables = Some(tables);
         for _ in 0..PROVE_ATTEMPTS {
             // Each attempt draws fresh masks, so fresh query positions.
-            let (narg, hints) = prover::prove(self, zr, &instance)?;
+            let tables = tables.take().unwrap_or_else(|| self.circuit.tables(zr));
+            let (narg, hints) = prover::prove(self, zr, tables, &instance)?;
             if narg.len() != self.narg_len {
                 return Err(Error::Internal("proof length outside the derived layout"));
             }
@@ -485,10 +528,11 @@ impl Key {
 
     /// Verify `proof` for the public inputs `public` (`z[1..=num_public]`) under `context`.
     pub fn verify(&self, public: &[Fr], context: &[u8], proof: &[u8]) -> Result<(), Error> {
-        self.verify_inner(public, context, proof, &mut Timer::new())
+        self.verify_inner(public, context, proof, &mut Timer::off())
     }
 
-    /// [`Key::verify`] with per-phase timings (for benchmarking).
+    /// [`Key::verify`] with per-phase timings (for benchmarking). Reads the clock, so
+    /// it panics on `wasm32-unknown-unknown`.
     #[doc(hidden)]
     pub fn verify_profiled(
         &self,
@@ -496,7 +540,7 @@ impl Key {
         context: &[u8],
         proof: &[u8],
     ) -> Result<Vec<(&'static str, Duration)>, Error> {
-        let mut timer = Timer::new();
+        let mut timer = Timer::started();
         self.verify_inner(public, context, proof, &mut timer)?;
         Ok(timer.laps)
     }

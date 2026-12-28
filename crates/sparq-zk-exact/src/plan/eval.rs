@@ -2,11 +2,14 @@
 //! allocated wires for synthesis. Only shape data controls loop bounds.
 mod directory;
 mod expressions;
+mod filter;
+mod join;
 mod operands;
 pub(super) mod order;
 mod paths;
 pub(super) mod product;
 mod reference;
+mod registry;
 mod sample;
 mod schema;
 mod text;
@@ -14,6 +17,7 @@ use super::promotion;
 use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
 use crate::{
     admission::{ISSUERS, VERIFIED},
+    pq::credential::Tree,
     r1cs::*,
     relation::Slot,
 };
@@ -26,8 +30,9 @@ use std::collections::BTreeMap;
 
 // The holder also evaluates without a constraint system. Apply the same
 // bounds to constants before proving and to allocated fields during synthesis.
-trait BoundedField {
+pub(super) trait BoundedField {
     fn require_zero(&self) -> Result<()>;
+    fn require_zero_when(&self, on: &Bit) -> Result<()>;
     fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>>;
 }
 impl BoundedField for Wire {
@@ -39,6 +44,14 @@ impl BoundedField for Wire {
             return Ok(());
         }
         self.enforce_equal(&constant(0))
+    }
+    // One row for a product, instead of one for it and one for its value.
+    fn require_zero_when(&self, on: &Bit) -> Result<()> {
+        let on = Wire::from(on.clone());
+        if self.is_constant() || on.is_constant() {
+            return (on * self).require_zero();
+        }
+        on.mul_equals(self, &constant(0))
     }
     fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>> {
         let (bits, rest) = self.to_bits_le_with_top_bits_zero(width)?;
@@ -61,6 +74,10 @@ pub(super) struct Cell {
     pub id: Wire,
     pub kind: Wire,
     pub value: Wire,
+    /// Statically known to be bound whenever the row that holds the cell and
+    /// the rows around it are live. In a dead row the cell can still be zero,
+    /// where nothing may depend on it anyway.
+    pub sure: bool,
 }
 impl Cell {
     fn empty() -> Self {
@@ -68,6 +85,7 @@ impl Cell {
             id: constant(0),
             kind: constant(0),
             value: constant(0),
+            sure: false,
         }
     }
     fn iri(id: Wire) -> Self {
@@ -75,6 +93,7 @@ impl Cell {
             id,
             kind: constant(IRI),
             value: constant(0),
+            sure: true,
         }
     }
     fn graph(i: usize) -> Self {
@@ -82,16 +101,23 @@ impl Cell {
             id: constant(i as u64 + 1),
             kind: constant(BLANK),
             value: constant(0),
+            sure: true,
         }
     }
     fn bound(&self) -> Result<Bit> {
+        if self.sure {
+            return Ok(Bit::TRUE);
+        }
         self.id.is_neq(&constant(0))
     }
-    fn is(&self, kind: u64) -> Result<Bit> {
+    pub(super) fn is(&self, kind: u64) -> Result<Bit> {
         self.kind.is_eq(&constant(kind))
     }
     fn numeric(&self) -> Result<Bit> {
         Ok(self.is(INT)? | self.is(DEC)? | self.is(DEC_ZERO)? | self.is(promotion::DOUBLE)?)
+    }
+    fn textual(&self) -> Result<Bit> {
+        Ok(self.is(STRING)? | self.is(LONG)? | self.is(LANG_LONG)? | self.short_language()?)
     }
     fn short_language(&self) -> Result<Bit> {
         // All other families (including unbound) have consecutive codes.
@@ -104,12 +130,17 @@ impl Cell {
             id: bit.select(&a.id, &b.id)?,
             kind: bit.select(&a.kind, &b.kind)?,
             value: bit.select(&a.value, &b.value)?,
+            sure: a.sure && b.sure,
         })
     }
     fn number(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         // A bounded integral multiple of the fixed unit, including the
         // rounded quotient for AVG.
         let _ = (&v + Fr::from(1u128 << 125)).bounded_bits(126)?;
+        Self::in_range(v, decimal, zero_scale)
+    }
+    // For a value that is in range by construction.
+    fn in_range(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         Ok(Self {
             id: &v
                 + numeric_base()
@@ -121,6 +152,7 @@ impl Cell {
                 &decimal.select(&constant(DEC), &constant(INT))?,
             )?,
             value: v,
+            sure: true,
         })
     }
     fn comparable(&self, b: &Self, live: &Bit) -> Result<Bit> {
@@ -172,10 +204,11 @@ impl Cell {
                 same | (valid & self.value.is_eq(&b.value)?),
             ));
         }
+        // A long string opposite another family, such as a number, is an
+        // expression error. Text against text needs a lexical key, which a
+        // long string does not carry, so such a pair has no accepted answer.
         let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
-        // A long string opposite a numeric literal is an expression
-        // error. Only string-to-string order needs a lexical key.
-        long.conditional_enforce_equal(&Bit::FALSE, &(&active & &valid))?;
+        (long & self.textual()? & b.textual()?).conditional_enforce_equal(&Bit::FALSE, &active)?;
         let lt = self.lt(b, &active)?;
         let eq = self.value.is_eq(&b.value)?;
         Ok(Truth(
@@ -222,7 +255,13 @@ impl Row {
         if let Some(y) = self.cells.get(&v) {
             let bound = y.bound()?;
             self.live &= !(&bound & x.bound()?) | y.id.is_eq(&x.id)?;
-            self.cells.insert(v, Cell::choose(&bound, y, &x)?);
+            // Equal identities are the same term, so the cell that is known
+            // to be bound stands for both.
+            if x.sure {
+                self.cells.insert(v, x);
+            } else if !y.sure {
+                self.cells.insert(v, Cell::choose(&bound, y, &x)?);
+            }
         } else {
             self.cells.insert(v, x);
         }
@@ -264,30 +303,57 @@ struct Triple {
 #[derive(Default)]
 pub(crate) struct Database {
     pages: BTreeMap<usize, Vec<Triple>>,
+    // The scope factor, once the data is fixed.
+    factor: Option<Wire>,
+    // The factor and its next two powers, if several credentials can meet.
+    // An identity then covers its whole cell, see [`Self::scope`].
+    powers: Option<[Wire; 3]>,
+    // Whether the tables are of the registry suite. The keys of the classic
+    // backend are pinned, so its circuits keep the gadgets they were made for:
+    // no cell is known to be bound, and the joins, filters and scans below
+    // that rely on it or on the registry pages take the general way.
+    pub(super) registry: bool,
+    // The only credential of a registry request.
+    sole: bool,
+    // The sorts of the rows that wait for the factor.
+    sorts: BTreeMap<usize, Vec<[schema::Sort; 2]>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
+    // The signed words beside the cells of each row, for several credentials.
+    attached: BTreeMap<usize, Vec<Vec<Wire>>>,
     issuers: Vec<Triple>,
     params: Vec<Cell>,
     lookup_keys: Vec<(usize, Wire)>,
+    needles: expressions::text::Needles,
     pub(super) images: Vec<Wire>,
     name_words: Vec<Vec<Wire>>,
     pub(super) references: Vec<reference::Reference>,
 }
 // Append the complete issuer projection to this page's preimage. Even
 // empty slots occupy their full number of rows and key words.
+//
+// Nothing here relates a key to the term of its row. With several credentials,
+// ORDER BY over subjects in the numeric profile relies on each listed issuer
+// signing sort keys that match its subjects. The import of a credential
+// rebuilds the keys, so an honest holder never presents others. The keys of
+// quantities break ties and choose the decimal or double form of a square.
 fn open_keys<const N: usize>(
     cs: &Cs,
     raw: &[[Fr; N]],
     rows: &[Triple],
     words: &mut Vec<Wire>,
     keys: &mut Vec<Vec<Wire>>,
+    pq: bool,
 ) -> Result<()> {
     for (i, row) in rows.iter().enumerate() {
         let values = raw.get(i).copied().unwrap_or([Fr::from(0); N]);
         let mut key = Vec::with_capacity(N);
         for v in values {
             let word = alloc(cs, v)?;
-            word.conditional_enforce_equal(&constant(0), &!&row.live)?;
+            // The page root of a registry credential settles unused rows.
+            if !pq {
+                word.conditional_enforce_equal(&constant(0), &!&row.live)?;
+            }
             words.push(word.clone());
             key.push(word);
         }
@@ -295,12 +361,31 @@ fn open_keys<const N: usize>(
     }
     Ok(())
 }
+// Scopes. A blank node takes its credential number, from one to four.
+const IRI_SCOPE: u64 = 64;
+const _: () = assert!((crate::admission::MAX_SLOTS as u64) < IRI_SCOPE);
+// The scope of a blank node minted by a CONSTRUCT template.
+const FRESH_SCOPE: u64 = 65;
+// The scope of the names of the credential graphs.
+const GRAPH_SCOPE: u64 = 66;
+// The scopes of unused rows in the keys of groups and joins start here.
+const DEAD_SCOPE: u64 = 128;
+
+// The `i`-th signed root of a table, from the list or the tree of its suite.
+fn signed_root(registry: &mut Option<&mut Tree>, roots: &[Wire], i: usize) -> Result<Wire> {
+    match registry {
+        Some(tree) => tree.root(i),
+        None => Ok(roots[i].clone()),
+    }
+}
+
 fn iri(s: &str) -> Cell {
     Cell::iri(Wire::Constant(
         encode(&NamedNode::new_unchecked(s).into()).expect("IRI")[0],
     ))
 }
 impl Database {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         cs: &Cs,
@@ -309,19 +394,28 @@ impl Database {
         live: &Bit,
         issuer: Wire,
         count: &Wire,
+        mut registry: Option<&mut Tree>,
     ) -> Result<Vec<Wire>> {
         let index = self.issuers.len();
+        let pq = registry.is_some();
+        self.registry = pq;
+        self.sole = pq && plan.slots == 1;
         self.issuers.push(Triple {
             live: live.clone(),
             unique: live.clone(),
             cells: [Cell::graph(index), iri(VERIFIED), Cell::iri(issuer)],
             slot: index,
         });
-        let roots = slot
-            .table
-            .signed_roots(plan.profile)
-            .map(|r| alloc(cs, r))
-            .collect::<Result<Vec<_>>>()?;
+        // A registry credential signs one tree of these roots, which opens
+        // the ones that are read.
+        let roots = match registry {
+            Some(_) => vec![],
+            None => slot
+                .table
+                .signed_roots(plan.profile)
+                .map(|r| alloc(cs, r))
+                .collect::<Result<Vec<_>>>()?,
+        };
         for root in &roots {
             root.conditional_enforce_equal(&constant(0), &!live)?;
         }
@@ -337,16 +431,42 @@ impl Database {
                 None
             };
             let rows = self.pages.entry(page).or_default();
+            let sorts = self.sorts.entry(page).or_default();
             let prior = rows.len();
+            let raw = match &window {
+                Some((_, w, _)) => &w.rows,
+                None => &slot.table.pages[page],
+            };
             let mut prev = live.clone();
             let mut n = constant(0);
             let mut words = vec![constant(TAG), constant(page as u64), constant(0)];
-            for i in 0..capacity {
-                let group = match &window {
-                    Some((_, w, _)) => &w.rows,
-                    None => &slot.table.pages[page],
-                };
-                let raw = group.get(i).copied().unwrap_or_default();
+            if pq {
+                let (signed, opened) = registry::rows(cs, page, capacity, raw)?;
+                if window.is_some() {
+                    // The root of a directory binds only a live slot.
+                    for word in signed.iter().flatten() {
+                        word.require_zero_when(&!live)?;
+                    }
+                    words.extend(signed.into_iter().flatten());
+                } else {
+                    words = registry::page(signed);
+                }
+                for (on, cells) in opened {
+                    n += Wire::from(on.clone());
+                    if !self.sole {
+                        sorts.push(registry::sorts(&on, &cells)?);
+                    }
+                    rows.push(Triple {
+                        live: on.clone(),
+                        unique: on,
+                        cells,
+                        slot: index,
+                    });
+                }
+            }
+            // The rows of every other suite.
+            for i in rows.len() - prior..capacity {
+                let raw = raw.get(i).copied().unwrap_or_default();
                 let w = raw
                     .into_iter()
                     .map(|x| alloc(cs, x))
@@ -354,69 +474,77 @@ impl Database {
                 words.extend(w.iter().cloned());
                 let on = w[0].is_neq(&constant(0))?;
                 on.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
-                for field in &w[1..] {
-                    field.conditional_enforce_equal(&constant(0), &!&on)?;
-                }
-                schema::row(plan.profile, page, &w, &on)?;
+                sorts.push(schema::row(
+                    plan.profile,
+                    page,
+                    &w,
+                    &on,
+                    plan.slots,
+                    plan.reads_values(),
+                )?);
                 prev = on.clone();
                 n += Wire::from(on.clone());
-                let scoped = |id: &Wire, kind: &Wire| -> Result<Wire> {
-                    Ok(id + Wire::from(kind.is_eq(&constant(BLANK))?) * Fr::from(index as u64 + 1))
-                };
-                let cells = [
-                    Cell {
-                        id: scoped(&w[0], &w[1])?,
-                        kind: w[1].clone(),
-                        value: constant(0),
-                    },
-                    Cell::iri(w[2].clone()),
-                    Cell {
-                        id: scoped(&w[3], &w[4])?,
-                        kind: w[4].clone(),
-                        value: w[5].clone(),
-                    },
-                ];
-                let mut unique = on.clone();
-                // Each canonical credential is already a set. Only earlier
-                // credentials can duplicate a triple in the default merge.
-                for other in &rows[..prior] {
-                    let mut same = other.live.clone();
-                    for (a, b) in other.cells.iter().zip(&cells) {
-                        same &= a.id.is_eq(&b.id)?;
-                    }
-                    unique &= !same;
-                }
                 rows.push(Triple {
-                    live: on,
-                    unique,
-                    cells,
+                    live: on.clone(),
+                    unique: on,
+                    cells: [
+                        Cell {
+                            id: w[0].clone(),
+                            kind: w[1].clone(),
+                            value: constant(0),
+                            sure: false,
+                        },
+                        Cell {
+                            sure: false,
+                            ..Cell::iri(w[2].clone())
+                        },
+                        Cell {
+                            id: w[3].clone(),
+                            kind: w[4].clone(),
+                            value: w[5].clone(),
+                            sure: false,
+                        },
+                    ],
                     slot: index,
                 });
             }
-            if page == 0 {
+            if page == 0 && !pq {
                 n.enforce_equal(count)?;
             }
+            let mut attached = vec![vec![]; rows.len() - prior];
+            let mut attach = |words: &[Vec<Wire>]| {
+                for (row, words) in attached.iter_mut().zip(words) {
+                    row.extend_from_slice(words);
+                }
+            };
             if let Some(resolver) = &plan.resolver {
-                self.references.extend(reference::open(
+                let references = reference::open(
                     cs,
                     resolver,
                     &slot.table.references,
                     live,
-                    &roots,
+                    &signed_root(&mut registry, &roots, PAGES.len() + resolver.view())?,
                     &rows[prior..],
-                )?);
+                )?;
+                attach(&references.iter().map(|r| r.words()).collect::<Vec<_>>());
+                self.references.extend(references);
             }
             if let Some(op) = &plan.text {
-                self.name_words.extend(text::open(
+                let words = text::open(
                     cs,
                     op,
                     &slot.table.text,
                     live,
-                    &roots,
+                    &signed_root(&mut registry, &roots, PAGES.len() + op.view() as usize)?,
+                    pq,
                     &rows[prior..],
-                )?);
+                )?;
+                attach(&words);
+                self.name_words.extend(words);
             }
-            words[2] = n;
+            if !pq || window.is_some() {
+                words[2] = n;
+            }
             if ordered_subject(page, plan.profile) {
                 open_keys(
                     cs,
@@ -424,7 +552,9 @@ impl Database {
                     &rows[prior..],
                     &mut words,
                     self.subject_keys.entry(page).or_default(),
+                    pq,
                 )?;
+                attach(&self.subject_keys[&page][prior..]);
             }
             if PAGES
                 .get(page)
@@ -436,52 +566,299 @@ impl Database {
                     &rows[prior..],
                     &mut words,
                     self.quantity_keys.entry(page).or_default(),
+                    pq,
                 )?;
+                attach(&self.quantity_keys[&page][prior..]);
+            }
+            if plan.slots > 1 {
+                self.attached.entry(page).or_default().extend(attached);
             }
             if let Some((which, w, key)) = window {
                 directory::authenticate(
                     cs,
-                    &roots[PAGES.len() + which],
+                    &signed_root(&mut registry, &roots, PAGES.len() + which)?,
                     live,
                     which,
                     &w,
                     &key,
                     words,
                 )?;
+            } else if let Some(tree) = &mut registry {
+                tree.page(page, &words, live)?;
             } else if !cs.is_none() {
                 sponge(&words)?.conditional_enforce_equal(&roots[page], live)?;
             }
         }
         Ok(roots)
     }
-    pub(super) fn run(&mut self, cs: &Cs, p: &Program, words: &mut Vec<Wire>) -> Result<Vec<Row>> {
-        for t in &p.params {
-            let [i, k, v] = promotion::encode(t).expect("admitted");
-            let x = Cell {
-                id: alloc(cs, i)?,
-                kind: alloc(cs, k)?,
-                value: alloc(cs, v)?,
+    /// What an IRI adds to its encoded identity. The analysis of public
+    /// operands has no factor and compares plain encodings.
+    pub(super) fn iri_scope(&self) -> Wire {
+        if let Some([r, ..]) = &self.powers {
+            return r * Fr::from(IRI);
+        }
+        // One registry credential has no scopes.
+        let factor = self.factor.as_ref().filter(|_| !self.sole);
+        factor.map_or_else(|| constant(0), |r| r * Fr::from(IRI_SCOPE))
+    }
+    /// A blank node that a CONSTRUCT template mints. Its multiple of the
+    /// scope factor differs from those of every signed sort, see
+    /// [`Self::scope`], so no signed word, not even a literal, equals it.
+    fn fresh(&self, label: usize) -> Cell {
+        let mut cell = Cell::graph(label);
+        if self.powers.is_some() {
+            cell.id += self.node_scope(FRESH_SCOPE);
+        } else if let Some(r) = &self.factor {
+            cell.id += r * Fr::from(FRESH_SCOPE);
+        }
+        self.settle(cell)
+    }
+    /// The name of a credential graph.
+    fn graph_name(&self, i: usize) -> Cell {
+        let mut cell = Cell::graph(i);
+        cell.id += self.node_scope(GRAPH_SCOPE);
+        cell
+    }
+    // What a blank node of a scope adds, for several credentials.
+    fn node_scope(&self, scope: u64) -> Wire {
+        self.powers.as_ref().map_or_else(
+            || constant(0),
+            |[r, _, cube]| r * Fr::from(BLANK) + cube * Fr::from(scope),
+        )
+    }
+    /// The key of the `k`-th unused row, which no cell has.
+    fn dead(&self, k: u64) -> Wire {
+        if let Some([.., cube]) = &self.powers {
+            return cube * Fr::from(DEAD_SCOPE + k);
+        }
+        let factor = self.factor.clone().unwrap_or_else(|| constant(1));
+        &factor * -Fr::from(k)
+    }
+    /// A literal, or no cell at all, that the circuit computed or encoded.
+    fn literal(&self, mut cell: Cell) -> Cell {
+        if let Some([r, square, _]) = &self.powers {
+            cell.id += &cell.kind * r + &cell.value * square;
+        }
+        cell
+    }
+    /// An identity without its kind and value.
+    fn bare(&self, x: &Cell) -> Wire {
+        self.split(x)
+            .map_or_else(|| x.id.clone(), |[encoded, _]| encoded)
+    }
+    /// The two halves of an identity `x + (kind + value * r) * r` over several
+    /// credentials: x, with the scope of a blank node, and the bracket.
+    pub(super) fn split(&self, x: &Cell) -> Option<[Wire; 2]> {
+        let [r, ..] = self.powers.as_ref()?;
+        let rest = &x.kind + &x.value * r;
+        Some([&x.id - &rest * r, rest])
+    }
+    fn iri(&self, s: &str) -> Cell {
+        let mut cell = iri(s);
+        cell.id += self.iri_scope();
+        cell
+    }
+    /// The encoded identity of an IRI or a literal. A blank node keeps its
+    /// scoped identity.
+    pub(super) fn encoded(&self, x: &Cell) -> Result<Wire> {
+        Ok(self.unscoped(x, &x.is(IRI)?.into()))
+    }
+    /// As [`Self::encoded`], where `iri` tells whether the cell is an IRI.
+    pub(super) fn unscoped(&self, x: &Cell, iri: &Wire) -> Wire {
+        if self.powers.is_some() {
+            return self.bare(x);
+        }
+        &x.id - iri * self.iri_scope()
+    }
+    // Rows and joins compare identities alone. With one classic credential, an
+    // identity that its table opens is `x + k * r` for a signed word x and the
+    // multiple k of its sort. The factor r is a hash that covers all signed
+    // tables. Equal identities with different multiples would make r a fixed
+    // linear function of words under that hash, which nobody can find. No word
+    // that an issuer signs can thus pass for an unbound cell (zero), for an
+    // unused row, for a minted node or for a term of another sort. Within one
+    // sort it is one more statement of the only issuer about its own rows.
+    // The names of the credential graphs have no multiple, like literals, so
+    // the schema check refuses them as signed objects.
+    //
+    // With several credentials the identity covers the kind and the value as
+    // well: `x + kind * r + value * r^2 + scope * r^3`, where only blank nodes
+    // have a scope. All four words of a cell are fixed under the hash. If two
+    // identities are equal, r is a root of the difference of two polynomials
+    // that were fixed before it. So the difference is zero, and the cells
+    // agree in all four words, although nothing else relates the identity,
+    // the kind and the value of a signed cell. Every bound cell has a kind
+    // other than zero, so none passes for an unbound one, which is all zero.
+    // Minted nodes, graph names and unused rows have scopes of their own.
+    fn scope(&mut self, plan: &Program, r: &Wire) -> Result<()> {
+        // One credential has no others to keep apart. Whatever its issuer
+        // makes a word pass for, it says about its own rows, as it could
+        // have in regular form. Its tables then need no sorts. Only the blank
+        // nodes that the query mints and the keys of dead rows are multiples
+        // of the factor, which no signed word can equal either.
+        self.factor = Some(r.clone());
+        if self.sole {
+            return Ok(());
+        }
+        let mut fourth = None;
+        if plan.slots > 1 {
+            let square = r.square()?;
+            let cube = &square * r;
+            if self
+                .attached
+                .values()
+                .flatten()
+                .any(|words| !words.is_empty())
+            {
+                fourth = Some(square.square()?);
+            }
+            self.powers = Some([r.clone(), square, cube]);
+        }
+        let counted = self.registry.then(|| plan.counted());
+        let iris = self.iri_scope();
+        let name = self.node_scope(GRAPH_SCOPE);
+        for row in &mut self.issuers {
+            row.cells[0].id += &name;
+            for cell in &mut row.cells[1..] {
+                cell.id += &iris;
+            }
+        }
+        for (page, sorts) in std::mem::take(&mut self.sorts) {
+            let rows = self.pages.get_mut(&page).expect("opened page");
+            for (row, sorts) in rows.iter_mut().zip(sorts) {
+                let used = Wire::from(row.live.clone()) * &iris;
+                let [subject, predicate, object] = &mut row.cells;
+                predicate.id += &used;
+                let own = Fr::from(row.slot as u64 + 1);
+                for (cell, sort) in [subject, object].into_iter().zip(sorts) {
+                    use schema::Sort::*;
+                    let Some([_, square, cube]) = &self.powers else {
+                        match sort {
+                            Literal => (),
+                            Iri => cell.id += &used,
+                            Resource { iri, blank } | Mixed { iri, blank } => {
+                                cell.id += (iri * Fr::from(IRI_SCOPE) + blank * own) * r
+                            }
+                        }
+                        continue;
+                    };
+                    cell.id += match sort {
+                        Literal => &cell.kind * r,
+                        Iri => used.clone(),
+                        // The kind of a blank node is one more than that of
+                        // an IRI, so `used` is the rest.
+                        Resource { blank, .. } => &used + blank * (cube * own + r),
+                        Mixed { blank, .. } => &cell.kind * r + blank * (cube * own),
+                    };
+                    cell.id += &cell.value * square;
+                }
+            }
+            // Each canonical credential is already a set. Only earlier
+            // credentials can duplicate a triple in the default merge.
+            // An unused row never equals a used one. It is zero in the classic
+            // suites. In the registry suite its subject has no kind, or the
+            // kind of an IRI with the scope of a blank node, which no used
+            // cell has, see [`registry::sorts`].
+            // The schema fixes the predicate of a named page. No other page
+            // than the counted ones needs to know its copies.
+            let positions: &[usize] = if schema::named(page).is_some() {
+                &[0]
+            } else {
+                &[0, 1]
             };
-            words.extend([x.id.clone(), x.kind.clone(), x.value.clone()]);
-            self.params.push(x);
+            if counted.as_ref().is_some_and(|c| !c.contains(&page)) {
+                continue;
+            }
+            // A copy also agrees in the words beside its cells. They are the
+            // coefficients of the next powers of the factor.
+            let mut last = rows
+                .iter()
+                .map(|r| r.cells[2].id.clone())
+                .collect::<Vec<_>>();
+            if let Some(fourth) = &fourth {
+                for (id, words) in last.iter_mut().zip(&self.attached[&page]) {
+                    let sum = words.iter().rev().fold(constant(0), |sum, w| sum * r + w);
+                    *id += sum * fourth;
+                }
+            }
+            for i in 0..rows.len() {
+                let (before, rest) = rows.split_at_mut(i);
+                let row = &mut rest[0];
+                let mut copies = None;
+                for (j, other) in before.iter().enumerate() {
+                    if other.slot == row.slot {
+                        continue;
+                    }
+                    let mut same = Bit::TRUE;
+                    for &k in positions {
+                        same &= other.cells[k].id.is_eq(&row.cells[k].id)?;
+                    }
+                    same &= last[j].is_eq(&last[i])?;
+                    *copies.get_or_insert_with(|| constant(0)) += Wire::from(same);
+                }
+                if let Some(copies) = copies {
+                    row.unique &= copies.is_eq(&constant(0))?;
+                }
+            }
         }
-        if let Some(op) = &p.text {
-            let params = op
-                .parameters()
-                .into_iter()
-                .map(|v| alloc(cs, v))
-                .collect::<Result<Vec<_>>>()?;
-            self.images = text::images(op, &self.name_words, &params)?;
-            words.extend(params);
-        }
-        for (i, key) in &self.lookup_keys {
-            key.enforce_equal(&self.params[*i].id)?;
+        Ok(())
+    }
+    /// Evaluate over the opened tables. The public words start with the
+    /// query constants and the text parameters. The factor is a hash over all
+    /// data that the tables come from, see [`Self::scope`].
+    pub(super) fn run(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<Vec<Row>> {
+        self.enter(p, public, factor)?;
+        if let Some(key) = p.release_scan {
+            if let Some((rows, _)) = self.refined(&p.root, key, true, &Row::unit(), None)? {
+                return Ok(rows);
+            }
         }
         let mut rows = self.eval(&p.root, &Row::unit(), None)?;
         if let Some(key) = p.release_scan {
             self.rank_scan(&mut rows, key)?;
         }
         Ok(rows)
+    }
+    /// As [`Self::run`] for a query that only asks for a solution.
+    pub(super) fn ask(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<Bit> {
+        self.enter(p, public, factor)?;
+        if !self.registry {
+            let rows = self.eval(&p.root, &Row::unit(), None)?;
+            return self.any(&rows);
+        }
+        self.exists(&p.root, &Row::unit(), None)
+    }
+    fn enter(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<()> {
+        self.scope(p, factor)?;
+        let iris = self.iri_scope();
+        let (params, public) = public.split_at(3 * p.params.len());
+        for (i, key) in &self.lookup_keys {
+            key.enforce_equal(&params[3 * i])?;
+        }
+        for (x, term) in params.chunks_exact(3).zip(&p.params) {
+            let mut cell = Cell {
+                id: x[0].clone(),
+                kind: x[1].clone(),
+                value: x[2].clone(),
+                sure: self.registry,
+            };
+            if matches!(term, oxrdf::Term::NamedNode(_)) {
+                cell.id += &iris;
+            } else {
+                cell = self.literal(cell);
+            }
+            self.params.push(cell);
+        }
+        if let Some(op) = &p.text {
+            let params = &public[..op.parameters().len()];
+            self.images = text::images(op, &self.name_words, params)?;
+        }
+        Ok(())
+    }
+    /// A cell as this backend may use it, see [`Self::registry`].
+    fn settle(&self, mut cell: Cell) -> Cell {
+        cell.sure &= self.registry;
+        cell
     }
     fn atom(&self, a: &Atom, row: &Row) -> Cell {
         match a {
@@ -495,7 +872,7 @@ impl Database {
                 if let Some(y) = outer.cells.get(v) {
                     row.live &= !y.bound()? | y.id.is_eq(&x.id)?;
                 }
-                row.bind(*v, x.clone())?;
+                row.bind(*v, self.settle(x.clone()))?;
             }
             Atom::Param(i) => row.live &= self.params[*i].id.is_eq(&x.id)?,
         }
@@ -503,10 +880,7 @@ impl Database {
     }
     fn test(&self, t: &Test, row: &Row, graph: Option<usize>) -> Result<Truth> {
         Ok(match t {
-            Test::Exists(n) => {
-                let rows = self.eval(n, row, graph)?;
-                Truth(Bit::TRUE, any(&rows))
-            }
+            Test::Exists(n) => Truth(Bit::TRUE, self.exists(n, row, graph)?),
             Test::Not(t) => {
                 let Truth(ok, v) = self.test(t, row, graph)?;
                 Truth(ok, !v)
@@ -543,15 +917,11 @@ impl Database {
                 Truth(all_defined | &hit, hit)
             }
             Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
+            // SPARQL 1.2 gives a language-tagged string no Boolean value.
             Test::Ebv(a) => {
                 let x = self.expr(a, row, graph)?;
                 Truth(
-                    x.numeric()?
-                        | x.is(BOOL)?
-                        | x.is(STRING)?
-                        | x.is(LONG)?
-                        | x.short_language()?
-                        | x.is(LANG_LONG)?,
+                    x.numeric()? | x.is(BOOL)? | x.is(STRING)? | x.is(LONG)?,
                     x.value.is_neq(&constant(0))?,
                 )
             }
@@ -588,14 +958,52 @@ impl Database {
         }
         rows
     }
+    // A subquery only sees whether the outer row is live. Its result then
+    // joins the outer bindings.
+    fn inner(outer: &Row) -> Row {
+        let mut local = Row::unit();
+        local.live = outer.live.clone();
+        local
+    }
+    fn project(mut rows: Vec<Row>, n: &Node, outer: &Row) -> Result<Vec<Row>> {
+        for row in &mut rows {
+            row.cells.retain(|v, _| n.schema.contains(v));
+            row.live = row.merge(outer)?.live;
+        }
+        Ok(rows)
+    }
     fn eval(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
+        let mut rows = self.rows(n, outer, graph)?;
+        if !self.registry {
+            for cell in rows.iter_mut().flat_map(|r| r.cells.values_mut()) {
+                cell.sure = false;
+            }
+        }
+        Ok(rows)
+    }
+    fn rows(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
         let mut out = vec![];
         match &n.op {
             Op::Scan(page, atoms) => {
+                // The compiler reads the page of a single predicate only for a
+                // pattern with that predicate, and every used row of the page
+                // has it. One check of the constant stands for all rows.
+                let named = match (schema::named(*page), &atoms[1]) {
+                    (Some(name), Atom::Param(i))
+                        if self.registry && graph != Some(self.issuers.len()) =>
+                    {
+                        self.params[*i].id.enforce_equal(&self.iri(name).id)?;
+                        true
+                    }
+                    _ => false,
+                };
                 for (t, on) in self.triples(*page, graph) {
                     let mut row = Row::unit();
                     row.live = on.clone();
-                    for (a, x) in atoms.iter().zip(&t.cells) {
+                    for (k, (a, x)) in atoms.iter().zip(&t.cells).enumerate() {
+                        if k == 1 && named {
+                            continue;
+                        }
                         self.match_atom(&mut row, a, x, outer)?;
                     }
                     out.push(row);
@@ -618,9 +1026,9 @@ impl Database {
                 };
                 for i in start..=self.issuers.len() {
                     let (live, x) = if let Some(slot) = self.issuers.get(i) {
-                        (slot.live.clone(), Cell::graph(i))
+                        (slot.live.clone(), self.graph_name(i))
                     } else {
-                        (Bit::TRUE, iri(ISSUERS))
+                        (Bit::TRUE, self.iri(ISSUERS))
                     };
                     for mut row in self.eval(child, outer, Some(i))? {
                         row.live &= &live;
@@ -635,39 +1043,11 @@ impl Database {
                 if matches!(op, Binary::Union) {
                     return Ok(left.into_iter().chain(right).collect());
                 }
-                for mut l in left {
-                    let mut found = Bit::FALSE;
-                    for r in &right {
-                        let mut merged = l.merge(r)?;
-                        if matches!(op, Binary::Semi) {
-                            found |= &merged.live;
-                            continue;
-                        }
-                        if matches!(op, Binary::Minus) {
-                            found |= &merged.live & l.overlap(r, outer)?;
-                            continue;
-                        }
-                        if let Binary::Optional(Some(t)) = op {
-                            merged.live &= self.test(t, &merged.merge(outer)?, graph)?.yes();
-                        }
-                        found |= &merged.live;
-                        out.push(merged);
-                    }
-                    if !matches!(op, Binary::Join) {
-                        l.live &= if matches!(op, Binary::Semi) {
-                            found
-                        } else {
-                            !found
-                        };
-                        out.push(l);
-                    }
-                }
+                out = self.join(op, left, &right, outer, graph)?;
             }
             Op::Filter(t, child) => {
                 out = self.eval(child, outer, graph)?;
-                for row in &mut out {
-                    row.live &= self.test(t, &row.merge(outer)?, graph)?.yes();
-                }
+                self.filter(&mut out, t, outer, graph)?;
             }
             Op::Hide(v, excluded, child) => {
                 out = self.eval(child, outer, graph)?;
@@ -685,16 +1065,35 @@ impl Database {
                 self.order(&mut out, keys, child, outer, graph)?;
             }
             Op::Slice(start, end, quantity_page, child) => {
-                out = self.eval(child, outer, graph)?;
-                if matches!(
+                let counted = matches!(
                     n.multiplicity,
                     super::Multiplicity::Window {
                         count_only: true,
                         ..
                     }
-                ) {
+                );
+                // Fuse the slice with the sort below it.
+                let fused = match quantity_page {
+                    _ if counted || start >= end => None,
+                    scan if (*start, *end) == (0, 1) => self.first(child, *scan, outer, graph)?,
+                    Some(scan) if *start != 0 || *end < child.bound => self
+                        .refined(child, *scan, scan.refine, outer, graph)?
+                        .map(|(mut rows, ranks)| {
+                            for (row, rank) in rows.iter_mut().zip(ranks) {
+                                order::window(row, &rank, *start, *end)?;
+                            }
+                            Ok(rows)
+                        })
+                        .transpose()?,
+                    _ => None,
+                };
+                if let Some(rows) = fused {
+                    out = rows;
+                } else if counted {
+                    out = self.eval(child, outer, graph)?;
                     order::count_slice(&mut out, *start, *end)?;
                 } else {
+                    out = self.eval(child, outer, graph)?;
                     // For inline input or identical tuples the rank pass
                     // already keeps the earlier occurrence. No term id
                     // supplies an ordering witness.
@@ -749,7 +1148,7 @@ impl Database {
                         for (j, part) in triple.iter().enumerate() {
                             let x = match part {
                                 Template::Value(a) => self.atom(a, r),
-                                Template::Fresh(b) => Cell::graph(32 + i * 128 + b),
+                                Template::Fresh(b) => self.fresh(32 + i * 128 + b),
                             };
                             row.live &= match j {
                                 0 => x.is(IRI)? | x.is(BLANK)?,
@@ -779,13 +1178,7 @@ impl Database {
                 }
             }
             Op::Project(child) => {
-                let mut local = Row::unit();
-                local.live = outer.live.clone();
-                out = self.eval(child, &local, graph)?;
-                for row in &mut out {
-                    row.cells.retain(|v, _| n.schema.contains(v));
-                    row.live = row.merge(outer)?.live;
-                }
+                out = Self::project(self.eval(child, &Self::inner(outer), graph)?, n, outer)?;
             }
             Op::Extend(v, a, child) => {
                 out = self.eval(child, outer, graph)?;
@@ -835,6 +1228,24 @@ impl Database {
                     }
                     keep.push((distinct, values, errors));
                 }
+                // Rows i and j share a group when both are live and agree on
+                // the keys. The relation is symmetric, so visit each pair
+                // once. A dead row takes a first key that no cell can have.
+                let first = keys
+                    .iter()
+                    .take(1)
+                    .flat_map(|&v| rows.iter().enumerate().map(move |(i, r)| (i, r, v)))
+                    .map(|(i, r, v)| r.live.select(&r.get(v).id, &self.dead(i as u64 + 1)))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut pairs = vec![];
+                for (i, key) in first.iter().enumerate() {
+                    let mut line = vec![];
+                    for j in 0..i {
+                        let rest = rows[i].same(&rows[j], keys.iter().skip(1).copied())?;
+                        line.push(key.is_eq(&first[j])? & rest);
+                    }
+                    pairs.push(line);
+                }
                 for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
                     let mut row = Row::unit();
                     if !keys.is_empty() {
@@ -843,13 +1254,22 @@ impl Database {
                             row.cells.insert(v, rows[i].get(v));
                         }
                     }
-                    let mut group = vec![];
-                    for (j, r) in rows.iter().enumerate() {
-                        let member = &r.live & row.same(r, keys.iter().copied())?;
-                        if j < i {
-                            row.live &= !&member;
-                        }
-                        group.push(member);
+                    let group = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| {
+                            if keys.is_empty() || i == j {
+                                r.live.clone()
+                            } else {
+                                pairs[i.max(j)][i.min(j)].clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    if i > 0 {
+                        let earlier = group[..i]
+                            .iter()
+                            .fold(constant(0), |n, member| n + Wire::from(member.clone()));
+                        row.live &= earlier.is_eq(&constant(0))?;
                     }
                     for (agg, (first, values, errors)) in aggs.iter().zip(&keep) {
                         let cell = self.aggregate(agg, values.as_deref(), &group, first, errors)?;
@@ -891,12 +1311,13 @@ impl Database {
             return sample::first(group, first, values.expect("sample operand"));
         }
         if let F::GroupConcat { separator } = &agg.name {
-            return expressions::text::group(
+            let text = expressions::text::group(
                 values.expect("required operand"),
                 group,
                 first,
                 separator.as_deref().unwrap_or(" "),
-            );
+            )?;
+            return Ok(self.literal(text));
         }
         for (i, (in_group, unique)) in group.iter().zip(first).enumerate() {
             let mut on = in_group & unique;
@@ -905,10 +1326,11 @@ impl Database {
                 on &= x.bound()?;
                 match agg.name {
                     F::Max | F::Min => {
+                        self.extreme(&x, &on, values.len())?;
                         let have = best.bound()?;
                         let better = {
-                            let a = order::key(&x, &on)?;
-                            let b = order::key(&best, &have)?;
+                            let a = order::key(&x, &on, &self.iri_scope())?;
+                            let b = order::key(&best, &have, &self.iri_scope())?;
                             let primary = order::before(&a, &b)?;
                             let equal = a.is_eq(&b)?;
                             let earlier = if let Some(keys) = keys {
@@ -916,7 +1338,15 @@ impl Database {
                             } else if agg.encounter_ties {
                                 Bit::FALSE
                             } else {
-                                order::before(&x.id, &best.id)?
+                                // Only equal keys need the tie. They have
+                                // one sort, so the scopes cancel, and one
+                                // value. Their kinds can still differ.
+                                let mut gap = &x.id - &best.id;
+                                if let Some([r, ..]) = &self.powers {
+                                    gap -= (&x.kind - &best.kind) * r;
+                                }
+                                let gap = (&on & &equal).select(&gap, &constant(0))?;
+                                order::before(&gap, &constant(0))?
                             };
                             let less = primary | (equal & earlier);
                             if agg.name == F::Min {
@@ -945,7 +1375,12 @@ impl Database {
             count += Wire::from(on);
         }
         match agg.name {
-            F::Count => Cell::number(count * Fr::from(SCALE), Bit::FALSE, Bit::FALSE),
+            // A sum of one bit for each row needs no range check.
+            F::Count => Ok(self.literal(Cell::in_range(
+                count * Fr::from(SCALE),
+                Bit::FALSE,
+                Bit::FALSE,
+            )?)),
             F::Min | F::Max => Ok(best),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
@@ -957,14 +1392,12 @@ impl Database {
                     v = average(&v, &decimal.select(&count, &constant(1))?)?;
                 }
                 let zero_scale = integral_decimal & !&decimal;
-                Cell::choose(&bad, &Cell::empty(), &Cell::number(v, decimal, zero_scale)?)
+                let number = Cell::number(v, decimal, zero_scale)?;
+                Ok(self.literal(Cell::choose(&bad, &Cell::empty(), &number)?))
             }
             _ => unreachable!(),
         }
     }
-}
-pub(super) fn any(rows: &[Row]) -> Bit {
-    rows.iter().fold(Bit::FALSE, |b, r| b | &r.live)
 }
 // Round to nearest at the fixed scale, ties away from zero. The divisor is
 // a nonzero row count at most 8192. For m = abs(sum), constrain
@@ -992,4 +1425,54 @@ fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     let _ = remainder.bounded_bits(14)?;
     let _ = (d + d - constant(1) - remainder).bounded_bits(14)?;
     positive.select(&q, &(constant(0) - &q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+
+    // Whether each evaluator accepts `a < b`, and what it then answers.
+    fn less(a: [u64; 3], b: [u64; 3], live: bool) -> Option<bool> {
+        let run = |cs: &Cs| -> Result<bool> {
+            let cell = |raw: [u64; 3]| -> Result<Cell> {
+                Ok(Cell {
+                    id: alloc(cs, raw[0].into())?,
+                    kind: alloc(cs, raw[1].into())?,
+                    value: alloc(cs, raw[2].into())?,
+                    sure: false,
+                })
+            };
+            let live = alloc(cs, Fr::from(live))?.is_eq(&constant(1))?;
+            cell(a)?
+                .compare(&Comparison::Lt, &cell(b)?, &live)?
+                .yes()
+                .value()
+        };
+        let cs = ConstraintSystem::new_ref();
+        let proved = run(&cs).ok().filter(|_| cs.is_satisfied().unwrap_or(false));
+        assert_eq!(proved, run(&Cs::None).ok());
+        proved
+    }
+
+    #[test]
+    fn an_order_that_needs_the_rest_of_a_long_string_is_refused() {
+        let [short, other] = [[100, STRING, 1], [101, STRING, 2]];
+        assert_eq!(less(short, other, true), Some(true));
+        let tagged = [104, LANG_BASE + 1, 1];
+        for long in [[102, LONG, 0], [103, LANG_LONG, 0]] {
+            for text in [short, tagged, [105, LONG, 0], [106, LANG_LONG, 0]] {
+                for [a, b] in [[long, text], [text, long]] {
+                    assert_eq!(less(a, b, true), None);
+                    assert_eq!(less(a, b, false), Some(false));
+                }
+            }
+            // An expression error, or an unbound operand.
+            for free in [[107, INT, 3], [108, DATE, 3], [0, 0, 0]] {
+                for [a, b] in [[long, free], [free, long]] {
+                    assert_eq!(less(a, b, true), Some(false));
+                }
+            }
+        }
+    }
 }

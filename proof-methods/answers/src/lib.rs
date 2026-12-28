@@ -35,7 +35,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches};
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches, ZkRdfTypedMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -124,10 +124,6 @@ pub struct Declaration {
 }
 
 impl Declaration {
-    fn is_extended_zkrdf(&self) -> bool {
-        self == &ZkRdfAskV3.declaration() || self == &ZkRdfMatches.declaration()
-    }
-
     // ECDSA-SD authenticates a view even when the holder selects every statement.
     fn is_open_world(&self) -> bool {
         match self.disclosure {
@@ -192,7 +188,10 @@ impl AnswerPresentation {
             return exact::encode(self);
         }
         // The outer commitment is randomized along with the masked view.
-        if self.method == sparq_zkrdf::ask_v3_iri() || self.method == sparq_zkrdf::matches_iri() {
+        if self.method == sparq_zkrdf::ask_v3_iri()
+            || self.method == sparq_zkrdf::matches_iri()
+            || self.method == sparq_zkrdf::typed_matches_iri()
+        {
             sparq_zkrdf::encode_presentation(self)
         } else {
             serde_json::to_vec(self)
@@ -383,7 +382,7 @@ pub fn verify(
     };
     // Check the locally selected carrier before inspecting the untrusted digest.
     // Exact supports CONSTRUCT but has no authenticated matches result kind.
-    if !declaration.is_extended_zkrdf()
+    if zkrdf::extended_profile(&declaration).is_none()
         && (p.result_kind == ResultKind::AuthenticatedMatches
             || (!exact && matches!(p.result, Answer::Construct { .. })))
     {

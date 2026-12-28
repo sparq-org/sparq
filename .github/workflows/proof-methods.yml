@@ -9,7 +9,10 @@ on:
       - "proof-methods/**"
       - "crates/sparq-engine/**"
       - "crates/sparq-core/**"
+      - "crates/sparq-zk-exact/**"
+      - "crates/sparq-merkle-suite/**"
       - "crates/sparq-zk-query/**"
+      - "crates/sparq-zkrdf/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
       - ".github/workflows/proof-methods.yml"
@@ -19,7 +22,10 @@ on:
       - "proof-methods/**"
       - "crates/sparq-engine/**"
       - "crates/sparq-core/**"
+      - "crates/sparq-zk-exact/**"
+      - "crates/sparq-merkle-suite/**"
       - "crates/sparq-zk-query/**"
+      - "crates/sparq-zkrdf/**"
       - "zk/sparql-evaluator/model/**"
       - "vendor/spargebra-shim/**"
       - ".github/workflows/proof-methods.yml"
@@ -91,6 +97,11 @@ jobs:
           bash -n proof-methods/bench-methods.sh
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
           cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example measure_answers -- 1
+
+      - name: Exact answers report the backend they were built with
+        env:
+          EXPECTED: portable
+        run: bash scripts/tests/test_exact_routing.sh
 
       - name: Aggregate wasm build and clippy
         run: |

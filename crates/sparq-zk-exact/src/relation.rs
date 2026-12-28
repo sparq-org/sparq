@@ -1,12 +1,14 @@
 use crate::{
     admission::Shape,
+    pq::credential,
     r1cs::*,
-    statement::{Statement, AUTH, BASES, DATASET, HOLDER},
+    statement::{policy_tag, Statement, BASES, DATASET},
     status::{self, Path},
 };
 use ark_bn254::Fr;
 use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
+use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
@@ -22,7 +24,7 @@ pub struct Signature {
 }
 
 impl Signature {
-    fn verify(
+    pub(crate) fn verify(
         &self,
         cs: Cs,
         active: &Bit,
@@ -31,32 +33,42 @@ impl Signature {
         message: &Wire,
         challenge_domain: u64,
     ) -> Result<()> {
-        // For an unused signature use a fixed generator and zero responses.
-        // Active keys and nonces must both be nonidentity subgroup members.
+        // An unused slot verifies the generator with h = 0, s = 0 and R = O.
+        // `variable` proves the key is a nonidentity prime-order point.
         let dummy = EdwardsAffine::generator();
-        let key = Point::new_witness(cs.clone(), || Ok(point))?;
-        key.enforce_not_equal(&Point::zero())?;
-        key.x
-            .enforce_equal(&active.select(&coords[0], &Wire::Constant(dummy.x))?)?;
-        key.y
-            .enforce_equal(&active.select(&coords[1], &Wire::Constant(dummy.y))?)?;
-        let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
+        let key = Point::new(
+            active.select(&coords[0], &Wire::Constant(dummy.x))?,
+            active.select(&coords[1], &Wire::Constant(dummy.y))?,
+        );
+        // h is the challenge hash as a canonical field element, h < p.
+        // [h]K = [h mod ℓ]K = [e]K for the native e. Canonical bits keep
+        // this exactly the native relation.
+        let order = Fr::from_bigint(Scalar::MODULUS).expect("scalar order fits");
+        let h = private(&cs, self.e + order * self.quotient)?;
+        let bits = h.to_bits_le()?;
+        // Any integer s' ≡ s (mod ℓ) gives [s']G = [s]G, and its reduction
+        // is a canonical native response, so s needs no range check.
+        let lhs = fixed(
+            EdwardsProjective::generator(),
+            &representative(cs.clone(), self.response)?,
+        )?;
+        // R = [s]G - [h]K is a prime-order point, as the native verifier
+        // requires. Active slots reject R = O as before.
+        let r = lhs - variable(&key, point, &bits)?;
+        // Witness-time consistency with the native nonce. No constraint.
+        if matches!(r.value(), Ok(v) if v != self.nonce) {
+            return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+        }
         r.is_neq(&Point::zero())?.enforce_equal(active)?;
         let challenge = sponge(&[
             constant(challenge_domain),
-            r.x.clone(),
-            r.y.clone(),
-            key.x.clone(),
-            key.y.clone(),
+            r.x,
+            r.y,
+            key.x,
+            key.y,
             message.clone(),
         ])?;
-        let e = challenge_scalar(
-            &active.select(&challenge, &constant(0))?,
-            &private(&cs, self.e)?,
-            &private(&cs, self.quotient)?,
-        )?;
-        let lhs = fixed(EdwardsProjective::generator(), &scalar(cs, self.response)?)?;
-        lhs.enforce_equal(&(r + hints::variable(&key, &e)?))
+        active.select(&challenge, &constant(0))?.enforce_equal(&h)
     }
 }
 
@@ -83,10 +95,9 @@ pub struct Slot {
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
     pub paths: [Path; MAX_ENTRIES],
-    /// Registry issuer key words, leaf position and siblings (post-quantum).
-    pub key_words: [Fr; 2],
+    /// Registry leaf position and siblings (post-quantum).
     pub registry_index: u32,
-    pub registry_path: [Fr; registry::DEPTH],
+    pub registry_path: [[Fr; 3]; registry::DEPTH],
     /// Opening of the post-quantum holder commitment, for bound first slots.
     pub holder_secret: Fr,
 }
@@ -115,36 +126,124 @@ impl Slot {
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
             paths: Default::default(),
-            key_words: Default::default(),
             registry_index: 0,
-            registry_path: [Fr::from(0); registry::DEPTH],
+            registry_path: [[Fr::from(0); 3]; registry::DEPTH],
             holder_secret: Fr::from(0),
         }
     }
+}
 
-    fn scan(&self, cs: Cs, cutoff: &Wire, selected: &Bit, cap: usize) -> Result<(Wire, Wire, Bit)> {
-        let mut count = constant(0);
-        let mut prev = selected.clone();
-        let mut any = Bit::FALSE;
-        let mut packed = vec![constant(COLUMN)];
-        let mut dates = Vec::with_capacity(cap);
-        for (i, &code) in self.dates[..cap].iter().enumerate() {
-            let live = Bit::new_witness(cs.clone(), || Ok(i < self.count))?;
-            live.conditional_enforce_equal(&Bit::FALSE, &!&prev)?;
-            if i == 0 {
-                live.enforce_equal(selected)?
+/// Recompute the signed date column and report whether it holds a date at or
+/// before the cutoff.
+///
+/// The column packs seven codes per word in base 2^32. [`at_most`] confines
+/// each code to one interval of 2^28 values around the public cutoff. Two
+/// different openings of a word would differ by digits below 2^28 in absolute
+/// value, whose weighted sum is a nonzero integer below the field size. The
+/// opening is therefore the signed one.
+///
+/// A miss requires that each code that passes is zero, the padding. A hit names
+/// one passing code and derives it from the calendar. A signed column therefore
+/// admits at most one answer, whatever codes the issuer signed.
+pub(crate) fn scan(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)> {
+    let through = cutoff.value().ok();
+    let first = dates
+        .iter()
+        .position(|&d| d != 0 && through.is_some_and(|c| Fr::from(d) <= c));
+    let codes: Vec<Fr> = dates.iter().map(|&d| d.into()).collect();
+    scan_at(cs, &codes, first.map(|i| (i, dates[i])), cutoff)
+}
+
+/// The constraints of [`scan`] for any signed codes and a claimed hit.
+pub(crate) fn scan_at(
+    cs: &Cs,
+    codes: &[Fr],
+    first: Option<(usize, u32)>,
+    cutoff: &Wire,
+) -> Result<(Wire, Bit)> {
+    let boolean = |v| Bit::new_witness(cs.clone(), || Ok(v));
+    let hit = boolean(first.is_some())?;
+    let mut packed = vec![constant(COLUMN)];
+    let mut picks = constant(0);
+    let mut picked = constant(0);
+    for (b, block) in codes.chunks(7).enumerate() {
+        let mut word = constant(0);
+        for i in 0..7 {
+            word *= Fr::from(1u64 << 32);
+            // Final padding is literal zero, with no witness slots.
+            if let Some(&code) = block.get(i) {
+                let code = private(cs, code)?;
+                let passes = &code * Wire::from(at_most(&code, cutoff)?);
+                let pick = Wire::from(boolean(first.is_some_and(|(at, _)| at == 7 * b + i))?);
+                picked += &pick * &passes;
+                picks += pick;
+                passes.conditional_enforce_equal(&constant(0), &!&hit)?;
+                word += code;
             }
-            count += Wire::from(live.clone());
-            let (date, hit) = date(cs.clone(), code, &live, cutoff)?;
-            prev = live;
-            any |= hit;
-            dates.push(date);
         }
-        for block in dates.chunks(7) {
-            packed.push(pack(block)?);
-        }
-        Ok((count, sponge(&packed)?, any))
+        packed.push(word);
     }
+    picks.enforce_equal(&Wire::from(hit.clone()))?;
+    let date = calendar(cs, first.map_or(10101, |(_, date)| date))?;
+    date.conditional_enforce_equal(&picked, &hit)?;
+    Ok((sponge(&packed)?, hit))
+}
+
+/// [`scan`] for the registry suite, whose column writes a row without a date
+/// as [`registry::UNDATED`]. Every code that passes is then a date, so the
+/// number of passing codes decides the answer. Each code is read off its
+/// comparison, which confines it as in [`scan`]: the opening is the signed one.
+pub(crate) fn scan_registry(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)> {
+    let top = 1u64 << 27;
+    let mut packed = vec![constant(COLUMN)];
+    let mut passing = constant(0);
+    for block in dates.chunks(7) {
+        let mut word = constant(0);
+        for i in 0..7 {
+            word *= Fr::from(1u64 << 32);
+            if let Some(&code) = block.get(i) {
+                // A code passes when `cutoff - code` is not negative.
+                let shifted = cutoff + Fr::from(top);
+                let value = shifted.value().ok().map(|s| s - Fr::from(code));
+                let mut rest = constant(0);
+                let mut last = Bit::FALSE;
+                for k in 0..28 {
+                    last = Bit::new_witness(cs.clone(), || {
+                        Ok(value.unwrap_or_default().into_bigint().get_bit(k as usize))
+                    })?;
+                    rest += Wire::from(last.clone()) * Fr::from(1u64 << k);
+                }
+                passing += Wire::from(last);
+                word += shifted - rest;
+            }
+        }
+        packed.push(word);
+    }
+    Ok((sponge(&packed)?, passing.is_neq(&constant(0))?))
+}
+
+/// The digest of the selected messages, equal to the native hash of the
+/// exact-length list. The length sits in the capacity and is linear in the
+/// count, and absorbing zero equals absorbing nothing. One pass over the
+/// maximum therefore visits the state of every shorter list.
+fn dataset(domain: u64, n: &Wire, live: &[Bit], messages: &[Wire]) -> Result<Wire> {
+    let head = 3;
+    let mut state = start((n + constant(head)) * Fr::from(1u128 << 64));
+    absorb(
+        &mut state,
+        &[constant(DATASET), constant(domain), n.clone()],
+    );
+    let mut digest = state[0].clone();
+    for (block, on) in messages.chunks(3).zip(live.chunks(3)) {
+        let mut words = vec![];
+        for (message, on) in block.iter().zip(on) {
+            words.push(message * Wire::from(on.clone()));
+        }
+        absorb(&mut state, &words);
+        // Live slots form a prefix, so the first one marks a used block.
+        digest = on[0].select(&state[0], &digest)?;
+    }
+    Ok(digest)
 }
 
 #[derive(Clone)]
@@ -167,7 +266,7 @@ impl Relation {
     }
 }
 
-fn private(cs: &Cs, v: Fr) -> Result<Wire> {
+pub(crate) fn private(cs: &Cs, v: Fr) -> Result<Wire> {
     Wire::new_witness(cs.clone(), || Ok(v))
 }
 
@@ -179,12 +278,12 @@ fn check_times(values: &[Wire], requested: &[Wire], live: &Bit) -> Result<()> {
         unreachable!()
     };
     let zero = constant(0);
-    for w in values {
-        let present = w.is_neq(&zero)?;
-        let _ = (w - Wire::from(present)).to_bits_le_with_top_bits_zero(64)?;
-    }
     // Nonzero codes lie in 1..=2^64. A negative difference cannot
-    // decompose into 64 bits, including at either signed endpoint.
+    // decompose into 64 bits, including at either signed endpoint. The
+    // verifier encodes the request. The issuer may sign any stamps, but one
+    // that passes lies less than 2^64 above or below the requested code. The
+    // nearest regular stamp, or none for an expiry past the last code, then
+    // passes every comparison as well. The stamps decide nothing else.
     let ge = |a: &Wire, b: &Wire, strict: bool, on: &Bit| -> Result<()> {
         let delta = a - b - constant(u64::from(strict));
         let _ = on
@@ -203,72 +302,41 @@ fn check_times(values: &[Wire], requested: &[Wire], live: &Bit) -> Result<()> {
     ge(created, earliest, false, &(live & earliest.is_neq(&zero)?))
 }
 
-struct Prior {
-    live: Bit,
-    class: Wire,
-    graph: [Wire; 2],
-    bound: Bit,
-    holder: [Wire; 2],
+pub(crate) struct Prior {
+    pub live: Bit,
+    pub class: Wire,
+    pub graph: [Wire; 2],
+    pub bound: Bit,
+    pub holder: [Wire; 2],
 }
 
 impl ConstraintSynthesizer<Fr> for Relation {
     fn generate_constraints(self, cs: Cs) -> Result<()> {
         let x = &self.statement;
-        let input = Wire::new_input(cs.clone(), || Ok(x.public()))?;
+        let public = x.inputs().allocate(&cs, x.shape.pq)?;
         let alloc = |v| private(&cs, v);
         let pair =
             |[a, b]: [Fr; 2]| Ok::<_, ark_relations::gr1cs::SynthesisError>([alloc(a)?, alloc(b)?]);
         let boolean = |v| Bit::new_witness(cs.clone(), || Ok(v));
-        let mut words = vec![constant(x.shape.statement_domain())];
-        words.extend(pair(x.context)?);
-        let digest = pair(x.digest)?;
-        words.extend(digest.clone());
-        let mut keys = vec![];
-        let key_count = alloc(Fr::from(x.key_count as u64))?;
-        words.push(key_count.clone());
-        let mut size = constant(0);
-        let mut previous = Bit::TRUE;
-        for (i, digest) in x.authorizations().into_iter().enumerate() {
-            let enabled = boolean(i < x.key_count)?;
-            enabled.conditional_enforce_equal(&Bit::FALSE, &!previous)?;
-            previous = enabled.clone();
-            size += Wire::from(enabled.clone());
-            let row = alloc(digest)?;
-            words.push(row.clone());
-            row.conditional_enforce_equal(&constant(0), &!&enabled)?;
-            keys.push((row, enabled));
-        }
-        key_count.enforce_equal(&size)?;
-        let types = pair(x.schema_digest)?;
-        for (word, expected) in types.iter().zip(schema_digest(LICENCE)) {
-            word.enforce_equal(&Wire::Constant(expected))?;
-        }
-        words.extend(types.clone());
-        let times = pair(x.times)?;
-        words.extend(times.clone());
-        let minimum = alloc(x.minimum.into())?;
-        let cutoff = alloc(x.cutoff.into())?;
-        let issuer_only = boolean(x.issuer_only)?;
-        words.extend([
-            minimum.clone(),
-            cutoff.clone(),
-            Wire::from(issuer_only.clone()),
-        ]);
-        let mut allow = Bit::FALSE;
-        let mut accepted = vec![];
-        if x.shape.status {
-            allow = boolean(x.allow_missing)?;
-            words.push(Wire::from(allow.clone()));
-            for d in x.snapshots {
-                let value = alloc(d.unwrap_or_default())?;
-                let present = boolean(d.is_some())?;
-                words.extend([value.clone(), Wire::from(present.clone())]);
-                accepted.push((value, present));
+        // The verifier admits a single type and every row of one request has
+        // the schema of the shape, so both are constants of the matrix.
+        let types = schema_digest(LICENCE).map(Wire::Constant);
+        let allow = match &public.allow_missing {
+            Some(word) => {
+                let bit = boolean(x.allow_missing)?;
+                word.enforce_equal(&Wire::from(bit.clone()))?;
+                bit
             }
-        }
-        let holder_message = (x.shape.holder && !x.shape.pq)
-            .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]))
-            .transpose()?;
+            None => Bit::FALSE,
+        };
+        let issuer_only = match &public.issuer_only {
+            Some(word) => {
+                let bit = boolean(x.issuer_only)?;
+                word.enforce_equal(&Wire::from(bit.clone()))?;
+                bit
+            }
+            None => Bit::FALSE,
+        };
         let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
@@ -282,69 +350,91 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 live.conditional_enforce_equal(&Bit::FALSE, &!&prev.live)?;
             }
             n += Wire::from(live.clone());
+            if x.shape.pq {
+                let flags = [&allow, &issuer_only];
+                let opened =
+                    credential::open(&cs, &self, &public, slot, live, &prior, flags, &mut db)?;
+                answer |= opened.answer;
+                messages.push(opened.message);
+                prior.push(opened.prior);
+                continue;
+            }
             // Exactly one real tuple per live slot. No selection for padding.
             let mut chosen = constant(0);
             let mut choices = constant(0);
-            for (i, (row, enabled)) in keys.iter().enumerate() {
-                let pick = boolean(slot.selected && slot.index == i)?;
-                pick.conditional_enforce_equal(&Bit::FALSE, &!enabled)?;
-                let weight = Wire::from(pick);
+            for (i, row) in public.issuers.iter().enumerate() {
+                let weight = Wire::from(boolean(slot.selected && slot.index == i)?);
                 choices += &weight;
                 chosen += weight * row;
             }
             choices.enforce_equal(&Wire::from(live.clone()))?;
-            let mut tuple = vec![constant(AUTH)];
-            for v in slot.authorization {
-                let w = alloc(v)?;
-                w.conditional_enforce_equal(&zero, &off)?;
-                tuple.push(w);
-            }
-            sponge(&tuple)?.conditional_enforce_equal(&chosen, &live)?;
-            let [_, id1, id2, kx, ky, profile, class, scope, eligible]: [Wire; 9] =
-                tuple.try_into().expect("fixed authorization layout");
-            let schema = alloc(slot.schema.into())?;
-            schema.enforce_equal(&profile)?;
-            schema.enforce_equal(&(Wire::from(live.clone()) * Fr::from(x.shape.schema)))?;
-            let subject_date = if x.shape.subject {
-                let (code, hit) = date(cs.clone(), slot.subject_date, &live, &cutoff)?;
-                code.enforce_not_equal(&zero)?;
-                answer |= hit;
-                code
-            } else {
-                let code = alloc(slot.subject_date.into())?;
-                code.conditional_enforce_equal(&zero, &off)?;
-                code
+            let [id1, id2, kx, ky, profile, class, scope, eligible] = {
+                let words = slot.authorization.map(alloc);
+                let mut opened = Vec::with_capacity(words.len());
+                for word in words {
+                    let word = word?;
+                    word.conditional_enforce_equal(&zero, &off)?;
+                    opened.push(word);
+                }
+                <[Wire; 8]>::try_from(opened).expect("fixed authorization layout")
             };
-            let (count, column, roots) = if x.shape.program.is_some() || x.shape.subject {
-                // The age-only projection has no consumer in the algebra.
-                // Open the signed table count and carry the digest unchanged.
-                let count = alloc(Fr::from(slot.count as u64))?;
+            let schema = Wire::from(live.clone()) * Fr::from(x.shape.schema);
+            profile.enforce_equal(&schema)?;
+            alloc(slot.schema.into())?.enforce_equal(&schema)?;
+            // The class has five bits and the scope one, so the packed word
+            // determines both.
+            let _ = class.to_bits_le_with_top_bits_zero(5)?;
+            let bound = boolean(slot.authorization[6] == Fr::from(1))?;
+            scope.enforce_equal(&Wire::from(bound.clone()))?;
+            let flags = Wire::Constant(policy_tag(x.shape.schema))
+                + class.double()?
+                + Wire::from(bound.clone());
+            let row = sponge(&[
+                flags,
+                id1.clone(),
+                id2.clone(),
+                kx.clone(),
+                ky.clone(),
+                eligible.clone(),
+            ])?;
+            // A zero digest is padding and never opens.
+            row.enforce_not_equal(&zero)?;
+            row.conditional_enforce_equal(&chosen, &live)?;
+            let subject_date = alloc(slot.subject_date.into())?;
+            subject_date.conditional_enforce_equal(&zero, &off)?;
+            // Open the signed table count. Each branch below reads what the
+            // query needs and carries the other signed digests unchanged.
+            let count = alloc(Fr::from(slot.count as u64))?;
+            count.conditional_enforce_equal(&zero, &off)?;
+            let _ = (&count - Wire::from(live.clone()))
+                .to_bits_le_with_top_bits_zero(if x.shape.schema != SCHEMA { 8 } else { 6 })?;
+            let column = if x.shape.program.is_some() || x.shape.subject {
                 let column = alloc(slot.date_digest)?;
                 column.conditional_enforce_equal(&zero, &off)?;
-                count.conditional_enforce_equal(&zero, &off)?;
-                let _ = (&count - Wire::from(live.clone()))
-                    .to_bits_le_with_top_bits_zero(if x.shape.schema != SCHEMA { 8 } else { 6 })?;
-                let roots = if let Some(plan) = &x.shape.program {
-                    db.open(&cs, plan, slot, &live, eligible, &count)?
-                } else {
-                    slot.table
-                        .signed_roots(x.shape.schema)
-                        .map(alloc)
-                        .collect::<Result<Vec<_>>>()?
-                };
-                (count, column, roots)
+                column
             } else {
-                let (count, column, hit) = slot.scan(
-                    cs.clone(),
-                    &cutoff,
-                    &live,
-                    if x.shape.schema != SCHEMA {
-                        WIDE_CAPACITY
-                    } else {
-                        CAPACITY
-                    },
-                )?;
+                let cap = if x.shape.schema != SCHEMA {
+                    WIDE_CAPACITY
+                } else {
+                    CAPACITY
+                };
+                let cutoff = public.cutoff.as_ref().expect("scan layout");
+                let (column, hit) = scan(&cs, &slot.dates[..cap], cutoff)?;
                 answer |= eligible.is_eq(&constant(1))? & (&issuer_only | hit);
+                column
+            };
+            if x.shape.subject {
+                let date = match slot.subject_date {
+                    0 => 10101,
+                    v => v,
+                };
+                calendar(&cs, date)?.enforce_equal(&subject_date)?;
+                let cutoff = public.cutoff.as_ref().expect("subject layout");
+                answer |= at_most(&subject_date, cutoff)?;
+            }
+            let roots = if let Some(plan) = &x.shape.program {
+                db.open(&cs, plan, slot, &live, eligible, &count, None)?
+            } else {
                 let roots = slot
                     .table
                     .signed_roots(x.shape.schema)
@@ -353,7 +443,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 for root in &roots {
                     root.conditional_enforce_equal(&zero, &off)?;
                 }
-                (count, column, roots)
+                roots
             };
             let salt = pair(slot.salt)?;
             let header = pair(slot.header)?;
@@ -373,7 +463,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
             {
                 w.conditional_enforce_equal(&zero, &off)?;
             }
-            check_times(&stamps, &times, &live)?;
+            check_times(&stamps, &public.times, &live)?;
             let status = if x.shape.status {
                 status::check(
                     cs.clone(),
@@ -381,39 +471,22 @@ impl ConstraintSynthesizer<Fr> for Relation {
                     &slot.paths,
                     &live,
                     &allow,
-                    &accepted,
+                    &public.snapshots,
                 )?
             } else {
                 let d = alloc(slot.status_digest)?;
                 d.conditional_enforce_equal(&zero, &off)?;
                 d
             };
-            // A registry tuple carries one word for the key and the signed
-            // root. The message opens the two key words behind that word.
-            let [k0, k1] = if x.shape.pq {
-                let words = pair(slot.key_words)?;
-                for w in &words {
-                    w.conditional_enforce_equal(&zero, &off)?;
-                }
-                sponge(&[
-                    constant(registry::KEYWORD),
-                    words[0].clone(),
-                    words[1].clone(),
-                ])?
-                .conditional_enforce_equal(&kx, &live)?;
-                words
-            } else {
-                [kx.clone(), ky.clone()]
-            };
             let mut signed = vec![
                 constant(x.shape.message_domain()),
-                schema,
+                constant(x.shape.schema),
                 types[0].clone(),
                 types[1].clone(),
                 id1,
                 id2,
-                k0,
-                k1,
+                kx.clone(),
+                ky.clone(),
             ];
             signed.extend(salt);
             signed.extend(header);
@@ -425,22 +498,10 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(subject_date);
             signed.extend(roots);
             let message = sponge(&signed)?;
-            if x.shape.pq {
-                // Fixed-depth membership of the private message under the
-                // private choice among the listed, natively verified roots.
-                let mut node = message.clone();
-                for (level, sibling) in slot.registry_path.iter().enumerate() {
-                    let right = boolean(slot.registry_index >> level & 1 == 1)?;
-                    let sibling = alloc(*sibling)?;
-                    let l = right.select(&sibling, &node)?;
-                    let r = right.select(&node, &sibling)?;
-                    node = sponge(&[constant(registry::NODE), l, r])?;
-                }
-                node.conditional_enforce_equal(&ky, &live)?;
-            } else if x.shape.linkable {
+            if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
-                // Fold the same signed digest used by the dataset commitment.
-                words.push(message.clone());
+                // Reveal the same signed digest used by the dataset commitment.
+                message.enforce_equal(&public.revealed[prior.len()])?;
             } else {
                 slot.signature.verify(
                     cs.clone(),
@@ -452,7 +513,6 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 )?;
             }
             messages.push(message);
-            let bound = scope.is_eq(&constant(1))?;
             let mut first = bound.clone();
             for prev in &prior {
                 let both = &live & &prev.live;
@@ -462,14 +522,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                     first &= !(&prev.bound & holder.is_eq(&prev.holder)?);
                 }
             }
-            if x.shape.pq && x.shape.holder {
-                // The holder value is (P2(HOLDER, s), 0). Knowledge of s is
-                // proved for this statement, which carries the request digest.
-                let secret = private(&cs, slot.holder_secret)?;
-                sponge(&[constant(registry::HOLDER), secret])?
-                    .conditional_enforce_equal(&holder[0], &first)?;
-                holder[1].conditional_enforce_equal(&zero, &first)?;
-            } else if let Some(h) = &holder_message {
+            if let Some(h) = &public.holder {
                 slot.binding.verify(
                     cs.clone(),
                     &first,
@@ -487,40 +540,34 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 holder,
             });
         }
+        let _ = (&n - &public.minimum).to_bits_le_with_top_bits_zero(3)?;
+        let live = prior.iter().map(|p| p.live.clone()).collect::<Vec<_>>();
+        let d = if x.shape.pq {
+            credential::dataset(&live, &messages)?
+        } else {
+            dataset(x.shape.message_domain(), &n, &live, &messages)?
+        };
         if let Some(plan) = &x.shape.program {
-            answer = plan.enforce(&cs, &mut db, &x.release, &mut words)?;
-        }
-        let _ = (&n - minimum).to_bits_le_with_top_bits_zero(3)?;
-        // Select the exact-length domain, including the empty selection.
-        // The empty digest survives only when every slot is inactive.
-        // Each nonempty prefix still hashes the constrained total count.
-        let mut data = vec![
-            constant(DATASET),
-            constant(x.shape.message_domain()),
-            constant(0),
-        ];
-        let mut d = sponge(&data)?;
-        data[2] = n;
-        for (slot, message) in prior.iter().zip(messages) {
-            data.push(message);
-            d = slot.live.select(&sponge(&data)?, &d)?;
+            // The digest covers every signed table that `open` read.
+            answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
         }
         if x.shape.pq {
-            let k = sponge(&[
-                constant(crate::pq::COMMIT),
-                d,
-                private(&cs, self.pq_blinder)?,
-            ])?;
-            words.push(Wire::from(answer));
-            words.push(k);
-            return sponge(&words)?.enforce_equal(&input);
+            public.answer.enforce_equal(&Wire::from(answer))?;
+            let blinder = private(&cs, self.pq_blinder)?;
+            return sponge(&[constant(crate::pq::COMMIT), d, blinder])?
+                .enforce_equal(&public.commitment[0]);
         }
         let bits = d.to_bits_le()?;
-        let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
+        // Any integer representative of the blinder commits to the same K.
+        let k = fixed(BASES[0], &representative(cs.clone(), self.blinder)?)?
             + fixed(BASES[1], &bits[128..])?
             + fixed(BASES[2], &bits[..128])?;
-        words.push(Wire::from(answer));
-        words.extend(compressed(&k)?);
-        sponge(&words)?.enforce_equal(&input)
+        // The verifier decoded this point canonically and checked its
+        // subgroup, so both coordinates are the complete encoding.
+        for (word, own) in public.commitment.iter().zip([&k.x, &k.y]) {
+            word.enforce_equal(own)?;
+        }
+        public.answer.enforce_equal(&Wire::from(answer))?;
+        Ok(())
     }
 }

@@ -11,8 +11,10 @@
 use crate::{Digest, Error};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
+use sparq_merkle_suite::columns::registry;
 use sparq_zk::poseidon2::hash;
 
+pub(crate) mod credential;
 mod proof;
 pub(crate) use proof::circuit_bytes;
 pub use proof::{forget_keys, prove, verification_key, verify};
@@ -28,15 +30,22 @@ pub const COMMIT: u64 = u64::from_be_bytes(*b"PQCOMMT1");
 /// the least `max_bytes` that a request can carry.
 pub const PROOF_BOUND: usize = 5 << 16;
 
-/// Commit to the ordered selected messages under the method's message domain.
-pub fn commit(messages: &[Fr], blinder: Fr, domain: u64) -> Fr {
-    let mut data = vec![
-        crate::statement::DATASET.into(),
-        domain.into(),
-        Fr::from(messages.len() as u64),
-    ];
-    data.extend(messages);
-    hash(&[COMMIT.into(), hash(&data), blinder])
+/// The digest of the selected registry messages, at most four. A signed
+/// message is a hash and never zero, so the zeros after the last one fix the
+/// length. A single message stands for itself.
+pub fn dataset(messages: &[Fr]) -> Fr {
+    match messages {
+        [] => hash(&[crate::statement::DATASET.into(), registry::MESSAGE.into()]),
+        [message] => *message,
+        _ => registry::node(std::array::from_fn(|i| {
+            messages.get(i).copied().unwrap_or_default()
+        })),
+    }
+}
+
+/// A hiding commitment to a dataset digest.
+pub fn commit(digest: Fr, blinder: Fr) -> Fr {
+    hash(&[COMMIT.into(), digest, blinder])
 }
 
 pub(crate) fn encode_field(v: Fr) -> Digest {

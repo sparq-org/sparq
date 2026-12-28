@@ -1,10 +1,15 @@
-use crate::{Plan, Request, PROFILE};
+use crate::{
+    r1cs::{constant, sponge, Cs, Wire},
+    Plan, Request, PROFILE,
+};
 use ark_bn254::Fr;
 use ark_ec::{AffineRepr, CurveGroup};
 use ark_ed_on_bn254::{EdwardsAffine as Point, EdwardsProjective, Fr as Scalar};
 use ark_ff::{BigInteger, PrimeField};
+use ark_r1cs_std::prelude::*;
+use ark_relations::gr1cs::Result as Synthesis;
 use sha2::{Digest as _, Sha256};
-use sparq_merkle_suite::columns::{identity, limbs, schema_digest};
+use sparq_merkle_suite::columns::{identity, limbs, registry, schema_digest};
 use sparq_zk::poseidon2::hash;
 use std::sync::LazyLock;
 
@@ -33,14 +38,23 @@ pub static BASES: LazyLock<[EdwardsProjective; 3]> = LazyLock::new(|| {
     })
 });
 
-pub fn commit(messages: &[Fr], r: Scalar, domain: u64) -> Point {
+/// The digest of the selected signed messages.
+pub fn dataset(messages: &[Fr], domain: u64) -> Fr {
+    if domain == registry::MESSAGE {
+        return crate::pq::dataset(messages);
+    }
     let mut data = vec![
         DATASET.into(),
         domain.into(),
         Fr::from(messages.len() as u64),
     ];
     data.extend(messages);
-    let d = hash(&data).into_bigint().to_bytes_be();
+    hash(&data)
+}
+
+/// A hiding commitment to a [`dataset`] digest.
+pub fn commit(digest: Fr, r: Scalar) -> Point {
+    let d = digest.into_bigint().to_bytes_be();
     (BASES[0] * r
         + BASES[1] * Scalar::from_be_bytes_mod_order(&d[..16])
         + BASES[2] * Scalar::from_be_bytes_mod_order(&d[16..]))
@@ -49,8 +63,185 @@ pub fn commit(messages: &[Fr], r: Scalar, domain: u64) -> Point {
 
 use crate::admission::{Shape, MAX_KEYS};
 use sparq_merkle_suite::columns::time_code;
-pub const AUTH: u64 = u64::from_be_bytes(*b"EXACTAU1");
+pub const AUTH: u64 = u64::from_be_bytes(*b"EXACTAU2");
 pub const HOLDER: u64 = u64::from_be_bytes(*b"EXACTHL1");
+const PUBLIC: u64 = u64::from_be_bytes(*b"EXACTPI2");
+/// Words per issuer in the post-quantum layout: the key word, the registry
+/// root, the identity or the eligibility, the issuer class and the holder scope.
+pub const ISSUER_WORDS: usize = 5;
+/// Shapes with more words than this fold the words past this many, less one,
+/// into one last public input.
+pub const MAX_INPUTS: usize = 256;
+
+/// The words of the statement that the relation reads, in the order of the
+/// public inputs. The verifier computes every one from its stored request,
+/// the resolved issuers and the presentation, and compares the length with
+/// its key. Nothing here is a value that the verifier does not already hold.
+///
+/// 1. `binding`: [`Statement::digest`], the sponge over *all* statement words,
+///    including those the relation never reads (request, context and type
+///    digests, key count, unused policy words). No constraint reads this
+///    input. The Groth16 key has an independent point for it, so a proof made
+///    for one value fails for another as long as Groth16 is weakly simulation
+///    extractable. The method specification states that assumption. The
+///    post-quantum proof absorbs every input into its transcript first.
+/// 2. `holder`: with holder binding by signature, the message the holder key
+///    signs, a hash of the request digest.
+/// 3. `times`: validity instant and earliest creation, zero when unused, in
+///    the narrower codes [`registry::instant`] for the post-quantum method.
+/// 4. `minimum`: the least number of selected credentials.
+/// 5. `cutoff`: the date bound, only without a compiled program.
+/// 6. `issuer_only`: only for the date column scan.
+/// 7. `allow_missing`, then `MAX_KEYS` accepted snapshot digests padded with
+///    zero, only with status checks.
+/// 8. `issuers`: `MAX_KEYS` authorization digests padded with zero. The
+///    post-quantum method reads public words at no cost, so it lists the
+///    [`ISSUER_WORDS`] of each issuer themselves, and pads with the first
+///    issuer, so that every choice is a listed one.
+/// 9. `revealed`: one signed digest per slot, only for linkable suites.
+/// 10. `release`: query constants, then the decoded result padded with zero.
+///     Where each live row has its own released run of term identities, the
+///     first word of a run holds its count or ordered step in two bits, then
+///     one bit per column that is set for a released IRI. With more than one
+///     credential slot, unless the release uses text images, the first word
+///     holds no such bits, and each cell takes three words: identity, kind
+///     and value. A blank node is its label number, the blank kind and zero.
+///     An unbound cell is three zeros.
+/// 11. `answer`, then the dataset commitment: both coordinates of the point,
+///     or the single word of the post-quantum method's hash commitment.
+///
+/// The length depends only on [`Shape`]. Each word read by the relation is an
+/// input of its own because absorbing it in the circuit takes a third of a
+/// permutation, while the verifier adds one scaled key point, and none for
+/// padding. Words that the relation does not read would save nothing, so they
+/// share `binding`. Only very wide results exceed [`MAX_INPUTS`]. There the
+/// verifier's sum would dominate. The first `MAX_INPUTS - 1` words stay inputs
+/// of their own, and the last input holds a sponge over the remaining words.
+/// The post-quantum proof reads public inputs at no cost in key points, so its
+/// shapes never fold.
+#[derive(Clone, Debug)]
+pub struct Inputs<T> {
+    pub binding: T,
+    pub holder: Option<T>,
+    pub times: [T; 2],
+    pub minimum: T,
+    pub cutoff: Option<T>,
+    pub issuer_only: Option<T>,
+    pub allow_missing: Option<T>,
+    pub snapshots: Vec<T>,
+    pub issuers: Vec<T>,
+    pub revealed: Vec<T>,
+    pub release: Vec<T>,
+    pub answer: T,
+    pub commitment: Vec<T>,
+}
+
+impl<T> Inputs<T> {
+    // The only definition of the order, shared by both endpoints. Fields of
+    // a struct expression are evaluated as written.
+    fn try_map<U, E>(
+        self,
+        mut f: impl FnMut(T) -> std::result::Result<U, E>,
+    ) -> std::result::Result<Inputs<U>, E> {
+        let [at, earliest] = self.times;
+        Ok(Inputs {
+            binding: f(self.binding)?,
+            holder: self.holder.map(&mut f).transpose()?,
+            times: [f(at)?, f(earliest)?],
+            minimum: f(self.minimum)?,
+            cutoff: self.cutoff.map(&mut f).transpose()?,
+            issuer_only: self.issuer_only.map(&mut f).transpose()?,
+            allow_missing: self.allow_missing.map(&mut f).transpose()?,
+            snapshots: self
+                .snapshots
+                .into_iter()
+                .map(&mut f)
+                .collect::<std::result::Result<_, E>>()?,
+            issuers: self
+                .issuers
+                .into_iter()
+                .map(&mut f)
+                .collect::<std::result::Result<_, E>>()?,
+            revealed: self
+                .revealed
+                .into_iter()
+                .map(&mut f)
+                .collect::<std::result::Result<_, E>>()?,
+            release: self
+                .release
+                .into_iter()
+                .map(&mut f)
+                .collect::<std::result::Result<_, E>>()?,
+            answer: f(self.answer)?,
+            commitment: self
+                .commitment
+                .into_iter()
+                .map(&mut f)
+                .collect::<std::result::Result<_, E>>()?,
+        })
+    }
+
+    fn into_words(self) -> Vec<T> {
+        let mut words = vec![];
+        let _ = self.try_map(|w| {
+            words.push(w);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        words
+    }
+}
+
+// The number of words that stay inputs of their own. A longer list keeps
+// this prefix and folds its tail into one last input.
+fn direct(words: usize, pq: bool) -> usize {
+    if words > MAX_INPUTS && !pq {
+        MAX_INPUTS - 1
+    } else {
+        words
+    }
+}
+
+impl Inputs<Fr> {
+    /// The instance without its leading constant.
+    fn instance(self, pq: bool) -> Vec<Fr> {
+        let mut words = self.into_words();
+        let tail = words.split_off(direct(words.len(), pq));
+        if !tail.is_empty() {
+            words.push(fold(&tail));
+        }
+        words
+    }
+
+    /// Allocate the instance first. In the folded layout the words past the
+    /// prefix are private wires and their sponge must equal the last input.
+    pub fn allocate(self, cs: &Cs, pq: bool) -> Synthesis<Inputs<Wire>> {
+        let words = self.clone().into_words();
+        let prefix = direct(words.len(), pq);
+        if prefix == words.len() {
+            return self.try_map(|w| Wire::new_input(cs.clone(), || Ok(w)));
+        }
+        let mut wires = vec![constant(PUBLIC)];
+        let mut next = 0;
+        let inputs = self.try_map(|w| {
+            next += 1;
+            if next <= prefix {
+                return Wire::new_input(cs.clone(), || Ok(w));
+            }
+            let wire = Wire::new_witness(cs.clone(), || Ok(w))?;
+            wires.push(wire.clone());
+            Synthesis::Ok(wire)
+        })?;
+        let input = Wire::new_input(cs.clone(), || Ok(fold(&words[prefix..])))?;
+        sponge(&wires)?.enforce_equal(&input)?;
+        Ok(inputs)
+    }
+}
+
+fn fold(words: &[Fr]) -> Fr {
+    let mut tagged = vec![Fr::from(PUBLIC)];
+    tagged.extend(words);
+    hash(&tagged)
+}
 
 /// The verifier builds each tuple from its resolved issuer set. The issuer
 /// class is the first index of that IRI, independent of method and key.
@@ -176,7 +367,7 @@ impl Statement {
             let [x, y] = match &k.key {
                 crate::IssuerKey::Hidden(pk) => [pk.0.x, pk.0.y],
                 crate::IssuerKey::Linkable(pk) => pk.words(),
-                crate::IssuerKey::Registry { key, root } => [key.word(), root.root],
+                crate::IssuerKey::Registry { key, root } => [key.word([a, b]), root.root],
             };
             let class = req
                 .issuers
@@ -226,15 +417,16 @@ impl Statement {
         }
     }
     /// Fold one digest per policy row. The verifier derives these from the
-    /// resolved set, while each live slot opens just its selected row.
+    /// resolved set, while each live slot opens just its selected row. The
+    /// first word packs the tag, schema, issuer class and holder scope.
     pub fn authorizations(&self) -> [Fr; MAX_KEYS] {
         std::array::from_fn(|i| {
             if i >= self.key_count {
                 return Fr::from(0);
             }
-            let mut words = [Fr::from(AUTH); 9];
-            words[1..].copy_from_slice(&self.keys[i]);
-            hash(&words)
+            let [a, b, x, y, schema, class, scope, eligible] = self.keys[i];
+            let flags = policy_tag(0) + schema * Fr::from(256) + class * Fr::from(2) + scope;
+            hash(&[flags, a, b, x, y, eligible])
         })
     }
 
@@ -251,7 +443,8 @@ impl Statement {
         self.revealed = messages;
     }
 
-    pub fn public(&self) -> Fr {
+    /// The sponge over every statement word, in the original order.
+    pub fn digest(&self) -> Fr {
         let mut words = vec![self.shape.statement_domain().into()];
         words.extend(self.context);
         words.extend(self.digest);
@@ -283,6 +476,62 @@ impl Statement {
         ]);
         hash(&words)
     }
+
+    pub fn inputs(&self) -> Inputs<Fr> {
+        let shape = &self.shape;
+        let scan = shape.program.is_none();
+        let [hi, lo] = self.digest;
+        Inputs {
+            binding: self.digest(),
+            holder: (shape.holder && !shape.pq).then(|| hash(&[HOLDER.into(), hi, lo])),
+            times: if shape.pq {
+                self.times.map(registry::instant)
+            } else {
+                self.times
+            },
+            minimum: self.minimum.into(),
+            cutoff: scan.then(|| self.cutoff.into()),
+            issuer_only: (scan && !shape.subject).then(|| self.issuer_only.into()),
+            allow_missing: shape.status.then(|| self.allow_missing.into()),
+            snapshots: if shape.status {
+                self.snapshots.map(Option::unwrap_or_default).to_vec()
+            } else {
+                vec![]
+            },
+            issuers: if shape.pq {
+                let rows = (0..MAX_KEYS).map(|i| if i < self.key_count { i } else { 0 });
+                rows.flat_map(|i| crate::pq::credential::ISSUER.map(|j| self.keys[i][j]))
+                    .collect()
+            } else {
+                self.authorizations().to_vec()
+            },
+            revealed: if shape.linkable {
+                let mut words = self.revealed.clone();
+                words.resize(shape.slots as usize, Fr::from(0));
+                words
+            } else {
+                vec![]
+            },
+            release: self.release.words.clone(),
+            answer: self.answer.into(),
+            commitment: if shape.pq {
+                vec![self.pq_commitment]
+            } else {
+                vec![self.commitment.x, self.commitment.y]
+            },
+        }
+    }
+
+    /// The public inputs of the proof. See [`Inputs`] for the layout.
+    pub fn public(&self) -> Vec<Fr> {
+        self.inputs().instance(self.shape.pq)
+    }
+}
+
+/// First word of an authorization row, without its class and holder scope.
+/// Both fit below the schema, so the packing has one opening in range.
+pub(crate) fn policy_tag(schema: u64) -> Fr {
+    Fr::from(AUTH) * Fr::from(1u128 << 72) + Fr::from(u128::from(schema) << 8)
 }
 
 pub(crate) fn issuer_id(iri: &str) -> Fr {

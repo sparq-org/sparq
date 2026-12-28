@@ -297,7 +297,7 @@ mod tests {
         let expected = concat!(
             r#"{"audience":"urn:audience","challenge":"uAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","#,
             r#""commitment":"uAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM","#,
-            r#""method":"urn:sparq:vcq:method:exact-g16:v1","mode":"hidden","proof":"uBA","#,
+            r#""method":"urn:sparq:vcq:method:exact-g16:v2","mode":"hidden","proof":"uBA","#,
             r#""request_digest":"uAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","#,
             r#""result":{"Select":{"rows":[["<urn:b>",null],["<urn:b>",null],["<urn:a>",null]],"#,
             r#""variables":["z","a"]}},"result_kind":"exact","suite":"schnorr-poseidon2-columns-v3"}"#,

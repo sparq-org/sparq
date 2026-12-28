@@ -568,7 +568,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let release = p.evaluate(&[]).unwrap().1;
+            let release = p.evaluate_public().unwrap().1;
             let confirm = |a| native.confirm((p.clone(), Some(a))).is_ok();
             assert!(confirm(release.clone()));
             assert!(native

@@ -2,12 +2,12 @@
 //! of every distinct released row. No scan rank is part of the answer.
 use super::promotion;
 use super::{
-    eval::{alloc, any},
+    eval::{alloc, BoundedField},
     Construct, Database, Program,
 };
-use crate::{r1cs::*, relation::Slot, Error, Result};
+use crate::{pq::credential::Tree, r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::Result as Synth;
 use oxrdf::{BlankNode, Literal, NamedNode, Term};
@@ -16,6 +16,8 @@ use sparq_merkle_suite::columns::table::*;
 use std::collections::BTreeMap;
 
 const LABELS: usize = 5;
+// The run word keeps its count or step below this bit position.
+const KIND_SHIFT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Select {
@@ -252,8 +254,31 @@ impl Program {
         } else if self.product.is_some() {
             4 // cardinality, result family, inclusive lower and upper bounds
         } else {
-            1 + self.output.len()
+            1 + self.output.len() * self.cell_width()
         }
+    }
+    // The relation lines each live row up with one released row. Only a
+    // resolver or a product matches many rows with one released run.
+    fn aligned(&self) -> bool {
+        self.resolver.is_none() && self.product.is_none()
+    }
+    // Whether each released identity has the kind and the value of its term
+    // beside it. Over several credentials joins compare all three words, so a
+    // released term has to stand for all three as well.
+    fn whole(&self) -> bool {
+        self.slots > 1 && self.aligned() && self.text.is_none()
+    }
+    fn cell_width(&self) -> usize {
+        if self.whole() {
+            3
+        } else {
+            1
+        }
+    }
+    // Whether the first word of each run also carries one bit per column,
+    // set when the released term is an IRI. Text images have one family.
+    fn kinds(&self) -> bool {
+        self.aligned() && self.text.is_none() && !self.whole()
     }
     fn tie(&self) -> Tie {
         if let Some(index) = self.object_tie {
@@ -276,7 +301,8 @@ impl Program {
         }
         self.pack(select, graph)
     }
-    fn pack(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
+    // The query constants lead the released words.
+    fn constants(&self) -> Vec<Fr> {
         let mut words = self
             .params
             .iter()
@@ -285,6 +311,10 @@ impl Program {
         if let Some(op) = &self.text {
             words.extend(op.parameters());
         }
+        words
+    }
+    fn pack(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
+        let mut words = self.constants();
         let triples = graph.as_ref().map(Construct::rows);
         if let Some(s) = select.as_ref().or(triples.as_ref()) {
             let names = self.names.as_ref().unwrap_or(&s.variables);
@@ -307,7 +337,7 @@ impl Program {
             let end = words.len() + self.limit * self.run_width();
             let mut prior = None;
             let mut blanks = vec![];
-            for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
+            for run in s.rows.chunk_by(|a, b| !self.aligned() && a == b) {
                 if self.ordered {
                     let key = term_order(&run[0], self.tie());
                     // Public adjacent descent requires a strict hidden key change.
@@ -320,7 +350,15 @@ impl Program {
                 } else {
                     words.push(Fr::from(run.len() as u64));
                 }
-                for cell in &run[0] {
+                let head = words.len() - 1;
+                let mut iris = 0u64;
+                for (column, cell) in run[0].iter().enumerate() {
+                    if self.kinds()
+                        && self.projection.is_none()
+                        && matches!(cell, Some(Term::NamedNode(_)))
+                    {
+                        iris |= 1 << column;
+                    }
                     if let Some(resolver) = &self.resolver {
                         words.extend(resolver.candidates(cell.as_ref()).ok_or(Error::Encoding)?);
                         continue;
@@ -335,12 +373,19 @@ impl Program {
                     }
                     if let Some(projection) = &self.projection {
                         let source = projection.recover(cell.as_ref().ok_or(Error::Encoding)?)?;
-                        words.push(encode(&source).map_err(|_| Error::Encoding)?[0]);
+                        if self.kinds() && matches!(source, Term::NamedNode(_)) {
+                            iris |= 1 << column;
+                        }
+                        let term = encode(&source).map_err(|_| Error::Encoding)?;
+                        words.extend(&term[..self.cell_width()]);
                         continue;
                     }
-                    words.push(match cell {
-                        None => Fr::from(0),
+                    let term = match cell {
+                        None => [Fr::from(0); 3],
                         Some(Term::BlankNode(b)) => {
+                            if !self.blanks[column] {
+                                return Err(Error::Encoding);
+                            }
                             let i = if self.construct() {
                                 b.as_str()
                                     .strip_prefix("c14n")
@@ -359,20 +404,22 @@ impl Program {
                             if i >= self.label_capacity {
                                 return Err(Error::Capacity);
                             }
-                            Fr::from(1 + i as u64)
+                            [Fr::from(1 + i as u64), Fr::from(BLANK), Fr::from(0)]
                         }
                         Some(t) => {
                             if matches!(t,Term::Literal(l) if l.direction().is_some()) {
                                 return Err(Error::Encoding);
                             }
-                            promotion::encode(t).map_err(|_| Error::Encoding)?[0]
+                            promotion::encode(t).map_err(|_| Error::Encoding)?
                         }
-                    });
+                    };
+                    words.extend(&term[..self.cell_width()]);
                 }
+                words[head] += Fr::from(iris << KIND_SHIFT);
             }
             words.resize(end, Fr::from(0));
         } else if self.construct() {
-            words.resize(words.len() + 1 + self.limit * 4, Fr::from(0));
+            words.resize(words.len() + 1 + self.limit * self.run_width(), Fr::from(0));
         }
         Ok(Release {
             select,
@@ -392,7 +439,14 @@ impl Program {
         )
         .expect("empty bag")
     }
-    pub fn evaluate(&self, slots: &[Slot]) -> Result<(bool, Release)> {
+    /// The result of a query that reads no signed input. Any factor does that
+    /// keeps the identities of different terms apart.
+    pub fn evaluate_public(&self) -> Result<(bool, Release)> {
+        self.evaluate(&[], crate::pq::dataset(&[]), false)
+    }
+    /// `factor` is the dataset digest, as in [`Self::enforce`]. The slots are
+    /// of the registry suite if `pq`, else of any other.
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr, pq: bool) -> Result<(bool, Release)> {
         let mut db = Database::default();
         let mut dictionary = BTreeMap::new();
         use oxrdf::vocab::{rdf, xsd};
@@ -418,6 +472,7 @@ impl Program {
             dictionary.insert(promotion::encode(t).expect("parameter")[0], t.clone());
         }
         for slot in slots {
+            let mut tree = pq.then(|| Tree::new(&Cs::None, slot, self.profile));
             let _ = db.open(
                 &Cs::None,
                 self,
@@ -425,16 +480,20 @@ impl Program {
                 &Bit::constant(slot.selected),
                 Wire::Constant(slot.authorization[7]),
                 &constant(slot.count as u64),
+                tree.as_mut(),
             )?;
             for t in &slot.table.dictionary {
                 dictionary.insert(encode(t).expect("imported")[0], t.clone());
             }
         }
-        let rows = db.run(&Cs::None, self, &mut vec![])?;
-        let answer = any(&rows).value()?;
-        if self.names.is_none() && !self.construct() {
-            return Ok((answer, self.blank()));
-        };
+        let constants = self.constants().into_iter().map(Wire::Constant);
+        let constants = constants.collect::<Vec<_>>();
+        let factor = Wire::Constant(factor);
+        if self.asks() {
+            return Ok((db.ask(self, &constants, &factor)?.value()?, self.blank()));
+        }
+        let rows = db.run(self, &constants, &factor)?;
+        let answer = db.any(&rows)?.value()?;
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {
             variables: self.names.clone().unwrap_or_default(),
@@ -462,7 +521,7 @@ impl Program {
             let mut binding = vec![];
             for &v in &self.output {
                 let c = row.get(v);
-                let id = c.id.value()?;
+                let id = db.encoded(&c)?.value()?;
                 let k = c.kind.value()?;
                 binding.push(if id == Fr::from(0) {
                     None
@@ -566,15 +625,19 @@ impl Program {
         cs: &Cs,
         db: &mut Database,
         r: &Release,
-        words: &mut Vec<Wire>,
+        words: &[Wire],
+        factor: &Wire,
     ) -> Synth<Bit> {
-        let rows = db.run(cs, self, words)?;
+        if self.asks() {
+            return db.ask(self, words, factor);
+        }
+        let rows = db.run(self, words, factor)?;
         if (self.text.is_some() && db.images.len() != rows.len())
             || (self.resolver.is_some() && db.references.len() != rows.len())
         {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
-        if self.names.is_some() || self.construct() {
+        if !self.asks() {
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
                 return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
@@ -587,15 +650,21 @@ impl Program {
                 labels.push(wire);
             }
             let patterns = self.text.as_ref().map_or(0, |op| op.parameters().len());
-            let public = r.words[3 * self.params.len() + patterns..]
-                .iter()
-                .map(|&x| alloc(cs, x))
-                .collect::<Synth<Vec<_>>>()?;
+            let public = &words[3 * self.params.len() + patterns..];
             let total = rows
                 .iter()
                 .fold(constant(0), |n, r| n + Wire::from(r.live.clone()));
             total.enforce_equal(&public[0])?;
-            let mut used = vec![Bit::FALSE; self.label_capacity];
+            let mut used = vec![constant(0); self.label_capacity];
+            // Released labels are numbered by first occurrence, which `pack`
+            // checks, so a cell never names one past its own position among
+            // the cells that can hold a blank node. A
+            // graph keeps its canonical identifiers instead.
+            let mut seen = if self.construct() {
+                self.label_capacity
+            } else {
+                0
+            };
             let positions = if self.ordered {
                 r.positions
                     .iter()
@@ -609,11 +678,58 @@ impl Program {
                 pos.conditional_enforce_equal(&constant(0), &!active)?;
             }
             let mut previous = constant(0);
+            let mut targets = vec![];
             let operands = self
                 .product
                 .map(|op| db.products(op, &rows, self.output[0]))
                 .transpose()?;
+            // The released identities of a row and one word for the kinds of
+            // its cells, a base-four digit per column: one for a blank node,
+            // two for an IRI and zero otherwise. A signed word of one sort may
+            // equal the encoding of a term of another, so the identity alone
+            // does not fix the released term. The verifier writes the kind
+            // of every released term, and each digit is at most three, so
+            // equal words have equal digits.
+            //
+            // Over several credentials the kind and the value of each released
+            // term are public instead. A label is a private word for the
+            // identity, so the kind beside it makes sure that it stands for a
+            // blank node.
+            let mut own = vec![];
+            if self.aligned() {
+                for (j, row) in rows.iter().enumerate() {
+                    let mut ids = vec![];
+                    let mut kinds = constant(0);
+                    if self.text.is_some() {
+                        ids.push(db.images[j].clone());
+                    } else {
+                        for (column, &v) in self.output.iter().enumerate() {
+                            let cell = row.get(v);
+                            // The identity comes first and determines the
+                            // term, so the other two words of the term were
+                            // fixed before the factor too.
+                            if let (true, Some(halves)) = (self.whole(), db.split(&cell)) {
+                                ids.extend(halves);
+                                continue;
+                            }
+                            // Without blank nodes in a column, no released
+                            // word equals a scoped identity.
+                            if self.blanks[column] {
+                                kinds += Wire::from(cell.is(BLANK)?) * digit(column);
+                            }
+                            let iri = Wire::from(cell.is(IRI)?);
+                            ids.push(db.unscoped(&cell, &iri));
+                            kinds += iri * (digit(column) + digit(column));
+                        }
+                    }
+                    own.push((ids, kinds));
+                }
+            }
             for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
+                // An image or a resolved IRI comes from words that the issuer
+                // signed beside the row of a complete scan. A product comes
+                // from the value itself, the one that a filter compares. No
+                // such query sorts or chooses its rows by another word.
                 if self.resolver.is_some() {
                     let mut count = constant(0);
                     for (row, reference) in rows.iter().zip(&db.references) {
@@ -630,58 +746,334 @@ impl Program {
                     count.enforce_equal(&run[0])?;
                     continue;
                 }
+                let (head, step, iris) =
+                    unfold(cs, &run[0], self.kinds(), self.ordered, run.len() - 1)?;
+                let width = self.cell_width();
                 let mut target = vec![];
-                for id in &run[1..] {
-                    let mut expected = id.clone();
-                    let mut blank = Bit::FALSE;
-                    for (i, b) in labels.iter().enumerate() {
-                        let pick = id.is_eq(&constant(i as u64 + 1))?;
-                        expected = pick.select(b, &expected)?;
-                        used[i] |= &pick;
-                        blank |= pick;
+                let mut kinds = constant(0);
+                for (column, term) in run[1..].chunks_exact(width).enumerate() {
+                    let id = &term[0];
+                    kinds += &iris[column] * (digit(column) + digit(column));
+                    let rest = match term {
+                        [_, kind, value] => Some(kind + value * factor),
+                        _ => None,
+                    };
+                    if self.text.is_some() || !self.blanks[column] {
+                        target.extend([Some(id.clone()), rest].into_iter().flatten());
+                        continue;
                     }
-                    target.push((expected, blank));
+                    seen += 1;
+                    let mut expected = id.clone();
+                    let mut blank = constant(0);
+                    for (i, b) in labels.iter().enumerate().take(seen) {
+                        // At most one pick is set, so sums replace the
+                        // selections and disjunctions.
+                        let pick = Wire::from(id.is_eq(&constant(i as u64 + 1))?);
+                        expected += &pick * (b - id);
+                        used[i] += &pick;
+                        blank += pick;
+                    }
+                    if rest.is_none() {
+                        kinds += blank * digit(column);
+                    }
+                    target.extend([Some(expected), rest].into_iter().flatten());
+                }
+                if !self.ordered {
+                    targets.push((head, kinds, target));
+                    continue;
                 }
                 let mut count = constant(0);
                 let mut rank = constant(0);
                 for (j, row) in rows.iter().enumerate() {
                     let mut hit = row.live.clone();
-                    if self.ordered {
-                        hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
+                    hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
+                    let (ids, own_kinds) = &own[j];
+                    for (id, expected) in ids.iter().zip(&target) {
+                        hit &= id.is_eq(expected)?;
                     }
-                    for (&v, (expected, blank)) in self.output.iter().zip(&target) {
-                        if self.text.is_some() {
-                            hit &= db.images[j].is_eq(expected)?;
-                            continue;
-                        }
-                        let cell = row.get(v);
-                        hit &= cell.id.is_eq(expected)?
-                            & cell.kind.is_eq(&constant(BLANK))?.is_eq(blank)?;
-                    }
-                    if self.ordered {
-                        rank += hit.select(&row.order, &constant(0))?;
-                    }
+                    hit &= own_kinds.is_eq(&kinds)?;
+                    rank += hit.select(&row.order, &constant(0))?;
                     count += Wire::from(hit);
                 }
-                let active = run[0].is_neq(&constant(0))?;
-                if self.ordered {
-                    // Each position has exactly one preimage. A row has one
-                    // position and total cardinality covers the entire input.
-                    count.enforce_equal(&Wire::from(active.clone()))?;
-                    let step = Wire::from(run[0].is_eq(&constant(2))?);
-                    let delta = active.select(&(&rank - previous - step), &constant(0))?;
-                    let _ = delta.to_bits_le_with_top_bits_zero(14)?;
-                    previous = rank;
-                } else {
-                    count.conditional_enforce_equal(&run[0], &active)?;
+                let active = head.is_neq(&constant(0))?;
+                for id in &run[1..] {
+                    id.require_zero_when(&!&active)?;
+                }
+                // Each position has exactly one preimage. A row has one
+                // position and total cardinality covers the entire input.
+                count.enforce_equal(&Wire::from(active.clone()))?;
+                let step = Wire::from(step);
+                let delta = active.select(&(&rank - previous - step), &constant(0))?;
+                let _ = delta.to_bits_le_with_top_bits_zero(14)?;
+                previous = rank;
+            }
+            if self.aligned() && !self.ordered {
+                let cells = rows
+                    .iter()
+                    .zip(own)
+                    .map(|(row, (ids, kinds))| {
+                        let live = Wire::from(row.live.clone());
+                        let head = if db.registry {
+                            let kinds = &live * kinds;
+                            vec![packed(&live, &kinds)]
+                        } else {
+                            vec![live, kinds]
+                        };
+                        head.into_iter().chain(ids).collect()
+                    })
+                    .collect();
+                align(cs, cells, &targets, db.registry)?;
+            }
+            for (count, id) in used.iter().zip(labels) {
+                id.is_neq(&constant(0))?
+                    .enforce_equal(&count.is_neq(&constant(0))?)?;
+            }
+        }
+        db.any(&rows)
+    }
+}
+
+// The weight of a column's kind digit.
+fn digit(column: usize) -> Fr {
+    Fr::from(4u64).pow([column as u64])
+}
+
+// Split the first word of a released run into its count or ordered step
+// below `KIND_SHIFT` and one IRI bit per column above it. The verifier writes
+// a step of 0, 1 or 2, or a count that the alignment equates with a liveness
+// bit. Either way the low part and the bits are small integers, so in the
+// field the split of the public word is unique.
+fn unfold(
+    cs: &Cs,
+    word: &Wire,
+    kinds: bool,
+    ordered: bool,
+    columns: usize,
+) -> Synth<(Wire, Bit, Vec<Wire>)> {
+    let small = |at: u32| {
+        move || -> Synth<bool> {
+            let v = word.value()?.into_bigint().as_ref()[0];
+            Ok(v >> at & 1 == 1)
+        }
+    };
+    let bit = |at: u32| -> Synth<Bit> {
+        if cs.is_none() {
+            Ok(Bit::constant(small(at)()?))
+        } else {
+            Bit::new_witness(cs.clone(), small(at))
+        }
+    };
+    if !kinds {
+        let step = if ordered {
+            word.is_eq(&constant(2))?
+        } else {
+            Bit::FALSE
+        };
+        return Ok((word.clone(), step, vec![constant(0); columns]));
+    }
+    let mut rest = word.clone();
+    let mut iris = vec![];
+    for column in 0..columns as u32 {
+        let iri = Wire::from(bit(KIND_SHIFT + column)?);
+        rest -= &iri * Fr::from(1u64 << (KIND_SHIFT + column));
+        iris.push(iri);
+    }
+    if !ordered {
+        return Ok((rest, Bit::FALSE, iris));
+    }
+    let (one, two) = (bit(0)?, bit(1)?);
+    let head = Wire::from(one) + Wire::from(two.clone()).double()?;
+    head.enforce_equal(&rest)?;
+    Ok((head, two, iris))
+}
+
+// Equality of two bags. A network of private conditional swaps permutes the
+// evaluated rows. Whatever the switches do, the outcome is a permutation, so
+// comparing it with the released list position by position proves that the
+// live rows and the released rows agree with their multiplicities. The
+// verifier writes one for each released row and zero for padding. A row starts
+// with its liveness and kinds, for a registry request in one word.
+fn align(
+    cs: &Cs,
+    mut rows: Vec<Vec<Wire>>,
+    targets: &[(Wire, Wire, Vec<Wire>)],
+    registry: bool,
+) -> Synth<()> {
+    let mut order = if cs.is_in_setup_mode() {
+        vec![0; rows.len()]
+    } else {
+        route(&rows, targets, registry)?
+    };
+    for (i, j) in network(rows.len()) {
+        let swap = order[i] > order[j];
+        if swap {
+            order.swap(i, j);
+        }
+        let swap = Wire::from(Bit::new_witness(cs.clone(), || Ok(swap))?);
+        for column in 0..rows[i].len() {
+            if let (Wire::Constant(a), Wire::Constant(b)) = (&rows[i][column], &rows[j][column]) {
+                if a == b {
+                    continue;
                 }
             }
-            for (on, id) in used.iter().zip(labels) {
-                id.is_neq(&constant(0))?.enforce_equal(on)?;
-            }
-            words.extend(public);
+            let shift = &swap * (&rows[j][column] - &rows[i][column]);
+            rows[i][column] += &shift;
+            rows[j][column] -= shift;
         }
-        Ok(any(&rows))
+    }
+    let unused = constant(0);
+    for i in 0..rows.len().max(targets.len()) {
+        let row = rows.get(i);
+        let target = targets.get(i);
+        let head = row.map_or(&unused, |r| &r[0]);
+        if !registry {
+            head.enforce_equal(target.map_or(&unused, |t| &t.0))?;
+            if let Some((_, kinds, ids)) = target {
+                // A live row equals its released row, and padding is zero.
+                for (k, word) in std::iter::once(kinds).chain(ids).enumerate() {
+                    head.mul_equals(row.map_or(&unused, |r| &r[1 + k]), word)?;
+                }
+            }
+            continue;
+        }
+        let word = target.map_or(constant(0), |(live, kinds, _)| packed(live, kinds));
+        head.enforce_equal(&word)?;
+        if let Some((live, _, ids)) = target {
+            // With a bit for `live`, equal packed words have equal parts. A
+            // live row equals its released row, and padding is zero.
+            live.mul_equals(&(live - constant(1)), &unused)?;
+            for (k, id) in ids.iter().enumerate() {
+                live.mul_equals(row.map_or(&unused, |r| &r[1 + k]), id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// The liveness bit of a row and the kinds of its cells, small numbers which
+// are zero in an unused row. One word crosses the network instead of two.
+fn packed(live: &Wire, kinds: &Wire) -> Wire {
+    live + kinds + kinds
+}
+
+// Give each live row the first free released position with equal cells, and
+// every other row the remaining positions in order.
+fn route(
+    rows: &[Vec<Wire>],
+    targets: &[(Wire, Wire, Vec<Wire>)],
+    registry: bool,
+) -> Synth<Vec<usize>> {
+    let mut free = std::collections::HashMap::<Vec<Fr>, Vec<usize>>::new();
+    let mut taken = vec![false; rows.len()];
+    for (i, (live, kinds, ids)) in targets.iter().enumerate().rev() {
+        let mut key = if registry {
+            vec![packed(live, kinds).value()?]
+        } else {
+            vec![live.value()?, kinds.value()?]
+        };
+        for id in ids {
+            key.push(id.value()?);
+        }
+        if live.value()? != Fr::from(0) && i < rows.len() {
+            free.entry(key).or_default().push(i);
+        }
+    }
+    let mut order = vec![];
+    for row in rows {
+        let key = row.iter().map(|w| w.value()).collect::<Synth<Vec<_>>>()?;
+        let position = free.get_mut(&key).and_then(Vec::pop);
+        if let Some(i) = position {
+            taken[i] = true;
+        }
+        order.push(position);
+    }
+    let mut rest = (0..rows.len()).filter(|&i| !taken[i]);
+    Ok(order
+        .into_iter()
+        .map(|p| p.unwrap_or_else(|| rest.next().expect("one position per row")))
+        .collect())
+}
+
+// Batcher's merge exchange (Knuth, volume 3, algorithm 5.2.2M). It sorts any
+// length, so suitable switches exist for every routing.
+fn network(n: usize) -> Vec<(usize, usize)> {
+    let mut pairs = vec![];
+    let top = n.next_power_of_two() / 2;
+    let mut p = top;
+    while p > 0 {
+        let (mut q, mut r, mut d) = (top, 0, p);
+        loop {
+            pairs.extend((0..n - d).filter(|i| i & p == r).map(|i| (i, i + d)));
+            if q == p {
+                break;
+            }
+            d = q - p;
+            q /= 2;
+            r = p;
+        }
+        p /= 2;
+    }
+    pairs
+}
+
+// The bags of released rows that a network accepts for these rows.
+#[test]
+fn only_the_live_rows_align() {
+    use ark_relations::gr1cs::ConstraintSystem;
+    let aligned = |rows: &[(bool, u64, u64)], list: &[(u64, u64, u64)]| {
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        let word = |v: u64| alloc(&cs, v.into()).unwrap();
+        let rows = rows.iter().map(|&(live, kinds, id)| {
+            let live = Wire::from(Bit::new_witness(cs.clone(), || Ok(live)).unwrap());
+            let kinds = &live * word(kinds);
+            vec![packed(&live, &kinds), word(id)]
+        });
+        let targets: Vec<_> = list
+            .iter()
+            .map(|&(live, kinds, id)| (word(live), word(kinds), vec![word(id)]))
+            .collect();
+        align(&cs, rows.collect(), &targets, true).unwrap();
+        cs.is_satisfied().unwrap()
+    };
+    // The dead row has kinds and a cell as well.
+    let rows = [(true, 2, 7), (false, 1, 8), (true, 0, 9), (true, 2, 7)];
+    let list = [(1, 2, 7), (1, 2, 7), (1, 0, 9), (0, 0, 0), (0, 0, 0)];
+    assert!(aligned(&rows, &list));
+    assert!(aligned(&rows, &[list[2], list[0], list[1]]));
+    for i in 0..list.len() {
+        for part in 0..3 {
+            for delta in [1, 2] {
+                let mut wrong = list;
+                let words = [&mut wrong[i].0, &mut wrong[i].1, &mut wrong[i].2];
+                *words.into_iter().nth(part).unwrap() += delta;
+                assert!(!aligned(&rows, &wrong), "{i} {part}");
+            }
+        }
+    }
+    // A missing row, a copy too many, a dead row, and a liveness word that
+    // makes up for other kinds.
+    assert!(!aligned(&rows, &list[..2]));
+    assert!(!aligned(&rows, &[list[0], list[1], list[2], list[2]]));
+    assert!(!aligned(&rows, &[list[0], list[1], (1, 1, 8)]));
+    assert!(!aligned(&rows, &[list[0], (3, 1, 7), list[2]]));
+}
+
+#[test]
+fn the_network_sorts_every_zero_one_input() {
+    for n in 0..=13 {
+        let pairs = network(n);
+        for input in 0..1u32 << n {
+            let mut bits = input;
+            for &(i, j) in &pairs {
+                if bits >> i & 1 > bits >> j & 1 {
+                    bits ^= 1 << i | 1 << j;
+                }
+            }
+            assert_eq!(
+                bits.count_ones(),
+                (n as u32) - bits.trailing_zeros().min(n as u32)
+            );
+        }
     }
 }
 
@@ -756,8 +1148,9 @@ fn canonical_json_blank_node_ties_use_sorted_object_keys() {
     }
 
     // Only exercise the public label check on a two-row projection here.
-    // These synthetic labels are independent of the signed input.
-    let program = Program::compile(
+    // These synthetic labels are independent of the signed input, whose
+    // accounts are IRIs.
+    let mut program = Program::compile(
         "SELECT ?z ?a { ?z <urn:payments:account> ?a }",
         1,
         2,
@@ -765,6 +1158,8 @@ fn canonical_json_blank_node_ties_use_sorted_object_keys() {
         &mut Default::default(),
     )
     .unwrap();
+    program.blanks = vec![true; 2];
+    program.label_capacity = 3;
     program.release(Some(expected)).unwrap();
     let other = select(vec![pair("b0", "b1"), pair("b1", "b2")]);
     assert!(matches!(program.release(Some(other)), Err(Error::Encoding)));

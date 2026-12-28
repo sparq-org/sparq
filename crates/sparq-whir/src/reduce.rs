@@ -3,10 +3,17 @@
 //!
 //! The proved row identity is `a·b − c + d⁵ + q(e) = 0` with `q(e) = e(e−1)(e−2)(e−3)`
 //! and `a, b, c, d, e` the rows of five sparse matrices applied to the assignment
-//! (a caller row is the special case `d = e = 0`). Three passes rewrite the caller's
+//! (a caller row is the special case `d = e = 0`). Four passes rewrite the caller's
 //! rows; each one removes rows and columns and keeps the removed rows as *side
 //! checks* that the prover evaluates natively on the caller's full assignment:
 //!
+//! - **Repeated and idle rows** ([`System::prune`]). Two rows `A·B = c·v` and
+//!   `A·B = c·v'` force `v = v'`, so `v'` is replaced by `v` and its row removed. The
+//!   same holds for two *zero tests* `d·m = b`, `d·(1 − b) = 0` of proportional
+//!   `d`, where `m` occurs nowhere else: they force `b = [d ≠ 0]`. Next, rows that
+//!   any values of the other columns can satisfy are removed with the private column
+//!   that does so: a row whose `C` side alone holds that column, the boolean rows of
+//!   a column without other uses, and a zero test whose result has no other use.
 //! - **Fifth powers** ([`System::triples`]). Rows `p·(λp) = μ·x2`, `(k·x2)(k'·x2) = ν·x4`
 //!   and `(s·x4)(τp) = c3`, where `x2` and `x4` are private columns that occur in
 //!   no other entry, become the one row `−c3/K + p⁵ = 0` with
@@ -104,6 +111,7 @@ const MAX_LINEAR_USES: usize = 4;
 /// Which passes to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Passes {
+    pub(crate) prune: bool,
     pub(crate) triples: bool,
     pub(crate) linear: bool,
     pub(crate) digits: bool,
@@ -269,8 +277,11 @@ impl System {
         }
     }
 
-    /// Run `passes` in the order fifth powers, linear rows, digits.
+    /// Run `passes` in the order pruning, fifth powers, linear rows, digits.
     pub(crate) fn run(&mut self, passes: Passes) {
+        if passes.prune {
+            self.prune();
+        }
         if passes.triples {
             self.triples();
         }
@@ -309,6 +320,197 @@ impl System {
         debug_assert!(d.is_empty() && e.is_empty());
         self.side.push([a, b, c]);
         self.row_alive[r] = false;
+    }
+
+    /// Merge columns that equal rows force to be equal, then drop rows that some
+    /// otherwise unused private column always satisfies.
+    pub(crate) fn prune(&mut self) {
+        self.merge_repeated();
+        self.drop_idle();
+    }
+
+    /// `(m, b)` when rows `r` and `r + 1` are a zero test `d·m = b`, `d·(1 − b) = 0`
+    /// with private `m` and `b` and no other use of `m`.
+    fn zero_test(&self, r: usize, uses: &[u32]) -> Option<(u32, u32)> {
+        let next = self.rows.get(r + 1)?;
+        if !self.row_alive[r] || !self.row_alive[r + 1] {
+            return None;
+        }
+        let row = &self.rows[r];
+        if ![row, next]
+            .iter()
+            .all(|x| x[MD].is_empty() && x[ME].is_empty())
+        {
+            return None;
+        }
+        let (m, _) = single(&row[MB])?;
+        let (b, one) = single(&row[MC])?;
+        let inverted = [(0, Fr::one()), (b, -Fr::one())];
+        (one.is_one()
+            && m != b
+            && self.private(m)
+            && self.private(b)
+            && uses[m as usize] == 1
+            && !row[MA].is_empty()
+            && !contains(&row[MA], b)
+            && row[MA] == next[MA]
+            && next[MB][..] == inverted
+            && next[MC].is_empty())
+        .then_some((m, b))
+    }
+
+    fn uses(&self) -> Vec<u32> {
+        let mut uses = vec![0u32; self.num_cols];
+        for t in self.rows.iter().flatten() {
+            for &(col, _) in t {
+                uses[col as usize] += 1;
+            }
+        }
+        uses
+    }
+
+    fn merge_repeated(&mut self) {
+        // Follow the merges made so far. A column is only ever pointed at the end
+        // of another chain, so the chains have no cycle.
+        fn end(to: &[u32], mut c: u32) -> u32 {
+            while to[c as usize] != c {
+                c = to[c as usize];
+            }
+            c
+        }
+        fn rename(t: &mut Terms, to: &[u32]) {
+            if t.iter().all(|&(c, _)| to[c as usize] == c) {
+                return;
+            }
+            for (c, _) in t.iter_mut() {
+                *c = end(to, *c);
+            }
+            t.sort_unstable_by_key(|&(c, _)| c);
+            t.dedup_by(|x, kept| {
+                let same = x.0 == kept.0;
+                if same {
+                    kept.1 += x.1;
+                }
+                same
+            });
+            t.retain(|(_, v)| !v.is_zero());
+        }
+        fn hash(x: impl std::hash::Hash) -> u64 {
+            use std::hash::{BuildHasher, BuildHasherDefault};
+            BuildHasherDefault::<FieldHasher>::default().hash_one(x)
+        }
+        let uses = self.uses();
+        let mut to: Vec<u32> = (0..self.num_cols as u32).collect();
+        // Rows by the hash of their product, and zero tests by that of the tested
+        // columns. A missed match only leaves a row in place.
+        let mut products: FastMap<u64, u32> = FastMap::default();
+        let mut tests: FastMap<u64, Vec<u32>> = FastMap::default();
+        let mut r = 0;
+        while r < self.rows.len() {
+            let test = self.zero_test(r, &uses).is_some();
+            for t in self.rows[r..=r + usize::from(test)].iter_mut().flatten() {
+                rename(t, &to);
+            }
+            // Renaming can change the form, so look again before relying on it.
+            if let Some((m, b)) = test.then(|| self.zero_test(r, &uses)).flatten() {
+                let d = &self.rows[r][MA];
+                let seen = tests
+                    .entry(hash(d.iter().map(|x| x.0).collect::<Vec<_>>()))
+                    .or_default();
+                let first = seen
+                    .iter()
+                    .find(|&&i| proportional(&self.rows[i as usize][MA], d))
+                    .map(|&i| end(&to, self.rows[i as usize][MC][0].0));
+                match first {
+                    None => seen.push(r as u32),
+                    Some(first) if first != b => {
+                        to[b as usize] = first;
+                        self.remove_row(r);
+                        self.remove_row(r + 1);
+                        self.col_alive[b as usize] = false;
+                        self.col_alive[m as usize] = false;
+                    }
+                    Some(_) => {}
+                }
+                r += 2;
+                continue;
+            }
+            let [a, b, c, ..] = &self.rows[r];
+            if self.row_alive[r] && !a.is_empty() && !b.is_empty() {
+                let i = *products.entry(hash((a, b))).or_insert(r as u32) as usize;
+                if i != r && self.rows[i][MA] == *a && self.rows[i][MB] == *b {
+                    let mut first = self.rows[i][MC].clone();
+                    rename(&mut first, &to);
+                    match (single(&first), single(c)) {
+                        _ if first == *c => self.remove_row(r),
+                        (Some((v, x)), Some((w, y))) if x == y && self.private(w) => {
+                            to[w as usize] = v;
+                            self.remove_row(r);
+                            self.col_alive[w as usize] = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            r += 1;
+        }
+        for t in self.rows.iter_mut().flatten() {
+            rename(t, &to);
+        }
+    }
+
+    fn drop_idle(&mut self) {
+        let mut uses = self.uses();
+        let mut at: Vec<Vec<u32>> = vec![Vec::new(); self.num_cols];
+        for (r, row) in self.rows.iter().enumerate() {
+            for &(col, _) in row.iter().flatten() {
+                let list = &mut at[col as usize];
+                if list.last() != Some(&(r as u32)) {
+                    list.push(r as u32);
+                }
+            }
+        }
+        let mut queue: Vec<u32> = (0..self.num_cols as u32).rev().collect();
+        while let Some(v) = queue.pop() {
+            if !self.private(v) {
+                continue;
+            }
+            let rows: Vec<usize> = at[v as usize]
+                .iter()
+                .map(|&r| r as usize)
+                .filter(|&r| self.row_alive[r] && self.rows[r].iter().any(|t| contains(t, v)))
+                .collect();
+            let only_c =
+                |r: usize| !contains(&self.rows[r][MA], v) && !contains(&self.rows[r][MB], v);
+            let (drop, extra) = match rows.as_slice() {
+                [] => (vec![], None),
+                // `C` alone holds `v` with a non-zero coefficient: solve for it.
+                &[r] if only_c(r) => (vec![r], None),
+                &[r, s] if s == r + 1 && uses[v as usize] == 2 => match self.zero_test(r, &uses) {
+                    Some((m, b)) if b == v => (vec![r, s], Some(m)),
+                    _ => continue,
+                },
+                all if all
+                    .iter()
+                    .all(|&r| boolean_column(&self.rows[r]) == Some(v)) =>
+                {
+                    (all.to_vec(), None)
+                }
+                _ => continue,
+            };
+            for r in drop {
+                for &(c, _) in self.rows[r].iter().flatten() {
+                    uses[c as usize] -= 1;
+                    if c != v {
+                        queue.push(c);
+                    }
+                }
+                self.remove_row(r);
+            }
+            for c in extra.into_iter().chain([v]) {
+                self.col_alive[c as usize] = false;
+            }
+        }
     }
 
     /// Fifth-power gates; returns the number rewritten.

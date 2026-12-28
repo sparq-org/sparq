@@ -6,7 +6,12 @@ use ark_ff::{BigInteger, PrimeField};
 use ark_r1cs_std::{fields::fp::FpVar, groups::curves::twisted_edwards::AffineVar, prelude::*};
 use ark_relations::gr1cs::{ConstraintSystemRef, Result};
 
+mod curve;
 pub(crate) mod hints;
+
+#[cfg(test)]
+pub(crate) use curve::tests::each_witness_is_bound;
+pub use curve::{fixed, representative, variable};
 
 pub type Cs = ConstraintSystemRef<Fr>;
 pub type Wire = FpVar<Fr>;
@@ -32,71 +37,69 @@ fn fifth(x: Wire) -> Wire {
     &square * &square * x
 }
 
+pub type State = [Wire; 4];
+
+/// An empty sponge with this capacity word, the length times 2^64.
+pub fn start(capacity: Wire) -> State {
+    [constant(0), constant(0), constant(0), capacity]
+}
+
+/// Add up to three words to the rate and apply the permutation.
+pub fn absorb(x: &mut State, block: &[Wire]) {
+    let (diag, rounds) = sparq_zk::poseidon2::parameters();
+    for (v, w) in x.iter_mut().zip(block) {
+        *v += w
+    }
+    *x = external(x);
+    for (i, rc) in rounds.iter().enumerate() {
+        if (4..60).contains(&i) {
+            x[0] = fifth(&x[0] + rc[0]);
+            let sum = &x[0] + &x[1] + &x[2] + &x[3];
+            *x = std::array::from_fn(|j| &x[j] * diag[j] + &sum);
+        } else {
+            *x = external(&std::array::from_fn(|j| fifth(&x[j] + rc[j])));
+        }
+    }
+}
+
 pub fn sponge(words: &[Wire]) -> Result<Wire> {
     let cs = words.cs();
     if hints::enabled(&cs) {
         return hints::sponge(&cs, words);
     }
-    let (diag, rounds) = sparq_zk::poseidon2::parameters();
-    let mut x = [
-        constant(0),
-        constant(0),
-        constant(0),
-        Wire::Constant(Fr::from((words.len() as u128) << 64)),
-    ];
+    let mut x = start(Wire::Constant(Fr::from((words.len() as u128) << 64)));
     for block in words.chunks(3) {
-        for (v, w) in x.iter_mut().zip(block) {
-            *v += w
-        }
-        x = external(&x);
-        for (i, rc) in rounds.iter().enumerate() {
-            if (4..60).contains(&i) {
-                x[0] = fifth(&x[0] + rc[0]);
-                let sum = &x[0] + &x[1] + &x[2] + &x[3];
-                x = std::array::from_fn(|j| &x[j] * diag[j] + &sum);
-            } else {
-                x = external(&std::array::from_fn(|j| fifth(&x[j] + rc[j])));
-            }
-        }
+        absorb(&mut x, block);
     }
     Ok(x[0].clone())
 }
 
-pub fn scalar(cs: Cs, value: Scalar) -> Result<Vec<Bit>> {
-    let values = value.into_bigint();
-    let bits = (0..Scalar::MODULUS_BIT_SIZE)
-        .map(|i| Bit::new_witness(cs.clone(), || Ok(values.get_bit(i as usize))))
-        .collect::<Result<Vec<_>>>()?;
-    enforce_scalar(&bits)?;
-    Ok(bits)
-}
-
-pub fn enforce_scalar(bits: &[Bit]) -> Result<()> {
-    let mut max = Scalar::MODULUS;
-    max.0[0] -= 1;
-    Bit::enforce_smaller_or_equal_than_le(bits, max)?;
-    Ok(())
-}
-
-pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
-    if hints::enabled(&bits.cs()) && bits.iter().all(|b| !b.is_constant()) {
-        return hints::fixed(base, bits);
+/// The registry node [`sparq_merkle_suite::columns::registry::node`].
+pub fn compress(children: [Wire; 4]) -> Result<Wire> {
+    let cs = children.cs();
+    let first = children[0].clone();
+    if hints::enabled(&cs) {
+        return Ok(hints::compress(&cs, &children)? + first);
     }
-    let multiples = std::iter::successors(Some(base), |p| Some(p.double()))
-        .take(bits.len())
-        .collect::<Vec<_>>();
-    let mut acc = Point::zero();
-    acc.precomputed_base_scalar_mul_le(bits.iter().zip(&multiples))?;
-    Ok(acc)
+    let mut x = children;
+    absorb(&mut x, &[]);
+    Ok(&x[0] + first)
 }
 
-// Derive the packed word from bounded calendar components. Missing slots
-// use a valid dummy date internally and contribute exactly zero.
-pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)> {
-    let code = Wire::new_witness(cs.clone(), || Ok(Fr::from(value)))?;
-    let present = code.is_neq(&constant(0))?;
-    present.conditional_enforce_equal(&Bit::FALSE, &!live)?;
-    let v = if value == 0 { 10101 } else { value };
+/// The list digest [`sparq_merkle_suite::columns::registry::chain`].
+pub fn chain(words: &[Wire]) -> Result<Wire> {
+    let word = |list: &[Wire], i: usize| list.get(i).cloned().unwrap_or_else(|| constant(0));
+    let (head, rest) = words.split_at(words.len().min(4));
+    let mut state = compress(std::array::from_fn(|i| word(head, i)))?;
+    for block in rest.chunks(3) {
+        state = compress([state, word(block, 0), word(block, 1), word(block, 2)])?;
+    }
+    Ok(state)
+}
+
+/// A code derived from bounded calendar components. No assignment gives a
+/// value outside the positive four-digit Gregorian calendar.
+pub fn calendar(cs: &Cs, v: u32) -> Result<Wire> {
     let part = |n: u32, size| -> Result<(Wire, Vec<Bit>)> {
         let w = Wire::new_witness(cs.clone(), || Ok(Fr::from(n)))?;
         let (bits, _) = w.to_bits_le_with_top_bits_zero(size)?;
@@ -128,44 +131,14 @@ pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)
     }
     flags.enforce_equal(&constant(1))?;
     let _ = (limit - &day).to_bits_le_with_top_bits_zero(5)?;
-    let calendar = year * Fr::from(10000) + month * Fr::from(100) + day;
-    calendar.conditional_enforce_equal(&code, &present)?;
-    let delta = cutoff + Fr::from(1u64 << 27) - &code;
+    Ok(year * Fr::from(10000) + month * Fr::from(100) + day)
+}
+
+/// Compare a date code with a cutoff below 2^27. This also confines the code
+/// to `cutoff - 2^27 < code <= cutoff + 2^27`, which holds for every code that
+/// an issuer signs.
+pub fn at_most(code: &Wire, cutoff: &Wire) -> Result<Bit> {
+    let delta = cutoff + Fr::from(1u64 << 27) - code;
     let (bits, _) = delta.to_bits_le_with_top_bits_zero(28)?;
-    Ok((code, present & &bits[27]))
-}
-
-/// Canonical Schnorr challenge decomposition in the base field.
-pub fn challenge_scalar(base: &Wire, e: &Wire, quotient: &Wire) -> Result<Vec<Bit>> {
-    let order = Fr::from_bigint(Scalar::MODULUS).expect("scalar order fits");
-    let (bits, _) = e.to_bits_le_with_top_bits_zero(Scalar::MODULUS_BIT_SIZE as usize)?;
-    enforce_scalar(&bits)?;
-    let (q, _) = quotient.to_bits_le_with_top_bits_zero(3)?;
-    (e + quotient * order).enforce_equal(base)?;
-    // At the largest quotient additionally require e <= p - 7L - 1.
-    let last = Bit::kary_and(&q)?;
-    let masked = bits.iter().map(|b| b & &last).collect::<Vec<_>>();
-    Bit::enforce_smaller_or_equal_than_le(
-        &masked,
-        (-order * Fr::from(7) - Fr::from(1)).into_bigint(),
-    )?;
-    Ok(bits)
-}
-
-/// Canonical compressed Edwards encoding, split into y and its high flag.
-/// For odd p the low bit of canonical 2x mod p is one exactly when x > -x.
-pub fn compressed(k: &Point) -> Result<[Wire; 2]> {
-    let sign = (&k.x + &k.x).to_bits_le()?[0].clone();
-    Ok([k.y.clone(), sign.into()])
-}
-
-/// High word first. Final padding is literal zero, with no witness slots.
-pub fn pack(block: &[Wire]) -> Result<Wire> {
-    let mut packed = constant(0);
-    for i in 0..7 {
-        let word = block.get(i).cloned().unwrap_or_else(|| constant(0));
-        let _ = word.to_bits_le_with_top_bits_zero(32)?;
-        packed = packed * Fr::from(1u64 << 32) + word;
-    }
-    Ok(packed)
+    Ok(bits[27].clone())
 }

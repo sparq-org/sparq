@@ -1014,6 +1014,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -2600,8 +2601,6 @@ dependencies = [
 [[package]]
 name = "i_overlay"
 version = "4.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
 dependencies = [
  "i_float 1.16.0",
  "i_key_sort",
@@ -5757,9 +5756,11 @@ dependencies = [
  "oxrdfxml",
  "oxttl 0.2.3",
  "proptest",
+ "quick-xml 0.37.5",
  "rayon",
  "rustc-hash 2.1.5",
  "same-file",
+ "sparq-jsonld",
  "sparq-spargebra",
  "winapi-util",
  "windows-sys 0.61.2",
@@ -5769,10 +5770,15 @@ dependencies = [
 name = "sparq-crdt"
 version = "0.1.9"
 dependencies = [
+ "fs4",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "proptest",
  "serde_json",
  "sha2 0.10.9",
+ "sparq-core",
+ "sparq-engine",
+ "sparq-spargebra",
  "tempfile",
 ]
 
@@ -6201,10 +6207,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
  "proptest",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -6299,6 +6308,8 @@ dependencies = [
 name = "sparq-mpc"
 version = "0.1.9"
 dependencies = [
+ "chacha20 0.10.2",
+ "ed25519-dalek",
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "sha2 0.11.0",
@@ -6783,6 +6794,7 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-forms",
+ "sparq-jsonld",
  "sparq-policy",
  "sparq-shacl",
  "wasm-bindgen",
@@ -6798,11 +6810,13 @@ dependencies = [
  "ark-serialize",
  "ark-std",
  "ciborium",
+ "getrandom 0.4.2",
  "provekit-whir",
  "rayon",
  "serde_json",
  "sha2 0.11.0",
  "spongefish",
+ "wasm-bindgen-test",
 ]
 
 [[package]]
@@ -6837,6 +6851,7 @@ dependencies = [
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-secprop-vocab",
  "sparq-spargebra",
  "sparq-vc",
@@ -6910,6 +6925,28 @@ dependencies = [
  "sparq-whir",
  "sparq-zk",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "sparq-zk-exact-wasm"
+version = "0.1.9"
+dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.2",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sparq-merkle-suite",
+ "sparq-zk-exact",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "zeroize",
 ]
 

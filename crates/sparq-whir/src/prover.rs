@@ -27,17 +27,19 @@ use crate::{
         blinding_weights, build_row_covector, compute_public_eval, make_public_weight,
         OffsetCovector,
     },
-    r1cs::{Gates, SALT_LEN},
+    field::{minus, plus, Factor, Wide},
+    r1cs::{Gates, Tables, SALT_LEN},
     reduce::{digit_poly, pow5},
-    sumcheck::{eq_evaluations, eval_poly, half, interpolate},
+    sumcheck::{eq_evaluations, eval_poly, half},
     Error, Fr, Key, TranscriptSponge,
 };
 
 /// Produce the raw `(narg_string, hints)` for the rewritten assignment `zr`
-/// (already checked by the caller).
+/// (already checked by the caller) and [`crate::Circuit::tables`] of it.
 pub(crate) fn prove(
     key: &Key,
     zr: &[Fr],
+    mut tables: Vec<Vec<Fr>>,
     instance: &[u8; 32],
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
     let circuit = &*key.circuit;
@@ -82,7 +84,8 @@ pub(crate) fn prove(
     padded.resize(target_len, Fr::zero());
     let committed = key.whir.commit(&mut merlin, Buffer::from(padded));
 
-    let (alpha, evals, blinding_eval) = run_zk_sumcheck_prover(key, &zext, &mut merlin, &blinding);
+    circuit.complete_tables(&mut tables, &zext, 1 << key.m_0);
+    let (alpha, evals, blinding_eval) = run_zk_sumcheck_prover(key, tables, &mut merlin, &blinding);
 
     // Bind the claims before the batching challenge.
     merlin.prover_messages(&evals);
@@ -175,126 +178,80 @@ impl Blinding {
     }
 }
 
-/// Values of the line `v(t) = v0 + t·(v1 − v0)` at `0, −1, 2, −2`, by additions only.
-#[inline(always)]
-fn line(v0: Fr, v1: Fr) -> [Fr; 4] {
-    let delta = v1 - v0;
-    let m1 = v0 - delta;
-    let p2 = v1 + delta;
-    [v0, m1, p2, m1 - delta]
-}
-
-#[inline(always)]
-fn both_zero(x: Fr, y: Fr) -> bool {
-    x.is_zero() && y.is_zero()
-}
-
-/// The claimed tables in the order `A, B, C, [D], [E]`.
-struct Tables<'a> {
-    a: &'a [Fr],
-    b: &'a [Fr],
-    c: &'a [Fr],
-    d: Option<&'a [Fr]>,
-    e: Option<&'a [Fr]>,
-}
-
-impl<'a> Tables<'a> {
-    fn new(gates: Gates, tables: &'a [Vec<Fr>]) -> Self {
-        let mut rest = tables[3..].iter().map(Vec::as_slice);
-        let d = if gates.d { rest.next() } else { None };
-        let e = if gates.e { rest.next() } else { None };
-        Self {
-            a: &tables[0],
-            b: &tables[1],
-            c: &tables[2],
-            d,
-            e,
-        }
-    }
-
-    /// `P = a·b − c + d⁵ + q(e)` at entry `j`.
-    #[inline(always)]
-    fn row(&self, j: usize) -> Fr {
-        let mut p = self.a[j] * self.b[j] - self.c[j];
-        if let Some(d) = self.d {
-            p += pow5(d[j]);
-        }
-        if let Some(e) = self.e {
-            p += digit_poly(e[j]);
-        }
-        p
-    }
-}
+/// Rows per parallel task of the sumcheck.
+const MIN_ROWS: usize = 1 << 8;
 
 /// With the bound variable `X` split off as the top bit of the (current) tables and
 /// `w = eq(r_{>idx}, ·)` over the rest, the round polynomial before the `eq(r_idx, X)`
-/// factor is `Q(X) = Σ_j w_j·P(t_j + X·(t_{n+j} − t_j))`. Returns
-/// `[Q(0), lead(Q), Q(−1), Q(2), Q(−2)]` (the last three only in degree-6 mode;
-/// `lead` is the `X²` coefficient in plain mode and the `X⁵` coefficient otherwise).
+/// factor is `Q(X) = Σ_j w_j·P(t_j + X·(t_{n+j} − t_j))`. Returns its coefficients of
+/// `X⁰, X², X³, X⁴, X⁵`; the one of `X` follows from the running claim.
 fn round_sums(gates: Gates, tables: &[Vec<Fr>], w: &[Fr]) -> [Fr; 5] {
     use rayon::prelude::*;
     let t = Tables::new(gates, tables);
     let n = w.len();
-    let extended = gates.d || gates.e;
-    let add = |mut x: [Fr; 5], y: [Fr; 5]| {
-        for (a, b) in x.iter_mut().zip(y) {
-            *a += b;
+    let two = Fr::from(2u64);
+    let six = Fr::from(6u64);
+    let eleven = Fr::from(11u64);
+    let start = || ([Wide::default(); 5], [Wide::default(); 3]);
+    // `sums` are the coefficients, except that `powers` holds the ones of `X²`, `X³`
+    // and `X⁴` of the fifth powers without their binomials.
+    let chunk = |(k, w): (usize, &[Fr])| {
+        let (mut sums, mut powers) = start();
+        for (j, &wj) in (k * MIN_ROWS..).zip(w) {
+            // Value and slope of each table's line.
+            let line = |t: &[Fr]| (t[j], minus(t[n + j], t[j]));
+            let (a, a1) = line(t.a);
+            let (b, b1) = line(t.b);
+            let mut p0 = minus(a * b, t.c[j]);
+            let mut p2 = a1 * b1;
+            if let Some(e) = t.e {
+                // q(e + sX) with q(e) = u(u + 2), u = e² − 3e:
+                // u(u + 2) + (…)X + s²(6u + 11)X² + s³(4e − 6)X³ + s⁴X⁴.
+                let (e, s) = line(e);
+                let u = minus(e.square(), plus(plus(e, e), e));
+                let s2 = s.square();
+                p0 = plus(p0, u * plus(u, two));
+                p2 = plus(p2, s2 * plus(six * u, eleven));
+                let e2 = plus(e, e);
+                sums[2].add_product(&wj, &(s * s2 * minus(plus(e2, e2), six)));
+                sums[3].add_product(&wj, &s2.square());
+            }
+            sums[0].add_product(&wj, &p0);
+            sums[1].add_product(&wj, &p2);
+            if let Some(d) = t.d {
+                let (d, s) = line(d);
+                if !d.is_zero() || !s.is_zero() {
+                    // (d + sX)⁵ = d⁵ + (…)X + 10d³s²X² + 10d²s³X³ + 5ds⁴X⁴ + s⁵X⁵.
+                    let (d2, s2) = (d.square(), s.square());
+                    let (d4, d2s2, s4) = (d2.square(), d2 * s2, s2.square());
+                    let (wd, ws) = (wj * d, wj * s);
+                    sums[0].add_product(&wd, &d4);
+                    powers[0].add_product(&wd, &d2s2);
+                    powers[1].add_product(&ws, &d2s2);
+                    powers[2].add_product(&wd, &s4);
+                    sums[4].add_product(&ws, &s4);
+                }
+            }
         }
-        x
+        (sums, powers)
     };
-    (0..n)
-        .into_par_iter()
-        .with_min_len(1 << 10)
-        .fold(
-            || [Fr::ZERO; 5],
-            |mut acc, j| {
-                let wj = w[j];
-                let (a0, a1, b0, b1) = (t.a[j], t.a[n + j], t.b[j], t.b[n + j]);
-                let (c0, c1) = (t.c[j], t.c[n + j]);
-                if !extended {
-                    acc[0] += wj * (a0 * b0 - c0);
-                    acc[1] += wj * ((a1 - a0) * (b1 - b0));
-                    return acc;
+    let (mut sums, powers) =
+        w.par_chunks(MIN_ROWS)
+            .enumerate()
+            .map(chunk)
+            .reduce(start, |mut x, y| {
+                for (x, y) in x.0.iter_mut().zip(&y.0) {
+                    x.merge(y);
                 }
-                let mut p = [Fr::ZERO; 4];
-                let mut lead = Fr::ZERO;
-                if !both_zero(a0, a1) && !both_zero(b0, b1) {
-                    let (va, vb) = (line(a0, a1), line(b0, b1));
-                    for k in 0..4 {
-                        p[k] = va[k] * vb[k];
-                    }
+                for (x, y) in x.1.iter_mut().zip(&y.1) {
+                    x.merge(y);
                 }
-                if !both_zero(c0, c1) {
-                    for (x, v) in p.iter_mut().zip(line(c0, c1)) {
-                        *x -= v;
-                    }
-                }
-                if let Some(d) = t.d {
-                    let (d0, d1) = (d[j], d[n + j]);
-                    if !both_zero(d0, d1) {
-                        for (x, v) in p.iter_mut().zip(line(d0, d1)) {
-                            *x += pow5(v);
-                        }
-                        lead = pow5(d1 - d0);
-                    }
-                }
-                if let Some(e) = t.e {
-                    let (e0, e1) = (e[j], e[n + j]);
-                    if !both_zero(e0, e1) {
-                        for (x, v) in p.iter_mut().zip(line(e0, e1)) {
-                            *x += digit_poly(v);
-                        }
-                    }
-                }
-                acc[0] += wj * p[0];
-                acc[1] += wj * lead;
-                acc[2] += wj * p[1];
-                acc[3] += wj * p[2];
-                acc[4] += wj * p[3];
-                acc
-            },
-        )
-        .reduce(|| [Fr::ZERO; 5], add)
+                x
+            });
+    for ((sum, power), binomial) in sums[1..4].iter_mut().zip(&powers).zip([10u64, 10, 5]) {
+        sum.add_product(&power.finish(), &Fr::from(binomial));
+    }
+    sums.map(|s| s.finish())
 }
 
 /// `Q(1) = Σ_j w_j·P(t_{n+j})`, used only if it cannot be recovered from the claim.
@@ -304,20 +261,25 @@ fn sum_at_one(gates: Gates, tables: &[Vec<Fr>], w: &[Fr]) -> Fr {
     let n = w.len();
     (0..n)
         .into_par_iter()
-        .with_min_len(1 << 10)
+        .with_min_len(MIN_ROWS)
         .map(|j| w[j] * t.row(n + j))
         .sum()
 }
 
 /// `t[i] ← t[i] + α·(t[h + i] − t[i])` for the lower half, then drop the upper half.
-fn fold(t: &mut Vec<Fr>, alpha: Fr) {
+fn fold(t: &mut Vec<Fr>, alpha: &Factor) {
     use rayon::prelude::*;
     let h = t.len() / 2;
     let (lo, hi) = t.split_at_mut(h);
     lo.par_iter_mut()
-        .with_min_len(1 << 11)
+        .with_min_len(MIN_ROWS)
         .zip(hi.par_iter())
-        .for_each(|(x, &y)| *x += alpha * (y - *x));
+        .for_each(|(x, &y)| {
+            // Long runs of rows leave a table empty.
+            if !x.is_zero() || !y.is_zero() {
+                *x = plus(*x, alpha.times(minus(y, *x)));
+            }
+        });
     t.truncate(h);
 }
 
@@ -341,7 +303,7 @@ fn sum_out_top(w: &mut Vec<Fr>) {
 /// factor; `Q(1)` follows from the running claim.
 fn run_zk_sumcheck_prover(
     key: &Key,
-    z: &[Fr],
+    mut tables: Vec<Vec<Fr>>,
     merlin: &mut ProverState<TranscriptSponge>,
     blinding: &Blinding,
 ) -> (Vec<Fr>, Vec<Fr>, Fr) {
@@ -352,20 +314,7 @@ fn run_zk_sumcheck_prover(
     let degree = gates.degree();
     let q_degree = degree - 1;
     let r: Vec<Fr> = merlin.verifier_message_vec(m_0);
-    let matrices = circuit.claimed_matrices();
-    let (mut tables, mut w): (Vec<Vec<Fr>>, Vec<Fr>) = rayon::join(
-        || {
-            matrices
-                .par_iter()
-                .map(|m| {
-                    let mut v = m.mul_vec(&circuit.coeffs, z);
-                    v.resize(1 << m_0, Fr::zero());
-                    v
-                })
-                .collect()
-        },
-        || eq_evaluations(&r[1..], 1 << (m_0 - 1)),
-    );
+    let mut w = eq_evaluations(&r[1..], 1 << (m_0 - 1));
 
     let mut alpha = Vec::<Fr>::with_capacity(m_0);
     let sum_g = blinding.hypercube_sum();
@@ -373,15 +322,13 @@ fn run_zk_sumcheck_prover(
     let rho: Fr = merlin.verifier_message();
 
     let one = Fr::from(1u64);
-    let two = Fr::from(2u64);
-    let points = [one, -one, two, -two];
     // Prove Σ (F + ρ·G) over the hypercube equals ρ·Σ G.
     let mut claim = rho * sum_g;
     let mut prefix = one;
     for idx in 0..m_0 {
         if idx > 0 {
-            let a = alpha[idx - 1];
-            tables.par_iter_mut().for_each(|t| fold(t, a));
+            let a = Factor::new(alpha[idx - 1]);
+            tables.par_iter_mut().for_each(|t| fold(t, &a));
             sum_out_top(&mut w);
         }
         let sums = round_sums(gates, &tables, &w);
@@ -394,9 +341,8 @@ fn run_zk_sumcheck_prover(
             .inverse()
             .map(|inv| ((claim - rho * g01) - prefix * (one - ri) * sums[0]) * inv)
             .unwrap_or_else(|| sum_at_one(gates, &tables, &w));
-        let mut values = vec![q1];
-        values.extend_from_slice(&sums[2..2 + q_degree - 2]);
-        let q = interpolate(sums[0], sums[1], &points[..q_degree - 1], &values, q_degree);
+        let mut q = vec![sums[0], q1 - sums.iter().sum::<Fr>()];
+        q.extend_from_slice(&sums[1..q_degree]);
 
         // h = prefix·((1 − r) + (2r − 1)X)·Q + ρ·g.
         let (l0, l1) = (prefix * (one - ri), prefix * (ri.double() - one));

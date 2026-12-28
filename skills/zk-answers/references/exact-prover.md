@@ -1,5 +1,9 @@
 # Exact holder prover
 
+The backend switch, setup checks and `HolderCache` below apply to Groth16.
+[Post-quantum requests](../SKILL.md#post-quantum-exact-answers) use WHIR with either
+feature selection. Both parties compile the public shape and compare key digests.
+
 The experimental holder is externally unaudited. Both implementations are variable-time. Build from the repository root.
 
 The default `fast-prover` feature on `sparq-zk-answers` enables the same feature on `sparq-zk-exact`. Run the age fixture with the portable holder first and then with stock arkworks.

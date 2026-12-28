@@ -172,6 +172,30 @@ impl Builder {
         v
     }
 
+    /// One row that uses every column that may be used, so that none of them is idle.
+    fn tie(&mut self) {
+        let mut all: Row = vec![];
+        for j in 1..self.z.len() {
+            if !self.reserved[j] {
+                all.push((self.coeff(), j));
+            }
+        }
+        let sum = dot(&all, &self.z);
+        self.row(all, vec![(Fr::one(), 0)], vec![(sum, 0)]);
+    }
+
+    /// `d·m = b, d·(1 − b) = 0`: `b = [d ≠ 0]`. Returns `(m, b)`.
+    fn zero_test(&mut self, d: Row) -> (usize, usize) {
+        let v = dot(&d, &self.z);
+        let one = Fr::one();
+        let m = self.alloc(v.inverse().unwrap_or(Fr::one()));
+        let b = self.alloc(if v.is_zero() { v } else { one });
+        self.reserve(m);
+        self.row(d.clone(), vec![(one, m)], vec![(one, b)]);
+        self.row(d, vec![(one, 0), (-one, b)], vec![]);
+        (m, b)
+    }
+
     fn circuit(&self, rewrite: Rewrite) -> Circuit {
         Circuit::from_rows_with(
             &self.a,
@@ -190,6 +214,7 @@ impl Builder {
 }
 
 const ALL: Rewrite = Rewrite::Fixed {
+    prune: false,
     triples: true,
     linear: true,
     digits: true,
@@ -367,6 +392,7 @@ fn digits_are_equivalent() {
         }
         assert!(builder.check());
         let circuit = builder.circuit(Rewrite::Fixed {
+            prune: false,
             triples: true,
             linear: false,
             digits: true,
@@ -471,6 +497,7 @@ fn rewritten_proofs_reject_tampering_and_keep_their_length() {
     // A proof for the same rows under another rewrite does not verify.
     let plain = Key::new(
         Arc::new(builder.circuit(Rewrite::Fixed {
+            prune: false,
             triples: false,
             linear: false,
             digits: false,
@@ -489,6 +516,7 @@ fn auto_rewrite_only_when_the_domain_shrinks() {
     for _ in 0..20 {
         builder.triple();
     }
+    builder.tie();
     let circuit = builder.circuit(Rewrite::Auto);
     assert_eq!(circuit.rewritten().fifth_powers, 0);
     assert_eq!(circuit.rewritten().variables, builder.z.len());
@@ -497,6 +525,7 @@ fn auto_rewrite_only_when_the_domain_shrinks() {
     while builder.z.len() < (1 << 14) + 2000 {
         builder.triple();
     }
+    builder.tie();
     let circuit = builder.circuit(Rewrite::Auto);
     assert!(circuit.rewritten().fifth_powers > 0);
     assert!(circuit.rewritten().variables < 1 << 14);
@@ -516,6 +545,7 @@ fn auto_rewrite_only_when_the_domain_shrinks() {
     while builder.z.len() < (1 << 14) + 2000 {
         builder.linear();
     }
+    builder.tie();
     let circuit = builder.circuit(Rewrite::Auto);
     assert!(circuit.rewritten().linear > 0);
     assert_eq!(circuit.rewritten().fifth_powers, 0);
@@ -534,4 +564,160 @@ fn auto_rewrite_only_when_the_domain_shrinks() {
     // Zero rows of every kind are fine.
     let empty = Circuit::from_rows(&[], &[], &[], 2, 1).unwrap();
     assert!(empty.is_satisfied(&[Fr::one(), Fr::zero()]));
+}
+
+const PRUNE: Rewrite = Rewrite::Fixed {
+    prune: true,
+    triples: false,
+    linear: false,
+    digits: false,
+};
+
+#[test]
+fn pruned_rows_are_equivalent() {
+    let one = Fr::one();
+    for seed in 0..6 {
+        let mut builder = Builder::new(200 + seed, 2);
+        let mut rng = StdRng::seed_from_u64(300 + seed);
+        let zero = builder.alloc(Fr::zero());
+        let mut merged = 0;
+        for _ in 0..8 {
+            builder.product();
+            // The same product under two names, and a zero test of the same or of a
+            // proportional value (zero and non-zero) under two names.
+            let (ra, rb) = (builder.combo(), builder.combo());
+            let v = dot(&ra, &builder.z) * dot(&rb, &builder.z);
+            for _ in 0..2 {
+                let out = builder.alloc(v);
+                builder.row(ra.clone(), rb.clone(), vec![(one, out)]);
+            }
+            let d = if rng.gen_bool(0.5) {
+                vec![(one, zero)]
+            } else {
+                builder.combo()
+            };
+            let k = builder.coeff();
+            builder.zero_test(d.clone());
+            builder.zero_test(d.iter().map(|&(x, j)| (k * x, j)).collect());
+            merged += 3;
+        }
+        builder.tie();
+        // Idle: a product, a boolean and a zero test nobody reads.
+        let product = builder.product();
+        builder.reserve(product);
+        let bit = builder.boolean();
+        let d = builder.combo();
+        let (_, b) = builder.zero_test(d);
+        builder.reserve(b);
+        assert!(builder.check() && bit > 0);
+        let circuit = builder.circuit(PRUNE);
+        assert!(circuit.rewritten().variables + merged + 4 <= builder.z.len());
+        assert_equivalent(&builder, &circuit, &mut rng);
+        prove_and_verify(&builder, circuit);
+        assert_equivalent(
+            &builder,
+            &builder.circuit(Rewrite::Fixed {
+                prune: true,
+                triples: true,
+                linear: true,
+                digits: true,
+            }),
+            &mut rng,
+        );
+    }
+}
+
+#[test]
+fn pruning_near_misses_are_left_alone() {
+    let one = Fr::one();
+    let mut rng = StdRng::seed_from_u64(8);
+    for case in 0..6 {
+        let mut builder = Builder::new(220 + case, 2);
+        let (x, y) = (vec![(one, 3)], vec![(one, 4)]);
+        let v = builder.z[3] * builder.z[4];
+        match case {
+            // Equal products that name a public column, or the same value twice
+            // with other coefficients: nothing may be forgotten.
+            0 => {
+                builder.z[1] = v;
+                builder.z[2] = v;
+                builder.row(x.clone(), y.clone(), vec![(one, 1)]);
+                builder.row(x, y, vec![(one, 2)]);
+            }
+            1 => {
+                let p = builder.alloc(v);
+                let q = builder.alloc(v + v);
+                builder.row(x.clone(), y.clone(), vec![(one, p)]);
+                builder.row(x, y, vec![(Fr::from(2u64).inverse().unwrap(), q)]);
+            }
+            // The inverse is used again: it is not determined when `d = 0`.
+            2 => {
+                builder.z[3] = Fr::zero();
+                let (m, _) = builder.zero_test(x.clone());
+                let (n, _) = builder.zero_test(x);
+                let sum = builder.z[m] + builder.z[n];
+                builder.row(vec![(one, m), (one, n)], vec![(one, 0)], vec![(sum, 0)]);
+            }
+            // Tests of values that are not proportional.
+            3 => {
+                builder.zero_test(vec![(one, 3), (one, 4)]);
+                builder.zero_test(vec![(one, 3), (-one, 4)]);
+            }
+            // Only the first half of a zero test.
+            4 => {
+                let (m, b) = (builder.alloc(v), builder.alloc(v * builder.z[3]));
+                builder.row(x, vec![(one, m)], vec![(one, b)]);
+            }
+            // An output that also occurs on the left of its own row.
+            _ => {
+                let out = builder.alloc(Fr::zero());
+                builder.row(
+                    vec![(one, out)],
+                    vec![(one, out), (one, 3)],
+                    vec![(one, out)],
+                );
+            }
+        }
+        if case != 5 {
+            builder.tie();
+        }
+        assert!(builder.check(), "case {case}");
+        let circuit = builder.circuit(PRUNE);
+        let used = builder.z.len()
+            - (1..builder.z.len())
+                .filter(|&j| {
+                    j > builder.num_public
+                        && [&builder.a, &builder.b, &builder.c]
+                            .iter()
+                            .all(|m| m.iter().flatten().all(|&(_, c)| c != j))
+                })
+                .count();
+        assert_eq!(circuit.rewritten().variables, used, "case {case}");
+        assert_equivalent(&builder, &circuit, &mut rng);
+    }
+}
+
+#[test]
+fn prover_refuses_wrong_pruned_values() {
+    let one = Fr::one();
+    let mut builder = Builder::new(230, 1);
+    let v = builder.z[2] * builder.z[3];
+    let mut cases = vec![];
+    for _ in 0..2 {
+        let out = builder.alloc(v);
+        builder.row(vec![(one, 2)], vec![(one, 3)], vec![(one, out)]);
+        let (_, b) = builder.zero_test(vec![(one, 2), (one, 4)]);
+        cases.extend([out, b]);
+    }
+    builder.tie();
+    let idle = builder.product();
+    let bit = builder.boolean();
+    cases.extend([idle, bit]);
+    let key = Key::new(Arc::new(builder.circuit(PRUNE)), Params::default()).unwrap();
+    key.prove(&builder.z, b"").unwrap();
+    for col in cases {
+        let mut bad = builder.z.clone();
+        bad[col] += Fr::from(2u64);
+        assert_eq!(key.prove(&bad, b""), Err(Error::Unsatisfied), "{col}");
+    }
 }

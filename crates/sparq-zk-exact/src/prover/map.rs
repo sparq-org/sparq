@@ -104,8 +104,8 @@ impl Rows {
         if !valid {
             return Err(Error::Proof);
         }
-        // LibsnarkReduction appends the constant and public input to A.
-        a[m..m + 2].copy_from_slice(&z[..2]);
+        // LibsnarkReduction appends the constant and public inputs to A.
+        a[m..m + t.inputs].copy_from_slice(&z[..t.inputs]);
         Ok(rows)
     }
 }
@@ -120,6 +120,7 @@ mod tests {
         let one = vec![(Fr::ONE, 0)];
         let sum = vec![(Fr::from(2), 1), (-Fr::ONE, 2), (Fr::ONE, 0)];
         let mut t = Template {
+            inputs: 2,
             variables: 4,
             domain: GeneralEvaluationDomain::new(5).unwrap(),
             matrices: vec![

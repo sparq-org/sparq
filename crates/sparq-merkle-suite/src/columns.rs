@@ -174,7 +174,14 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
     }
     let mut issuer = None;
     let mut subject = false;
-    let mut dates = [0; WIDE_CAPACITY];
+    // A registry column writes a row without a date as a code after every
+    // date, so no cutoff admits it. The other suites write zero.
+    let undated = if suite == registry::SUITE {
+        registry::UNDATED
+    } else {
+        0
+    };
+    let mut dates = [undated; WIDE_CAPACITY];
     let mut residual = Sha256::new_with_prefix(b"EXACTRS1");
     let mut dictionary = std::collections::BTreeSet::new();
     for (i, q) in rows.iter().enumerate() {
@@ -230,7 +237,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
     let mut births = rows
         .iter()
         .zip(dates)
-        .filter_map(|(q, d)| (d != 0 && Term::from(q.subject.clone()) == *driver).then_some(d));
+        .filter_map(|(q, d)| (d != undated && Term::from(q.subject.clone()) == *driver).then_some(d));
     let first = births.next().unwrap_or_default();
     let subject_date = if subjects.next().is_none() && births.next().is_none() {
         first
@@ -252,7 +259,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         frame(&mut h, term.as_bytes())
     }
     let mut opening = Opening {
-        table: table::Table::new(&rows, schema, holder)?,
+        table: table::Table::new(&rows, schema, holder, suite == registry::SUITE)?,
         graph_digest: limbs(&Sha256::digest(document).into()),
         times: [None; 4],
         holder: None,
@@ -280,12 +287,12 @@ impl Opening {
         hash(&column)
     }
     pub fn message(&self, method: &str, key: sig::PublicKey, salt: &[u8; 32]) -> Result<Fr, Error> {
-        self.digest(method, [key.0.x, key.0.y], salt, MESSAGE)
+        self.digest(method, &[key.0.x, key.0.y], salt, MESSAGE)
     }
     fn digest(
         &self,
         method: &str,
-        key: [Fr; 2],
+        key: &[Fr],
         salt: &[u8; 32],
         domain: u64,
     ) -> Result<Fr, Error> {
@@ -302,8 +309,9 @@ impl Opening {
             type_lo,
             a,
             b,
-            key[0],
-            key[1],
+        ];
+        message.extend(key);
+        message.extend([
             s,
             t,
             d,
@@ -320,7 +328,7 @@ impl Opening {
             y,
             entries_digest(&self.entries),
             Fr::from(self.subject_date),
-        ];
+        ]);
         message.extend(self.table.signed_roots(self.schema));
         Ok(hash(&message))
     }

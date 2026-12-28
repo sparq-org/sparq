@@ -313,7 +313,7 @@ pub(super) fn check(
     program: &Program,
     report: &mut ResourceReport,
     folded: bool,
-) -> Result<(usize, Option<usize>)> {
+) -> Result<(Vec<bool>, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
     } else if program.ordered {
@@ -351,8 +351,8 @@ pub(super) fn check(
         program
             .output
             .iter()
-            .filter(|v| vars.get(v).is_some_and(|d| d.blank))
-            .count(),
+            .map(|v| vars.get(v).is_some_and(|d| d.blank))
+            .collect(),
         tie,
     ))
 }

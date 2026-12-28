@@ -60,7 +60,7 @@ fn escaped_ask_binds_the_original_source_and_matches_the_wallet() {
 #[test]
 fn extrema_cannot_change_having_by_switching_layout() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
-    let mut accepted = request("VERSION '1.1' SELECT ('a_b' AS ?y) {}");
+    let mut accepted = request("VERSION '1.2' SELECT ('a_b' AS ?y) {}");
     let setup = Setup::generate_for(&accepted).unwrap();
     let owner = setup.verifier().unwrap();
     accepted.verification_key = owner.digest();
@@ -80,7 +80,7 @@ fn extrema_cannot_change_having_by_switching_layout() {
         .unwrap();
     owner.verify(&accepted, &evidence).unwrap();
     let mut other = accepted.clone();
-    other.query = other.query.replace("VERSION '1.1'", "VERSION '1.2'");
+    other.query = other.query.replace("VERSION '1.2'", "VERSION '1.1'");
     before_preparation(&other, "UnsupportedQuery");
     assert_eq!(
         owner.verify(&other, &evidence),
@@ -387,39 +387,40 @@ fn registered_matrix_pins_survive_closed_folding() {
         conflicting.min_credentials = minimum;
         before_preparation(&conflicting, "UnsupportedQuery");
     }
-    // Keep the pre-expansion v11 pins before factor ordering. Pin the v12
-    // local templates separately against ordered, arkworks-finalized rows.
+    // Pin the v13 rows before factor ordering, then the local templates
+    // separately against ordered, arkworks-finalized rows.
     // The artifact source is the original unprefixed query in each case.
+    let (mut got, mut want) = (vec![], vec![]);
     for (query, raw, ordered) in [
         (
             r#"SELECT (REPLACE('a b',' ','_') AS ?v) {}"#,
-            "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
-            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT (REPLACE('a-b','-','_') AS ?v) {}"#,
-            "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
-            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT (REPLACE('a_b','_','_') AS ?v) {}"#,
-            "2fb3ef6d8c3038e635c7995deeca3df725ddc367a6a2db641b2f42086490f76d",
-            "808ce999130ce14b3294053333cf37e2ec705a7f096f5a8bd8d857ea6299592b",
+            "ded58be815fe7b37bc391fffaf2d9c04417804a40de50c20d70b89c3bba2bb70",
+            "886d04ce1b4e979552381a97f92fe1da1422992d44bb1e5dbf8e4b8e17ac9d6e",
         ),
         (
             r#"SELECT ?x { VALUES ?x { 'a' 'b' } } ORDER BY ?x"#,
-            "425aec094243e0bc741e063f8a8dcbf3e98545d10fab4e2e4649e2570e9b2cb8",
-            "9bb691accc540bbfc6a9233e19d9ff681010ff4b59243c7b64e477143c03a0a6",
+            "bfd66d24d637e296b0228174ac822bca59f84dc1052f94d733e8185f1166a2a9",
+            "045bba3f3db94c970515f0ee5569abef5fd0027ab086846202b468f475efd7c5",
         ),
         (
             "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
-            "e5d1570e85028e480fa12a11643aa32492ec8afd86d483e348e52d7d5c9f230e",
-            "cca8359ee0e35f6ff94e51064a8da51e17db804f978cfda910a90c9760ed0c53",
+            "7ecc39d16e2c49c5df0a1353c5ca145adbe959470ca4a36b0741685c7d409d82",
+            "ff64a8e7c2598c494ef5a5b05b0ecd52e69a548ded698e1c633fc46b1b136e11",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
-            "ab2e4b6f78fbd6c41bfdf72ca94f1cda640ea3bbb0b72a6d7ae64ffd85ee5a2b",
-            "bb4ce01078e5555f011d3094d811547f12be84bfa0a0d2a1aa2f5dc798f21c03",
+            "dd72415c4b76fbc063e776ceea79378827e94ef866c56476f659f07253984342",
+            "91d36ed36cee10298ee8bff6fc81f64a4667c92ee1cbe4f83bd45f0aa5833ecd",
         ),
     ] {
         let mut r = request(query);
@@ -430,9 +431,14 @@ fn registered_matrix_pins_survive_closed_folding() {
         assert_eq!(report.ordinary_failure.is_some(), folded);
         let shape = r.shape().unwrap();
         let hex = |digest: Digest| digest.map(|b| format!("{b:02x}")).concat();
-        assert_eq!(hex(crate::artifacts::raw_matrix_digest(shape.clone())), raw, "{query}");
-        assert_eq!(hex(local(shape).digest()), ordered, "{query}");
+        // Compare every pin at once so one run reports all of them.
+        got.push([
+            hex(crate::artifacts::raw_matrix_digest(shape.clone())),
+            hex(local(shape).digest()),
+        ]);
+        want.push([raw.to_owned(), ordered.to_owned()]);
     }
+    assert_eq!(got, want);
 }
 
 #[test]

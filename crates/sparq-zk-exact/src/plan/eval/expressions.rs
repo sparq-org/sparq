@@ -14,6 +14,7 @@ fn fixed(t: Term) -> Cell {
         id: Wire::Constant(id),
         kind: Wire::Constant(kind),
         value: Wire::Constant(value),
+        sure: true,
     }
 }
 fn boolean(t: Truth) -> Result<Cell> {
@@ -148,11 +149,11 @@ fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &result, &Cell::empty())
 }
 
-fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
+fn temporal(f: &Function, x: &Cell, id: &Wire, live: &Bit) -> Result<Cell> {
     use Function::*;
     let zoned = x.is(DATETIME)?;
     let ok = live & (&zoned | x.is(LOCAL_TIME)?);
-    let code = ok.select(&(&x.id - Fr::from(TIME_BASE)), &constant(0))?;
+    let code = ok.select(&(id - Fr::from(TIME_BASE)), &constant(0))?;
     let bits = code.bounded_bits(64)?;
     let field = |a, b| Bit::le_bits_to_fp(&bits[a..b]);
     let result = match f {
@@ -166,6 +167,7 @@ fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
                     id: &value + Fr::from(DURATION_BASE),
                     kind: constant(DURATION),
                     value,
+                    sure: true,
                 };
                 Cell::choose(&zoned, &d, &Cell::empty())?
             } else {
@@ -231,6 +233,9 @@ impl Database {
         Ok((cell, error))
     }
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
+        Ok(self.settle(self.value(e, row, graph)?))
+    }
+    fn value(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         let get = |x| self.expr(x, row, graph);
         match e {
             Expr::Term(a) => Ok(self.atom(a, row)),
@@ -238,7 +243,7 @@ impl Database {
                 let x = get(a)?;
                 Cell::choose(&x.numeric()?, &x, &Cell::empty())
             }
-            Expr::Truth(t) => boolean(self.test(t, row, graph)?),
+            Expr::Truth(t) => Ok(self.literal(boolean(self.test(t, row, graph)?)?)),
             Expr::If(..) => Ok(self.aggregate_operand(e, row, graph)?.0),
             Expr::Coalesce(args) => {
                 let mut x = Cell::empty();
@@ -250,47 +255,67 @@ impl Database {
                 }
                 Ok(x)
             }
-            Expr::Math(op, a, b, fixed) => math(
+            Expr::Math(op, a, b, fixed) => Ok(self.literal(math(
                 fixed.get().copied().unwrap_or(false),
                 *op,
                 get(a)?,
                 get(b)?,
                 &row.live,
-            ),
-            Expr::Call(f, args) => {
-                use Function::*;
-                let cells = args.iter().map(get).collect::<Result<Vec<_>>>()?;
-                let x = &cells[0];
-                let b = match f {
-                    Custom(dt) => {
-                        (x.is(STRING)? | x.is(LONG)?)
-                            .conditional_enforce_equal(&Bit::FALSE, &row.live)?;
-                        let number = x.numeric()?;
-                        let ok = &number | x.is(BOOL)?;
-                        if dt.as_str().ends_with("#boolean") {
-                            return boolean(Truth(ok, x.value.is_neq(&constant(0))?));
-                        }
-                        let (m, neg) =
-                            magnitude(&(&number & &row.live).select(&x.value, &constant(0))?)?;
-                        let (q, _) = divmod(&m, &Wire::Constant(Fr::from(SCALE)))?;
-                        let signed = neg.select(&(constant(0) - &q), &q)?;
-                        let v = x.is(BOOL)?.select(&x.value, &signed)?;
-                        let fits = integral::Integral::new(v.clone())?.fits()?;
-                        return Cell::choose(&(ok & fits), &integer(v)?, &Cell::empty());
-                    }
-                    IsIri => x.is(IRI)?,
-                    IsBlank => x.is(BLANK)?,
-                    IsLiteral => !x.is(IRI)? & !x.is(BLANK)?,
-                    IsNumeric => x.numeric()?,
-                    Abs | Ceil | Round | Floor => return unary(f, x, &row.live),
-                    Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
-                        return temporal(f, x, &row.live)
-                    }
-                    _ => return text::call(f, &cells, &row.live),
-                };
-                boolean(Truth(x.bound()?, b))
+            )?)),
+            // The only function here that gives an IRI. It adds the scope.
+            Expr::Call(Function::Datatype, args) => {
+                let x = get(&args[0])?;
+                text::call(
+                    &Function::Datatype,
+                    &[x],
+                    None,
+                    &row.live,
+                    &self.iri_scope(),
+                )
             }
+            Expr::Call(f, args) => Ok(self.literal(self.call(f, args, row, graph)?)),
         }
+    }
+    // The plain encoding of the literal that a function returns, if any.
+    fn call(&self, f: &Function, args: &[Expr], row: &Row, graph: Option<usize>) -> Result<Cell> {
+        let get = |x| self.expr(x, row, graph);
+        use Function::*;
+        let cells = args.iter().map(get).collect::<Result<Vec<_>>>()?;
+        let x = &cells[0];
+        let b = match f {
+            Custom(dt) => {
+                (x.is(STRING)? | x.is(LONG)?).conditional_enforce_equal(&Bit::FALSE, &row.live)?;
+                let number = x.numeric()?;
+                let ok = &number | x.is(BOOL)?;
+                if dt.as_str().ends_with("#boolean") {
+                    return boolean(Truth(ok, x.value.is_neq(&constant(0))?));
+                }
+                let (m, neg) = magnitude(&(&number & &row.live).select(&x.value, &constant(0))?)?;
+                let (q, _) = divmod(&m, &Wire::Constant(Fr::from(SCALE)))?;
+                let signed = neg.select(&(constant(0) - &q), &q)?;
+                let v = x.is(BOOL)?.select(&x.value, &signed)?;
+                let fits = integral::Integral::new(v.clone())?.fits()?;
+                return Cell::choose(&(ok & fits), &integer(v)?, &Cell::empty());
+            }
+            IsIri => x.is(IRI)?,
+            IsBlank => x.is(BLANK)?,
+            IsLiteral => !x.is(IRI)? & !x.is(BLANK)?,
+            IsNumeric => x.numeric()?,
+            Abs | Ceil | Round | Floor => return unary(f, x, &row.live),
+            Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
+                return temporal(f, x, &self.bare(x), &row.live)
+            }
+            Contains | StrStarts | StrEnds | StrBefore | StrAfter => {
+                let needle = match &args[1] {
+                    _ if !self.registry => None,
+                    Expr::Term(Atom::Param(i)) => Some(text::needle(&self.needles, *i, &cells[1])?),
+                    _ => Some(text::Needle::new(&cells[1], &row.live)?),
+                };
+                return text::call(f, &cells, needle, &row.live, &self.iri_scope());
+            }
+            _ => return text::call(f, &cells, None, &row.live, &self.iri_scope()),
+        };
+        boolean(Truth(x.bound()?, b))
     }
 }
 

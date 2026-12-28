@@ -193,7 +193,7 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
                 IssuerKey::Registry { key, root } => {
                     root.method == k.method
                         && root.schema == k.schema
-                        && (1..=1 << columns::registry::DEPTH).contains(&root.size)
+                        && (1..=columns::registry::CAPACITY as u32).contains(&root.size)
                         // Exact as a JSON number in the request.
                         && root.epoch < 1 << 53
                         && key.valid()
@@ -806,12 +806,33 @@ impl Request {
         self.compile_plan(&mut ResourceReport::default())
             .map(|(_, shape)| shape)
     }
+    /// [`Self::admit`] under the key that `derive` finds for the request's
+    /// own shape. One compiled plan serves the key and the admission.
+    pub(crate) fn admit_derived(
+        &self,
+        derive: impl FnOnce(&Shape) -> Result<Digest>,
+    ) -> Result<Plan> {
+        check_issuer_width(&self.issuers)?;
+        let mut report = ResourceReport::default();
+        let (plan, shape) = self.compile_plan(&mut report)?;
+        self.check_fields(derive(&shape)?)?;
+        self.check_size(plan, shape, None, &mut report)
+    }
     fn analyse(
         &self,
         expected: Option<(&Shape, usize)>,
         report: &mut ResourceReport,
     ) -> Result<Plan> {
         let (plan, shape) = self.compile_plan(report)?;
+        self.check_size(plan, shape, expected, report)
+    }
+    fn check_size(
+        &self,
+        plan: Plan,
+        shape: Shape,
+        expected: Option<(&Shape, usize)>,
+        report: &mut ResourceReport,
+    ) -> Result<Plan> {
         // The registered dimensions are fixed by the validated artifact.
         // Source spelling can change independently of structural equality.
         if shape.pq {

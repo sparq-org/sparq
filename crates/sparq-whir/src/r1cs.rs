@@ -15,7 +15,8 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    reduce::{digit_poly, pow5, FastMap, Passes, System, Terms, MA},
+    field::Wide,
+    reduce::{digit_poly, pow5, FastMap, Passes, System, Terms, MA, MB, MD},
     sumcheck::log2_ceil,
     Error, Fr, MIN_WHIR_NUM_VARIABLES,
 };
@@ -51,10 +52,17 @@ impl SparseMatrix {
     #[inline]
     fn dot(&self, coeffs: &Coeffs, row: usize, x: &[Fr]) -> Fr {
         let (rc, rv) = self.row(row);
-        rc.iter().zip(rv).fold(Fr::zero(), |mut acc, (&col, &val)| {
-            coeffs.add_term(&mut acc, val, x[col as usize]);
-            acc
-        })
+        if let ([col], [val]) = (rc, rv) {
+            return coeffs.term(*val, x[*col as usize]);
+        }
+        if rc.is_empty() {
+            return Fr::zero();
+        }
+        let mut acc = Wide::default();
+        for (&col, &val) in rc.iter().zip(rv) {
+            coeffs.add_term(&mut acc, val, &x[col as usize]);
+        }
+        acc.finish()
     }
 
     /// Append a canonical (sorted, duplicate-free) row.
@@ -75,21 +83,20 @@ impl SparseMatrix {
         (&self.cols[range.clone()], &self.vals[range])
     }
 
-    /// `M · x` (parallel over rows); `x.len()` must be at least `num_cols`.
-    pub(crate) fn mul_vec(&self, coeffs: &Coeffs, x: &[Fr]) -> Vec<Fr> {
-        assert!(x.len() >= self.num_cols);
-        (0..self.num_rows)
-            .into_par_iter()
+    /// Entries `rows` of `M · x` (parallel over rows), with room for `capacity` entries.
+    fn mul_rows(
+        &self,
+        coeffs: &Coeffs,
+        rows: std::ops::Range<usize>,
+        x: &[Fr],
+        capacity: usize,
+    ) -> Vec<Fr> {
+        let mut out = Vec::with_capacity(capacity.max(rows.len()));
+        rows.into_par_iter()
             .with_min_len(256)
-            .map(|row| {
-                let (rc, rv) = self.row(row);
-                let mut acc = Fr::zero();
-                for (&col, &val) in rc.iter().zip(rv) {
-                    coeffs.add_term(&mut acc, val, x[col as usize]);
-                }
-                acc
-            })
-            .collect()
+            .map(|row| self.dot(coeffs, row, x))
+            .collect_into_vec(&mut out);
+        out
     }
 
     fn hash_into(&self, hasher: &mut Sha256) {
@@ -115,32 +122,42 @@ pub(crate) struct Coeffs {
 }
 
 impl Coeffs {
+    /// `table[val] · x`.
+    #[inline(always)]
+    fn term(&self, val: u32, x: Fr) -> Fr {
+        if val == self.one {
+            x
+        } else if val == self.minus_one {
+            -x
+        } else {
+            self.table[val as usize] * x
+        }
+    }
+
     /// `acc += table[val] · x`, skipping the multiply for `±1`.
     #[inline(always)]
-    fn add_term(&self, acc: &mut Fr, val: u32, x: Fr) {
+    fn add_term(&self, acc: &mut Wide, val: u32, x: &Fr) {
         if val == self.one {
-            *acc += x;
+            acc.add(x);
         } else if val == self.minus_one {
-            *acc -= x;
+            acc.sub(x);
         } else {
-            *acc += self.table[val as usize] * x;
+            acc.add_product(&self.table[val as usize], x);
         }
     }
 }
 
 /// The transposes of the claimed matrices (`A`, `B`, `C`, then `D` and `E` when
-/// used) in one CSR: row `j` lists every entry of column `j`; the matrix index sits
-/// in the top bits of each value index.
+/// used) in one CSR: row `j` lists every entry of column `j`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MergedTranspose {
     row_ptr: Vec<u32>,
     rows: Vec<u32>,
+    /// Indices into `weights`.
     vals: Vec<u32>,
-    num_matrices: usize,
+    /// The distinct `(matrix, coefficient index)` pairs.
+    weights: Vec<(u8, u32)>,
 }
-
-const MATRIX_SHIFT: u32 = 29;
-const VALUE_MASK: u32 = (1 << MATRIX_SHIFT) - 1;
 
 impl MergedTranspose {
     pub(crate) fn new(circuit: &Circuit) -> Self {
@@ -160,13 +177,20 @@ impl MergedTranspose {
         let mut next = counts;
         let mut rows = vec![0u32; nnz];
         let mut vals = vec![0u32; nnz];
+        let mut weights = Vec::new();
         for (k, m) in ms.iter().enumerate() {
+            let mut index = vec![u32::MAX; circuit.coeffs.table.len()];
             for row in 0..m.num_rows {
                 let (rc, rv) = m.row(row);
                 for (&col, &val) in rc.iter().zip(rv) {
                     let slot = &mut next[col as usize];
                     rows[*slot as usize] = row as u32;
-                    vals[*slot as usize] = val | ((k as u32) << MATRIX_SHIFT);
+                    let weight = &mut index[val as usize];
+                    if *weight == u32::MAX {
+                        *weight = weights.len() as u32;
+                        weights.push((k as u8, val));
+                    }
+                    vals[*slot as usize] = *weight;
                     *slot += 1;
                 }
             }
@@ -175,27 +199,74 @@ impl MergedTranspose {
             row_ptr,
             rows,
             vals,
-            num_matrices: ms.len(),
+            weights,
         }
     }
 
     /// `eqᵀ Σ_k βᵏ M_k`: one entry per internal column.
     pub(crate) fn batched_row(&self, coeffs: &Coeffs, eq: &[Fr], beta: Fr) -> Vec<Fr> {
-        let num_cols = self.row_ptr.len() - 1;
-        let n = self.num_matrices;
-        (0..num_cols)
+        let mut powers = [Fr::one(); 5];
+        for k in 1..powers.len() {
+            powers[k] = powers[k - 1] * beta;
+        }
+        // `βᵏ·v` for the few distinct pairs, so that each entry costs one product and
+        // each column one reduction.
+        let weights: Vec<Fr> = self
+            .weights
+            .iter()
+            .map(|&(k, val)| powers[k as usize] * coeffs.table[val as usize])
+            .collect();
+        (0..self.row_ptr.len() - 1)
             .into_par_iter()
             .with_min_len(256)
             .map(|j| {
                 let range = self.row_ptr[j] as usize..self.row_ptr[j + 1] as usize;
-                let mut acc = [Fr::zero(); 5];
-                for (&row, &tagged) in self.rows[range.clone()].iter().zip(&self.vals[range]) {
-                    let k = (tagged >> MATRIX_SHIFT) as usize;
-                    coeffs.add_term(&mut acc[k], tagged & VALUE_MASK, eq[row as usize]);
+                let mut acc = Wide::default();
+                for (&row, &val) in self.rows[range.clone()].iter().zip(&self.vals[range]) {
+                    acc.add_product(&weights[val as usize], &eq[row as usize]);
                 }
-                acc[..n].iter().rev().fold(Fr::zero(), |s, &a| s * beta + a)
+                acc.finish()
             })
             .collect()
+    }
+}
+
+/// The claimed matrices applied to an assignment, in the order `A, B, C, [D], [E]`.
+pub(crate) struct Tables<'a> {
+    pub(crate) a: &'a [Fr],
+    pub(crate) b: &'a [Fr],
+    pub(crate) c: &'a [Fr],
+    pub(crate) d: Option<&'a [Fr]>,
+    pub(crate) e: Option<&'a [Fr]>,
+}
+
+impl<'a> Tables<'a> {
+    pub(crate) fn new(gates: Gates, tables: &'a [Vec<Fr>]) -> Self {
+        let mut rest = tables[3..].iter().map(Vec::as_slice);
+        let d = if gates.d { rest.next() } else { None };
+        let e = if gates.e { rest.next() } else { None };
+        Self {
+            a: &tables[0],
+            b: &tables[1],
+            c: &tables[2],
+            d,
+            e,
+        }
+    }
+
+    /// `P = a·b − c + d⁵ + q(e)` at entry `j`.
+    #[inline(always)]
+    pub(crate) fn row(&self, j: usize) -> Fr {
+        let mut p = self.a[j] * self.b[j] - self.c[j];
+        if let Some(d) = self.d {
+            if !d[j].is_zero() {
+                p += pow5(d[j]);
+            }
+        }
+        if let Some(e) = self.e {
+            p += digit_poly(e[j]);
+        }
+        p
     }
 }
 
@@ -268,6 +339,7 @@ pub enum Rewrite {
     Auto,
     /// Run exactly the given passes, wherever they apply.
     Fixed {
+        prune: bool,
         triples: bool,
         linear: bool,
         digits: bool,
@@ -317,10 +389,44 @@ pub struct Circuit {
     digits: Vec<(u32, u32)>,
     /// Removed caller rows `(A, B, C)`, checked on the caller's assignment.
     side: [SparseMatrix; 3],
+    /// Per removed row, the row of `D` that is the same linear combination as its `A`
+    /// and `B` side (`u32::MAX` if there is none), so each is evaluated once.
+    side_in_d: [Vec<u32>; 2],
     counts: [usize; 3],
     /// SHA-256 of the rewritten system, the removed caller rows and the column map,
     /// which together determine the caller's rows up to equivalence.
     pub(crate) hash: [u8; 32],
+}
+
+/// For each row of `side` (over caller columns), an equal row of `d` (over rewritten
+/// columns) under the column map `map`, or `u32::MAX`. A missed match only costs time.
+fn find_rows(side: &SparseMatrix, map: &[u32], d: &SparseMatrix) -> Vec<u32> {
+    // Enough of a row to make collisions rare; candidates are compared in full.
+    let key = |cols: &[u32], vals: &[u32], map: &dyn Fn(u32) -> u32| {
+        let last = cols.len().checked_sub(1)?;
+        let mid = last / 2;
+        Some((cols.len(), [0, mid, last].map(|i| (map(cols[i]), vals[i]))))
+    };
+    let mut index = FastMap::default();
+    for row in 0..d.num_rows {
+        let (cols, vals) = d.row(row);
+        if let Some(k) = key(cols, vals, &|c| c) {
+            index.entry(k).or_insert(row as u32);
+        }
+    }
+    (0..side.num_rows)
+        .map(|row| {
+            let (cols, vals) = side.row(row);
+            key(cols, vals, &|c| map[c as usize])
+                .and_then(|k| index.get(&k).copied())
+                .filter(|&i| {
+                    let (dc, dv) = d.row(i as usize);
+                    // Removed columns map to `u32::MAX`, which no row contains.
+                    dv == vals && dc.iter().zip(cols).all(|(&d, &c)| d == map[c as usize])
+                })
+                .unwrap_or(u32::MAX)
+        })
+        .collect()
 }
 
 type FieldMap = FastMap<Fr, u32>;
@@ -414,6 +520,7 @@ impl Circuit {
         }
         let canonical = || -> Result<Vec<[Terms; 3]>, Error> {
             (0..a.len())
+                .into_par_iter()
                 .map(|i| {
                     Ok([
                         canonicalize(&a[i], num_variables)?,
@@ -425,12 +532,14 @@ impl Circuit {
         };
         let system = match rewrite {
             Rewrite::Fixed {
+                prune,
                 triples,
                 linear,
                 digits,
             } => {
                 let mut s = System::new(canonical()?, num_variables, num_public);
                 s.run(Passes {
+                    prune,
                     triples,
                     linear,
                     digits,
@@ -528,8 +637,10 @@ impl Circuit {
                 m.push_row(row.iter().copied())?;
             }
         }
+        let side_in_d = [&side[MA], &side[MB]].map(|m| find_rows(m, &map, &mats[MD]));
         let minus_one = interner.index.get(&-Fr::one()).copied().unwrap_or(u32::MAX);
-        if interner.table.len() > VALUE_MASK as usize {
+        // Part of which circuits are accepted, so it is the same for every version.
+        if interner.table.len() > (1 << 29) - 1 {
             return Err(Error::TooLarge);
         }
         let mut circuit = Self {
@@ -548,6 +659,7 @@ impl Circuit {
             kept,
             digits: system.digits,
             side,
+            side_in_d,
             counts: [system.num_triples, system.num_linear, 0],
             hash: [0; 32],
         };
@@ -626,24 +738,55 @@ impl Circuit {
         z.len() == self.num_variables && z[0] == Fr::one() && self.reduced_assignment(z).is_some()
     }
 
-    /// The rewritten assignment for a caller assignment `z` of the right length, if
-    /// `z` satisfies the caller's rows. Checks the removed rows on `z` and every
-    /// rewritten row on the projection; by the rewrite's equivalence this is exactly
-    /// the caller's satisfiability.
-    pub(crate) fn reduced_assignment(&self, z: &[Fr]) -> Option<Vec<Fr>> {
-        let [sa, sb, sc] = &self.side;
-        let side_ok = (0..sa.num_rows).into_par_iter().with_min_len(256).all(|i| {
-            sa.dot(&self.coeffs, i, z) * sb.dot(&self.coeffs, i, z) == sc.dot(&self.coeffs, i, z)
-        });
-        if !side_ok {
-            return None;
-        }
+    /// The rewritten assignment for a caller assignment `z` of the right length and the
+    /// claimed matrices applied to it, if `z` satisfies the caller's rows. Checks the
+    /// removed rows on `z` and every rewritten row on the projection; by the rewrite's
+    /// equivalence this is exactly the caller's satisfiability.
+    pub(crate) fn reduced_assignment(&self, z: &[Fr]) -> Option<(Vec<Fr>, Vec<Vec<Fr>>)> {
         let zr = self.project(z);
-        (0..self.reduced_rows)
-            .into_par_iter()
-            .with_min_len(256)
-            .all(|i| self.row_value(i, &zr).is_zero())
-            .then_some(zr)
+        let tables = self.tables(&zr);
+        let rows = Tables::new(self.gates, &tables);
+        let reduced_ok = || {
+            (0..self.reduced_rows)
+                .into_par_iter()
+                .with_min_len(256)
+                .all(|i| rows.row(i).is_zero())
+        };
+        let [sa, sb, sc] = &self.side;
+        let [da, db] = &self.side_in_d;
+        // A row of `D` recorded for a side row is the same linear combination of kept
+        // columns, on which `zr` and `z` agree.
+        let side = |m: &SparseMatrix, in_d: &[u32], i: usize| match rows.d {
+            Some(d) if in_d[i] != u32::MAX => d[in_d[i] as usize],
+            _ => m.dot(&self.coeffs, i, z),
+        };
+        let side_ok = || {
+            (0..sa.num_rows)
+                .into_par_iter()
+                .with_min_len(256)
+                .all(|i| side(sa, da, i) * side(sb, db, i) == sc.dot(&self.coeffs, i, z))
+        };
+        let (reduced_ok, side_ok) = rayon::join(reduced_ok, side_ok);
+        (reduced_ok && side_ok).then_some((zr, tables))
+    }
+
+    /// The claimed matrices applied to a rewritten assignment, without the mask rows.
+    pub(crate) fn tables(&self, zr: &[Fr]) -> Vec<Vec<Fr>> {
+        let padded = 1 << log2_ceil(self.internal_constraints()).max(1);
+        self.claimed_matrices()
+            .par_iter()
+            .map(|m| m.mul_rows(&self.coeffs, 0..self.reduced_rows, zr, padded))
+            .collect()
+    }
+
+    /// Append the mask rows for the internal assignment `zext` to [`Self::tables`] and
+    /// pad with zeros to `len` rows.
+    pub(crate) fn complete_tables(&self, tables: &mut [Vec<Fr>], zext: &[Fr], len: usize) {
+        for (t, m) in tables.iter_mut().zip(self.claimed_matrices()) {
+            debug_assert_eq!(t.len(), self.reduced_rows);
+            t.extend((self.reduced_rows..m.num_rows).map(|i| m.dot(&self.coeffs, i, zext)));
+            t.resize(len, Fr::zero());
+        }
     }
 
     /// Kept caller columns, then `b0 + 2·b1` per digit.
@@ -656,20 +799,6 @@ impl Circuit {
                 .map(|&(lo, hi)| z[lo as usize] + z[hi as usize].double()),
         );
         out
-    }
-
-    /// `a·b − c + d⁵ + q(e)` for internal row `i` at the internal assignment `x`.
-    pub(crate) fn row_value(&self, i: usize, x: &[Fr]) -> Fr {
-        let [a, b, c, d, e] = &self.mats;
-        let k = &self.coeffs;
-        let mut v = a.dot(k, i, x) * b.dot(k, i, x) - c.dot(k, i, x);
-        if self.gates.d {
-            v += pow5(d.dot(k, i, x));
-        }
-        if self.gates.e {
-            v += digit_poly(e.dot(k, i, x));
-        }
-        v
     }
 
     /// The matrices whose evaluations are claimed, in claim order.
@@ -714,6 +843,7 @@ fn choose(
     };
     let plain = Gates { d: false, e: false };
     let mut t = System::new(rows, num_cols, num_public);
+    t.prune();
     t.triples();
     let gt = t.plan_digits();
     let d = t.uses_d();
@@ -824,6 +954,7 @@ mod tests {
         ];
         let c = vec![x(3), x(4), x(1), vec![], vec![], x(7)];
         let rewrite = Rewrite::Fixed {
+            prune: false,
             triples: true,
             linear: false,
             digits: true,

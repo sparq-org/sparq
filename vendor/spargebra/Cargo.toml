@@ -82,6 +82,10 @@ path = "tests/custom_aggregate_distinct.rs"
 name = "query_scope"
 path = "tests/query_scope.rs"
 
+[[test]]
+name = "size_limits"
+path = "tests/size_limits.rs"
+
 [dependencies.oxilangtag]
 version = "0.1"
 

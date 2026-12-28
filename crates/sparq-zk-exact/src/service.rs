@@ -319,6 +319,8 @@ pub trait ReleaseClock {
 }
 
 /// Blocking wall clock for a native holder.
+/// `wasm32-unknown-unknown` has no system clock and this one panics there, so
+/// a browser host implements [`ReleaseClock`] itself.
 pub struct UtcClock;
 impl ReleaseClock for UtcClock {
     fn now(&self) -> u64 {
@@ -767,6 +769,29 @@ impl StoredRequest {
             .map_err(|_| Error::Refused)
     }
 
+    /// Verifier side: restore a request that this verifier created with
+    /// [`Self::create_pq`], from its own saved [`Self::bytes`] and session.
+    ///
+    /// Read `bytes` from the verifier's own store, never from a holder. A
+    /// carrier that came from anyone else lets that party choose the query,
+    /// the issuers and the challenge. Every field is reconstructed and checked
+    /// as in [`Self::read_pq`]. Replay refusal stays with [`AcceptOnce`], which
+    /// must outlive the process just as the saved request does.
+    pub fn restore_pq(bytes: &[u8], issuers: Vec<Issuer>, session: Digest) -> Result<Self> {
+        Self::parse(bytes, issuers, None, [0; 32])?.restored(session)
+    }
+
+    /// [`Self::restore_pq`] for a request with a pinned trust list.
+    pub fn restore_pinned_pq(bytes: &[u8], content: Vec<u8>, session: Digest) -> Result<Self> {
+        Self::parse(bytes, vec![], Some(content), [0; 32])?.restored(session)
+    }
+
+    fn restored(self, session: Digest) -> Result<Self> {
+        let mut stored = self.only_pq()?;
+        stored.session = Some(session);
+        Ok(stored)
+    }
+
     fn only_pq(self) -> Result<Self> {
         if !self.request.is_pq() {
             return Err(Error::Refused);
@@ -912,9 +937,9 @@ fn canonical_json_request_matches_the_default_profile() {
     let (bytes, digest) = request_bytes(&req).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "7a45e5110e39c26afbbb722b0c1beb6183cd42e490f95855eb73f991d2156ca9"
+        "2b3197bc92f88de1796031fd9bf85a0ff03d85f38ef46c2e325c1d722ed47c7c"
     );
-    assert_eq!(mb(&digest), "unZIPZIhnDJfb7Nc-GJ9AkdmwkINDJPgseOnEl-ITeIQ");
+    assert_eq!(mb(&digest), "usKpqmjrj5T7r9khJrkN1ygMMp02eGijRoqIP6ftluew");
     StoredRequest::check_profile(&bytes).unwrap();
     let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
     let parsed = parse(&bytes).unwrap();
@@ -965,7 +990,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     let bytes = presentation(&req, &e);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "7a03a5c1c12a8e2313a535aacff7785f1edf13d4723d69e6c060022719f73b7e"
+        "4c46067e8e6e304e51b6896ef0bd53cbc8500d581dfd8b94643439c6f64d236f"
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
@@ -982,8 +1007,8 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x54a0a3f4c1eaac68bee3a0eb75f4827b_u128),
-            Fr::from(0xb63bcecf116dbc4f4f3519b6054b4f7b_u128),
+            Fr::from(0xce9b40f2f157a0a319412a3de0274898_u128),
+            Fr::from(0x773d748b8d9ca661983f5d3ae573b232_u128),
         ]
     );
 }
@@ -995,7 +1020,7 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
     assert_eq!(screen(&bytes), Ok(()));
     let valid: Value = serde_json::from_slice(&bytes).unwrap();
     let mut wrong = valid.clone();
-    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v11".into();
+    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v12".into();
     let mut wrong_type = valid.clone();
     wrong_type["type"] = "QueryResponse".into();
     let mut wrong_method = valid.clone();

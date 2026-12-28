@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifacts::pq_template;
+use crate::{artifacts::pq_template, relation::Slot};
 use columns::registry::{self, Registry, SigningKey};
 use sha2::Digest as _;
 
@@ -115,13 +115,13 @@ fn registry_relation_is_exact() {
         flipped.statement.answer = !expect;
         assert!(!satisfied_pq(flipped));
         let mut path = rel.clone();
-        path.slots[0].registry_path[3] += Fr::from(1);
+        path.slots[0].registry_path[3][1] += Fr::from(1);
         assert!(!satisfied_pq(path));
         let mut index = rel.clone();
         index.slots[0].registry_index ^= 1;
         assert!(!satisfied_pq(index));
         let mut words = rel.clone();
-        words.slots[0].key_words[0] += Fr::from(1);
+        words.slots[0].authorization[2] += Fr::from(1);
         assert!(!satisfied_pq(words));
         let mut blinder = rel.clone();
         blinder.pq_blinder += Fr::from(1);
@@ -129,6 +129,109 @@ fn registry_relation_is_exact() {
         let mut salt = rel.clone();
         salt.slots[0].salt[1] += Fr::from(1);
         assert!(!satisfied_pq(salt));
+    }
+}
+
+// Each signed word of a slot is bound, whether or not the query reads it.
+#[test]
+fn registry_words_are_bound() {
+    let (issuers, wallet) = wallet(
+        columns::SCHEMA,
+        &[(1, age(1, &["2009-05-23"])), (2, age(2, &["2009-05-23"]))],
+    );
+    for (query, slots) in [
+        (QUERY, 1),
+        (QUERY, 2),
+        ("ASK { ?s <urn:payments:amount> ?v }", 1),
+        ("SELECT ?p { ?s ?p ?v }", 2),
+    ] {
+        let mut r = pq_request(issuers.clone(), query);
+        r.max_credentials = slots;
+        r.max_results = 256;
+        let plan = r.admit(r.verification_key).unwrap();
+        let rel = Relation::prepare(&r, &plan, &wallet[0]).unwrap();
+        let (_, t) = pq_template(&rel.statement.shape).unwrap();
+        let valid = |r: Relation| {
+            let z = r.assign_with(t.variables, false);
+            z.is_ok_and(|z| t.check(&z).is_ok())
+        };
+        assert!(valid(rel.clone()), "{query}");
+        let changes: &[fn(&mut Slot)] = &[
+            |s| s.salt[0] += Fr::from(1),
+            |s| s.header[1] += Fr::from(1),
+            |s| s.count += 1,
+            |s| s.graph[0] += Fr::from(1),
+            |s| s.holder[0] += Fr::from(1),
+            |s| s.status_digest += Fr::from(1),
+            |s| s.subject_date += 1,
+            |s| s.times[2] += Fr::from(1),
+            |s| s.times[1] = columns::time_code(Some(1_800_000_000)),
+            |s| s.table.roots[10] += Fr::from(1),
+            |s| s.table.roots[4] += Fr::from(1),
+            |s| s.registry_path[0][0] += Fr::from(1),
+            |s| s.registry_path[9][2] += Fr::from(1),
+            |s| s.authorization[2] += Fr::from(1),
+            |s| s.authorization[7] += Fr::from(1),
+            |s| s.index = 1,
+            |s| s.index = 16,
+            |s| s.selected = false,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut wrong = rel.clone();
+            change(&mut wrong.slots[0]);
+            assert!(!valid(wrong), "{query} {i}");
+        }
+        // The padding after the last issuer names the first one again.
+        let mut padded = rel.clone();
+        padded.slots[0].index = 15;
+        assert!(valid(padded), "{query}");
+    }
+}
+
+// Rows other than the signed ones are refused in a used slot, and any row in
+// an unused one, for whole pages and for lookups in a directory.
+#[test]
+fn registry_tables_are_bound() {
+    use columns::table::PAGES;
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    let doc =
+        |s: &str| age(1, &["2009-05-23"]) + &format!("<urn:{s}> <urn:payments:amount> {five} .\n");
+    let amounts = PAGES.iter().position(|(p, _)| *p == "urn:payments:amount");
+    let amounts = amounts.unwrap();
+    let least = "SELECT ?s { ?s :amount ?v } ORDER BY ?s LIMIT 1";
+    let lookup = "SELECT ?v { <urn:a> !:returned ?v }";
+    for (schema, query, page) in [
+        (columns::SCHEMA, "SELECT ?s { ?s :amount ?v }", amounts),
+        (columns::SCHEMA, "SELECT ?v { <urn:a> ?p ?v }", 0),
+        (columns::INDEXED_SCHEMA, lookup, PAGES.len()),
+        (columns::NUMERIC_SCHEMA, least, amounts),
+    ] {
+        let (issuers, wallet) = wallet(schema, &[(1, doc("a")), (1, doc("b"))]);
+        let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
+        r.max_credentials = 2;
+        r.max_results = 256;
+        let plan = r.admit(r.verification_key).unwrap();
+        let [rel, other] = [0, 1].map(|i| Relation::prepare(&r, &plan, &wallet[i]).unwrap());
+        assert!(satisfied_pq(rel.clone()) && satisfied_pq(other.clone()));
+        // The table of another credential under the roots of the used slot,
+        // and that of the used slot in the unused one.
+        for (slot, other) in [&other, &rel]
+            .map(|r| &r.slots[0].table)
+            .into_iter()
+            .enumerate()
+        {
+            let mut wrong = rel.clone();
+            let table = &mut wrong.slots[slot].table;
+            if let Some(code) = page.checked_sub(PAGES.len()) {
+                let own = table.directories[code % 2].root;
+                table.directories[code % 2] = other.directories[code % 2].clone();
+                table.directories[code % 2].root = own;
+            } else {
+                table.pages[page] = other.pages[page].clone();
+                table.subject_keys[page] = other.subject_keys[page].clone();
+            }
+            assert!(!satisfied_pq(wrong), "{query} {slot}");
+        }
     }
 }
 
@@ -451,9 +554,30 @@ fn replay(
         let s = c.source.as_ref().unwrap();
         let sk = authority_for(&s.method);
         let document = with_hash_holder(&s.document);
-        let (cred, m) =
-            registry::issue(s.schema, &document, &s.method, &sk, s.salt, s.times).unwrap();
-        issued.push((cred, m));
+        let made = registry::issue(s.schema, &document, &s.method, &sk, s.salt, s.times);
+        // This suite signs no instant some 8900 years or more from 1970.
+        let far = |t: i64| t <= -(1 << 48) || t >= (1 << 48) - 1;
+        let times = [s.times.created, s.times.expires];
+        if times.into_iter().flatten().any(far) {
+            assert!(made.is_err());
+            return;
+        }
+        let (cred, mut m) = made.unwrap();
+        let mut forged = None;
+        if s.forged {
+            // The issuer signs the edited table instead. Import the regular
+            // credential from a registry of its own and exchange its rows.
+            let own = Registry::new(vec![m]).unwrap();
+            let root = own.sign(&sk, &s.method, s.schema, 1);
+            let path = own.membership(m).unwrap();
+            let mut twin = Imported::import_registry(&cred, &root, &path).unwrap();
+            let Some(message) = twin.graft(c, &s.salt) else {
+                return;
+            };
+            m = message;
+            forged = Some(twin);
+        }
+        issued.push((cred, m, forged));
     }
     let mut twin = req.clone();
     // Post-quantum proofs are larger; only the envelope bound differs.
@@ -463,7 +587,7 @@ fn replay(
         let sk = authority_for(&k.method);
         let mut leaves: Vec<Fr> = vec![Fr::from(7u64)];
         // Some selections repeat a credential on purpose. A registry lists it once.
-        for (c, m) in &issued {
+        for (c, m, _) in &issued {
             if c.method == k.method && !leaves.contains(m) {
                 leaves.push(*m);
             }
@@ -474,15 +598,19 @@ fn replay(
             key: sk.public_key(),
             root: root.clone(),
         };
-        roots.push((k.method.clone(), reg, root));
+        roots.push((k.method.clone(), reg, root, k.key.clone()));
     }
     let wallet: Vec<Imported> = issued
         .iter()
-        .map(|(c, m)| {
-            let (_, reg, root) = roots
+        .map(|(c, m, forged)| {
+            let (_, reg, root, key) = roots
                 .iter()
                 .find(|(method, ..)| *method == c.method)
                 .unwrap();
+            if let Some(mut c) = forged.clone() {
+                c.enlist(reg, key);
+                return c;
+            }
             Imported::import_registry(c, root, &reg.membership(*m).unwrap()).unwrap()
         })
         .collect();
@@ -718,6 +846,47 @@ fn registry_presentation_service() {
     assert!(stored
         .verify_pq(&bad, &stored.request().domain, &Once::default())
         .is_err());
+    // Another process of the same verifier restores its own saved request.
+    let restored = StoredRequest::restore_pq(stored.bytes(), issuers.clone(), [3; 32]).unwrap();
+    assert_eq!(restored.bytes(), stored.bytes());
+    let domain = &restored.request().domain;
+    let accepted = restored
+        .verify_pq(&bytes, domain, &Once::default())
+        .unwrap();
+    assert!(accepted.answer);
+    assert_eq!(accepted.session, [3; 32]);
+    assert!(matches!(
+        restored.verify_pq(&bytes, domain, &store),
+        Err(Error::Replay)
+    ));
+    assert!(StoredRequest::restore_pq(&tampered, issuers.clone(), [3; 32]).is_err());
+    // Reading stays holder-side: it carries no session, so it cannot accept.
+    assert!(matches!(
+        local.verify_pq(&bytes, domain, &Once::default()),
+        Err(Error::InvalidRequest)
+    ));
+    // Different issuers do not reproduce the saved request.
+    let mut other = issuers;
+    other[0].iri = "urn:authority:9".into();
+    assert!(StoredRequest::restore_pq(stored.bytes(), other, [3; 32]).is_err());
+}
+
+#[test]
+fn restored_requests_are_post_quantum_and_exact() {
+    use crate::service::StoredRequest;
+    let (issuers, _) = wallet(columns::SCHEMA, &[(1, age(1, &["2009-05-23"]))]);
+    let list = TrustList::pin("https://registry.example/issuers".into(), &issuers).unwrap();
+    let mut r = pq_request(issuers.clone(), QUERY);
+    r.trust_list = Some(list.clone());
+    let stored = StoredRequest::create_pq(r, [3; 32]).unwrap();
+    let restored =
+        StoredRequest::restore_pinned_pq(stored.bytes(), list.content.clone(), [3; 32]).unwrap();
+    assert_eq!(restored.request(), stored.request());
+    // The pinned form needs the pinned content, and the listed form the issuers.
+    assert!(StoredRequest::restore_pq(stored.bytes(), issuers, [3; 32]).is_err());
+    let (rotated, _) = wallet(columns::SCHEMA, &[(2, age(2, &["2009-05-23"]))]);
+    let other = TrustList::pin(list.url, &rotated).unwrap();
+    assert!(StoredRequest::restore_pinned_pq(stored.bytes(), other.content, [3; 32]).is_err());
 }
 
 /// Holder ms, verifier ms and proof bytes per shape, with SPARQ_PQ_BENCH set.
@@ -729,6 +898,15 @@ fn registry_bench() {
         return;
     }
     type Case = (&'static str, u64, Vec<(u8, String)>, String, u8);
+    let payments = |name: &'static str, query: &str| -> Case {
+        let mut facts = age(1, &["2009-05-23"]);
+        for (i, amount) in [5, 50, 500].into_iter().enumerate() {
+            facts += &format!("<urn:p{i}> <urn:payments:amount> \"{amount}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:p{i}> <urn:payments:payee> <urn:q{i}> .\n<urn:p{i}> <urn:payments:category> <urn:c{i}> .\n");
+        }
+        facts += "<urn:p0> <urn:payments:flag> <urn:f> .\n";
+        let query = format!("PREFIX : <urn:payments:> {query}");
+        (name, columns::SCHEMA, vec![(1, facts)], query, 1)
+    };
     let cases: Vec<Case> = vec![
         (
             "age-ask",
@@ -751,11 +929,24 @@ fn registry_bench() {
             QUERY.into(),
             1,
         ),
+        payments("join", "ASK { ?a :amount ?b . ?a :payee ?d }"),
+        payments("count", "SELECT (COUNT(*) AS ?n) { ?s :amount ?v }"),
+        payments(
+            "filter",
+            "SELECT ?a { ?a :amount ?b . ?a :category ?c FILTER(?b < 100) }",
+        ),
+        payments(
+            "not-exists",
+            "SELECT ?a { ?a :amount ?b FILTER NOT EXISTS { ?a :flag ?f } }",
+        ),
     ];
     for (name, schema, docs, query, slots) in cases {
         let (issuers, wallet) = wallet(schema, &docs);
         let mut r = pq_request(issuers, &query);
         r.max_credentials = slots;
+        if query.contains("SELECT") {
+            r.max_results = 256;
+        }
         let t = Instant::now();
         let r = keyed(r);
         let compile = t.elapsed();
@@ -801,6 +992,10 @@ fn classic_bench(name: &str, schema: u64, docs: &[(u8, String)], query: &str, sl
     let mut r = request([1; 32]);
     r.query = query.into();
     r.max_credentials = slots;
+    r.max_bytes = 1 << 20;
+    if query.contains("SELECT") {
+        r.max_results = 256;
+    }
     r.issuers = docs
         .iter()
         .map(|(i, _)| Issuer {
@@ -890,4 +1085,503 @@ fn registry_requests_are_sized_before_expansion() {
         crate::pq::verification_key(&large),
         Err(Error::Capacity)
     ));
+}
+
+#[test]
+#[ignore]
+fn pq_sizes() {
+    use sparq_whir::{Circuit, Key, Params, Rewrite};
+    let p = "PREFIX : <urn:payments:> ";
+    let ask = |s: &str| format!("{p}ASK {{ {s} }}");
+    let q = |s: &str| format!("{p}SELECT {s}");
+    let (small, wide, numeric) = (
+        columns::SCHEMA,
+        columns::WIDE_SCHEMA,
+        columns::NUMERIC_SCHEMA,
+    );
+    let negated = "?a :amount ?b . ?a :payee ?d FILTER NOT EXISTS { ?a :flag ?f }";
+    let not_exists = "?a { ?a :amount ?b FILTER NOT EXISTS { ?a :flag ?f } }";
+    let cases: Vec<(&str, u64, String, u8)> = vec![
+        ("age", small, QUERY.into(), 1),
+        ("age-4", small, QUERY.into(), 4),
+        ("age-wide", wide, QUERY.into(), 1),
+        ("join", small, ask("?a :amount ?b . ?a :payee ?d"), 1),
+        ("join-2", small, ask("?a :amount ?b . ?a :payee ?d"), 2),
+        (
+            "join-select",
+            small,
+            q("?a ?d { ?a :amount ?b . ?a :category ?d }"),
+            1,
+        ),
+        (
+            "join-select-2",
+            small,
+            q("?a ?d { ?a :amount ?b . ?a :category ?d }"),
+            2,
+        ),
+        ("join-wide", wide, ask("?a :amount ?b . ?a :payee ?d"), 1),
+        ("not-exists", small, q(not_exists), 1),
+        ("not-exists-2", small, q(not_exists), 2),
+        ("join-neg-2", small, ask(negated), 2),
+        (
+            "filter",
+            small,
+            q("?a { ?a :amount ?b . ?a :category ?c FILTER(?b < 100) }"),
+            1,
+        ),
+        (
+            "optional",
+            small,
+            q("?a ?c { ?a :amount ?b OPTIONAL { ?a :category ?c } }"),
+            1,
+        ),
+        (
+            "distinct-order",
+            small,
+            q("DISTINCT ?s { ?s :amount ?v } ORDER BY DESC(?v) ASC(?s) LIMIT 2"),
+            1,
+        ),
+        ("distinct", small, q("DISTINCT ?s { ?s :category ?v }"), 1),
+        (
+            "order-limit",
+            numeric,
+            q("?x { ?s :p ?x } ORDER BY ?x LIMIT 1"),
+            1,
+        ),
+        (
+            "order-limit-4",
+            numeric,
+            q("?x { ?s :p ?x } ORDER BY DESC(?x) LIMIT 3"),
+            4,
+        ),
+        ("count", small, q("(COUNT(*) AS ?n) { ?s :amount ?v }"), 1),
+        ("sum", small, q("(SUM(?v) AS ?n) { ?s :amount ?v }"), 1),
+        ("select-2", small, q("?s ?v { ?s :amount ?v }"), 2),
+        ("select-iri-2", numeric, q("?s ?a { ?s :account ?a }"), 2),
+        ("select-any-2", small, q("?o { ?s :next ?o }"), 2),
+        ("avg-2", small, q("(AVG(?v) AS ?n) { ?s :amount ?v }"), 2),
+        (
+            "max",
+            numeric,
+            q("?s (MAX(?v) AS ?x) { ?s :p ?v } GROUP BY ?s"),
+            1,
+        ),
+        (
+            "group",
+            small,
+            q("?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g"),
+            1,
+        ),
+        (
+            "sum-join",
+            small,
+            q("(SUM(?v) AS ?n) { ?s :category ?g . ?s :amount ?v }"),
+            1,
+        ),
+        ("path", small, ask("<urn:a> :next+ <urn:b>"), 1),
+        (
+            "contains",
+            small,
+            ask("?s :category ?g FILTER(CONTAINS(?g, 'ab'))"),
+            1,
+        ),
+        (
+            "strlen",
+            small,
+            ask("?s :category ?g FILTER(STRLEN(?g) < 5)"),
+            1,
+        ),
+        (
+            "ucase",
+            columns::TEXT_SCHEMA,
+            q("(UCASE(?n) AS ?v) { ?s <https://schema.org/name> ?n }"),
+            1,
+        ),
+    ];
+    for (name, schema, query, slots) in cases {
+        let (issuers, _) = wallet(schema, &[(1, age(1, &["2009-05-23"]))]);
+        let mut r = pq_request(issuers, &query);
+        r.max_credentials = slots;
+        if query.contains("SELECT") {
+            r.max_results = 256;
+        }
+        let (_, t) = match r.shape_for_generation().and_then(|s| pq_template(&s)) {
+            Ok(found) => found,
+            Err(e) => {
+                println!("SIZE {name}\trefused {e:?}");
+                continue;
+            }
+        };
+        let [a, b, c] = t.matrices.as_slice() else {
+            unreachable!()
+        };
+        let run = |rewrite| {
+            Circuit::from_rows_with(a, b, c, t.variables, t.inputs - 1, rewrite)
+                .unwrap()
+                .rewritten()
+        };
+        let size = |linear, digits| {
+            let r = run(Rewrite::Fixed {
+                prune: true,
+                triples: true,
+                linear,
+                digits,
+            });
+            format!("{}x{}", r.constraints, r.variables)
+        };
+        let auto = Circuit::from_rows(a, b, c, t.variables, t.inputs - 1).unwrap();
+        let best = auto.rewritten();
+        let params = Params::for_circuit(&auto);
+        let key = Key::new(std::sync::Arc::new(auto), params).unwrap();
+        println!(
+            "SIZE {name}\traw={}x{}\tdigits={}\tboth={}\tchosen={}x{}\t{key:?}",
+            a.len(),
+            t.variables,
+            size(false, true),
+            size(true, true),
+            best.constraints,
+            best.variables,
+        );
+    }
+}
+
+#[test]
+fn registry_column_scan_is_exact() {
+    use crate::{r1cs::Wire, relation::scan_registry};
+    use ark_r1cs_std::prelude::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+    let run = |codes: &[u32], cutoff: u32| {
+        let cs = ConstraintSystem::new_ref();
+        let cutoff = Wire::new_input(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+        let (digest, hit) = scan_registry(&cs, codes, &cutoff).unwrap();
+        assert!(cs.is_satisfied().unwrap());
+        (digest.value().unwrap(), hit.value().unwrap())
+    };
+    // No cutoff reaches the code of a row without a date.
+    for cutoff in [10101, 20090523, 99991231] {
+        for code in [
+            registry::UNDATED,
+            10101,
+            20090522,
+            20090523,
+            20090524,
+            99991231,
+        ] {
+            for position in [0, 6, 7, 63] {
+                let mut codes = [registry::UNDATED; 64];
+                codes[position] = code;
+                let (digest, hit) = run(&codes, cutoff);
+                assert_eq!(hit, code <= cutoff, "{code} {cutoff}");
+                // The digest is that of the codes, whatever the cutoff.
+                assert_eq!(digest, run(&codes, 20200229).0);
+            }
+        }
+    }
+    // The gadget recomputes the issuer's digest, including literal padding.
+    let a = Authority::new(1);
+    let (c, _) = a.issue(columns::SCHEMA, &age(1, &["2009-05-23", "2010-01-01"]), 1);
+    let (opening, _) = registry::open(&c).unwrap();
+    let (digest, hit) = run(&opening.dates[..columns::CAPACITY], 20090523);
+    assert!(hit);
+    assert_eq!(digest, opening.date_digest());
+    assert!(!run(&opening.dates[..columns::CAPACITY], 20090522).1);
+}
+
+/// One listed issuer signs odd registry rows. It never erases, moves or joins
+/// what another issuer signed.
+mod odd_rows {
+    use super::*;
+    use ark_ff::Field;
+    use columns::table::{encode, Table, SCALE, STRING};
+    use oxrdf::{Literal, NamedNode, Term};
+
+    const AMOUNT: usize = 2;
+    const CATEGORY: usize = 4;
+
+    fn amount(s: &str, v: i64) -> String {
+        format!("<urn:{s}> <urn:payments:amount> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+    }
+
+    // The regular facts `a`, and the facts `b` after `edit`.
+    fn credentials(
+        schema: u64,
+        a: &str,
+        b: &str,
+        edit: impl FnOnce(&mut Table, &Table),
+    ) -> (Vec<Issuer>, Vec<Imported>) {
+        let docs = [(1, age(1, &[]) + a), (2, age(2, &[]) + b)];
+        let (mut issuers, mut wallet) = wallet(schema, &docs);
+        let other = wallet[0].table().clone();
+        let message = wallet[1].odd(&[2; 32], |t| edit(t, &other));
+        let by = Authority::new(2);
+        let list = Registry::new(vec![Fr::from(7u64), message]).unwrap();
+        issuers[1] = by.issuer(schema, list.sign(&by.secret, &by.method, schema, 1));
+        wallet[1].enlist(&list, &issuers[1].key);
+        (issuers, wallet)
+    }
+
+    // Whether the holder can show that the query holds, in either slot order,
+    // for the regular facts `a` and the facts `b` after `edit`.
+    fn shown(
+        schema: u64,
+        a: &str,
+        b: &str,
+        edit: impl FnOnce(&mut Table, &Table),
+        query: &str,
+    ) -> bool {
+        let (issuers, wallet) = credentials(schema, a, b, edit);
+        let mut r = pq_request(issuers, &format!("PREFIX : <urn:payments:> {query}"));
+        r.max_credentials = 2;
+        r.max_results = 256;
+        let plan = r.admit(r.verification_key).unwrap();
+        [[0, 1], [1, 0]].iter().any(|order| {
+            let slots = order.map(|i| &wallet[i]);
+            Relation::select(&r, &plan, &slots, &chosen())
+                .is_ok_and(|rel| rel.statement.answer && satisfied_pq(rel))
+        })
+    }
+
+    const SMALL: &str = "ASK { { SELECT (SUM(?v) AS ?t) { ?s :amount ?v } } FILTER(?t < 10) }";
+
+    #[test]
+    fn an_unused_row_erases_no_copy() {
+        // The kinds word of an unused row with the blank bit is that of 3/2.
+        let edit = |t: &mut Table, a: &Table| {
+            t.pages[AMOUNT][0] = a.pages[AMOUNT][0];
+            t.pages[AMOUNT][0][1] = Fr::from(3) * Fr::from(2).inverse().unwrap();
+        };
+        assert!(!shown(columns::SCHEMA, &amount("x", 50), "", edit, SMALL));
+    }
+
+    #[test]
+    fn a_copy_with_another_value_erases_nothing() {
+        let edit = |t: &mut Table, a: &Table| {
+            t.pages[AMOUNT][0] = a.pages[AMOUNT][0];
+            t.pages[AMOUNT][0][5] = Fr::from(0);
+        };
+        assert!(!shown(columns::SCHEMA, &amount("x", 50), "", edit, SMALL));
+    }
+
+    // The amount 7 of the second credential takes the identity of the amount
+    // 50 of the first one, and the value 0.
+    fn passing_for_fifty(t: &mut Table, a: &Table) {
+        let seven = Fr::from(7 * SCALE);
+        let row = t.pages[AMOUNT].iter_mut().find(|r| r[5] == seven).unwrap();
+        row[3] = a.pages[AMOUNT][0][3];
+        row[5] = Fr::from(0);
+    }
+
+    // Whether each query holds for the two amounts.
+    fn with_another_value(queries: [&str; 2]) -> [bool; 2] {
+        queries.map(|query| {
+            let (a, b) = (amount("x", 50), amount("y", 7));
+            shown(columns::SCHEMA, &a, &b, passing_for_fifty, query)
+        })
+    }
+
+    #[test]
+    fn distinct_keeps_another_value() {
+        let query = |test: &str| {
+            format!("ASK {{ {{ SELECT (SUM(?v) AS ?t) {{ {{ SELECT DISTINCT ?v {{ ?s :amount ?v }} }} }} }} FILTER(?t {test}) }}")
+        };
+        let queries = ["< 10", "= 50"].map(query);
+        assert_eq!(
+            with_another_value(queries.each_ref().map(|q| &**q)),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn a_group_has_one_value() {
+        let query = |n: u32| {
+            format!("ASK {{ {{ SELECT ?v (COUNT(*) AS ?n) {{ ?s :amount ?v }} GROUP BY ?v }} FILTER(?n = {n}) }}")
+        };
+        let queries = [2, 1].map(query);
+        assert_eq!(
+            with_another_value(queries.each_ref().map(|q| &**q)),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn another_value_joins_nothing() {
+        let queries = [
+            "ASK { <urn:x> :amount ?v . <urn:y> :amount ?v }",
+            "ASK { <urn:x> :amount ?v . <urn:y> :amount ?w FILTER(?w < 10) }",
+        ];
+        assert_eq!(with_another_value(queries), [false, true]);
+    }
+
+    #[test]
+    fn a_copy_with_another_sort_key_erases_nothing() {
+        let first = |v: u32| {
+            let query = format!(
+                "ASK {{ {{ SELECT ?v {{ ?s :amount ?v }} ORDER BY ?s LIMIT 1 }} FILTER(?v = {v}) }}"
+            );
+            let b = amount("a", 1) + &amount("m", 2);
+            let edit = |t: &mut Table, a: &Table| {
+                let row = a.pages[AMOUNT][0];
+                let i = t.pages[AMOUNT].iter().position(|r| *r == row).unwrap();
+                let last = columns::table::subject_key(&NamedNode::new_unchecked("urn:z"));
+                t.subject_keys[AMOUNT][i] = last.unwrap();
+            };
+            shown(columns::NUMERIC_SCHEMA, &amount("a", 1), &b, edit, &query)
+        };
+        assert_eq!([2, 1].map(first), [false, true]);
+    }
+
+    #[test]
+    fn a_signed_object_is_never_unbound() {
+        let zero = |words: std::ops::Range<usize>| {
+            move |t: &mut Table, _: &Table| {
+                let least = -Fr::from(7 * SCALE);
+                let row = t.pages[AMOUNT].iter_mut().find(|r| r[5] == least);
+                row.unwrap()[words].fill(Fr::from(0));
+            }
+        };
+        let b = amount("a", -7) + &amount("w", 6);
+        let query = "ASK { { SELECT (MIN(?v) AS ?m) { ?s :amount ?v } } FILTER(?m >= 4) }";
+        for words in [3..4, 3..5, 3..6] {
+            let edit = zero(words);
+            assert!(!shown(
+                columns::NUMERIC_SCHEMA,
+                &amount("x", 1),
+                &b,
+                edit,
+                query
+            ));
+        }
+    }
+
+    // The one released term of a query in both slot orders. The relation only
+    // holds if it is `regular`.
+    fn releases(
+        (issuers, wallet): &(Vec<Issuer>, Vec<Imported>),
+        query: &str,
+        regular: bool,
+    ) -> Vec<Term> {
+        let mut r = pq_request(
+            issuers.clone(),
+            &format!("PREFIX : <urn:payments:> {query}"),
+        );
+        r.max_credentials = 2;
+        r.max_results = 16;
+        let plan = r.admit(r.verification_key).unwrap();
+        [[0, 1], [1, 0]]
+            .map(|order| {
+                let slots = order.map(|i| &wallet[i]);
+                let rel = Relation::select(&r, &plan, &slots, &chosen()).unwrap();
+                let rows = rel.statement.release.select.as_ref().unwrap().rows.clone();
+                assert_eq!(satisfied_pq(rel), regular, "{query}");
+                assert_eq!(rows.len(), 1, "{query}");
+                rows[0].last().unwrap().clone().unwrap()
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn a_released_term_has_the_value_that_was_compared() {
+        let schema = columns::NUMERIC_SCHEMA;
+        // The document of the second credential also holds the literal 100.
+        let hundred = |s: &str| amount(s, 100).replace("amount", "p");
+        let b = amount("y", 7) + &hundred("q");
+        // The amount 7 reads 100 and compares as `v`.
+        let odd = |v: i64| {
+            credentials(schema, &amount("x", 50), &b, |t, _| {
+                let seven = Fr::from(7 * SCALE);
+                let row = t.pages[AMOUNT].iter_mut().find(|r| r[5] == seven);
+                let row = row.unwrap();
+                row[3] = encode(&Literal::from(100).into()).unwrap()[0];
+                row[5] = Fr::from(v) * Fr::from(SCALE);
+            })
+        };
+        let term = |v: i64| vec![Term::from(Literal::from(v)); 2];
+        let (low, high) = (odd(0), odd(200));
+        let honest = credentials(schema, &amount("x", 50), &b, |_, _| ());
+        for (wallet, query, best) in [
+            (&low, "SELECT (MIN(?v) AS ?m) { ?s :amount ?v }", 7),
+            (&high, "SELECT (MAX(?v) AS ?m) { ?s :amount ?v }", 50),
+            (&low, "SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1", 7),
+            (
+                &high,
+                "SELECT ?v { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 1",
+                50,
+            ),
+            (&low, "SELECT ?s ?v { ?s :amount ?v FILTER(?v < 10) }", 7),
+        ] {
+            assert_eq!(releases(wallet, query, false), term(100), "{query}");
+            assert_eq!(releases(&honest, query, true), term(best), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_text_of_an_iri_is_released() {
+        let schema = columns::NUMERIC_SCHEMA;
+        let p = |s: &str| amount(s, 1).replace("amount", "p");
+        let (issuers, wallet) = credentials(schema, &p("x"), &p("y"), |_, _| ());
+        let query = "PREFIX : <urn:payments:> SELECT (STR(?s) AS ?v) { ?s :p ?x }";
+        let mut r = pq_request(issuers, query);
+        r.max_credentials = 2;
+        r.max_results = 16;
+        let plan = r.admit(r.verification_key).unwrap();
+        let text = |s: &str| vec![Some(Term::from(Literal::from(s)))];
+        for order in [[0, 1], [1, 0]] {
+            let slots = order.map(|i| &wallet[i]);
+            let rel = Relation::select(&r, &plan, &slots, &chosen()).unwrap();
+            let rows = &rel.statement.release.select.as_ref().unwrap().rows;
+            assert_eq!(rows, &[text("urn:x"), text("urn:y")]);
+            assert!(satisfied_pq(rel));
+        }
+    }
+
+    #[test]
+    fn a_label_stands_for_a_blank_node() {
+        // The object has the kind of a literal and is released as a label.
+        let schema = columns::SCHEMA;
+        let b = "<urn:s> <urn:payments:next> _:b .\n";
+        let wallet = credentials(schema, "", b, |_, _| ());
+        let query = "SELECT ?o { ?s :next ?o }";
+        let labels = releases(&wallet, query, true);
+        assert!(labels.iter().all(Term::is_blank_node));
+        let mut r = pq_request(
+            wallet.0.clone(),
+            &format!("PREFIX : <urn:payments:> {query}"),
+        );
+        r.max_credentials = 2;
+        r.max_results = 16;
+        let plan = r.admit(r.verification_key).unwrap();
+        let fact = "<urn:s> <urn:payments:next> \"n\" .\n";
+        let other = credentials(schema, "", fact, |_, _| ());
+        let run = |wallet: &[Imported], issuers: Vec<Issuer>| {
+            let mut r = r.clone();
+            r.issuers = issuers;
+            Relation::select(&r, &plan, &[&wallet[0], &wallet[1]], &chosen()).unwrap()
+        };
+        let named = run(&wallet.1, wallet.0.clone()).statement.release;
+        let literal = run(&other.1, other.0.clone());
+        assert!(satisfied_pq(literal.clone()));
+        // Every private word that could make up for the kind and the value.
+        let factor = crate::pq::dataset(&[other.1[0].message, other.1[1].message]);
+        let [x, kind, value] = encode(&Literal::from("n").into()).unwrap();
+        let rest = kind + value * factor;
+        for word in [x, rest, x + rest * factor, x - rest * factor] {
+            let mut wrong = literal.clone();
+            wrong.statement.release = named.clone();
+            wrong.statement.release.labels[0] = word;
+            assert!(!satisfied_pq(wrong));
+        }
+    }
+
+    #[test]
+    fn a_signed_object_names_no_credential() {
+        let query = "ASK { ?s :category ?g . GRAPH ?g { <urn:x> :amount ?v } }";
+        let b = "<urn:s> <urn:payments:category> \"x\" .\n";
+        for word in 1..=2u64 {
+            let edit = |t: &mut Table, _: &Table| {
+                t.pages[CATEGORY][0][3] = Fr::from(word);
+                t.pages[CATEGORY][0][4] = Fr::from(STRING);
+            };
+            assert!(!shown(columns::SCHEMA, &amount("x", 1), b, edit, query));
+        }
+    }
 }

@@ -1,60 +1,172 @@
-//! Enforce the signed row invariants used by the compiler. The issuer
-//! still attests the complete projection and the preimages of hashed terms.
+//! Enforce the signed row invariants used by the compiler.
+//!
+//! An issuer may sign any columns, so a row that breaks an invariant either
+//! fails here or behaves like some row that the issuer could have signed. The
+//! relations between the three words of one cell (identity, kind and value)
+//! and the preimages of hashed terms stay the statement of the issuer. They
+//! describe its own rows only. [`Sort`] keeps them from reaching others.
 use super::*;
+use ark_ff::Field;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};
 
-fn require(when: &Bit, valid: Bit) -> Result<()> {
-    Wire::from(when & !valid).require_zero()
+const KEY: &str = "https://w3id.org/security#publicKeyMultibase";
+
+/// Which kind of resource a signed cell names. It decides what
+/// [`Database::scope`] adds to the identity of the cell.
+pub(super) enum Sort {
+    /// Literals keep the signed identity.
+    Literal,
+    /// An IRI in every used row.
+    Iri,
+    /// An IRI or a blank node in every used row, by the signed kind.
+    Resource { iri: Wire, blank: Wire },
+    /// Any term. Both words are zero for a literal. In an unused row of the
+    /// registry suite they are arbitrary bits, since the subject decides.
+    Mixed { iri: Wire, blank: Wire },
 }
 
-pub(super) fn row(profile: u64, page: usize, w: &[Wire], on: &Bit) -> Result<()> {
-    let subject_iri = w[1].is_eq(&constant(IRI))?;
-    let kind = |k| w[4].is_eq(&constant(k));
-    let numeric = kind(INT)? | kind(DEC)? | kind(DEC_ZERO)?;
-    let compact = profile == SCHEMA;
-    require(on, !kind(promotion::DOUBLE)?)?;
-    require(on, &subject_iri | w[1].is_eq(&constant(BLANK))?)?;
-    for field in &w[2..5] {
-        require(on, field.is_neq(&constant(0))?)?;
-    }
-    // A strict bound on both signs. The shift must exclude zero as
-    // well as carrying no bits above the signed interval.
-    let width = if compact { 96 } else { 123 };
-    let shifted = numeric.select(&w[5], &constant(0))? + Fr::from(1u128 << width);
-    let _ = shifted.bounded_bits(width + 1)?;
-    Wire::from(shifted.is_eq(&constant(0))?).require_zero()?;
+fn require(when: &Bit, valid: Bit) -> Result<()> {
+    Wire::from(!valid).require_zero_when(when)
+}
 
-    let Some(&(name, _)) = PAGES.get(page).filter(|_| page != 0) else {
-        require(&w[2].is_eq(&iri(BIRTH).id)?, kind(DATE)?)?;
-        return require(
-            &kind(OTHER)?,
-            w[2].is_eq(&iri("https://w3id.org/security#publicKeyMultibase").id)?,
-        );
+// The product is nonzero in a used row. One row shows the inverse.
+pub(super) fn nonzero_when(on: &Bit, v: &Wire) -> Result<()> {
+    let hint = || Ok(v.value()?.inverse().unwrap_or_default());
+    let on = Wire::from(on.clone());
+    let cs = v.cs().or(on.cs());
+    if cs.is_none() {
+        return (v * hint()? - on).require_zero();
+    }
+    // An unused row has zero words, for which zero is the inverse.
+    let live = on.value().ok();
+    let inverse = Wire::new_witness(cs, || {
+        Ok(if live == Some(Fr::from(0)) {
+            Fr::from(0)
+        } else {
+            hint()?
+        })
+    })?;
+    v.mul_equals(&inverse, &on)
+}
+
+// The one predicate of a page that is dedicated to it.
+pub(super) fn named(page: usize) -> Option<&'static str> {
+    PAGES.get(page).filter(|_| page != 0).map(|(name, _)| *name)
+}
+
+/// Constrain one signed row and return the sorts of its subject and object.
+/// `values` tells whether the query reads comparison values at all.
+pub(super) fn row(
+    profile: u64,
+    page: usize,
+    w: &[Wire],
+    on: &Bit,
+    slots: usize,
+    values: bool,
+) -> Result<[Sort; 2]> {
+    let used = Wire::from(on.clone());
+    let is = |field: &Wire, n: u64| (field - &used * Fr::from(n)).require_zero();
+    let kind = |k| w[4].is_eq(&constant(k));
+    let compact = profile == SCHEMA;
+    let name = named(page);
+    let iris = name.is_some_and(ground) || ordered_subject(page, profile);
+    let quantities = name.is_some_and(|name| quantity(name, profile));
+
+    // Each equation below also clears the field of an unused row.
+    let subject = if iris {
+        is(&w[1], IRI)?;
+        Sort::Iri
+    } else {
+        let iri = w[1].is_eq(&constant(IRI))?;
+        let blank = &used - Wire::from(iri.clone());
+        (&w[1] - &used * Fr::from(IRI) - &blank * Fr::from(BLANK - IRI)).require_zero()?;
+        let iri = iri.into();
+        Sort::Resource { iri, blank }
     };
-    require(on, w[2].is_eq(&iri(name).id)?)?;
-    require(on, !kind(OTHER)?)?;
-    if ground(name) || ordered_subject(page, profile) {
-        require(on, subject_iri)?;
-        require(on, !kind(BLANK)?)?;
+    if let Some(name) = name {
+        (&w[2] - &used * iri(name).id.value()?).require_zero()?;
+    } else {
+        w[2].require_zero_when(&!on)?;
+        nonzero_when(on, &w[2])?;
     }
-    if quantity(name, profile) {
-        require(on, numeric)?;
+    for field in &w[3..] {
+        field.require_zero_when(&!on)?;
     }
-    if account_iri(name, profile) {
-        require(on, kind(IRI)?)?;
+    // Zero is unbound, and the next words name the credential graphs.
+    let object = (1..=slots as u64).fold(w[3].clone(), |p, k| p * (&w[3] - constant(k)));
+    nonzero_when(on, &object)?;
+
+    // Name the permitted kinds where they are few, else exclude the others.
+    let mut excluded = vec![0, promotion::DOUBLE];
+    let mut object = None;
+    if quantities {
+        object = Some(Sort::Literal);
+        excluded.clear();
+    } else if name.is_some_and(|name| account_iri(name, profile)) {
+        object = Some(Sort::Iri);
+        is(&w[4], IRI)?;
+        excluded.clear();
+    } else if name == Some(NAME) {
+        object = Some(Sort::Literal);
+        if compact {
+            is(&w[4], STRING)?;
+        } else {
+            ((&w[4] - constant(STRING)) * (&w[4] - constant(LONG))).require_zero_when(on)?;
+        }
+        excluded.clear();
+    } else if let Some(name) = name {
+        excluded.push(OTHER);
+        if iris {
+            excluded.push(BLANK);
+        }
+        if compact && text_limit(name).is_some() {
+            excluded.extend([LONG, LANG_LONG, DURATION]);
+        }
+    } else {
+        require(&w[2].is_eq(&iri(BIRTH).id)?, kind(DATE)?)?;
+        require(&kind(OTHER)?, w[2].is_eq(&iri(KEY).id)?)?;
     }
-    if name == NAME {
-        let short = kind(STRING)?;
-        require(on, if compact { short } else { short | kind(LONG)? })?;
-    } else if compact && text_limit(name).is_some() {
-        require(on, !(kind(LONG)? | kind(LANG_LONG)? | kind(DURATION)?))?;
-        for start in [0, 3] {
-            let is_iri = w[start + 1].is_eq(&constant(IRI))?;
-            let bytes = is_iri.select(&(&w[start] - iri_base()), &constant(0))?;
-            let _ = bytes.bounded_bits(240)?;
+    if !excluded.is_empty() {
+        let product = excluded
+            .iter()
+            .fold(constant(1), |p, &k| p * (&w[4] - constant(k)));
+        nonzero_when(on, &product)?;
+    }
+
+    if values || quantities {
+        // The kinds are distinct constants, so at most one of these bits is
+        // set and their sum is again a bit.
+        let numeric = Wire::from(kind(INT)?) + Wire::from(kind(DEC)?) + Wire::from(kind(DEC_ZERO)?);
+        if quantities {
+            (constant(1) - &numeric).require_zero_when(on)?;
+        }
+        if values {
+            // A strict bound on both signs. The shift must exclude zero as
+            // well as carrying no bits above the signed interval.
+            let width = if compact { 96 } else { 123 };
+            let shifted = &numeric * &w[5] + Fr::from(1u128 << width);
+            let _ = shifted.bounded_bits(width + 1)?;
+            Wire::from(shifted.is_eq(&constant(0))?).require_zero()?;
         }
     }
-    Ok(())
+    let object = match object {
+        Some(sort) => sort,
+        None => {
+            let blank = if iris {
+                constant(0)
+            } else {
+                kind(BLANK)?.into()
+            };
+            // Several credentials tell an IRI by its kind alone.
+            let iri = if slots > 1 {
+                constant(0)
+            } else {
+                kind(IRI)?.into()
+            };
+            Sort::Mixed { iri, blank }
+        }
+    };
+    Ok([subject, object])
 }
 
 #[cfg(test)]
@@ -64,18 +176,16 @@ mod tests {
     use sparq_merkle_suite::columns::{NUMERIC_SCHEMA, WIDE_SCHEMA};
 
     fn accepts(profile: u64, page: usize, raw: [Fr; 6]) -> bool {
+        let run = |w: &[Wire], on: &Bit| row(profile, page, w, on, 4, true).is_ok();
         let cs = ConstraintSystem::new_ref();
         let w = raw
             .into_iter()
             .map(|v| alloc(&cs, v).unwrap())
             .collect::<Vec<_>>();
         let on = w[0].is_neq(&constant(0)).unwrap();
-        let ok = row(profile, page, &w, &on).is_ok() && cs.is_satisfied().unwrap_or(false);
+        let ok = run(&w, &on) && cs.is_satisfied().unwrap_or(false);
         let w = raw.map(Wire::Constant);
-        assert_eq!(
-            ok,
-            row(profile, page, &w, &Bit::constant(raw[0] != Fr::from(0))).is_ok()
-        );
+        assert_eq!(ok, run(&w, &Bit::constant(raw[0] != Fr::from(0))));
         ok
     }
     fn values(page: usize, kind: u64) -> [Fr; 6] {
@@ -100,9 +210,21 @@ mod tests {
                 assert!(!accepts(profile, 2, w));
             }
             assert!(accepts(profile, 2, [Fr::from(0); 6]));
+            for i in 1..6 {
+                let mut w = [Fr::from(0); 6];
+                for v in 1..=16 {
+                    w[i] = Fr::from(v);
+                    assert!(!accepts(profile, 2, w), "{i} {v}");
+                }
+            }
             for i in [1, 2, 3, 4] {
                 let mut w = values(2, INT);
                 w[i] = Fr::from(0);
+                assert!(!accepts(profile, 2, w));
+            }
+            for k in 1..=4 {
+                let mut w = values(2, INT);
+                w[3] = Fr::from(k);
                 assert!(!accepts(profile, 2, w));
             }
             for i in [1, 4] {
@@ -125,8 +247,9 @@ mod tests {
         for i in [0, 3] {
             let mut w = values(1, IRI);
             assert!(accepts(SCHEMA, 1, w));
+            // Any identity works. The scope keeps it apart from other sorts.
             w[i] = Fr::from(42);
-            assert!(!accepts(SCHEMA, 1, w));
+            assert!(accepts(SCHEMA, 1, w));
             assert!(accepts(WIDE_SCHEMA, 1, w));
         }
         let mut w = values(2, INT);

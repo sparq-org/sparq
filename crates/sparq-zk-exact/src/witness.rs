@@ -7,7 +7,7 @@ use ark_bn254::{Bn254, Fr};
 use ark_ec::AffineRepr;
 use ark_ed_on_bn254::{EdwardsAffine, Fr as Scalar};
 use ark_ff::{BigInteger, PrimeField, UniformRand};
-use ark_groth16::{Groth16, Proof};
+use ark_groth16::Proof;
 use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMode};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::rngs::OsRng;
@@ -22,7 +22,7 @@ pub struct Imported {
     method: String,
     key: IssuerKey,
     salt: [Fr; 2],
-    message: Fr,
+    pub(crate) message: Fr,
     date_digest: Fr,
     signature: Signature,
     native: Vec<u8>,
@@ -41,6 +41,8 @@ pub(crate) struct Source {
     pub method: String,
     pub salt: [u8; 32],
     pub times: columns::ProofTimes,
+    /// Whether the signed table no longer is that of the document.
+    pub forged: bool,
 }
 
 impl Imported {
@@ -73,6 +75,7 @@ impl Imported {
                 method: c.method.clone(),
                 salt: c.salt,
                 times: c.times,
+                forged: false,
             }),
         })
     }
@@ -127,6 +130,113 @@ impl Imported {
             #[cfg(test)]
             source: None,
         })
+    }
+}
+
+#[cfg(test)]
+impl Imported {
+    pub(crate) fn table(&self) -> &columns::table::Table {
+        &self.opening.table
+    }
+    pub(crate) fn commits_to(&self, other: &Self) -> bool {
+        self.message == other.message && self.table().roots == other.table().roots
+    }
+    /// Sign tables that no regular credential has.
+    pub(crate) fn forge(
+        &self,
+        key: &sig::SecretKey,
+        salt: [u8; 32],
+        edit: impl FnOnce(&mut columns::table::Table),
+    ) -> Self {
+        let mut c = self.clone();
+        if let Some(source) = &mut c.source {
+            source.forged = true;
+        }
+        let table = &mut c.opening.table;
+        edit(table);
+        for (i, page) in table.pages.iter().enumerate() {
+            let rows = page.iter().filter(|r| r[0] != Fr::from(0)).count();
+            let mut words = [columns::table::TAG, i as u64, rows as u64]
+                .map(Fr::from)
+                .to_vec();
+            words.extend(page.iter().flatten());
+            words.extend(table.subject_keys[i].iter().flatten());
+            words.extend(table.quantity_keys[i].iter().flatten());
+            table.roots[i] = sparq_zk::poseidon2::hash(&words);
+        }
+        let pk = key.public_key();
+        c.salt = columns::limbs(&salt);
+        c.message = c.opening.message(&c.method, pk, &salt).unwrap();
+        let signature = sig::columns::sign(key, &c.message);
+        let challenge = sig::columns::witness(&pk, &c.message, &signature).unwrap();
+        c.signature = Signature {
+            e: challenge.e,
+            quotient: challenge.e_k,
+            nonce: signature.r,
+            response: signature.s,
+        };
+        c
+    }
+    /// Give a registry credential the rows of the forged table of `other`, a
+    /// credential for the same document, and return the message its issuer
+    /// would sign. None if a registry row cannot say what the edit says.
+    pub(crate) fn graft(&mut self, other: &Self, salt: &[u8; 32]) -> Option<Fr> {
+        use columns::{registry, table};
+        let IssuerKey::Registry { key, .. } = &self.key else {
+            unreachable!("registry credential")
+        };
+        let (from, to) = (other.table(), &mut self.opening.table);
+        for i in 0..to.pages.len() {
+            for (new, old) in from.pages[i].iter().zip(&to.pages[i]) {
+                // The page implies the predicate and the word of a
+                // language-tagged object its tag, so neither can contradict
+                // the other here. A used row has a subject and its kind.
+                let kept = new[2] == old[2]
+                    && (new[4] == old[4] || new[4] < Fr::from(registry::LANGUAGE))
+                    && [table::IRI, table::BLANK].map(Fr::from).contains(&new[1])
+                    && new[0] != Fr::from(0);
+                if new != old && !kept {
+                    return None;
+                }
+            }
+            let same = from.pages[i] == to.pages[i];
+            to.pages[i].clone_from(&from.pages[i]);
+            to.subject_keys[i].clone_from(&from.subject_keys[i]);
+            to.quantity_keys[i].clone_from(&from.quantity_keys[i]);
+            let keys = to.subject_keys[i].iter().flatten();
+            let keys = keys.chain(to.quantity_keys[i].iter().flatten());
+            let root = registry::chain(&registry::page(i, &to.pages[i], keys));
+            assert!(!same || root == to.roots[i], "page {i}");
+            to.roots[i] = root;
+        }
+        self.message = registry::message(&self.opening, &self.method, key, salt).unwrap();
+        Some(self.message)
+    }
+    /// Give a registry credential any rows and return the message its issuer
+    /// would sign.
+    pub(crate) fn odd(
+        &mut self,
+        salt: &[u8; 32],
+        edit: impl FnOnce(&mut columns::table::Table),
+    ) -> Fr {
+        use columns::registry;
+        let IssuerKey::Registry { key, .. } = &self.key else {
+            unreachable!()
+        };
+        let to = &mut self.opening.table;
+        edit(to);
+        for i in 0..to.pages.len() {
+            let keys = to.subject_keys[i].iter().flatten();
+            let keys = keys.chain(to.quantity_keys[i].iter().flatten());
+            to.roots[i] = registry::chain(&registry::page(i, &to.pages[i], keys));
+        }
+        self.message = registry::message(&self.opening, &self.method, key, salt).unwrap();
+        self.message
+    }
+    /// Take the place of this credential's message in another registry.
+    pub(crate) fn enlist(&mut self, list: &columns::registry::Registry, by: &IssuerKey) {
+        self.membership = list.membership(self.message);
+        self.key = by.clone();
     }
 }
 
@@ -185,7 +295,8 @@ impl Agreement {
         }
         let r = Fr::rand(&mut OsRng);
         let messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
-        let k = crate::pq::commit(&messages, r, columns::registry::MESSAGE);
+        let digest = crate::statement::dataset(&messages, columns::registry::MESSAGE);
+        let k = crate::pq::commit(digest, r);
         Ok(Self {
             commitment: crate::pq::encode_field(k),
             blinder: zeroize::Zeroizing::new(crate::pq::encode_field(r)),
@@ -219,7 +330,7 @@ impl Agreement {
         } else {
             columns::MESSAGE
         };
-        let commitment = encode(&commit(&messages, r, domain))
+        let commitment = encode(&commit(crate::statement::dataset(&messages, domain), r))
             .try_into()
             .map_err(|_| Error::Commitment)?;
         Ok(Self {
@@ -332,9 +443,8 @@ impl Relation {
                 slot.issuer = pk.0;
                 slot.signature = c.signature.clone();
             }
-            if let IssuerKey::Registry { key, .. } = &c.key {
+            if let IssuerKey::Registry { .. } = &c.key {
                 let m = c.membership.as_ref().ok_or(Error::Credential)?;
-                slot.key_words = key.words();
                 slot.registry_index = m.index;
                 slot.registry_path = m.siblings;
             }
@@ -391,7 +501,7 @@ impl Relation {
         if req.input_commitment != inputs.agreement.map(|a| a.commitment) {
             return Err(Error::Commitment);
         }
-        let domain = req.shape_for(plan).message_domain();
+        let digest = crate::statement::dataset(&messages, req.shape_for(plan).message_domain());
         let mut blinder = Scalar::default();
         let mut pq_blinder = Fr::default();
         let mut commitment = Default::default();
@@ -401,21 +511,21 @@ impl Relation {
                 None => Fr::rand(&mut OsRng),
                 Some(a) => a.field()?,
             };
-            pq_commitment = crate::pq::commit(&messages, pq_blinder, domain);
+            pq_commitment = crate::pq::commit(digest, pq_blinder);
             crate::pq::encode_field(pq_commitment).to_vec()
         } else {
             blinder = match inputs.agreement {
                 None => Scalar::rand(&mut OsRng),
                 Some(a) => a.scalar()?,
             };
-            commitment = commit(&messages, blinder, domain);
+            commitment = commit(digest, blinder);
             encode(&commitment)
         };
         if req.input_commitment.is_some_and(|k| bytes != k) {
             return Err(Error::Commitment);
         }
         let release = if let Some(p) = &plan.program {
-            let (value, release) = p.evaluate(&slots)?;
+            let (value, release) = p.evaluate(&slots, digest, pq)?;
             answer = value;
             release
         } else {
@@ -552,7 +662,7 @@ fn hints_only_run_in_portable_assignment() {
     let fast = relation.clone().assignment_cs(true).unwrap();
     let plain = relation.assignment_cs(false).unwrap();
     let h = hints::hits(&fast.0);
-    assert!(h.sponge > 0 && h.fixed > 0 && h.variable > 0, "{h:?}");
+    assert!(h.sponge > 0, "{h:?}");
     assert_eq!(hints::hits(&plain.0), hints::Hits::default());
     assert_eq!(
         fast.0.borrow().unwrap().witness_assignment().unwrap(),
@@ -742,10 +852,43 @@ impl VerifierKey {
             }
             statement.bind_revealed(messages, pairs);
         }
-        let u = statement.public();
-        if !Groth16::<Bn254>::verify_proof(&self.prepared, &proof, &[u])? {
+        if !self.accepts(&proof, &statement.public())? {
             return Err(Error::Proof);
         }
         Ok(())
+    }
+
+    /// Check a proof against exactly the inputs that this key defines.
+    pub(crate) fn accepts(&self, proof: &Proof<Bn254>, inputs: &[Fr]) -> Result<bool> {
+        use ark_bn254::{G1Affine, G2Affine};
+        use ark_ec::{pairing::Pairing, CurveGroup};
+        let [constant, points @ ..] = self.prepared.vk.gamma_abc_g1.as_slice() else {
+            return Err(Error::Key);
+        };
+        // Arkworks ignores the excess of either list.
+        if points.len() != inputs.len() {
+            return Err(Error::Plan);
+        }
+        // Public data only. Run the three Miller loops and the input sum in
+        // parallel, then multiply and apply one final exponentiation.
+        let p = &self.prepared;
+        let miller = |a: G1Affine, b: ark_ec::bn::G2Prepared<ark_bn254::Config>| {
+            Bn254::multi_miller_loop([a], [b]).0
+        };
+        let (ab, (c, sum)) = rayon::join(
+            || miller(proof.a, G2Affine::from(proof.b).into()),
+            || {
+                rayon::join(
+                    || miller(proof.c, p.delta_g2_neg_pc.clone()),
+                    || -> Result<_> {
+                        let sum = self.input_sum(inputs)? + constant;
+                        Ok(miller(sum.into_affine(), p.gamma_g2_neg_pc.clone()))
+                    },
+                )
+            },
+        );
+        let f = ark_ec::pairing::MillerLoopOutput(ab * c * sum?);
+        let test = Bn254::final_exponentiation(f).ok_or(Error::Proof)?;
+        Ok(test.0 == p.alpha_g1_beta_g2)
     }
 }

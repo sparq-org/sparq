@@ -72,7 +72,7 @@ The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
 `ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
 ECDSA SD methods, selective disclosure, `ZkRdf` and `ZkRdfAskV3` return
-`ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` for
+`ResultKind::Contained` for true ASK only. Use `ZkRdfMatches` or `ZkRdfTypedMatches` for
 `ResultKind::AuthenticatedMatches` on nonempty SELECT or CONSTRUCT.
 
 Resolve the adapter and its verification key or image ID from local policy.
@@ -230,6 +230,23 @@ unsigned integers and zoned timestamps to the two ASK comparison domains.
 See [the native profile](../zkrdf/SKILL.md) for accepted
 terms, positive patterns and limits.
 
+For typed FILTER constants such as
+`xsd:integer("18"^^xsd:unsignedByte)`, bind the `xsd:` prefix and use
+`sparq_zkrdf::Profile::TypedMatches.issue(&issuer, triples)?`.
+Authorize `Key::BbsTypedMatches(issuer.public_key())`, offer
+`ZkRdfTypedMatches.declaration()` with `Mode::Hidden` and pass
+`&ZkRdfTypedMatches` at both ends. Check `ResultKind::AuthenticatedMatches`. The holder can also use
+`ZkRdfTypedMatches.available()` or `ZkRdfTypedMatches.separate_masks()`.
+Keep the verifier and offer fixed. This method accepts integer widening
+and whole-second zoned timestamp casts that preserve the instant.
+Typed bounds and query-only VALUES or static BIND inputs accept end-of-day
+midnight. The request keeps the original spelling. A variable in a signed
+triple in the active arm still requires a timestamp that round-trips.
+Query-only integer inputs use the constant rules, including subtype
+checks. The result retains each original RDF spelling.
+Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
+Regenerate requests and presentations when changing the offer.
+
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,
 pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
@@ -240,15 +257,19 @@ may try one match per tuple for queries without GROUP BY or LIMIT.
 With ordinary or available matches, projecting a signed position can
 reveal its join partners in another row. Equal hidden terms share a
 placeholder. To limit both disclosures, pass `&ZkRdfMatches.separate_masks()`
-to `prove` only. This also allows the omissions above. The holder considers
-rows in lexical projection order and skips conflicting uses of a position.
-It separates independent hidden bindings, even when equal. This may cost
+to `prove` only. This also allows the omissions above. Two rows can use the
+same signed statement only if they agree which of its terms are public.
+Independent hidden bindings stay separate, even when equal. This may cost
 more range proofs. Required joins and credential roots remain linked.
-A short LIMIT or byte cap can cause refusal. The verifier slices the
-view in the same lexical projection order. Tied witnesses can differ.
-At a LIMIT boundary the holder may try other occurrences of the same
-tuple without replacement. Left-only OPTIONAL combinations of signed
-facts never contribute to a verified result.
+Without LIMIT the holder adds tuples in projection order and skips one that
+conflicts with every choice of witnesses for the earlier ones. With LIMIT it
+proves the first full slice in projection order that fits the byte cap. For
+that answer it minimises the views, then the encoded bytes, then the shown
+statements. The [search limits](../zkrdf/SKILL.md) apply within a proof.
+The verifier slices the view in the same lexical projection order. Tied
+witnesses can differ. At a LIMIT boundary the holder may use other
+occurrences of the same tuple without replacement. Left-only OPTIONAL
+combinations of signed facts never contribute to a verified result.
 
 Original `ZkRdf` uses compact JSON, allows a zero result limit, presents
 all matching witnesses in its chosen credentials and refuses incomparable
@@ -257,12 +278,43 @@ for original credentials. For one witness issue with
 `sparq_zkrdf::Profile::AskV3.issue(&issuer, triples)?`, authorize
 `Key::BbsAskV3(issuer.public_key())`, offer `ZkRdfAskV3.declaration()`
 and pass `&ZkRdfAskV3` at both ends. It requires a positive limit, skips
-unsupported operands, refuses directional query literals and returns
+unsupported operands, refuses literals with a base direction and returns
 `ResultKind::Contained`. The signing domains are separate.
+Single-witness credentials from PR #7604 used an earlier header and
+cannot verify under ASK v3. Reissue them with `Profile::AskV3.issue`,
+authorize `Key::BbsAskV3` and replace the offer with `ZkRdfAskV3`.
+Regenerate requests and presentations for any offer that changed,
+even when another method answered. Original ASK and matches credentials
+need no reissuance for this change.
 
-Upgrade matches verifiers first. Earlier verifiers under the same ordered
-identifier can reject positive rows if their signed facts also produce an
+For `typed-v1`, upgrade both endpoints together and regenerate affected
+presentations. Earlier holders could skip a public end-of-day timestamp
+or a noncanonical integer in VALUES or BIND. For example, midnight at the
+end of a day and at the start of the next can both contribute the same
+projected row. Both revisions can decode the other presentation and
+then reject it with `WrongAnswer` because their row counts differ.
+The credential encoding is unchanged.
+
+Upgrade ordered matches verifiers first. Earlier verifiers under the
+same ordered identifier can reject positive rows if their signed facts also produce an
 unmatched OPTIONAL row or a public operand eliminated by a FILTER.
+Earlier ordered verifiers can also reject a CONSTRUCT view across issuers
+when fully visible columns distinguish rows beyond the pair budget.
+A newer verifier can reject an older `ordered-v1` proof
+even if its CONSTRUCT graph fits. With N = `max_result_size`, all
+groups share N(N − 1)/2 pair checks. Skip these checks if a subset of
+columns distinguishes all the tuples. Each such column must use one
+common credential or fully visible facts throughout the group.
+Exceeding the allowance returns `Capacity` at verification.
+A failed holder self-check can instead yield `ResultNotProvable`.
+
+Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the
+query and the view positions instead of the engine's order. If a LIMIT or a
+repeated row leaves a choice between them, an endpoint without this rule can
+reject a proof that the other accepts. Terms with a base direction are refused,
+also by ASK v3. Upgrade both endpoints together, regenerate stored proofs with
+such rows, and reissue credentials that contain directional literals.
+
 Reissue interim `zkrdf-matches:v1` credentials and authorize `Key::BbsMatches`.
 Strict selection checks proof support after the engine applies the original
 scoped FILTERs. The verifier applies visible comparisons in the same scope.
@@ -271,7 +323,15 @@ Hidden operands still require range proofs.
 ASK v3 and matches group equivalent providers by the facts they cover.
 Strict retries check repeated variables in potential input triples.
 Try up to `sparq_zkrdf::MAX_SELECTIONS` issuer choices. Original ASK
-refuses excess choices before the search.
+refuses excess choices before the search. For a single issuer, ASK v3
+tries documents supporting a complete solution before truncating the
+search, retaining hash order within each class.
+For a large set of equivalent answers, the holder can check up to two
+extra combinations per cover. It keeps the forward choice and revisits
+choices once in reverse order to estimate shared costs. Both compete on
+actual frame size. Each distinct witness bag gets one trial per provider
+assignment. Previously priced choices are excluded
+from both the draw and the count of remaining alternatives.
 The bounded search can miss a feasible assignment. It prefers the eligible
 wallet's answer, falling back to the first feasible answer in issuer IRI
 and signed document hash order. For that answer it prefers fewer views,
@@ -303,8 +363,8 @@ to recover the correct encoding from cached JSON.
 Original ASK statement indices reveal lexical rank. New matches and
 ASK v3 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
-Issuance order is fixed per issuer and suite, so known lines constrain
-which hidden lines can precede a disclosed line.
+Relative order is stable for a signing key and suite. Key rotation can
+change it. Known lines limit which hidden lines can precede a shown line.
 Reissue older matches credentials to change their order. Views reveal
 graph sizes and stable positions can link presentations. Without DISTINCT,
 witness count and shape are visible. Multiplicities are lower bounds. The
@@ -314,7 +374,7 @@ verifier relies on issuers deduplicating triples before signing.
 
 **Answers cover only the credentials the holder presents.** The holder can omit other eligible credentials, changing counts, rankings and absence. Set `min_credentials` to at least one for non-monotone plans. Admission conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates, slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use an issuer-certified collection or an agreed dataset. Include a credential count in the query if the verifier needs to see it.
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors on all exact shapes, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v13` for direct public inputs on all exact shapes, including age and linkable answers. Regenerate setup, recompute the pinned digest of every status snapshot, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
 The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
 Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It checks the size limit, exact compact JSON round trip, `QueryRequest` type and a single exact proof method with the current profile. Duplicate members fail this check.
 Use compact JSON with object keys recursively sorted as in RFC 8785 (by UTF-16 code units), including inside arrays. Sorting by code point gives a different order for supplementary characters. The profile screen follows the active JSON number backend. Only the full reader checks the typed request. Keep array order and duplicates in result rows. This rule also covers RDF JSON parameters, SELECT statement inputs and presentations, even with `serde_json/preserve_order`.
@@ -381,7 +441,7 @@ The routing driver records checked draft cases in separate `age-*` rows.
 
 ### Linkable exact answers
 
-Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v2`
+Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v3`
 with explicit consent. The sole additional disclosures are each credential's
 stable digest and signature. **Any verifier, observer or the issuer can link
 all presentations of that credential.** ML-DSA-44 makes only the issuer
@@ -405,39 +465,65 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### Post-quantum exact answers
 
-Use `urn:sparq:vcq:method:exact-whir:v1` when both the issuer signatures and the
-proof's soundness must be post-quantum. It answers the same queries as the hidden
-exact method, with the same disclosures, and needs no setup.
+Use `urn:sparq:vcq:method:exact-whir:v1` directly through `sparq_zk_exact`.
+The zero knowledge of masked WHIR has no published proof.
 
-1. Issuers publish an ML-DSA-44 key and sign a registry root over their credential
-   messages: `columns::registry::issue`, `Registry::new`, `Registry::sign`. Give the
-   holder the credential and its `Registry::membership`.
-2. The verifier lists `IssuerKey::Registry { key, root }` issuers only (no mixing with
-   other key kinds) and calls `StoredRequest::create_pq`. Set `max_bytes` to
-   at least `Request::explain().encoded_bytes`; `1 << 20` covers every request.
-3. The holder reads with `StoredRequest::read_pq` and independently resolved issuers,
-   imports with `Imported::import_registry`, and presents with `present_pq`. Set
-   `Inputs::min_registry` to the smallest anonymity set you accept (zero, the
-   default, refuses): each root attests its leaf count (`Root::size`), and a small
-   root identifies the holder. The count is only the issuer's claim.
-   For holder binding, generate a fresh `registry::HolderSecret` (never derived from
-   a classic key), put `registry::holder_multikey(&secret)` in the credential and
-   pass the secret in `Inputs::holder_secrets`.
-4. The verifier calls `verify_pq` on the stored request.
+1. [Issue registry credentials](../merkle-credentials/SKILL.md#registry-credentials).
+   Each issuer signs private credential messages and a public registry root separately.
+2. List only `IssuerKey::Registry { key, root }` entries with a common schema.
+   Set `max_bytes` to at least `Request::explain().encoded_bytes` within the 1 MiB
+   presentation cap. Save `StoredRequest::create_pq(request, session)?`.
+3. The holder resolves current roots independently and calls `StoredRequest::read_pq`.
+   Use `Imported::import_registry(&credential, &root, &membership)?` for wallet import.
+   Set a positive `Inputs::min_registry` for **every listed root**. Zero refuses
+   before selection. The signed leaf count is an issuer claim. For binding supply
+   the private preimages in `Inputs::holder_secrets`, never derived from a classic key.
+4. Call `present_pq(origin, &wallet, &inputs, slot, select)` with an authenticated
+   origin. Consent follows self-verification. Timing can reveal cached queries.
+   Call `pq::forget_keys()` after all concurrent requests finish to clear the cache.
+5. Call `verify_pq(bytes, domain, store)` on the verifier's original request with a
+   durable shared `AcceptOnce` store. Credit only the accepted session. After restart
+   use `StoredRequest::restore_pq` with the verifier's own saved bytes, issuers and session.
+   Never restore a carrier that a holder returned.
 
-Compiled shapes are cached per process, so the timing of an answer can reveal that
-the holder handled the same query before. Call `pq::forget_keys()` after each
-request if that matters.
+For compact `LICENCE3` trust lists, pin each epoch with `TrustList::pin` and use
+`read_pinned_pq` and `restore_pinned_pq` with the exact list bytes. The presentation
+includes the list. For an ordered dataset use `Agreement::create_pq`, send its
+commitment as `input_commitment` and supply the agreement in `Inputs::agreement`.
+Keep the opening private. Reuse links presentations. Linkable suites are refused under
+this method.
 
-For an agreement on a fixed dataset, create it with `Agreement::create_pq`, set
-`input_commitment` to its commitment and pass it in `Inputs::agreement`. Pin a
-trust list with `TrustList::pin` as usual; the holder then reads with
-`StoredRequest::read_pinned_pq`. A registry root is part of its row, so pin a new
-list for each epoch. Linkable suites are refused under this method.
+### Post-quantum answers in JavaScript
+
+The unpublished [`sparq-zk-exact-wasm`](../../crates/sparq-zk-exact-wasm/README.md) crate
+runs the same verifier and holder on wasm32, in a browser worker or Node. Proofs cross
+between it and native builds. Build the bindings from source.
+
+- As verifier, call `VerifierRequest.create(JSON.stringify(template), session)`. Save `carrier()`, the issuer JSON and
+  the 32-byte session, then `VerifierRequest.restore(carrier, issuers, session)` and
+  `await verify(presentation, domain, acceptOnce)`. The callback must check the window and
+  record the challenge in one durable transaction. Only `"accepted"` accepts.
+  Parse the returned JSON for `session`, `answer` and any `select` or `graph` result.
+- As holder, call `HolderRequest.read(carrier, issuers)`, `explain()`, then
+  `present(origin, wallet, selection, minRegistry, at, clock, consent)` with a `Wallet`
+  filled by `importCredential`, `addHolderSecret` and `addStatusSnapshot`.
+  Pass wallet indices as a `Uint32Array` in dataset order. Use Rust for presenting
+  against an input commitment. JavaScript supports verification of these requests.
+- The template is JSON with `query`, `domain`, `from`, `until`, `maxBytes`, `maxResults`,
+  `minCredentials`, `maxCredentials`, `allowedTypes` and either `issuers` or
+  `trustList: {url, content}`. Optional members are `inputCommitment` and `checks`
+  (`validityTime` and `earliestCreated` in milliseconds, `holderBinding` as a list of
+  issuers where an empty list binds all, `status: {accepted, allowMissing}`). `from` and
+  `until` are seconds. Set `allowedTypes` to `["https://licensing.example/vocab#DrivingLicence"]`.
+  Parse `explainTemplate(JSON.stringify(template))` for `encodedBytes` and `firstFailure`.
+- JSON binary members use multibase `u`. Encode the bytes from `pinIssuers` for
+  `trustList.content`. Pass the raw bytes to `readPinned` and `restorePinned`.
+  Native issuers encode keys, credentials and registrations with `wire::encode_*`.
+- `Refused` is the holder's only error for a request. Keep verifier diagnostics local.
 
 ### General exact queries
 
-The [v12 upgrade](#exact-bounded-answers) applies to every schema, including closed
+The [v13 upgrade](#exact-bounded-answers) applies to every schema, including closed
 IRI projections. Mixed profiles fail before wallet selection. The upgrade itself
 preserves [signed credential encodings](../merkle-credentials/SKILL.md#signed-tables).
 Use fresh issuance for [name views](references/exact-order.md#signed-name-views)
@@ -445,7 +531,7 @@ with `columns::TEXT_SCHEMA` or [relative IRIs](references/exact-order.md#relativ
 with `columns::REFERENCE_SCHEMA` (`IRIPATH2`). Reissue provisional `IRIPATH1`
 credentials and regenerate their setup and pins. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
-`Setup::generate()` still selects the age and issuer template.
+For Groth16, `Setup::generate()` selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum credential count, check flags and `max_results` before setup. The public template query travels in the artifact. Use public example constants.
 The holder recompiles this query and compares the actual request's algebra, page selection, variable wiring and bounds with the validated template. A new challenge, policy values or different scalar constants can reuse a key if the shape matches. Never select a plan from wallet contents.
 Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
@@ -563,13 +649,13 @@ A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE tak
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
 Use [complete ranks for ordered answers](references/exact-order.md#ordering-and-aggregates). Direct copies retain scan order through transparent projections. On a complete release the verifier can order a visible quantity if the primary rank fixes every other projected value. Otherwise break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys. Unresolved ties refuse before setup.
 For an observable private cut at least one ORDER BY key must depend on a value that the query leaves free. The planner follows live operands through BIND, SELECT aliases and projections to the operator that binds them, including joins, UNION, OPTIONAL, groups, paths and GRAPH. Constants, a VALUES column with one value and variables pinned by a FILTER supply nothing. For example, `ORDER BY (1)` refuses and so does `FILTER(?x=5) ORDER BY ?x`.
-The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. A direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v12.
+The check reads the query and the schema, never the wallet or the request policy. It does not decide whether a filter can match, so an admitted page can be empty. Complete tie order still applies. A direct subject order uses all signed words. Both `Setup::generate_for` and request admission check the signed table’s 256-byte issuer IRI limit. Recheck admission and setup loading when changing compiler revisions within v13.
 Restrict SAMPLE to public choices, one possible occurrence or a fixed identity. An independent SELECT inside EXISTS starts a fresh scope and can sample public VALUES. A private mask that distinguishes individual members rules out that choice.
 Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered releases and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The exact planner separately checks bounded VALUES tables and requires the default or VERSION 1.1 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The exact planner separately checks bounded VALUES tables and requires the default or VERSION 1.2 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

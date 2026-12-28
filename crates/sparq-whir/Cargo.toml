@@ -23,3 +23,11 @@ sha2 = "0.11"
 serde_json = "1"
 # Binds that layout into the key digest, encoded as in the WHIR protocol id.
 ciborium = "0.2"
+
+# The proof masks come from the platform's entropy source, through spongefish. As in
+# the other wasm-capable crates, select getrandom's JS implementation on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

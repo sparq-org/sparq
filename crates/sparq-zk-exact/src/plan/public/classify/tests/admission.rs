@@ -113,13 +113,23 @@ fn algebra_depth_covers_flat_chains_across_forms_and_paths() {
         format!(
             "CONSTRUCT {{ <urn:s> <urn:p> ?v }} WHERE {{ VALUES ?v {{ 1 }} FILTER({expr}>0) }}"
         ),
-        format!("ASK {{ ?s {path} ?o }}"),
         format!("ASK {{ {} }}", "VALUES ?v { 1 } ".repeat(DEPTH + 1)),
     ] {
         nesting::check(&q).unwrap();
         syntax(&q);
         assert!(ExactQuery::parse(&q).is_err(), "{q}");
         refuse_live(&q);
+    }
+    // The parser balances a long sequence, so only its size is refused.
+    let q = format!("ASK {{ ?s {path} ?o }}");
+    ExactQuery::parse(&q).unwrap();
+    for slots in [1, 4] {
+        for schema in SCHEMAS {
+            assert!(matches!(
+                Plan::with_schema(&q, slots, 64, schema),
+                Err(Error::Capacity)
+            ));
+        }
     }
 }
 
@@ -160,7 +170,7 @@ fn mixed_bound_projection_prepares_the_original_once() {
             let mut report = ResourceReport::default();
             let p = Program::compile(&q, 1, 64, columns::WIDE_SCHEMA, &mut report).unwrap();
             assert!(report.public_projection);
-            let release = p.evaluate(&[]).unwrap().1;
+            let release = p.evaluate_public().unwrap().1;
             assert_eq!(release.select.as_ref().unwrap().rows, expected.rows);
             assert_eq!(take_preparation_count(), 1);
             let parsed = ExactQuery::parse(&q).unwrap();

@@ -67,60 +67,6 @@ pub(crate) fn eval_poly(poly: &[Fr], point: Fr) -> Fr {
         .fold(Fr::zero(), |acc, &c| acc * point + c)
 }
 
-/// Coefficients of the degree-`degree` polynomial with constant term `h0`, leading
-/// coefficient `lead` and the given values at `points` (`degree − 1` distinct
-/// non-zero points).
-pub(crate) fn interpolate(
-    h0: Fr,
-    lead: Fr,
-    points: &[Fr],
-    values: &[Fr],
-    degree: usize,
-) -> Vec<Fr> {
-    let n = degree - 1; // unknowns h_1 … h_{degree-1}
-    debug_assert!(points.len() == n && values.len() == n);
-    // Row for point t: Σ h_k tᵏ = h(t) − h0 − lead·t^degree.
-    let mut rows: Vec<Vec<Fr>> = points
-        .iter()
-        .zip(values)
-        .map(|(&t, &v)| {
-            let mut row = Vec::with_capacity(n + 1);
-            let mut pow = t;
-            for _ in 0..n {
-                row.push(pow);
-                pow *= t;
-            }
-            row.push(v - h0 - lead * pow);
-            row
-        })
-        .collect();
-    // Gauss–Jordan elimination on a scaled Vandermonde system.
-    for col in 0..n {
-        let pivot = (col..n)
-            .find(|&r| !rows[r][col].is_zero())
-            .expect("distinct non-zero points");
-        rows.swap(col, pivot);
-        let inv = rows[col][col].inverse().expect("non-zero pivot");
-        for x in rows[col].iter_mut() {
-            *x *= inv;
-        }
-        let pivot_row = rows[col].clone();
-        for (r, row) in rows.iter_mut().enumerate() {
-            if r != col && !row[col].is_zero() {
-                let f = row[col];
-                for (x, &p) in row.iter_mut().zip(&pivot_row) {
-                    *x -= f * p;
-                }
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(degree + 1);
-    out.push(h0);
-    out.extend(rows.iter().map(|r| r[n]));
-    out.push(lead);
-    out
-}
-
 /// `eq(r, alpha) = Π (r_i α_i + (1 − r_i)(1 − α_i))`.
 pub(crate) fn calculate_eq(r: &[Fr], alpha: &[Fr]) -> Fr {
     r.iter().zip(alpha).fold(Fr::one(), |acc, (&r, &a)| {
@@ -147,19 +93,6 @@ mod tests {
                 .map(|b| Fr::from(((x >> b) & 1) as u64))
                 .collect();
             assert_eq!(e, calculate_eq(&r, &bits));
-        }
-    }
-
-    #[test]
-    fn interpolation_recovers_coefficients() {
-        let points = [Fr::one(), -Fr::one(), Fr::from(2u64), -Fr::from(2u64)];
-        for degree in [2usize, 3, 5] {
-            let h: Vec<Fr> = (0..=degree as u64)
-                .map(|i| Fr::from(7 * i * i + 3))
-                .collect();
-            let pts = &points[..degree - 1];
-            let values: Vec<Fr> = pts.iter().map(|&t| eval_poly(&h, t)).collect();
-            assert_eq!(interpolate(h[0], h[degree], pts, &values, degree), h);
         }
     }
 }

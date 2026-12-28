@@ -1,8 +1,8 @@
 // [OPUS-5] sq-bhx (#3398): the browser-side half of the `init()` fork in js/src/wasm.ts.
 //
 // `init()` branches on `process?.versions?.node`. Every other test that goes through the
-// ESM wrapper takes the Node arm (read the `.wasm` off disk, hand the bytes to
-// `initWasm({module_or_path})`), so the `else` arm — no argument, let the wasm-pack glue resolve
+// ESM wrapper takes the Node arm (read the `.wasm` off disk, compile it, hand the module
+// to `initSync`), so the `else` arm — no argument, let the wasm-pack glue resolve
 // `new URL('sparq_wasm_bg.wasm', import.meta.url)` and `fetch` it — was only ever checked
 // by reading it.
 //

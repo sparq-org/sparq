@@ -13,15 +13,15 @@
       "suite": "ecdsa-sd-2023"
     },
     "exact-g16": {
-      "method": "urn:sparq:vcq:method:exact-g16:v1",
+      "method": "urn:sparq:vcq:method:exact-g16:v2",
       "suite": "schnorr-poseidon2-columns-v3"
     },
     "exact-g16-linkable-ed25519": {
-      "method": "urn:sparq:vcq:method:exact-g16-linkable:compact:v2",
+      "method": "urn:sparq:vcq:method:exact-g16-linkable:compact:v3",
       "suite": "ed25519-columns-link-v3"
     },
     "exact-g16-linkable-mldsa44": {
-      "method": "urn:sparq:vcq:method:exact-g16-linkable:compact:v2",
+      "method": "urn:sparq:vcq:method:exact-g16-linkable:compact:v3",
       "suite": "mldsa44-columns-link-v3"
     },
     "full": {

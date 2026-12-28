@@ -1,5 +1,7 @@
 mod choices;
 mod domains;
+mod inputs;
+mod malformed;
 mod projections;
 mod windows;
 use super::*;
@@ -76,9 +78,14 @@ fn bag(rows: &[Vec<Option<Term>>]) -> Vec<Vec<Option<String>>> {
     result.sort();
     result
 }
+// The method applies SPARQL 1.2 whether or not the query says so.
+fn labelled(query: &str) -> String {
+    format!("VERSION '1.2' {query}")
+}
 fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
+    let query = labelled(&r.query);
     if let Some(g) = &p.statement.release.graph {
-        let plain = sparq_engine::construct(graph, &r.query).unwrap();
+        let plain = sparq_engine::construct(graph, &query).unwrap();
         let expected = sparq_canon::canonicalize_nquads(
             &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
         )
@@ -87,7 +94,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
         assert_eq!(Construct::read(&g.json()).unwrap(), *g);
         assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
     } else if let Some(s) = &p.statement.release.select {
-        let plain = sparq_engine::query(graph, &r.query).unwrap();
+        let plain = sparq_engine::query(graph, &query).unwrap();
         assert_eq!(
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
@@ -120,7 +127,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
     } else {
         assert_eq!(
             p.statement.answer,
-            sparq_engine::ask(graph, &r.query).unwrap(),
+            sparq_engine::ask(graph, &query).unwrap(),
             "{}",
             r.query
         );
@@ -349,7 +356,7 @@ fn table_and_multiplicity() {
     for change in [
         |m: &mut Relation| m.slots[0].date_digest += Fr::from(1),
         |m: &mut Relation| m.slots[0].count += 1,
-        |m: &mut Relation| m.statement.release.labels[4] = Fr::from(7),
+        |m: &mut Relation| m.statement.release.labels.push(Fr::from(7)),
         |m: &mut Relation| m.slots[0].table.pages[2][1] = Default::default(),
         |m: &mut Relation| m.slots[0].table.pages[2][7][3] = Fr::from(1),
         |m: &mut Relation| m.statement.release.words[3] += Fr::from(1),
@@ -478,14 +485,15 @@ fn scoped_merge() {
 // A change in either digest calls for an explicit setup migration decision.
 #[test]
 fn ordered_program_matrices_match_the_profile() {
+    let (mut got, mut want) = (vec![], vec![]);
     for (query, slots, limit, digest) in [
         (
             C,
             1,
             8,
             [
-                170, 99, 240, 56, 230, 240, 27, 200, 162, 162, 102, 148, 217, 180, 130, 41, 177,
-                19, 20, 187, 235, 218, 123, 27, 183, 143, 131, 78, 124, 33, 144, 244,
+                136, 112, 12, 78, 113, 150, 125, 30, 225, 131, 73, 184, 77, 9, 27, 248, 79, 118,
+                92, 87, 192, 88, 179, 42, 63, 225, 113, 73, 224, 81, 254, 194,
             ],
         ),
         (
@@ -493,8 +501,8 @@ fn ordered_program_matrices_match_the_profile() {
             4,
             64,
             [
-                118, 27, 236, 237, 149, 125, 119, 31, 30, 157, 202, 178, 24, 223, 183, 0, 65, 10,
-                86, 82, 41, 150, 236, 2, 27, 81, 95, 220, 40, 64, 58, 158,
+                83, 146, 0, 119, 62, 173, 229, 87, 47, 69, 217, 217, 238, 70, 10, 203, 134, 84,
+                138, 191, 117, 218, 19, 39, 173, 147, 234, 251, 255, 66, 207, 91,
             ],
         ),
     ] {
@@ -503,8 +511,25 @@ fn ordered_program_matrices_match_the_profile() {
         r.max_results = limit;
         r.max_bytes = 1 << 18;
         r.issuers.truncate(1);
-        assert_eq!(local(r.shape().unwrap()).digest(), digest, "{query}");
+        // Compare every pin at once so one run reports all of them.
+        got.push(local(r.shape().unwrap()).digest());
+        want.push(digest);
     }
+    assert_eq!(got, want);
+}
+
+// The matrices of a template with a minted node as object.
+#[test]
+fn a_minted_object_keeps_its_matrices() {
+    let r = req("CONSTRUCT { ?s :of _:b } WHERE { ?s :amount ?v }", 1);
+    let digest = crate::artifacts::raw_matrix_digest(r.shape().unwrap());
+    assert_eq!(
+        digest,
+        [
+            130, 224, 1, 163, 98, 145, 170, 157, 16, 132, 69, 71, 169, 116, 49, 106, 150, 89, 124,
+            59, 251, 208, 140, 200, 8, 69, 108, 202, 76, 188, 19, 254
+        ]
+    );
 }
 
 #[test]
@@ -1278,8 +1303,11 @@ fn breadth_constraints() {
         }
         if rel.graph.is_some() {
             let mut m = p.clone();
-            m.statement.release.labels[0] = m.statement.release.labels[1] + Fr::from(1);
-            assert!(!valid(&t, m), "{q}");
+            // A graph without a blank node column has no labels.
+            if let Some(label) = m.statement.release.labels.first_mut() {
+                *label += Fr::from(1);
+                assert!(!valid(&t, m), "{q}");
+            }
         }
     }
 }

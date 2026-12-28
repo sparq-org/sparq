@@ -391,6 +391,7 @@ _LANE_SEEDS: dict[str, list[str]] = {
         "sparq-text-wasm",
         "sparq-shacl-wasm",
         "sparq-dl-wasm",
+        "sparq-zk-exact-wasm",
         "sparq-introspect",
         "sparq-solid",
         # sq-98c: not a bundle crate — the wasm job build+clippy-gates that
@@ -810,7 +811,8 @@ def _run(cmd: list[str], cwd: str | None = None) -> str:
             cmd, cwd=cwd, check=True, capture_output=True, text=True, timeout=180
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-        raise SelectorError(f"command failed: {' '.join(cmd)}: {exc}") from exc
+        detail = (getattr(exc, "stderr", None) or "").strip()
+        raise SelectorError(f"command failed: {' '.join(cmd)}: {exc}" + (f"\n{detail}" if detail else "")) from exc
     return out.stdout
 
 
