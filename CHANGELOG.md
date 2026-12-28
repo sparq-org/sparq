@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
 cost, applies query limits on every worker thread, and closes gaps in the ACP, ODRL and MCP
 access checks. Read the ACP and MCP entries before upgrading. It also carries every change
-merged since 0.1.9, listed below. This entry does not mean the release is published: verify
-the tagged run and every registry and release artifact. crates.io publication still waits
-on the bootstrap.
+merged since 0.1.9: the main ones are below, and the compare link at the end of this file
+shows them all. This entry does not mean the release is published: verify the tagged run
+and every registry and release artifact. crates.io publication still waits on the bootstrap.
 
 ### Changed
 
