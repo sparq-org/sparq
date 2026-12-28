@@ -24,6 +24,11 @@
 #   • We print `df -h /` before and after so the reclaimed amount is visible in
 #     the job log (and so a future regression in runner free-space is diagnosable
 #     from the log alone).
+#   • Current hosted images often start with far more room than the build needs, and
+#     deleting the SDK trees takes minutes. So the purge is SKIPPED when `/` already
+#     has MIN_FREE_GB free, which is more than the purge used to leave behind when it
+#     was written. An unreadable free-space figure purges. Pass `--always` in lanes
+#     that need every byte (coverage, archives, sanitizers).
 #   • Safe to run locally / on a non-GitHub host: every target path is guarded by
 #     existence and the whole thing is best-effort, so on a dev box where these
 #     paths do not exist it simply reports "nothing to reclaim" and exits 0.
@@ -33,6 +38,15 @@ set -uo pipefail
 echo "::group::Free runner disk — before"
 df -h / || true
 echo "::endgroup::"
+
+MIN_FREE_GB=60
+if [ "${1:-}" != "--always" ]; then
+  free_kb="$(df -Pk / 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [[ "$free_kb" =~ ^[0-9]+$ ]] && [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ]; then
+    echo "at least ${MIN_FREE_GB} GB free already: nothing to reclaim"
+    exit 0
+  fi
+fi
 
 # Large pre-installed toolchains/SDKs this Rust workspace never builds against.
 # Order: biggest reclaim first. `sudo` because they live under system prefixes on

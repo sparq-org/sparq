@@ -165,3 +165,64 @@ impl CompareTerm for Ordered<'_> {
 pub(super) fn compare(a: &Term, b: &Term) -> Ordering {
     compare_terms(&Ordered::new(a), &Ordered::new(b)).unwrap_or(Ordering::Equal)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sh:orderBy` sorts with this comparator, so a cycle could make that sort panic.
+    #[test]
+    fn compare_is_a_total_order() {
+        let mut terms: Vec<Term> = vec![NamedNode::new_unchecked("http://ex/a").into()];
+        terms.push(oxrdf::BlankNode::new_unchecked("b").into());
+        for (datatype, lexicals) in [
+            ("boolean", "0 1 false true maybe 2 TRUE"),
+            ("integer", "0 -0 +1 2 10 9007199254740993 170141183460469231731687303715884105728 abc 1.5"),
+            ("decimal", "0.1 1.0 1701411834604692317316873037158841057.27 1701411834604692352734621658681180161 1e0"),
+            ("double", "NaN INF -INF -0.0 0.1 1 9007199254740992 1.7014118346046924E36 inf"),
+            ("float", "NaN 0.1 16777217 1E39 nan"),
+            ("dateTime", "2024-03-15T12:00:00-01:00 2024-03-15T14:00:00+01:00 2024-03-15T13:00:00 2024-03-16T03:00:00 garbage"),
+            ("dateTimeStamp", "2024-03-15T13:00:00Z 2024-03-15T13:00:00"),
+            ("date", "2024-03-15 2024-03-15Z 2024-03-15+14:00 2024-03-14-12:00 2024-13-01"),
+            ("time", "13:00:00 13:00:00Z 14:00:00+01:00 noon"),
+            ("duration", "P1Y P12M P30D x"),
+            ("string", "1 2 10 true a"),
+        ] {
+            let datatype =
+                NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{datatype}"));
+            terms.extend(
+                lexicals
+                    .split(' ')
+                    .map(|v| Literal::new_typed_literal(v, datatype.clone()).into()),
+            );
+        }
+        for (value, tag) in [("a", "en"), ("a", "fr"), ("1", "en")] {
+            terms.push(Literal::new_language_tagged_literal_unchecked(value, tag).into());
+        }
+        terms.push(Literal::new_typed_literal("1", NamedNode::new_unchecked("http://ex/d")).into());
+        for object in terms.clone() {
+            terms.push(Term::Triple(Box::new(oxrdf::Triple::new(
+                NamedNode::new_unchecked("http://ex/s"),
+                NamedNode::new_unchecked("http://ex/p"),
+                object,
+            ))));
+        }
+        let n = terms.len();
+        let order: Vec<Vec<Ordering>> = terms
+            .iter()
+            .map(|a| terms.iter().map(|b| compare(a, b)).collect())
+            .collect();
+        for i in 0..n {
+            for j in 0..n {
+                let (a, b) = (&terms[i], &terms[j]);
+                assert_eq!(order[i][j], order[j][i].reverse(), "{a} / {b}");
+                for k in 0..n {
+                    let cycle = order[i][j] != Ordering::Greater
+                        && order[j][k] != Ordering::Greater
+                        && order[i][k] == Ordering::Greater;
+                    assert!(!cycle, "{a} <= {b} <= {}", terms[k]);
+                }
+            }
+        }
+    }
+}

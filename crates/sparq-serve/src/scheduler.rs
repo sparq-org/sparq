@@ -337,6 +337,7 @@ impl<T: Send + 'static> Scheduler<T> {
             workers.push(
                 thread::Builder::new()
                     .name("sparq-serve-sched".into())
+                    .stack_size(crate::THREAD_STACK)
                     .spawn(move || worker_loop(queues, completed, cap))
                     .expect("spawn scheduler worker"),
             );

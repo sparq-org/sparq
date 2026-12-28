@@ -289,6 +289,9 @@ pub mod oblivious;
 // secret keys WITHOUT opening it is honestly gated on secure-compare
 // (sq-rrz4/sq-dvuc). See the module docs for the residual-leakage statement.
 pub mod oblivious_join;
+// #2990: a noised output size with a privacy budget per relying party, on top of
+// `oblivious_join`.
+pub mod dp;
 // sq-tg6b: the NETWORK tier of the MPC benchmark matrix. `transport`
 // is the REAL multi-process loopback transport (Tier 2) — each party is its own
 // PROCESS exchanging the actual protocol messages over a socket, so wall-clock
@@ -453,6 +456,10 @@ pub use oblivious_join::{
     OutputSlot, PayloadWidths, RecipientOutputShares,
     MAX_OUTPUT_BOUND, MAX_PAYLOAD_ARITY, MAX_PAYLOAD_TERM_BYTES,
     MAX_SLOT_LIMBS, MAX_SLOT_WORK,
+};
+pub use dp::{
+    dp_join_output, dp_set_output_to_recipient, BudgetAccount, BudgetLedger, DpOutputCost,
+    DpParams, DpRelease, Ratio, MAX_NOISE_SHIFT,
 };
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.

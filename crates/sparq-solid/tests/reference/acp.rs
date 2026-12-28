@@ -16,6 +16,9 @@
 //! - **Cumulative inheritance.** `acp:accessControl` applies to the resource itself;
 //!   `acp:memberAccessControl` applies to members (IRI-structural descendants), accruing
 //!   from EVERY ancestor (the ACP difference from WAC's nearest-wins shadowing).
+//! - **Supported terms.** An ACR stating a term this evaluator could not decide by (a matcher
+//!   attribute, named individual or mode it does not know) withholds the resource it governs
+//!   and everything below it, as does an ACR that uses a node of such a document.
 //! - **Fail-closed.** A resource with no applicable, satisfied allow policy is denied.
 //!
 //! This code shares NO logic with `materialize.rs` / `rules/*.n3`: the policy-satisfaction
@@ -111,6 +114,144 @@ pub struct AcpModel {
     matchers: BTreeMap<String, Matcher>,
     /// Every concrete protected resource graph present (so containment anchors are known).
     resources: BTreeSet<String>,
+    /// Resources whose ACR states an unsupported term, or uses a node of one that does.
+    withheld: BTreeSet<String>,
+}
+
+/// Whether the ACR statement `q` uses only ACP terms this evaluator can decide by. Written from
+/// ACP §4 as a list of the statements it lets through.
+fn supported(q: &Quad) -> bool {
+    let object = q.object.iri().unwrap_or_default();
+    let Some(local) = q.predicate.strip_prefix(ACP) else {
+        if q.predicate.ends_with("rdf-schema#subPropertyOf") {
+            return !object.starts_with(ACP);
+        }
+        return !(q.predicate.ends_with("22-rdf-syntax-ns#type")
+            && object.ends_with("acp#AlwaysSatisfiedRestriction"));
+    };
+    let individuals: &[&str] = match local {
+        "agent" => &[
+            "PublicAgent",
+            "AuthenticatedAgent",
+            "CreatorAgent",
+            "OwnerAgent",
+        ],
+        "client" => &["PublicClient"],
+        "issuer" => &["PublicIssuer"],
+        "vc" => &[],
+        "allow" | "deny" => {
+            return !object.is_empty()
+                && !object.starts_with(ACP)
+                && object != "http://xmlns.com/foaf/0.1/Agent"
+                && (!object.starts_with(ACL) || RefMode::from_acl_iri(object).is_some())
+        }
+        _ => {
+            return matches!(
+                local,
+                "resource"
+                    | "accessControlResource"
+                    | "accessControl"
+                    | "memberAccessControl"
+                    | "apply"
+                    | "allOf"
+                    | "anyOf"
+                    | "noneOf"
+                    | "access"
+            )
+        }
+    };
+    match object.strip_prefix(ACP) {
+        Some(name) => individuals.contains(&name),
+        None => {
+            !object.is_empty()
+                && !object.starts_with(ACL)
+                && object != "http://xmlns.com/foaf/0.1/Agent"
+        }
+    }
+}
+
+/// The resources governed by an ACR with an unsupported statement or matcher or a deny on
+/// itself, or by one that names an access control, policy or matcher of such an ACR, however
+/// indirectly.
+fn withheld(quads: &[Quad]) -> BTreeSet<String> {
+    let acrs = || quads.iter().filter(|q| q.graph.ends_with(ACR_SUFFIX));
+    // Nodes with a statement that is neither ACP's nor an annotation; on a matcher it would be
+    // an attribute this evaluator does not know.
+    let extended: BTreeSet<&str> = acrs()
+        .filter(|q| {
+            ![
+                ACP,
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                "http://www.w3.org/2000/01/rdf-schema#",
+                "http://purl.org/dc/terms/",
+                "http://purl.org/dc/elements/1.1/",
+                "http://www.w3.org/2004/02/skos/core#",
+                "http://www.w3.org/ns/prov#",
+            ]
+            .iter()
+            .any(|known| q.predicate.starts_with(known))
+        })
+        .map(|q| q.subject.as_str())
+        .collect();
+    let extended_matcher = |q: &Quad| {
+        let object = q.object.iri().unwrap_or_default();
+        let attribute = ["agent", "client", "issuer", "vc"]
+            .iter()
+            .any(|a| q.predicate.strip_prefix(ACP) == Some(a));
+        let role = ["allOf", "anyOf", "noneOf"]
+            .iter()
+            .any(|r| q.predicate.strip_prefix(ACP) == Some(r));
+        ((attribute || object.strip_prefix(ACP) == Some("Matcher"))
+            && extended.contains(q.subject.as_str()))
+            || (role && extended.contains(object))
+    };
+    // A policy an ACR states for itself (`acp:access`) is not evaluated, so it may not deny.
+    let denying: BTreeSet<&str> = acrs()
+        .filter(|q| q.predicate.strip_prefix(ACP) == Some("deny"))
+        .map(|q| q.subject.as_str())
+        .collect();
+    let denies_acr_access = |q: &Quad| {
+        q.predicate.strip_prefix(ACP) == Some("access")
+            && q.object.iri().is_some_and(|o| denying.contains(o))
+    };
+    let mut out: BTreeSet<&str> = acrs()
+        .filter(|q| !supported(q) || extended_matcher(q) || denies_acr_access(q))
+        .map(|q| q.graph.as_str())
+        .collect();
+    loop {
+        let more: Vec<&str> = acrs()
+            .filter(|q| !out.contains(q.graph.as_str()))
+            .filter(|q| {
+                matches!(
+                    q.predicate.strip_prefix(ACP),
+                    Some(
+                        "accessControl"
+                            | "memberAccessControl"
+                            | "apply"
+                            | "allOf"
+                            | "anyOf"
+                            | "noneOf"
+                            | "access"
+                    )
+                )
+            })
+            .filter(|q| {
+                q.object
+                    .iri()
+                    .and_then(|o| o.split('#').next())
+                    .is_some_and(|doc| out.contains(doc))
+            })
+            .map(|q| q.graph.as_str())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        out.extend(more);
+    }
+    out.iter()
+        .filter_map(|acr| acr.strip_suffix(ACR_SUFFIX))
+        .map(str::to_owned)
+        .collect()
 }
 
 impl AcpModel {
@@ -125,7 +266,10 @@ impl AcpModel {
     }
 
     fn from_quads(quads: &[Quad]) -> AcpModel {
-        let mut model = AcpModel::default();
+        let mut model = AcpModel {
+            withheld: withheld(quads),
+            ..AcpModel::default()
+        };
         // ACR-graph → (resource it binds); a control node carries its scope (member?) and
         // its applied policies. We resolve these in two passes since N-Quads are unordered.
         let mut acr_resource: BTreeMap<String, String> = BTreeMap::new(); // acr graph → resource
@@ -191,8 +335,15 @@ impl AcpModel {
         // sq-61uvs: an ACR is a control document, not an ordinary member
         // resource. A member Read/Write policy must not disclose it. ACP has no WAC-style
         // Control-to-control-document translation, so this corpus surface fails closed.
-        if req.resource.ends_with(ACR_SUFFIX)
-            && matches!(req.mode, RefMode::Read | RefMode::Write)
+        if req.resource.ends_with(ACR_SUFFIX) && matches!(req.mode, RefMode::Read | RefMode::Write)
+        {
+            return RefDecision::Deny;
+        }
+
+        if self
+            .withheld
+            .iter()
+            .any(|w| w == req.resource || is_structural_descendant(w, req.resource))
         {
             return RefDecision::Deny;
         }
