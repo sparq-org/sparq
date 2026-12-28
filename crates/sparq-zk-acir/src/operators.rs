@@ -381,9 +381,7 @@ impl Context<'_> {
                 .cloned()
                 .into_iter()
                 .collect(),
-            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
-                self.join(*a, *b, schema, false)
-            }
+            Operator::Join(a, b) => self.join(*a, *b, schema, false),
             Operator::Closed(Closed::LeftJoin {
                 left,
                 right,
@@ -603,9 +601,7 @@ pub(crate) fn evaluate(
             Operator::Closed(Closed::GraphScan {
                 context: Some(id), ..
             }) => dead(id),
-            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
-                dead(a) || dead(b)
-            }
+            Operator::Join(a, b) => dead(a) || dead(b),
             Operator::Closed(Closed::Filter { input, .. }) | Operator::Filter(input, _) => {
                 dead(input)
             }

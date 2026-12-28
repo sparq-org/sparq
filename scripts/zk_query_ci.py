@@ -181,7 +181,14 @@ OPENING_AND_EXPRESSION_CONTRACTS = (
     "expr_binding_tests::bind_error_is_unbound",
     "expr_binding_tests::computed_numeric_canonical_lexical",
 )
-NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
+
+def operator_contract(name: str) -> str:
+    module = "ops_closed_join" if name.startswith(("join_", "rows_join_")) else "ops_core_tests"
+    return f"{module}::{name}"
+
+
+NOIR_FILTERS = tuple(operator_contract(f"{op}_") for op in OPERATORS) + (
+    "ops_closed_join::rows_join_", "ops_closed_join::values_unbound_", "ops_closed_join::blank_scope_",
     "ops_core_scan_tests::indexed_scan_",
     "ops_path_tests::",
     "ops_core_tests::rows_", "ops_core_reads::", "ops_core_suite::table_identity_", "ops_core_tests::identity_",
@@ -256,9 +263,9 @@ def listed_core_tests(output: str) -> set[str]:
 
 def check_noir_listing(output: str) -> int:
     names = listed_core_tests(output)
-    required = {f"ops_core_tests::{op}_{case}" for op in OPERATORS
+    required = {operator_contract(f"{op}_{case}") for op in OPERATORS
                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
-    required |= {f"ops_core_tests::{name}" for name in ROWS_CONTRACTS}
+    required |= {operator_contract(name) for name in ROWS_CONTRACTS}
     required |= {f"ops_core_scan_tests::{name}" for name in INDEXED_SCAN_CONTRACTS}
     required.update(REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS)
     if not required <= names or not any(n.startswith("ops_core_reads::") for n in names):

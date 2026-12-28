@@ -145,42 +145,6 @@ pub(crate) fn bind_scan_cell(first: TermCell, next: TermCell) -> (bool, TermCell
     (!first.bound | same_term(first, next), if first.bound { first } else { next })
 }
 
-/// Each output column maps to a source column, or its source width for absent.
-pub fn join<let A: u32, let B: u32, let R: u32, let VA: u32, let VB: u32, let V: u32>(
-    left: Table<A, VA>, right: Table<B, VB>,
-    left_cols: [u32; V], right_cols: [u32; V], out: Table<R, V>,
-) {
-    check_table(left); check_table(right);
-    check_table(out);
-    let mut seen=[false;R];
-    for i in 0..A {for j in 0..B {
-        let mut row=[unbound();V];
-        let mut compatible=(i<left.len)&(j<right.len);
-        for v in 0..V {
-            assert((left_cols[v]<=VA)&(right_cols[v]<=VB),"join column");
-            let mut a=unbound();let mut b=unbound();
-            for c in 0..VA {if c==left_cols[v] {a=left.rows[i][c];}}
-            for c in 0..VB {if c==right_cols[v] {b=right.rows[j][c];}}
-            compatible=compatible&(!a.bound|!b.bound|same_term(a,b));
-            row[v]=if a.bound {a} else {b};
-        }
-        let mut found=false;
-        let mut metadata=[[0 as Field;4];V];
-        // Consume the first unused occurrence in this output identity run.
-        // Equal bindings retain the source-pair order and their full payloads.
-        for r in 0..R {
-            let hit=compatible&(r<out.len)&!seen[r]&!found&same_row(row,out.rows[r]);
-            found=found|hit;seen[r]=seen[r]|hit;
-            for v in 0..V {let fields=crate::table::metadata_fields(out.rows[r][v]);
-                for f in 0..4 {metadata[v][f]=metadata[v][f]+hit as Field*fields[f];}
-            }
-        }
-        assert(found==compatible,"join completeness or capacity");
-        for v in 0..V {assert(!compatible|(metadata[v]==crate::table::metadata_fields(row[v])),"join source payload");}
-    }}
-    for r in 0..R {assert((r>=out.len)|seen[r],"join extra binding");}
-}
-
 pub struct Boolean { pub value: bool, pub is_error: bool }
 
 pub fn filter<let A: u32, let R: u32, let V: u32>(

@@ -428,11 +428,11 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
         .unwrap();
     assert_eq!(
         generate(&exact.plan).unwrap().name,
-        "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
+        "query_3fb3172b07e42c2e56ce03dfe484695692042c653883165f479611b7620eaa94"
     );
     assert_eq!(
         generate(&rounded.plan).unwrap().name,
-        "query_84db884431f7b091d40a8838b7817629135fa8dacaa4fee97d4a107c996a9403"
+        "query_615a571bdf057e9b1dae166dee967e662b09db7adf79ff4f1183ca8ea72bdd68"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),

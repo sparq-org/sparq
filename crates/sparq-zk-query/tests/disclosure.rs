@@ -240,11 +240,11 @@ fn hashes_commit_to_residuals_even_when_the_proved_columns_match() {
     }
     assert!(a
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x07"));
+        .starts_with(b"sparq.noir-query.plan\0\x12\0\0\0\0"));
     let untouched = lower("SELECT ?s WHERE {?s ?p ?x FILTER(?x>3)}", B).unwrap();
     assert!(untouched
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x06"));
+        .starts_with(b"sparq.noir-query.plan\0\x12\0\0\0\0"));
 }
 
 #[test]

@@ -87,8 +87,7 @@ pub(super) fn evaluate(
         (all, row)
     };
     Ok(match op {
-        C::Join { left, right }
-        | C::LeftJoin {
+        C::LeftJoin {
             left,
             right,
             condition: None,
@@ -100,7 +99,7 @@ pub(super) fn evaluate(
             schema(*right),
             vars,
             node.output.capacity as usize,
-            matches!(op, C::LeftJoin { .. }).then_some(plan.nodes[*right as usize].output.capacity),
+            Some(plan.nodes[*right as usize].output.capacity),
         )?
         .into_iter()
         .map(|(row, _)| row)

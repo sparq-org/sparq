@@ -2,7 +2,6 @@ use sparq_zk_query::{
     capacity::Bounds,
     lower::lower,
     plan::{Operator, Parameter},
-    plan_closed::ClosedOperator,
     Error,
 };
 
@@ -123,7 +122,7 @@ fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     assert!(p
         .nodes()
         .iter()
-        .any(|n| matches!(n.operator, Operator::Closed(ClosedOperator::Join { .. }))));
+        .any(|n| matches!(n.operator, Operator::Join(..))));
     assert!(p.parameters().contains(&Parameter::Index(2)));
     assert!(p.parameters().contains(&Parameter::Index(1)));
     assert_eq!(p.result_schema().variables.len(), 1);
@@ -173,7 +172,7 @@ fn public_bounds_select_buckets_and_private_counts_only_refuse() {
 
 #[test]
 fn solid_credential_and_quad_buckets_are_public_and_bounded() {
-    for quads in [8, 16, 64, 128, 256] {
+    for quads in [4, 8, 16, 32, 64, 128, 256] {
         let bounds = Bounds {
             credentials: 4,
             quads_per_credential: quads,
@@ -390,7 +389,7 @@ fn optional_envelope_consumers_are_part_of_circuit_identity() {
 }
 
 #[test]
-fn compact_optional_bounds_preserve_the_existing_exists_capture_hash() {
+fn compact_optional_bounds_pin_the_exists_capture_hash() {
     use sparq_zk_query::{plan::GenerationMode, statement::hex};
     let plan = lower(
         "ASK { VALUES ?i { <urn:other> } FILTER EXISTS {
@@ -405,12 +404,12 @@ fn compact_optional_bounds_preserve_the_existing_exists_capture_hash() {
     .unwrap();
     assert_eq!(
         hex(plan.hash_for(GenerationMode::Operator)),
-        "0x772e5ed06195de37368eae6a588635725b1a95de6a633e93d9e10760bed7f3a3"
+        "0xb784e1c5bb8776c6f73f4bd70182ef4f2c2dfc0790b15b75248dd896b5faf875"
     );
 }
 
 #[test]
-fn extended_plan_capability_bytes_are_stable() {
+fn plan_capability_bytes_are_stable() {
     let prefix = b"sparq.noir-query.plan\0";
     // A public term can enlarge a read even without any scalar operation.
     let wide = format!(
@@ -418,7 +417,7 @@ fn extended_plan_capability_bytes_are_stable() {
         "a".repeat(66)
     );
     for (query, expected) in [
-        ("ASK {}", &[6][..]),
+        ("ASK {}", &[18, 0, 0, 0, 0][..]),
         (wide.as_str(), &[18, 2, 0, 0, 0]),
         (
             "SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x }",
@@ -451,10 +450,10 @@ fn extended_plan_capability_bytes_are_stable() {
     }
 }
 
-/// Full encodings pin the legacy operators and the order of every extended
+/// Full encodings pin the default releases and the order of every extended
 /// header field, including member bounds and per-column lexical dimensions.
 #[test]
-fn stored_operator_bytes_cover_legacy_and_combined_features() {
+fn stored_operator_bytes_cover_default_and_combined_features() {
     use sparq_zk_query::plan::GenerationMode;
     use std::fmt::Write;
     let bounds = Bounds {
@@ -467,19 +466,19 @@ fn stored_operator_bytes_cover_legacy_and_combined_features() {
         (
             "SELECT ?x WHERE { ?s <urn:p> ?x }",
             concat!(
-                "73706172712e6e6f69722d71756572792e706c616e0006000100000004000000020000000400000040000000",
-                "4100000020000000290000000100000020000000200000000400000000000100000001000000000200000002",
-                "0000000002000000000000000100000009000000000001000000000001000000020000000001000000010000",
-                "000400000000",
+                "73706172712e6e6f69722d71756572792e706c616e0012000000000000000000000000000000000000000000",
+                "0000000000000000000001000000040000000200000004000000400000004100000020000000290000000100",
+                "0000200000002000000004000000000001000000010000000002000000020000000002000000000000000100",
+                "000009000000000001000000000001000000020000000001000000010000000400000000",
             ),
         ),
         (
             "SELECT ?x WHERE { ?s <urn:p> ?x } ORDER BY ?x",
             concat!(
-                "73706172712e6e6f69722d71756572792e706c616e0007000001000000000000000000000000000000000001",
-                "0000000400000002000000040000004000000041000000200000002900000001000000200000002000000004",
-                "0000000000010000000100000000020000000200000000020000000000000001000000090000000000010000",
-                "00000001000000020000000001000000010000000400000000",
+                "73706172712e6e6f69722d71756572792e706c616e0012000000000000000000000000000000000000010000",
+                "0000000000000000000000000000000100000004000000020000000400000040000000410000002000000029",
+                "0000000100000020000000200000000400000000000100000001000000000200000002000000000200000000",
+                "0000000100000009000000000001000000000001000000020000000001000000010000000400000000",
             ),
         ),
         (
@@ -535,12 +534,90 @@ fn stored_operator_bytes_cover_legacy_and_combined_features() {
         }
         assert_eq!(actual, expected, "{query}");
         let offset = b"sparq.noir-query.plan\0".len();
-        if bytes[offset] == 18 {
-            for bit in 0..32 {
-                let mut altered = bytes.clone();
-                altered[offset + 1 + bit / 8] ^= 1 << (bit % 8);
-                assert!(!plan.recognizes_shape(mode, &altered), "{query}, bit {bit}");
-            }
+        assert_eq!(bytes[offset], 18);
+        for bit in 0..32 {
+            let mut altered = bytes.clone();
+            altered[offset + 1 + bit / 8] ^= 1 << (bit % 8);
+            assert!(!plan.recognizes_shape(mode, &altered), "{query}, bit {bit}");
         }
+    }
+}
+
+#[test]
+fn worked_plan_example_matches_the_specification() {
+    use std::fmt::Write;
+    let plan = lower(
+        "SELECT DISTINCT ?x WHERE { ?x <http://example.org/age> ?y FILTER(?y * 2 > 40) }",
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap();
+    let mut bytes = String::new();
+    for byte in plan.canonical_bytes() {
+        write!(&mut bytes, "{byte:02x}").unwrap();
+    }
+    let expected = concat!(
+        "73706172712e6e6f69722d71756572792e706c616e00124708000002000000010000002f0000002232225e5e",
+        "3c687474703a2f2f7777772e77332e6f72672f323030312f584d4c536368656d6123696e74656765723e0200",
+        "000030000000223430225e5e3c687474703a2f2f7777772e77332e6f72672f323030312f584d4c536368656d",
+        "6123696e74656765723e05000000000000000100000001000000010000000200000001000000030000000100",
+        "0000040000000100000001000000010000000100000041000000400000001000000001000000000000000000",
+        "0000000002010000000400000002000000040000004000000041000000200000002900000001000000200000",
+        "0020000000040000000000050000000300000000000006000000040000000002000000000000000100000009",
+        "0000000000010000000000010000000400000000030000000000000001000000020000000835000000140000",
+        "0000010000000200000007580200000000000100000001030748020000000000010000000001010000000100",
+        "0102000000010400000000030000000000000001000000020000000301000000000002000000040000000002",
+        "0000000000000001000000040200000004000000000100000000000000040300000002000000000100000000",
+        "0000000504000000",
+    );
+    assert_eq!(bytes, expected);
+    assert_eq!(
+        sparq_zk_query::statement::hex(plan.hash()),
+        "0x128778bc091cd896b177c575fd1906f151e27e53a81d7ffd41867e36b7c94dbe"
+    );
+}
+
+#[test]
+fn per_slot_quad_limits_round_up_through_32() {
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 33,
+        rows_per_table: 2,
+    };
+    let plan = lower("ASK {}", bounds)
+        .unwrap()
+        .with_credential_quad_bounds(&[16, 17, 32, 33])
+        .unwrap();
+    assert_eq!(plan.credential_quad_capacities(), vec![16, 32, 32, 64]);
+}
+
+#[test]
+fn in_list_capacity_is_encoded_only_in_filter_expressions() {
+    // Table 3 uses the same expression inside Filter and BindBoolean,
+    // with the list capacity present only for the former.
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    for (query, expected) in [
+        (
+            "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?x FILTER(?x IN (1,2)) }",
+            "0xc7e89066117fc34a518b6cf3a1f2270b1429fb49b57de068113a4de865a2f0bc",
+        ),
+        (
+            "SELECT DISTINCT ?s (?x IN (1, 2) AS ?y) WHERE { ?s <urn:p> ?x }",
+            "0xb26921be3737e205d737ddfd6405a2f7200122a1adcba47e9c8ff27eb44e3b79",
+        ),
+    ] {
+        let plan = lower(query, bounds).unwrap();
+        assert_eq!(
+            sparq_zk_query::statement::hex(plan.hash()),
+            expected,
+            "{query}"
+        );
     }
 }

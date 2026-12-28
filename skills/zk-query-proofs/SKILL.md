@@ -170,13 +170,17 @@ GROUP_CONCAT over them has no value, as for blank nodes.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
 (including datatype IRIs) with up to 128 language-tag bytes. The same
 profile applies to active and padded openings for all issuer suites.
-Request bounds can select up to four
-credentials, 256 quads per credential and 64 result rows. A direct scan
+Request bounds can select up to four credentials, 256 quads per credential
+and 64 result rows. Each public quad limit rounds up to the first fitting
+bucket in 4, 8, 16, 32, 64, 128 or 256. A direct scan
 feeding a private sort, DISTINCT or an aggregate reserves enough slots
 for all requested quads. This includes a single implicit group and a
 DISTINCT whose ORDER BY uses only released columns. It covers intervening projections,
-filters, aliases and groups. A private inner join uses the product of its
-input bounds unless the query gives a tighter limit. A direct scan contributes
+filters, aliases and groups. Every inner join uses `Operator::Join` (tag 2)
+and a checked private pair of input indices for each output occurrence.
+The input capacities may multiply to at most 2²⁰. The output has its own
+row bucket. Private reductions reserve the product of the input bounds
+unless the query gives a tighter limit. A direct scan contributes
 at most one match per row when the other input binds its entire variable
 tuple. Scans with different fixed predicates split the quad budget.
 A private sort over OPTIONAL keeps all matching extensions and one
@@ -204,10 +208,11 @@ own identity even if absent. A variable midpoint in `:p*/:q*` must
 occur in the graph to start a zero-length suffix. The default-graph
 plan can restrict the suffix to the private prefix's midpoints and
 retains one result per matching route. The plan encoding binds both the
-prefix table and the column used by `PathReach.origins`. Extended shapes
-use the [version 18 capability word](references/noir-expressions.md#plan-encoding).
-`plan.recognizes_shape(mode, bytes)` also accepts matching version 6 and 7
-plans. Derive the active program and verification key from the current plan.
+prefix table and the column used by `PathReach.origins`. Every plan includes
+the [version 18 capability word](references/noir-expressions.md#plan-encoding)
+and release record, even when both take their default values.
+`plan.recognizes_shape(mode, bytes)` accepts only the current encoding for
+that mode. Derive the active program and verification key from the current plan.
 When a CONSTRUCT template omits WHERE bindings, the planner keeps
 matching rows through any ordered window and then removes duplicate
 template bindings. Templates with fresh blank nodes keep each occurrence.

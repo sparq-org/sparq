@@ -1,6 +1,6 @@
 //! Exact bounded join with a private inverse mapping for the canonical output.
 //! Complete pair counting and ordered equal-binding runs constrain a bijection.
-use crate::table::{TermCell,Table,check_table,equal_row,same_row};
+use crate::table::{TermCell,Table,empty,unbound,check_table,equal_row,same_row};
 use crate::ops_closed_common::compatible;
 
 pub fn join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
@@ -21,7 +21,7 @@ fn checked_join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
     left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
     pairs:[[u32;2];R],optional:bool,out:Table<R,V>) {
     // Every left occurrence contributes at most max(1, B) rows.
-    std::static_assert((A as u64) * (B as u64) <= 0xffffffff, "closed join pair count");
+    std::static_assert((A as u64) * (B as u64) <= 1048576, "closed join pair count");
     check_table(left);check_table(right);check_table(out);
     for v in 0..V {assert((ac[v]<=VA)&(bc[v]<=VB),"join column");}
     let mut count: u32 = 0;
@@ -128,3 +128,120 @@ fn path_join_at_last_slot(pair: [u32; 2]) {
 fn order_profile_path_join() { path_join_at_last_slot([63, 0]); }
 #[test(should_fail_with = "join pair compatibility")]
 fn order_profile_path_join_reject_wrong_edge() { path_join_at_last_slot([62, 0]); }
+
+fn two() -> Table<4, 1> { Table { rows: [[iri(1)], [iri(2)], [unbound()], [unbound()]], len: 2 } }
+fn one() -> Table<4, 1> { Table { rows: [[iri(1)], [unbound()], [unbound()], [unbound()]], len: 1 } }
+
+fn rows_literal(enc:Field,key:Field) -> TermCell {
+    TermCell {bound:true,kind:3,enc,key_class:1,key,dt:5,lang:7,scope:0}
+}
+
+#[test]
+fn join_honest() { join(two(),Table {rows:[[]],len:1},[0],[0],[[0,0],[1,0],[0,0],[0,0]],two()); }
+
+#[test(should_fail_with = "operator length")]
+fn join_missing() { join(two(),Table {rows:[[]],len:1},[0],[0],[[0,0],[1,0],[0,0],[0,0]],one()); }
+
+#[test(should_fail_with = "operator length")]
+fn join_extra() { join(two(),Table {rows:[[]],len:1},[0],[0],[[0,0],[1,0],[0,0],[0,0]],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
+
+#[test(should_fail_with = "table order")]
+fn join_reordered() { join(two(),Table {rows:[[]],len:1},[0],[0],[[0,0],[1,0],[0,0],[0,0]],Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
+
+#[test(should_fail_with = "table padding")]
+fn join_padding() { join(two(),Table {rows:[[]],len:1},[0],[0],[[0,0],[1,0],[0,0],[0,0]],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
+
+#[test(should_fail_with = "operator capacity")]
+fn join_overflow() { join(two(),two(),[0,1],[1,0],[[0,0];2],empty::<2,2>()); }
+
+#[test]
+fn blank_scope_join() {
+    let mut a = iri(1); a.kind = 2; a.scope = 1;
+    let mut b = a; b.scope = 2;
+    join(Table{rows:[[a]],len:1},Table{rows:[[b]],len:1},[0],[0],[[0,0];2],empty::<2,1>());
+}
+#[test]
+fn values_unbound_join_compatibility_preserves_multiplicity() {
+    join(Table{rows:[[unbound()],[iri(1)]],len:2},Table{rows:[[iri(1)]],len:1},[0],[0],[[0,0],[1,0]],Table{rows:[[iri(1)],[iri(1)]],len:2});
+}
+
+#[test(should_fail_with = "join column")]
+fn join_column_must_belong_to_the_schema() {
+    join(empty::<2,1>(),empty::<2,1>(),[2],[0],[[0,0];2],empty::<2,1>());
+}
+
+fn rows_join_payload(out:TermCell) {
+    join(Table{rows:[[rows_literal(9,11)]],len:1},Table{rows:[[]],len:1},
+        [0],[0],[[0,0]],Table{rows:[[out]],len:1});
+}
+#[test]
+fn rows_join_preserves_bag_multiplicity() {
+    let left=Table{rows:[[iri(1)],[iri(1)]],len:2};
+    join(left,Table{rows:[[]],len:1},[0],[0],[[0,0],[1,0]],left);
+}
+#[test(should_fail_with = "operator capacity")]
+fn rows_join_cannot_reuse_an_output_occurrence() {
+    join(Table{rows:[[iri(1)],[iri(1)]],len:2},Table{rows:[[]],len:1},[0],[0],[[0,0]],
+        Table{rows:[[iri(1)]],len:1});
+}
+#[test(should_fail_with="operator length")]
+fn rows_join_cannot_emit_a_pair_twice() {
+    join(Table{rows:[[iri(1)]],len:1},Table{rows:[[]],len:1},[0],[0],[[0,0];2],
+        Table{rows:[[iri(1)],[iri(1)]],len:2});
+}
+#[test]
+fn rows_join_preserves_duplicate_payload_order() {
+    let left=Table{rows:[[rows_literal(9,11)],[rows_literal(9,22)]],len:2};
+    join(left,Table{rows:[[]],len:1},[0],[0],[[0,0],[1,0]],left);
+}
+#[test(should_fail_with="operator rows")]
+fn rows_join_refuses_swapped_duplicate_payloads() {
+    join(Table{rows:[[rows_literal(9,11)],[rows_literal(9,22)]],len:2},
+        Table{rows:[[]],len:1},[0],[0],[[0,0],[1,0]],Table{rows:[[rows_literal(9,22)],[rows_literal(9,11)]],len:2});
+}
+#[test]
+fn rows_join_shared_bindings_keep_the_left_payload() {
+    let left=Table{rows:[[rows_literal(9,11)]],len:1};
+    join(left,Table{rows:[[rows_literal(9,22)]],len:1},[0],[0],[[0,0]],left);
+}
+#[test]
+fn rows_join_unbound_compatibility_retains_the_bound_cell() {
+    join(Table{rows:[[unbound()]],len:1},Table{rows:[[iri(2)]],len:1},
+        [0],[0],[[0,0]],Table{rows:[[iri(2)]],len:1});
+}
+#[test]
+fn rows_join_skips_an_incompatible_pair_before_a_match() {
+    join(Table{rows:[[iri(1)]],len:1},Table{rows:[[iri(0)],[iri(1)]],len:2},
+        [0],[0],[[0,1]],Table{rows:[[iri(1)]],len:1});
+}
+#[test(should_fail_with="operator length")]
+fn rows_join_incompatible_pairs_cannot_contribute() {
+    join(Table{rows:[[iri(1)]],len:1},Table{rows:[[iri(2)]],len:1},
+        [0],[0],[[0,0]],Table{rows:[[iri(1)]],len:1});
+}
+#[test(should_fail_with = "operator rows")]
+fn rows_join_authenticates_the_output_identity() {
+    join(Table{rows:[[iri(1)]],len:1},Table{rows:[[]],len:1},
+        [0],[0],[[0,0]],Table{rows:[[iri(2)]],len:1});
+}
+#[test(should_fail_with="operator rows")]
+fn rows_join_authenticates_the_key_class() {let mut out=rows_literal(9,11);out.key_class=2;rows_join_payload(out);}
+#[test(should_fail_with="operator rows")]
+fn rows_join_authenticates_the_key() {let mut out=rows_literal(9,11);out.key=12;rows_join_payload(out);}
+#[test(should_fail_with="operator rows")]
+fn rows_join_authenticates_the_datatype() {let mut out=rows_literal(9,11);out.dt=8;rows_join_payload(out);}
+#[test(should_fail_with="operator rows")]
+fn rows_join_authenticates_the_language() {let mut out=rows_literal(9,11);out.lang=8;rows_join_payload(out);}
+#[test]
+fn rows_join_covers_a_full_left_input_bucket() {
+    let mut left=crate::table::empty::<32,1>();left.len=32;
+    let mut pairs = [[0,0];32];
+    for i in 0..32 {left.rows[i]=[iri(i as Field+1)]; pairs[i]=[i,0];}
+    join(left,Table{rows:[[]],len:1},[0],[0],pairs,left);
+}
+
+#[test]
+fn rows_join_excludes_inactive_source_pairs() {
+    let input=Table{rows:[[iri(1)],[unbound()]],len:1};
+    join(input,input,[0],[0],[[0,0]],Table{rows:[[iri(1)]],len:1});
+}

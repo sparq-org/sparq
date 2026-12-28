@@ -162,7 +162,7 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
     };
     let request = Bounds {
         credentials: 1,
-        quads_per_credential: 8,
+        quads_per_credential: 17,
         rows_per_table: 32,
     };
     let p = graphs::lower(
@@ -188,10 +188,11 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
         })
         .collect::<Vec<_>>();
     let p = with_row_bounds(p, request, &limits).unwrap();
+    assert_eq!(p.capacity().quads_per_credential, 32);
     let join = p
         .nodes()
         .iter()
-        .position(|n| matches!(n.operator, Operator::Closed(C::Join { .. })))
+        .position(|n| matches!(n.operator, Operator::Join(..)))
         .unwrap();
     let iri = |s: &str| {
         SuiteEncoder
@@ -263,13 +264,26 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
         }
         output
     };
-    let honest = execute(&render(&trace), "wide_honest");
+    let input = render(&trace);
+    let honest = execute(&input, "wide_honest");
     assert!(
         honest.status.success(),
         "{}{}",
         String::from_utf8_lossy(&honest.stdout),
         String::from_utf8_lossy(&honest.stderr)
     );
+    // Keep every table and the released result intact. Only the private
+    // pair for the first output row points outside the active input.
+    let prefix = format!("closed_pairs_{join} = ");
+    let line = input.lines().find(|l| l.starts_with(&prefix)).unwrap();
+    let mut pairs: Vec<[u32; 2]> = serde_json::from_str(&line[prefix.len()..]).unwrap();
+    pairs[0][0] = request.rows_per_table;
+    let replacement = format!("{prefix}{}", serde_json::to_string(&pairs).unwrap());
+    let rejected = execute(&input.replacen(line, &replacement, 1), "wide_changed_pair");
+    assert!(!rejected.status.success());
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(diagnostic.contains("join pair index"), "{diagnostic}");
+
     let mut missing = trace.clone();
     missing.tables[join].rows.pop();
     missing.tables[p.result_node() as usize].rows.pop();
@@ -278,7 +292,6 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
     };
     rows.pop();
     let text = render(&missing);
-    let prefix = format!("closed_pairs_{join} = ");
     let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap();
     let mut pairs: Vec<[u32; 2]> = serde_json::from_str(&line[prefix.len()..]).unwrap();
     for pair in &mut pairs[1..] {

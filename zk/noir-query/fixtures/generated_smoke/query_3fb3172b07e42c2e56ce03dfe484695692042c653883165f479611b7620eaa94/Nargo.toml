@@ -1,5 +1,5 @@
 [package]
-name = "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
+name = "query_3fb3172b07e42c2e56ce03dfe484695692042c653883165f479611b7620eaa94"
 type = "bin"
 authors = ["sparq"]
 compiler_version = ">=1.0.0"

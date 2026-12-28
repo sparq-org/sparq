@@ -56,11 +56,6 @@ pub enum PathQuantifier {
 /// New closed operators extend this enum without changing core dispatch again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClosedOperator {
-    /// Exact bag join with a private inverse map over canonical output rows.
-    Join {
-        left: NodeId,
-        right: NodeId,
-    },
     /// Complete directed relation over a bounded table of single-step pairs.
     PathReach {
         edges: NodeId,
@@ -198,9 +193,7 @@ impl ClosedOperator {
                 ids.extend(context);
                 ids
             }
-            Self::Join { left, right }
-            | Self::Minus { left, right }
-            | Self::Union { left, right } => vec![*left, *right],
+            Self::Minus { left, right } | Self::Union { left, right } => vec![*left, *right],
             Self::Compute { input, .. } => vec![*input],
             Self::Extend { input, context, .. } => {
                 let mut ids = vec![*input];
@@ -251,11 +244,6 @@ impl ClosedOperator {
     pub(crate) fn canonical_bytes(&self, parameters: &[crate::plan::Parameter]) -> Vec<u8> {
         let mut w = Writer(vec![], parameters);
         match self {
-            Self::Join { left, right } => {
-                w.byte(16);
-                w.id(*left);
-                w.id(*right);
-            }
             Self::PathReach {
                 edges,
                 seed,
@@ -374,7 +362,7 @@ impl ClosedOperator {
                 w.optional(*context);
                 w.byte(u8::from(condition.is_some()));
                 if let Some(e) = condition {
-                    w.expr::<false>(e);
+                    w.expr(e, &[]);
                 }
             }
             Self::Minus { left, right } => {
@@ -393,7 +381,7 @@ impl ClosedOperator {
                 w.id(bindings.len() as u32);
                 for (target, expr) in bindings {
                     w.id(*target);
-                    w.expr::<false>(expr);
+                    w.expr(expr, &[]);
                 }
             }
             Self::Extend {
@@ -553,7 +541,7 @@ impl Writer<'_> {
             Predicate::Expression(e) => {
                 // Contextual predicates evaluate a row-aligned overlay of checked tables.
                 self.byte(if with_context { 9 } else { 0 });
-                self.expr::<false>(e);
+                self.expr(e, &[]);
             }
             Predicate::Exists(ids) => {
                 self.byte(1);
@@ -701,10 +689,6 @@ pub fn with_row_bounds(
             return Err(Error::Capacity("per-table row bucket".into()));
         }
         node.output.capacity = rounded;
-        // The other buckets chose this join. Choose again below.
-        if let Operator::Closed(ClosedOperator::Join { left, right }) = node.operator {
-            node.operator = Operator::Join(left, right);
-        }
     }
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;

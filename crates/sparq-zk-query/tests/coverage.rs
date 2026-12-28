@@ -1401,7 +1401,6 @@ fn omit_answer(plan: &Plan, trace: &Trace) -> Option<(Trace, &'static str)> {
                 node = *input;
             }
             Operator::Scan(_) => break "scan completeness or capacity",
-            Operator::Join(..) => break "join completeness or capacity",
             // Every group uses partitions, including COUNT without a lexical read.
             Operator::Closed(ClosedOperator::Group { keys, .. }) => {
                 break if keys.is_empty() {

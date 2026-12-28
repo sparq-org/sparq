@@ -119,7 +119,7 @@ pub(crate) fn append_join_pairs(plan: &Plan, trace: &Trace, out: &mut String) ->
     use crate::{plan::Operator, plan_closed::ClosedOperator as C};
     for (i, node) in plan.nodes().iter().enumerate() {
         let (left, right, unmatched) = match node.operator {
-            Operator::Closed(C::Join { left, right }) => (left, right, None),
+            Operator::Join(left, right) => (left, right, None),
             Operator::Closed(C::LeftJoin {
                 left,
                 right,

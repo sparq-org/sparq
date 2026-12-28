@@ -15,9 +15,7 @@ from .validate import FIX, eq, public_types, require
 BIN = None
 CELL = list(EMPTY)
 SCAN = "scan completeness or capacity"
-JOIN = "join completeness or capacity"
 LENGTH = "operator length"
-EXTRA = "join extra binding"
 SITES = {
     "ask": True,
     "single": True,
@@ -268,20 +266,20 @@ def wrong(p, t, i, action):
 # Each row names the first erroneous relation and intended first failure.
 RELEASES = [
     ("ask", 0, "clear", SCAN),
-    ("multiplicity", 2, "omit", JOIN),
-    ("multiplicity", 2, "duplicate", EXTRA),
+    ("multiplicity", 2, "omit", LENGTH),
+    ("multiplicity", 2, "duplicate", LENGTH),
     ("pair", 0, "duplicate", "scan distinct bindings"),
     ("absence", 1, "omit", SCAN),
     ("signed", 1, "omit", LENGTH),
     ("signed_absence", 1, "omit", SCAN),
-    ("signed_join", 2, "duplicate", EXTRA),
+    ("signed_join", 2, "duplicate", LENGTH),
     ("signed_filter", 1, "include", LENGTH),
     ("signed", 0, "omit", SCAN),
-    ("signed_join", 2, "omit", JOIN),
+    ("signed_join", 2, "omit", LENGTH),
     ("signed_absence", 2, "include", LENGTH),
     ("empty", 0, "extra", "scan extra binding"),
-    ("pair", 2, "omit", JOIN),
-    ("bag", 2, "duplicate", EXTRA),
+    ("pair", 2, "omit", LENGTH),
+    ("bag", 2, "duplicate", LENGTH),
     ("join", 0, "omit", SCAN),
     ("absence", 2, "include", LENGTH),
     ("filtered", 1, "include", LENGTH),

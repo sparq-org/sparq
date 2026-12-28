@@ -186,7 +186,7 @@ impl Bounds {
             credentials: bucket(self.credentials, &[1, 2, MAX_CREDENTIALS], "credentials")?,
             quads_per_credential: bucket(
                 self.quads_per_credential,
-                &[4, 8, 16, 64, 128, MAX_QUADS],
+                &[4, 8, 16, 32, 64, 128, MAX_QUADS],
                 "quads per credential",
             )?,
             rows_per_table: row_bucket(self.rows_per_table)?,

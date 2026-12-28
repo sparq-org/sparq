@@ -66,6 +66,16 @@ class QueryPrivacyDocs(unittest.TestCase):
         self.assertIn("### Holder row bucket policy", (readme.parent / target).read_text().splitlines())
 
 
+def operator_cases():
+    for op in profile.OPERATORS:
+        module = "ops_closed_join" if op == "join" else "ops_core_tests"
+        for case in ("honest", "missing", "extra", "reordered", "padding", "overflow"):
+            yield f"{module}::{op}_{case}"
+    for name in profile.ROWS_CONTRACTS:
+        module = "ops_closed_join" if name.startswith("rows_join_") else "ops_core_tests"
+        yield f"{module}::{name}"
+
+
 class QueryProfiles(unittest.TestCase):
     def test_hosted_keeps_authentication_and_native_verification(self):
         required = {
@@ -127,10 +137,8 @@ class QueryProfiles(unittest.TestCase):
                 profile.steps(ROOT, name)
 
     def test_hosted_core_keeps_every_operator_contract_case(self):
-        names = [f"sparq_noir_query_core ops_core_tests::{op}_{case}" for op in profile.OPERATORS
-                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")]
+        names = [f"sparq_noir_query_core {name}" for name in operator_cases()]
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
-        names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
         names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         self.assertEqual(profile.check_noir_listing("\n".join(names)), len(names))
@@ -149,9 +157,7 @@ class QueryProfiles(unittest.TestCase):
                 self.assertTrue(any(selected in name for selected in command[4:]), command)
 
     def test_hosted_noir_filters_reach_every_declared_contract(self):
-        names = {f"ops_core_tests::{op}_{case}" for op in profile.OPERATORS
-                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
-        names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
+        names = set(operator_cases())
         names |= {f"ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS}
         names.update(REPEATED_SCAN_TESTS)
         for name in names:
@@ -172,9 +178,7 @@ class QueryProfiles(unittest.TestCase):
             "indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection",
         }
         self.assertEqual(set(profile.INDEXED_SCAN_CONTRACTS), expected)
-        names = {f"ops_core_tests::{op}_{case}" for op in profile.OPERATORS
-                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
-        names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
+        names = set(operator_cases())
         names.add("ops_core_reads::reads_check_every_active_input_row")
         names.update(REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS)
         guards = {f"ops_core_scan_tests::{name}" for name in expected}
@@ -791,10 +795,8 @@ class QueryPolicyFeatures(unittest.TestCase):
         import os
         import subprocess
         from unittest import mock
-        names = [f"sparq_noir_query_core ops_core_tests::{op}_{case}" for op in profile.OPERATORS
-                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")]
+        names = [f"sparq_noir_query_core {name}" for name in operator_cases()]
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
-        names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
         names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         names += self.policy_listing()

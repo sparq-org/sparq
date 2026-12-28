@@ -60,6 +60,18 @@ impl Wiring<'_> {
     }
 }
 
+fn columns(from: &[Var], to: &[Var]) -> String {
+    if to.is_empty() {
+        return array([from.len().max(1).to_string()]);
+    }
+    array(to.iter().map(|v| {
+        from.iter()
+            .position(|x| x == v)
+            .unwrap_or(from.len().max(1))
+            .to_string()
+    }))
+}
+
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     plan.check_final_shape()?;
     // No emitted comparison may depend on a spelling that it cannot read.
@@ -422,19 +434,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
-        let columns = |id: NodeId| -> String {
-            let input = &plan.nodes[id as usize].output.variables;
-            if schema.is_empty() {
-                return format!("[{}]", input.len().max(1));
-            }
-            array(schema.iter().map(|v| {
-                input
-                    .iter()
-                    .position(|a| a == v)
-                    .unwrap_or(input.len().max(1))
-                    .to_string()
-            }))
-        };
         let [read, datatype, language] = reads[i].widths;
         match &node.operator {
             _ if reads[i].text.is_some() => {
@@ -465,13 +464,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 }));
                 writeln!(source,"    ops_core::scan(dataset.rows, dataset.active, {mapping}, {constants}, t{i}, target_{i}, source_{i});").unwrap();
             }
-            Operator::Join(a, b) => writeln!(
-                source,
-                "    ops_core::join(t{a}, t{b}, {}, {}, t{i});",
-                columns(*a),
-                columns(*b)
-            )
-            .unwrap(),
+            Operator::Join(a, b) => {
+                closed::indexed_join(i, *a, *b, "join", &mut wiring, &mut source)
+            }
             Operator::Ordered {
                 input,
                 keys,
@@ -509,7 +504,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             Operator::Project(a) => writeln!(
                 source,
                 "    ops_core::project(t{a}, {}, t{i});",
-                columns(*a)
+                columns(&plan.nodes[*a as usize].output.variables, schema)
             )
             .unwrap(),
             Operator::Distinct(a) => {

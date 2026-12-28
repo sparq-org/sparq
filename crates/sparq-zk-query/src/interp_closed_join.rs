@@ -41,14 +41,14 @@ pub(crate) fn evaluate(
                 result.push((row, [i as u32, j as u32]));
             }
             if result.len() > capacity {
-                return Err(Error::Capacity("closed join output".into()));
+                return Err(Error::Capacity("join output".into()));
             }
         }
         if let Some(sentinel) = unmatched.filter(|_| result.len() == start) {
             let projected = vars.iter().map(|v| get(lv, a, v)).collect();
             result.push((projected, [i as u32, sentinel]));
             if result.len() > capacity {
-                return Err(Error::Capacity("closed join output".into()));
+                return Err(Error::Capacity("join output".into()));
             }
         }
     }

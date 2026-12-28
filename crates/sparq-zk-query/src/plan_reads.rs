@@ -131,7 +131,7 @@ impl Plan {
         column: usize,
     ) -> (NodeId, usize, Option<usize>) {
         let node = &self.nodes[input as usize];
-        if let Operator::Closed(C::Join { left, right }) = node.operator {
+        if let Operator::Join(left, right) = node.operator {
             let v = node.output.variables[column];
             let sources = [left, right].map(|id| {
                 let out = &self.nodes[id as usize].output;

@@ -284,9 +284,7 @@ impl<'a> Families<'a> {
                     .map(|row| row[column].map_or(Family::UNBOUND, |p| self.parameter(p)))
                     .fold(Family(0), |a, b| a | b)
             }
-            Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
-                self.merged(*a, *b, v)
-            }
+            Operator::Join(a, b) => self.merged(*a, *b, v),
             Operator::Closed(C::LeftJoin { left, right, .. }) => {
                 self.merged(*left, *right, v) | self.column(*left, v)
             }

@@ -426,28 +426,18 @@ pub fn evaluate_dataset(
                 &params,
                 None,
             ),
-            Operator::Join(a, b) => {
-                let mut rows = vec![];
-                for left in input(*a) {
-                    for right in input(*b) {
-                        let mut row = vec![];
-                        let mut compatible = true;
-                        for v in &node.output.variables {
-                            let l = lookup(schema(*a), left, *v);
-                            let r = lookup(schema(*b), right, *v);
-                            compatible &= !l.bound || !r.bound || l.same_term(r);
-                            row.push(if l.bound { l } else { r });
-                        }
-                        if compatible {
-                            rows.push(row);
-                        }
-                        if rows.len() > ceiling as usize {
-                            return Err(Error::Capacity("join output".into()));
-                        }
-                    }
-                }
-                rows
-            }
+            Operator::Join(a, b) => crate::interp_closed_join::evaluate(
+                &tables[*a as usize],
+                schema(*a),
+                &tables[*b as usize],
+                schema(*b),
+                &node.output.variables,
+                node.output.capacity as usize,
+                None,
+            )?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect(),
             Operator::Filter(a, e) => {
                 let mut rows = vec![];
                 for row in input(*a) {

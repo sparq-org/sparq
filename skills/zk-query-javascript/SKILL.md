@@ -157,7 +157,9 @@ This includes intervening projections, aliases, groups and filters.
 Direct path steps and scans with query blank nodes use this same rule.
 For a bare ASK over acyclic triple patterns with query blank nodes, the
 compiler tests compatibility without enumerating all combinations.
-Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
+Optional `credentialQuadBounds` sets ordered slot limits. The compiler rounds
+each limit up to the smallest fitting bucket in 4, 8, 16, 32, 64, 128 or 256.
+Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults
 to sixteen mebibytes. `inputCommitment` names an agreed salted dataset commitment.

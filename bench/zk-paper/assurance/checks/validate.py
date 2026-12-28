@@ -264,7 +264,7 @@ def obligations(p):
         fields.append((name, False, ty))
 
     if auth:
-        private("credential_0", f"[core::ops_core_profile::QuadOpening<64,65>;{q}]")
+        private("credential_0", f"[core::ops_core_profile::QuadOpening;{q}]")
         private("credential_proof_0", f"core::ops_core_suite::BoundedCredentialProof<{q}>")
     else:
         private("credentials", f"[[[TermCell;4];{q}];1]")
@@ -274,6 +274,11 @@ def obligations(p):
     if auth:
         private("holder_evidence", "[core::envelope::HolderEvidence;1]")
         private("envelope_0", f"core::ops_core_envelope::CredentialEvidence<{q}>")
+    labels = []
+    if p["form"] == "Select":
+        width = max(1, len(nodes[p["result"]]["vars"]))
+        private("labels", f"[[u32;{width}];{r}]")
+        labels.append("labels")
     checks = []
 
     def check(fn, *args, lhs=None, gen=()):
@@ -315,7 +320,7 @@ def obligations(p):
             "envelope_0",
             "holder_evidence",
             lhs=("opened_0", "issuer_0", "used_0"),
-            gen=[q, 64, 65, 32, c, 0, 0, 0, 0],
+            gen=[q, c, 0, 0, 0, 0],
         )
         check(env + "merge_coverage", "holder_used_start", "used_0", lhs="holder_used_0")
         check(suite + "append_credential", "dataset_start", "opened_0", 0, lhs="facts_0")
@@ -407,7 +412,10 @@ def obligations(p):
         elif kind == "join":
             a, b = args
             eq(set(variables), set(schema(a)) | set(schema(b)), "join schema")
-            check(core + "join", f"t{a}", f"t{b}", columns(a, variables), columns(b, variables), t)
+            check(
+                "core::ops_closed_join::join", f"t{a}", f"t{b}",
+                columns(a, variables), columns(b, variables), f"closed_pairs_{i}", t,
+            )
         elif kind == "project":
             (a,) = args
             check(core + "project", f"t{a}", columns(a, variables), t)
@@ -449,6 +457,7 @@ def obligations(p):
                         [col],
                         [2 | 4],
                         "parameters",
+                        lhs=f"view_{i}",
                     )
 
                 def step(op, parameter, b=0, comparison=0):
@@ -463,7 +472,7 @@ def obligations(p):
                 reads = [f"reads_{i}", [(0, 0, "false"), (0, 0, "false"), (2, 0, "false")]]
                 check(
                     "ops_core_expr::evaluate_opened" if auth else "ops_core_expr::evaluate_indexed",
-                    f"t{a}",
+                    f"view_{i}" if auth else f"t{a}",
                     "parameters",
                     "indices",
                     [step(0, col), step(1, right["p"]), step(2, 0, b=1, comparison=3)],
@@ -475,7 +484,7 @@ def obligations(p):
             raise Reject(f"out of scope {kind}")
         check(core + "check_bound", t, at("bounds", 2))
     form = p["form"].lower()
-    check(core + form, f"t{p['result']}", "result")
+    check(core + form, f"t{p['result']}", *labels, "result")
     if auth:
         check(st + "envelope_words", *POLICY, lhs="envelope")
         check(
@@ -489,6 +498,9 @@ def obligations(p):
         )
     else:
         check(st + "bind_" + form, *PUBLIC, "statement_binding")
+    for i, n in enumerate(nodes):
+        if n["op"][0] == "join":
+            private(f"closed_pairs_{i}", f"[[u32;2];{r}]")
     return imports, fields, checks
 
 
@@ -511,7 +523,7 @@ def controls():
     yield "join", "parameter", "parameters[1]", "parameters[0]"
     yield "join", "project", "project(t2, [0]", "project(t2, [1]"
     yield "absence", "negation", "_2_1, closed_predicate_2_1, 0", "_2_1, closed_predicate_2_1, 1"
-    yield "absence", "wrong-release", "select(t3, result)", "select(t0, result)"
+    yield "absence", "wrong-release", "select(t3, labels, result)", "select(t0, labels, result)"
     yield "signed", "opening", "counts[0],credential_flags", "counts[1],credential_flags"
     yield "signed", "graph-view", "named(dataset_0, 0, 4)", "named(dataset_0, 0, 5)"
     yield (
@@ -529,7 +541,7 @@ def controls():
     yield (
         "signed_filter",
         "missing-read",
-        "    core::ops_core_reads::check_profiled(t0, reads_1, [1], [6], parameters);",
+        "    let view_1 = core::ops_core_reads::check_profiled(t0, reads_1, [1], [6], parameters);",
         "",
     )
     yield "ask", "unknown-syntax", "ops_core::ask(t1, result);", "if true { ops_core::ask(t1, result); }"

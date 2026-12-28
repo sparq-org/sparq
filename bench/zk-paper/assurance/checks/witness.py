@@ -41,7 +41,7 @@ def payload_cases():
     # The public result strips keys or projects away the altered column.
     for case, index, col, msg in [
         ("single", 0, 1, "scan first payload"),
-        ("pair", 2, 1, "join source payload"),
+        ("pair", 2, 1, "operator rows"),
     ]:
         p, t = load(case)
         vals = deepcopy(active(t[f"t{index}"]))
@@ -93,7 +93,7 @@ def sweep():
     for case in ("join", "multiplicity", "signed_join"):
         _, t = load(case)
         yield mutate(
-            case, "join-key", "join source payload", (["t2", "rows", 0, 0, "key"], "0x" + "0" * 63 + "1")
+            case, "join-key", "operator rows", (["t2", "rows", 0, 0, "key"], "0x" + "0" * 63 + "1")
         )
         yield mutate(case, "projection", "canonical permutation", (["t3", "rows", 0, 0, "enc"], ZERO))
     for case in ("pair", "join", "absence"):

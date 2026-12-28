@@ -256,16 +256,13 @@ program source. Oversized lists receive the named `IN list` capacity refusal.
 The existing parameter enum and envelope group order are unchanged.
 
 The plan hash commits to per-table buckets and the bound check they require.
-An ordinary plan with one uniform bucket and an exact ceiling retains its
-original plan identity. Uniform buckets using the independent ceiling check
-have a distinct identity and share a program across ceilings that use that check.
-Reissue stored requests whose uniform independent ceiling previously shared
-the exact-bucket identity.
+Uniform buckets using the independent ceiling check have a distinct identity
+and share a program across ceilings that use that check.
 Per-table buckets equal to the default buckets give the default plan, byte for
 byte. Otherwise the result capacity of the plan is the capacity of its result
-table. The compiler chooses between the pairwise and the indexed join from the
-final table capacities. Plan versions 6 and 7 with other buckets keep their
-published choice, the indexed join above four rows.
+table. Every inner join uses tag 2 and `core::ops_closed_join::join`. The
+private input `closed_pairs_i` associates each output occurrence with a
+left and right input index. Equal bindings follow input pair order.
 
 ### Property paths
 
@@ -355,10 +352,9 @@ digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 `interp::evaluate_dataset` evaluates the default merge while retaining named
 copies for the graph dispatcher. The default view contains only the claims.
 The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
-IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
-encoding versions 6 and 7 bind this dataset layout in both signature modes.
-Version 7 also binds the disclosure pass for affected plans. Retain version 6
-for plans where the pass performs no transformation.
+IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Version 18
+binds this dataset layout in both signature modes and includes the release
+record even when the disclosure pass performs no transformation.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -785,7 +781,7 @@ mismatched input bucket to `with_row_bounds` returns a capacity error.
 These choices come from the receiver's stored profile, independently of
 private cardinalities.
 
-Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
+The supplied-cell fixture for `Operator::Join`
 uses `witness_closed::operator_prover_toml`, which includes private inverse maps
 and makes no credential-authentication claim. `evaluate_cells_for_request` keeps
 credential boundaries and request-scoped graph names; use the witness digest.
@@ -839,8 +835,8 @@ An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
 the whole input. [Version 18](noir-expressions.md#plan-encoding)
 binds expression capabilities, member tables, read dimensions and layout
-features in one extended encoding. Unextended versions 6 and 7 retain their
-previous bytes. Check stored bytes with `plan.recognizes_shape(mode, bytes)`.
+features in one encoding. Check stored bytes with
+`plan.recognizes_shape(mode, bytes)`.
 The verifier derives the plan hash and key from the current plan.
 The wide profile admits datatype IRIs of up to 256 bytes and language tags
 of up to 128 bytes. The request and public constants determine these widths.
@@ -905,8 +901,9 @@ A UNION reserves the sum of the operand bounds. Public VALUES contributes
 its row count. An ordered subquery inside ASK keeps its private window
 even when the outer statement has only one Boolean slot.
 The compiler rejects bounds that overflow the row counter
-or cannot be rounded to a table bucket. The indexed join checks the source
-pair count against the counter width, so either input can exceed 32 rows.
+or cannot be rounded to a table bucket. The product of the two input
+capacities for an inner join can be at most 2²⁰. Its output must fit its
+own row bucket.
 When one side of an unconditional OPTIONAL is a scan whose entire key the
 other side binds, the circuit counts all compatible pairs and unmatched
 left occurrences independently of the output. Each output identifies its

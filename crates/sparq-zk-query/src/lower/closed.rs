@@ -127,7 +127,7 @@ impl Builder {
             Operator::Scan(_) | Operator::Closed(C::GraphScan { .. } | C::DatasetScan { .. }) => {
                 node.output.variables.clone()
             }
-            Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
+            Operator::Join(a, b) => {
                 let mut v = self.certain(*a, every);
                 v.extend(self.certain(*b, every));
                 v

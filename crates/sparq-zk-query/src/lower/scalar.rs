@@ -1442,22 +1442,20 @@ impl Builder {
             Operator::Project(input) if vars.iter().all(|v| columns.contains(v)) => {
                 self.domain(*input, vars)
             }
-            Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
-                [(*a, *b), (*b, *a)]
-                    .into_iter()
-                    .find_map(|(source, other)| {
-                        let domain = self.domain(source, vars)?;
-                        let other = &self.plan.nodes[other as usize].output.variables;
-                        domain
-                            .iter()
-                            .all(|row| {
-                                row.iter()
-                                    .zip(vars)
-                                    .all(|(id, v)| id.is_some() || !other.contains(v))
-                            })
-                            .then_some(domain)
-                    })
-            }
+            Operator::Join(a, b) => [(*a, *b), (*b, *a)]
+                .into_iter()
+                .find_map(|(source, other)| {
+                    let domain = self.domain(source, vars)?;
+                    let other = &self.plan.nodes[other as usize].output.variables;
+                    domain
+                        .iter()
+                        .all(|row| {
+                            row.iter()
+                                .zip(vars)
+                                .all(|(id, v)| id.is_some() || !other.contains(v))
+                        })
+                        .then_some(domain)
+                }),
             _ => None,
         }
     }

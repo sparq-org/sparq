@@ -179,7 +179,9 @@ fn join_values_membership_and_ask_are_gadget_calls() {
     .unwrap();
     let p = generate(&p).unwrap();
     let source = &p.files[&format!("{}/src/main.nr", p.name)];
-    for op in ["join", "values", "ask"] {
+    assert_eq!(source.matches("core::ops_closed_join::join(").count(), 2);
+    assert_eq!(source.matches("closed_pairs_").count(), 4);
+    for op in ["values", "ask"] {
         assert!(source.contains(&format!("ops_core::{op}(")));
     }
     assert!(source.contains("ops_core_expr::evaluate_opened("));

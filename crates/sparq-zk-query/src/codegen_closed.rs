@@ -2,17 +2,6 @@
 use super::*;
 use crate::plan_closed::{ClosedOperator as C, Predicate};
 
-fn columns(from: &[Var], to: &[Var]) -> String {
-    if to.is_empty() {
-        return array([from.len().max(1).to_string()]);
-    }
-    array(to.iter().map(|v| {
-        from.iter()
-            .position(|x| x == v)
-            .unwrap_or(from.len().max(1))
-            .to_string()
-    }))
-}
 fn term(p: u32, ids: &[u32]) -> String {
     format!(
         "parameters[{}]",
@@ -288,13 +277,11 @@ fn captured_column(plan: &Plan, mut input: NodeId, column: Var) -> bool {
                 }
                 *previous
             }
-            Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
-                match (has(*left, column), has(*right, column)) {
-                    (true, false) => *left,
-                    (false, true) => *right,
-                    _ => return false,
-                }
-            }
+            Operator::Join(left, right) => match (has(*left, column), has(*right, column)) {
+                (true, false) => *left,
+                (false, true) => *right,
+                _ => return false,
+            },
             _ => return false,
         };
     }
@@ -434,6 +421,32 @@ fn lexical_columns(
     Ok(columns)
 }
 
+pub(super) fn indexed_join(
+    i: usize,
+    left: NodeId,
+    right: NodeId,
+    method: &str,
+    wiring: &mut Wiring<'_>,
+    out: &mut String,
+) {
+    let nodes = &wiring.plan.nodes;
+    let output = &nodes[i].output;
+    let cols = |id: NodeId| columns(&nodes[id as usize].output.variables, &output.variables);
+    writeln!(
+        wiring.inputs,
+        "    closed_pairs_{i}: [[u32; 2]; {}],",
+        output.capacity
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    core::ops_closed_join::{method}(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});",
+        cols(left),
+        cols(right)
+    )
+    .unwrap();
+}
+
 pub(super) fn generate(
     op: &C,
     i: usize,
@@ -448,24 +461,14 @@ pub(super) fn generate(
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &plan.nodes[i].output.variables;
     let cols = |id: NodeId| columns(schema(id), vars);
-    let mut indexed_join = |left, right, method: &str| {
-        writeln!(
-            wiring.inputs,
-            "    closed_pairs_{i}: [[u32; 2]; {}],",
-            plan.nodes[i].output.capacity
-        )
-        .unwrap();
-        writeln!(out, "    core::ops_closed_join::{method}(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});", cols(left), cols(right)).unwrap();
-    };
     match op {
-        C::Join { left, right } => indexed_join(*left, *right, "join"),
         C::LeftJoin {
             left,
             right,
             condition,
             ..
         } if plan.indexed_optional(*left, *right, condition.as_ref()) => {
-            indexed_join(*left, *right, "optional")
+            indexed_join(i, *left, *right, "optional", wiring, out)
         }
         C::CredentialProfile {
             lexical_capacity,

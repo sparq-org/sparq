@@ -11,8 +11,8 @@ WHERE { ?s <urn:name> ?name }
 
 ## Plan encoding
 
-Versions 6 and 7 retain their original bytes. An extended plan writes
-version 18 and one little-endian 32-bit capability word. Bits 0 through
+Every plan writes version 18 and one little-endian 32-bit capability word,
+including zero. Bits 0 through
 7 mark scalars, folded RDF terms, lexical reads, Unicode case mapping,
 floating-point output, lexical grouping, numeric predicates and evaluated
 aggregate operands. Bits 8 through 12 mark private ordering, GROUP_CONCAT,
@@ -26,7 +26,8 @@ a shared operator layout, followed by lexical, datatype and language widths.
 The group record binds each operand's evaluation mode, followed by a zero
 byte for an evaluated operand. A path with an origins table has its own
 operator tag, separate from computed columns. Use the pinned Rust toolchain when deriving plan hashes.
-Only matching version 6, 7 and 18 shapes pass `recognizes_shape`.
+Empty lists and the default release record are present even when no bits are set.
+Only a matching version 18 shape and generation mode pass `recognizes_shape`.
 
 A derived term can use up to 8192 bytes per lexical form, datatype or
 language tag. The compiler follows the public width of each producer
