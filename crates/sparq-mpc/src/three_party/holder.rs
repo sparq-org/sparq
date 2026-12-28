@@ -132,6 +132,8 @@ pub struct RegisterRow {
 /// The rows of one holder.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct HolderRows {
+    /// What the rows were computed from. Must equal [`Plan::source`].
+    pub source: Option<[u8; 32]>,
     /// The holder's part of the fact table.
     pub fact: Vec<FactRow>,
     /// The holder's part of each register table.
@@ -217,7 +219,8 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 /// Shares the rows of holder number `holder` with the computing parties. `links[i]` leads to
 /// party `i`.
 ///
-/// Refuses rows that break the limits of the plan. It may also refuse rows that keep to them, with
+/// Refuses a different source or rows that break the plan's limits on counts, groups,
+/// values or amounts. Placement or store encoding can also fail for valid rows, with
 /// probability at most `2^-45` for each register table, and for each join of a fact table, see
 /// [`super::store_bound`] and [`super::placement_bound`]. Nothing is sent before all checks are done.
 ///
@@ -402,6 +405,7 @@ fn prepare(
     holder: usize,
     rows: &HolderRows,
 ) -> Result<Vec<(usize, Vec<Item>)>, MpcError> {
+    plan.check_source(rows.source.as_ref())?;
     let query = plan.query();
     if rows.registers.len() != query.joins.len() {
         return refuse("a holder needs one register table for each join, which may be empty");

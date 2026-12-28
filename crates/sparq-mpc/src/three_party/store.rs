@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::math::{Stream, MASK};
-use super::plan::CHOICES;
+use super::plan::{CHOICES, MAX_STEP};
 
 /// The four candidate bins and their rows for one distinct register key.
 #[derive(Clone, Copy)]
@@ -41,7 +41,8 @@ pub(crate) fn length(bins: usize, step: usize) -> usize {
 ///
 /// Returns the 63-bit match store and, for pair counting, the amount store
 /// (one number per column before packing). Returns `None` for dependent rows
-/// even when the equations are consistent, or for invalid bins or step.
+/// even when the equations are consistent, for invalid bins or for a step
+/// outside the planner's range of 1 through 1,024.
 /// The caller checks the amount limits.
 pub fn encode_store(
     bins: usize,
@@ -50,7 +51,7 @@ pub fn encode_store(
     keys: &[StoreKey],
     stream_key: [u8; 32],
 ) -> Option<(Vec<u64>, Option<Vec<u64>>)> {
-    if bins < CHOICES || step == 0 || bins > u32::MAX as usize {
+    if !(1..=MAX_STEP).contains(&step) || bins < CHOICES || bins > u32::MAX as usize {
         return None;
     }
     (bins - 1).checked_mul(step)?;
@@ -251,6 +252,15 @@ mod tests {
     }
 
     #[test]
+    fn only_planner_steps_can_be_encoded() {
+        let encode = |step| encode_store(4, step, false, &[], [0; 32]);
+        assert!(encode(1024).is_some());
+        assert!(encode(1025).is_none());
+        assert!(encode(1 << 50).is_none());
+        assert!(encode(0).is_none());
+    }
+
+    #[test]
     fn dependence_is_always_a_failure() {
         let key = StoreKey {
             bins: [0, 1, 2, 3],
@@ -258,7 +268,7 @@ mod tests {
             amount: 0,
         };
         let encode = |keys: &[StoreKey]| encode_store(4, 1, true, keys, [0; 32]);
-        for (bins, step) in [(3, 1), (4, 0), (4, usize::MAX)] {
+        for (bins, step) in [(3, 1), (4, usize::MAX)] {
             assert!(encode_store(bins, step, false, &[], [0; 32]).is_none());
         }
         assert!(encode(&[key; 33]).is_none());

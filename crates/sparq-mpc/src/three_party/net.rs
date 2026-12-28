@@ -13,9 +13,6 @@ use std::time::{Duration, Instant};
 
 use crate::partial::MpcError;
 
-/// Most words of one message.
-const MAX_WORDS: usize = 1 << 32;
-
 enum Incoming {
     Tcp(BufReader<TcpStream>),
     Local(Receiver<Vec<u64>>),
@@ -96,10 +93,13 @@ impl Link {
                 let mut word = [0; 8];
                 stream.read_exact(&mut word).map_err(closed)?;
                 let announced = u64::from_le_bytes(word);
-                if announced != len as u64 || len > MAX_WORDS {
+                if announced != len as u64 {
                     return Err(wrong_length(announced, len));
                 }
-                let mut message = Vec::with_capacity(len);
+                let mut message = Vec::new();
+                message.try_reserve_exact(len).map_err(|e| {
+                    MpcError::Protocol(format!("cannot allocate a message of {len} words: {e}"))
+                })?;
                 let mut bytes = vec![0; 1 << 16];
                 while message.len() < len {
                     let part = &mut bytes[..(8 * (len - message.len())).min(1 << 16)];
@@ -313,6 +313,27 @@ mod tests {
         let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (b, _) = listener.accept().unwrap();
         exchange(Link::tcp(a).unwrap(), Link::tcp(b).unwrap());
+    }
+
+    #[test]
+    fn the_plan_length_is_checked_before_reserving_the_message() {
+        // One word beyond the maximum byte capacity of a vector.
+        let words = isize::MAX as usize / 8 + 1;
+        let receive = |len| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (receiver, _) = listener.accept().unwrap();
+            sender.write_all(&(words as u64).to_le_bytes()).unwrap();
+            drop(sender);
+            Link::tcp(receiver)
+                .unwrap()
+                .receive(len)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(receive(1).contains("different plans"));
+        let error = receive(words);
+        assert!(error.contains(&format!("cannot allocate a message of {words} words")));
     }
 
     #[test]

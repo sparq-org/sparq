@@ -210,6 +210,13 @@ One `GRAPH` block is the fact table and shares a variable with every other block
 register tables. Each holder runs one SELECT query for each table on its own graphs. The module's
 documentation has the full class, and it refuses everything else, with the reason.
 
+**Agreement.** Each holder fixes its rows before it learns the run identifier.
+`SumQuery::rows` records a hash of the exact query bytes and the group terms in
+order. Even white space matters. `SumQuery::plan` puts the same hash in the plan.
+Before sharing, each holder checks that its rows and the plan have the same
+source. Before interpreting an answer, `SumQuery::solutions` checks that the plan
+has the source of this query and group list. The parties compare plan digests.
+
 **Groups without a row.** SPARQL has no solution for a group in which no row counts. If the totals of
 several groups are opened, a total of zero does not say whether the group exists. The run then also
 sums a 1 for each row and opens whether that sum is zero. With `HAVING (SUM(?v) > c)`, a group without
@@ -226,9 +233,11 @@ without groups.
 | total, if the query asks for it | the total, one for each group | the recipient |
 | total with more than one group | also whether the group has a row that counts | the recipient |
 
-**Public before the run**: the query plan, the holders, each holder's row limit for each table, the
-number of bins `B` and the store steps `q`, the run identifier, the list of groups, the threshold, and the limits
-on values. The message sizes and the order of messages depend on these only.
+**Public before the run.** The plan gives the holders, row limits for each table,
+group count, threshold or total request, value and amount limits, run identifier
+and optional source hash. The bin counts `B` and steps `q` follow from the plan.
+For SPARQL the query and ordered list of group terms are public too.
+The message sizes and order depend only on the plan.
 
 ## Failure
 
@@ -294,9 +303,21 @@ chance of such a match is at most `t·2^−63`, plus the failure terms for those
 tries. The engine relies on the holders following this order.
 
 For join `J`, write `B_J` for bins, `R_J` for register holders and `K_Jh` for the key
-limit at holder `h`. Let `N_f` be fact holder `f`'s row limit. With distinct key hashes,
-uniform candidates and independent random rows and streams, one bound on failure or
-a wrong answer for the whole query is
+limit at holder `h`. Let `N_f` be fact holder `f`'s row limit. Count only holders
+with positive limits. The planner requires `Σ_J F B_J R_J ≤ MAX_TESTS = 2^31`,
+even when the parties test a product. Outside the span events, the chance of
+any wrong match in a run is at most `2^31 · 2^−63 = 2^−32`. A wrong match can
+give a wrong answer without an error. The limit also keeps the memory of a computing party
+in bounds, since it holds words for each of these tests.
+
+For rows within the limits, a placement stop has probability at most `2^−45`
+per fact holder and join. A store stop has probability at most `2^−45` per
+register holder and join. The latter bound also covers a nonmember in the span,
+which can match without a stop. The chance of any such stop or span event is
+at most `Σ_J (F + R_J) · 2^−45` in the same model.
+
+With distinct key hashes, uniform candidates and independent random rows and
+streams, one bound on failure or a wrong answer for the whole query is
 
 `Σ_J ( Σ_f 2^placement_bound(N_f,B_J) + Σ_h 2^store_bound(K_Jh,B_J,q_Jh,F) + F B_J R_J 2^−63 )`.
 
@@ -358,10 +379,24 @@ words per target. Including the two summands and the public opening gives
 
 A proof that a holder's input follows from its credentials has to speak about what it sent. This section
 fixes that. Words are 64-bit little-endian, and field elements are words below `p`. `H` is SHA-256. Each
-domain tag is ASCII and ends with a zero byte. `D` is the digest of the plan, which covers the run
-identifier. Hash the tag `sparq-mpc/three-party-plan/2`, the bytes of `Plan::to_text()`,
-then one line `sizes B h:q ...` per join with the participating register holders in
-order. Numbers in these lines are decimal and each line ends with a newline.
+domain tag is ASCII and ends with a zero byte.
+
+**Source.** Write `L(x)` for the byte length of `x` as one word followed by its bytes.
+For the original query text `Q` and the N-Triples spellings `g_i` of the group terms,
+the SPARQL source is
+
+`H("sparq-mpc/three-party-sparql/1" ‖ L(Q) ‖ m ‖ L(g_0) ‖ … ‖ L(g_{m−1}))`.
+
+Use UTF-8. The word `m` counts the supplied terms, in order, before any padding.
+It is zero without groups. The source is independent of the run identifier.
+
+**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/2`,
+the bytes of `Plan::to_text()`, then one line `sizes B h:q ...` per join with the
+participating register holders in order. The sizes are decimal. Each line ends
+with a newline. If present, `source` followed by a space and 64 lowercase hex
+digits is the last line of the plan text, after `run`. A plan made with
+`Plan::new` omits this line unless given a hash with `Plan::with_source`.
+Thus `D` covers the run identifier and any source.
 
 **Seeds.** The holder draws seeds `k_0, k_1, k_2` of 32 bytes. Party `P_i` gets `k_i` and `k_{i+1}`. Seed
 `k_j` is used through a ChaCha20 key `H("sparq-mpc/three-party-stream/1" ‖ D ‖ k_j)`. Draw number `d` from
@@ -400,7 +435,11 @@ holder sends all of them to all parties at the end. Each party checks the two th
 the parties compare a hash of all commitments of all holders. This check finishes before
 any answer opens. The salt of a part is known to the two parties that hold it, so the third cannot test a guess against `c_j`.
 
-**Relation.** Reconstruct `v` by addition modulo `p` and the binary columns by XOR.
+**Relation.** The rows and plan must have the same source, including its absence.
+For SPARQL recompute it from the query and the ordered group terms and check
+that the rows follow from those inputs and the holder's graphs. A table made
+by hand in the example takes its source from the plan and has no query to check.
+Reconstruct `v` by addition modulo `p` and the binary columns by XOR.
 For key text `k` use the N-Triples form of the terms with one space between terms.
 Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For join number `J` compute
 
@@ -452,7 +491,9 @@ example with both stores and two fact lookups.
     picks those `G` places. If the plan opens which groups have rows, a second list as long as `v`
     has 1 for each row and 0 elsewhere.
 
-A proof against these commitments must cover every word of all three parts.
+An input proof must establish the whole relation, including the prescribed
+free columns and every word of all three parts. The key equations alone allow
+many stores. Some of them also match keys outside the register.
 
 ## Closest systems
 

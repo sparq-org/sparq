@@ -30,6 +30,8 @@
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+//! Holders and parties compare the query and the ordered group list through the plan.
+//! Use identical query bytes, including white space.
 
 use std::error::Error;
 use std::net::TcpListener;
@@ -69,12 +71,8 @@ fn command(args: &[&str]) -> Result<()> {
         ["sparql-plan", query, limits] => sparql_plan(query, limits),
         ["sparql-holder", holder, plan, query, limits, data, p0, p1, p2] => {
             let (query, limits) = (read_query(query)?, read_limits(limits)?);
-            send(
-                holder,
-                plan,
-                query.rows(&read_graph(data)?, &limits)?,
-                [p0, p1, p2],
-            )
+            let rows = query.rows(&read_graph(data)?, &limits)?;
+            send(holder, &read_plan(plan)?, rows, [p0, p1, p2])
         }
         ["sparql", query, limits, ref data @ ..] => sparql(query, limits, data),
         _ => Err("see the comment at the top of the source for the arguments".into()),
@@ -159,21 +157,23 @@ fn peak_memory() -> Option<u64> {
 }
 
 fn share(holder: &str, plan: &str, folder: &Path, parties: [&str; 3]) -> Result<()> {
-    let joins = read_plan(plan)?.query().joins.len();
-    send(holder, plan, read_rows(folder, joins)?, parties)
+    let plan = read_plan(plan)?;
+    let rows = read_rows(folder, &plan)?;
+    send(holder, &plan, rows, parties)
 }
 
-fn send(holder: &str, plan: &str, rows: HolderRows, parties: [&str; 3]) -> Result<()> {
-    let (holder, plan) = (holder.parse()?, read_plan(plan)?);
+fn send(holder: &str, plan: &Plan, rows: HolderRows, parties: [&str; 3]) -> Result<()> {
+    let holder = holder.parse()?;
     let mut links = connect_holder(holder, parties, PATIENCE)?;
-    share_rows(&plan, holder, &rows, &mut links)?;
+    share_rows(plan, holder, &rows, &mut links)?;
     for link in links {
         link.finish()?;
     }
     Ok(())
 }
 
-fn read_rows(folder: &Path, joins: usize) -> Result<HolderRows> {
+fn read_rows(folder: &Path, plan: &Plan) -> Result<HolderRows> {
+    let joins = plan.query().joins.len();
     let lines = |name: String, columns: usize| -> Result<Vec<Vec<String>>> {
         let path = folder.join(&name);
         if !path.exists() {
@@ -209,7 +209,12 @@ fn read_rows(folder: &Path, joins: usize) -> Result<HolderRows> {
         }
         registers.push(register);
     }
-    Ok(HolderRows { fact, registers })
+    Ok(HolderRows {
+        // A table made by hand has no query to check.
+        source: plan.source().copied(),
+        fact,
+        registers,
+    })
 }
 
 fn local(plan_file: &str, folder: &Path) -> Result<()> {
@@ -335,7 +340,7 @@ fn sparql(query: &str, limits: &str, data: &[&str]) -> Result<()> {
         holders.push(query.rows(&read_graph(path)?, &limits)?);
     }
     let [outcome, ..] = run_in_process(&plan, &holders)?;
-    let solutions = query.solutions(&outcome.answer, &limits)?;
+    let solutions = query.solutions(&plan, &outcome.answer, &limits)?;
     println!(
         "{}",
         solutions

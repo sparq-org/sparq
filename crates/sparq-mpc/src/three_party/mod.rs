@@ -11,6 +11,11 @@
 //! A fact holder shares just the row for the chosen bin. Parties evaluate the store locally and
 //! test for zero in three rounds. [`store_bound`] describes the failure model.
 //!
+//! A SPARQL plan binds the original query bytes and the ordered list of group terms
+//! through [`Plan::source`]. Holders check it before sharing. Recipients check it before
+//! turning an answer into solutions. A plan built with [`Plan::new`] starts without a source.
+//! [`MAX_TESTS`] limits the number of chances for an accidental match across all joins.
+//!
 //! - [`sparql::SumQuery`] goes from a SPARQL query to a plan and the rows of a holder.
 //! - [`Plan`] is the public description of a run. Every program reads the same one.
 //! - [`encode_store`] builds the binary match and amount stores without a connection.
@@ -51,7 +56,7 @@ pub use net::{connect_holder, connect_party, Link, PartyLinks};
 pub use party::{Party, Traffic};
 pub use plan::{
     placement_bound, store_bound, Join, Output, Plan, Query, Sizes, Weight, FAILURE_BITS,
-    MAX_COLUMN_GROUPS,
+    MAX_COLUMN_GROUPS, MAX_TESTS,
 };
 pub use query::{run, Answer, Outcome, Phase};
 pub use store::{encode_store, store_key, StoreKey};

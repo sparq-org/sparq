@@ -1,4 +1,4 @@
-//! The public plan of a run: the query, the sizes, and the run identifier.
+//! The public plan of a run includes the query, sizes, run identifier and any source hash.
 //!
 //! Every program computes the same plan from the same text. The sizes that the plan adds are the
 //! number of bins and the step of each binary store.
@@ -11,6 +11,14 @@ use crate::partial::MpcError;
 
 /// Each of the two failure probabilities of a table is at most `2^-FAILURE_BITS`.
 pub const FAILURE_BITS: u32 = 45;
+
+/// Maximum number of bin and register holder comparisons across all joins.
+/// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
+/// It also keeps the memory of a computing party in bounds.
+pub const MAX_TESTS: u64 = 1 << 31;
+
+/// Largest step of a store, in sixteenths of a column per bin.
+pub(crate) const MAX_STEP: usize = 64 * 16;
 
 /// How many bins a key can go to.
 pub(crate) const CHOICES: usize = 4;
@@ -105,7 +113,9 @@ impl Query {
     }
 }
 
-/// A query with everything the programs have to agree on.
+/// The public query, table sizes and run identifier agreed by all programs.
+/// An optional source hash also identifies what the rows were computed from.
+/// SPARQL plans include the exact query text and ordered group terms through this hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub(crate) query: Query,
@@ -115,6 +125,7 @@ pub struct Plan {
     /// The largest row limit of a fact holder. All of them send this many rows.
     pub(crate) rows: usize,
     pub(crate) run: [u8; 32],
+    source: Option<[u8; 32]>,
 }
 
 fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
@@ -122,7 +133,8 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 }
 
 impl Plan {
-    /// Plans `query` for the run with identifier `run`.
+    /// Plans `query` for `run` without a source. See [`Plan::with_source`].
+    /// Refuses plans with more than [`MAX_TESTS`] bin and register holder comparisons.
     ///
     /// The run identifier picks the hash functions and is part of the digest that every message,
     /// commitment and seed is bound to. It must be random, used once, and unknown until all holders
@@ -164,18 +176,46 @@ impl Plan {
             return refuse("the threshold is too large");
         }
         let fact_holders: Vec<usize> = (0..holders).filter(|&h| query.fact_rows[h] > 0).collect();
-        let sizes = query
+        let sizes: Vec<_> = query
             .joins
             .iter()
             .map(|join| join_sizes(join, rows, fact_holders.len(), query.columns()))
             .collect();
+        let tests = sizes.iter().try_fold(0u64, |total, size| {
+            let bins = (fact_holders.len() as u64).checked_mul(size.bins as u64)?;
+            total.checked_add(bins.checked_mul(size.steps.len() as u64)?)
+        });
+        if tests.is_none_or(|n| n > MAX_TESTS) {
+            return refuse(format!(
+                "the plan exceeds MAX_TESTS ({MAX_TESTS} bin and register holder comparisons)"
+            ));
+        }
         Ok(Plan {
             query,
             sizes,
             fact_holders,
             rows,
             run,
+            source: None,
         })
+    }
+
+    /// Binds the plan to a hash of what the rows were computed from.
+    pub fn with_source(mut self, source: [u8; 32]) -> Plan {
+        self.source = Some(source);
+        self
+    }
+
+    /// The source hash, if the plan names a source.
+    pub fn source(&self) -> Option<&[u8; 32]> {
+        self.source.as_ref()
+    }
+
+    pub(crate) fn check_source(&self, source: Option<&[u8; 32]>) -> Result<(), MpcError> {
+        if self.source() != source {
+            return refuse("the plan was made for another query or another list of groups");
+        }
+        Ok(())
     }
 
     /// The query.
@@ -240,9 +280,9 @@ impl Plan {
             }
     }
 
-    /// Identifies the plan and the run: a SHA-256 hash of a tag, [`Plan::to_text`], and one line for
-    /// each join with its bins and the holders and steps of its register table.
-    /// Programs compare it before they start.
+    /// Programs compare this SHA-256 digest before they start. It covers the version tag,
+    /// [`Plan::to_text`] including the run and any source, and one line per join with
+    /// the bin count and register holders and their steps.
     pub fn digest(&self) -> [u64; 4] {
         let mut text = format!("sparq-mpc/three-party-plan/2\0{}", self.to_text());
         for sizes in &self.sizes {
@@ -256,6 +296,7 @@ impl Plan {
     }
 
     /// The plan as text, which [`Plan::from_text`] reads.
+    /// If present, the source is the last line, after the run identifier.
     pub fn to_text(&self) -> String {
         let list = |l: &[usize]| l.iter().map(|n| format!(" {n}")).collect::<String>();
         let mut out = format!("fact{}\n", list(&self.query.fact_rows));
@@ -274,11 +315,15 @@ impl Plan {
             Output::Total => "output total\n".to_string(),
             Output::Above(limit) => format!("output above:{limit}\n"),
         };
-        let run: String = self.run.iter().map(|b| format!("{b:02x}")).collect();
-        out + &format!("run {run}\n")
+        let hex = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        out += &format!("run {}\n", hex(&self.run));
+        if let Some(source) = self.source() {
+            out += &format!("source {}\n", hex(source));
+        }
+        out
     }
 
-    /// Reads a plan. Each line has a name and values, separated by spaces:
+    /// Reads a plan. Each line has a name and values, separated by spaces.
     ///
     /// ```text
     /// fact 1000 1000 1000        most fact rows of each holder
@@ -287,12 +332,14 @@ impl Plan {
     /// max-value 1000000
     /// output above:100000        or `output total`
     /// run 00ff…                  the run identifier, 64 hexadecimal digits
+    /// source ffee…               optional source hash, 64 hexadecimal digits
     /// ```
     ///
+    /// The `source` line may occur anywhere, at most once.
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
-        let (mut max_value, mut output, mut run) = (None, None, None);
+        let (mut max_value, mut output, mut run, mut source) = (None, None, None, None);
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -331,13 +378,16 @@ impl Plan {
                     let limit = above.strip_prefix("above:").ok_or_else(bad)?;
                     output.replace(Output::Above(number(limit)?)).is_some()
                 }
-                ("run", [hex]) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                ("run" | "source", [hex])
+                    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
                     let mut bytes = [0; 32];
                     for (i, byte) in bytes.iter_mut().enumerate() {
                         *byte =
                             u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
                     }
-                    run.replace(bytes).is_some()
+                    let slot = if name == "run" { &mut run } else { &mut source };
+                    slot.replace(bytes).is_some()
                 }
                 _ => return Err(bad()),
             };
@@ -346,7 +396,7 @@ impl Plan {
             }
         }
         let missing = |what: &str| MpcError::Protocol(format!("the plan has no line `{what}`"));
-        Plan::new(
+        let mut plan = Plan::new(
             Query {
                 fact_rows: fact.ok_or_else(|| missing("fact"))?,
                 joins,
@@ -355,7 +405,9 @@ impl Plan {
                 output: output.ok_or_else(|| missing("output"))?,
             },
             run.ok_or_else(|| missing("run"))?,
-        )
+        )?;
+        plan.source = source;
+        Ok(plan)
     }
 }
 
@@ -478,7 +530,7 @@ pub(crate) fn bins_for(keys: usize) -> usize {
 
 fn step_for(keys: usize, bins: usize, facts: usize) -> Option<usize> {
     let fits = |q| store_bound(keys, bins, q, facts) <= -f64::from(FAILURE_BITS);
-    let (mut low, mut high) = (0, 64 * 16);
+    let (mut low, mut high) = (0, MAX_STEP);
     if !fits(high) {
         return None;
     }
@@ -690,10 +742,48 @@ mod tests {
     }
 
     #[test]
+    fn the_source_is_optional_and_part_of_the_digest() {
+        let plain = Plan::new(query(), [1; 32]).unwrap();
+        assert_eq!(plain.source(), None);
+        let line = format!("source {}\n", "ab".repeat(32));
+        let named = plain.clone().with_source([0xab; 32]);
+        assert_eq!(named.source(), Some(&[0xab; 32]));
+        assert_eq!(named.to_text(), plain.to_text() + &line);
+        assert_ne!(plain.digest(), named.digest());
+        assert_ne!(
+            plain.clone().with_source([0xac; 32]).digest(),
+            named.digest()
+        );
+        assert_eq!(Plan::from_text(&named.to_text()).unwrap(), named);
+        let first = format!("source {}\n{}", "AB".repeat(32), plain.to_text());
+        assert_eq!(Plan::from_text(&first).unwrap(), named);
+        assert!(Plan::from_text(&(named.to_text() + &line)).is_err());
+        for invalid in [
+            "ab".repeat(33),
+            "ab".repeat(31),
+            "+f".repeat(32),
+            "ø".repeat(32),
+        ] {
+            assert!(Plan::from_text(&format!("source {invalid}\n{}", plain.to_text())).is_err());
+        }
+    }
+
+    #[test]
+    fn a_zero_source_is_distinct_from_no_source() {
+        let plain = Plan::new(query(), [0; 32]).unwrap();
+        let zero = plain.clone().with_source([0; 32]);
+        assert!(plain.check_source(None).is_ok());
+        assert!(zero.check_source(Some(&[0; 32])).is_ok());
+        assert!(plain.check_source(zero.source()).is_err());
+        assert!(zero.check_source(plain.source()).is_err());
+    }
+
+    #[test]
     fn a_text_that_is_no_plan_is_refused() {
         let good = Plan::new(query(), [1; 32]).unwrap().to_text();
         for (from, to) in [
             ("groups 5", "groups"),
+            ("groups 5", "groups 0"),
             ("groups 5", "groups 5\ngroups 5"),
             ("groups 5", "group 5"),
             ("once", "twice"),
@@ -748,6 +838,25 @@ mod tests {
             q.max_value = P / 2;
             q.joins[1].weight = Weight::Pairs { max_amount: 0 };
         }));
+    }
+
+    #[test]
+    fn match_limit_counts_all_joins_and_only_participating_holders() {
+        // Two joins, two fact holders, four register holders and 2^27 bins.
+        let rows = (1 << 27) * 20 / 23;
+        let mut q = query();
+        q.fact_rows = vec![rows; 5];
+        q.fact_rows[2..].fill(0);
+        for join in &mut q.joins {
+            join.register_rows = vec![1; 5];
+            join.register_rows[4] = 0;
+        }
+        let plan = Plan::new(q.clone(), [0; 32]).unwrap();
+        assert!(plan.sizes().iter().all(|s| s.bins == 1 << 27));
+        assert_eq!(MAX_TESTS, 1 << 31);
+        q.fact_rows[0] += 1;
+        let error = Plan::new(q, [0; 32]).unwrap_err().to_string();
+        assert!(error.contains("MAX_TESTS") && error.contains(&MAX_TESTS.to_string()));
     }
 
     #[test]

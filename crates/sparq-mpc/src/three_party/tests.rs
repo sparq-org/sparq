@@ -30,6 +30,7 @@ impl Tables {
         });
         fact.enumerate()
             .map(|(h, fact)| HolderRows {
+                source: None,
                 fact,
                 registers: self
                     .registers
@@ -492,6 +493,7 @@ fn traffic_does_not_depend_on_the_rows() {
         let query = some.query(&[Weight::Once, PAIRS], groups, Output::Above(100));
         let plan = Plan::new(query, [3; 32]).unwrap();
         let none = HolderRows {
+            source: None,
             fact: vec![],
             registers: vec![vec![], vec![]],
         };
@@ -502,6 +504,34 @@ fn traffic_does_not_depend_on_the_rows() {
         };
         assert_eq!(traffic(&some.rows()), traffic(&[none.clone(), none]));
     }
+}
+
+/// Close the sending ends so an empty queue can be distinguished from a pending message.
+pub(super) fn refused_without_sending(plan: &Plan, holder: usize, rows: &HolderRows) -> String {
+    let [(a, x), (b, y), (c, z)] = std::array::from_fn(|_| Link::pair());
+    let error = share_rows(plan, holder, rows, &mut [a, b, c]).unwrap_err();
+    for mut party in [x, y, z] {
+        assert!(party.receive_any().is_none());
+    }
+    error.to_string()
+}
+
+#[test]
+fn failed_encoding_sends_nothing() {
+    let tables = Tables {
+        fact: vec![(0..5).map(|k| (vec![k], 0, 1)).collect()],
+        registers: vec![vec![(0..33).map(|k| (k, 1)).collect()]],
+    };
+    let mut plan = Plan::new(tables.query(&[PAIRS], 1, Output::Total), [0; 32]).unwrap();
+    // Force both rare failures without changing the public row limits.
+    // Four bins cannot take five fact keys. At step one all 132 register
+    // equations have only 128 columns.
+    plan.sizes[0].bins = 4;
+    plan.sizes[0].steps[0].1 = 1;
+    let mut rows = tables.rows().pop().unwrap();
+    assert!(refused_without_sending(&plan, 0, &rows).contains("dependent rows"));
+    rows.registers[0].truncate(1);
+    assert!(refused_without_sending(&plan, 0, &rows).contains("do not fit in the bins"));
 }
 
 #[test]
@@ -527,10 +557,12 @@ fn rows_outside_the_limits_are_refused() {
         amount: 5,
     };
     let good = HolderRows {
+        source: None,
         fact: vec![fact.clone(), fact.clone()],
         registers: vec![vec![register.clone(), register.clone()]],
     };
     let none = HolderRows {
+        source: None,
         fact: vec![],
         registers: vec![vec![]],
     };
@@ -542,8 +574,9 @@ fn rows_outside_the_limits_are_refused() {
     let refused = |holder: usize, change: &dyn Fn(&mut HolderRows)| {
         let mut rows = [good.clone(), none.clone()];
         change(&mut rows[holder]);
-        run_in_process(&plan, &rows).unwrap_err().to_string()
+        refused_without_sending(&plan, holder, &rows[holder])
     };
+    assert!(refused_without_sending(&plan, 2, &good).contains("does not have this holder"));
     assert!(refused(0, &|r| r.fact.push(fact.clone())).contains("too many rows"));
     assert!(refused(0, &|r| r.registers[0].push(register.clone())).contains("too many rows"));
     assert!(refused(1, &|r| r.fact.push(fact.clone())).contains("too many rows"));
@@ -859,9 +892,20 @@ fn every_party_notices_a_difference() {
 
 #[test]
 fn products_of_two_to_nine_factors() {
+    check_products(&[2, 3, 4, 5, 6, 7, 8, 9], 2);
+}
+
+#[test]
+fn products_with_three_and_four_levels() {
+    for (count, rounds) in [(17, 3), (64, 3), (65, 4)] {
+        check_products(&[count], rounds);
+    }
+}
+
+fn check_products(counts: &[usize], rounds: u64) {
     let mut stream = Stream::for_test(42);
     let n = 199;
-    let inputs: Vec<Vec<u64>> = (0..9)
+    let inputs: Vec<Vec<u64>> = (0..*counts.iter().max().unwrap())
         .map(|j| {
             let mut x = stream.bits(n);
             x.iter_mut().for_each(|w| *w &= math::MASK);
@@ -870,8 +914,9 @@ fn products_of_two_to_nine_factors() {
         })
         .collect();
     let outputs = with_shares(&[], |party, _| {
-        let groups = (2..=9)
-            .map(|k| {
+        let groups = counts
+            .iter()
+            .map(|&k| {
                 inputs[..k]
                     .iter()
                     .map(|x| if party.id == 0 { x.clone() } else { vec![0; n] })
@@ -879,13 +924,13 @@ fn products_of_two_to_nine_factors() {
             })
             .collect();
         let results = party.multiply_summands(groups)?;
-        assert_eq!(party.traffic().rounds, 2);
+        assert_eq!(party.traffic().rounds, rounds);
         Ok(results)
     });
-    for k in 2..=9 {
+    for (group, &k) in counts.iter().enumerate() {
         for i in 0..n {
             let expected = inputs[..k].iter().fold(1, |p, x| math::binary_mul(p, x[i]));
-            let got = outputs.iter().fold(0, |p, x| p ^ x[k - 2][i]);
+            let got = outputs.iter().fold(0, |p, x| p ^ x[group][i]);
             assert_eq!(got, expected, "{k} factors, row {i}");
         }
     }
@@ -906,24 +951,7 @@ fn both_sum_paths_use_the_planned_rounds() {
                 assert_eq!(plan.sums_with_tests(), together);
                 let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
                 let products = u64::from(weight == Weight::Once && register[1] > 0);
-                // Compare the variable cost with the wire. Each holder sends
-                // a header, one message per column and the commitment list
-                // to each party. The parties send six headers per test or
-                // product round, three for resharing and six hashes once.
-                let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18);
-                let registers = plan.sizes()[0].steps.len();
-                let headers = 3
-                    * (3 * (14 + 2 + 1 + 12)
-                        + registers * (13 + usize::from(weight != Weight::Once)));
-                let fixed = headers + 6 * (3 + products as usize + 4) + 3 * usize::from(!together);
-                let sent = outcomes
-                    .iter()
-                    .map(|o| o.phases[0].traffic.input_bytes + o.phases[1].traffic.sent_bytes)
-                    .sum::<u64>();
-                assert_eq!(
-                    sent as usize / 8,
-                    cost + fixed - plan::ROUND * usize::from(!together)
-                );
+                check_wire_cost(&plan, &outcomes, products);
                 let traffic = outcomes.map(|o| {
                     assert_eq!(o.answer, expected);
                     let rounds: Vec<_> = o.phases.iter().map(|p| p.traffic.rounds).collect();
@@ -934,6 +962,48 @@ fn both_sum_paths_use_the_planned_rounds() {
             }
         }
     }
+}
+
+#[test]
+fn the_planner_counts_every_level_of_a_product() {
+    let mut stream = Stream::for_test(16);
+    let mut fact = [0; 17];
+    fact[..3].fill(12);
+    let tables = random_tables(&mut stream, &fact, &[&[4; 17]], 6, 9);
+    let q = tables.query(&[Weight::Once], 9, Output::Total);
+    let plan = Plan::new(q, [66; 32]).unwrap();
+    let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
+    assert_eq!(
+        outcomes[0].answer,
+        Answer::Totals(tables.totals(plan.query()))
+    );
+    assert_eq!(outcomes[0].phases[1].traffic.rounds, 6);
+    check_wire_cost(&plan, &outcomes, 3);
+}
+
+// One join, three fact holders and nine groups with totals and presence.
+fn check_wire_cost(plan: &Plan, outcomes: &[Outcome; 3], products: u64) {
+    let together = plan.sums_with_tests();
+    let weight = plan.query.joins[0].weight;
+    // Compare the variable cost with the wire. Each holder sends
+    // a header, one message per column and the commitment list
+    // to each party. The parties send six headers per test or
+    // product round, three for resharing and six hashes once.
+    let (cost, _) = plan::cost(&plan.sizes()[0], &plan.query.joins[0], 3, 18);
+    let registers = plan.sizes()[0].steps.len();
+    let headers = 3
+        * (plan.holders() * (14 + 1)
+            + 3 * (2 + 12)
+            + registers * (13 + usize::from(weight != Weight::Once)));
+    let fixed = headers + 6 * (3 + products as usize + 4) + 3 * usize::from(!together);
+    let sent = outcomes
+        .iter()
+        .map(|o| o.phases[0].traffic.input_bytes + o.phases[1].traffic.sent_bytes)
+        .sum::<u64>();
+    assert_eq!(
+        sent as usize / 8,
+        cost + fixed - plan::ROUND * usize::from(!together)
+    );
 }
 
 #[test]
