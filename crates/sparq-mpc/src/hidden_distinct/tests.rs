@@ -831,7 +831,7 @@ fn a_sort_over_a_budget_is_refused_before_any_draw() {
     let backend = ShamirBackend::new_seeded(3, 0xD15F0).unwrap();
     for (rows, term_bytes, reason) in [
         (1024, 70_000, "sorting 1024 rows"),
-        (8, 1 << 24, "memory budget"),
+        (8, 5_000_000, "memory budget"),
     ] {
         let pairs = vec![pair(1, 1, "a", "a"); rows];
         let mut source = RecordingSource::new(backend.dealer());

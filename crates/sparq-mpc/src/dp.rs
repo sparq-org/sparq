@@ -58,7 +58,7 @@
 //! - **Entry points ending in `_through`, with [`crate::coin_toss::CoinTossRandomness`].** There is
 //!   no dealer. Each party shares its own padding, and only this party knows it. The shares that
 //!   any `t` others receive have the same distribution whatever the padding is. The parties learn
-//!   the released size and their own draws, and the relying party learns the rows.
+//!   the noised size and their own draws, and the relying party learns the rows.
 //!
 //! In both cases one process plays all the parties and so holds every value. The second case
 //! describes what each party would see if it ran its own part over the channels that

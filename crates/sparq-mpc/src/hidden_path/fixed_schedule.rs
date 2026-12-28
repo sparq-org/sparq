@@ -126,7 +126,7 @@ fn connected_pairs(
     let cells = 2 * limbs;
     circuit.check_size(pairs.len().max(bound), cells)?;
     let key = 1 + PAIR_BITS;
-    circuit.check_shares(pairs.len(), key + cells)?;
+    // With at most `MAX_TABLE_CELLS` cells this also bounds the memory of the sort.
     check_sort_work(pairs.len(), key + cells, circuit.n, circuit.t)?;
     let terms: Vec<[Vec<Fp>; 2]> = usable
         .iter()

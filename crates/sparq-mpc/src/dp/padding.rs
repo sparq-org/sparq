@@ -343,6 +343,49 @@ mod tests {
         assert!(!accept(&opened, 3, weights.z, t).unwrap());
     }
 
+    /// The mask hides the bits in the opened value, so nobody may be able to predict it.
+    #[test]
+    fn every_proof_has_a_fresh_mask() {
+        let mut masks = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            let mut shared = Vec::new();
+            let mut dealer = ShamirBackend::new_seeded(3, 5).unwrap().dealer();
+            let point = dealer.share(Fp::new(1 << 50));
+            let mut source = Hooked {
+                n: 3,
+                share: |secret: Fp| {
+                    shared.push(secret.value());
+                    dealer.share(secret)
+                },
+                point,
+            };
+            // The two bits come first. Each proof is a mask and two values of the quotient.
+            share_proved_bits(&mut source, &[bits(&[1]), bits(&[1])]).unwrap();
+            assert_eq!((shared.len(), &shared[..2]), (8, &[1, 1][..]));
+            masks.extend([shared[2], shared[5]]);
+        }
+        assert_eq!(masks.len(), 4);
+    }
+
+    #[test]
+    fn a_wrong_share_of_the_point_is_refused() {
+        let (n, t) = (5, 2);
+        for wrong in 1..=t {
+            let mut dealer = ShamirBackend::new_seeded(n, 5).unwrap().dealer();
+            let mut point = dealer.share(Fp::new(1 << 50));
+            for share in &mut point[..wrong] {
+                share.y = share.y.add(Fp::one());
+            }
+            let mut source = Hooked {
+                n,
+                share: |secret| dealer.share(secret),
+                point,
+            };
+            let refused = share_proved_bits(&mut source, &[bits(&[1, 0])]);
+            assert!(refused.is_err(), "{wrong}");
+        }
+    }
+
     #[test]
     fn the_point_is_drawn_last_and_never_shows_a_bit() {
         let mut source = RecordingSource::new(ShamirBackend::new_seeded(3, 7).unwrap().dealer());
