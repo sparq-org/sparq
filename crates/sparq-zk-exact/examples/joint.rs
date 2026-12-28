@@ -145,10 +145,12 @@ fn holder(dir: &Path, i: usize) {
     }
 }
 
+type Outbox = Sender<(Instant, Vec<u8>)>;
+
 /// TCP with a length before each message. A thread per peer sends, so that
 /// large messages in both directions do not block each other.
 struct Tcp {
-    out: [Option<Sender<(Instant, Vec<u8>)>>; 3],
+    out: [Option<Outbox>; 3],
     into: [Option<TcpStream>; 3],
 }
 impl Tcp {

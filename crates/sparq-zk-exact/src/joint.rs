@@ -527,8 +527,7 @@ impl Session<'_> {
             return Err(Error::Peer);
         };
         let wires: Vec<usize> = self.contributed(slot).collect();
-        for side in 0..2 {
-            let component = (id + side) % 3;
+        for (side, component) in [id, (id + 1) % 3].into_iter().enumerate() {
             let width = if component == 2 { 32 * wires.len() } else { 32 };
             let (bytes, tail) = rest.split_at_checked(width).ok_or(Error::Peer)?;
             rest = tail;

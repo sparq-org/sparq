@@ -157,6 +157,9 @@ impl<'a> Party<'a> {
 
     /// Turn one summand per party into replicated components.
     pub fn reshare(&mut self, mut own: Vec<Fr>) -> Result<Shares> {
+        if own.is_empty() {
+            return Ok(Shares::default());
+        }
         for v in &mut own {
             *v += self.zero();
         }
