@@ -731,21 +731,39 @@ are never recycled, so a retired replica cannot resurrect an old counter lineage
   set converges.
 ]
 
-The proof obligation is the standard dotted-set argument. Context union is associative,
+The argument is the standard one for dotted sets. Context union is associative,
 commutative, and idempotent. For each `(quad, dot)`, the join's membership decision depends
 only on whether each operand carries the live dot or has observed it in its context; that
 decision is likewise associative, commutative, and idempotent. The product over all quads is a
 join-semilattice. Delta mutators return elements of that same semilattice, so grouping and
 reordering cannot alter the least upper bound.
 
+A Lean 4 development contains a mechanised proof of this argument for a hand-written model of
+@sec-data-model #cite("CRDT-LEAN"). It covers the join of `CRDT-JOIN-1`, the delta mutators,
+the clock-plus-cloud context, and replicas that mint dots as `CRDT-DOT-1` requires. Independent
+human review of the model and its correspondence to this document is pending. The proof does not
+cover RDF processing, the wire format, delivery protocols, or any implementation.
+
+The join alone gives equal states even if two deltas use one dot for different quads: it drops
+that dot from both. A conforming receiver instead rejects an envelope with a dot that is live in
+its store under another quad (`CRDT-WIRE-4`), so its state could depend on which delta arrived
+first. `CRDT-SEC-2` therefore needs the dot uniqueness that `CRDT-SEC-1` assumes. The proof derives
+from `CRDT-DOT-1` that replicas never disagree about the quad of a live dot, and that the dot checks
+of `CRDT-WIRE-4` accept every envelope of an origin that follows this document.
+
 == Add-wins scope
 
 #proposal("CRDT-INTENT-1")[
-  For one exact quad, an addition causally observed by a later removal #strong[MUST] be absent
-  after both effects merge. An addition concurrent with a removal #strong[MUST] remain live
-  after both effects merge. Concurrent removals are idempotent. These are the complete
-  intention-preservation claims of this proposal.
+  For one exact quad, an addition whose dot is live in the origin snapshot of a later removal
+  #strong[MUST] be absent after both effects merge. An addition concurrent with a removal
+  #strong[MUST] remain live after both effects merge. Concurrent removals are idempotent. These
+  are the complete intention-preservation claims of this proposal.
 ]
+
+An origin may have observed an addition that an earlier removal or insertion had already
+suppressed there. By `CRDT-MUT-2`, its next removal of the quad carries no dot for that addition.
+The addition is absent wherever the earlier operation has been merged too. A replica that has the
+addition and only the next removal can show the quad until the earlier operation arrives.
 
 #proposal("CRDT-INTENT-2")[
   An implementation #strong[MUST NOT] describe dataset SEC as preservation of the source
@@ -878,4 +896,7 @@ necessary for claiming a class, not sufficient.
   ("DELTA-CRDT", [Almeida, P. S.; Shoker, A.; Baquero, C. #emph[Delta State Replicated Data
     Types]. Journal of Parallel and Distributed Computing 111, 162–173, 2018.
     https://doi.org/10.1016/j.jpdc.2017.08.003.]),
+  ("CRDT-LEAN", [sparq project.
+    #link("https://github.com/sparq-org/sparq/tree/main/formal/sparql-crdt-lean")[Lean 4 model
+    of SPARQL-CRDT convergence]. `formal/sparql-crdt-lean`.]),
 ))

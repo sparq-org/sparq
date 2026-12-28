@@ -508,6 +508,8 @@ pub enum Response {
     Error(ErrorCode),
 }
 
+const BLOCKS_GET: u64 = 9;
+const COMMIT_GET: u64 = 11;
 const EVENT: u64 = 138;
 const TOPIC_RETIRED: u64 = 139;
 
@@ -544,6 +546,18 @@ pub fn peek_request_id(bytes: &[u8]) -> Option<u64> {
     let mut f = Fields::new(&mut r).ok()?;
     f.req(1, Reader::uint).ok()?;
     f.req(2, Reader::uint).ok()
+}
+
+/// Whether a request frame is of a kind whose answer carries blocks. Reads only
+/// the start of the frame, so it costs the same however long the frame is.
+pub fn peek_asks_for_blocks(bytes: &[u8]) -> bool {
+    let mut r = Reader::new(bytes, WireLimits::handshake_parser_limits());
+    let kind = Fields::new(&mut r).and_then(|mut f| {
+        f.req(1, Reader::uint)?;
+        f.req(2, Reader::uint)?;
+        f.req(3, Reader::uint)
+    });
+    matches!(kind, Ok(BLOCKS_GET | COMMIT_GET))
 }
 
 fn topic(r: &mut Reader<'_>) -> Result<TopicId> {
@@ -633,7 +647,7 @@ impl Request {
                 e.map(2).uint(1).bytes(topic.as_bytes());
                 e.uint(2).ids(ids.iter().map(BlockId::as_bytes));
             }),
-            Request::BlocksGet { topic, ids } => f(9, &|e| {
+            Request::BlocksGet { topic, ids } => f(BLOCKS_GET, &|e| {
                 e.map(2).uint(1).bytes(topic.as_bytes());
                 e.uint(2).ids(ids.iter().map(BlockId::as_bytes));
             }),
@@ -642,7 +656,7 @@ impl Request {
                 e.uint(2);
                 write_blocks(e, blocks);
             }),
-            Request::CommitGet { topic, commits } => f(11, &|e| {
+            Request::CommitGet { topic, commits } => f(COMMIT_GET, &|e| {
                 e.map(2).uint(1).bytes(topic.as_bytes());
                 e.uint(2).ids(commits.iter().map(CommitId::as_bytes));
             }),
@@ -694,7 +708,7 @@ impl Request {
                     topic: f.req(1, topic)?,
                     ids: f.req(2, block_ids)?,
                 },
-                9 => Request::BlocksGet {
+                BLOCKS_GET => Request::BlocksGet {
                     topic: f.req(1, topic)?,
                     ids: f.req(2, block_ids)?,
                 },
@@ -702,7 +716,7 @@ impl Request {
                     topic: f.req(1, topic)?,
                     blocks: f.req(2, |r| read_blocks(r, limits))?,
                 },
-                11 => Request::CommitGet {
+                COMMIT_GET => Request::CommitGet {
                     topic: f.req(1, topic)?,
                     commits: f.req(2, commit_ids)?,
                 },

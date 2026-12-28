@@ -84,6 +84,9 @@ let mut view = QueryView::new(&state);
 let id = EnvelopeId::new(replica_id, next_sequence)?;
 let context = EvaluationContext { envelope: &id, admission: &admission, skolem: &base, limits: &limits };
 let delta = view.evaluate(&state, request, context, &budget, |id| my_store.envelope_bytes(id))?;
+if delta.is_empty() && idempotency_key.is_none() {
+    return Ok(None);                    // no effect: commit nothing
+}
 let envelope = delta.seal(&state, &admission, &id, last_counter, &limits)?;
 my_store.append(&envelope.encode())?;   // durable before anyone else sees it
 state.apply(&envelope)?;
@@ -92,7 +95,8 @@ view.follow(&state, &envelope);
 
 You then answer for what `Replica` otherwise guarantees: never use an `id` for two different
 envelopes, and never mint a dot twice. If the state can lose envelopes that were sealed before, pass
-the largest dot counter this replica has ever used as `last_counter`; otherwise pass 0. After any
+the largest dot counter this replica has ever used as `last_counter`; otherwise pass 0. A request
+without effect commits no envelope, unless it has an idempotency key. After any
 change of the state other than `apply`, build the view again. `AtCapacity` is a check of `Replica`
 only.
 
@@ -128,7 +132,8 @@ earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::de
   Pass a gapless run per origin: pruning around gaps is limited, and `AtCapacity` then means that
   nothing was pruned. Call it on the `OriginEvaluator` if there is one: after pruning its directory
   through a plain `Replica`, it may be unable to tell whether the last key was committed, and `open`
-  then fails.
+  then fails, naming the file and the key. The way out is to delete `requests.log`. That forgets
+  **every** key, so a late retry of any earlier request runs again: do it only when none can come.
 
 ## Change the membership
 

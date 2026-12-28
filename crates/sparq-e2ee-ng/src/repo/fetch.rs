@@ -8,7 +8,9 @@ use crate::error::{Error, Result};
 use crate::ids::{
     BlockId, BranchId, CommitId, Epoch, ObjectRoot, ReadSecretDigest, RepoId, Secret32,
 };
-use crate::object::{node_links, open_object, NodeLinks, ObjectLimits, SealedObject};
+use crate::object::{
+    check_root, node_links, open_object, Links, NodeLinks, ObjectLimits, SealedObject,
+};
 use std::collections::hash_map::Entry;
 use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -65,7 +67,8 @@ pub(super) fn read_object<'a>(
 }
 
 /// Add what can be reached from the root, the one element of `blocks`, and return
-/// what is missing. An error is a flaw in the object itself.
+/// what is missing. An error is a flaw in the object itself. Each block and link is
+/// checked as soon as it is here, so that a flaw does not wait for the rest.
 fn collect<'a>(
     k_read: &Secret32,
     ctx: &BlockContext,
@@ -75,11 +78,9 @@ fn collect<'a>(
     opened: &mut Opened,
 ) -> Result<Vec<(BlockId, Digest)>> {
     let root = blocks[0];
-    if root.chunk_count > limits.max_blocks {
-        return Err(Error::LimitExceeded("object has too many blocks"));
-    }
+    check_root(root, &limits)?;
     let root_digest = root.digest();
-    let mut seen = BTreeSet::from([root_digest]);
+    let mut links = Links::new(root);
     let mut leaves = Vec::new();
     let mut missing = Vec::new();
     // Nodes to follow, with the level their parent gives them.
@@ -92,17 +93,23 @@ fn collect<'a>(
         if node.level == 0 || expected.is_some_and(|level| level != node.level) {
             return Err(Error::Integrity("merkle node level is wrong"));
         }
+        if node.level > limits.max_level {
+            return Err(Error::LimitExceeded("object merkle tree too deep"));
+        }
         if node.plaintext_len > limits.max_plaintext_len as u64 {
             return Err(Error::LimitExceeded("object plaintext exceeds limit"));
         }
-        for (id, digest) in node.children.iter().copied() {
-            if !seen.insert(digest) || seen.len() as u64 > root.chunk_count {
-                return Err(Error::Schema("object links more blocks than it has"));
-            }
+        if node.children.is_empty() {
+            return Err(Error::Schema("merkle node has no children"));
+        }
+        for link in &node.children {
+            links.follow(link)?;
+            let digest = link.digest;
             let Some(block) = find(&digest) else {
-                missing.push((id, digest));
+                missing.push((link.block, digest));
                 continue;
             };
+            links.check(link, block)?;
             blocks.push(block);
             if node.level > 1 {
                 nodes.push((digest, block, Some(node.level - 1)));

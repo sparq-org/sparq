@@ -32,6 +32,10 @@ sparq-e2ee-ng-brokerd: opaque broker of the sparq E2EE-NG profile
   --max-unsent-bytes N       unsent answers with blocks, all connections together;
                              at least one message. Further requests for blocks wait,
                              and their connection is closed after the write timeout.
+                             This divided by --max-message-bytes is the number of
+                             connections, eight by default, that can hold up all
+                             fetching by not reading large answers: for up to the
+                             write timeout, and again after they reconnect.
                              Memory for messages is at most this, plus about 512 bytes
                              times --max-ids-per-request for each connection, plus one
                              --max-message-bytes for each that may publish

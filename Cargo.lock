@@ -5386,6 +5386,7 @@ name = "sparq-e2ee-ng"
 version = "0.1.9"
 dependencies = [
  "chacha20poly1305",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "hmac",
@@ -5812,10 +5813,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
  "proptest",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 

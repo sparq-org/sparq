@@ -307,6 +307,22 @@ fn requests_round_trip_and_match_their_vectors() {
     }
 }
 
+/// Also when an extension field makes the frame as long as an upload.
+#[test]
+fn requests_for_blocks_are_recognised_at_any_length() {
+    for (req, _) in requests() {
+        let blocks = matches!(req, Request::BlocksGet { .. } | Request::CommitGet { .. });
+        let mut frame = req.encode(9);
+        assert_eq!(peek_asks_for_blocks(&frame), blocks, "{req:?}");
+        frame[0] += 1; // one more map entry, with key -1
+        frame.push(0x20);
+        frame.extend(enc_bytes(&vec![0; 300_000]));
+        assert!(frame.len() as u64 > WireLimits::default().max_blockless_bytes());
+        assert_eq!(Request::decode(&frame, limits()).unwrap(), (9, req.clone()));
+        assert_eq!(peek_asks_for_blocks(&frame), blocks, "padded {req:?}");
+    }
+}
+
 #[test]
 fn responses_round_trip_and_match_their_vectors() {
     for (resp, want) in responses() {
@@ -465,6 +481,7 @@ proptest! {
         let _ = Request::decode(&bytes, limits());
         let _ = Response::decode(&bytes, limits());
         let _ = peek_request_id(&bytes);
+        let _ = peek_asks_for_blocks(&bytes);
         let _ = OpaqueBlock::from_bytes(&bytes, limits());
     }
 

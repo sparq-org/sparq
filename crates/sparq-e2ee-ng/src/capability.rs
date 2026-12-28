@@ -152,7 +152,7 @@ pub struct PublicGrant {
     pub repo: RepoId,
     /// **Primary** branch identifier (§8.2 field 3) — the lowest-ordered branch
     /// of the grant's branch set, and the branch [`Self::topic`] and a
-    /// [`Capability::read_secret`] belong to. For a single-branch grant (the
+    /// `Capability::read_secret` belong to. For a single-branch grant (the
     /// common case, and the only shape the profile's own §8.2 example shows)
     /// this is simply *the* branch.
     pub branch: BranchId,

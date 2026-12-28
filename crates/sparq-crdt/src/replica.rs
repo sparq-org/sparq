@@ -431,7 +431,8 @@ impl Replica {
     ///
     /// Join only snapshots of peers trusted to be honest: nothing in a snapshot
     /// shows which origin a dot or an envelope came from, so a forged one can
-    /// remove any quad and use up the room of the frontier.
+    /// remove any quad, use up the room of the frontier, and hide envelopes it
+    /// does not contain: [`Replica::receive`] then takes them for duplicates.
     pub fn join_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), CrdtError> {
         self.admission()
             .check(snapshot.dataset(), snapshot.epoch())?;
@@ -1524,6 +1525,13 @@ mod tests {
             assert!(at_capacity(a.receive(&envelope)));
         }
         let joined = a.join_snapshot(&b.snapshot().unwrap());
+        assert!(at_capacity(joined.map(|()| AppendOutcome::Appended)));
+        // So are B's later additions, and A's snapshot at B.
+        for n in 2..5 {
+            let later = edit(&mut b, &[n], &[]);
+            assert!(at_capacity(a.receive(&later)));
+        }
+        let joined = b.join_snapshot(&a.snapshot().unwrap());
         assert!(at_capacity(joined.map(|()| AppendOutcome::Appended)));
         // With higher limits at both, snapshots make them equal again.
         drop((a, b));

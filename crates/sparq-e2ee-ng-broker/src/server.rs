@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sparq_e2ee_ng::broker_protocol::{ErrorCode, FrameBuffer, Request, Response, WireLimits};
+use sparq_e2ee_ng::broker_protocol::{peek_asks_for_blocks, ErrorCode, FrameBuffer, Response};
 
 use crate::broker::{Broker, ConnectionId};
 use crate::memory::lock;
@@ -35,6 +35,14 @@ pub struct ServerConfig {
     /// hold one more message without blocks in either direction, of up to
     /// [`WireLimits::max_blockless_bytes`], and one that may publish can hold one
     /// incoming message of any allowed size.
+    ///
+    /// The bound is shared, so `max_unsent_bytes / max_message_bytes` connections,
+    /// eight by default, hold up every other request for blocks if they ask for
+    /// large answers and do not read them. Each does so for up to `write_timeout`
+    /// and can then connect again. Only room for one message for every allowed
+    /// connection rules this out.
+    ///
+    /// [`WireLimits::max_blockless_bytes`]: sparq_e2ee_ng::broker_protocol::WireLimits::max_blockless_bytes
     pub max_unsent_bytes: u64,
     /// Time between retention passes.
     pub gc_interval: Duration,
@@ -109,16 +117,6 @@ impl Drop for Room<'_> {
     fn drop(&mut self) {
         self.shrink_to(0);
     }
-}
-
-/// Whether the answer can contain blocks. Any other is a short one.
-fn asks_for_blocks(frame: &[u8], limits: &WireLimits) -> bool {
-    // A longer frame is an upload, and not worth reading twice.
-    frame.len() as u64 <= limits.max_blockless_bytes()
-        && matches!(
-            Request::decode(frame, limits.parser_limits()),
-            Ok((_, Request::BlocksGet { .. } | Request::CommitGet { .. }))
-        )
 }
 
 fn now() -> u64 {
@@ -211,7 +209,7 @@ fn serve(
             // The answer's size is known only once it exists, so take room for
             // the largest one first.
             let mut room = None;
-            if asks_for_blocks(&frame, &limits) {
+            if peek_asks_for_blocks(&frame) {
                 room = Some(unsent.reserve(limits.max_message_bytes, cfg.write_timeout)?);
             }
             let turn = lock(broker).receive(id, now(), &frame);
@@ -308,22 +306,5 @@ mod tests {
             assert!(start.elapsed() < long / 2, "woken, not timed out");
         });
         assert_eq!(*unsent.free(), 10);
-    }
-
-    #[test]
-    fn only_requests_for_blocks_need_room() {
-        use sparq_e2ee_ng::ids::TopicId;
-        let limits = WireLimits::default();
-        let (topic, after) = (TopicId([1; 32]), None);
-        let (ids, commits) = (vec![], vec![]);
-        for (request, needs) in [
-            (Request::BlocksGet { topic, ids }, true),
-            (Request::CommitGet { topic, commits }, true),
-            (Request::TopicSyncReq { topic, after }, false),
-            (Request::hello(), false),
-        ] {
-            assert_eq!(asks_for_blocks(&request.encode(1), &limits), needs);
-        }
-        assert!(!asks_for_blocks(b"junk", &limits));
     }
 }

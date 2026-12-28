@@ -607,6 +607,15 @@ fn malicious_trees_fail_closed() {
     let (got, _, bytes) = open_logged(&root, |id| Ok(blocks.get(id).cloned()));
     assert!(matches!(got, Err(Error::Integrity(_))), "got {got:?}");
     assert!(bytes.is_empty());
+
+    // An inner node without children, in a tree that is complete otherwise.
+    let l = leaf(1, 1, 4);
+    let full = bad_node(&o, (2, 2, 4), 1, &[link(&l)], 4);
+    let empty = bad_node(&o, (3, 3, 4), 1, &[], 0);
+    let root = bad_node(&o, (0xEE, 0, 4), 2, &[link(&full), link(&empty)], 4);
+    let set = [root.clone(), l, full, empty];
+    let got = open_object(&key(), &ctx(), &root, &set, ObjectLimits::default());
+    assert!(matches!(got, Err(Error::Schema(_))), "got {got:?}");
 }
 
 // ============================================================================

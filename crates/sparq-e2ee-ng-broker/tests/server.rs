@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use sparq_e2ee_ng::broker_protocol::*;
-use sparq_e2ee_ng::ids::BlockId;
 use sparq_e2ee_ng_broker::{Broker, BrokerConfig, Server, ServerConfig};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -145,18 +144,29 @@ fn a_client_that_does_not_read_is_disconnected() {
     p.ok(r.pin(true)); // others are served
 }
 
-/// A connection that asks for blocks many times and never reads an answer.
-fn deaf(addr: SocketAddr, r: &Repo, ids: &[BlockId], requests: usize) -> TcpStream {
+/// A connection that asks for blocks many times and never reads an answer. An
+/// extension field of `padding` bytes makes its requests as long as uploads.
+#[cfg(target_os = "linux")]
+fn deaf(
+    addr: SocketAddr,
+    r: &Repo,
+    ids: &[sparq_e2ee_ng::ids::BlockId],
+    requests: usize,
+    padding: usize,
+) -> TcpStream {
     let s = dial(addr);
     let mut p = Peer::new(Box::new(StreamTransport::new(
         s.try_clone().unwrap(),
         1 << 24,
     )));
-    p.ok(r.open());
+    p.open(r.grant(), &r.publisher).unwrap(); // others may not send long frames
     s.set_write_timeout(Some(Duration::from_millis(200)))
         .unwrap();
     for _ in 0..requests {
-        let (_, get) = p.client.request(&r.get(ids)).unwrap();
+        let (_, mut get) = p.client.request(&r.get(ids)).unwrap();
+        get[0] += 1; // one more map entry, with key -1
+        get.push(0x20);
+        get.extend(sparq_e2ee_ng::cbor::enc_bytes(&vec![0; padding]));
         if p.link.send(&get).is_err() {
             break;
         }
@@ -168,7 +178,13 @@ fn deaf(addr: SocketAddr, r: &Repo, ids: &[BlockId], requests: usize) -> TcpStre
 #[cfg(target_os = "linux")]
 #[test]
 fn many_clients_that_do_not_read_share_one_bound() {
-    let d = Daemon::start(&["--max-unsent-bytes", "16000000"]);
+    let (budget, ids) = ("16000000", "16");
+    let d = Daemon::start(&["--max-unsent-bytes", budget, "--max-ids-per-request", ids]);
+    let limits = WireLimits {
+        max_ids_per_request: 16,
+        ..Default::default()
+    };
+    let padding = limits.max_blockless_bytes() as usize;
     let rss = || {
         let status = std::fs::read_to_string(format!("/proc/{}/status", d.0.id())).unwrap();
         let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
@@ -185,7 +201,7 @@ fn many_clients_that_do_not_read_share_one_bound() {
     let ids: Vec<_> = blocks.iter().map(OpaqueBlock::id).collect();
     assert_eq!(p.fetch(&r, &ids).len(), 7, "one answer has them all");
     let before = rss();
-    let deaf: Vec<_> = (0..40).map(|_| deaf(d.1, &r, &ids, 8)).collect();
+    let deaf: Vec<_> = (0..40).map(|_| deaf(d.1, &r, &ids, 8, padding)).collect();
     let mut most = 0;
     for _ in 0..20 {
         most = most.max(rss());
@@ -193,7 +209,7 @@ fn many_clients_that_do_not_read_share_one_bound() {
     }
     let grown = most.saturating_sub(before);
     // 16 MB for the answers, once and not twice, and a little per connection.
-    assert!(grown < 26_000_000, "{grown} bytes for messages");
+    assert!(grown < 30_000_000, "{grown} bytes for messages");
 
     // Requests that need no room go on, and blocks can be fetched again once the
     // others are gone.

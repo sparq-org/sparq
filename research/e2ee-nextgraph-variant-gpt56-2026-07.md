@@ -532,6 +532,18 @@ As built (`sparq_e2ee_ng::repo`, #2685):
   transition record its epoch starts with or, for epoch 0, in the grants. Anyone who can
   read a commit can seal its commit object again, which gives a new `CommitId`. A copy
   that opens under another secret is rejected, for its own id only.
+- Whether an object can be read decides what its commit changes, so all receivers make the
+  same checks. The declared padding class must match and be one of the eight. The root has
+  position 0, and an object has 2 to 512 blocks. Its tree has at most 64 levels, and each node
+  is one level below its parent and has at least one child. Every position is below the block
+  count, and every block and position is used once. A link matches the child's block ID, object
+  ID, position, count and digest, and field 4 of a node is the length of the plaintext below
+  it. Nodes and both records have at most 64 entries in a map, 4096 elements in an array, and
+  ignored values nested 16 deep. Receivers accept everything else: a larger padding class than
+  needed, any content of the padding, and any order of positions are the sender's choice.
+- RFC 8032 leaves open which unusual signatures are valid. Here `S` MUST be below the group
+  order, neither `R` nor the public key may have small order, and `[S]B - [k]A` MUST encode to
+  `R`, without a cofactor. The golden vectors have two signatures that this refuses.
 
 ### 8.4 Client/broker messages
 

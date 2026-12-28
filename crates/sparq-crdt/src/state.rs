@@ -48,8 +48,8 @@ impl LocalDelta {
     /// with the same `limits` accept it. It changes nothing: afterwards
     /// [`DatasetState::apply`] the envelope to `state`.
     ///
-    /// This is for a caller that keeps envelopes in its own durable storage.
-    /// [`crate::Replica::commit`] does all of the following itself:
+    /// This is for a caller that keeps envelopes in its own durable storage. It
+    /// has these duties:
     ///
     /// * **Never use an `id` twice**, not even after a crash, for envelopes that
     ///   differ. Store the envelope durably before anyone else sees it.
@@ -58,6 +58,11 @@ impl LocalDelta {
     ///   context of `state`, or from `last_counter` if that is larger. If `state`
     ///   can lose envelopes that were sealed earlier, remember the largest
     ///   counter ever used and pass it. Otherwise pass 0.
+    /// * **Commit nothing for a SPARQL Update request without effect**
+    ///   (`CRDT-UPD-1`), unless it has an idempotency key. Check
+    ///   [`LocalDelta::is_empty`] first: an empty edit seals to an empty envelope.
+    ///
+    /// [`crate::Replica::commit`] takes care of the first two itself.
     ///
     /// Fails if the edit was prepared against a state that `state` does not
     /// include, or exceeds `limits`.

@@ -82,6 +82,10 @@ crate with it on generated schedules. `tests/origin_update.rs` compares random r
 engine's own update. [`tests/fixtures`](tests/fixtures/README.md) holds conformance cases as JSON for
 any implementation. This is evidence, not a proof, and the crate claims no conformance class.
 
+[`formal/sparql-crdt-lean`](../../formal/sparql-crdt-lean/README.md) proves convergence for a
+hand-written Lean model of the proposal. It does not verify this crate, and the model awaits
+independent review.
+
 ## 📚 Learn more
 
 - [`skills/sparql-crdt/SKILL.md`](../../skills/sparql-crdt/SKILL.md) — how to use it, by task.

@@ -9,6 +9,11 @@
 //! A change to any of these strings is a **wire-format break** and must be a
 //! deliberate, reviewed version bump — never an accident.
 
+use curve25519_dalek::edwards::CompressedEdwardsY;
+use curve25519_dalek::traits::IsIdentity;
+use curve25519_dalek::{EdwardsPoint, Scalar};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use sha2::{Digest, Sha512};
 use sparq_e2ee_ng::capability::{
     base_grant, unwrap_capability, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
 };
@@ -17,12 +22,13 @@ use sparq_e2ee_ng::envelope::{
     open_block, seal_block, BlockContext, BlockEnvelope, Commit, ObjectKind,
 };
 use sparq_e2ee_ng::epoch::{EpochTransition, HistoryPolicy};
+use sparq_e2ee_ng::error::Error;
 use sparq_e2ee_ng::ids::{
     AuthorKeyId, BlockId, BranchId, CommitId, Epoch, ObjectId, ObjectRoot, RepoId, Secret32, TopicId,
 };
 use sparq_e2ee_ng::keyschedule::{block_key, block_key_commitment, object_key, read_secret_digest};
 use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout, ObjectLimits, SealedObject};
-use sparq_e2ee_ng::sign::SecretSigningKey;
+use sparq_e2ee_ng::sign::{PublicVerifyingKey, SecretSigningKey};
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey, WrappedSecret};
 
@@ -41,6 +47,26 @@ const EPOCH_TRANSITION: &str = concat!(
     "d65ba519a51f1067390a46a09ea3b37922c3e904e48240ad371dc29df9a7a3203c39a111b2ad469b",
     "462c7c4a0c2b90254d1013a3b015057a3afdede18aa162070b5820dd0d021bd99224a065e14ff9c0",
     "ec0c456b7c4bab6b3f37026d6d4b1d6d6d39cb",
+);
+const COMMIT_PLAINTEXT: &str = concat!(
+    "aa010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204070581582008",
+    "08080808080808080808080808080808080808080808080808080808080808065820ed4928c628d1",
+    "c2c6eae90338905995612959273a5c63f93636c14614ac8737d107182a086f6f722d7365742d7175",
+    "6164732d763009815820050505050505050505050505050505050505050505050505050505050505",
+    "05050b5840ecefce82f0a018b360f6921f05b9a4a7372bccc7f7a95c165ecfb66d05853aaf9ac6f8",
+    "2427592c8cac73ca525f92f361d851e4ab68ce01599d6efbcd7df6a201",
+);
+// Two signatures of the commit above by its author that must be refused, although
+// other checks of Ed25519 signatures accept them: `R` is the identity point, and
+// `R` has a component of order eight, which the equation times the cofactor hides.
+const SIGNATURE_R_IDENTITY: &str = concat!(
+    "0100000000000000000000000000000000000000000000000000000000000000f83650bb65bf188c",
+    "c814ab6c6540e76d2ac14ebf9f50db8eeaacf3b60b3a3c08",
+);
+const SIGNATURE_R_MIXED_ORDER: &str = concat!(
+    "d0424b701d60255de5df705071059ccd22b8349bb4138202ebbd65e9e0ad211b14b59548293ae010",
+    "06d97f15bdd656c6c605d89a90773a7e9011dc2424dae004",
 );
 const COMMIT_ID_OF_BLOCK: &str =
     "d554488aeee6ec58ebb4ec6a432babbcc458ff9eb2aa799e6ee71f4b1c07ca5a";
@@ -361,10 +387,81 @@ fn vector_commit_plaintext_verifies() {
     };
     commit.sign(&author);
     let bytes = commit.encode();
+    assert_eq!(hex::encode(&bytes), COMMIT_PLAINTEXT);
     // Round-trips byte-for-byte and re-verifies.
     let decoded = Commit::decode(&bytes, Limits::default()).unwrap();
     assert_eq!(decoded.encode(), bytes);
     decoded.verify().unwrap();
+}
+
+/// All members have to take the same signatures as valid, so the ones that common
+/// checks disagree on are refused.
+#[test]
+fn vector_refused_signatures() {
+    let mut commit =
+        Commit::decode(&hex::decode(COMMIT_PLAINTEXT).unwrap(), Limits::default()).unwrap();
+    let message = commit.signing_bytes();
+    let valid = commit.author_sig.unwrap();
+    let key = VerifyingKey::from_bytes(commit.author.as_bytes()).unwrap();
+    // `[S]B - [k]A - R`, the identity point for a valid signature.
+    let rest = |sig: &[u8; 64]| {
+        let (r, s) = (sig[..32].try_into().unwrap(), sig[32..].try_into().unwrap());
+        let hash = Sha512::new().chain_update(r).chain_update(key.as_bytes()).chain_update(&message);
+        let k = Scalar::from_hash(hash);
+        EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order(s))
+            - key.to_edwards() * k
+            - CompressedEdwardsY(r).decompress().unwrap()
+    };
+    assert!(rest(&valid).is_identity());
+
+    let mut refused = |sig: [u8; 64]| {
+        commit.author_sig = Some(sig);
+        assert_eq!(commit.verify(), Err(Error::BadSignature));
+        let again = Commit::decode(&commit.encode(), Limits::default()).unwrap();
+        assert_eq!(again.verify(), Err(Error::BadSignature));
+    };
+    let vector = |s| <[u8; 64]>::try_from(hex::decode(s).unwrap()).unwrap();
+
+    // Satisfies the equation, and a check without a rule for `R` accepts it.
+    let sig = vector(SIGNATURE_R_IDENTITY);
+    assert!(rest(&sig).is_identity());
+    key.verify(&message, &Signature::from_bytes(&sig)).unwrap();
+    refused(sig);
+
+    // Satisfies only the equation times the cofactor.
+    let sig = vector(SIGNATURE_R_MIXED_ORDER);
+    assert!(!rest(&sig).is_identity());
+    assert!(rest(&sig).mul_by_cofactor().is_identity());
+    refused(sig);
+
+    // `S` plus the group order.
+    let order = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010";
+    let mut sig = valid;
+    let mut carry = 0;
+    for (s, l) in sig[32..].iter_mut().zip(hex::decode(order).unwrap()) {
+        let sum = u16::from(*s) + u16::from(l) + carry;
+        *s = sum as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(carry, 0);
+    assert!(rest(&sig).is_identity());
+    refused(sig);
+}
+
+/// Under a public key of small order, one signature can fit many messages.
+#[test]
+fn keys_of_small_order_verify_nothing() {
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    let mut sig = [0; 64];
+    sig[..32].copy_from_slice(EdwardsPoint::mul_base(&Scalar::ONE).compress().as_bytes());
+    sig[32] = 1;
+    for message in [&b"one"[..], b"two"] {
+        let key = VerifyingKey::from_bytes(&identity).unwrap();
+        key.verify(message, &Signature::from_bytes(&sig)).unwrap();
+        let ours = PublicVerifyingKey::from_bytes(&identity).unwrap();
+        assert_eq!(ours.verify(message, &sig), Err(Error::BadSignature));
+    }
 }
 
 #[test]
