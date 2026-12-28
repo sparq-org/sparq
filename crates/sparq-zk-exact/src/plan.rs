@@ -306,6 +306,46 @@ impl Node {
         };
         count.min(self.bound)
     }
+
+    // Whether each term that a variable takes is a constant of the query or
+    // was computed. Then its identity, kind and value tell the term, which
+    // for a signed term only the holder of its credential can do.
+    fn computed(&self, v: Var) -> bool {
+        match &self.op {
+            Op::Values(_) => true,
+            Op::Scan(..) | Op::Closure(..) | Op::Construct(..) => false,
+            Op::Binary(Binary::Semi | Binary::Minus, a, _) => a.computed(v),
+            Op::Binary(_, a, b) => [a, b]
+                .iter()
+                .all(|n| !n.schema.contains(&v) || n.computed(v)),
+            Op::Extend(w, e, a) if *w == v => a.computes(e),
+            Op::Graph(name, a) => *name != Atom::Var(v) && a.computed(v),
+            Op::Group(_, aggs, a) => match aggs.iter().find(|agg| agg.out == v) {
+                Some(agg) => match (&agg.name, &agg.arg) {
+                    (F::Min | F::Max | F::Sample, Some(e)) => a.computes(e),
+                    _ => true,
+                },
+                None => a.computed(v),
+            },
+            Op::Filter(_, a)
+            | Op::Extend(_, _, a)
+            | Op::Project(a)
+            | Op::Order(_, a)
+            | Op::Distinct(_, a)
+            | Op::Slice(_, _, _, a)
+            | Op::Hide(_, _, a) => a.computed(v),
+        }
+    }
+    fn computes(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Term(Atom::Param(_)) => true,
+            Expr::Term(Atom::Var(v)) => self.computed(*v),
+            Expr::If(_, a, b) => self.computes(a) && self.computes(b),
+            Expr::Coalesce(args) => args.iter().all(|a| self.computes(a)),
+            Expr::Plus(a) => self.computes(a),
+            Expr::Truth(_) | Expr::Call(..) | Expr::Math(..) => true,
+        }
+    }
 }
 
 impl Program {

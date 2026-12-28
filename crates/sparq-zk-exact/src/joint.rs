@@ -19,17 +19,18 @@ use crate::{
     Approved, Digest, Error, Evidence, Imported, Inputs, Plan, Request, Result,
 };
 use ark_bn254::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{AffineRepr, CurveGroup};
+use ark_ec::CurveGroup;
 use ark_ed_on_bn254::Fr as Scalar;
 use ark_ff::{AdditiveGroup, Field, Zero};
 use ark_groth16::Proof;
 use ark_poly::EvaluationDomain;
 use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMode};
+use ark_serialize::CanonicalSerialize;
 pub use link::{Link, Local};
 use rayon::prelude::*;
 use sha2::{Digest as _, Sha256};
 pub use shares::Traffic;
-use shares::{from_bytes, Party, Share, Shares, Stream};
+use shares::{from_bytes, secret, Party, Share, Shares, Stream};
 use std::sync::Arc;
 use tape::{dot, Class, Marks, Part, Rule, Tape};
 use zeroize::Zeroizing;
@@ -48,7 +49,7 @@ enum Step {
 /// computing party builds its own from the request and the pinned key.
 ///
 /// The holders first exchange the digests of their credentials in one order,
-/// see [`Imported::digest`]. Each holder then calls [`Session::contribute`]
+/// see [`Session::digest`]. Each holder then calls [`Session::contribute`]
 /// for each of its credentials and sends one piece to each party, over a
 /// confidential channel. A contribution is the holder's consent to release
 /// the answer of this request. The parties call [`Session::compute`].
@@ -95,7 +96,8 @@ impl Approved {
         }
         let tape = Tape::new(t, &marks.parts, &columns).ok_or(Error::UnsupportedQuery)?;
         let out = &marks.outcome;
-        // Which of several rows is live would tell who contributed it.
+        // Which of several rows is live would tell who contributed it. The
+        // prover also chooses their order, which the tape refuses already.
         if (!plan_is_ask(&plan) && out.rows != 1) || out.reads().any(|j| tape.late[j]) {
             return Err(Error::UnsupportedQuery);
         }
@@ -113,15 +115,6 @@ impl Approved {
 
 fn plan_is_ask(plan: &Plan) -> bool {
     plan.program.as_ref().is_some_and(|p| p.ask())
-}
-
-impl Imported {
-    /// The signed digest of this credential, which the other holders and the
-    /// computing parties learn. It hides the content behind the issuer's salt
-    /// but is the same in every joint answer that uses the credential.
-    pub fn digest(&self) -> Digest {
-        sparq_merkle_suite::poseidon::field_bytes(self.message())
-    }
 }
 
 /// Shorter runs save no round.
@@ -234,6 +227,34 @@ struct Known {
 }
 
 impl Session<'_> {
+    /// The signed digest of a credential, for the other holders and the
+    /// computing parties. It hides the content behind the issuer's salt but
+    /// is the same in every joint answer that uses the credential.
+    ///
+    /// Fails if the credential's issuer or validity does not meet the request.
+    /// What else can make [`Self::contribute`] fail depends on the order of
+    /// the digests or on a damaged credential.
+    pub fn digest(&self, credential: &Imported) -> Result<Digest> {
+        self.fill(&mut Slot::blank(), credential)?;
+        Ok(sparq_merkle_suite::poseidon::field_bytes(
+            credential.message(),
+        ))
+    }
+
+    fn fill(&self, slot: &mut Slot, credential: &Imported) -> Result<()> {
+        if !credential.fits(&self.req.checks) {
+            return Err(Error::Credential);
+        }
+        slot.fill(
+            self.req,
+            &self.plan,
+            credential,
+            &Inputs::default(),
+            &mut vec![],
+            &mut false,
+        )
+    }
+
     fn messages(&self, digests: &[Digest]) -> Result<Vec<Fr>> {
         let n = digests.len();
         if n < self.req.min_credentials.max(1) as usize || n > self.req.max_credentials as usize {
@@ -286,14 +307,7 @@ impl Session<'_> {
         }
         if let Some((i, c)) = own {
             let slot = &mut slots[i];
-            slot.fill(
-                self.req,
-                &self.plan,
-                c,
-                &Inputs::default(),
-                &mut vec![],
-                &mut false,
-            )?;
+            self.fill(slot, c)?;
             slot.authorization = statement.keys[slot.index];
         }
         let relation = Relation {
@@ -365,9 +379,6 @@ impl Session<'_> {
         if messages.get(slot) != Some(&credential.message()) {
             return Err(Error::Commitment);
         }
-        if !credential.fits(&self.req.checks) {
-            return Err(Error::Credential);
-        }
         let known = self.known(&messages, Some((slot, credential)), Scalar::zero())?;
         let z = &known.z;
         // Every constraint that this holder can read must hold already.
@@ -396,16 +407,24 @@ impl Session<'_> {
             }
         }
         let tag = self.tag(&known.statement, digests);
-        let mut seeds = Zeroizing::new([[0u8; 32]; 2]);
-        for seed in seeds.iter_mut() {
-            OsRng.try_fill_bytes(seed).map_err(|_| Error::Proof)?;
-        }
+        let mut fresh = Zeroizing::new([0u8; 32]);
+        OsRng
+            .try_fill_bytes(&mut *fresh)
+            .map_err(|_| Error::Proof)?;
+        let wires: Vec<usize> = self.contributed(slot).collect();
+        // The seeds also depend on what they hide, in case the system's
+        // random bytes repeat.
+        let mut label = Zeroizing::new(Vec::with_capacity(48 + 32 * wires.len()));
+        label.extend(b"split");
+        label.extend(tag);
+        label.extend((slot as u64).to_be_bytes());
+        put(wires.iter().map(|&j| z[j]), &mut label);
+        let mut split = Stream::new(&fresh, &label);
+        let seeds = Zeroizing::new([split.bytes(), split.bytes()]);
         let mut streams = seeds.each_ref().map(|s| Stream::new(s, b"holder"));
-        let mut rest = Zeroizing::new(vec![]);
-        for j in self.contributed(slot) {
-            let v = streams.iter_mut().fold(z[j], |v, s| v - s.field::<Fr>());
-            rest.extend(encode(&v));
-        }
+        let mut rest = Zeroizing::new(Vec::with_capacity(32 * wires.len()));
+        let last = |&j: &usize| streams.iter_mut().fold(z[j], |v, s| v - s.field::<Fr>());
+        put(wires.iter().map(last), &mut rest);
         let component = |j: usize| if j < 2 { &seeds[j][..] } else { &rest[..] };
         Ok(std::array::from_fn(|party| {
             let parts = [&tag[..], component(party), component((party + 1) % 3)];
@@ -433,19 +452,27 @@ impl Session<'_> {
         let tag = self.tag(&blank, digests);
         let t = &self.key.template;
         let mut z: Shares = Zeroizing::new(vec![[Fr::ZERO; 2]; t.variables]);
+        let mut held = [id, (id + 1) % 3].map(|component| {
+            let mut h = Sha256::new_with_prefix(b"sparq/exact-g16/joint/component/v1");
+            h.update(tag);
+            h.update([component as u8]);
+            h
+        });
         for (slot, piece) in pieces.iter().enumerate() {
-            self.receive(id, slot, &tag, piece.as_ref(), &mut z)?;
+            self.receive(id, slot, &tag, piece.as_ref(), &mut held, &mut z)?;
         }
-        // The common coins are drawn after all contributions are fixed.
-        let (mut party, coins) = Party::join(id, link, &tag)?;
+        // Two parties hold each component. They compare it before anything is
+        // computed, since the steps below hide values only if both have the
+        // same. The common coins are drawn after all contributions are fixed.
+        let held = held.map(|h| h.finalize().into());
+        let (mut party, coins) = Party::join(id, link, &tag, held)?;
         let blinder = Stream::new(&coins, b"blinder").field();
         let Known {
             z: known,
             statement,
         } = self.known(&messages, None, blinder)?;
-        let mut put = |party: &Party<'_>, j: usize, v: Fr| z[j] = party.public(v);
         for j in (0..t.inputs).filter(|&j| !self.tape.late[j]) {
-            put(&party, j, known[j]);
+            z[j] = party.public(known[j]);
         }
         for e in &self.tape.entries {
             let public = match e.class {
@@ -456,7 +483,7 @@ impl Session<'_> {
             if public && !e.late {
                 let (first, width) = e.rule.span();
                 for j in first..first + width {
-                    put(&party, j, known[j]);
+                    z[j] = party.public(known[j]);
                 }
             }
         }
@@ -473,7 +500,7 @@ impl Session<'_> {
         let release = if answer && !program.ask() {
             let cells: Vec<Share> = out.cells.iter().flatten().map(|r| linear(r, &z)).collect();
             let values = party.open(&cells)?;
-            let cells: Vec<_> = values.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+            let cells: Vec<_> = values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
             program.opened(Some(&cells))
         } else {
             program.opened(None)
@@ -521,6 +548,7 @@ impl Session<'_> {
         slot: usize,
         tag: &Digest,
         piece: &[u8],
+        held: &mut [Sha256; 2],
         z: &mut [Share],
     ) -> Result<()> {
         let Some(mut rest) = piece.strip_prefix(tag.as_slice()) else {
@@ -531,6 +559,7 @@ impl Session<'_> {
             let width = if component == 2 { 32 * wires.len() } else { 32 };
             let (bytes, tail) = rest.split_at_checked(width).ok_or(Error::Peer)?;
             rest = tail;
+            held[side].update(bytes);
             if component == 2 {
                 let values = Zeroizing::new(from_bytes::<Fr>(bytes, wires.len())?);
                 for (&j, v) in wires.iter().zip(values.iter()) {
@@ -561,7 +590,7 @@ impl Session<'_> {
                 }
                 Step::Products(ids) => {
                     let mut pairs = Zeroizing::new(vec![]);
-                    let mut rest = vec![];
+                    let mut rest = Zeroizing::new(vec![]);
                     for rule in ids.iter().map(rule) {
                         if let Rule::Product { out, a, b, c } = rule {
                             pairs.push((linear(a, z), linear(b, z)));
@@ -569,15 +598,15 @@ impl Session<'_> {
                         }
                     }
                     let products = party.multiply(&pairs)?;
-                    for (p, (out, c)) in products.iter().zip(rest) {
-                        z[out] = [p[0] + c[0], p[1] + c[1]];
+                    for (p, (out, c)) in products.iter().zip(rest.iter()) {
+                        z[*out] = [p[0] + c[0], p[1] + c[1]];
                     }
                 }
                 Step::Runs(runs) => {
                     // Write each product as u * prev + v. First the products
                     // that v needs, and the start of each run.
                     let mut pairs = Zeroizing::new(vec![]);
-                    let mut forms = vec![];
+                    let mut forms = Zeroizing::new(vec![]);
                     for (i, prev) in runs.iter().flatten() {
                         let Rule::Product { a, b, c, .. } = rule(i) else {
                             return Err(Error::Plan);
@@ -598,19 +627,20 @@ impl Session<'_> {
                     for (form, p) in forms.iter_mut().zip(products.iter()) {
                         form[1] = shares::sum(&form[1], p);
                     }
-                    let mut rest = forms.into_iter();
-                    let split: Vec<Vec<_>> = runs
+                    let mut rest = forms.iter().copied();
+                    let split: Vec<_> = runs
                         .iter()
-                        .map(|run| rest.by_ref().take(run.len()).collect())
+                        .map(|run| secret(rest.by_ref().take(run.len())))
                         .collect();
                     for (run, values) in runs.iter().zip(party.run(&split)?) {
-                        for ((i, _), v) in run.iter().zip(values) {
-                            z[rule(i).span().0] = v;
+                        for ((i, _), v) in run.iter().zip(values.iter()) {
+                            z[rule(i).span().0] = *v;
                         }
                     }
                 }
                 Step::Slow(ids) => {
-                    let (mut tests, mut splits) = (vec![], vec![]);
+                    let mut tests = Zeroizing::new(vec![]);
+                    let mut splits = Zeroizing::new(vec![]);
                     for rule in ids.iter().map(rule) {
                         match rule {
                             Rule::Nonzero { out, value } => tests.push((*out, linear(value, z))),
@@ -621,13 +651,14 @@ impl Session<'_> {
                         }
                     }
                     if !tests.is_empty() {
-                        let values: Vec<Share> = tests.iter().map(|x| x.1).collect();
-                        for ((out, _), pair) in tests.iter().zip(party.nonzero(&values)?) {
-                            z[*out..out + 2].copy_from_slice(&pair);
+                        let values: Shares = secret(tests.iter().map(|x| x.1));
+                        let pairs = party.nonzero(&values)?;
+                        for ((out, _), pair) in tests.iter().zip(pairs.iter()) {
+                            z[*out..out + 2].copy_from_slice(pair);
                         }
                     }
                     if !splits.is_empty() {
-                        let values: Vec<_> = splits.iter().map(|x| x.1).collect();
+                        let values = secret(splits.iter().map(|x| x.1));
                         for ((first, _), bits) in splits.iter().zip(party.decompose(&values)?) {
                             z[*first..first + bits.len()].copy_from_slice(&bits);
                         }
@@ -668,11 +699,8 @@ impl Session<'_> {
             b1 += point::<G1Affine>(&theirs[32..64])?;
             b2 += point::<G2Affine>(&theirs[64..])?;
         }
-        let mask = G1Affine::generator() * party.mask();
-        let mut c = sums.c + a * s[0] + b1 * r[0] - pk.delta_g1 * rs + mask;
-        for theirs in party.broadcast(encode(&c.into_affine()))? {
-            c += point::<G1Affine>(&theirs)?;
-        }
+        let c = sums.c + a * s[0] + b1 * r[0] - pk.delta_g1 * rs;
+        let c = party.open_point(c)?;
         Ok(Proof {
             a: a.into_affine(),
             b: b2.into_affine(),
@@ -685,6 +713,13 @@ fn point<T: ark_serialize::CanonicalSerialize + ark_serialize::CanonicalDeserial
     bytes: &[u8],
 ) -> Result<T> {
     decode(bytes).map_err(|_| Error::Peer)
+}
+
+// Append field elements to a buffer that has room for them.
+fn put(values: impl Iterator<Item = Fr>, out: &mut Vec<u8>) {
+    for v in values {
+        v.serialize_compressed(&mut *out).expect("vector");
+    }
 }
 
 fn linear(row: &[(Fr, usize)], z: &[Share]) -> Share {
@@ -758,8 +793,9 @@ impl<'a> Rows<'a> {
         }
         // A random factor hides the sum if it is not zero.
         let factor = party.random();
-        let sum = party.reshare(vec![total])?;
-        let opened = party.open_sums(vec![Party::cross(&sum[0], &factor)])?;
+        let sum = party.reshare(Zeroizing::new(vec![total]))?;
+        let own = Zeroizing::new(vec![Party::cross(&sum[0], &factor)]);
+        let opened = party.open_sums(own)?;
         if opened[0].is_zero() {
             Ok(())
         } else {

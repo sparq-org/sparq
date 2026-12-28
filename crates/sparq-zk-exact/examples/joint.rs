@@ -129,9 +129,12 @@ fn load(dir: &Path) -> (Approved, StoredRequest) {
 
 fn holder(dir: &Path, i: usize) {
     let c = credential(i as u8 + 1);
-    put(dir.join(format!("digest-{i}")), &c.digest());
     let (key, stored) = load(dir);
     let session = key.joint(stored.request(), ORIGIN).expect("session");
+    put(
+        dir.join(format!("digest-{i}")),
+        &session.digest(&c).expect("fits"),
+    );
     let digests = digests(dir);
     let start = Instant::now();
     let pieces = session.contribute(&digests, i, &c).expect("contribute");

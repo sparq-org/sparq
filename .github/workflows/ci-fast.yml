@@ -365,10 +365,12 @@ jobs:
                 artifacts::tests::rotation::subject_binding_requires_a_separate_template
                 artifacts::tests::template_identity_includes_source_and_parameters
                 joint::shares::tests::bits_of_every_size
+                joint::shares::tests::every_summand_leaves_with_a_fresh_mask
                 joint::shares::tests::runs_of_every_length
                 joint::tests::a_join_across_holders
                 joint::tests::a_party_that_sends_wrong_messages_gets_no_false_evidence
                 joint::tests::a_wrong_contribution_stops_before_anything_is_open
+                joint::tests::parties_with_different_copies_stop_before_they_compute
                 joint::tests::the_verifier_reads_an_ordinary_presentation
                 prover::coins::tests::independent_os_masks_reject_without_reducing
                 prover::coins::tests::repeated_entropy_is_bound_to_every_input

@@ -24,9 +24,9 @@ estate and the composition framing; **this** is the adversarial coZK re-audit of
 multi-prover path that none of them performs.
 
 **Later addition.** `sparq-zk-exact::joint` is a separate collaborative Groth16 prover for up to
-four credentials ([design record](zk-joint-answers.md)). It checks the shared witness against
-every constraint before it opens the answer or makes the proof, which is R-WV of §3 for that
-path. It claims privacy against one semi-honest party of three, uses no semi-honest to malicious
+four credentials ([design record](zk-joint-answers.md)). It checks every
+constraint that does not depend on the answer before it opens the answer, and the rest before it
+makes the proof, which is R-WV of §3 for that path. It claims privacy against one semi-honest party of three, uses no semi-honest to malicious
 compiler, and has had no external review. The verdict below is about the `sparq-mpc` path, whose
 prover is still not built.
 

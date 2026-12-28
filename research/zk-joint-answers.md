@@ -31,25 +31,25 @@ The chosen route inherits the capacity of the exact method. It suits a few crede
 Values are shared by replication among three parties: `x = x0 + x1 + x2`, and party `i` holds `xi` and `x(i+1)`. Bits use the same sharing with exclusive or.
 
 1. **Agree.** The holders fix the request and an ordered list of credential digests. Everything that follows is tagged with a hash of the request, the circuit and that list.
-2. **Contribute.** Each holder assigns its slot in the clear, checks every constraint that involves only its slot and public values, and sends each party two of three shares of each wire. Two of the shares are seeds.
-3. **Join.** The parties exchange the tag, seeds for pairwise random streams, and common coins. The coins come after the contributions are fixed.
+2. **Contribute.** Each holder assigns its slot in the clear, checks every constraint that involves only its slot and public values, and sends each party two of three shares of each wire. Two of the shares are seeds. They depend on fresh random bytes and on the wires that they hide.
+3. **Join.** The parties exchange the tag, seeds for pairwise random streams, and common coins. Any two parties also compare a hash of the share that both hold, over all contributions, and stop if it differs. The coins come after the contributions are fixed, and the streams depend on them.
 4. **Derive.** A plan derived from the public matrices gives a rule for each wire that depends on several holders: a linear form, a product, a zero test with inverse, or a bit decomposition. Every party derives the same plan, and a circuit with a wire that has no such rule is refused before any contribution.
 5. **Check.** The parties test all constraints that do not depend on the answer, in one random linear combination multiplied by a random shared factor. They stop here if any fails.
-6. **Open the answer.** For SELECT this is the single row, so nothing depends on which holder supplied it.
+6. **Open the answer.** For SELECT this is the single row, so nothing depends on which holder supplied it. The parties open the identity, kind and value of each cell, which the released answer contains as well. The query guarantees that these name a term: every output is a constant or computed.
 7. **Finish.** The parties derive the wires that depend on the opened answer, check the remaining constraints and make the proof. The third proof element is masked before it is opened. Each party verifies the proof before returning it.
 
-Zero tests and bit decompositions use the fact that two of the three shares are known to one party. This turns them into operations on two private inputs, computed with bit-sliced circuits. They hide the value perfectly. Chains in which each product needs the one before run by parallel prefix, which keeps the number of rounds logarithmic in their length.
+Zero tests and bit decompositions use the fact that two of the three shares are known to one party. This turns them into operations on two private inputs, computed with bit-sliced circuits. They hide the value computationally, as long as the streams are pseudorandom. Chains in which each product needs the one before run by parallel prefix, which keeps the number of rounds logarithmic in their length.
 
 ## Why the witness is checked first
 
-[Garg, Goel, Jain, Roberts and Sekar](https://eprint.iacr.org/2025/1026) show that a collaborative proof over an invalid witness can reveal honest inputs. Steps 5 and 7 check the shared witness against every constraint before the answer and before the proof. Until the first check passes, the parties open only values that are uniform by construction.
+[Garg, Goel, Jain, Roberts and Sekar](https://eprint.iacr.org/2025/1026) show that a collaborative proof over an invalid witness can reveal honest inputs. Step 5 checks every constraint that does not depend on the answer before the opening, and step 7 checks the rest before the proof. Until the first check passes, the parties open only products with a fresh random factor. Those are uniform if both holders of each share have the same one, which step 3 establishes.
 
-This is requirement R-WV of the [collaborative-proof audit](mpc-cozk-reaudit.md) for this path. The tests change a contribution and require that the parties stop before the answer is opened.
+This is requirement R-WV of the [collaborative-proof audit](mpc-cozk-reaudit.md) for this path. The tests change a contribution and require that the parties stop before the answer is opened. If only one copy of a share changes, the parties stop before they compute anything.
 
 ## Threat model
 
 - **Soundness.** The verifier checks a Groth16 proof of the ordinary statement. All holders and parties can collude without weakening it. It rests on the issuers' keys, the setup and the proof system, as for one holder.
-- **Privacy among the parties.** One semi-honest party of three. Its view consists of its shares, uniform values, the digests, the answer and the outcome of the checks. This is an argument, not a machine-checked proof.
+- **Privacy among the parties.** One semi-honest party of three. Its view consists of its shares, values that look uniform, the digests, the answer and the outcome of the checks. This is an argument, not a machine-checked proof.
 - **A party that deviates.** Every wrong message that the tests inject either stops the run or leaves the evidence valid. There is no proof that a deviating party learns nothing: the derivation has no message authentication, and a party can influence whether a check passes.
 - **Abort.** A failed check tells the parties one bit. A holder that contributes a malformed slot can cause it.
 - **Outside the model.** Channel security, the timing of messages, who the parties are, and the holders' choice of credentials.
@@ -58,8 +58,9 @@ The composition with several credentials needs no new argument on the verifier's
 
 ## Limits
 
-The guide lists the [supported queries and checks](../skills/zk-answers/references/exact-joint.md#what-it-covers). Three limits come from the joint setting:
+The guide lists the [supported queries and checks](../skills/zk-answers/references/exact-joint.md#what-it-covers). Four limits come from the joint setting:
 
+- A SELECT result that can hold a signed term, such as MIN or MAX, needs the holder of that term to name it, because the parties see only its hash.
 - A SELECT result with several possible rows would show which slot filled which row. It needs an oblivious shuffle before the opening.
 - Status lists, holder binding and agreements are refused. Each holder could compute most of their wires alone, but the joint path does not wire them in yet.
 - The digests of the credentials are visible to the co-provers. Hiding them means hashing the ordered list on shares.

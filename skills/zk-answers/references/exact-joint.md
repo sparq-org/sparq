@@ -15,9 +15,9 @@ cargo run --locked --release -p sparq-zk-exact --example joint -- run DIR total
 ## Use
 
 1. The verifier creates the setup and the request as for one holder. Set `max_credentials` to the number of credential slots (two to four) and `min_credentials` to how many the answer must cover.
-2. Every holder and every computing party reads the same request with `StoredRequest::read`, prefetches the pinned key and calls `approved.joint(stored.request(), origin)?` to get a `joint::Session`. A request that cannot run jointly fails here, before any credential is touched.
-3. The holders publish `Imported::digest()` of their credentials and agree on one order.
-4. Each holder calls `session.contribute(&digests, slot, &credential)?` for each of its credentials and sends piece `i` to party `i` only. Calling it is the holder's consent to release this request's answer. A credential that does not meet the request fails here and nothing leaves the holder.
+2. Every holder and every computing party reads the same request with `StoredRequest::read`, prefetches the pinned key and calls `approved.joint(stored.request(), origin)?` to get a `joint::Session`. A request that cannot run jointly fails here, before any credential is touched. This call reads no clock, so check first that the current time is within the request's `from` and `until`.
+3. Each holder calls `session.digest(&credential)?`, which fails if the credential's issuer or validity does not meet the request. The holders publish the digests and agree on one order.
+4. Each holder calls `session.contribute(&digests, slot, &credential)?` for each of its credentials and sends piece `i` to party `i` only. Calling it is the holder's consent to release this request's answer, so check the time again. If it fails, no piece leaves the holder, but the others already have the digest. Send the pieces of one call only. If the parties hold pieces of different calls, they stop.
 5. Each party implements `joint::Link` for its channels to the other two and calls `session.compute(id, &digests, &pieces, &mut link)?`. `joint::Local::trio()` connects three threads for tests.
 6. Any party turns the returned evidence into a presentation with `stored.present_joint(&evidence)?`. The verifier calls `StoredRequest::verify` as usual.
 
@@ -25,11 +25,12 @@ Holders can also be the computing parties. No party may receive the pieces of an
 
 ## What it covers
 
-ASK over joins, SUM, COUNT, COUNT DISTINCT and thresholds on them, and SELECT queries that always give one row, such as a total without GROUP BY.
+ASK over joins, SUM, COUNT, COUNT DISTINCT and thresholds on them, and SELECT queries that always give one row, such as a total without GROUP BY. Its cells can be constants, aggregates and expressions over them.
 
 `Approved::joint` refuses these with `Error::UnsupportedQuery` or `Error::UnsupportedChecks`:
 
 - SELECT queries with several possible rows, because which row is filled would tell who contributed it
+- SELECT queries that can return a signed term, such as MIN, MAX and SAMPLE over a credential's values, because the parties see only its hash..
 - CONSTRUCT, the fixed age check and requests for one credential
 - queries whose circuit takes a value from the prover that the parties cannot compute on shares, such as AVG
 - the linkable method, holder binding, status lists and pre-agreed input commitments

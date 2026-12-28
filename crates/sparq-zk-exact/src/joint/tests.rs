@@ -3,13 +3,17 @@ use crate::{
     tests::bags::{payments, req},
     HolderCache, Setup,
 };
-use std::sync::LazyLock;
+use ark_ec::AffineRepr;
+use std::sync::{Arc, LazyLock, Mutex};
 
 const SUM: &str = "SELECT (SUM(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }";
 
 fn approve(q: &str, slots: u8) -> (Request, Approved) {
     let mut r = req(q, slots);
     r.issuers = (1..=4).map(crate::tests::issuer).collect();
+    approve_request(r)
+}
+fn approve_request(mut r: Request) -> (Request, Approved) {
     let setup = Setup::generate_for(&r).unwrap();
     let owner = setup.verifier().unwrap();
     r.verification_key = owner.digest();
@@ -42,8 +46,11 @@ fn run(
 
 type Pieces = [Zeroizing<Vec<u8>>; 3];
 
+fn digests(session: &Session<'_>, wallet: &[Imported]) -> Vec<Digest> {
+    wallet.iter().map(|c| session.digest(c).unwrap()).collect()
+}
 fn split(session: &Session<'_>, wallet: &[Imported]) -> (Vec<Digest>, Vec<Pieces>) {
-    let digests: Vec<_> = wallet.iter().map(Imported::digest).collect();
+    let digests = digests(session, wallet);
     let pieces = wallet
         .iter()
         .enumerate()
@@ -83,7 +90,7 @@ fn agree((r, key): &(Request, Approved), wallet: &[Imported]) -> Evidence {
 
 fn cell(e: &Evidence) -> String {
     let rows = &e.select.as_ref().unwrap().rows;
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 1, "{rows:?}");
     rows[0][0].as_ref().unwrap().to_string()
 }
 
@@ -164,6 +171,67 @@ fn a_count_of_subjects_that_two_holders_share() {
     );
 }
 
+/// Constants of the query reach the answer with their own spelling, which
+/// neither kind nor value tells.
+#[test]
+fn a_constant_that_depends_on_several_holders() {
+    for (term, expected) in [
+        ("<urn:yes>", "<urn:yes>".to_string()),
+        ("1.00", decimal("1.00")),
+        (
+            r#""a string of many bytes""#,
+            r#""a string of many bytes""#.into(),
+        ),
+        (
+            r#""2026-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#,
+            r#""2026-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#.into(),
+        ),
+    ] {
+        let q = format!("SELECT ?x {{ VALUES ?x {{ {term} }} FILTER EXISTS {{ ?s :amount ?v }} }}");
+        assert_eq!(cell(&agree(&approve(&q, 2), &wallet(&[1, 2]))), expected);
+    }
+}
+
+/// No credential decides whether the parties can read what they open.
+#[test]
+fn a_cell_that_may_hold_a_signed_term_is_refused() {
+    let total = "{ SELECT (COUNT(?v) AS ?t) (MAX(?v) AS ?m) { ?s :amount ?v } }";
+    for (q, single) in [
+        (
+            "SELECT (COUNT(?v) AS ?t) { ?s :amount ?v }".to_string(),
+            true,
+        ),
+        (format!("SELECT ?t {total}"), true),
+        (format!("SELECT (?t + ?m AS ?x) {total}"), true),
+        (
+            format!("SELECT (IF(?t > 1, <urn:a>, 2.00) AS ?x) {total}"),
+            true,
+        ),
+        (
+            format!("SELECT (COALESCE(?t, <urn:a>) AS ?x) {total}"),
+            true,
+        ),
+        ("SELECT (MAX(?v) AS ?m) { ?s :amount ?v }".into(), false),
+        ("SELECT (MIN(?v) AS ?m) { ?s :amount ?v }".into(), false),
+        (format!("SELECT ?m {total}"), false),
+        (format!("SELECT ?t ?m {total}"), false),
+        (format!("SELECT (?m AS ?x) {total}"), false),
+        (format!("SELECT (+?m AS ?x) {total}"), false),
+        (
+            format!("SELECT (IF(?t > 1, ?m, 2.00) AS ?x) {total}"),
+            false,
+        ),
+        (format!("SELECT (COALESCE(?m, 2.00) AS ?x) {total}"), false),
+        (format!("ASK {{ {total} FILTER(?m > 1) }}"), true),
+    ] {
+        let source = format!("PREFIX : <urn:payments:> {q}");
+        let schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+        let program = crate::plan::Program::compile(&source, 2, 1, schema, &mut Default::default());
+        let program = program.unwrap_or_else(|e| panic!("{e:?} {q}"));
+        assert_eq!(program.single(), single, "{q}");
+    }
+}
+
 #[test]
 fn unsupported_requests_are_refused_before_any_contribution() {
     // The approval of another query is enough to reach the refusals here.
@@ -182,8 +250,27 @@ fn unsupported_requests_are_refused_before_any_contribution() {
         key.joint(&other, &r.domain).err(),
         Some(Error::UnsupportedChecks)
     );
+    let mut bound = r.clone();
+    bound.checks.holder_binding = Some(vec![]);
+    let mut listed = r.clone();
+    listed.checks.status = Some(crate::StatusPolicy {
+        accepted: vec![[1; 32]],
+        allow_missing: true,
+    });
+    let mut linked = r.clone();
+    linked.min_credentials = linked.max_credentials;
+    linked.issuers.truncate(1);
+    let signer = sparq_merkle_suite::columns::link::SigningKey::ed25519([7; 32]);
+    linked.issuers[0].key = crate::IssuerKey::Linkable(signer.public_key());
+    for other in [bound, listed, linked] {
+        let (r, key) = approve_request(other);
+        assert_eq!(
+            key.joint(&r, &r.domain).err(),
+            Some(Error::UnsupportedChecks)
+        );
+    }
     for (q, slots) in [
-        // Which row is live, or a term that only its holder knows.
+        // Which row is live.
         ("SELECT ?v { ?s :amount ?v }", 2),
         // The quotient is a choice of the prover.
         ("SELECT (AVG(?v) AS ?t) { GRAPH ?g { ?s :amount ?v } }", 2),
@@ -203,7 +290,7 @@ fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
     let (r, key) = &*SUMS;
     let session = key.joint(r, &r.domain).unwrap();
     let all = wallet(&[1, 2, 4]);
-    let digests: Vec<_> = all.iter().map(Imported::digest).collect();
+    let digests = digests(&session, &all);
     let err = |d: &[Digest], i, c| session.contribute(d, i, c).err();
     assert_eq!(err(&digests, 1, &all[0]), Some(Error::Commitment));
     assert_eq!(err(&digests, 3, &all[0]), Some(Error::Commitment));
@@ -213,7 +300,9 @@ fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
     assert_eq!(err(&[[255; 32]], 0, &all[0]), Some(Error::Encoding));
     // Signed by a key that the request does not accept.
     let stranger = Imported::import(&payments(9, 1)).unwrap();
-    assert_eq!(err(&[stranger.digest()], 0, &stranger), Some(Error::Issuer));
+    assert_eq!(session.digest(&stranger).err(), Some(Error::Issuer));
+    let digest = sparq_merkle_suite::poseidon::field_bytes(stranger.message());
+    assert_eq!(err(&[digest], 0, &stranger), Some(Error::Issuer));
     // Rows changed after signing.
     let mut changed = all[0].clone();
     changed.alter(|t| {
@@ -226,45 +315,43 @@ fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
     assert_eq!(err(&digests, 0, &changed), Some(Error::Credential));
 }
 
-/// A link that counts messages and may change one of them.
+/// A link that keeps a copy of what it sends and may change one message.
 struct Tap {
     inner: Local,
-    sent: Vec<usize>,
+    sent: Log,
     change: Option<usize>,
 }
+type Log = Arc<Mutex<Vec<Vec<u8>>>>;
 impl Tap {
-    fn trio(change: Option<(usize, usize)>) -> [Self; 3] {
+    fn trio(change: Option<(usize, usize)>) -> ([Self; 3], [Log; 3]) {
+        let logs: [Log; 3] = Default::default();
         let mut id = 0;
-        Local::trio().map(|inner| {
+        let taps = Local::trio().map(|inner| {
             id += 1;
             Self {
                 inner,
-                sent: vec![],
+                sent: logs[id - 1].clone(),
                 change: change.filter(|c| c.0 == id - 1).map(|c| c.1),
             }
-        })
+        });
+        (taps, logs)
     }
 }
 impl Link for Tap {
     fn send(&mut self, to: usize, mut message: Vec<u8>) -> Result<()> {
-        if self.change == Some(self.sent.len()) {
-            let middle = message.len() / 64 * 32;
-            message[middle] ^= 1;
+        let mut sent = self.sent.lock().unwrap();
+        sent.push(message.clone());
+        if self.change == Some(sent.len() - 1) {
+            message[0] ^= 1;
         }
-        self.sent.push(message.len());
         self.inner.send(to, message)
     }
     fn receive(&mut self, from: usize) -> Result<Vec<u8>> {
         self.inner.receive(from)
     }
 }
-impl Link for &mut Tap {
-    fn send(&mut self, to: usize, message: Vec<u8>) -> Result<()> {
-        (**self).send(to, message)
-    }
-    fn receive(&mut self, from: usize) -> Result<Vec<u8>> {
-        (**self).receive(from)
-    }
+fn sizes(log: &Log) -> Vec<usize> {
+    log.lock().unwrap().iter().map(Vec::len).collect()
 }
 
 #[test]
@@ -272,11 +359,13 @@ fn a_wrong_contribution_stops_before_anything_is_open() {
     let (r, key) = &*SUMS;
     let session = key.joint(r, &r.domain).unwrap();
     let (digests, pieces) = split(&session, &wallet(&[1, 2, 4]));
-    let mut good = Tap::trio(None);
-    for r in run(&session, &digests, &pieces, good.each_mut()) {
+    let (taps, good) = Tap::trio(None);
+    for r in run(&session, &digests, &pieces, taps) {
         r.unwrap();
     }
+    let good = good.each_ref().map(sizes);
     let wires = session.contributed(1).count();
+    // Both copies change, or the parties would stop at once.
     for at in [0, 1, wires / 3, wires / 2, wires - 1] {
         let mut bad = pieces.clone();
         // Component 2 follows the tag and the seed for party 1, and the tag
@@ -286,16 +375,16 @@ fn a_wrong_contribution_stops_before_anything_is_open() {
             let v: Fr = decode(bytes).unwrap();
             bytes.copy_from_slice(&encode(&(v + Fr::ONE)));
         }
-        let mut taps = Tap::trio(None);
-        for r in run(&session, &digests, &bad, taps.each_mut()) {
+        let (taps, sent) = Tap::trio(None);
+        for r in run(&session, &digests, &bad, taps) {
             assert_eq!(r.err(), Some(Error::Proof), "{at}");
         }
-        for (bad, good) in taps.iter().zip(&good) {
+        for (bad, good) in sent.iter().map(sizes).zip(&good) {
             // The check of the first constraints was the last exchange. The
             // answer, its value, the second check and the proof follow it.
-            let rest = &good.sent[bad.sent.len()..];
-            assert!(good.sent.starts_with(&bad.sent));
-            assert_eq!(rest[..2], [32, 64], "answer, then kind and value");
+            let rest = &good[bad.len()..];
+            assert!(good.starts_with(&bad));
+            assert_eq!(rest[..2], [32, 96], "answer, then its cell");
         }
     }
     // Pieces for another party, slot, order or request.
@@ -315,6 +404,51 @@ fn a_wrong_contribution_stops_before_anything_is_open() {
     }
 }
 
+/// The steps before the first check hide values only if both holders of each
+/// component have the same one.
+#[test]
+fn parties_with_different_copies_stop_before_they_compute() {
+    let (r, key) = &*SUMS;
+    let session = key.joint(r, &r.domain).unwrap();
+    let all = wallet(&[1, 2, 4]);
+    let (digests, pieces) = split(&session, &all);
+    let last = 32 * (session.contributed(1).count() - 1);
+    let mut cases = vec![];
+    // One wire of component 2, then a seed, each at one party only. Party
+    // `i` has the components `i` and `i + 1` after the tag.
+    for (party, at, other) in [
+        (1, 64, 2),
+        (1, 64 + last, 2),
+        (2, 32, 1),
+        (2, 32 + last, 1),
+        (0, 32, 2),
+        (2, 64 + last, 0),
+        (0, 64, 1),
+        (1, 32, 0),
+    ] {
+        let mut bad = pieces.clone();
+        bad[1][party][at] ^= 1;
+        cases.push((bad, vec![party, other]));
+    }
+    // A holder that split its credential again for one party.
+    let again = session.contribute(&digests, 1, &all[1]).unwrap();
+    for party in 0..3 {
+        let mut bad = pieces.clone();
+        bad[1][party] = again[party].clone();
+        cases.push((bad, vec![0, 1, 2]));
+    }
+    for (i, (bad, stopped)) in cases.into_iter().enumerate() {
+        let (taps, sent) = Tap::trio(None);
+        for result in run(&session, &digests, &bad, taps) {
+            assert_eq!(result.err(), Some(Error::Peer), "{i}");
+        }
+        for id in stopped {
+            // Joining takes two messages. The other may have hung up before.
+            assert!([96, 128].starts_with(&sizes(&sent[id])), "{i} {id}");
+        }
+    }
+}
+
 #[test]
 fn one_credential_does_not_count_twice() {
     // The same graph under two salts gives two digests.
@@ -323,8 +457,8 @@ fn one_credential_does_not_count_twice() {
     let c = &wallet(&[1])[0];
     let key = sparq_merkle_suite::poseidon::keypair_from_seed(&[1; 32]);
     let again = c.forge(&key, [77; 32], |_| {});
-    assert_ne!(c.digest(), again.digest());
     let (digests, pieces) = split(&session, &[c.clone(), again]);
+    assert_ne!(digests[0], digests[1]);
     for r in run(&session, &digests, &pieces, Local::trio()) {
         assert_eq!(r.err(), Some(Error::Proof));
     }
@@ -348,7 +482,7 @@ fn the_verifier_reads_an_ordinary_presentation() {
     let stored = StoredRequest::create(r.clone(), &key.verifier, [8; 32]).unwrap();
     let read = || StoredRequest::read(stored.bytes(), r.issuers.clone(), key).unwrap();
     let wallet = wallet(&[1, 2, 4]);
-    let digests: Vec<_> = wallet.iter().map(Imported::digest).collect();
+    let digests = digests(&key.joint(r, &r.domain).unwrap(), &wallet);
     let pieces: Vec<_> = (0..3)
         .map(|i| {
             let own = read();
@@ -386,23 +520,38 @@ fn a_party_that_sends_wrong_messages_gets_no_false_evidence() {
     let session = key.joint(r, &r.domain).unwrap();
     let all = wallet(&[1, 2, 4]);
     let (digests, pieces) = split(&session, &all);
-    let mut good = Tap::trio(None);
-    let [(honest, _), ..] = run(&session, &digests, &pieces, good.each_mut()).map(Result::unwrap);
-    let mut stopped = 0;
-    let total: usize = good.iter().map(|t| t.sent.len()).sum();
-    println!("{total} messages");
-    for (id, tap) in good.iter().enumerate() {
-        for at in (4 * id..tap.sent.len()).step_by(12) {
-            for result in run(&session, &digests, &pieces, Tap::trio(Some((id, at)))) {
-                match result {
-                    Err(_) => stopped += 1,
-                    Ok((e, _)) => {
-                        key.verifier.verify(r, &e).unwrap();
-                        assert_eq!(e.select, honest.select);
-                    }
+    let (taps, good) = Tap::trio(None);
+    let [(honest, _), ..] = run(&session, &digests, &pieces, taps).map(Result::unwrap);
+    // A message of field elements decodes as such in every run, but hardly
+    // ever do all of a message's random bits.
+    let fields =
+        |m: &Vec<u8>| m.len().is_multiple_of(32) && from_bytes::<Fr>(m, m.len() / 32).is_ok();
+    let mut field = good
+        .each_ref()
+        .map(|log| log.lock().unwrap().iter().map(fields).collect::<Vec<_>>());
+    let mut harmless = vec![];
+    for id in 0..3 {
+        for at in (4 * id..field[id].len()).step_by(12) {
+            let (taps, sent) = Tap::trio(Some((id, at)));
+            let results = run(&session, &digests, &pieces, taps);
+            if results.iter().all(Result::is_ok) {
+                harmless.push((id, at));
+            }
+            for (e, _) in results.into_iter().flatten() {
+                key.verifier.verify(r, &e).unwrap();
+                assert_eq!(e.select, honest.select);
+            }
+            for (field, log) in field.iter_mut().zip(&sent) {
+                for (field, m) in field.iter_mut().zip(log.lock().unwrap().iter()) {
+                    *field &= fields(m);
                 }
             }
         }
     }
-    assert!(stopped > 0);
+    // A changed bit can vanish in the next conjunction of a zero test. Any
+    // other change stops a party. The last four messages are curve points.
+    for (id, at) in harmless {
+        let field = &field[id];
+        assert!(!field[at] && at + 4 < field.len(), "{id} {at}");
+    }
 }

@@ -451,42 +451,38 @@ impl Program {
     pub fn ask(&self) -> bool {
         self.names.is_none() && !self.construct()
     }
-    /// Whether the result is a truth value or at most one row, whose cells
-    /// [`Self::opened`] can read.
+    /// Whether the result is a truth value, or at most one row whose cells
+    /// [`Self::opened`] can read whatever the credentials hold.
     pub fn single(&self) -> bool {
-        self.ask() || (!self.construct() && self.whole())
+        let computed = |v: &usize| self.root.computed(*v);
+        let plain = !self.construct() && self.projection.is_none();
+        self.ask() || (plain && self.whole() && self.output.iter().all(computed))
     }
-    /// The release for the kinds and values of the only row, or for no row.
-    pub fn opened(&self, row: Option<&[[Fr; 2]]>) -> Result<Release> {
+    /// The release for the released words of the only row, or for no row.
+    pub fn opened(&self, row: Option<&[[Fr; 3]]>) -> Result<Release> {
         let Some(variables) = &self.names else {
             return Ok(self.blank());
         };
-        let mut rows = vec![];
-        if let Some(cells) = row {
-            let mut binding = vec![];
-            for &[kind, value] in cells {
-                binding.push(if kind == Fr::from(0) {
-                    None
-                } else {
-                    Some(computed(kind, value)?)
-                });
+        let known = self.known();
+        let read = |&words: &[Fr; 3]| {
+            if words == [Fr::from(0); 3] {
+                return Ok(None);
             }
-            if let Some(projection) = &self.projection {
-                let [cell] = binding.as_mut_slice() else {
-                    return Err(Error::Encoding);
-                };
-                *cell = Some(projection.apply(cell.as_ref().ok_or(Error::Encoding)?)?);
-            }
-            rows.push(binding);
-        }
+            let term = match known.get(&words[0]) {
+                Some(t) => t.clone(),
+                None => computed(words[1], words[2])?,
+            };
+            let same = promotion::encode(&term).is_ok_and(|w| w == words);
+            same.then_some(Some(term)).ok_or(Error::Encoding)
+        };
+        let rows = row.map(|cells| cells.iter().map(read).collect::<Result<_>>());
         self.release(Some(Select {
             variables: variables.clone(),
-            rows,
+            rows: rows.transpose()?.into_iter().collect(),
         }))
     }
-    /// `factor` is the dataset digest, as in [`Self::enforce`].
-    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
-        let mut db = Database::default();
+    // The terms that the query itself or the vocabulary names, by identity.
+    fn known(&self) -> BTreeMap<Fr, Term> {
         let mut dictionary = BTreeMap::new();
         use oxrdf::vocab::{rdf, xsd};
         for dt in [
@@ -510,6 +506,12 @@ impl Program {
         for t in &self.params {
             dictionary.insert(promotion::encode(t).expect("parameter")[0], t.clone());
         }
+        dictionary
+    }
+    /// `factor` is the dataset digest, as in [`Self::enforce`].
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
+        let mut db = Database::default();
+        let mut dictionary = self.known();
         for slot in slots {
             let _ = db.open(
                 &Cs::None,
@@ -658,13 +660,6 @@ impl Program {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
         if self.names.is_some() || self.construct() {
-            expose(cs, |out, row| {
-                out.rows = rows.len();
-                if let [only] = rows.as_slice() {
-                    let cells = self.output.iter().map(|&v| only.get(v));
-                    out.cells = cells.map(|c| [row(&c.kind), row(&c.value)]).collect();
-                }
-            });
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
                 return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
@@ -747,6 +742,16 @@ impl Program {
                     own.push((ids, kinds));
                 }
             }
+            expose(cs, |out, row| {
+                out.rows = rows.len();
+                if let (true, [only], [(ids, _)]) = (self.whole(), &rows[..], &own[..]) {
+                    let ids = ids.chunks_exact(2).map(|halves| &halves[0]);
+                    let cells = self.output.iter().map(|&v| only.get(v)).zip(ids);
+                    out.cells = cells
+                        .map(|(c, id)| [id, &c.kind, &c.value].map(row))
+                        .collect();
+                }
+            });
             for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
                 if self.resolver.is_some() {
                     let mut count = constant(0);
@@ -1039,7 +1044,10 @@ fn computed(k: Fr, value: Fr) -> Result<Term> {
         return Ok(Literal::from(value == Fr::from(1)).into());
     }
     if k == Fr::from(DURATION) {
-        return Ok(duration(small(value + Fr::from(1000)) as i32 - 1000));
+        let minutes = i32::try_from(small(value + Fr::from(1000)));
+        return minutes
+            .map(|n| duration(n - 1000))
+            .map_err(|_| Error::Encoding);
     }
     fn unpack(n: u128) -> Result<String> {
         let bytes = (0..12)

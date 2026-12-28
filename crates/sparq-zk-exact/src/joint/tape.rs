@@ -44,8 +44,8 @@ pub(crate) struct Outcome {
     /// The number of evaluated rows of a SELECT query. The cells are set
     /// only if there is one.
     pub rows: usize,
-    /// The kind and the value of each cell.
-    pub cells: Vec<[Row; 2]>,
+    /// The identity, the kind and the value of each cell.
+    pub cells: Vec<[Row; 3]>,
 }
 impl Outcome {
     pub fn reads(&self) -> impl Iterator<Item = usize> + '_ {
@@ -234,6 +234,7 @@ impl Tape {
                         x.len() == 1
                             && x[0].1 == w
                             && y.len() == 2
+                            && !coefficient(y, w).is_zero()
                             && coefficient(y, w) == -coefficient(y, 0)
                     })
             })
