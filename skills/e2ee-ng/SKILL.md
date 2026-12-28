@@ -161,9 +161,18 @@ All blocks are also held in memory. Bookkeeping adds to `--max-total-bytes`: wit
 blocks, plan for three times as much. Messages come on top. Unsent answers with blocks take at
 most `--max-unsent-bytes` over all connections; when that is full, requests for blocks wait, and
 after `--write-timeout-secs` their connection is closed. Each connection can add about 512 bytes
-times `--max-ids-per-request`, and one that may publish also one `--max-message-bytes`. Unpinned blocks expire after `--unpinned-ttl-secs`; full
-quotas refuse uploads and never evict. One client can take all `--max-connections`, so limit
-connections per address in the proxy. A connection must finish its `Hello` within ten seconds.
+times `--max-ids-per-request`, and one that may publish also one `--max-message-bytes`.
+
+A few connections can therefore hold up all fetching: `--max-unsent-bytes` divided by
+`--max-message-bytes`, eight by default, if they ask for large answers and do not read them. This
+lasts up to `--write-timeout-secs`, 30 by default, and they can reconnect and repeat it. All other
+requests go on. A limit per address in the proxy helps only if it is below that number, and not
+against several addresses. To rule it out, set `--max-unsent-bytes` to `--max-connections` times
+`--max-message-bytes` and have that much memory.
+
+Unpinned blocks expire after `--unpinned-ttl-secs`; full quotas refuse uploads and never evict. One
+client can take all `--max-connections`, so limit connections per address in the proxy. A connection
+must finish its `Hello` within ten seconds.
 
 The log has no topic, key, block or commit id. The broker itself still sees them, with sizes and
 timing. It can tell which topics belong to one repository, because every grant carries the
@@ -218,7 +227,8 @@ repository's admin key; a reused publisher key and an epoch advance show the sam
   for different plaintexts; use the randomized APIs for production.
 - **`broker_protocol`** — `Request`/`Response`/`WireLimits`/`ErrorCode`, `OpaqueBlock`,
   `Cursor`; the signed `AdmissionGrant`/`OpenAuth`/`PublishEvent`/`EpochAdvance`; and
-  `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`.
+  `BrokerClient`, `Incoming`, `BrokerTransport`, `StreamTransport`, `FrameBuffer`. For servers,
+  `peek_request_id` and `peek_asks_for_blocks` read only the start of a frame.
 - **`epoch`** — `EpochTransition` (`sign`/`verify`, monotonic-epoch check,
   `HistoryPolicy::{ForwardOnly, HistoryRekeyed}`) — the revocation mechanism.
 
