@@ -26,7 +26,7 @@ use crate::envelope::{Membership, PublicPolicy, check_credential, confidence_pre
 use crate::ops_core_envelope::{CredentialEvidence, select_policy, status_evidence};
 use crate::ops_core_profile::{QuadOpening, ResourceOpening};
 use crate::suite_entry::BoundedTermOpening;
-use crate::suite_metadata::OpenedCredential;
+use crate::suite_metadata::{OpenedCredential, multibase_cell};
 use crate::term::{TermCell, same_term};
 use crate::suite_constants::{HBS_SUITE_ID, MLDSA_SUITE_ID};
 /// Unsigned varints of the private-use multicodecs 0x300002 and 0x300004.
@@ -58,49 +58,16 @@ pub struct HashHolderEvidence {
     pub secret: Field,
 }
 
-fn hex_digit(nibble: u8) -> u8 { if nibble < 10 { 48 + nibble } else { 87 + nibble } }
-
-/// Lower-case base16 Multibase string literal; key class as the Baby Jubjub Multikey.
-fn multikey_text<let B: u32, let T: u32>(binary: [u8; B]) -> TermCell {
-    std::static_assert(T == 2 * B + 1, "multikey length");
-    let mut lexical: [u8; T] = [0; T];
-    lexical[0] = 102;
-    for i in 0..B {
-        lexical[2 * i + 1] = hex_digit(binary[i] / 16);
-        lexical[2 * i + 2] = hex_digit(binary[i] % 16);
-    }
-    let mut key: [u8; 31] = [0; 31];
-    key[0] = crate::suite_constants::CLASS_STRING_PREFIX;
-    for i in 0..30 { key[i + 1] = lexical[i]; }
-    crate::term::open_term(3, BoundedVec::<u8, T>::from_array(lexical),
-        BoundedVec::<u8, 64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
-        BoundedVec::<u8, 1>::new(), key, 0)
-}
-
 /// Issuer key Multikey: varint(0x300002) || identifier (32 bytes) || root.
 pub fn issuer_key_cell(pk: HbsPublicKey) -> TermCell {
-    let mut binary: [u8; 68] = [0; 68];
-    let prefix = issuer_prefix();
-    for i in 0..4 { binary[i] = prefix[i]; }
-    let id = (pk.id as Field).to_be_bytes::<32>();
-    let root = pk.root.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = id[i]; binary[i + 36] = root[i]; }
-    multikey_text::<68, 137>(binary)
-}
-
-fn short_key_cell(prefix: [u8; 4], key: Field) -> TermCell {
-    let mut binary: [u8; 36] = [0; 36];
-    for i in 0..4 { binary[i] = prefix[i]; }
-    let bytes = key.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = bytes[i]; }
-    multikey_text::<36, 73>(binary)
+    multibase_cell::<4, 2, 137>(issuer_prefix(), [pk.id as Field, pk.root])
 }
 
 /// Holder hash-key literal: `f` + hex(hash key, 32 bytes), 65 bytes.
-pub fn holder_key_cell(key: Field) -> TermCell { multikey_text::<32, 65>(key.to_be_bytes::<32>()) }
+pub fn holder_key_cell(key: Field) -> TermCell { multibase_cell::<0, 1, 65>([], [key]) }
 
 /// ML-DSA-44 key-digest Multikey: varint(0x300004) || key digest (32 bytes).
-pub fn mldsa_key_cell(key: Field) -> TermCell { short_key_cell(mldsa_prefix(), key) }
+pub fn mldsa_key_cell(key: Field) -> TermCell { multibase_cell::<4, 1, 73>(mldsa_prefix(), [key]) }
 
 /// Trust-set key word, mirrored by `sparq_merkle_suite::hbs::key_word`.
 pub fn key_word(pk: HbsPublicKey) -> Field { h3(HBS_SUITE_ID, pk.id as Field, pk.root) }

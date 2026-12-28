@@ -37,7 +37,52 @@ pub fn open_time<let L: u32>(cell: TermCell, lexical: BoundedVec<u8,L>) -> Times
     }
 }
 
-fn hex_digit(nibble: u8) -> u8 { if nibble < 10 { 48 + nibble } else { 87 + nibble } }
+unconstrained fn nibbles_hint(half: Field) -> [u8; 32] {
+    let bytes = half.to_be_bytes::<16>();
+    let mut digits = [0; 32];
+    for i in 0..16 { digits[2 * i] = bytes[i] / 16; digits[2 * i + 1] = bytes[i] % 16; }
+    digits
+}
+/// Sixty-four lower-case hexadecimal digits of the canonical field value.
+fn hex_digits(value: Field) -> [u8; 64] {
+    let alphabet = "0123456789abcdef".as_bytes();
+    let (low, high) = std::field::bn254::decompose(value);
+    let halves = [high, low];
+    let mut text = [0; 64];
+    for h in 0..2 {
+        // Safety: digits below 16 with this weighted sum are the only expansion
+        // of a 128-bit half, and the halves are the canonical decomposition.
+        let digits = unsafe { nibbles_hint(halves[h]) };
+        let mut sum: Field = 0;
+        for i in 0..32 {
+            (digits[i] as Field).assert_max_bit_size::<4>();
+            sum = sum * 16 + digits[i] as Field;
+            text[32 * h + i] = alphabet[digits[i] as u32];
+        }
+        assert(sum == halves[h], "hexadecimal digits");
+    }
+    text
+}
+/// String literal of a codec prefix and field values in lower-case base16
+/// Multibase. The field values are written as 32 canonical big-endian bytes.
+pub(crate) fn multibase_cell<let P: u32, let F: u32, let T: u32>(prefix: [u8; P], values: [Field; F]) -> TermCell {
+    std::static_assert(T == 2 * P + 64 * F + 1, "multikey length");
+    let alphabet = "0123456789abcdef".as_bytes();
+    let mut lexical: [u8; T] = [0; T]; lexical[0] = 102;
+    for i in 0..P {
+        lexical[2 * i + 1] = alphabet[(prefix[i] / 16) as u32];
+        lexical[2 * i + 2] = alphabet[(prefix[i] % 16) as u32];
+    }
+    for f in 0..F {
+        let digits = hex_digits(values[f]);
+        for i in 0..64 { lexical[1 + 2 * P + 64 * f + i] = digits[i]; }
+    }
+    let mut key: [u8;31] = [0;31]; key[0] = CLASS_STRING_PREFIX;
+    for i in 0..30 { key[i + 1] = lexical[i]; }
+    open_term(3, BoundedVec::<u8,T>::from_array(lexical),
+        BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
+        BoundedVec::<u8,1>::new(), key, 0)
+}
 
 /// Canonical lower-case base16 Multibase with the suite's private-use multicodec.
 /// Coordinate validation reuses the existing Baby Jubjub implementation.
@@ -45,21 +90,8 @@ pub fn multikey_cell(pk: Point) -> TermCell {
     assert_on_curve(pk);
     assert_in_prime_order_subgroup(pk);
     assert((pk.x != 0) | (pk.y != 1), "identity key is not admitted");
-    let mut binary: [u8;68] = [0;68];
-    binary[0] = MULTIKEY_PREFIX_0; binary[1] = MULTIKEY_PREFIX_1;
-    binary[2] = MULTIKEY_PREFIX_2; binary[3] = MULTIKEY_PREFIX_3;
-    let x = pk.x.to_be_bytes::<32>(); let y = pk.y.to_be_bytes::<32>();
-    for i in 0..32 { binary[i + 4] = x[i]; binary[i + 36] = y[i]; }
-    let mut lexical: [u8;MULTIKEY_LENGTH] = [0;MULTIKEY_LENGTH]; lexical[0] = 102;
-    for i in 0..68 {
-        lexical[2 * i + 1] = hex_digit(binary[i] / 16);
-        lexical[2 * i + 2] = hex_digit(binary[i] % 16);
-    }
-    let mut key: [u8;31] = [0;31]; key[0] = CLASS_STRING_PREFIX;
-    for i in 0..30 { key[i + 1] = lexical[i]; }
-    open_term(3, BoundedVec::<u8,MULTIKEY_LENGTH>::from_array(lexical),
-        BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#string".as_bytes()),
-        BoundedVec::<u8,1>::new(), key, 0)
+    multibase_cell::<4, 2, MULTIKEY_LENGTH>(
+        [MULTIKEY_PREFIX_0, MULTIKEY_PREFIX_1, MULTIKEY_PREFIX_2, MULTIKEY_PREFIX_3], [pk.x, pk.y])
 }
 pub fn open_multikey(cell: TermCell, pk: Point) {
     assert(same_term(cell, multikey_cell(pk)), "verification key opening differs");
