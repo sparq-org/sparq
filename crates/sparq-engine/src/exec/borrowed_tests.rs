@@ -10,7 +10,8 @@ const POOL: &str = r#"
     "abc"^^<urn:dt>, 1, 0, 70000000000, 1.5, 1e0, "x"^^xsd:integer, "1"^^xsd:byte, true, "maybe"^^xsd:boolean,
     "2020-01-01"^^xsd:date, "2020-01-01T00:00:00Z"^^xsd:dateTime, "bad"^^xsd:date,
     "+3"^^xsd:integer, "0042"^^xsd:decimal, "-0.0"^^xsd:double, "NaN"^^xsd:float, "INF"^^xsd:double, "300"^^xsd:byte,
-    340282366920938463463374607431768211456, 99999999999999999999, 0.1000000000000000000000000000000000000000001, "42", "4.5", " 7 ",
+    340282366920938463463374607431768211456, 99999999999999999999, 0.1000000000000000000000000000000000000000001, -7, -9223372036854775808,
+    "2020-01-01T00:00:00Z"^^xsd:dateTimeStamp, "a𝄞bc", "a\nbc", "42", "4.5", " 7 ",
     <http://ex.org/a#b>, <http://ex.org/>, <urn:a>, <abc:>, _:b, <<( <urn:a> <urn:b> "abc" )>> .
 "#;
 
@@ -45,6 +46,8 @@ const EXPRESSIONS: &[&str] = &[
     r#"SUBSTR(?x, 9223372036854775808, 2)"#,
     r#"SUBSTR(?x, 1.0, 2)"#,
     r#"SUBSTR(?x, STRLEN(?x))"#,
+    r#"SUBSTR(?x, 1, ?y)"#,
+    r#"SUBSTR(?x, 1, 2.0)"#,
     r#"SUBSTR(LCASE(?x), 2, 1)"#,
     r#"STRBEFORE(?x, "b")"#,
     r#"STRBEFORE(?x, "bc"@en)"#,
@@ -100,6 +103,19 @@ const EXPRESSIONS: &[&str] = &[
     r#"REGEX(?x, 1)"#,
     #[cfg(feature = "regex")]
     r#"REGEX(?x, ?y)"#,
+    #[cfg(feature = "regex")]
+    r#"REGEX(?x, "B", ?y)"#,
+    #[cfg(feature = "regex")]
+    r#"REGEX(?x, "^a.bc$", "s")"#,
+    #[cfg(feature = "regex")]
+    r#"REGEX(?x, "^bc$", "m")"#,
+    #[cfg(feature = "regex")]
+    r#"REGEX(?x, "a b c", "x")"#,
+    #[cfg(feature = "regex")]
+    r#"REGEX(?x, "a.c", "q")"#,
+    r#"UCASE(?x) = UCASE(?y)"#,
+    r#"UCASE(?x) IN ("ABC", "BCD")"#,
+    r#"STRBEFORE(?x, "zz") = """#,
     r#"?x"#,
 ];
 
@@ -180,6 +196,15 @@ fn stored_terms_give_the_general_answer() {
         Literal::new_simple_literal("abc").into(),
         Literal::new_language_tagged_literal_unchecked("computed bc", "en").into(),
         Term::from(oxrdf::NamedNode::new_unchecked("urn:computed")),
+        Literal::new_typed_literal("2.50", xsd::DECIMAL).into(),
+        Literal::new_typed_literal("2021-02-03", xsd::DATE).into(),
+        Literal::new_directional_language_tagged_literal_unchecked("abc", "ar", oxrdf::BaseDirection::Rtl).into(),
+        oxrdf::BlankNode::new_unchecked("computed").into(),
+        Term::Triple(Box::new(oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("urn:computed"),
+            oxrdf::NamedNode::new_unchecked("urn:computed"),
+            Literal::new_simple_literal("abc"),
+        ))),
     ] {
         ids.push(local.intern(term));
     }
@@ -286,6 +311,8 @@ fn covered_calls_build_no_terms() {
         r#"SUBSTR(?x, 9223372036854775808, 2)"#,
         r#"SUBSTR(?x, 1.0, 2)"#,
         r#"SUBSTR(?x, STRLEN(?x))"#,
+        r#"SUBSTR(?x, 1, ?y)"#,
+        r#"SUBSTR(?x, 1, 2.0)"#,
         r#"STRBEFORE(?x, "bc"@en)"#,
         r#"DATATYPE(?x) = ?y"#,
         r#"?x IN ("a", "abc", 1)"#,
@@ -299,6 +326,8 @@ fn covered_calls_build_no_terms() {
         r#"REGEX(?x, "(")"#,
         #[cfg(feature = "regex")]
         r#"REGEX(?x, ?y)"#,
+        #[cfg(feature = "regex")]
+        r#"REGEX(?x, "B", ?y)"#,
         r#"?x"#,
     ];
     assert_eq!(general, expected);
@@ -799,6 +828,78 @@ fn dictionary_reads_cover_compressed_and_pending_terms() {
                 value_as_term(&general),
                 "{source} {row:?}"
             );
+        }
+    }
+}
+
+/// A dictionary can record `rdf:langString` for a tag with a direction. Both evaluators then
+/// follow the tag, like the term that the dictionary builds.
+#[test]
+fn the_language_slot_decides_the_datatype() {
+    let mut dict = dict::Dict::new();
+    let iri = dict.intern_iri("urn:s");
+    let ids = ["en--ltr", "en", "en--up"].map(|slot| {
+        dict.intern_lit("abc", oxrdf::vocab::rdf::LANG_STRING.as_str(), Some(slot))
+    });
+    let graph = Graph::from_parts(dict, ids.iter().map(|&id| [iri, iri, id]).collect());
+    let local = LocalVocab::for_dataset(&graph);
+    let b = pairs(&ids);
+    for (text, want) in [
+        ("DATATYPE(?x)", None),
+        ("DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>", Some([true, false, false])),
+        ("DATATYPE(?x) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>", Some([false, true, true])),
+    ] {
+        let e = expression(text);
+        let compiled = compile_expr(&e, &b, &local);
+        for (i, &id) in ids.iter().enumerate() {
+            let row = [id, id];
+            let quick = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+            let general = eval_expr(&graph, &local, &b, &row, &e).unwrap();
+            assert_eq!(format!("{quick:?}"), format!("{general:?}"), "{text} {i}");
+            if let Some(want) = want {
+                assert_eq!(value_as_term(&quick), value_as_term(&Value::Bool(want[i])), "{text} {i}");
+            }
+        }
+    }
+}
+
+/// The result of a tagged string is made once, for BIND as well as for a comparison, which
+/// needs the typed evaluator.
+#[test]
+fn tagged_strings_are_read_once() {
+    let graph = Graph::load_str(r#"<urn:s> <urn:p> "abc"@en, "ABC"@en ."#, "turtle").unwrap();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
+    let b = pairs(&ids);
+    let row = [ids[0], ids[1]];
+    let compiled = compile_expr(&expression("UCASE(?x)"), &b, &local);
+    take_column_visits();
+    let id = borrowed::resolve(&graph, &local, &row, &compiled).expect("covered").expect("stored");
+    assert_eq!(take_column_visits(), 0);
+    assert_eq!(term_of(&graph, &local, id), Some(Literal::new_language_tagged_literal_unchecked("ABC", "en").into()));
+    let compiled = compile_expr(&expression("SUBSTR(?x, 2)"), &b, &local);
+    let term = borrowed::resolve(&graph, &local, &row, &compiled).expect("covered").expect_err("new");
+    assert_eq!(term, Literal::new_language_tagged_literal_unchecked("bc", "en").into());
+    let id = local.intern(term);
+    assert_eq!(borrowed::resolve(&graph, &local, &row, &compiled), Some(Ok(id)));
+}
+
+/// The compressed form of a graph holds the same terms.
+#[test]
+fn compressed_graphs_give_the_general_answer() {
+    let graph = Graph::load_str_compressed(POOL, "turtle").unwrap();
+    assert!(graph.store().is_compressed());
+    let local = LocalVocab::for_dataset(&graph);
+    let ids: Vec<Id> = graph.iter_ids().map(|t| t[2]).collect();
+    let b = pairs(&ids);
+    for text in EXPRESSIONS.iter().chain(NUMERIC) {
+        let e = expression(text);
+        let compiled = compile_expr(&e, &b, &local);
+        for (i, &x) in ids.iter().enumerate() {
+            let row = [x, ids[(i + 1) % ids.len()]];
+            let quick = eval_compiled(&graph, &local, &b, &row, &compiled).unwrap();
+            let general = eval_expr(&graph, &local, &b, &row, &e).unwrap();
+            assert_eq!(format!("{quick:?}"), format!("{general:?}"), "{text} on {row:?}");
         }
     }
 }

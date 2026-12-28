@@ -93,6 +93,16 @@ pub(super) fn walks(f: &F) -> bool {
 
 /// An expression whose value is a string literal.
 fn text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<Text<'a>> {
+    read(graph, row, e, false)
+}
+
+/// An expression whose value is a string literal without a language tag.
+fn plain_text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<Cow<'a, str>> {
+    read(graph, row, e, true)?.untagged()
+}
+
+/// `plain` stops at a tag that the result would keep, before any text is made.
+fn read<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr, plain: bool) -> Option<Text<'a>> {
     #[cfg(test)]
     READS.set(READS.get() + 1);
     match e {
@@ -102,7 +112,7 @@ fn text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<Text<'a
                 value,
                 lang: Some(lang),
                 ..
-            } => Some(Text {
+            } if !plain => Some(Text {
                 value: value.into(),
                 lang: Some(lang),
             }),
@@ -113,7 +123,7 @@ fn text<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr) -> Option<Text<'a
             } if datatype == xsd::STRING.as_str() => Some(Text::simple(value)),
             _ => None,
         },
-        CompiledExpr::FunctionCall(f, args) => text_call(graph, row, f, args),
+        CompiledExpr::FunctionCall(f, args) => text_call(graph, row, f, args, plain),
         _ => None,
     }
 }
@@ -144,6 +154,7 @@ fn text_call<'a>(
     row: &[Id],
     f: &F,
     args: &'a [CompiledExpr],
+    plain: bool,
 ) -> Option<Text<'a>> {
     let [arg, rest @ ..] = args else { return None };
     match f {
@@ -167,7 +178,7 @@ fn text_call<'a>(
             _ => None,
         },
         F::LCase | F::UCase => {
-            let Text { value, lang } = text(graph, row, arg)?;
+            let Text { value, lang } = read(graph, row, arg, plain)?;
             Some(Text {
                 value: change_case(&value, f).into(),
                 lang,
@@ -185,7 +196,7 @@ fn text_call<'a>(
                 Some(len) => start + i128::from(position(len)?),
                 None => i128::MAX,
             };
-            let text = text(graph, row, arg)?;
+            let text = read(graph, row, arg, plain)?;
             // Where character `n` starts, counting from one.
             let offset = |n: i128| {
                 let before = usize::try_from((n - 1).max(0)).unwrap_or(usize::MAX);
@@ -200,6 +211,7 @@ fn text_call<'a>(
         }
         F::StrBefore | F::StrAfter => {
             let part = text(graph, row, rest.first()?)?;
+            // Without a match the result has no tag, whatever this text has.
             let whole = text(graph, row, arg)?;
             if !compatible(&whole, &part) {
                 return None;
@@ -262,6 +274,13 @@ fn kind<'a>(graph: &'a Graph, row: &[Id], e: &CompiledExpr) -> Option<Kind<'a>> 
 fn datatype<'a>(graph: &'a Graph, row: &[Id], args: &[CompiledExpr]) -> Option<&'a str> {
     match kind(graph, row, args.first()?)? {
         Kind::InlineInteger => Some(xsd::INTEGER.as_str()),
+        // The slot decides, as it does when the dictionary builds the term.
+        Kind::Literal {
+            lang: Some(slot), ..
+        } => Some(match dict::split_lang_dir(slot).1 {
+            Some(_) => oxrdf::vocab::rdf::DIR_LANG_STRING.as_str(),
+            None => oxrdf::vocab::rdf::LANG_STRING.as_str(),
+        }),
         Kind::Literal { datatype, .. } => Some(datatype),
         _ => None,
     }
@@ -339,7 +358,7 @@ pub(super) fn call(graph: &Graph, row: &[Id], f: &F, args: &[CompiledExpr]) -> O
             let iri = datatype(graph, row, args)?;
             return Some(Value::Term(to_term(f, iri.into())));
         }
-        _ => return text_call(graph, row, f, args).map(to_value),
+        _ => return text_call(graph, row, f, args, false).map(to_value),
     }))
 }
 
@@ -409,7 +428,7 @@ pub(super) fn any_equal(
         return None;
     }
     // Computed once, however long the list is.
-    let string = text(graph, row, a).and_then(Text::untagged);
+    let string = plain_text(graph, row, a);
     if string.is_none() && matches!(a, CompiledExpr::FunctionCall(f, _) if walks(f)) {
         return None;
     }
@@ -418,7 +437,7 @@ pub(super) fn any_equal(
             (
                 Some(string),
                 CompiledExpr::Literal(..) | CompiledExpr::Var(_) | CompiledExpr::FunctionCall(..),
-            ) => *string == text(graph, row, item)?.untagged()?,
+            ) => *string == plain_text(graph, row, item)?,
             _ => equal(graph, row, a, item).ok()?,
         };
         if found {
@@ -441,7 +460,7 @@ pub(super) fn strings<'a>(
     if !enabled() || !(call(a) || call(c)) {
         return Err(Declined::Other);
     }
-    let read = |e| text(graph, row, e)?.untagged();
+    let read = |e| plain_text(graph, row, e);
     // Check the right operand first when a left call might otherwise do wasted work.
     if let CompiledExpr::FunctionCall(..) = a {
         let right = read(c).ok_or(Declined::Other)?;
@@ -471,7 +490,11 @@ pub(super) fn resolve(
     let CompiledExpr::FunctionCall(f, _) = e else {
         return None;
     };
-    let value = text(graph, row, e)?.untagged()?;
+    let value = text(graph, row, e)?;
+    if value.lang.is_some() {
+        return Some(value_to_id_readonly(graph, local, &to_value(value)));
+    }
+    let value = value.value;
     let id = graph.dict().lookup_lit(&value, xsd::STRING.as_str(), None);
     if id != NO_ID {
         return Some(Ok(id));
