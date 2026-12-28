@@ -169,14 +169,17 @@ that the file **added**. A re-read:
 - keeps a quad that another import supplied as well, even if every file later drops it. A triple
   added by a SPARQL UPDATE counts as the file's own if the file had already added the same one;
 - puts back what the file contains, including triples that were deleted by an UPDATE;
-- changes nothing at all if the file is missing, unreadable, not permitted or not valid RDF.
+- changes nothing at all if the file is missing, unreadable, not permitted or not valid RDF;
+- gives the unnamed nodes of a file that **changed** new labels. A triple that an UPDATE added to
+  such a node stays in the store, but is no longer connected to the node from the file.
 
 Picking the same file again updates its row instead of adding one. The handle is dropped when the
 user gives up the access (the button next to Re-read) or deletes the workspace.
 
 Blank nodes that a parser generates (`[]` in Turtle) get labels of their own per import
 (`lib/source-quads.ts`), so nodes of two imports are never taken for one. Labels written in a
-document are kept, and equal labels in two documents still mean the same node.
+document are kept, also if they look generated, and equal labels in two documents still mean the
+same node: fetching an unchanged N-Quads dump again adds nothing.
 
 ## Inference (per-workspace entailment) — `sq-tp1m`, `sq-glo5r`
 
