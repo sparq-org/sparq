@@ -279,7 +279,8 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     // Execute under the budget with the operator trace installed (exactly as the
     // text `explain_analyze` does), then reconstruct the typed tree from the trace.
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _tguard = exec::trace::install();
         match &q {
             Query::Select { pattern, .. } => {

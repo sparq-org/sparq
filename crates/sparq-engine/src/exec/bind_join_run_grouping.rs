@@ -1424,6 +1424,11 @@ fn check_cout_plan_and_probes(
     ]
     .map(|(b, indexed)| {
         take_observed();
+        // Compare each run separately. Callers also inspect the final run.
+        #[cfg(not(target_arch = "wasm32"))]
+        wcoj_tests::MERGED_SCANS.take();
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        wcoj_tests::PROJECTED_SCANS.take();
         let (got, tree, actual, dispatch) = run(&b);
         assert_eq!(got, expected);
         assert_eq!(
@@ -1433,10 +1438,16 @@ fn check_cout_plan_and_probes(
         );
         assert_eq!(tree, plan, "{q}");
         assert_eq!(actual, work, "{q}");
-        take_observed().1
+        (
+            take_observed().1,
+            #[cfg(not(target_arch = "wasm32"))]
+            wcoj_tests::MERGED_SCANS.get(),
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            wcoj_tests::PROJECTED_SCANS.get(),
+        )
     });
     assert_eq!(limited, interruptible, "{q}");
-    (expected, [unlimited, interruptible])
+    (expected, [unlimited.0, interruptible.0])
 }
 
 #[cfg(feature = "dp-planner")]
@@ -2097,8 +2108,6 @@ fn dp_preserves_parallel_chain_join_after_fanout() {
             ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
         ] {
             let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
-            wcoj_tests::MERGED_SCANS.take();
-            wcoj_tests::PROJECTED_SCANS.take();
             let (bag, probes) = check_cout_plan_and_probes(&g, &q, false);
             assert_eq!(bag.len(), 2048);
             assert_eq!(probes[1], attempts, "{body}");
@@ -2600,7 +2609,6 @@ fn dp_preserves_independent_ordered_star_intersections() {
     let q =
         "PREFIX : <urn:> SELECT * WHERE { ?s :isbn ?i ; :pages ?p ; :duration ?d ; :studio :X }";
     let pso = BUILT.contains(&Perm::Pso);
-    wcoj_tests::MERGED_SCANS.take();
     assert_eq!(check_cout_plan(&g, q, !pso).len(), 1);
     assert_eq!(wcoj_tests::MERGED_SCANS.take(), if pso { 2 } else { 0 });
 }

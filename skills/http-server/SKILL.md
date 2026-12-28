@@ -576,8 +576,8 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
 > pattern groups runs as a hash join instead of a cross product, under the query deadline and
 > for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
-> output. If they exceed a cap, the query runs once more with the original plan. The original
-> FILTER rechecks every joined row.
+> output. If they exceed a cap, eligible queries retry once with the original plan.
+> The original FILTER rechecks every joined row.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1714,7 +1714,9 @@ quota:
    aborts.
    Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
    once more with a more conservative plan, and only that outcome is final. The query timeout
-   spans both attempts. A query cannot start over once part of its response has been sent.
+   spans both attempts. Queries containing SERVICE or calls to registered functions or
+   aggregates start with the conservative plan to avoid repeating external calls.
+   A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
    default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of

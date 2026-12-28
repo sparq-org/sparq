@@ -332,6 +332,12 @@
   features: "value-join,explain-json"
   test: true
 
+# Exercise capped plans with caller-supplied callbacks and local SERVICE.
+- name: "sparq-engine (limited plans)"
+  crate: "sparq-engine"
+  features: "algebra-rewrite,dp-planner,value-join,service-local,window-functions"
+  test: true
+
 # Check filtered plans with the server planner and ID comparisons enabled.
 - name: "sparq-engine (value-join + id-filter-fastpath)"
   crate: "sparq-engine"

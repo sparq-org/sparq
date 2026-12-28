@@ -91,9 +91,10 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         Ok::<_, String>(out)
     };
     // Replay budget-dependent declines without charging planning to execution.
-    let mut plan = Some(exec::budget::with_query_budget(budget, semantics, render)?);
+    let repeatable = exec::budget::repeatable(budget, q);
+    let mut plan = Some(exec::budget::with_query_budget(budget, semantics, repeatable, render)?);
     // Execute under the budget with the operator trace installed.
-    exec::budget::with_query_budget(budget, semantics, || {
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let mut out = match plan.take() {
             Some(plan) => plan,
             // That plan exceeded a cap. This attempt runs the ordinary one.

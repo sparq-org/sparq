@@ -171,9 +171,13 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
   blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. Both measure the plan that runs: if a faster plan
-  exceeds one, the query is evaluated once more with a more conservative plan, which decides.
-  The deadline spans both attempts. `with_cancel(Arc<AtomicBool>)` adds a cross-thread
+  `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
+  retries once with the ordinary plan and returns that outcome. The deadline and cancellation
+  flag span both attempts. Queries containing SERVICE or calls to registered functions or
+  aggregates use the ordinary plan from the start, even when the call is inside EXISTS.
+  Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
+  Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
+  `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
   `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
@@ -1223,8 +1227,11 @@ SPARQL Update `USING` identity behavior.
   can select directly from a large raw PSO range. A complete plain-string
   scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
   for later scans. Inconclusive blocks still use full lexical comparisons.
-  Mixed objects use general selection. Working-set limits retain the original
-  intermediate row and byte checks.
+  Mixed objects use general selection. Row and byte limits count the retained
+  prefix, including OFFSET, at the width of the subject and object.
+- **Grouping a single triple pattern** can fold the index range directly on native
+  builds without `vectorized`. Row limits count groups. Byte limits also account for
+  the output width, group states, lookup table and computed terms.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1366,8 +1373,8 @@ SPARQL Update `USING` identity behavior.
 
   A deadline, a cancellation flag or a row or byte limit allows indexed
   joins. The executor charges each intermediate result to a row or byte
-  limit. If one is exceeded, the query starts over on the ordinary path. An
-  UPDATE and a nested evaluation cannot, so they begin there. The executor
+  limit. If the query can retry, exceeding either limit starts it over on
+  the ordinary path. Updates and nested budget scopes begin there. The executor
   checks the budget before choosing a fallback and before projection.
   Bind joins and merges of materialized rows can also poll during large
   groups. A worker that observes cancellation during

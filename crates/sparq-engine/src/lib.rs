@@ -323,8 +323,9 @@ pub struct QueryBudget {
     /// Upper bound on the rows of any materialised (intermediate or final) result.
     /// This is a *working-set* bound: a query whose intermediate result exceeds it
     /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
-    /// If a faster plan exceeds this or `max_bytes`, the query is evaluated once
-    /// more with a more conservative plan, and only that outcome is final.
+    /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
+    /// once with the ordinary plan before emitting output. Queries containing
+    /// SERVICE or calls to registered functions or aggregates start with that plan.
     pub max_rows: Option<usize>,
     /// [OPUS-4.8] (sq-s5is) Upper bound, in BYTES, on the estimated working-set size of
     /// any materialised (intermediate or final) result — the byte-accounted twin of
@@ -1306,7 +1307,8 @@ pub fn query_prepared_with_budget_detailed(
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         let result = (|| match q {
             Query::Select { pattern, .. } => exec::eval_select(graph, pattern),
@@ -1350,7 +1352,8 @@ pub fn query_bgp_with_pattern_source(
         ));
     }
     let semantics = budget.ebv_semantics.unwrap_or_default();
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = input.is_none_or(|p| exec::budget::repeatable_pattern(budget, p));
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(None);
         exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
             .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
@@ -1381,7 +1384,8 @@ pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget:
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Ask { pattern, .. } => exec::eval_ask(graph, pattern),
@@ -1419,7 +1423,8 @@ pub fn query_json_prepared_with_budget(
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json(graph, pattern),
@@ -1446,7 +1451,8 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::eval_select_json_chunks(graph, pattern, Some(JSON_CHUNK_BYTES)),
@@ -1507,7 +1513,8 @@ pub fn query_json_stream_prepared_with_budget(
         exec::budget::commit_output();
         sink(chunk)
     };
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => {
@@ -1547,7 +1554,8 @@ pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budge
     let active = active_dataset(graph, q);
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
-    exec::budget::with_query_budget(budget, semantics, || {
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         match q {
             Query::Select { pattern, .. } => exec::count_select(graph, pattern),

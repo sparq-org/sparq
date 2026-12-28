@@ -225,10 +225,12 @@ fn install(b: &QueryBudget) -> Guard<'_> {
 pub(crate) fn with_query_budget<T>(
     b: &QueryBudget,
     semantics: crate::EbvSemantics,
+    repeatable: bool,
     mut f: impl FnMut() -> T,
 ) -> T {
-    let mut restartable =
-        (b.max_rows.is_some() || b.max_bytes.is_some()) && !ORDINARY_PLANS.with(Cell::get);
+    let mut restartable = repeatable
+        && (b.max_rows.is_some() || b.max_bytes.is_some())
+        && !ORDINARY_PLANS.with(Cell::get);
     loop {
         let _scope = install(b);
         ACTIVE.with(|a| {
@@ -242,7 +244,7 @@ pub(crate) fn with_query_budget<T>(
             failure(),
             Some(QueryFailure::Budget(BudgetExceeded::Rows | BudgetExceeded::Bytes))
         );
-        if !capped || !ACTIVE.with(|a| a.get().replanned) {
+        if !capped || !replanned() {
             return result;
         }
         #[cfg(test)]
@@ -564,6 +566,16 @@ pub(in crate::exec) fn worker_charge(limits: &Limits, charged: usize) -> usize {
     now.saturating_sub(limits.extra_bytes.saturating_add(charged))
 }
 
+#[inline]
+pub(in crate::exec) fn replanned() -> bool {
+    ACTIVE.with(|a| a.get().replanned)
+}
+
+#[cfg(feature = "parallel")]
+pub(in crate::exec) fn record_worker_replan() {
+    ACTIVE.with(|a| a.set(Limits { replanned: true, ..a.get() }));
+}
+
 /// Records on this thread the failure that a worker met, and returns its error.
 #[cfg(feature = "parallel")]
 pub(in crate::exec) fn worker_failed(failure: QueryFailure) -> String {
@@ -815,6 +827,51 @@ pub(in crate::exec) fn working_set_limited() -> bool {
     })
 }
 
+/// Repeating a SERVICE request or a caller's callback can have observable
+/// effects. Check the executed algebra once, including nested expressions.
+pub(crate) fn repeatable(b: &QueryBudget, query: &spargebra::Query) -> bool {
+    use spargebra::Query;
+    let (Query::Select { pattern, .. }
+    | Query::Ask { pattern, .. }
+    | Query::Construct { pattern, .. }
+    | Query::Describe { pattern, .. }) = query;
+    repeatable_pattern(b, pattern)
+}
+
+pub(crate) fn repeatable_pattern(b: &QueryBudget, pattern: &spargebra::algebra::GraphPattern) -> bool {
+    use spargebra::algebra::{Expression, Function, GraphPattern};
+
+    struct Repeatable;
+    impl crate::algebra_walk::Visitor for Repeatable {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Service { .. })
+        }
+
+        fn expression(&mut self, e: &Expression) -> bool {
+            let Expression::FunctionCall(Function::Custom(iri), args) = e else {
+                return true;
+            };
+            // These builtins take precedence over registry dispatch.
+            (args.is_empty() && iri.as_str() == super::MULTIPLICITY_FN_IRI)
+                || (args.len() == 1 && super::XsdCast::from_iri(iri.as_ref()).is_some())
+                || super::functions::lookup(iri.as_str()).is_none()
+        }
+
+        #[cfg(feature = "window-functions")]
+        fn aggregate(&mut self, a: &spargebra::algebra::AggregateExpression) -> bool {
+            use spargebra::algebra::{AggregateExpression, AggregateFunction};
+            match a {
+                AggregateExpression::FunctionCall { name: AggregateFunction::Custom(iri), .. } => {
+                    super::aggregates::lookup(iri.as_str()).is_none()
+                }
+                _ => true,
+            }
+        }
+    }
+    (b.max_rows.is_none() && b.max_bytes.is_none())
+        || crate::algebra_walk::all_pattern(pattern, &mut Repeatable)
+}
+
 /// Must this query keep the plan whose intermediate results its row or byte
 /// cap has always measured? Ask before choosing another plan, and charge the
 /// rows that plan holds. [`with_query_budget`] repeats the query if they
@@ -840,14 +897,18 @@ pub(in crate::exec) fn keep_ordinary_plan() -> bool {
 /// applies while the query can still start over. The failure is sticky.
 #[inline]
 pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
-    if ACTIVE.with(|a| a.get().replanned) {
+    if replanned() {
         let _ = check_with_width(rows, width_in_ids);
     }
 }
 
 /// The same for the `bytes` of a lookup structure that the ordinary plan
 /// does not build. It holds no rows, so it only counts towards the byte cap.
-#[cfg(any(test, feature = "value-join"))]
+#[cfg(any(
+    test,
+    feature = "value-join",
+    all(not(target_arch = "wasm32"), any(not(feature = "vectorized"), all(feature = "parallel", feature = "dp-planner")))
+))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {
     let limits = ACTIVE.with(|a| a.get());
@@ -953,7 +1014,7 @@ mod nested_budget_tests {
         // Two rows with the ordinary plan and `fast` with the other one.
         let run = |budget: &QueryBudget, fast: usize, commit: bool| {
             let mut plans = Vec::new();
-            let result = with_query_budget(budget, crate::EbvSemantics::Rec2013, || {
+            let result = with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
                 let ordinary = keep_ordinary_plan();
                 plans.push(ordinary);
                 if commit {
@@ -981,7 +1042,7 @@ mod nested_budget_tests {
             (rows(9), true, None),
         ] {
             let mut runs = 0;
-            let result: Result<(), String> = with_query_budget(&budget, crate::EbvSemantics::Rec2013, || {
+            let result: Result<(), String> = with_query_budget(&budget, crate::EbvSemantics::Rec2013, true, || {
                 runs += 1;
                 assert!(!ask || !keep_ordinary_plan());
                 check(2)?;
@@ -1004,7 +1065,7 @@ mod nested_budget_tests {
         for (rows, width, scratch, fits) in [(3, 2, 24, true), (4, 2, 0, false), (0, 0, 25, false)] {
             for ask in [false, true] {
                 let mut runs = 0;
-                let result = with_query_budget(&bytes, crate::EbvSemantics::Rec2013, || {
+                let result = with_query_budget(&bytes, crate::EbvSemantics::Rec2013, true, || {
                     runs += 1;
                     let _ = ask && keep_ordinary_plan();
                     charge_intermediate(rows, width);

@@ -4,6 +4,10 @@ use super::budget::RESTARTS;
 use crate::{PreparedQuery, QueryBudget, QueryFailure};
 use sparq_core::Graph;
 use std::fmt::Write;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 type Outcome = Result<Vec<String>, QueryFailure>;
 
@@ -50,6 +54,9 @@ fn fits(g: &Graph, q: &PreparedQuery, cap: Cap, n: usize) -> bool {
     let restarts = RESTARTS.take();
     assert!(restarts <= 1);
     if restarts == 0 && actual.is_ok() {
+        if expected.is_ok() {
+            assert_eq!(actual, expected, "{cap:?} {n} {q:?}");
+        }
         assert_eq!(
             actual,
             run(g, q, &QueryBudget::unlimited()),
@@ -436,10 +443,10 @@ fn fast_joins_charge_their_output() {
         .num_threads(2)
         .build()
         .unwrap();
-    for (left, right, rows, width) in [
+    let cases: [(Input, Input, usize, usize); 4] = [
         // Keep the rows of one input, by a merge or by a set of keys.
         (
-            (&["k"][..], 90, (|i| i + 1) as fn(u32) -> u32, true),
+            (&["k"], 90, |i| i + 1, true),
             (&["k", "v"], 200, |i| i / 2 + 1, true),
             180,
             2,
@@ -464,20 +471,29 @@ fn fast_joins_charge_their_output() {
             PAR_THRESHOLD - 100,
             3,
         ),
-    ] {
+    ];
+    for (left, right, rows, width) in cases {
         let join = |budget: &QueryBudget| {
             workers.install(|| {
                 let mut fast = Vec::new();
                 RESTARTS.set(0);
-                let result = with_query_budget(budget, EbvSemantics::Rec2013, || {
+                let result = with_query_budget(budget, EbvSemantics::Rec2013, true, || {
                     let (left, right) = (input(left), input(right));
                     let input = right.rows.as_ptr();
                     BATCHED_PROBE.set(false);
                     DIRECT_SLOTS.set(0);
                     let out = join_bindings(left, right);
-                    fast.push(
-                        out.rows.as_ptr() == input || BATCHED_PROBE.get() || DIRECT_SLOTS.get() > 0,
-                    );
+                    // The key filter discards its buffer on failure.
+                    let replanned = budget::replanned();
+                    if budget::failure().is_none() {
+                        assert_eq!(
+                            out.rows.as_ptr() == input
+                                || BATCHED_PROBE.get()
+                                || DIRECT_SLOTS.get() > 0,
+                            replanned
+                        );
+                    }
+                    fast.push(replanned);
                     check_with_width(out.rows.len(), out.vars.len())
                         .map_err(|_| budget::failure())?;
                     Ok(out.rows)
@@ -486,16 +502,15 @@ fn fast_joins_charge_their_output() {
                 (result, fast)
             })
         };
-        let expected = join(&QueryBudget {
-            max_rows: Some(rows),
-            ..Default::default()
-        });
+        let ordinary =
+            |limit: &QueryBudget| workers.install(|| crate::with_ordinary_plans(|| join(limit)));
+        let expected = ordinary(&capped(Cap::Rows, rows));
         for (cap, n, cause) in [
             (Cap::Rows, rows, BudgetExceeded::Rows),
             (Cap::Bytes, rows * width * 4, BudgetExceeded::Bytes),
         ] {
             let exceeded = Some(QueryFailure::Budget(cause));
-            let ordinary = |n| crate::with_ordinary_plans(|| join(&capped(cap, n)));
+            let ordinary = |n| ordinary(&capped(cap, n));
             // The other plan first, then the ordinary one, or just that.
             assert_eq!(join(&capped(cap, n)), (expected.0.clone(), vec![true]));
             assert_eq!(
@@ -511,4 +526,242 @@ fn fast_joins_charge_their_output() {
         }
         assert_eq!(expected.0.unwrap().len(), rows);
     }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn parallel_filter_retries_a_worker_value_join() {
+    use super::PAR_THRESHOLD;
+
+    // Only one FILTER row evaluates the subquery. Its product fits, but
+    // the value join needs more space for keys. The outer scan has no join.
+    let g = numbers(1, PAR_THRESHOLD);
+    // One computed term in the worker's local vocabulary. Charging it
+    // twice would exhaust even the ordinary attempt when the worker joins.
+    let text = "x".repeat(PAR_THRESHOLD * 4);
+    let term = size_of::<oxrdf::Term>() + text.len() + oxrdf::vocab::xsd::STRING.as_str().len();
+    let q = prepare(&format!(
+        "SELECT ?i WHERE {{ :r :q ?i
+          FILTER(IF(?i = 0, EXISTS {{ BIND('{text}' AS ?k)
+            {{ SELECT ?x ?y WHERE {EQUAL} }} }}, false)) }}"
+    ));
+    let budget = capped(Cap::Bytes, PAR_THRESHOLD * 2 * 4 + 2 * term);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            let expected = ordinary(&g, &q, &budget).unwrap();
+            assert_eq!(expected.len(), 1);
+            assert_eq!(run(&g, &q, &budget).unwrap(), expected);
+            assert_eq!(RESTARTS.take(), 1);
+        });
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn successful_workers_can_exceed_the_byte_cap_together() {
+    use super::{budget, WorkerState};
+
+    RESTARTS.set(0);
+    budget::with_query_budget(&capped(Cap::Bytes, 10), Default::default(), true, || {
+        let state = WorkerState::capture();
+        // Hold both guards before charging so each sees the same starting
+        // balance. Only finish sees the sum.
+        let first = state.enter();
+        let second = state.enter();
+        let charge = || {
+            budget::add_bytes(if budget::keep_ordinary_plan() { 5 } else { 6 });
+            budget::check(0).unwrap();
+        };
+        charge();
+        drop(second);
+        charge();
+        drop(first);
+        state.finish(Ok(()))
+    })
+    .unwrap();
+    assert_eq!(RESTARTS.take(), 1);
+}
+
+/// The left side is evaluated before a join whose keys exceed this cap.
+/// The ordinary product fits. A retry would run the callback twice.
+fn assert_single_evaluation(parser: spargebra::SparqlParser, left: &str, calls: &AtomicUsize) {
+    let g = numbers(1, 300);
+    let budget = capped(Cap::Bytes, 300 * 2 * 4 + 100);
+    for first in [left.to_owned(), format!("FILTER EXISTS {{ {left} }}")] {
+        let text = format!(
+            "PREFIX : <urn:> SELECT ?x WHERE {{ {{ {first} }} {{ SELECT ?x ?y WHERE {EQUAL} }} }}"
+        );
+        let q = PreparedQuery::from(parser.clone().parse_query(&text).unwrap());
+        let expected = ordinary(&g, &q, &budget).unwrap();
+        assert_eq!(expected.len(), 1);
+        let count = calls.swap(0, Ordering::Relaxed);
+        assert_eq!(count, 1);
+        assert_eq!(run(&g, &q, &budget).unwrap(), expected);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), count, "{first}");
+        assert_eq!(RESTARTS.take(), 0, "{first}");
+    }
+}
+
+#[test]
+fn registered_functions_are_not_repeated() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut registry = crate::FunctionRegistry::new();
+    registry.register("urn:once", move |args| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(args[0].clone())
+    });
+    crate::with_functions(&registry, || {
+        assert_single_evaluation(
+            spargebra::SparqlParser::new(),
+            "BIND(:once(1) AS ?v)",
+            &calls,
+        );
+    });
+}
+
+#[cfg(feature = "service-local")]
+#[test]
+fn local_services_are_not_repeated() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut registry = crate::LocalServiceRegistry::new();
+    registry.register("urn:once", move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(crate::LocalServiceRows::new(vec![], vec![vec![]]))
+    });
+    crate::with_local_services(&registry, || {
+        assert_single_evaluation(
+            spargebra::SparqlParser::new(),
+            "SERVICE :once { ?s :a ?o }",
+            &calls,
+        );
+    });
+}
+
+#[cfg(feature = "window-functions")]
+#[test]
+fn registered_aggregates_are_not_repeated() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut registry = crate::CustomAggregateRegistry::new();
+    registry.register("urn:once", move |args| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(args[0].clone())
+    });
+    let parser = spargebra::SparqlParser::new()
+        .with_custom_aggregate_function(oxrdf::NamedNode::new("urn:once").unwrap());
+    let left = "SELECT (:once(?a) AS ?v) WHERE { VALUES ?a { 1 } }";
+    let q = parser
+        .clone()
+        .parse_query(&format!("PREFIX : <urn:> {left}"))
+        .unwrap();
+    assert!(super::budget::repeatable(&capped(Cap::Bytes, 100), &q));
+    crate::with_aggregates(&registry, || {
+        assert_single_evaluation(parser, left, &calls);
+    });
+}
+
+#[test]
+fn repeatability_follows_registry_dispatch_only_under_a_cap() {
+    let mut registry = crate::FunctionRegistry::new();
+    for iri in [
+        "urn:once",
+        super::MULTIPLICITY_FN_IRI,
+        oxrdf::vocab::xsd::INTEGER.as_str(),
+    ] {
+        registry.register(iri, |_| unreachable!());
+    }
+    crate::with_functions(&registry, || {
+        for (expr, repeatable) in [
+            ("STR(?s)", true),
+            (":unknown(?s)", true),
+            ("<http://www.w3.org/2001/XMLSchema#integer>(?s)", true),
+            ("<http://www.w3.org/2001/XMLSchema#integer>(?s, 1)", false),
+            ("<urn:sparq:fn:multiplicity>()", true),
+            (
+                "EXISTS { GRAPH :g { SELECT (:once(?s) AS ?v) WHERE {} } }",
+                false,
+            ),
+            ("EXISTS { GRAPH :g { SERVICE SILENT :remote {} } }", false),
+        ] {
+            let q = prepare(&format!("ASK {{ FILTER({expr}) }}"));
+            for cap in [Cap::Rows, Cap::Bytes] {
+                assert_eq!(
+                    super::budget::repeatable(&capped(cap, 10), q.query()),
+                    repeatable,
+                    "{expr}"
+                );
+            }
+            assert!(super::budget::repeatable(
+                &QueryBudget::unlimited(),
+                q.query()
+            ));
+        }
+    });
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn string_scan_holds_the_requested_prefix_before_projection() {
+    let mut ttl = String::new();
+    for i in 0..super::PAR_THRESHOLD {
+        writeln!(ttl, ":s{i} :tag 't{}' .", i % 73).unwrap();
+    }
+    let g = load(ttl);
+    if !g.store().has_perm(sparq_core::store::Perm::Pso) {
+        return;
+    }
+    for order in ["ASC", "DESC"] {
+        let text =
+            format!("SELECT ?s WHERE {{ ?s :tag ?v }} ORDER BY {order}(?v) OFFSET 4 LIMIT 3");
+        assert_eq!(assert_needs_rows(&g, &text, 7), 7 * 2 * 4);
+        let q = prepare(&text);
+        let query = |n| crate::query_prepared_with_budget(&g, &q, &capped(Cap::Rows, n)).unwrap();
+        let expected = crate::with_ordinary_plans(|| query(g.len()));
+        assert_eq!(query(7).rows, expected.rows);
+    }
+}
+
+#[cfg(not(feature = "vectorized"))]
+#[test]
+fn group_scan_holds_groups_and_their_lookup() {
+    let mut ttl = String::new();
+    for i in 0..300 {
+        writeln!(ttl, ":s{i} :p {} .", i % 10).unwrap();
+    }
+    let g = load(ttl);
+    // One dense slot, first row number and counter per group.
+    let text = "SELECT ?v (COUNT(?s) AS ?n) WHERE { ?s :p ?v } GROUP BY ?v";
+    assert_eq!(assert_needs_rows(&g, text, 10), 10 * 3 * 4);
+    // A pair of keys needs a hash table entry instead of one dense slot.
+    let text = "SELECT ?v (COUNT(?s) AS ?n) WHERE { ?s ?p ?v } GROUP BY ?v ?p";
+    assert_eq!(assert_needs_rows(&g, text, 10), 10 * 5 * 4);
+    // Both keep group numbers. DISTINCT also lays out the members.
+    for (fold, bytes) in [("SUM(?v)", 300 * 4 + 12), ("SUM(DISTINCT ?v)", 300 * 8 + 8)] {
+        let q = prepare(&format!("SELECT ({fold} AS ?n) WHERE {{ ?s :p ?v }}"));
+        assert_eq!(need(&g, &q, Cap::Bytes), bytes);
+    }
+}
+
+#[cfg(not(feature = "vectorized"))]
+#[test]
+fn group_scan_polls_before_finishing_and_accounts_for_empty_input() {
+    use super::bind_join_run_grouping::cancel_at;
+    let g = numbers(4096, 1);
+    let q = prepare("SELECT ?x (COUNT(*) AS ?n) WHERE { :l :p ?x } GROUP BY ?x");
+    cancel_at(2048..2049, 0, |budget| {
+        let mut limit = budget.clone();
+        limit.max_rows = Some(4096);
+        assert_eq!(
+            run(&g, &q, &limit),
+            Err(QueryFailure::Budget(crate::BudgetExceeded::Cancelled))
+        );
+    });
+
+    // No :q triples for :l. There is still one group and a sum state.
+    let q = prepare("SELECT (SUM(?x) AS ?n) WHERE { :l :q ?x }");
+    assert_eq!(need(&g, &q, Cap::Bytes), 4 + 8);
 }

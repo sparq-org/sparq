@@ -2594,7 +2594,7 @@ pub(super) mod indexed_probe_tests {
         pub(super) static INDEXED_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static BUILD_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         #[cfg(not(target_arch = "wasm32"))]
-        pub(super) static BATCHED_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(in crate::exec) static BATCHED_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         #[cfg(not(target_arch = "wasm32"))]
         pub(super) static TRIED_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
