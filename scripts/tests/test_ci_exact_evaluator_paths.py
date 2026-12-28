@@ -228,7 +228,9 @@ esac
         step = next(s for s in job.split("\n      - ")
                     if s.startswith("name: Check the canonical predicate scan with the compact index\n"))
         self.assertNotIn("continue-on-error:", step)
-        self.assertNotIn("        if:", step)
+        # The only condition is the crate scope that every ci-fast job asks.
+        self.assertEqual(re.findall(r"^        if: (.*)$", step, re.M),
+                         ["steps.scope.outputs.any == 'true'"])
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         canonical = [
             "max_spelling_controls_having_across_subjects",
@@ -303,7 +305,9 @@ exit "$STATUS"
         job = jobs["test-zkrdf"]
         self.assertNotIn("    needs:", job)
         self.assertNotIn("continue-on-error:", job)
-        self.assertNotRegex(job, r"(?m)^ +if:")
+        # The only condition is the affected-crate scope, which test_ci_fast_scope.py checks.
+        self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)),
+                         {"        if: steps.scope.outputs.any == 'true'"})
         self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", job)
         self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", job)
         self.assertIn('--ignored --exact "$test_name"', job)
