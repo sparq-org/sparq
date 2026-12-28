@@ -598,15 +598,19 @@ This table shows what protects each part of Alice's delta:
 ]
 
 #req("ED-5", "proposal")[
-  A client #must skip an envelope that `CRDT-WIRE-4` requires to be rejected, that breaks `ED-2` or `ED-3`,
-  or that exceeds a limit of @sec-annex-a. If it has no room for a valid envelope, `CORE-4` applies: it
-  #must stop the replay there and report it, and #mustnot skip the envelope.
+  A client #must skip an envelope that `CRDT-WIRE-4` or `CRDT-UPD-RETRY-1` requires to be rejected, that
+  breaks `ED-2` or `ED-3`, or that exceeds a limit of @sec-annex-a. If it has no room for a valid
+  envelope, `CORE-4` applies: it #must stop the replay there and report it, and #mustnot skip the
+  envelope.
 
-  The client #must skip an operation object that fails a check of @sec-objects. It #must do so as soon as
-  the blocks that it holds and that match their digests show this, without waiting for the other blocks. The
-  right read secret for these checks is the one whose digest is in the transition record of the commit's
-  epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that opens under
-  another secret is invalid, for that commit identifier only (`BR-6`).
+  The client #must skip an operation object that fails a check of @sec-objects. It #must make the checks
+  of a block, and of the links in it, as soon as it holds the block, and #must skip the object at the
+  first failure, without waiting for other blocks. Only the exact number of blocks and the sums in field 4
+  of the nodes are checked when it holds all blocks. Two limits are checked at once: the links seen so far
+  #mustnot name more blocks than the root declares, and no node may declare more octets than the limit for
+  the object. The right read secret for these checks is the one whose digest is in the transition record
+  of the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
+  opens under another secret is invalid, for that commit identifier only (`BR-6`).
 
   If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
   commit's place in the replay order. It does not affect which commits count, and the client #must report
@@ -903,15 +907,16 @@ length of their encoding and then by its octets (section 4.2.3), which is the sa
 defined here. A decoder #must reject duplicate or unordered keys, longer-than-necessary integers,
 indefinite lengths, trailing octets and unknown non-negative keys. It #must ignore unknown negative
 keys, and digests and signatures do not cover them. The same rules hold inside ignored values, except that
-negative integers are allowed there and text strings #mustnot be checked for valid UTF-8.
+any integer key and negative integers are allowed there, and text strings #mustnot be checked for valid
+UTF-8.
 
 == Fixed limits
 
 A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
 parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
 ignored ones, more than 4096 elements in one array, including ignored ones, or an item more than 16 levels
-inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes. An ignored
-string has at most 262144 octets in a node and 4194320 in a block.
+inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes, and an ignored
+string in a node has at most 262144 octets.
 
 An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
@@ -1000,8 +1005,11 @@ does not carry scopes, epoch or kind. It compares the key commitment before it d
 
 The padded plaintext is the plaintext length as four big-endian octets, the plaintext, and filler up to the
 padding class: 256, 1024, 4096, 16384, 65536, 262144, 1048576 or 4194304 octets. A child digest is the
-SHA-256 digest of the child's canonical block. The root digest is that digest for the root block. Octets that
-do not decode as a `block` match no digest, so that block has not been received (`BR-6`).
+SHA-256 digest of the child's canonical block. The root digest is that digest for the root block.
+
+Octets count as a `block` only if they satisfy the CDDL above, the rules of encoding and the fixed limits on
+maps, arrays and levels, name the suite of this annex, and contain no string longer than 4194320 octets. Any
+other octets match no digest, so that block has not been received (`BR-6`).
 
 An object is a tree of blocks. The root is an inner block, and the leaves, taken in the order in which
 the nodes list them, hold consecutive parts of the plaintext. A receiver #must check that

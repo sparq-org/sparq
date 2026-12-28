@@ -54,7 +54,8 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /compete exactly if their parents have the same epoch root/);
   assert.match(e2ee, /The publisher set of an epoch #mustnot change/);
   assert.match(e2ee, /The client #must skip an operation object that fails a check of @sec-objects/);
-  assert.match(e2ee, /an envelope that `CRDT-WIRE-4` requires to be rejected/);
+  assert.match(e2ee, /an envelope that `CRDT-WIRE-4` or `CRDT-UPD-RETRY-1` requires to be rejected/);
+  assert.match(e2ee, /Only the exact number of blocks and the sums in field 4 of the nodes are checked when it holds all blocks/);
   assert.match(e2ee, /#must stop the replay there and report it, and #mustnot skip the envelope/);
   assert.match(e2ee, /opens under none of the read secrets that the client holds is unread, not rejected/);
   assert.match(e2ee, /A commit with any other content token is invalid/);
@@ -76,6 +77,8 @@ test("the encryption spec fixes which objects and signatures are accepted", () =
   assert.match(e2ee, /its decrypted length equals its field 9 and is one of the classes/);
   assert.match(e2ee, /operation object has a level of at most 64/);
   assert.match(e2ee, /A receiver #must accept every other object/);
+  assert.match(e2ee, /Any other octets match no digest/);
+  assert.match(e2ee, /any integer key and negative integers are allowed there/);
   assert.match(e2ee, /These are rules for the sender only/);
   assert.match(e2ee, /The equation multiplied by the cofactor #mustnot be used/);
 });
