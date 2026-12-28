@@ -302,6 +302,50 @@ ex:a ex:k ex:z .`,
     await expect(described).toHaveAttribute("data-asserted", "false");
   });
 
+  test("a stated triple is never called described only, however it is reached", async ({ page }) => {
+    await importDocument(
+      page,
+      `PREFIX ex: <${EX}>
+PREFIX rdf: <${RDF}>
+ex:h ex:to ex:doc, ex:r .
+ex:a ex:b ex:c {| ex:source ex:doc |} .
+ex:r rdf:reifies <<( ex:d ex:e ex:f )>> . ex:d ex:e ex:f .
+<< ex:u ex:v ex:w >> ex:source ex:doc .
+ex:g { ex:k ex:l ex:m } _:z rdf:reifies <<( ex:k ex:l ex:m )>> ; ex:source ex:doc .`,
+      "trig",
+    );
+    await copyOfBuiltIn(page, `CONSTRUCT { ?s ${ex("to")} ?o } WHERE { ?s ${ex("to")} ?o }`);
+    await page.locator("[data-lens-start]").click();
+    const edge = (...names: string[]) => names.map(ex).join(" ");
+    const start = [edge("h", "to", "doc"), edge("h", "to", "r")];
+    await expectGraph(page, ["h", "doc", "r"].map(ex), start);
+    await lensNode(page, ex("r")).click();
+    await lensNode(page, ex("doc")).click();
+    // All that is drawn is stated, in the default graph or a named one, but for u v w.
+    const stated = [edge("d", "e", "f"), edge("a", "b", "c"), edge("k", "l", "m")];
+    for (const link of [...start, ...stated]) {
+      await expect(page.locator(`[data-graph-edge='${link}']`)).toHaveAttribute("data-asserted", "true");
+    }
+    await expect(page.locator('[data-lens-view] [data-asserted="false"]')).toHaveCount(1);
+    await expect(page.locator(`[data-graph-edge='${edge("u", "v", "w")}']`)).toHaveAttribute(
+      "data-asserted",
+      "false",
+    );
+
+    // The start query too: the source of a link in it also describes another link.
+    await importDocument(
+      page,
+      `PREFIX ex: <${EX}>
+PREFIX rdf: <${RDF}>
+${Array.from({ length: 60 }, (_, i) => `ex:s ex:to ex:n${i} ~ ex:r${i} . ex:r${i} rdf:reifies <<( ex:t ex:too ex:n${i} )>> . ex:t ex:too ex:n${i} .`).join("\n")}`,
+    );
+    await page.locator("[data-lens-select]").selectOption({ label: "Links around a node" });
+    await page.locator("[data-lens-start]").click();
+    await expect(page.locator("[data-graph-edge]")).not.toHaveCount(0);
+    await expect(page.locator("[data-lens-news]")).toContainText("starts with a sample");
+    await expect(page.locator('[data-lens-view] [data-asserted="false"]')).toHaveCount(0);
+  });
+
   test("opening a node shows what the blank nodes that point at it hold", async ({ page }) => {
     await importDocument(
       page,
@@ -462,8 +506,11 @@ _:b ex:likes ex:x ; ex:name "Anon" ; ex:lives ex:paris .`,
       "cannot run with ?node set",
     );
 
-    // A subquery that is the whole WHERE group works when it returns ?node.
-    await editor.locator("#lens-query-nodes").fill("");
+    // A subquery that is the whole WHERE group works when it returns ?node. So does an IRI that
+    // is written with an escape.
+    await editor
+      .locator("#lens-query-nodes")
+      .fill(`PREFIX f: <${FOAF.replace("foaf", "\\u0066oaf")}> SELECT ?node ?label { ?node f:name ?label }`);
     await editor
       .locator("#lens-query-start")
       .fill(`CONSTRUCT { ?s ${KNOWS} ?o } WHERE { ?s ${KNOWS} ?o FILTER(?o = ${ex("dan")}) }`);
@@ -475,6 +522,7 @@ _:b ex:likes ex:x ; ex:name "Anon" ; ex:lives ex:paris .`,
     await page.locator("[data-lens-start]").click();
     const knows = (s: string, o: string) => `${ex(s)} ${KNOWS} ${ex(o)}`;
     await expectGraph(page, ["carol", "dan"].map(ex), [knows("carol", "dan")]);
+    await expect(lensNode(page, ex("carol"))).toContainText("Carol");
     await lensNode(page, ex("carol")).click();
     await expectGraph(page, ["carol", "dan", "alice"].map(ex), [
       knows("carol", "dan"),

@@ -59,20 +59,6 @@ function drawNext(start: LensAnswer, expansions: Expansions, before?: GraphModel
   );
 }
 
-/** The picture after opening the same nodes again in the same order. */
-function redraw(start: LensAnswer, expansions: Expansions): GraphModel {
-  // Only a reifier can be drawn in two ways, so without any the last step gives the same.
-  const describes = [start, ...expansions.map((e) => e.answer)].some((a) =>
-    a.statements.some((st) => st.p.kind === "iri" && st.p.value === RDF_REIFIES),
-  );
-  if (!describes) return drawNext(start, expansions);
-  let model = drawNext(start, []);
-  for (let i = 1; i <= expansions.length; i += 1) {
-    model = drawNext(start, expansions.slice(0, i), model);
-  }
-  return model;
-}
-
 function withPositions(
   start: LensAnswer,
   expansions: Expansions,
@@ -106,18 +92,30 @@ export function expandNode(graph: LensGraph, node: string, answer: LensAnswer): 
 export function collapseNode(graph: LensGraph, node: string): LensGraph {
   if (!isExpanded(graph, node)) return graph;
   let waiting = graph.expansions.filter((e) => e.node !== node);
+  // Only a reifier can be drawn in two ways, so without any one drawing of all the rest will do.
+  const describes = [graph.start, ...graph.expansions.map((e) => e.answer)].some((a) =>
+    a.statements.some((st) => st.p.kind === "iri" && st.p.value === RDF_REIFIES),
+  );
   let kept: Expansions = [];
-  let model = redraw(graph.start, kept);
+  // The pictures after opening the first 0, 1, 2… nodes of `kept`, in the order of before.
+  const models = [drawNext(graph.start, kept)];
   for (;;) {
-    const reachable = new Set(model.nodes.map((n) => n.key));
+    const reachable = new Set(models[models.length - 1].nodes.map((n) => n.key));
     const next = waiting.filter((e) => reachable.has(e.node));
     if (next.length === 0) break;
     // Keep the order in which the nodes were opened.
-    kept = graph.expansions.filter((e) => kept.includes(e) || next.includes(e));
+    const longer = graph.expansions.filter((e) => kept.includes(e) || next.includes(e));
+    const changed = longer.findIndex((e, i) => e !== kept[i]);
+    kept = longer;
     waiting = waiting.filter((e) => !next.includes(e));
-    model = redraw(graph.start, kept);
+    if (describes) {
+      models.length = changed + 1;
+      for (let i = changed; i < kept.length; i += 1) {
+        models.push(drawNext(graph.start, kept.slice(0, i + 1), models[i]));
+      }
+    } else models.push(drawNext(graph.start, kept));
   }
-  return withPositions(graph.start, kept, model, graph.positions);
+  return withPositions(graph.start, kept, models[models.length - 1], graph.positions);
 }
 
 function plural(n: number, one: string): string {

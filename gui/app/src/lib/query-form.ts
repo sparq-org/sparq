@@ -5,17 +5,26 @@
 /** The SPARQL forms the WASM Store dispatches on (it has a separate verb per form). */
 export type QueryForm = "select" | "ask" | "construct" | "describe" | "update";
 
+/** An IRI in angle brackets, which can hold `\u00E9` and `\U0001F600` escapes. */
+const IRI_REF = /^<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>/;
+
+/** The end of a text in which the IRI of a BASE or PREFIX comes next. */
+const DECLARATION = /\b(?:BASE|PREFIX\s+[^\s:]*:)\s*$/i;
+
 /**
  * Blank out SPARQL string literals (single/double/long), `#` comments, and IRI refs in a query,
  * so keyword detection cannot be fooled by `"SERVICE"` inside a literal, a comment, or an IRI
  * like `<http://example.org/service>`. A `<` is treated as an IRI opener only when a
- * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched). Each is
- * replaced by as many spaces, so an offset in the result is an offset in the query. An escaped
+ * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched). In the
+ * prologue there are no comparisons, so anything up to `>` is the IRI, also a malformed one: the
+ * engine can then report that, and not a keyword inside it. Each is replaced by as many spaces,
+ * so an offset in the result is an offset in the query. An escaped
  * character of a prefixed name (`ex:it\'s`) becomes `__`: part of the name, and nothing else.
  */
 export function blankLiteralsCommentsAndIris(sparql: string): string {
   let out = "";
   let i = 0;
+  let prologue = true;
   const n = sparql.length;
   while (i < n) {
     const c = sparql[i];
@@ -51,7 +60,8 @@ export function blankLiteralsCommentsAndIris(sparql: string): string {
     if (c === "<") {
       // IRI ref: skip only a whitespace-free <...> body (IRIs cannot contain whitespace),
       // leaving comparison operators like `?x < 5` alone.
-      const m = /^<[^<>"{}|^`\\\s]*>/.exec(sparql.slice(i));
+      prologue &&= DECLARATION.test(out);
+      const m = (prologue ? /^<[^>]*>/ : IRI_REF).exec(sparql.slice(i));
       if (m) {
         i += m[0].length;
         out += " ".repeat(m[0].length);

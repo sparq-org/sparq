@@ -81,6 +81,8 @@ test("each query must have its form and use its variable", () => {
     ["panel", "SELECT ?o { { SELECT (COUNT(?node) AS ?n) { ?node ?p ?o } } }", /subquery/],
     ["panel", "SELECT ?o { ?node ?p ?o { SELECT ?node { { SELECT ?p { ?node ?p ?o } } } } }", /subquery/],
     ["panel", "SELECT ?o { SELECT ?o { ?node ?p ?o } }", /subquery/],
+    // Or it meant another node, and then it needs another name.
+    ["panel", "SELECT ?o ?n { ?node ?p ?o { SELECT ?o (COUNT(?node) AS ?n) { ?node ?q ?o } GROUP BY ?o } }", /or use another variable name/],
     ["panel", "SELECT ?o { { SELECT ?node ?o { ?node ?p ?o } } }", null],
     ["panel", "SELECT ?o { { SELECT DISTINCT * { ?node ?p ?o } } }", null],
     ["panel", "SELECT ?o { ?node ?p ?o { SELECT ?p { ?p ?q ?o } } }", null],
@@ -89,6 +91,8 @@ test("each query must have its form and use its variable", () => {
     ["expand", "PREFIX e: <http://ex/> CONSTRUCT { ?node e:x\\#y ?o } WHERE { ?node e:x\\#y ?o }", null],
     ["expand", "PREFIX select: <http://ex/> CONSTRUCT { ?node ?p ?o } WHERE { ?node ?p ?o }", null],
     ["panel", "# note\rSELECT ?o { ?node ?p ?o }", null],
+    ["panel", "PREFIX e: <http://\\u0065x/> SELECT ?o { ?node e:p ?o }", null],
+    ["expand", "PREFIX e: <http://ex/\\u00e9/add/> CONSTRUCT { ?node e:p ?o } WHERE { ?node e:p ?o }", null],
     ["panel", `SELECT ?p { ?node ?p "${"x".repeat(20_000)}" }`, /longer/],
   ];
   for (const [slot, query, expected] of cases) {
@@ -129,6 +133,10 @@ test("terms go around a subquery that is the whole WHERE group, and past look-al
   assert.equal(
     bindTerms("PREFIX e: <http://ex/> SELECT * { ?node e:it\\'s ?o } # '", "node", [a]),
     "PREFIX e: <http://ex/> SELECT * { VALUES ?node { <http://ex/a> }  ?node e:it\\'s ?o } # '",
+  );
+  assert.equal(
+    bindTerms("PREFIX e: <http://ex/\\u00e9/select/> SELECT * { ?node e:p ?o }", "node", [a]),
+    "PREFIX e: <http://ex/\\u00e9/select/> SELECT * { VALUES ?node { <http://ex/a> }  ?node e:p ?o }",
   );
 });
 

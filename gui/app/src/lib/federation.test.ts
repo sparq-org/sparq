@@ -35,6 +35,12 @@ test("queryUsesService – detects a plain SERVICE clause (any case)", () => {
   assert.equal(queryUsesService("SELECT * WHERE { SERVICE SILENT ?ep { ?s ?p ?o } }"), true);
 });
 
+test("queryUsesService – an IRI with an escape hides its words, and nothing else", () => {
+  const local = "PREFIX e: <http://ex/\\u00e9/service/> SELECT * { ?s <http://ex/\\U0001F600/service> ?o";
+  assert.equal(queryUsesService(`${local} }`), false);
+  assert.equal(queryUsesService(`${local} SERVICE <http://ex/\\u00e9> { ?s ?p ?o } }`), true);
+});
+
 test("queryUsesService – a plain local query does not route", () => {
   assert.equal(queryUsesService("SELECT * WHERE { ?s ?p ?o }"), false);
 });

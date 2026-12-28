@@ -85,6 +85,18 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 `;
 
 /** How the built-in lens starts: a sample that is easy to take in, not the whole store. */
+/**
+ * Ends a WHERE group with `?as ?ap ?ao`: the triple `?d` that the row describes, when the data
+ * states it. Otherwise it would be drawn as described only. Without a `?d` the parts are "",
+ * which matches nothing, because unbound ones would match everything.
+ */
+const IF_STATED = `BIND(COALESCE(SUBJECT(?d), "") AS ?d1)
+  BIND(COALESCE(PREDICATE(?d), "") AS ?ap)
+  BIND(COALESCE(OBJECT(?d), "") AS ?ao)
+  OPTIONAL {
+    { ?d1 ?ap ?ao BIND(?d1 AS ?as) } UNION { GRAPH ?ag { ?d1 ?ap ?ao } BIND(?d1 AS ?as) }
+  }`;
+
 const START_LINKS = 40;
 const START_PLAIN = 10;
 const START_DESCRIBED = 20;
@@ -101,7 +113,7 @@ export const DEFAULT_LENS_NOTE =
 export const DEFAULT_LENS: GraphLens = {
   id: "default",
   name: "Links around a node",
-  start: `${PREFIXES}CONSTRUCT { ?s ?p ?o . ?r ?rp ?ro }
+  start: `${PREFIXES}CONSTRUCT { ?s ?p ?o . ?r ?rp ?ro . ?as ?ap ?ao }
 WHERE {
   {
     { SELECT ?s ?p ?o WHERE {
@@ -132,8 +144,11 @@ WHERE {
   OPTIONAL {
     { ?r rdf:reifies ?t ; ?rp ?ro } UNION { GRAPH ?rg { ?r rdf:reifies ?t ; ?rp ?ro } }
   }
+  # The same source can describe other triples, and they may be stated.
+  BIND(IF(?rp = rdf:reifies && !sameTerm(?ro, ?t), ?ro, ?none) AS ?d)
+  ${IF_STATED}
 }`,
-  expand: `${PREFIXES}CONSTRUCT { ?node ?p ?o . ?s ?q ?node . ?r ?rp ?ro . ?blank ?bp ?bo }
+  expand: `${PREFIXES}CONSTRUCT { ?node ?p ?o . ?s ?q ?node . ?r ?rp ?ro . ?blank ?bp ?bo . ?as ?ap ?ao }
 WHERE {
   { ?node ?p ?o } UNION { GRAPH ?g { ?node ?p ?o } }
   UNION
@@ -156,6 +171,13 @@ WHERE {
   OPTIONAL {
     { ?blank ?bp ?bo } UNION { GRAPH ?bg { ?blank ?bp ?bo } }
   }
+  # The blank node, and the source or the node, can describe triples that are stated.
+  VALUES ?of { 1 2 }
+  BIND(IF(?of = 1, IF(?bp = rdf:reifies, ?bo, ?none), COALESCE(
+    IF(?rp = rdf:reifies && !sameTerm(?ro, ?t), ?ro, ?none),
+    IF(?p = rdf:reifies, ?o, ?none)
+  )) AS ?d)
+  ${IF_STATED}
   # Plain values are in the side panel, unless they are annotated.
   FILTER(COALESCE(!isLiteral(?o) || BOUND(?r), ?q != rdf:reifies, true))
 }`,
@@ -299,7 +321,7 @@ export function lensQueryProblem(slot: LensSlot, query: string): string | null {
     }
   }
   if (hidesVariable(text.slice(start - 1), variable)) {
-    return `A subquery uses ?${variable} without returning it, so it would answer for everything and not only for the ${variable === "node" ? "selected node" : "property"}. Add ?${variable} to its SELECT clause.`;
+    return `A subquery uses ?${variable} without returning it, so it would answer for everything and not only for the ${variable === "node" ? "selected node" : "property"}. Add ?${variable} to its SELECT clause, or use another variable name in it.`;
   }
   return null;
 }

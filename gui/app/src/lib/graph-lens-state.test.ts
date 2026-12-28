@@ -125,3 +125,24 @@ test("the message about an opened node says what happened", () => {
     "Opened a, but the drawing is full: 1 more node and 1 more link are not drawn.",
   );
 });
+
+test("closing a node draws the open nodes that stay once, and not again for each of them", () => {
+  const start = readAnswer(`${link("a", "b")}\n${link("a", "n0")}\n${claim("r", "a", "b")}`);
+  let g = openGraph(start);
+  const open = 40;
+  for (let i = 0; i < open; i += 1) g = expandNode(g, key(g, `n${i}`), answer([`n${i}`, `n${i + 1}`]));
+  g = expandNode(g, key(g, "b"), answer(["b", "z"]));
+  // Every drawing reads the start answer.
+  let reads = 0;
+  const counted = {
+    ...start,
+    get statements() {
+      reads += 1;
+      return start.statements;
+    },
+  };
+  const closed = collapseNode({ ...g, start: counted }, key(g, "b"));
+  assert.equal(closed.expansions.length, open);
+  assert.equal(closed.model.nodes.length, open + 3);
+  assert.ok(reads <= open + 2, `${reads} drawings`);
+});
