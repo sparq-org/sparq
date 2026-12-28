@@ -215,12 +215,9 @@ pub(super) fn try_emit(
         };
         branches.push(branch);
     }
-    let est = branches
-        .iter()
-        .map(|b| b.est)
-        .sum::<f64>()
-        .min(limit as f64) as usize;
-    if est < config.min_rows || !budget::fits(est, variables.len()) {
+    // The caps see the whole result, so that all pages of a query are answered in one order.
+    let est = branches.iter().map(|b| b.est).sum::<f64>() as usize;
+    if est.min(limit) < config.min_rows || !budget::fits(est, variables.len()) {
         return Ok(false);
     }
     testing::count(|s| s.streamed += 1);
@@ -234,6 +231,7 @@ pub(super) fn try_emit(
         flush,
         emit,
         text: json_layout(&vars, |_| None).0,
+        found: 0,
         written: 0,
         seen: distinct.then(Seen::default),
         skip: slice.0,
@@ -1062,6 +1060,8 @@ struct Sink<'a> {
     emit: &'a mut dyn FnMut(String) -> ControlFlow<()>,
     /// Text not yet handed over.
     text: String,
+    /// DISTINCT: solutions of all branches so far, including repeated and skipped ones.
+    found: usize,
     written: usize,
     seen: Option<Seen>,
     skip: usize,
@@ -1111,6 +1111,10 @@ impl Sink<'_> {
                     return self.push(n, &text);
                 }
                 if let Some(seen) = &mut self.seen {
+                    // The set also holds the solutions that OFFSET skips. The buffered
+                    // evaluator counts the repeated ones as well.
+                    self.found += n;
+                    budget::check_with_width(self.found, out.project.len())?;
                     part.retain(|row| seen.insert(row, &out.project));
                 }
                 let skip = self.skip.min(part.len());
@@ -1150,8 +1154,7 @@ impl Sink<'_> {
         if (self.emit)(std::mem::take(&mut self.text)).is_break() {
             return Err(Stop::Gone);
         }
-        // The sink may have cancelled the query.
-        Ok(budget::check(self.written)?)
+        Ok(())
     }
 }
 

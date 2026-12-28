@@ -35,9 +35,13 @@
 //! (empirically) that a single wrong byte fails the equality the other tests rely on.
 
 use oxrdf::{NamedNode, Term};
+use sparq_core::dict::Id;
+use sparq_core::store::Perm;
 use sparq_core::Graph;
 use sparq_engine::stream_pipeline_testing as streaming;
-use sparq_engine::{query_json, query_json_chunks_with_budget, query_json_stream_with_budget, QueryBudget};
+use sparq_engine::{
+    query_json, query_json_chunks_with_budget, query_json_stream_with_budget, query_json_with_budget, QueryBudget,
+};
 use std::fmt::Write;
 use std::ops::ControlFlow;
 
@@ -485,7 +489,9 @@ fn streamed_shapes_match_the_buffered_result_in_many_blocks() {
         "SELECT REDUCED ?t ?y { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e . ?e :year ?y }",
         "SELECT DISTINCT ?t ?y { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e . ?e :year ?y }",
         "SELECT DISTINCT ?t ?y ?z { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e . ?e :year ?y }",
-        // Pushed into a probe, read by a residual filter, and errors that remove the solution.
+        // Pushed into a probe.
+        "SELECT ?d ?y { ?t :in :f7 . ?d :topic ?t . ?d :year ?y FILTER(?y < 2010) }",
+        // Residual filters, and errors that remove the solution.
         "SELECT ?d ?y { ?t :in :f7 . ?d :topic ?t . ?d :year ?y FILTER(?y >= 1960 && ?y < 2010) }",
         "SELECT ?d { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e . ?e :year ?y FILTER(?y + 1 > 1990 || ?d != ?e) }",
         "SELECT ?t ?n { ?t :in :f7 . ?d :topic ?t . ?d :title ?n FILTER((strends(str(?n), '41') || strends(str(?n), '21')) && lang(?n) = 'en') }",
@@ -640,6 +646,8 @@ fn a_heavy_key_is_split_into_blocks() {
     }
     let raw = Graph::load_str(&nt, "ntriples").expect("load");
     let compressed = Graph::load_str_compressed(&nt, "ntriples").expect("load");
+    // The second step needs an index by predicate and subject, which a compact store leaves out.
+    let by_subject = raw.store().scan_perm(&[None; 3], Perm::Pso).is_some();
     serial_and_parallel(|_| {
         let _blocks = Blocks::of(16, 16);
         for (store, g) in [("raw", &raw), ("compressed", &compressed)] {
@@ -648,7 +656,7 @@ fn a_heavy_key_is_split_into_blocks() {
             assert_eq!(one.range_joins, usize::from(store == "raw"), "[{store}]");
             let two = check(store, g, "SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }", None);
             assert_eq!((two.joins, two.rows), (1, 5000), "[{store}]");
-            assert_eq!(two.range_joins, one.range_joins + 1, "[{store}]");
+            assert_eq!(two.range_joins, one.range_joins + usize::from(by_subject), "[{store}]");
             assert!(one.blocks > 300 && two.blocks > 300, "[{store}] {} and {} blocks", one.blocks, two.blocks);
         }
         // A copy of the range would be over this cap, but the join itself is not.
@@ -785,6 +793,119 @@ fn limits_stop_a_stream_without_closing_the_document() {
             assert!(result.is_err() || !limit.is_empty());
         }
     });
+}
+
+/// Triples of `p` and `q` that a single scan returns, and of `topic` that a join returns although
+/// its estimate is about two. All solutions take the same number of bytes.
+fn scans_and_a_join(scan: usize, join: usize) -> Graph {
+    let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
+    for d in 10_000..10_000 + scan {
+        let _ = writeln!(nt, "<http://e/s{d}> <http://e/p> <http://e/o{d}> .");
+        let _ = writeln!(nt, "<http://e/s{d}> <http://e/q> <http://e/o{d}> .");
+    }
+    for d in 10_000..10_000 + join {
+        let _ = writeln!(nt, "<http://e/d{d}> <http://e/topic> <http://e/hub> .");
+        let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
+    }
+    Graph::load_str(&nt, "ntriples").expect("load")
+}
+
+/// Every solution that DISTINCT reads counts towards the caps, also in a branch without a join
+/// and if it is a repeated one or skipped by OFFSET. The buffered evaluator holds them all and refuses the same queries.
+#[test]
+fn dropped_solutions_count_towards_the_limits() {
+    let scans = "{ ?s :p ?o } UNION { ?s :q ?o }";
+    let queries = [
+        // The estimate is over the cap, so the refusal comes before any chunk.
+        (format!("SELECT DISTINCT ?s ?o {{ {scans} }} OFFSET 15000 LIMIT 500"), 0),
+        ("SELECT DISTINCT ?s ?o { ?s ?p ?o FILTER(strlen(str(?s)) > 5) } OFFSET 15000 LIMIT 500".into(), 0),
+        // The estimate is too low, and each branch alone is below the cap.
+        ("SELECT DISTINCT ?s ?o { { ?s :p ?o } UNION { ?o :in :f . ?s :topic ?o } } OFFSET 15000 LIMIT 500".into(), 1),
+        ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?s :p ?o FILTER(strlen(str(?s)) > 5) } }".into(), 1),
+    ];
+    let raw = scans_and_a_join(8000, 8000);
+    let compressed = scans_and_a_join(8000, 8000).into_compressed();
+    serial_and_parallel(|mode| {
+        let _blocks = Blocks::of(64, 256);
+        for (store, g) in [("raw", &raw), ("compressed", &compressed)] {
+            for (query, streamed) in &queries {
+                let query = format!("PREFIX : <http://e/> {query}");
+                for budget in [
+                    QueryBudget { max_rows: Some(12_000), ..QueryBudget::unlimited() },
+                    QueryBudget { max_bytes: Some(12_000 * 2 * size_of::<Id>()), ..QueryBudget::unlimited() },
+                ] {
+                    let mut text = String::new();
+                    streaming::reset_stats();
+                    let result = query_json_stream_with_budget(g, &query, &budget, |chunk| {
+                        text.push_str(&chunk);
+                        ControlFlow::Continue(())
+                    });
+                    let refusal = query_json_with_budget(g, &query, &budget).expect_err("over the cap when buffered");
+                    assert_eq!(result.expect_err("over the cap"), refusal, "[{mode} {store}] {query}");
+                    assert_eq!(streaming::stats().0, *streamed, "[{mode} {store}] {query}");
+                    assert!(!text.ends_with("]}}") && (*streamed == 1 || text.is_empty()), "[{mode} {store}] {query}");
+                }
+            }
+        }
+    });
+}
+
+/// A consumer that cancels with the last chunk of solutions gets no closed document, and one
+/// that cancels between two branches does not wait for the scan of the second.
+#[test]
+fn a_cancellation_is_seen_after_the_last_solution_and_in_a_scan() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let _blocks = Blocks::of(64, 512);
+    let run = |g: &Graph, body: &str, cancel: bool| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut chunks = Vec::new();
+        streaming::reset_stats();
+        let budget = QueryBudget::unlimited().with_cancel(flag.clone());
+        let query = format!("PREFIX : <http://e/> SELECT ?s ?o {body}");
+        let result = query_json_stream_with_budget(g, &query, &budget, |chunk| {
+            flag.store(cancel, Ordering::Relaxed);
+            chunks.push(chunk);
+            ControlFlow::Continue(())
+        });
+        (result, chunks)
+    };
+    // A scan that ends exactly where the first chunk is full.
+    let (_, chunks) = run(&scans_and_a_join(8000, 0), "{ ?s :p ?o }", false);
+    let first = chunks[0].matches("{\"s\":").count();
+    assert!(chunks.len() > 2);
+    let mut g = scans_and_a_join(first, 0);
+    let one = "{ { ?s :p ?o } UNION { ?s :nowhere ?o } }";
+    let (result, chunks) = run(&g, one, false);
+    assert!(result.is_ok() && streaming::stats().0 == 1);
+    assert_eq!(chunks[1], "]}}", "the last chunk only closes the document");
+    let cancelled = Err("query budget exceeded (cancelled)".to_string());
+    assert_eq!(run(&g, one, true), (cancelled.clone(), chunks[..1].to_vec()));
+
+    let more: Vec<_> =
+        (0..5000).map(|i| [iri(&format!("m{i}")), iri("more"), iri("o")]).collect();
+    g.apply_delta(&more, &[]).expect("update");
+    let two = "{ { ?s :p ?o } UNION { ?s :more ?o } }";
+    assert_eq!(run(&g, two, true), (cancelled, chunks[..1].to_vec()));
+    assert_eq!(streaming::stats().2, first, "rows of the second scan were read");
+}
+
+/// The evaluation-capacity options need the buffered evaluator, which applies them.
+#[test]
+fn capacity_options_are_not_streamed() {
+    let _blocks = Blocks::of(8, 32);
+    let g = Graph::load_str(&documents(600), "ntriples").expect("load");
+    let query = "PREFIX : <http://e/> SELECT ?d ?y { ?t :in :f7 . ?d :topic ?t . ?d :year ?y FILTER(?y < 2010) }";
+    let none = QueryBudget::unlimited;
+    for (budget, streamed) in [
+        (none(), 1),
+        (QueryBudget { strict_numeric_capacity: true, ..none() }, 0),
+        (QueryBudget { temporal_year_range: Some((1900, 2100)), ..none() }, 0),
+    ] {
+        streaming::reset_stats();
+        query_json_chunks_with_budget(&g, query, &budget).expect("query");
+        assert_eq!(streaming::stats().0, streamed);
+    }
 }
 
 /// The comparison itself notices a lost, repeated or changed solution.
