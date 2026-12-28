@@ -125,7 +125,7 @@ jobs:
     name: a11y full sweep (chromium, advisory)
     needs: config
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: site
@@ -202,6 +202,13 @@ jobs:
       - name: Build W-reason wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:reason-wasm
+      # The streaming and full-text specs skip without these two; no per-PR lane builds them.
+      - name: Build W-rsp wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:rsp-wasm
+      - name: Build W-text wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:text-wasm
       - name: Sync wasm bundle into site/public/wasm/
         if: needs.config.outputs.mode == 'full'
         run: npm run sync-wasm
