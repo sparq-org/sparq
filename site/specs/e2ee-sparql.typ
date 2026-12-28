@@ -365,7 +365,8 @@ fetch. A person removed from access control alone can still decrypt any copy the
 #req("CS-REVOKE-1", "proposal")[
   To remove a recipient or writer, the owner #must start a new epoch with a fresh read secret,
   wrap it to the remaining recipients only, seal a new manifest under it, and revoke access to the
-  container. The owner #must repeat these writes until all of them succeed. A client that finds a
+  container. The owner #must store the key document before the manifest, and #must repeat these writes until
+  all of them succeed. A client that finds a
   manifest and a key document of different epochs #must treat the collection as unavailable.
 ]
 
@@ -432,21 +433,26 @@ branch.
 ]
 
 #req("BR-6", "proposal")[
-  #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's
-  parents and all blocks of its operation object, unless `ED-5` skips that object. A rejected or
-  incomplete commit #mustnot change the dataset. A rejection #must apply to the rejected commit
-  identifier only, because the same signed commit can be sealed again under another identifier. The amount
-  of data that is fetched for one object or held back #must be bounded, since anyone who can publish can
-  send large objects and incomplete commits. The client #should show rejected commits to the user, since a
-  silent rejection looks like missing data.
+  #strong[Synchronisation.] A client #must hold a commit back until it holds all of the commit's parents
+  and all blocks of its operation object, unless `ED-5` skips that object. A commit whose root block
+  opens under none of the read secrets that the client holds is unread, not rejected: the client #must
+  try again when it gets another read secret. If the root block opens and the commit object then fails a
+  check of @sec-objects, the commit is invalid. A rejected or incomplete commit #mustnot change the
+  dataset. A rejection #must apply to the rejected commit identifier only, because the same signed
+  commit can be sealed again under another identifier. The amount of data that is fetched for one object
+  or held back #must be bounded, since anyone who can publish can send large objects and incomplete
+  commits. The client #should show rejected and unread commits to the user, since otherwise they look
+  like missing data.
 ]
 
 #req("BR-7", "proposal")[
   #strong[Joining.] A client without earlier state #may start at a commit that names a snapshot, if that
   commit counts. It #should prefer one authored by the administrator, because the snapshot decides its
-  whole initial state. If a transition commit learnt later does not count the commit, `ED-8` applies. An
-  administrator who admits a member #must supply either such a commit or the capabilities of all
-  earlier epochs.
+  whole initial state. If that commit is a transition commit, its parents and the checks that need them
+  are not required. If not, the snapshot replaces the parents, and the client #must have the transition
+  record of the epoch or, for epoch 0, what `BR-11` supplies. If a transition commit learnt later does
+  not count the commit, `ED-8` applies. An administrator who admits a member #must supply either such a
+  commit or capabilities for all earlier epochs, issued so that they pass `BR-12` now.
 ]
 
 #req("BR-8", "proposal")[
@@ -472,18 +478,20 @@ branch.
 #req("BR-11", "proposal")[
   #strong[Publishers.] The publisher set of an epoch #mustnot change. To admit a publisher, an
   administrator #must start a new epoch, whose transition record lists the publishers. The administrator
-  #must give every member the same publisher set for epoch 0, together with the administrator key, through
-  a channel that the relay does not control.
+  #must give every member the same publisher set, topics and read-secret digests for epoch 0, together with
+  the administrator key, through a channel that the relay does not control.
 ]
 
 #req("BR-12", "proposal")[
   #strong[Use of a capability.] The expected administrator key #must come from a source other than the
   capability, as `BR-11` requires. The client #must also check that the capability is for the expected
-  repository, that the time is within field 7, that the current epoch is not before field 4 or after field
-  17, and that the epoch and topic for each branch are those of the transition record, if the epoch has
-  one. The read secrets in a capability are for the epoch in field 4 only. The client #mustnot use them in
-  any other epoch, even if field 17 is absent or later. Fields 4 and 17 say when the grant may be used, not
-  which epochs its secrets open.
+  repository, and that the epoch and topic for each branch are those of the transition record, if the
+  epoch has one. When it accepts the capability, and again when it publishes, it #must check that the
+  time is within field 7 and that the current epoch is not before field 4 or after field 17. A read
+  secret that it has accepted keeps opening the commits of its own epoch after that. The read secrets in
+  a capability are for the epoch in field 4 only. The client #mustnot use them in any other epoch, even
+  if field 17 is absent or later. Fields 4 and 17 say when the grant may be used, not which epochs its
+  secrets open.
 ]
 
 == Relay <sec-relay>
@@ -575,7 +583,7 @@ This table shows what protects each part of Alice's delta:
   [kind of object], [associated data], [partly: announcements name the root blocks of commits, and epoch
     advances name transition commits],
   [epoch], [associated data], [yes, in announcements],
-  [object and block identifiers, block position and count, padding class, suite, nonce],
+  [object and block identifiers, block position and count, padding class, suite, nonce, key commitment],
     [associated data; nonce by use], [yes],
   [topic, commit identifier, publisher key and signature, cursor], [publisher signature, except
     the cursor], [yes],
@@ -590,17 +598,15 @@ This table shows what protects each part of Alice's delta:
 ]
 
 #req("ED-5", "proposal")[
-  A client #must skip an envelope that SPARQL-CRDT refuses, that breaks `ED-2` or `ED-3`, or that exceeds
-  a limit of @sec-annex-a. It #must skip an operation object, without waiting for the rest of its blocks,
-  as soon as
+  A client #must skip an envelope that `CRDT-WIRE-4` requires to be rejected, that breaks `ED-2` or `ED-3`,
+  or that exceeds a limit of @sec-annex-a. If it has no room for a valid envelope, `CORE-4` applies: it
+  #must stop the replay there and report it, and #mustnot skip the envelope.
 
-  - a block that matches its digest does not decrypt or decode;
-  - the root block declares more plaintext octets than the limit for an envelope; or
-  - the root block declares more blocks than the limit for an operation object.
-
-  "Does not decrypt" means under the right read secret: the one whose digest is in the transition record of
-  the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
-  opens under another secret is invalid, for that commit identifier only (`BR-6`).
+  The client #must skip an operation object that fails a check of @sec-objects. It #must do so as soon as
+  the blocks that it holds and that match their digests show this, without waiting for the other blocks. The
+  right read secret for these checks is the one whose digest is in the transition record of the commit's
+  epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that opens under
+  another secret is invalid, for that commit identifier only (`BR-6`).
 
   If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
   commit's place in the replay order. It does not affect which commits count, and the client #must report
@@ -612,10 +618,10 @@ Anyone who can read a commit can seal its signed record again under another secr
 commit identifier and does not replace the original. It is a copy under the wrong secret, not a commit with
 an unreadable operation object.
 
-A snapshot object that matches its root digest but does not decrypt or decode under the right read secret
-does not affect whether its commit counts, but no client can start from it. An object of which a block is
-missing or does not match its digest has not been received yet (`BR-6`). The exception is the transition
-record: if it cannot be read, its commit is invalid (@sec-annex-a).
+A snapshot object that matches its root digest but fails a check of @sec-objects does not affect whether its
+commit counts, but no client can start from it. An object of which a block is missing or does not match its
+digest has not been received yet (`BR-6`). A transition record is never skipped: if its object fails a check,
+its commit is invalid (@sec-annex-a).
 
 A new epoch begins with a transition commit. The administrator signs it. It carries the
 transition record, belongs to the new epoch and is sealed under the new read secret. Its parents belong
@@ -632,13 +638,16 @@ to the old epoch and mark the point at which that epoch is closed.
 
 #req("ED-7", "proposal")[
   Two valid transition commits compete exactly if their parents have the same epoch root, or if neither
-  has a parent with an epoch root. Of competing transition commits, the one with the smallest content digest counts;
-  the others and all their descendants do not. A client #must decide this for the oldest epoch first, and
-  then only among transition commits that still count. It #must report the competition.
+  has a parent with an epoch root. Of competing transition commits, the one with the smallest content
+  digest counts; the others and all their descendants do not. A client #must decide this for the oldest
+  epoch first, and then only among transition commits that still count. It #must report the competition.
+  The administrator #must then give every remaining member a capability for the epoch of the counted
+  transition and for each later epoch.
 ]
 
-After a competition the administrator should start another epoch, because members may hold the read
-secret of only one of the two.
+A member who holds only the read secret of the other transition cannot open the counted one or anything after
+it. The administrator should also start another epoch, because the other transition may have been meant to
+remove someone.
 
 #req("ED-8", "proposal")[
   When commits that a client has counted no longer count, the client #must compute the dataset again from
@@ -893,14 +902,16 @@ unsigned integers, byte strings, text strings, arrays and maps with integer keys
 length of their encoding and then by its octets (section 4.2.3), which is the same order for all keys
 defined here. A decoder #must reject duplicate or unordered keys, longer-than-necessary integers,
 indefinite lengths, trailing octets and unknown non-negative keys. It #must ignore unknown negative
-keys, and digests and signatures do not cover them.
+keys, and digests and signatures do not cover them. The same rules hold inside ignored values, except that
+negative integers are allowed there and text strings #mustnot be checked for valid UTF-8.
 
 == Fixed limits
 
 A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
 parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
-ignored ones, more than 4096 elements in one array, including ignored ones, or nests ignored values
-more than 16 deep.
+ignored ones, more than 4096 elements in one array, including ignored ones, or an item more than 16 levels
+inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes, and an ignored
+string in a node has at most 262144 octets.
 
 An envelope is skipped (`ED-5`) if it is longer than 1048576 octets, has more than 65536 entries in
 `adds` or in `removes`, more than 1024 dots in one entry of `removes`, a quad longer than 16384 octets,
@@ -914,6 +925,18 @@ The suite identifier is
 `urn:jeswr:w3id:e2ee-ng:draft:2026-07#suite-v0-x25519-xchacha20poly1305-hkdf-sha256-ed25519`. It selects
 XChaCha20-Poly1305 #cite("XCHACHA") with 24-octet nonces, HKDF with SHA-256 #cite("RFC5869"), Ed25519
 #cite("RFC8032") and X25519 #cite("RFC7748"). The name is a placeholder until a suite has been reviewed.
+
+A signature (R, S) by public key A is valid exactly if S is less than the group order, R and A decode to
+points that are not of small order, and the encoding of [S]B - [k]A equals the octets of R, where k is the
+hash of RFC 8032 reduced modulo the group order. The equation multiplied by the cofactor #mustnot be used. For
+example, this signature of the ASCII string `E2EE-SPARQL` #must be rejected, although it satisfies the
+equation:
+
+```text
+A  ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
+R  0100000000000000000000000000000000000000000000000000000000000000
+S  f01fb8fcbb5f4c03492d85a9e6d530f9a35a3aa59f0d1ab62b66b5398e3cd403
+```
 
 Each derived key is `HKDF(salt, input key, info)` with 32 octets of output. The salt is the label
 prefixed by `urn:jeswr:w3id:e2ee-ng:draft:2026-07` and one space. The `info` value is the concatenation of its parts, each
@@ -938,7 +961,7 @@ of the key it commits to, under another label. As the object key depends on the 
 epoch and the object, so does the commitment of a block. Grants and transition records carry the read-secret
 digest to name a read secret.
 
-== Blocks and objects
+== Blocks and objects <sec-objects>
 
 ```cddl
 id = bstr .size 32
@@ -975,15 +998,29 @@ node = {                 ; plaintext of an inner block
 A receiver takes fields 3, 4, 5 and 10 of the associated data from its own context, because the block
 does not carry scopes, epoch or kind. It compares the key commitment before it decrypts (`CORE-6`).
 
-The padded plaintext is the plaintext length as four big-endian octets, the plaintext, and zero octets
-up to the padding class, which is the smallest of 256, 1024, 4096, 16384, 65536, 262144, 1048576 and
-4194304 octets that is large enough. A receiver #must reject a block whose decrypted length is not its
-padding class.
+The padded plaintext is the plaintext length as four big-endian octets, the plaintext, and filler up to the
+padding class: 256, 1024, 4096, 16384, 65536, 262144, 1048576 or 4194304 octets. A child digest is the
+SHA-256 digest of the child's canonical block. The root digest is that digest for the root block. Octets that
+do not decode as a `block` match no digest, so that block has not been received (`BR-6`).
 
-An object has at least two blocks: an inner root block at position 0 and one leaf. Leaves hold
-consecutive parts of the plaintext and take positions from 1; inner blocks follow, level by level. A
-receiver #must reject a block, and with it the object, if its position is not below its block count. A
-child digest is the SHA-256 digest of the child's canonical block. The root digest is that digest for the root block.
+An object is a tree of blocks. The root is an inner block, and the leaves, taken in the order in which
+the nodes list them, hold consecutive parts of the plaintext. A receiver #must check that
+
+- every block opens (`CORE-6`), its decrypted length equals its field 9 and is one of the classes, and the
+  plaintext length fits in it;
+- the root has position 0 and declares at least two blocks;
+- every other block has the object identifier and the number of blocks of the root, and the identifier,
+  position and digest that its parent names;
+- no identifier or position occurs twice, every position is below the number of blocks, and the tree has
+  exactly that number of blocks;
+- every inner block holds a `node` with at least one child, within the fixed limits;
+- the level of the root is from 1 to 64, and that of any other node is one below its parent's;
+- field 4 of every node is the number of plaintext octets below it; and
+- a commit object or operation object is within the fixed limits for its length and number of blocks.
+
+A receiver #must accept every other object, apart from local limits (`CORE-4`). The sender #must choose the
+smallest class that is large enough, fill with zero octets, and give positions from 1 to the leaves and then
+to the inner blocks level by level. These are rules for the sender only.
 
 == Wrapped secrets
 
@@ -1098,8 +1135,9 @@ of the same octets. The following also #must hold:
 - In field 7, not before is not later than not after. Field 17 is not less than field 4.
 - A delegated grant has field 16. Its parent is a valid grant signed by the same administrator key, and the
   digests of the branches that it keeps are those of the parent if it grants `read`. It does not widen the
-  branches, authorities, validity or last epoch of its parent. The capability delivered with it contains no
-  secret that the grant does not cover.
+  branches, authorities, validity or last epoch of its parent. The signer #must check this against the parent,
+  which the recipient does not have. The capability delivered with it contains no secret that the grant does
+  not cover.
 
 A relay and the holder check the validity window against their clocks. Clients #mustnot use it to decide
 which commits count.

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createPublicKey, verify } from "node:crypto";
 
 import { specBySlug } from "../src/data/specs.ts";
 
@@ -52,9 +53,10 @@ test("the encryption spec fixes what decides which commits count", () => {
   assert.match(e2ee, /a transition commit is its own epoch root, any other commit has the epoch root of its parents/);
   assert.match(e2ee, /compete exactly if their parents have the same epoch root/);
   assert.match(e2ee, /The publisher set of an epoch #mustnot change/);
-  assert.match(e2ee, /a block that matches its digest does not decrypt or decode/);
-  assert.match(e2ee, /the root block declares more plaintext octets than the limit for an envelope/);
-  assert.match(e2ee, /the root block declares more blocks than the limit for an operation object/);
+  assert.match(e2ee, /The client #must skip an operation object that fails a check of @sec-objects/);
+  assert.match(e2ee, /an envelope that `CRDT-WIRE-4` requires to be rejected/);
+  assert.match(e2ee, /#must stop the replay there and report it, and #mustnot skip the envelope/);
+  assert.match(e2ee, /opens under none of the read secrets that the client holds is unread, not rejected/);
   assert.match(e2ee, /A commit with any other content token is invalid/);
   assert.match(e2ee, /the one whose digest is in the transition record of\s+the commit's epoch root/);
   assert.match(e2ee, /A commit that\s+opens under another secret is invalid, for that commit identifier only/);
@@ -68,6 +70,26 @@ test("a read secret is accepted only if the administrator signed its digest", ()
   assert.match(e2ee, /the secret against field 11/);
   assert.match(e2ee, /#must come from a source other than the capability/);
   assert.match(e2ee, /no protection against a stolen administrator key/);
+});
+
+test("the encryption spec fixes which objects and signatures are accepted", () => {
+  assert.match(e2ee, /its decrypted length equals its field 9 and is one of the classes/);
+  assert.match(e2ee, /the level of the root is from 1 to 64/);
+  assert.match(e2ee, /A receiver #must accept every other object/);
+  assert.match(e2ee, /These are rules for the sender only/);
+  assert.match(e2ee, /The equation multiplied by the cofactor #mustnot be used/);
+});
+
+test("the rejected example signature has a small-order R and satisfies the equation", () => {
+  const hex = (name) => e2ee.match(new RegExp(` ${name} ([0-9a-f]{64}) `))[1];
+  const key = createPublicKey({
+    key: Buffer.from(`302a300506032b6570032100${hex("A")}`, "hex"),
+    format: "der",
+    type: "spki",
+  });
+  assert.equal(BigInt(`0x${hex("R")}`), 1n << 248n);
+  // OpenSSL does not look at the order of R.
+  assert.ok(verify(null, Buffer.from("E2EE-SPARQL"), key, Buffer.from(hex("R") + hex("S"), "hex")));
 });
 
 test("a sealed block or wrapped secret opens under one key only", () => {
