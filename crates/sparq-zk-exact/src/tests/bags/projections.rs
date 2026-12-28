@@ -206,6 +206,26 @@ fn full_iris_and_fixed_affixes_round_trip() {
     let template = local(r.shape().unwrap());
     assert!(valid(&template, p.clone()));
     assert!(!valid(&template, repack(&p, changed(&p, literal("urn:y")))));
+    // Over several credentials the words of a cell name its kind instead.
+    let mut two = r.clone();
+    two.max_credentials = 2;
+    let other = issue(
+        "b",
+        "<urn:other> <urn:payments:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        columns::NUMERIC_SCHEMA,
+    );
+    let wallet = [&doc, &other].map(|d| Imported::import(d).unwrap());
+    let p = evaluate(&two, &wallet.each_ref());
+    let both = format!("{}{}", doc.document, other.document);
+    compare(
+        &two,
+        &sparq_core::Graph::load_str(&both, "ntriples").unwrap(),
+        &p,
+    );
+    assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 2);
+    let template = local(two.shape().unwrap());
+    assert!(valid(&template, p.clone()));
+    assert!(!valid(&template, repack(&p, changed(&p, literal("urn:a")))));
     let prefix = "a".repeat(128);
     let r = projected(&format!("CONCAT('{prefix}',?x)"));
     let report = r.explain();

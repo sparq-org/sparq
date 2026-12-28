@@ -373,7 +373,7 @@ impl Program {
                     }
                     if let Some(projection) = &self.projection {
                         let source = projection.recover(cell.as_ref().ok_or(Error::Encoding)?)?;
-                        if matches!(source, Term::NamedNode(_)) {
+                        if self.kinds() && matches!(source, Term::NamedNode(_)) {
                             iris |= 1 << column;
                         }
                         let term = encode(&source).map_err(|_| Error::Encoding)?;

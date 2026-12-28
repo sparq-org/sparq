@@ -453,6 +453,10 @@ ordinary syntax error for each of these.
   written once and copied at every use, and each level of nested `SELECT *` lists the
   variables in scope again. The copies may add `EXPANSION_PER_BYTE`
   bytes per byte of the request plus `EXPANSION_FLOOR`, reported as `ExpandsTooFar`.
+  A relative IRI counts at least the length of the base, which resolution reads.
+  So a request of nearly a megabyte that repeats a long subject, predicate and graph
+  name over a hundred thousand very short relative IRIs can be refused, although its
+  copies alone would fit.
 - **Alternatives.** A PEG alternative that fails after a nested construct makes the
   next one read it again, so the time could double at every level. The rules are
   written to read each construct once, also when the request is invalid: what differs

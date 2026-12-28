@@ -92,7 +92,11 @@ pub const MAX_INPUTS: usize = 256;
 /// 10. `release`: query constants, then the decoded result padded with zero.
 ///     Where each live row has its own released run of term identities, the
 ///     first word of a run holds its count or ordered step in two bits, then
-///     one bit per column that is set for a released IRI.
+///     one bit per column that is set for a released IRI. With more than one
+///     credential slot, unless the release uses text images, the first word
+///     holds no such bits, and each cell takes three words: identity, kind
+///     and value. A blank node is its label number, the blank kind and zero.
+///     An unbound cell is three zeros.
 /// 11. `answer`, then both coordinates of the dataset commitment.
 ///
 /// The length depends only on [`Shape`]. Each word read by the relation is an

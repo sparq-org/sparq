@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
 use crate::update::*;
@@ -1799,6 +1800,14 @@ impl ParserState {
         content.ok_or("nested content")
     }
 
+    /// The length of the base IRI if `reference` is resolved against it, else zero.
+    fn base_length(&self, reference: &str) -> usize {
+        match &self.base_iri {
+            Some(base) if !has_scheme(reference) => base.as_str().len(),
+            _ => 0,
+        }
+    }
+
     fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
             crate::resolve_iri_reference(base_iri, &iri)
@@ -3523,8 +3532,13 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            let iri = state.parse_iri(unescape_iriref(i)?).ok_or("IRI parsing failed")?;
-            state.charge(iri.as_str().len().saturating_sub(i.len()))?;
+            let raw = unescape_iriref(i)?;
+            // A relative reference reads the whole base, even if dot segments or a path of its
+            // own leave little of it in the result.
+            let read = i.len().max(state.base_length(&raw));
+            state.charge(read - i.len())?;
+            let iri = state.parse_iri(raw).ok_or("IRI parsing failed")?;
+            state.charge(iri.as_str().len().saturating_sub(read))?;
             Ok(iri)
         }
 
