@@ -197,10 +197,11 @@ def test_result_is_kept_in_a_variable(ip):
 
 
 def test_line_form(ip):
-    # Neither the braces nor $this may be expanded by IPython, and spacing inside a literal stays.
-    run(ip, "this = 1\nres = %sparq g SELECT $this ('a  b' AS ?x) { $this <http://ex/age> 30 }")
+    # IPython must not expand $this or the braces, and spacing inside a literal stays.
+    run(ip, "res = %sparq g SELECT $this ('a  b' AS ?x) { $this <http://ex/age> 30 }")
     (row,) = ip.user_ns["res"].rows
     assert (row["this"].value, row["x"].value) == ("http://ex/alice", "a  b")
+    run(ip, "this = 1\n%sparq g DESCRIBE $this")  # `DESCRIBE 1` would not parse
     run(ip, "%sparq -o yes g ASK {}")
     assert ip.user_ns["yes"] is True
 
@@ -273,9 +274,10 @@ def test_token_comes_from_a_variable(ip, endpoint):
 
 def test_redirects_are_reported_not_followed(ip, endpoint):
     # Following one would hand the token to another host.
-    endpoint.reply, endpoint.extra = (307, "text/plain", ""), {"Location": "http://elsewhere.example/sparql"}
+    moved = endpoint.url.replace("127.0.0.1", "localhost")
+    endpoint.reply, endpoint.extra = (302, "text/plain", ""), {"Location": moved}
     message = fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
-    assert "307" in message and "http://elsewhere.example/sparql" in message
+    assert "302" in message and moved in message
     assert len(endpoint.seen) == 1
 
 
@@ -291,7 +293,7 @@ def test_clear_errors(ip, endpoint):
     assert "HTTP 400" in message and "malformed query" in message
     endpoint.reply = (200, "text/html", "<html>a web page</html>")
     assert "text/html" in fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
-    for broken in ("not json", "[]", '{"head":{}}', '{"results":{"bindings":[{"x":{"type":"uri"}}]}}'):
+    for broken in ("not json", "[]", '{"head":{}}', '{"boolean":"false"}', '{"results":{"bindings":[{"x":{"type":"uri"}}]}}'):
         endpoint.reply = (200, "application/sparql-results+json", broken)
         assert "not a SPARQL JSON result" in fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
 

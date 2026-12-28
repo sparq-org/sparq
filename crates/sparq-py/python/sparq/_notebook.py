@@ -205,7 +205,9 @@ class RdfText(str):
 def _read_results(document):
     """A SPARQL JSON results document as the values an in-process query gives."""
     if "boolean" in document:
-        return bool(document["boolean"])
+        if not isinstance(document["boolean"], bool):
+            raise ValueError(document["boolean"])
+        return document["boolean"]
     rows = document["results"]["bindings"]
     return QueryResult._make(
         document["head"]["vars"],
