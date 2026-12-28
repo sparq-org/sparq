@@ -442,8 +442,8 @@ export interface EngineContextValue {
    * [FABLE-5] sq-ixc3.14 — push the active workspace's FEDERATION egress allowlist to the
    * engine, so a SERVICE-bearing run hands the native `query_service` command exactly the
    * endpoints the user allowlisted for THIS workspace. Kept in lockstep with the persisted
-   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). FAIL-CLOSED:
-   * until pushed (or when empty), every SERVICE endpoint is refused by the native engine.
+   * workspace setting by `FederationBridge` (mirrors the inference-mode bridge). Empty until
+   * pushed.
    */
   setServiceAllowlist: (hosts: string[]) => void;
   /**
@@ -1037,7 +1037,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
 
   // [FABLE-5] sq-ixc3.14 — push the active workspace's federation egress allowlist. A plain
   // ref write: the next SERVICE-bearing run() hands exactly this list to the native engine's
-  // strict fail-closed policy. Called by FederationBridge + the workspace lifecycle (switch /
+  // egress policy. Called by FederationBridge + the workspace lifecycle (switch /
   // restore), mirroring setInferenceMode's lockstep discipline.
   const setServiceAllowlist = React.useCallback((hosts: string[]) => {
     serviceAllowRef.current = hosts;
@@ -1270,8 +1270,8 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
           // (no blocking cross-origin HTTP in a browser), so a SERVICE-bearing query routes to
           // the desktop shell's NATIVE engine over IPC: a whole-dataset N-Quads snapshot of the
           // (possibly reasoned) target store + the query + the per-workspace egress allowlist,
-          // evaluated under the engine's STRICT fail-closed policy (an endpoint off the list is
-          // refused pre-HTTP — a typed error, never a hang). On the web build this degrades
+          // evaluated with the engine's egress policy set from that list; a refusal comes back
+          // as a typed error. On the web build this degrades
           // HONESTLY with the native-only message instead of running. Stop returns at once and
           // drops the late answer; the native run ends at its next engine check.
           if (!hasNativeFederation()) {

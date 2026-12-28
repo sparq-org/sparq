@@ -123,7 +123,11 @@ impl Store for GatedStore {
                 self.gate.snapshot_delete_seen.notify_one();
                 return Err(sparq_lws_core::error::ServerError::Forbidden);
             }
-            if self.gate.missing_snapshot_meta.swap(false, Ordering::SeqCst) {
+            if self
+                .gate
+                .missing_snapshot_meta
+                .swap(false, Ordering::SeqCst)
+            {
                 self.inner.delete(iri, Some(ROOM)).await?;
                 self.gate.listing.store(true, Ordering::SeqCst);
                 self.gate.snapshot_delete_seen.notify_one();
@@ -2291,6 +2295,76 @@ async fn protocol_response_bytes_are_bounded_solid() {
 #[tokio::test]
 async fn protocol_response_bytes_are_bounded_lws() {
     frame_response_bound(true).await;
+}
+
+/// A container ACL gives the last author Write through one of `acl:accessTo` and `acl:default`
+/// only. An ordinary DELETE of a log file needs both, so an earlier author with both compacts.
+async fn compaction_skips_partial_delete_authority(access_to: &str, default: &str) {
+    let h = Harness::new(
+        false,
+        Limits {
+            compact_after: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let acl = format!(
+        r#"@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+<#owner> a acl:Authorization; acl:agent <{OWNER}>;
+ acl:accessTo <{ROOM}>; acl:default <{ROOM}>; acl:mode acl:Read, acl:Write, acl:Control.
+<#room> a acl:Authorization; acl:agent <{WRITER}>; acl:accessTo <{ROOM}>; acl:mode {access_to}.
+<#members> a acl:Authorization; acl:agent <{WRITER}>; acl:default <{ROOM}>; acl:mode {default}."#
+    );
+    let response = h.call("PUT", "/room/.acl", OWNER, "text/turtle", acl).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let mut owner = h.client(OWNER, 1800).await;
+    let mut writer = h.client(WRITER, 1801).await;
+    owner.edit("eligible").await;
+    writer.until_text("eligible").await;
+    writer.edit(" partial").await;
+    owner.until_text("eligible partial").await;
+    let expected = writer.vector();
+    let single_snapshot = async {
+        loop {
+            let mut logs = Vec::new();
+            for child in h.store.list_children(ROOM).await.unwrap() {
+                if !child.as_str().ends_with(".meta") {
+                    logs.push(child.as_str().to_string());
+                }
+            }
+            if let [log] = logs.as_slice() {
+                let body = h.store.read(log).await.unwrap().body;
+                if body.starts_with(b"JYS1")
+                    && h.file_state().await.transact().state_vector() == expected
+                {
+                    break log.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let log = tokio::time::timeout(Duration::from_secs(8), single_snapshot)
+        .await
+        .expect("the author whose deletes succeed must compact");
+    let path = url::Url::parse(&log).unwrap().path().to_string();
+    for (subject, status) in [
+        (WRITER, StatusCode::FORBIDDEN),
+        (OWNER, StatusCode::NO_CONTENT),
+    ] {
+        let response = h
+            .call("DELETE", &path, subject, "text/plain", Body::empty())
+            .await;
+        assert_eq!(response.status(), status, "{subject}");
+    }
+}
+
+#[tokio::test]
+async fn compaction_skips_an_access_to_only_writer() {
+    compaction_skips_partial_delete_authority("acl:Read, acl:Write", "acl:Read").await;
+}
+#[tokio::test]
+async fn compaction_skips_a_default_only_writer() {
+    compaction_skips_partial_delete_authority("acl:Read, acl:Append", "acl:Read, acl:Write").await;
 }
 
 #[cfg(feature = "odrl-authz")]

@@ -34,6 +34,17 @@ export function ReportProblem({ activeTool }: { activeTool: string }) {
   // Mounted with the shell, so errors from before the dialog opens are there to report.
   React.useEffect(() => watchUnhandledErrors(window), []);
 
+  // The dialog's own Escape handling starts a moment after it opens. Until then the closing
+  // command palette would take the key.
+  React.useLayoutEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing) setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open]);
+
   const commands = React.useMemo<PaletteCommand[]>(
     () => [
       {
@@ -134,10 +145,10 @@ function ReportForm({ activeTool }: { activeTool: string }) {
         Report a problem
       </DialogPrimitive.Title>
       <DialogPrimitive.Description className="text-xs text-muted-foreground">
-        This is exactly what would be shared; edit it as you like. By default it leaves out your
-        data, query, workspace name and endpoints, and removes every word the app does not
-        recognise from error messages. The app sends nothing itself. Opening the form passes this
-        text to github.com, and a submitted issue is public.
+        This is exactly what would be shared; read it first and edit it as you like. By default it
+        leaves out your query, workspace name and endpoints, and cuts error messages down to common
+        words and positions. A common word from your data can remain. The app sends nothing
+        itself. Opening the form passes this text to github.com, and a submitted issue is public.
       </DialogPrimitive.Description>
 
       <fieldset className="flex items-center gap-4 text-xs">
@@ -174,10 +185,7 @@ function ReportForm({ activeTool }: { activeTool: string }) {
         <input
           type="checkbox"
           checked={includeQuery}
-          onChange={(e) => {
-            setIncludeQuery(e.target.checked);
-            setEditedQuery(null);
-          }}
+          onChange={(e) => setIncludeQuery(e.target.checked)}
           data-report-include-query
         />
         Also share the current query. It can contain private data, so check it first.

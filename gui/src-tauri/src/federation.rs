@@ -14,13 +14,10 @@
 // with a rebuild hint — never a silent no-op — so the default build's dependency graph gains no
 // HTTP/TLS stack (the same discipline as the `hdt` feature).
 //
-// SECURITY — FAIL-CLOSED EGRESS (threat-model B4, the SERVICE SSRF primitive): every call
-// installs the engine's STRICT allowlist-only egress policy (`with_service_egress_policy(true,
-// …)` — the SAME policy the network-exposed sparq-server wires to `--service-allow`). Only the
-// endpoints on the per-workspace allowlist the user explicitly configured in the GUI are
-// reachable; EVERYTHING else — including public hosts — is refused PRE-HTTP with a typed error
-// carrying `SERVICE_EGRESS_REFUSED_MARKER` (a clean refusal, never a hang, no socket is ever
-// dialed). An empty allowlist therefore refuses every SERVICE endpoint: the default is closed.
+// EGRESS (threat-model B4): every call installs the engine's strict egress policy
+// (`with_service_egress_policy(true, …)`, the same call sparq-server makes for `--service-allow`)
+// with the user's per-workspace allowlist, empty by default. A refusal is a typed error carrying
+// `SERVICE_EGRESS_REFUSED_MARKER`.
 // The allowlist is the user's explicit per-workspace configuration (the GUI equivalent of the
 // server operator's `--service-allow`); the webview passes it per-call because the setting
 // lives with the workspace record the frontend owns.
@@ -121,7 +118,7 @@ impl Drop for LiveRun {
 }
 
 /// Evaluate a (typically SERVICE-bearing) SELECT/ASK/CONSTRUCT/DESCRIBE query over a snapshot of
-/// the live workspace store, under the STRICT fail-closed egress allowlist. `dataset` is the
+/// the live workspace store, with the engine's strict egress policy installed. `dataset` is the
 /// whole workspace dataset as N-Quads (the same wire format the native loader returns); `allow`
 /// is the per-workspace egress allowlist (`host` / `host:port` / `*.suffix` entries — the same
 /// grammar as sparq-server's `--service-allow`); `run_id` is the caller's fresh id for
@@ -178,9 +175,9 @@ impl LiveRun {
         };
         self.check()?;
         let budget = sparq_engine::QueryBudget::cancelled_by(Arc::clone(&self.cancel));
-        // STRICT allowlist-only egress for the whole evaluation: any SERVICE endpoint not on the
-        // user's per-workspace allowlist is refused pre-HTTP (fail-closed; empty list = refuse
-        // all). Each branch is the entry point the matching wasm binding calls.
+        // Evaluate with the engine's strict egress policy set to the user's per-workspace
+        // allowlist (empty by default). Each branch is the entry point the matching wasm
+        // binding calls.
         let answer = sparq_engine::with_service_egress_policy(true, allow, || {
             if graph_form {
                 sparq_engine::construct_ntriples_with_budget(&graph, query, &budget)
@@ -452,7 +449,8 @@ mod tests {
         assert_eq!(out, Ok(ServiceAnswer::Graph(format!("{LOCAL_NQUADS}\n"))));
     }
 
-    /// The graph forms sit behind the same allowlist: a refusal, never an empty graph.
+    /// These graph queries are refused with the same error as the SELECT form, not answered
+    /// with an empty graph.
     #[test]
     #[cfg(feature = "federation")]
     fn graph_forms_are_refused_off_the_allowlist() {

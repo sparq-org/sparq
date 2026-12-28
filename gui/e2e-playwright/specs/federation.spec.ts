@@ -135,12 +135,17 @@ test.describe("federation", () => {
     await setEditorValue(page, SERVICE_QUERY.replace("fed.example.org", "slow.example.org"));
     const run = page.getByRole("button", { name: "Run query" });
     await run.click();
-    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    await stop.focus();
+    await page.keyboard.press("Enter");
 
     // The endpoint is still silent, yet the UI is back, and says what Stop could not do.
     const stopped = page.locator('[data-result-kind="cancelled"]');
     await expect(stopped).toContainText(/cannot be recalled/);
     await expect(run).toBeEnabled();
+    // The keyboard stays where it was, though there is nothing left to stop.
+    await expect(stop).toBeDisabled();
+    await expect(stop).toBeFocused();
 
     // The native engine was asked to stop that very run.
     const log = await readIpcLog(page);

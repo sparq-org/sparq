@@ -48,6 +48,25 @@ test.describe("report a problem", () => {
     await include.uncheck();
     await expect(page.locator("[data-report-query]")).toHaveCount(0);
     await expect(link).not.toHaveValue(/patient/);
+
+    // An edit made to it here is kept for when the box is ticked again.
+    await include.check();
+    await page.locator("[data-report-query]").fill("my edited query");
+    await include.uncheck();
+    await include.check();
+    await expect(page.locator("[data-report-query]")).toHaveValue("my edited query");
+  });
+
+  test("Escape closes the dialog straight after the palette opened it", async ({ page }) => {
+    // Several rounds, because the closing palette took the key only most of the time.
+    for (let round = 0; round < 8; round++) {
+      await page.keyboard.press("ControlOrMeta+k");
+      await page.getByPlaceholder(/Run a tool/).fill("report a problem");
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("[cmdk-root]")).toHaveCount(0);
+      await expect(page.locator("[data-report-dialog]")).toHaveCount(0);
+    }
   });
 
   test("opens the edited text in the system browser, from the palette", async ({ page }) => {

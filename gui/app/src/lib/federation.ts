@@ -3,8 +3,8 @@
 // The in-tab WASM engine fundamentally cannot evaluate a SPARQL 1.1 `SERVICE` clause (the
 // browser has no blocking cross-origin HTTP — CORS), so the Query tool routes SERVICE-bearing
 // queries to the desktop shell's native engine over Tauri IPC (`query_service`,
-// gui/src-tauri/src/federation.rs), which evaluates them under the engine's STRICT fail-closed
-// egress allowlist (the per-workspace federation setting). On the hosted web build the same
+// gui/src-tauri/src/federation.rs), which evaluates them with the engine's egress policy set from
+// the per-workspace federation setting. On the hosted web build the same
 // detection produces an HONEST degradation message instead — per the tools.ts tier taxonomy
 // this half of the Query tool is native-only there (the `walkthrough` tier's framing), never a
 // silent wrong answer or a hang.
