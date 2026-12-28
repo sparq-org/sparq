@@ -22,8 +22,8 @@ The three bespoke crypto crates and their declared role / non-shipping status:
   flock for the durable nonce store). Comment: "byte-identical wasm artifact with or without
   it."
 - `crates/sparq-mpc/Cargo.toml` — `publish = false`; deps `sparq-core`/`sparq-engine`,
-  `getrandom 0.4` for the OS-entropy seed of the sparq-owned ChaCha20 CSPRNG
-  (`src/chacha.rs`; `rand_chacha` dropped at the rand-ecosystem 0.10 upgrade, sq-8xug).
+  `getrandom 0.4` for the OS-entropy seed of the masking CSPRNG, and the RustCrypto
+  `chacha20 0.10` crate (features `rng`, `zeroize`) for the CSPRNG itself (#3708).
   Header: "Native-only research scaffold; crypto deferred"; `insecure-test-rng`
   feature OFF by default.
 
@@ -157,10 +157,9 @@ soundness certificate — it would be dishonest to present it as one. The publis
   `crates/sparq-zk/tests/rdf_canon_suite.rs` (incl. SHA-384 parameterized cases, test075).
   Fail-closed on the HNDQ poison-graph limit (`CanonError::Canonicalization`).
 - **CSPRNG:** `crates/sparq-zk/src/ingest.rs` `SaltMint::mint` draws 32 `getrandom::fill` bytes
-  per graph; `crates/sparq-mpc/src/rng.rs` `SecureRng::from_os` seeds the sparq-owned
-  ChaCha20 CSPRNG (`src/chacha.rs`) with 32 OS-entropy bytes from `getrandom::fill`
-  (`rand_chacha` dropped at the rand-ecosystem 0.10 upgrade, sq-8xug — `rand_core`
-  0.10 removed `OsRng`). Insecure deterministic PRNG only behind `insecure-test-rng` (CR-12).
+  per graph; `crates/sparq-mpc/src/rng.rs` `SecureRng::from_os` seeds ChaCha20 (the
+  RustCrypto `chacha20` crate, pinned to RFC 8439 vectors in the tests of `src/rng.rs`) with 32
+  OS-entropy bytes from `getrandom::fill`. Insecure deterministic PRNG only behind `insecure-test-rng` (CR-12).
 
 ---
 

@@ -46,6 +46,9 @@
 //!   batch into the same round on a real network — the harness records BOTH the
 //!   sequential round count and a batched lower bound so neither over- nor
 //!   under-states the round structure.)
+//! - **`field_elements_reshared`** and **`coin_tosses`** — what only the operations with
+//!   IT-MACs record: the re-sharings of their degree reductions, and the public coin of each
+//!   batched check. See "The checked recorders" below.
 //!
 //! ## Bytes-per-party derivation
 //!
@@ -54,6 +57,16 @@
 //! "each `F_p` opened = 8 bytes/party" (§5.2). So `bytes_per_party` for an open is
 //! `field_elements_opened × 8` (each party broadcasts its one share to recombine);
 //! for a deal it is `8` per secret per recipient party. See [`CommCounter::bytes_per_party`].
+//!
+//! ## The checked recorders
+//!
+//! [`CommCounter::record_authenticated_deals`], [`CommCounter::record_authenticated_mults`]
+//! and [`CommCounter::record_mac_check`] model a [`crate::shamir::MacSession`]. An
+//! authenticated multiplication reduces two products, one for the value and one for its MAC,
+//! and in each reduction `2t + 1` parties re-share. The semi-honest equality test opens its
+//! product at degree `2t` and reduces nothing, so leaving the re-sharings out would hide most
+//! of the difference between the two. The shuffle, sort and bounded-path models do not count
+//! the re-sharings of their own multiplications, so their byte figures are lower bounds.
 //!
 //! ## Checked arithmetic: every recorder and total is fallible
 //!
@@ -84,7 +97,7 @@
 //! state no sequence of successful calls can produce, so a caller that reported
 //! the error and carried on would read a total that never existed.
 //! `a_refused_recorder_leaves_every_counter_untouched` asserts it for each of the
-//! five recorders that touch more than one counter.
+//! recorders that touch more than one counter.
 //!
 //! ## Closed form, so the instrument does not cost what it measures
 //!
@@ -124,6 +137,12 @@ pub const FIELD_BYTES: usize = {
     std::mem::size_of::<u64>()
 };
 
+/// What one party broadcasts in one coin toss: its commitment and its seed.
+pub const COIN_BYTES_PER_PARTY: usize = crate::coin::BROADCAST_BYTES_PER_PARTY;
+
+/// Rounds in one coin toss: commit, then reveal.
+const COIN_ROUNDS: u64 = 2;
+
 /// A deterministic accumulator of the communication a REAL deployment of the
 /// simulated protocol would pay. All fields are monotone counters; the same
 /// protocol over the same `(n, t, sizes)` always produces the same values.
@@ -155,6 +174,12 @@ pub struct CommCounter {
     /// are mutually independent). Used to derive a batched round LOWER bound so the
     /// round structure is not over-stated.
     pub batchable_ops: u64,
+    /// Field elements re-shared by the degree reductions of authenticated
+    /// multiplications. No other operation records its re-sharings here.
+    pub field_elements_reshared: u64,
+    /// Public coins tossed, one per batched MAC check. Each takes two rounds, commit and
+    /// reveal, and [`COIN_BYTES_PER_PARTY`] bytes from every party.
+    pub coin_tosses: u64,
 }
 
 impl CommCounter {
@@ -309,6 +334,72 @@ impl CommCounter {
         Ok(())
     }
 
+    /// Record dealing `k` secrets with their MACs: two sharings each.
+    pub fn record_authenticated_deals(&mut self, k: u64) -> Result<(), MpcError> {
+        let sharings = k
+            .checked_mul(2)
+            .ok_or_else(|| overflowed("k authenticated deals x 2 sharings"))?;
+        self.record_deals(sharings)
+    }
+
+    /// Record `k` INDEPENDENT authenticated multiplications at threshold `threshold`
+    /// ([`crate::shamir::MacSession::auth_mul`]). Each is two secure multiplications, one for
+    /// the value and one for its MAC, whose degree reductions share one round.
+    pub fn record_authenticated_mults(&mut self, k: u64, threshold: usize) -> Result<(), MpcError> {
+        let mut next = *self;
+        next.record_mults(k)?;
+        // The MACs' multiplications run in the rounds of the values'.
+        next.multiplications = next
+            .multiplications
+            .checked_add(k)
+            .ok_or_else(|| overflowed("the multiplication total"))?;
+        let reductions = k
+            .checked_mul(2)
+            .ok_or_else(|| overflowed("k authenticated multiplications x 2 reductions"))?;
+        next.record_reductions(reductions, threshold)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Record one batched MAC check at threshold `threshold`
+    /// ([`crate::shamir::MacSession::mac_check`]). Its cost does not depend on how many
+    /// values and operands it covers: the sharings of `ρ`, of its MAC and of `s`, one coin
+    /// toss, the opens of `W` and of `s·σ`, and the reduction of the product `s·σ`.
+    pub fn record_mac_check(&mut self, threshold: usize) -> Result<(), MpcError> {
+        let mut next = *self;
+        next.record_deals(3)?;
+        next.record_opens(2)?;
+        next.multiplications = next
+            .multiplications
+            .checked_add(1)
+            .ok_or_else(|| overflowed("the multiplication total"))?;
+        next.mult_rounds = next
+            .mult_rounds
+            .checked_add(1)
+            .ok_or_else(|| overflowed("the mult-round total"))?;
+        next.record_reductions(1, threshold)?;
+        next.coin_tosses = next
+            .coin_tosses
+            .checked_add(1)
+            .ok_or_else(|| overflowed("the coin-toss total"))?;
+        *self = next;
+        Ok(())
+    }
+
+    /// The re-sharings of `k` degree reductions: `2t + 1` parties each share one element
+    /// with all `n`.
+    fn record_reductions(&mut self, k: u64, threshold: usize) -> Result<(), MpcError> {
+        let reshared = (threshold as u64)
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_mul(self.parties as u64))
+            .and_then(|v| v.checked_mul(k))
+            .and_then(|v| v.checked_add(self.field_elements_reshared))
+            .ok_or_else(|| overflowed("the re-shared-element total"))?;
+        self.field_elements_reshared = reshared;
+        Ok(())
+    }
+
     /// Fold in the modelled cost of one oblivious **shuffle** (from the crate's own
     /// [`crate::oblivious::ShuffleCost`]): a real secret-control shuffle pays 1
     /// multiplication per switch and `depth_rounds` communication rounds. The
@@ -348,10 +439,12 @@ impl CommCounter {
     }
 
     /// Total logical communication rounds, SEQUENTIAL (upper bound): every
-    /// dependent mult/open step counted separately.
+    /// dependent mult/open/coin step counted separately.
     pub fn total_rounds(&self) -> Result<u64, MpcError> {
-        self.mult_rounds
-            .checked_add(self.open_rounds)
+        self.coin_tosses
+            .checked_mul(COIN_ROUNDS)
+            .and_then(|coins| coins.checked_add(self.mult_rounds))
+            .and_then(|rounds| rounds.checked_add(self.open_rounds))
             .ok_or_else(|| overflowed("the sequential round total"))
     }
 
@@ -394,6 +487,7 @@ impl CommCounter {
         self.field_elements_opened
             .checked_mul(self.parties as u64)
             .and_then(|opened| opened.checked_add(self.field_elements_shared))
+            .and_then(|wire| wire.checked_add(self.field_elements_reshared))
             .ok_or_else(|| overflowed("the on-wire field-element total"))
     }
 
@@ -420,8 +514,13 @@ impl CommCounter {
     /// Both opens (`n` broadcast shares each) and deals (`n` shares each) scale
     /// with `N`, so this aggregate grows with the party count as intended.
     pub fn total_bytes(&self) -> Result<u64, MpcError> {
+        let coins = (COIN_BYTES_PER_PARTY as u64)
+            .checked_mul(self.parties as u64)
+            .and_then(|per_toss| per_toss.checked_mul(self.coin_tosses))
+            .ok_or_else(|| overflowed("the coin-toss bytes"))?;
         self.wire_field_elements()?
             .checked_mul(FIELD_BYTES as u64)
+            .and_then(|elements| elements.checked_add(coins))
             .ok_or_else(|| overflowed("the total-bytes figure"))
     }
 }
@@ -512,10 +611,62 @@ mod tests {
             })
             .is_err());
         assert_eq!(c, before, "record_sort must commit all fields or none");
+
+        let mut c = primed();
+        assert!(c.record_authenticated_mults(1, 2).is_err());
+        assert_eq!(
+            c, before,
+            "record_authenticated_mults must commit all fields or none"
+        );
+
+        // The last field each checked recorder touches is the one that overflows.
+        let late = CommCounter {
+            parties: 5,
+            field_elements_reshared: u64::MAX,
+            ..Default::default()
+        };
+        let mut c = late;
+        assert!(c.record_authenticated_mults(1, 2).is_err());
+        assert_eq!(c, late);
+        let late = CommCounter {
+            parties: 5,
+            coin_tosses: u64::MAX,
+            ..Default::default()
+        };
+        let mut c = late;
+        assert!(c.record_mac_check(2).is_err());
+        assert_eq!(c, late, "record_mac_check must commit all fields or none");
     }
 
     use super::*;
     use crate::field::Fp;
+
+    /// The three checked recorders, against the protocol steps written out by hand at
+    /// `n = 5`, `t = 2`. `bench` pins the same model against counters in the protocol code.
+    #[test]
+    fn the_checked_recorders_count_macs_reductions_and_the_coin() {
+        let mut c = CommCounter::new(5);
+        c.record_authenticated_deals(3).unwrap();
+        assert_eq!(c.field_elements_shared, 3 * 2 * 5);
+        c.record_authenticated_mults(4, 2).unwrap();
+        assert_eq!(
+            (c.multiplications, c.mult_rounds, c.batchable_ops),
+            (8, 4, 4)
+        );
+        // Two reductions per multiplication; five parties each re-share to five.
+        assert_eq!(c.field_elements_reshared, 4 * 2 * 5 * 5);
+
+        let mut c = CommCounter::new(5);
+        c.record_mac_check(2).unwrap();
+        assert_eq!(c.field_elements_shared, 3 * 5);
+        assert_eq!(c.field_elements_reshared, 5 * 5);
+        assert_eq!((c.field_elements_opened, c.multiplications), (2, 1));
+        // Commit, reveal, open W, reduce s·σ, open s·σ.
+        assert_eq!(c.total_rounds().unwrap(), 5);
+        assert_eq!(c.batched_rounds().unwrap(), 5);
+        let elements = 3 * 5 + 5 * 5 + 2 * 5;
+        assert_eq!(c.total_bytes().unwrap(), elements * 8 + 5 * (64 + 32));
+    }
 
     #[test]
     fn field_bytes_is_eight() {
@@ -705,6 +856,22 @@ mod tests {
                 depth_rounds: 1,
             })
             .is_err());
+
+        // The checked recorders.
+        assert!(CommCounter::new(3)
+            .record_authenticated_deals(u64::MAX)
+            .is_err());
+        assert!(CommCounter::new(3)
+            .record_authenticated_mults(u64::MAX, 1)
+            .is_err());
+        assert!(CommCounter::new(3).record_mac_check(usize::MAX).is_err());
+        let coins = CommCounter {
+            parties: 3,
+            coin_tosses: u64::MAX,
+            ..Default::default()
+        };
+        assert!(coins.total_rounds().is_err());
+        assert!(coins.total_bytes().is_err());
 
         // The totals.
         let full = CommCounter {

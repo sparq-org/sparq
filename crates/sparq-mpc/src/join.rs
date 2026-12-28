@@ -482,7 +482,8 @@ impl HiddenValueJoin {
     /// more than the output multiset alone. [`Self::batched_join`]'s oblivious
     /// output bounds the result-set leaks (L1/L2 of the *output*), and
     /// [`Self::fully_oblivious_batched_join`] closes L2 at the DECISION by keeping
-    /// the per-pair bit secret-shared via [`secure_equal_to_bit`] — never opened.
+    /// the per-pair bit secret-shared via
+    /// [`secure_equal_to_bit`](crate::compare::secure_equal_to_bit) — never opened.
     /// The leak is PINNED by `secure_equal_leaks_full_bipartite_match_graph` so this
     /// boundary is a regression-guarded property, not just prose.
     ///
@@ -495,7 +496,7 @@ impl HiddenValueJoin {
     /// `t = ⌊(n−1)/2⌋` gives `n = 2t + 1` for odd `n`, where degree-`2t` has ZERO
     /// RS redundancy — tampering is information-theoretically undetectable and is
     /// NOT claimed otherwise (pinned by a boundary test; a true fix needs a MAC,
-    /// deferred WI-4 / bead sq-6d6g). Detection at `n > 2t + 1` thus requires
+    /// as in the twin [`crate::auth_join`]). Detection at `n > 2t + 1` thus requires
     /// running the equality test on MORE than the minimal party count.
     ///
     /// **Randomness routed through the seam (sq-yyro, issue #6117).** Both key
@@ -555,8 +556,8 @@ impl HiddenValueJoin {
     /// EVERY party count the constructor builds:
     ///
     /// - **odd `n`** (`n = 2t+1`): zero RS redundancy at degree `2t` ⇒ tampering
-    ///   is information-theoretically undetectable (a MAC is the deferred WI-4
-    ///   fix, bead sq-6d6g) — NOT claimed otherwise;
+    ///   is information-theoretically undetectable (the twin
+    ///   [`crate::auth_join`] uses a MAC) — NOT claimed otherwise;
     /// - **even `n`** (`n = 2t+2`): exactly one redundant share ⇒ a tampered
     ///   product share is DETECTED and the open aborts with [`MpcError::Tampered`].
     ///
@@ -579,6 +580,8 @@ impl HiddenValueJoin {
     /// structural contract that this verdict rests on is the seam method's, and the
     /// ACTIVE-adversary `r = 0` defense remains a follow-on bead (see the
     /// [`crate::randomness`] module note) — nothing stronger is claimed here.
+    ///
+    /// [`crate::auth_join`] has the MAC-checked twin, which aborts on a tampered share.
     fn secure_equal_shared(
         &self,
         source: &mut dyn DistributedRandomness,
@@ -778,7 +781,11 @@ impl HiddenValueJoin {
     /// are decided at the stage, over the rows it packs — which is this crate's
     /// long-standing draw schedule. An entry check that guessed a width from the
     /// batches' widest term refused runs the stage itself accepts.
-    fn preflight_output_shape(&self, arity: usize, bound: usize) -> Result<(), MpcError> {
+    pub(crate) fn preflight_output_shape(
+        &self,
+        arity: usize,
+        bound: usize,
+    ) -> Result<(), MpcError> {
         oblivious_join::check_output_entry_caps(
             &oblivious_join::PayloadWidths::derived(arity),
             bound,
@@ -801,7 +808,7 @@ impl HiddenValueJoin {
     /// rows, so an over-cap `B` would otherwise allocate that map before being
     /// refused. Once the cap has passed, the map is sized by the caller's own row
     /// count — work they asked for — and the coverage check follows the count.
-    fn preflight_candidate_bound(
+    pub(crate) fn preflight_candidate_bound(
         &self,
         left: &BatchedHiddenInput,
         right: &BatchedHiddenInput,
@@ -1198,7 +1205,7 @@ impl HiddenValueJoin {
 ///   join over the disclosed keys (convention #4); the VALUE stays hidden and is
 ///   still decided by `secure_equal`.
 /// - Mixed bindings are a protocol error (the correlation rule is ambiguous).
-fn candidate_pairs(
+pub(crate) fn candidate_pairs(
     left: &RowBinding,
     right: &RowBinding,
     llen: usize,
