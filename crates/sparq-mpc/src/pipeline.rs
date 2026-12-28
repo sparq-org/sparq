@@ -404,6 +404,9 @@ pub struct SignedFederatedResponse {
 
 /// The terms of a signed run: the challenge, the query text with its threshold and its join
 /// variable, and the roster of holders. The verifier builds them from its own values.
+///
+/// The terms do not name the private property that is summed. This pipeline always sums the same
+/// one; a pipeline that lets the caller choose has to add it to the query digest.
 pub fn signed_run_terms(
     query: &FederatedQuery<'_>,
     challenge: VerifierChallenge,
@@ -464,17 +467,17 @@ pub fn run_federated_signed(
         .unzip();
     let accepted = openings
         .iter()
-        .map(|opening| accept_commitments(&terms, &commitments, opening))
+        .zip(keys)
+        .map(|(opening, key)| accept_commitments(&terms, &commitments, opening, key))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut response = evaluate(backend, flatmates, &private_inputs, query)?;
     response.statement.challenge = challenge.as_word().as_be_bytes().to_vec();
 
     let statement = response_digest(&response, &terms);
-    let signatures = keys
-        .iter()
-        .zip(accepted)
-        .map(|(key, accepted)| accepted.sign_outcome(&statement, key))
+    let signatures = accepted
+        .into_iter()
+        .map(|accepted| accepted.sign_outcome(&statement))
         .collect::<Result<_, _>>()?;
     Ok(SignedFederatedResponse {
         response,
@@ -1040,8 +1043,8 @@ mod tests {
             .iter()
             .zip(openings)
             .map(|(key, opening)| {
-                let accepted = accept_commitments(terms, &commitments, opening).unwrap();
-                accepted.sign_outcome(&statement, key).unwrap()
+                let accepted = accept_commitments(terms, &commitments, opening, key).unwrap();
+                accepted.sign_outcome(&statement).unwrap()
             })
             .collect();
         SignedOutcome {

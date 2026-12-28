@@ -1,0 +1,59 @@
+{
+  "id": "replica/term-equality",
+  "families": ["add round-trip"],
+  "requirements": ["CRDT-DATA-1"],
+  "why": "Elements are compared as RDF terms, not as values: \"1\" and \"01\" as integers are equal numbers and different terms, and a string is not an integer.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "add": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [
+        {
+          "quad": "<http://e/s> <http://e/p> \"01\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+          "dot": ["YQ", "2"]
+        },
+        {"quad": "<http://e/s> <http://e/p> \"1\" .", "dot": ["YQ", "1"]},
+        {
+          "quad": "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+          "dot": ["YQ", "3"]
+        }
+      ],
+      "removes": []
+    },
+    "remove": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "Yw",
+      "sequence": "1",
+      "basis": {"clock": {"YQ": "3"}, "cloud": []},
+      "adds": [],
+      "removes": [{"quad": "<http://e/s> <http://e/p> \"1\" .", "dots": [["YQ", "1"]]}]
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "add", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "remove", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/s> <http://e/p> \"01\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            ["YQ", "2"]
+          ],
+          "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .": [
+            ["YQ", "3"]
+          ]
+        },
+        "context": {"clock": {"YQ": "3"}, "cloud": []}
+      }
+    }
+  ]
+}

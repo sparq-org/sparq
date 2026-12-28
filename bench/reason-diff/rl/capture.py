@@ -11,7 +11,7 @@
 #   * Each `<case>.nt` here is a hand-picked, BLANK-NODE-FREE TBox/ABox document
 #     with no user data at W3C-vocabulary subjects and only canonical-lexical
 #     literals (the harness's cross-tool canonical-multiset comparison needs all
-#     three constraints; it fails loud on bnodes rather than guessing labels).
+#     three constraints; it fails loud on bnodes and on W3C-vocabulary subjects).
 #   * The golden vector is the RAW owlrl closure — `OWLRL_Semantics` with
 #     `axiomatic_triples=False, datatype_axioms=False` — serialized one canonical
 #     N-Triples statement per line (rdflib `.n3()` per term) and byte-sorted.
