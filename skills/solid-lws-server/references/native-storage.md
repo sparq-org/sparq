@@ -90,7 +90,10 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
+SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
+connection still busy then, such as a client that has stopped reading its response, is
+abandoned so that it cannot hold up the steps below. Allow more than that, plus time for
+compaction, in an orchestrator's stop timeout. The periodic reconciler is
 stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
