@@ -10,11 +10,15 @@ use spargebra::algebra::{Expression, GraphPattern as Pattern};
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared_with_budget_detailed, PreparedQuery, QueryBudget, QueryFailure};
+use sparq_engine::{
+    query_prepared_with_budget_detailed, EbvSemantics, PreparedQuery, QueryBudget, QueryFailure,
+};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_ROWS: usize = 100_000;
+/// Working rows with their computed terms, if a query has visible expressions.
+const MAX_BYTES: usize = 1 << 28;
 
 pub(crate) type Row = HashMap<Variable, Term>;
 pub(crate) type Claims = HashSet<(BlankNode, Variable, usize)>;
@@ -45,6 +49,30 @@ impl Form {
             Self::Select { variables, .. } | Self::Construct { variables, .. } => variables,
         }
     }
+
+    // A SELECT row has its whole projection. SPARQL omits a template triple
+    // that is not valid RDF, so the graph can lack a term of the solution.
+    fn shows(&self, row: &Row, var: &Variable) -> bool {
+        let Self::Construct { template, .. } = self else {
+            return true;
+        };
+        let term = |part: &TermPattern| match part {
+            TermPattern::Variable(v) => row.get(v).cloned(),
+            // The label does not matter here.
+            TermPattern::BlankNode(node) => Some(node.clone().into()),
+            _ => Term::try_from(part.clone()).ok(),
+        };
+        template.iter().any(|triple| {
+            triple
+                .iter()
+                .any(|part| matches!(part, TermPattern::Variable(v) if v == var))
+                && matches!(triple.each_ref().map(term), [Some(s), Some(p), Some(_)] if is_rdf(&s, &p))
+        })
+    }
+}
+
+fn is_rdf(subject: &Term, predicate: &Term) -> bool {
+    !matches!(subject, Term::Literal(_)) && matches!(predicate, Term::NamedNode(_))
 }
 
 pub(crate) struct Plan {
@@ -74,6 +102,34 @@ fn ask_has_modifier(text: &str) -> bool {
         if *lit == Literal::from(true))
 }
 
+// Whether a valid query uses the keyword HAVING. The algebra shows it as a
+// filter if there is no group. Another spelling renames a variable, an IRI, a
+// text or a comment with this word consistently, but is not a keyword. No
+// word of the query may already have the new spelling.
+fn has_having(text: &str) -> bool {
+    let mut bytes = text.as_bytes().to_vec();
+    let lower = text.to_ascii_lowercase();
+    let is_new = |c: &char| *c != 'g' && !lower.contains(&format!("havin{c}"));
+    let Some(letter) = ('a'..='z').find(is_new) else {
+        return true;
+    };
+    for (start, word) in lower.match_indices("having") {
+        bytes[start + word.len() - 1] = letter as u8;
+    }
+    let renamed = String::from_utf8(bytes).expect("only ASCII letters change");
+    SparqlParser::new().parse_query(&renamed).is_err()
+}
+
+fn can_match(pattern: &[TermPattern; 3], fact: &Fact) -> bool {
+    let mut parts = pattern.iter().zip(fact).enumerate();
+    parts.all(|(i, (part, term))| match (part, term) {
+        (TermPattern::Variable(_), _) => (0..i).all(|j| pattern[j] != *part || fact[j] == *term),
+        (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
+        (TermPattern::Literal(a), Term::Literal(b)) => a == b,
+        _ => false,
+    })
+}
+
 impl Plan {
     pub fn is_ask(&self) -> bool {
         matches!(self.form, Form::Ask)
@@ -83,22 +139,26 @@ impl Plan {
     // positive row. Keep all possible inputs to every arm, including
     // OPTIONAL, without counting unrelated padding as another choice.
     pub fn may_use(&self, fact: &Fact) -> bool {
-        self.patterns.scopes.iter().any(|scope| {
-            scope.patterns.iter().any(|pattern| {
-                pattern
-                    .iter()
-                    .zip(fact)
-                    .enumerate()
-                    .all(|(i, (part, term))| match (part, term) {
-                        (TermPattern::Variable(_), _) => {
-                            (0..i).all(|j| pattern[j] != *part || fact[j] == *term)
-                        }
-                        (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
-                        (TermPattern::Literal(a), Term::Literal(b)) => a == b,
-                        _ => false,
-                    })
-            })
-        })
+        let mut patterns = self.patterns.scopes.iter().flat_map(|s| &s.patterns);
+        patterns.any(|pattern| can_match(pattern, fact))
+    }
+
+    // The length of the longest signed term that an expression can read.
+    fn longest_read(&self, facts: &[Fact]) -> usize {
+        let scopes = &self.patterns.scopes;
+        let is_read = |part: &TermPattern| matches!(part, TermPattern::Variable(v) if scopes.iter().any(|s| s.reads(v)));
+        let mut longest = 0;
+        for pattern in scopes.iter().flat_map(|s| &s.patterns) {
+            if !pattern.iter().any(is_read) {
+                continue;
+            }
+            for fact in facts.iter().filter(|fact| can_match(pattern, fact)) {
+                for (_, term) in pattern.iter().zip(fact).filter(|(part, _)| is_read(part)) {
+                    longest = longest.max(term.to_string().len());
+                }
+            }
+        }
+        longest
     }
 
     pub fn parse(text: &str, profile: Profile) -> Result<Self> {
@@ -235,8 +295,20 @@ impl Plan {
         let mut required = form.projection().to_vec();
         required.extend_from_slice(&group);
         required.extend(legacy.keys().cloned());
+        // The view of a CONSTRUCT shows all named variables, but its answer
+        // has only those of the template.
+        let answer: Vec<_> = match &form {
+            Form::Construct { template, .. } => {
+                let variable = |part: &TermPattern| match part {
+                    TermPattern::Variable(v) => Some(v.clone()),
+                    _ => None,
+                };
+                template.iter().flatten().filter_map(variable).collect()
+            }
+            _ => form.projection().to_vec(),
+        };
         let (mut patterns, deferred) =
-            Patterns::prepare(pattern.clone(), &required, profile, false)?;
+            Patterns::prepare(pattern.clone(), &required, &answer, profile, false)?;
         if ask {
             patterns.scopes[0].ranges = legacy;
         }
@@ -257,12 +329,21 @@ impl Plan {
             || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
         {
             Some(prepare(
-                Patterns::prepare(pattern, &required, profile, true)?.1,
+                Patterns::prepare(pattern, &required, &answer, profile, true)?.1,
             )?)
         } else {
             None
         };
         let prepared = prepare(deferred)?;
+        if patterns.expressions {
+            if has_having(text) {
+                return Err(Error::UnsupportedQuery);
+            }
+            // A VERSION can ask for other boolean values.
+            prepared
+                .resolve_ebv_semantics(Some(EbvSemantics::Draft20260912))
+                .map_err(|_| Error::UnsupportedQuery)?;
+        }
         Ok(Self {
             form,
             group,
@@ -315,15 +396,27 @@ impl Plan {
     }
 
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
+        let mut max_rows = MAX_ROWS;
+        if self.patterns.expressions {
+            max_rows = max_rows.min(self.patterns.max_rows(self.longest_read(&facts))?);
+        }
         let mut graph = Graph::new();
         graph
             .apply_delta(&facts, &[])
             .map_err(|_| Error::Evaluation)?;
         let signed: HashSet<_> = facts.into_iter().collect();
-        let budget = QueryBudget {
-            max_rows: Some(MAX_ROWS),
+        let mut budget = QueryBudget {
+            max_rows: Some(max_rows),
             ..QueryBudget::unlimited()
         };
+        if self.patterns.expressions {
+            // The specification has no boolean value for an ill-typed or a
+            // tagged literal. A number beyond the engine's range must not
+            // become a double, so it refuses the whole evaluation.
+            budget.ebv_semantics = Some(EbvSemantics::Draft20260912);
+            budget.strict_numeric_capacity = true;
+            budget.max_bytes = Some(MAX_BYTES);
+        }
         // Keep the plaintext engine's original scope for a strict holder.
         // A subsequent VALUES cannot revive a mapping already filtered out.
         // For signed views evaluate bounds using the authenticated claims.
@@ -356,6 +449,16 @@ impl Plan {
                 }
                 continue;
             }
+            // The verifier can skip such a row too, for example one that has
+            // a placeholder where another row shows its term.
+            let answered = |v: &Variable| self.form.shows(&row, v);
+            if let Err(error) = self.patterns.check_expressions(&row, answered) {
+                if mode == Evaluation::StrictWallet {
+                    return Err(error);
+                }
+                unsupported |= error == Error::UnsupportedComparison;
+                continue;
+            }
             // Validate at most once per row. A comparison can consult
             // the bindings, but only a surviving row requires them.
             let inputs = LazyCell::new(|| self.patterns.inputs(&row));
@@ -384,7 +487,7 @@ impl Plan {
                         Some(Term::Literal(lit)) => satisfies(lit, *bounds, || {
                             // A public equality on a triple variable still
                             // needs a signed term in the active UNION arm.
-                            self.patterns.profile == Profile::TypedMatches
+                            self.patterns.profile.has_typed_constants()
                                 && !signed_vars.contains(var)
                                 && inputs.as_ref().is_ok_and(|vars| vars.contains(var))
                         }),
@@ -1673,7 +1776,7 @@ fn construct(
                 continue;
             };
             // SPARQL omits unbound or invalid RDF triples from the template.
-            if !matches!(s, Term::Literal(_)) && matches!(p, Term::NamedNode(_)) {
+            if is_rdf(&s, &p) {
                 graph.insert(format!("{s} {p} {o} .\n"));
                 if graph.len() > max_size {
                     return Err(Error::Capacity);

@@ -33,7 +33,7 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches, ZkRdfTypedMatches};
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfCompactMatches, ZkRdfMatches, ZkRdfTypedMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -195,6 +195,7 @@ impl AnswerPresentation {
         if self.method == sparq_zkrdf::ask_v3_iri()
             || self.method == sparq_zkrdf::matches_iri()
             || self.method == sparq_zkrdf::typed_matches_iri()
+            || self.method == sparq_zkrdf::compact_matches_iri()
         {
             sparq_zkrdf::encode_presentation(self)
         } else {

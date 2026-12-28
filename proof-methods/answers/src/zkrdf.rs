@@ -14,6 +14,9 @@ pub struct ZkRdfMatches;
 /// Authenticated matches with typed comparison constants, under a separate suite.
 pub struct ZkRdfTypedMatches;
 
+/// Typed matches with one compact range proof and visible expressions.
+pub struct ZkRdfCompactMatches;
+
 struct Available<T>(T);
 struct Separate<T>(T);
 
@@ -53,6 +56,18 @@ impl ZkRdfTypedMatches {
     }
 }
 
+impl ZkRdfCompactMatches {
+    /// As [`ZkRdfMatches::available`], using the compact matches verifier.
+    pub fn available(self) -> impl ProofMethod {
+        Available(self)
+    }
+
+    /// As [`ZkRdfMatches::separate_masks`], using the compact matches verifier.
+    pub fn separate_masks(self) -> impl ProofMethod {
+        Separate(self)
+    }
+}
+
 pub(super) const HOLDER_REFUSAL: Rejection = Rejection::ZkRdf(Error::ResultNotProvable);
 
 trait MaskedMethod {
@@ -67,6 +82,9 @@ impl MaskedMethod for ZkRdfAskV3 {
 }
 impl MaskedMethod for ZkRdfTypedMatches {
     const PROFILE: Profile = Profile::TypedMatches;
+}
+impl MaskedMethod for ZkRdfCompactMatches {
+    const PROFILE: Profile = Profile::CompactMatches;
 }
 impl MaskedMethod for ZkRdfMatches {
     const PROFILE: Profile = Profile::Matches;
@@ -114,6 +132,8 @@ pub(super) fn extended_profile(method: &Declaration) -> Option<Profile> {
         Some(Profile::Matches)
     } else if method == &ZkRdfTypedMatches.declaration() {
         Some(Profile::TypedMatches)
+    } else if method == &ZkRdfCompactMatches.declaration() {
+        Some(Profile::CompactMatches)
     } else {
         None
     }
@@ -132,7 +152,8 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
             (Profile::Ask, Key::Bbs(pk))
             | (Profile::AskV3, Key::BbsAskV3(pk))
             | (Profile::Matches, Key::BbsMatches(pk))
-            | (Profile::TypedMatches, Key::BbsTypedMatches(pk)) => Some((
+            | (Profile::TypedMatches, Key::BbsTypedMatches(pk))
+            | (Profile::CompactMatches, Key::BbsCompactMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {
                     issuer: k.issuer.clone(),

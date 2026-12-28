@@ -19,6 +19,7 @@ impl Profile {
             Self::AskV3 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
             Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
             Self::TypedMatches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_TYPED_V1_",
+            Self::CompactMatches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_COMPACT_V1_",
         }
     }
 
@@ -28,6 +29,7 @@ impl Profile {
             Self::AskV3 => b"urn:sparq:vcq:zkrdf:ground-statements:v3",
             Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
             Self::TypedMatches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:typed-v1",
+            Self::CompactMatches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:compact-v1",
         }
     }
 }

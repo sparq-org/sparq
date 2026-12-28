@@ -2109,4 +2109,4 @@ fn empty_frame(request: &QueryRequest, result: Answer) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

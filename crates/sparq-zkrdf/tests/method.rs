@@ -1648,8 +1648,12 @@ fn overlapping_issuers_can_both_be_required_for_different_rows() {
 
 #[test]
 fn a_blank_node_label_stays_within_one_basic_graph_pattern() {
-    for profile in [Profile::Matches, Profile::TypedMatches] {
-        for split in ["BIND(1 AS ?k)", "VALUES ?k { 1 }"] {
+    for profile in [
+        Profile::Matches,
+        Profile::TypedMatches,
+        Profile::CompactMatches,
+    ] {
+        for split in ["BIND(1 AS ?k)", "VALUES ?k { 1 }", "BIND(STR(?r) AS ?k)"] {
             let body = format!("{{ _:p <urn:role> ?r . {split} _:p <urn:clearance> ?c }}");
             for head in ["SELECT ?r ?c", "CONSTRUCT { ?r <urn:has> ?c }"] {
                 let query = format!("{head} {body}");
@@ -1669,6 +1673,13 @@ fn a_blank_node_label_stays_within_one_basic_graph_pattern() {
             assert_eq!(profile.declaration().admit(query), Ok(()), "{query}");
         }
     }
+    let query = "SELECT * { _:p <urn:role> ?r . BIND(STR(?r) AS ?k) _:q <urn:clearance> ?c }";
+    let admit = |query: &str| Profile::CompactMatches.declaration().admit(query);
+    assert_eq!(admit(query), Ok(()));
+    assert_eq!(
+        admit(&query.replace("_:q", "_:p")),
+        Err(Error::UnsupportedQuery)
+    );
 }
 
 #[test]
@@ -2147,7 +2158,7 @@ fn alternate_witnesses_in_one_credential_can_meet_the_byte_limit() {
                 assert_eq!(p.result, Answer::Ask(true));
                 p
             }
-            Profile::Matches | Profile::TypedMatches => {
+            Profile::Matches | Profile::TypedMatches | Profile::CompactMatches => {
                 checked_select(&req, &[(&key, both.clone())])
             }
         };
