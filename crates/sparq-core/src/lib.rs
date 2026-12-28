@@ -9815,15 +9815,19 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// Is the token at `k` a SPARQL-style `PREFIX`/`BASE` directive (keyword + whitespace)?
+/// Is the token at `k` a SPARQL-style `PREFIX`/`BASE` directive (keyword + whitespace, a
+/// comment, or the IRI of `BASE`)?
 #[cfg(feature = "parallel")]
 fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
-    let m = |kw: &[u8]| {
+    let m = |kw: &[u8], iri: bool| {
         bytes.len() > k + kw.len()
             && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
-            && matches!(bytes.get(k + kw.len()), Some(b' ' | b'\t' | b'\n' | b'\r'))
+            && match bytes[k + kw.len()] {
+                b' ' | b'\t' | b'\n' | b'\r' | b'#' => true,
+                next => iri && next == b'<',
+            }
     };
-    m(b"prefix") || m(b"base")
+    m(b"prefix", false) || m(b"base", true)
 }
 
 /// (T3) Delimit a SPARQL-style `PREFIX`/`BASE` directive starting at `start` (which
@@ -9848,7 +9852,7 @@ fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
 fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
     // Past the keyword: `PREFIX` is 6 bytes, `BASE` is 4. `is_sparql_directive_start` guarantees
-    // one of them matches at `start` followed by whitespace.
+    // one of them matches at `start`.
     let kw_len = if bytes[start..].len() >= 6 && bytes[start..start + 6].eq_ignore_ascii_case(b"prefix") {
         6
     } else {
@@ -9882,6 +9886,10 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// skipping over IRIs `<...>`, string literals (all four quote forms, with `\` escapes), and
 /// `#` comments. Returns the offset just past the `.`, or `None` if EOF is reached first
 /// (malformed/incomplete → caller falls back to the serial parser).
+///
+/// A statement may directly follow the `.` too. Such statements stay together, which is only
+/// wrong for a directive, as later chunks would miss it. No token holds `.@`, so that ends the
+/// statement. `.` and a SPARQL-style keyword may be part of a name → `None`.
 ///
 /// Blank-node syntax (`[...]` property lists, `(...)` collections, `_:` labels) needs no
 /// special handling here: in VALID Turtle a `.` followed by whitespace/EOF/`#` cannot occur
@@ -9972,7 +9980,8 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
             }
             b'.' => {
                 match bytes.get(i + 1) {
-                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#') => return Some(i + 1),
+                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'@') => return Some(i + 1),
+                    _ if is_sparql_directive_start(bytes, i + 1) => return None,
                     _ => i += 1,
                 }
             }
@@ -12972,6 +12981,46 @@ mod tests {
                 Graph::parse_to_triples(src, "turtle").is_ok(),
                 "sparq turtle path must ACCEPT well-formed Turtle: {src:?}"
             );
+        }
+    }
+
+    /// Later chunks must see a directive that has no whitespace before or in it.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn directives_without_whitespace_reach_later_chunks() {
+        let rows = ":s x:p <o> .\n".repeat(40);
+        for change in [
+            "BASE<http://b/>",
+            "base# note\n<http://b/>",
+            "PREFIX# note\n: <http://b/>",
+            // The native parser wants whitespace after these keywords.
+            #[cfg(not(feature = "native-ttl"))]
+            "@prefix:<http://b/>.@base<http://c/>.",
+            ":s x:p :o .@prefix : <http://b/> .",
+            ":s x:p <o>.@base <http://b/> .",
+            ":s x:p 1.PREFIX : <http://b/>",
+            ":s x:p \"o\"@en.Prefix : <http://b/>",
+            ":s x:p \"o\".BASE<http://b/>",
+            ":s x:p <o>.base <http://b/> :s x:p :o.",
+            // Not a directive.
+            ":s x:p :o.base .",
+            ":s x:p 1.5, 1.e3, :o.PREFIX.a .:s x:p :o .",
+        ] {
+            let header = "@prefix : <http://a/> .\n@prefix x: <http://x/> .\n@base <http://z/> .\n";
+            let text = format!("{header}{rows}{change}\n{rows}");
+            let mut dict = Dict::new();
+            let expected = parse_turtle_chunk(text.as_bytes(), &mut dict).unwrap();
+            let decode = |dict: &Dict, rows: &[[Id; 3]]| {
+                let terms = rows.iter().map(|row| row.map(|id| dict.term(id)));
+                terms.collect::<Vec<_>>()
+            };
+            for target in [2, 8] {
+                let (actual, rows) = parse_turtle_chunked(text.as_bytes(), target).unwrap();
+                assert_eq!(decode(&actual, &rows), decode(&dict, &expected), "{change:?}");
+                let trig = Graph::load_trig_chunked(text.as_bytes(), target).unwrap();
+                let serial = Graph::load_dataset_serial(&text, "trig").unwrap();
+                assert_eq!(canon_dataset(&trig), canon_dataset(&serial), "{change:?}");
+            }
         }
     }
 
