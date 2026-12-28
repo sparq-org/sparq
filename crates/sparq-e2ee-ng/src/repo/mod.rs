@@ -35,12 +35,22 @@
 //! * A commit is read under the secret whose digest the admin signed for its epoch:
 //!   in the transition its epoch starts with or, for epoch 0, in the grants. A copy
 //!   that opened under another secret is rejected, for its own id only.
-//! * A commit whose operation objects are the signed ones but cannot be read
-//!   counts, with its descendants, and changes nothing. Otherwise one publisher
-//!   could cut off what others built on top.
+//! * A delta commit names at most one operation object, a transition exactly one. A
+//!   delta commit whose operation object is the signed one but cannot be read counts,
+//!   with its descendants, and changes nothing. Otherwise one publisher could cut off
+//!   what others built on top.
 //!
 //! Replay goes by clock, then by [`ContentId`]. That order respects causality,
 //! and re-sealing a commit does not change it.
+//!
+//! ## Snapshots
+//!
+//! A [`Snapshot`] holds the state at a frontier and what is needed to judge later
+//! commits: the covered commits of its epoch, and the transition that closed each
+//! earlier epoch. After [`Repo::prune`] or [`Repo::restore`], commits of those epochs
+//! are not judged any more ([`Status::BeforeBase`]). A transition out of one is still
+//! compared with the one that closed it. If it wins, what was pruned does not
+//! count, and [`Repo::rebuild_required`] says so.
 //!
 //! ## What it does not do
 //!

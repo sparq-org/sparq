@@ -486,7 +486,7 @@ The decrypted root object is:
   5: [h'<parent commit id>', ...],
   6: h'<author public-key id>', 7: uint, / logical clock /
   8: "sparq-crdt-delta/1",      / or the token of an epoch transition /
-  9: [h'<operation-object root>', ...],
+  9: [h'<operation-object root>'],  / empty for a merge /
   10: h'<snapshot root>' / optional /,
   11: h'<author signature over fields 1..10>'
 }
@@ -534,6 +534,13 @@ record only keeps the reasons:
 - **A commit is read under the secret that the admin signed for its epoch.** Anyone who can read
   a commit can seal its commit object again, under any secret, which gives a new `CommitId`. So a
   copy under another secret is rejected for its own id only.
+- **A commit names at most one operation object.** The limits on one object then bound what a
+  reader has to fetch, decrypt and hold for a commit, and it can refuse others before it fetches
+  anything.
+- **A snapshot lists the transition that closed each earlier epoch.** A replica that deleted the
+  commits before its snapshot can then still tell whether a transition that arrives late wins, and
+  that it has to start again. The list has a digest of each topic and not the topic, so a newcomer
+  does not learn topics it has no grant for.
 - **The checks on an object are a closed list.** Whether an object can be read decides what its
   commit changes. If one receiver refused an odd padding class that another accepts, their
   datasets would differ for good, and nothing would report it.

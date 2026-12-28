@@ -275,6 +275,7 @@ inbox.add_block(&bytes)?;                     // fetch what inbox.missing() name
 for (sealed, commit) in inbox.take_ready() {
     store(sealed);
     let report = repo.admit(commit);          // see report.status, report.superseded
+    // Status::Evicted: not held. Offer it again after its parents.
 }
 for id in repo.missing().collect::<Vec<_>>() { inbox.want(id); }
 dataset.update(&repo)?;                       // dataset.state().state(): the quads
@@ -298,7 +299,11 @@ let sealed = draft.seal(&k_read, &publisher)?;
 - **A transition closes its epoch.** An old-epoch commit counts only if the
   transition descends from it. The others are in `Report::superseded`, and nothing
   re-issues them for you. Ask the user before re-issuing if there are
-  `conflicting_transitions()` or if the commit had already counted.
+  `conflicting_transitions()` or if the commit had already counted. Do not re-issue
+  what is in `Report::before_base`: it is older than the base snapshot, which contains
+  it if it counts.
+- **One commit, one payload.** A delta commit names at most one operation object.
+  `seal` refuses more, and so do receivers.
 - **An odd object is not a malformed one.** A larger padding class than needed, padding that is
   not zero, and any order of positions are accepted on every replica. Do not add checks of your
   own: they would make replicas differ. Annex A of `site/specs/e2ee-sparql.typ` is the full list.
@@ -309,7 +314,11 @@ let sealed = draft.seal(&k_read, &publisher)?;
   transition has been admitted. Report new grants with `note_grant`.
 - **Pruning is final.** `prune(&snapshot)` drops the covered commits. Persist the
   snapshot first, and prune only what is known to have reached the admin; otherwise
-  `rebuild_required()` can name a transition this replica cannot adopt.
+  `rebuild_required()` can name a transition this replica cannot adopt. A snapshot lists
+  the transitions before it, so this also works after `Repo::restore`, once the
+  transition is admitted again.
+- **`Inbox` has one size limit** for blocks, half-read commits and commits that you did
+  not take yet. Call `take_ready` after each block. What was dropped is `missing()` again.
 
 ## Gotchas
 

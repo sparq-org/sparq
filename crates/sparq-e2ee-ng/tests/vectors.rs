@@ -17,7 +17,7 @@ use sha2::{Digest, Sha512};
 use sparq_e2ee_ng::capability::{
     base_grant, unwrap_capability, Authority, BranchReadSecret, Capability, ScopedBranch, Validity,
 };
-use sparq_e2ee_ng::cbor::Limits;
+use sparq_e2ee_ng::cbor::{enc_bytes, enc_map, enc_uint, Limits};
 use sparq_e2ee_ng::envelope::{
     open_block, seal_block, BlockContext, BlockEnvelope, Commit, ObjectKind,
 };
@@ -28,6 +28,7 @@ use sparq_e2ee_ng::ids::{
 };
 use sparq_e2ee_ng::keyschedule::{block_key, block_key_commitment, object_key, read_secret_digest};
 use sparq_e2ee_ng::object::{seal_object_deterministic, ObjectLayout, ObjectLimits, SealedObject};
+use sparq_e2ee_ng::repo::Snapshot;
 use sparq_e2ee_ng::sign::{PublicVerifyingKey, SecretSigningKey};
 use sparq_e2ee_ng::suite::AEAD_NONCE_LEN;
 use sparq_e2ee_ng::wrap::{wrap_with, RecipientSecretKey, WrappedSecret};
@@ -56,6 +57,17 @@ const COMMIT_PLAINTEXT: &str = concat!(
     "742d64656c74612f3109815820050505050505050505050505050505050505050505050505050505",
     "05050505050b58404815478d50159ddf14c4da333957055ff74fc61e978e4fa5ca3f53c6e255da55",
     "446b0e1095faae2c34f02ee2cf2655ff0db6147704e848c2e2f3ed2143db2d05",
+);
+const SNAPSHOT: &str = concat!(
+    "a8010002582001010101010101010101010101010101010101010101010101010101010101010358",
+    "20020202020202020202020202020202020202020202020202020202020202020204020558200909",
+    "09090909090909090909090909090909090909090909090909090909090906584808080808080808",
+    "08080808080808080808080808080808080808080808080808090909090909090909090909090909",
+    "0909090909090909090909090909090909000000000000002a074573746174650858900000000000",
+    "000000a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0b0b0b0b0b0",
+    "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b00000000000000001a1a1a1a1a1",
+    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+    "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
 );
 // Decides the replay order and which of two competing transitions counts.
 const COMMIT_CONTENT_ID: &str =
@@ -400,6 +412,32 @@ fn vector_commit_plaintext_verifies() {
 
 /// All members have to take the same signatures as valid, so the ones that common
 /// checks disagree on are refused.
+/// A snapshot in epoch 2 that covers one commit and lists the two epochs before it.
+/// Its state is opaque here.
+#[test]
+fn vector_snapshot() {
+    let (_k, repo, branch, _object, _admin) = common();
+    let covered = [&[8; 32][..], &[9; 32], &42u64.to_be_bytes()].concat();
+    let closed = [
+        [&0u64.to_be_bytes()[..], &[0xa0; 32], &[0xb0; 32]].concat(),
+        [&1u64.to_be_bytes()[..], &[0xa1; 32], &[0xb1; 32]].concat(),
+    ];
+    let bytes = enc_map(vec![
+        (1, enc_uint(0)),
+        (2, enc_bytes(repo.as_bytes())),
+        (3, enc_bytes(branch.as_bytes())),
+        (4, enc_uint(2)),
+        (5, enc_bytes(&[9; 32])),
+        (6, enc_bytes(&covered)),
+        (7, enc_bytes(b"state")),
+        (8, enc_bytes(&closed.concat())),
+    ]);
+    assert_eq!(hex::encode(&bytes), SNAPSHOT);
+    let snapshot = Snapshot::decode(&bytes).unwrap();
+    assert_eq!(snapshot.encode(), bytes);
+    assert_eq!((snapshot.label().epoch, snapshot.state()), (Epoch(2), &b"state"[..]));
+}
+
 #[test]
 fn vector_refused_signatures() {
     let mut commit =

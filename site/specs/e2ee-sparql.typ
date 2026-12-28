@@ -559,7 +559,8 @@ SPARQL-CRDT dataset. The encryption layer moves exact octets and never looks ins
 #req("ED-2", ng)[
   Field 8 of a commit that is not a transition commit #must be `sparq-crdt-delta/1`. The commit #must name
   one operation object, or none if it only merges its parents, publishes a snapshot or is the first commit
-  of the branch. The `dataset` of every envelope and snapshot #must be the IRI formed from
+  of the branch. A client can check this number before it fetches an operation object. The `dataset` of
+  every envelope and snapshot #must be the IRI formed from
   `urn:jeswr:w3id:e2ee-ng:draft:2026-07:dataset:`, the unpadded base64url form of the repository
   identifier, a colon, and the unpadded base64url form of the branch identifier. This IRI #mustnot appear
   in clear in a message to a relay.
@@ -614,7 +615,7 @@ This table shows what protects each part of Alice's delta:
   of the commit's epoch root or, if the commit has no epoch root, in the grants for epoch 0. A commit that
   opens under another secret is invalid, for that commit identifier only (`BR-6`).
 
-  If a commit names several operation objects, the client #must skip all of them. Skipping happens at the
+  Skipping happens at the
   commit's place in the replay order. It does not affect which commits count, and the client #must report
   it. A commit that names no operation object, for whatever reason, counts like any other and changes
   nothing.
@@ -658,7 +659,10 @@ remove someone.
 #req("ED-8", ng)[
   When commits that a client has counted no longer count, the client #must compute the dataset again from
   those that do. If it has deleted data that it needs for this, it #must rebuild the branch from a
-  snapshot or the full history, and report that.
+  snapshot or the full history, and report that. A client that deletes earlier epochs, or starts from a
+  snapshot, #must therefore keep the list of transition commits in field 8 of the snapshot record
+  (@sec-annex-a). It #must compare a transition commit that arrives later with the entry for the epoch that
+  this one closes. If the entry has another topic, or there is none, the two do not compete.
 ]
 
 This replaces the replica's state, unlike the epoch change of SPARQL-CRDT.
@@ -915,7 +919,7 @@ UTF-8.
 == Fixed limits
 
 A commit or transition record is invalid if it is longer than 262144 octets, names more than 1024
-parents, 4096 operation objects or 4096 publishers, has more than 64 entries in one map, including
+parents, 1 operation object or 4096 publishers, has more than 64 entries in one map, including
 ignored ones, more than 4096 elements in one array, including ignored ones, or an item more than 16 levels
 inside an ignored value. The limits on maps, arrays and levels also hold for blocks and nodes, and an ignored
 string in a node has at most 262144 octets.
@@ -1061,7 +1065,7 @@ commit = {
   6: bstr .size 32,      ; author, Ed25519 public key
   7: uint,               ; logical clock
   8: tstr,               ; content token
-  9: [* bstr .size 32],  ; root digests of operation objects
+  9: [? bstr .size 32],  ; root digest of the operation object, if any
   ? 10: bstr .size 32,   ; root digest of a snapshot object
   11: bstr .size 64      ; author signature over fields 1 to 10
 }
@@ -1094,14 +1098,21 @@ snapshot = {
   4: uint,               ; epoch of the commit that names the snapshot
   5: bstr,               ; content digests of that commit's parents, ascending
   6: bstr,               ; covered commits, ascending by commit identifier
-  7: bstr                ; SPARQL-CRDT snapshot
+  7: bstr,               ; SPARQL-CRDT snapshot
+  8: bstr                ; closed epochs, ascending
 }
 ```
 
-Fields 5 and 6 are concatenations without separators. An entry of field 6 has 72 octets: a commit identifier, its
-content digest, and its clock as eight big-endian octets. The covered commits are all ancestors, in
+Fields 5, 6 and 8 are concatenations without separators. An entry of field 6 has 72 octets: a commit
+identifier, its content digest, and its clock as eight big-endian octets. The covered commits are all ancestors, in
 the same epoch, of the commit that names the snapshot, so a client that starts from the snapshot can
 check the parents and clocks of later commits. Field 6 is empty in the snapshot of a transition commit.
+
+An entry of field 8 also has 72 octets: a closed epoch as eight big-endian octets, the SHA-256 digest of the
+octets of `urn:jeswr:w3id:e2ee-ng:draft:2026-07 epoch-topic v0` followed by the topic of that epoch, and the
+content digest of the transition commit that closed it. There is one entry for each epoch of the branch before
+field 4, starting with epoch 0. The snapshot of a transition commit has none for the epoch that this commit
+closes. Field 8 has no fixed limit, because only the administrator can close an epoch.
 
 == Capabilities
 
