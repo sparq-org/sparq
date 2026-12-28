@@ -215,9 +215,10 @@ jobs:
         run: python3 scripts/feature-matrix-tiers.py --enforce
       - name: Structural guard C1 — feature-gated test execution (sq-qcnn.31)
         # sq-qcnn.31: Fail-closed guard — every feature-gated test module or
-        # target (tests/ files with #![cfg(feature = "F")] inner attributes, OR [[test]]/
+        # target (tests/ files with #![cfg(...)] inner attributes on a feature, OR [[test]]/
         # [[bench]] Cargo.toml entries with required-features) MUST map to a CI executor
-        # (a feature-matrix leg, a coverage.sh case arm) or an explicit entry in
+        # (a feature-matrix leg, a coverage.sh case arm, a --no-default-features test step
+        # below) that really compiles it, or an explicit entry in
         # scripts/check-feature-test-execution.allowlist.json. A gated test with no
         # executor and no allowlist entry fails this gating job immediately — silently-
         # never-running tests are structurally impossible from the first commit they are
@@ -226,6 +227,7 @@ jobs:
         # already installed by the step above.
         run: |
           set -euo pipefail
+          python3 scripts/tests/test_check_feature_test_execution.py
           python3 scripts/check-feature-test-execution.py --self-test
           python3 scripts/check-feature-test-execution.py --check
       - name: Assemble matrix from .github/feature-matrix.d/*.yml
@@ -712,6 +714,12 @@ jobs:
         run: cargo doc -p sparq-geo --no-deps --no-default-features
       - name: Clippy (--no-default-features --all-targets -D warnings)
         run: cargo clippy -p sparq-geo --no-default-features --all-targets -- -D warnings
+      # sparq-text has the same default-ON `engine` feature. Its pure-index suite
+      # (tests/no_engine.rs, `#![cfg(not(feature = "engine"))]`) compiles to zero tests in
+      # every lane that keeps the defaults, so it runs here, in the same engine-less state.
+      - name: Test (-p sparq-text --no-default-features) — the pure-index suite
+        if: ${{ !cancelled() }}
+        run: cargo test -p sparq-text --no-default-features
 
   # sq-s1uy (epic sq-dnko): THE load-bearing Phase-0 deliverable. Assert the
   # lean core (sparq-core + sparq-engine) has NO dependency edge to the OPT-IN federation

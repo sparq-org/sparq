@@ -116,41 +116,108 @@ class TestComputeClosure(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Unit tests — inner cfg feature extraction
+# Unit tests — file-level cfg parsing and evaluation
 # ---------------------------------------------------------------------------
 
-class TestExtractInnerCfgFeatures(unittest.TestCase):
-    def test_simple_feature(self):
-        content = '#![cfg(feature = "my-feature")]\n\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"my-feature"}))
+class TestFileCfg(unittest.TestCase):
+    def assert_covered_by(self, content, covering, not_covering):
+        """The file must compile in under each set in ``covering`` and no other."""
+        expr = fte._file_cfg(content)
+        for wanted, feature_sets in ((True, covering), (False, not_covering)):
+            for features in feature_sets:
+                with self.subTest(content=content, features=features):
+                    executors = {"c": [frozenset(features)]}
+                    self.assertEqual(fte._is_covered("c", expr, executors), wanted)
 
-    def test_compound_all(self):
-        content = '#![cfg(all(feature = "a", feature = "b"))]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"a", "b"}))
+    def test_feature_expressions(self):
+        a, b, ab, none = {"a"}, {"b"}, {"a", "b"}, set()
+        for cfg, covering, not_covering in (
+            ('feature = "a"', [a, ab], [none, b]),
+            ('all(feature = "a", feature = "b")', [ab], [none, a, b]),
+            ('any(feature = "a", feature = "b")', [a, b, ab], [none, {"c"}]),
+            ('not(feature = "a")', [none, b], [a, ab]),
+            ('all(feature = "b", not(feature = "a"))', [b], [none, a, ab]),
+            ('not(any(feature = "a", feature = "b"))', [none], [a, b, ab]),
+            ('not(not(feature = "a"))', [a, ab], [none, b]),
+            (
+                'all(any(feature = "a", all(feature = "b", feature = "c")), not(feature = "d"),)',
+                [a, {"b", "c"}],
+                [none, b, {"a", "d"}],
+            ),
+            ("any()", [], [none, a]),
+        ):
+            self.assert_covered_by("#![cfg({})]\n".format(cfg), covering, not_covering)
 
-    def test_compound_any_conservative(self):
-        # any() treated conservatively: both features required
-        content = '#![cfg(any(feature = "x", feature = "y"))]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"x", "y"}))
+    def test_several_attributes_are_anded(self):
+        self.assert_covered_by(
+            '#![cfg(feature = "a")]\n#![allow(dead_code)]\n#![cfg(not(feature = "b"))]\n',
+            [{"a"}],
+            [set(), {"b"}, {"a", "b"}],
+        )
 
-    def test_no_feature_cfg(self):
-        content = '#![cfg(test)]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
+    def test_non_feature_predicates(self):
+        on = {"a"}
+        for predicate in (
+            "unix",
+            'target_os = "linux"',
+            'not(target_arch = "wasm32")',
+            "any(miri, unix)",
+        ):
+            self.assert_covered_by(
+                '#![cfg(all({}, feature = "a"))]'.format(predicate), [on], [set()]
+            )
+        # False on the runner, or undecidable: never covered, negated or not.
+        for predicate in ("windows", 'target_arch = "wasm32"', "miri", "not(miri)"):
+            self.assert_covered_by(
+                '#![cfg(all({}, feature = "a"))]'.format(predicate), [], [on, set()]
+            )
 
-    def test_outer_cfg_not_matched(self):
-        # #[cfg(feature = "f")] (outer attribute) is NOT matched by the inner #![...] scanner
-        content = '#[cfg(feature = "f")]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
+    def test_layout_and_comments(self):
+        # Two levels of nesting over several lines, after comments and other attributes.
+        self.assert_covered_by(
+            "// header )\n//! docs with #![cfg(feature = \"doc\")]\n/* a /* b */ */\n"
+            '#![doc = r#"a " ] quote"#]\n'
+            "#![cfg(all(\n    not(target_arch = \"wasm32\"),\n"
+            '    any(feature = "a", feature = "b")\n))]\nfn f() {}\n',
+            [{"a"}, {"b"}],
+            [set(), {"doc"}],
+        )
 
-    def test_no_cfg_at_all(self):
-        content = "fn foo() {}\n"
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
+    def test_text_that_is_not_an_inner_feature_cfg_is_ignored(self):
+        for content in (
+            "fn foo() {}\n",
+            '#[cfg(feature = "f")]\nfn foo() {}\n',
+            '// #![cfg(feature = "f")]\nfn foo() {}\n',
+            'fn foo() {}\nconst S: &str = "\n#![cfg(feature = \\"f\\")]\n";\n',
+            "#![cfg(test)]\nfn foo() {}\n",
+        ):
+            with self.subTest(content=content):
+                self.assertEqual(
+                    fte._mentioned_features(fte._file_cfg(content)), frozenset()
+                )
+
+    def test_unparseable_attribute_raises(self):
+        for content in (
+            '#![cfg(feature = "a"',
+            "#![cfg(feature = )]",
+            '#![cfg(feature = r"a")]',
+            '#![cfg(feature "a")]',
+            '#![cfg(all(feature = "a" feature = "b"))]',
+            '#![cfg(not(feature = "a", feature = "b"))]',
+            '#![cfg(feature = "a", feature = "b")]',
+            '#![cfg(feature = "a") extra]',
+            '#![cfg(all(feature = "a", // note\n feature = "b"))]',
+            '#![cfg("a")]',
+            '#![cfg_attr(unix, cfg(feature = "a"))]',
+        ):
+            with self.subTest(content=content), self.assertRaises(fte.tiers.ParseError):
+                fte._file_cfg(content)
+
+    def test_mentioned_features_mark_negation(self):
+        expr = fte._file_cfg(
+            '#![cfg(all(feature = "a", not(any(feature = "b", not(feature = "c")))))]'
+        )
+        self.assertEqual(fte._mentioned_features(expr), frozenset({"a", "!b", "c"}))
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +235,8 @@ class TestScanGatedTests(unittest.TestCase):
             )
             results = fte.scan_gated_tests(Path(tmpdir))
             self.assertEqual(len(results), 1)
-            crate, test_id, feats = results[0]
+            crate, test_id, expr = results[0]
+            feats = fte._mentioned_features(expr)
             self.assertEqual(crate, "my-crate")
             self.assertEqual(test_id, "tests/gated_test.rs")
             self.assertEqual(feats, frozenset({"my-feat"}))
@@ -206,7 +274,8 @@ class TestScanGatedTests(unittest.TestCase):
             )
             results = fte.scan_gated_tests(Path(tmpdir))
             self.assertEqual(len(results), 1)
-            crate, test_id, feats = results[0]
+            crate, test_id, expr = results[0]
+            feats = fte._mentioned_features(expr)
             self.assertEqual(crate, "my-crate")
             self.assertEqual(test_id, "[[test]] my_test")
             self.assertEqual(feats, frozenset({"my-feat"}))
@@ -229,9 +298,24 @@ class TestScanGatedTests(unittest.TestCase):
             results = fte.scan_gated_tests(Path(tmpdir))
             # One entry, union of both features
             self.assertEqual(len(results), 1)
-            _, _, feats = results[0]
+            feats = fte._mentioned_features(results[0][2])
             self.assertIn("a", feats)
             self.assertIn("b", feats)
+
+    def test_unreadable_inputs_raise_with_the_path(self):
+        """A file that cannot be understood stops the guard; it is never skipped."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crate_dir = _make_fixture_crate(
+                tmpdir, "my-crate", test_files={"odd.rs": '#![cfg(feature = "a"'}
+            )
+            with self.assertRaisesRegex(fte.tiers.ParseError, "odd.rs"):
+                fte.scan_gated_tests(Path(tmpdir))
+            (crate_dir / "tests" / "odd.rs").write_text("", encoding="utf-8")
+            (crate_dir / "Cargo.toml").write_text("[features", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fte.scan_gated_tests(Path(tmpdir))
+            with self.assertRaises(ValueError):
+                fte.executor_feature_set("my-crate", "a", Path(tmpdir))
 
 
 # ---------------------------------------------------------------------------
@@ -280,11 +364,7 @@ class TestCheckFunction(unittest.TestCase):
             allowlist: list = []
             gated = fte.scan_gated_tests(crates_dir)
 
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
+            findings = fte.find_unmapped(gated, all_executors, allowlist)
 
             self.assertEqual(findings, [])
 
@@ -302,15 +382,7 @@ class TestCheckFunction(unittest.TestCase):
             allowlist: list = []
             gated = fte.scan_gated_tests(crates_dir)
 
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append(
-                            "UNMAPPED: {}/{} requires features {{{}}}".format(
-                                crate, test_id, ", ".join(sorted(required))
-                            )
-                        )
+            findings = fte.find_unmapped(gated, all_executors, allowlist)
 
             self.assertEqual(len(findings), 1)
             self.assertIn("ungated-feat", findings[0])
@@ -329,11 +401,7 @@ class TestCheckFunction(unittest.TestCase):
             allowlist = [{"crate": "my-crate", "features": ["exotic"], "reason": "wasm-only"}]
             gated = fte.scan_gated_tests(crates_dir)
 
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
+            findings = fte.find_unmapped(gated, all_executors, allowlist)
 
             self.assertEqual(findings, [])
 
@@ -371,13 +439,55 @@ class TestCheckFunction(unittest.TestCase):
             allowlist: list = []
             gated = fte.scan_gated_tests(crates_dir)
 
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
+            findings = fte.find_unmapped(gated, all_executors, allowlist)
 
             self.assertEqual(findings, [])
+
+    def test_negated_feature_needs_an_executor_without_it(self):
+        """not(F): legs that enable F, by default or by implication, do not cover it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crates_dir = Path(tmpdir)
+            _make_fixture_crate(
+                tmpdir,
+                "my-crate",
+                features={"default": ["base"], "base": ["f"], "f": [], "g": []},
+                test_files={"off.rs": '#![cfg(not(feature = "f"))]\n#[test]\nfn t() {}'},
+            )
+            workflow = crates_dir / "workflow.yml"
+            workflow.write_text(
+                "        run: cargo test -p my-crate --no-default-features\n"
+                "        run: cargo test -p doc-only --no-default-features --doc\n"
+                "        # run: cargo test -p commented --no-default-features\n",
+                encoding="utf-8",
+            )
+            gated = fte.scan_gated_tests(crates_dir)
+            with_defaults = {
+                "my-crate": [fte.executor_feature_set("my-crate", "g", crates_dir)]
+            }
+            allow_on = [{"crate": "my-crate", "features": ["f"], "reason": "F on"}]
+            allow_off = [{"crate": "my-crate", "features": ["!f"], "reason": "F off"}]
+
+            self.assertEqual(len(fte.find_unmapped(gated, with_defaults, [])), 1)
+            self.assertEqual(len(fte.find_unmapped(gated, with_defaults, allow_on)), 1)
+            self.assertEqual(fte.find_unmapped(gated, with_defaults, allow_off), [])
+
+            feature_less = fte.load_no_default_executors(workflow)
+            self.assertEqual(feature_less, {"my-crate": [frozenset()]})
+            self.assertEqual(fte.find_unmapped(gated, feature_less, []), [])
+
+    @unittest.skipIf(fte._yaml_mod is None, "needs PyYAML")
+    def test_leg_that_runs_no_tests_is_not_an_executor(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _make_fixture_crate(tmpdir, "my-crate", features={"a": [], "b": []})
+            Path(tmpdir, "my-crate.yml").write_text(
+                "- {name: a, crate: my-crate, features: a, test: true}\n"
+                "- {name: b, crate: my-crate, features: b, test: false}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                fte.load_fragment_executors(Path(tmpdir), Path(tmpdir)),
+                {"my-crate": [frozenset({"a"})]},
+            )
 
 
 # ---------------------------------------------------------------------------

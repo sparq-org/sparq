@@ -114,8 +114,16 @@ class CfgAll(_CfgNode):
 
 
 class CfgOther(_CfgNode):
-    """Any other predicate (target_arch, etc.) that we do not need to interpret."""
-    __slots__ = ()
+    """Any other predicate (target_arch, etc.), which this detector does not interpret.
+
+    `key` and `value` (None for a bare identifier) are kept for
+    check-feature-test-execution.py, which shares this parser.
+    """
+    __slots__ = ("key", "value")
+
+    def __init__(self, key: str, value: Optional[str] = None) -> None:
+        self.key = key
+        self.value = value
 
 
 # ---------------------------------------------------------------------------
@@ -227,8 +235,9 @@ def parse_cfg(s: str) -> _CfgNode:
         return CfgAny(children) if fn_name == "any" else CfgAll(children)
 
     # Other simple predicate: bare ident or ident = "value"
-    if re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_\-]*(\s*=\s*"[^"]*")?', s):
-        return CfgOther()
+    m = re.fullmatch(r'([a-zA-Z_][a-zA-Z0-9_\-]*)(?:\s*=\s*"([^"]*)")?', s)
+    if m:
+        return CfgOther(m.group(1), m.group(2))
 
     raise ParseError("cannot parse cfg expression: {!r}".format(s[:80]))
 

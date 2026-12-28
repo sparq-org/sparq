@@ -18,28 +18,38 @@
 # running.
 #
 # SCANNED SURFACES
-#   (a) crates/*/tests/**/*.rs with any ``#![cfg(feature = "F")]`` inner attribute.
-#       The feature set extracted is the union of ALL ``feature = "F"`` references in
-#       any ``#![cfg(...)]`` attribute in the file (conservative: AND semantics for
-#       compound cfg — see LIMITATIONS below).
+#   (a) crates/*/tests/**/*.rs whose file-level ``#![cfg(...)]`` attributes mention a
+#       feature. The attributes are parsed and ANDed into one cfg expression.
 #   (b) [[test]] / [[bench]] entries in crates/*/Cargo.toml with required-features.
 #
 # CI EXECUTORS (each may cover a gated test)
 #   1. Feature-matrix leg: .github/feature-matrix.d/*.yml, assembled by
 #      scripts/assemble-feature-matrix.py. A leg covers a test when the leg's crate
-#      matches AND the executor's ACTIVATED feature set (default features + explicit
-#      features + transitive implications from the crate's [features] table) is a
-#      superset of the test's required features.
+#      matches AND the test's cfg expression is TRUE under the executor's ACTIVATED
+#      feature set (default features + explicit features + transitive implications
+#      from the crate's [features] table) on the CI runner target. ``any`` needs one
+#      operand, ``all`` every operand, and ``not(feature = "F")`` an executor that
+#      leaves F off. A predicate this script cannot decide never counts as covered.
 #   2. coverage.sh measure() feature-set: scripts/coverage.sh measure() case-arm
-#      features for each PER_COMMIT_CRATE. Same superset check.
-#   3. Explicit allowlist: scripts/check-feature-test-execution.allowlist.json.
+#      features for each PER_COMMIT_CRATE. Same evaluation.
+#   3. A `run: cargo test -p <crate> --no-default-features` step of
+#      .github/workflows/feature-matrix.yml. Same evaluation, with every feature off.
+#   4. Explicit allowlist: scripts/check-feature-test-execution.allowlist.json.
 #      Each entry covers a specific (crate, features) pair with a written reason.
+#      A feature under ``not(...)`` is spelled "!F" there, so an entry for F never
+#      excuses a test that needs F off.
 #
 # LIMITATIONS
-#   - ``cfg(any(feature = "X", feature = "Y"))`` is treated conservatively as
-#     requiring BOTH X and Y (the union of all feature names in any cfg attribute).
-#     A test that only needs X OR Y might be falsely reported if neither executor
-#     provides both. Such tests should be added to the allowlist with a note.
+#   - Non-feature predicates are decided for the x86_64 Linux runners only
+#     (RUNNER_TARGET / RUNNER_FLAGS); any other predicate (``miri``, ``panic``, a custom
+#     ``--cfg``) is undecidable, so a test that depends on it is reported.
+#   - Parse errors stop the script. Besides malformed attributes that covers valid but
+#     unsupported ones: comments, raw strings or a trailing comma directly inside
+#     ``#![cfg(...)]``, and ``#![cfg_attr(..., cfg(...))]``.
+#   - The allowlist key is the set of features mentioned, so it does not distinguish
+#     ``any(X, Y)`` from ``all(X, Y)`` when no executor covers either.
+#   - A feature that only another package's feature or Cargo's unification switches on
+#     is not seen as active.
 #   - Example targets (``[[example]]``) and ``bin`` / ``lib`` targets are NOT
 #     scanned — only ``[[test]]``/``[[bench]]`` with required-features and tests/
 #     files with inner cfg attributes. Inline ``#[cfg(feature = "F")] #[test] fn...``
@@ -63,6 +73,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -84,8 +95,23 @@ except ImportError:  # pragma: no cover
     _yaml_mod = None  # type: ignore[assignment]  # fallback: subprocess
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_tiers():
+    """Import feature-matrix-tiers.py (a hyphenated name), which owns the cfg parser."""
+    path = REPO_ROOT / "scripts" / "feature-matrix-tiers.py"
+    spec = importlib.util.spec_from_file_location("feature_matrix_tiers", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+tiers = _load_tiers()
+
 CRATES_DIR = REPO_ROOT / "crates"
 FRAGMENT_DIR = REPO_ROOT / ".github" / "feature-matrix.d"
+FEATURE_MATRIX_YML = REPO_ROOT / ".github" / "workflows" / "feature-matrix.yml"
 COVERAGE_SH = REPO_ROOT / "scripts" / "coverage.sh"
 ALLOWLIST_PATH = REPO_ROOT / "scripts" / "check-feature-test-execution.allowlist.json"
 
@@ -127,13 +153,13 @@ def _compute_closure(enabled: frozenset[str], features_table: dict[str, list[str
 
 
 def _load_features_table(cargo_toml: Path) -> dict[str, list[str]]:
-    """Return the ``[features]`` table from a Cargo.toml, or {} on any error."""
-    try:
-        with open(cargo_toml, "rb") as fh:
-            data = tomllib.load(fh)
-        return data.get("features", {})
-    except Exception:
-        return {}
+    """Return the ``[features]`` table from a Cargo.toml.
+
+    Errors propagate: a table silently read as empty would make a default-ON feature
+    look off, and so mark a ``not(feature = ...)`` test as covered.
+    """
+    with open(cargo_toml, "rb") as fh:
+        return tomllib.load(fh).get("features", {})
 
 
 def executor_feature_set(
@@ -203,7 +229,7 @@ def load_fragment_executors(
     fragment_dir: Path,
     crates_dir: Path,
 ) -> dict[str, list[frozenset[str]]]:
-    """Return ``{crate: [frozenset(activated_features), ...]}``, one per matrix leg."""
+    """Return ``{crate: [frozenset(activated_features), ...]}``, one per tested leg."""
     if _yaml_mod is not None:
         legs = _load_legs_via_yaml(fragment_dir)
     else:
@@ -211,6 +237,8 @@ def load_fragment_executors(
 
     executors: dict[str, list[frozenset[str]]] = {}
     for leg in legs:
+        if leg.get("test") is False:  # build + clippy only: runs no test
+            continue
         crate = str(leg["crate"])
         features_csv = str(leg.get("features", ""))
         activated = executor_feature_set(crate, features_csv, crates_dir)
@@ -327,6 +355,25 @@ def load_coverage_executors(
 
 
 # ---------------------------------------------------------------------------
+# CI executor loading — --no-default-features steps
+# ---------------------------------------------------------------------------
+
+def load_no_default_executors(workflow: Path) -> dict[str, list[frozenset[str]]]:
+    """Return ``{crate: [frozenset()]}`` for the plain feature-less test steps.
+
+    Only the exact one-line form counts; a step with further flags may filter tests.
+    """
+    return {
+        crate: [frozenset()]
+        for crate in re.findall(
+            r"^ +run: cargo test -p (\S+) --no-default-features$",
+            workflow.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    }
+
+
+# ---------------------------------------------------------------------------
 # Allowlist loading
 # ---------------------------------------------------------------------------
 
@@ -375,41 +422,79 @@ def _allowlist_covers(
 # Test surface scanning
 # ---------------------------------------------------------------------------
 
-def _extract_inner_cfg_features(content: str) -> frozenset[str]:
-    """Extract feature names from ``#![cfg(...)]`` inner attributes in a file.
+# What the CI executors compile for: x86_64 Linux runners.
+RUNNER_TARGET = {"target_os": "linux", "target_arch": "x86_64", "target_family": "unix"}
+RUNNER_FLAGS = {"unix": True, "windows": False}
 
-    Conservatively collects ALL ``feature = "F"`` references in any
-    ``#![cfg(...)]`` attribute (simple, all(), any(), nested forms). Returns
-    the union as a frozenset. Returns frozenset() when no feature cfgs are found.
+_FILE_CFG = re.compile(r"#\s*!\s*\[\s*(cfg(?:_attr)?)\s*\(")
 
-    NOTE: ``any()`` compound forms are treated as AND (requiring all mentioned
-    features) for fail-closed conservatism — see the LIMITATIONS note at the top.
+
+def _file_cfg(content: str) -> tiers.CfgAll:
+    """AND together the ``#![cfg(...)]`` inner attributes of a source file.
+
+    Raises tiers.ParseError on an attribute that cannot be read with certainty.
     """
-    features: set[str] = set()
-    for m in re.finditer(
-        r"#!\[cfg\([^)]*(?:\([^)]*\)[^)]*)*\)\]",
-        content,
-    ):
-        expr = m.group(0)
-        for feat_m in re.finditer(r'feature\s*=\s*"([^"]+)"', expr):
-            features.add(feat_m.group(1))
-    return frozenset(features)
+    # Comments and strings are masked at unchanged offsets, so only real code matches.
+    masked = tiers._sanitize_for_cfg_scan(content)
+    exprs = []
+    for m in _FILE_CFG.finditer(masked):
+        start = m.end()
+        inner, end = tiers._extract_balanced_parens(masked, start - 1)
+        if m.group(1) == "cfg_attr":
+            if re.search(r"\bcfg\b", inner):
+                raise tiers.ParseError("cfg nested in cfg_attr is not supported")
+        elif not masked[end:].lstrip().startswith("]"):
+            raise tiers.ParseError("unexpected content after cfg(...)")
+        else:
+            exprs.append(tiers.parse_cfg(content[start : end - 1]))
+    return tiers.CfgAll(exprs)
+
+
+def _evaluate(node: tiers._CfgNode, activated: frozenset[str]) -> bool | None:
+    """Value of a cfg expression for one executor; None when it cannot be decided."""
+    if isinstance(node, tiers.CfgFeature):
+        return node.name in activated
+    if isinstance(node, tiers.CfgTest):
+        return True
+    if isinstance(node, tiers.CfgNot):
+        value = _evaluate(node.inner, activated)
+        return None if value is None else not value
+    if isinstance(node, (tiers.CfgAny, tiers.CfgAll)):
+        values = [_evaluate(expr, activated) for expr in node.exprs]
+        decisive = isinstance(node, tiers.CfgAny)  # one such operand settles the result
+        if decisive in values:
+            return decisive
+        return None if None in values else not decisive
+    if node.value is None:
+        return RUNNER_FLAGS.get(node.key)
+    return node.value == RUNNER_TARGET[node.key] if node.key in RUNNER_TARGET else None
+
+
+def _mentioned_features(node: tiers._CfgNode, negated: bool = False) -> frozenset[str]:
+    """Features an expression mentions, with "!" before those it needs OFF."""
+    if isinstance(node, tiers.CfgFeature):
+        return frozenset({"!" + node.name if negated else node.name})
+    if isinstance(node, tiers.CfgNot):
+        return _mentioned_features(node.inner, not negated)
+    return frozenset().union(
+        *(_mentioned_features(expr, negated) for expr in getattr(node, "exprs", ()))
+    )
 
 
 def scan_gated_tests(
     crates_dir: Path,
-) -> list[tuple[str, str, frozenset[str]]]:
+) -> list[tuple[str, str, tiers._CfgNode]]:
     """Scan crates_dir for feature-gated tests.
 
-    Returns ``[(crate_name, test_identifier, required_features), ...]``.
+    Returns ``[(crate_name, test_identifier, cfg_expression), ...]``.
     ``test_identifier`` is one of:
       - ``"tests/<relpath>.rs"`` for a tests/ file with ``#![cfg(feature = ...)]``
       - ``"[[test]] <name>"`` or ``"[[bench]] <name>"`` for a Cargo.toml target
 
-    Each (crate_name, test_identifier) pair appears at most once (the feature set
-    is the union across all inner cfg attributes in the file).
+    Each (crate_name, test_identifier) pair appears at most once. An unreadable or
+    unparseable file raises: skipping it could hide a test that never runs.
     """
-    gated: list[tuple[str, str, frozenset[str]]] = []
+    gated: list[tuple[str, str, tiers._CfgNode]] = []
     seen_ids: set[tuple[str, str]] = set()
 
     for crate_name in sorted(os.listdir(crates_dir)):
@@ -420,27 +505,23 @@ def scan_gated_tests(
         if tests_dir.is_dir():
             for rs_file in sorted(tests_dir.rglob("*.rs")):
                 try:
-                    content = rs_file.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                features = _extract_inner_cfg_features(content)
-                if not features:
+                    expr = _file_cfg(rs_file.read_text(encoding="utf-8"))
+                except tiers.ParseError as err:
+                    raise tiers.ParseError("{}: {}".format(rs_file, err)) from err
+                if not _mentioned_features(expr):
                     continue
                 rel = str(rs_file.relative_to(crate_dir / "tests"))
                 test_id = "tests/{}".format(rel)
                 key = (crate_name, test_id)
                 if key not in seen_ids:
                     seen_ids.add(key)
-                    gated.append((crate_name, test_id, features))
+                    gated.append((crate_name, test_id, expr))
 
         # --- (b) [[test]] / [[bench]] Cargo.toml targets with required-features ---
         cargo_toml = crate_dir / "Cargo.toml"
         if cargo_toml.is_file():
-            try:
-                with open(cargo_toml, "rb") as fh:
-                    data = tomllib.load(fh)
-            except Exception:
-                continue
+            with open(cargo_toml, "rb") as fh:
+                data = tomllib.load(fh)
             for section_key in ("test", "bench"):
                 for target in data.get(section_key, []):
                     required = target.get("required-features", [])
@@ -451,7 +532,8 @@ def scan_gated_tests(
                     key = (crate_name, test_id)
                     if key not in seen_ids:
                         seen_ids.add(key)
-                        gated.append((crate_name, test_id, frozenset(required)))
+                        expr = tiers.CfgAll([tiers.CfgFeature(feat) for feat in required])
+                        gated.append((crate_name, test_id, expr))
 
     return gated
 
@@ -462,14 +544,36 @@ def scan_gated_tests(
 
 def _is_covered(
     crate: str,
-    required_features: frozenset[str],
+    expr: tiers._CfgNode,
     all_executors: dict[str, list[frozenset[str]]],
 ) -> bool:
-    """Return True if any executor for ``crate`` activates all ``required_features``."""
-    for activated in all_executors.get(crate, []):
-        if required_features.issubset(activated):
-            return True
-    return False
+    """Return True if some executor for ``crate`` definitely compiles the test in."""
+    return any(
+        _evaluate(expr, activated) is True for activated in all_executors.get(crate, [])
+    )
+
+
+def find_unmapped(
+    gated: list[tuple[str, str, tiers._CfgNode]],
+    all_executors: dict[str, list[frozenset[str]]],
+    allowlist: list[dict[str, object]],
+) -> list[str]:
+    """One message per gated test with neither an executor nor an allowlist entry."""
+    findings: list[str] = []
+    for crate, test_id, expr in gated:
+        features = _mentioned_features(expr)
+        if _is_covered(crate, expr, all_executors) or any(
+            _allowlist_covers(entry, crate, features) for entry in allowlist
+        ):
+            continue
+        findings.append(
+            "UNMAPPED: {}/{} is gated on features {{{}}} "
+            "but no CI executor covers it and it has no allowlist entry "
+            "(see scripts/check-feature-test-execution.allowlist.json)".format(
+                crate, test_id, ", ".join(sorted(features))
+            )
+        )
+    return findings
 
 
 def check(
@@ -477,6 +581,7 @@ def check(
     fragment_dir: Path,
     coverage_sh: Path,
     allowlist_path: Path,
+    workflow: Path = FEATURE_MATRIX_YML,
 ) -> tuple[bool, list[str]]:
     """Run the C1 structural guard over ``crates_dir``.
 
@@ -491,29 +596,11 @@ def check(
     allowlist = load_allowlist(allowlist_path)
 
     all_executors: dict[str, list[frozenset[str]]] = {}
-    for src in (matrix_execs, cov_execs):
+    for src in (matrix_execs, cov_execs, load_no_default_executors(workflow)):
         for crate, activated_list in src.items():
             all_executors.setdefault(crate, []).extend(activated_list)
 
-    # Scan for feature-gated tests
-    gated = scan_gated_tests(crates_dir)
-
-    findings: list[str] = []
-    for crate, test_id, required_features in gated:
-        if _is_covered(crate, required_features, all_executors):
-            continue
-        if any(_allowlist_covers(e, crate, required_features) for e in allowlist):
-            continue
-        findings.append(
-            "UNMAPPED: {}/{} requires features {{{}}} "
-            "but no CI executor covers it and it has no allowlist entry "
-            "(see scripts/check-feature-test-execution.allowlist.json)".format(
-                crate,
-                test_id,
-                ", ".join(sorted(required_features)),
-            )
-        )
-
+    findings = find_unmapped(scan_gated_tests(crates_dir), all_executors, allowlist)
     return (len(findings) == 0, findings)
 
 
@@ -537,10 +624,6 @@ def run_self_test(fixture_crates_dir: Path) -> bool:
         )
         return False
 
-    # Empty executor sources — the fixture has no CI executors by design
-    empty_executors: dict[str, list[frozenset[str]]] = {}
-    empty_allowlist: list[dict[str, object]] = []
-
     gated = scan_gated_tests(fixture_crates_dir)
     if not gated:
         sys.stderr.write(
@@ -551,18 +634,8 @@ def run_self_test(fixture_crates_dir: Path) -> bool:
         )
         return False
 
-    findings: list[str] = []
-    for crate, test_id, required_features in gated:
-        if not _is_covered(crate, required_features, empty_executors):
-            if not any(
-                _allowlist_covers(e, crate, required_features) for e in empty_allowlist
-            ):
-                findings.append(
-                    "UNMAPPED: {}/{} -> {{{}}}".format(
-                        crate, test_id, ", ".join(sorted(required_features))
-                    )
-                )
-
+    # No executors and no allowlist, by design of the fixture.
+    findings = find_unmapped(gated, {}, [])
     if findings:
         print(
             "self-test PASSED: detector correctly found {} violation(s) "
