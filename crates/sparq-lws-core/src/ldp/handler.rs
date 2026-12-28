@@ -151,6 +151,7 @@ pub struct LdpState<S: Store> {
     pub store: S,
     /// The process lifecycle, when served behind [`crate::drain::Drain::wrap`]: background store
     /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
+    #[cfg(not(target_arch = "wasm32"))]
     pub drain: Option<crate::drain::Drain>,
     /// [GPT-5.6] sq-r1ei8: request-local snapshot barrier shared by LDP writes
     /// and the optional SPARQL endpoint. Queries hold a read guard while they

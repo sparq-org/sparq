@@ -140,8 +140,8 @@ name: docs-quality
 
 on:
   pull_request:
-    # + ready_for_review so the un-draft moment re-runs this lane.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts run this lane too, so ready_for_review would only repeat it for the same head.
+    types: [opened, synchronize, reopened]
   # Merge queue (if enabled): docs-quality also runs on the queue's merge_group ref. The concurrency group below uses
   # `github.event.pull_request.number || github.ref`, which falls back to the unique
   # merge_group ref — no cross-event collision.
@@ -186,11 +186,11 @@ jobs:
         # Consumers here: skill-frontmatter + the ci-scripts selection-wiring inspection.
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Install typos
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: typos@1.47.2
       - name: Install lychee (for the site-links self-test)
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: lychee@0.23.0
 
@@ -359,6 +359,14 @@ jobs:
         run: python3 scripts/check-raw-commitment-signers.py
       - name: Self-test raw commitment signer inventory
         run: python3 scripts/tests/test_raw_commitment_signers.py
+
+      # Machine-readable data of the ZK SPARQL specifications (site/public/ns/vcq). The
+      # requirement list and the proof method declarations must match the Typst sources.
+      # Standard library only, no Typst, no network.
+      - name: vcq requirement list is current — GATING
+        run: python3 site/scripts/gen-vcq-requirements.py --check
+      - name: vcq proof method declarations match the specifications — GATING
+        run: python3 site/scripts/check-vcq-methods.py
 
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
@@ -574,15 +582,13 @@ jobs:
       # No compile / no files / no subprocess (mirrors perf-gate.py --self-test in bench.yml).
       - name: Self-test coverage-gate.py (ratchet + monotonicity aggregation logic)
         run: python3 scripts/coverage-gate.py --self-test
-      # sq-6vshe.6: the demotion auto-bead filer's PURE logic (id derivation +
-      # per-lane dedupe + append-only JSONL + log-tail truncation + issue-body assembly).
-      # It fires from fuzz.yml's randomized-run failure path (and any future demoted lane),
-      # so a regression in the filer must be caught HERE — on every PR — not only when a
-      # lane finally fails. Hermetic: no gh, no repo writes (mirrors coverage-gate.py
-      # --self-test; same stdlib-only, no-deps pattern as the differential filer's inline
-      # self-test in differential.yml).
-      - name: Self-test demoted-lane failure filer (id/dedupe/append/log-tail logic)
-        run: python3 scripts/ci-file-demoted-lane-failure.py --self-test
+      # The scripts that tell someone about a red nightly run only fire on a failure, so
+      # their logic is tested here, along with the rule that every `schedule:` workflow is
+      # on the nightly-alerts.yml list. Hermetic: the GitHub API is faked.
+      - name: Test the nightly failure alerts (every scheduled lane covered)
+        run: |
+          python3 scripts/tests/test_nightly_alerts.py
+          python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's
       # "Hard zone" step, which is guarded `github.event_name != 'schedule' && github.ref ==
@@ -813,9 +819,9 @@ jobs:
       # sq-gum8.13 (epic sq-gum8, paper factory F1): the fail-closed EVIDENCE-BINDING
       # verifier (scripts/verify-paper-evidence.py) upgrades every paper-evidence number's
       # source-trace from ASSERTED to MACHINE-VERIFIED — a canonical record's value must still
-      # MATCH its committed source (json-pointer / rust-anchor / doc-anchor) or sit on the
-      # shrink-only allowlist, else the paper build aborts (a ratchet rise or a rename can no
-      # longer silently republish a stale headline). The verifier is also wired into the paper
+      # MATCH its committed source through its `binding` (this self-test also requires the
+      # shrink-only allowlist to be empty), else the paper build aborts (a ratchet rise or a rename can no longer
+      # silently republish a stale headline). The verifier is also wired into the paper
       # build boundary (site/scripts/build-papers.mjs). Its --self-test is NON-VACUOUS: a
       # value-DRIFT fixture and a MISSING/renamed-anchor fixture each exit non-zero while the real
       # evidence file passes; it also proves the shrink-only ratchet (allowlist-grew / stale-entry)
@@ -903,8 +909,8 @@ jobs:
         run: bash scripts/tests/test_js_sbom_external_devdep.sh
       - name: Self-test native composition fail-closed input selection
         run: python3 scripts/tests/test_ci_native_composition_paths.py
-      # The change-based test-selection stack (scripts/ci_select.py, still used by
-      # codeql.yml's change detection and fv_select.py) and its ownership map:
+      # The change-based test-selection stack (scripts/ci_select.py, used by ci-fast.yml
+      # through ci_fast_scope.py, codeql.yml and fv_select.py) and its ownership map:
       #   * test_ci_select.py       — the affected-set selector (sq-fmx4u.1):
       #     closure math, §4.1 full-run triggers, fail-closed error paths, the
       #     shadow/filterset wiring hooks. Hermetic (synthetic metadata; the one
@@ -915,6 +921,10 @@ jobs:
         run: python3 scripts/tests/test_ci_select.py
       - name: Self-test path-ownership map + out-of-crate-input audit (sq-fmx4u.2)
         run: python3 scripts/tests/test_path_ownership.py
+      - name: ci-fast crate selection (fail-closed scope + workflow wiring)
+        run: python3 scripts/tests/test_ci_fast_scope.py
+      - name: ci-fast replaces superseded runs without waiting for them
+        run: python3 scripts/tests/test_ci_fast_concurrency.py
       # sq-6vshe.15 / #5213 / #5214: cache + artifact posture — single-line YAML
       # properties that are INVISIBLE when absent: `save-if` (main only) on every
       # rust-cache step in a workflow that runs on branch refs, explicit `shared-key`s
@@ -1203,7 +1213,7 @@ jobs:
         # this advisory job. Swallowing
         # at the step makes the job conclude success while the findings still print.
         continue-on-error: true
-        uses: vale-cli/vale-action@518a9136acc6e6668ce7c00d367051e0941e87ff # v3.0.0
+        uses: vale-cli/vale-action@c8d0903ea2284a85b26b152d5527817dab41f796 # v3.0.1
         with:
           version: 3.9.1
           files: '["README.md","AGENTS.md","CONTRIBUTING.md","SECURITY.md","skills","docs","crates"]'
