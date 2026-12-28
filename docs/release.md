@@ -142,7 +142,7 @@ measurement (e.g. `bench/qlever-baselines.md`). Add the compare/tag link at the 
 ### v0.1.9
 
 Same pipeline as v0.1.8, well outside the 24-hour interval, so no cadence exception. Confirm
-the `npm ci with the publish npm` job in `js.yml` is green on the version PR's head. After the
+the `npm ci with the publish npm` step in `js.yml` is green on the version PR's head. After the
 tag's `release.yml` run, dispatch `publish.yml` at the tag for the three npm packages and
 PyPI; `publish_solid_server_native` stays off.
 
@@ -168,7 +168,7 @@ mode only), and crates.io still waits on the §4 bootstrap.
 The v0.1.7 `@sparq-org/sparq` npm publish failed at `npm ci` (solid-server,
 eyereasoner-compat and PyPI did publish): npm 11 refused the lock because the solid-server
 manifest pinned native packages that were not on npm. v0.1.8 carries the fix (pins are
-added at publish time by `native/pin.mjs`) and the `npm ci with the publish npm` job in
+added at publish time by `native/pin.mjs`) and the `npm ci with the publish npm` step in
 `js.yml`, which runs on every version PR; check it is green before merging, since only
 `ci-fast` is required.
 

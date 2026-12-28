@@ -321,6 +321,7 @@ jobs:
           # matrix jobs do not clobber each other and neither is confused with the stable
           # workspace build in ci.yml or the miri/asan sysroots.
           key: kani-${{ matrix.suite.crate }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Install the cargo-kani driver from crates.io (--locked for a reproducible resolve),
       # then fetch the matching CBMC + Kani backend. `cargo install` is itself SHA-resolved
       # against the crates.io index + the workspace lockfile semantics; no extra third-party

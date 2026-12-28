@@ -92,6 +92,7 @@ on:
       - "zk/sparql-evaluator/model/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
+      - ".github/actions/wasm-bindgen/**"
       - "scripts/zk_query_ci.py"
       - "scripts/check-zk-toolchain-gate.py"
       - "scripts/tests/test_zk_query_ci.py"
@@ -128,6 +129,7 @@ on:
       - "zk/sparql-evaluator/model/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
+      - ".github/actions/wasm-bindgen/**"
       - "scripts/zk_query_ci.py"
       - "scripts/check-zk-toolchain-gate.py"
       - "scripts/tests/test_zk_query_ci.py"
@@ -204,6 +206,7 @@ jobs:
       - name: Install package gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - uses: ./.github/actions/noir-toolchain
+      - uses: ./.github/actions/wasm-bindgen
       - name: Add portable package target
         run: rustup target add wasm32-unknown-unknown
       - name: Cache native query catalogue compilations
@@ -227,8 +230,6 @@ jobs:
           # The runner context is unavailable in job-level env.
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
           export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
           npm ci --prefix js/zk-query --ignore-scripts
           node js/zk-query/scripts/build.mjs
           node js/zk-query/scripts/build-circuits.mjs
