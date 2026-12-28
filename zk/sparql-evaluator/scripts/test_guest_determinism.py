@@ -424,6 +424,7 @@ class GuestDeterminismTests(unittest.TestCase):
         self.assertEqual({case["id"] for case in cases}, {
             "distinct-values", "count-distinct-values", "concat-distinct-values",
             "cyclic-variable-bgp", "canonical-blank-table", "regex-replace-captures",
+            "credential-graph-issuers",
         })
         self.assertIn("VALUES", next(c["query"] for c in cases if c["id"] == "distinct-values"))
 

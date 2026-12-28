@@ -79,7 +79,7 @@ def census(records, campaign):
         expected = {(campaign, name, "eddsa-rdfc-2022", "revealed", 1, 32) for name in ids}
     else:
         ids = {case["id"] for case in json.loads((fixtures / "determinism.json").read_text())["cases"]}
-        if campaign != "determinism" or len(ids) != 6:
+        if campaign != "determinism" or len(ids) != 7:
             raise ValueError("operator guard membership changed")
         expected = {(campaign, name, "eddsa-rdfc-2022", "revealed", 1, 32) for name in ids}
     if set(keys) != expected:

@@ -38,7 +38,7 @@ pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
     })
 }
 
-// The view commitment and transport retain the original V5 encoding.
+// The view commitment and transport of `selective-disclosure:v1` retain this encoding.
 pub(crate) fn canonical(doc: &[Triple]) -> Outcome<String> {
     sparq_canon::canonicalize_quads_bounded_with::<Sha256>(&default_graph_quads(doc)?, &RDFC_LIMITS)
         .map_err(|_| Rejection::Credential)

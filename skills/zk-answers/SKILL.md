@@ -49,6 +49,9 @@ methods and is refused the same way otherwise.
 
 Choose the trusted adapter matching both `method` and `suite` in the local presentation.
 
+Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"`, or
+`MINUS` inside `EXISTS` or `NOT EXISTS`, returns `Rejection::UnsupportedQuery`.
+
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
 limits and use a validity window in Unix seconds, both ends included. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
@@ -83,10 +86,11 @@ and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
-  RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
-  `cred:credentialSubject` on the credential root for every suite but ECDSA SD,
-  and orders SELECT rows by the specification's canonical row order. Only the default graph is available
-  to the guest. `ZkVm::development()` uses public evidence for replay.
+   RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
+   `cred:credentialSubject` on the credential root for every suite but ECDSA SD,
+   and orders SELECT rows by the specification's canonical row order. `GRAPH`
+   reads the credential graphs, whose names are blank nodes, and
+   `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
   (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
   support all seven V5 suites and use `request.digest()?` as the V5 nonce.
@@ -133,8 +137,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   private evaluator and `wallet.disclosed_credentials(suite, &request.digest()?)?`
   for public evidence. Keep base proofs private.
 - All RDFC signers apply Appendix A for blank-node hashing and signature input.
-  Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
-  salted commitments still use the original V5 encoding.
+  Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. The salted
+  commitment covers the signed hashes.
 - For `FullDisclosureMerkle` and the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.

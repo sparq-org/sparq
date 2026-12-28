@@ -410,13 +410,19 @@ fn answer(
     let query = spargebra::SparqlParser::new()
         .parse_query(&req.query)
         .map_err(|_| Rejection::UnsupportedQuery)?;
+    // SPARQL 1.2: an ill-typed boolean or number has no effective boolean value.
+    let budget = sparq_engine::QueryBudget {
+        ebv_semantics: Some(auth::EBV_SEMANTICS),
+        ..Default::default()
+    };
     let answer = if matches!(query, spargebra::Query::Ask { .. }) {
         Answer::Ask(
-            sparq_engine::ask(&dataset, &req.query).map_err(|_| Rejection::UnsupportedQuery)?,
+            sparq_engine::ask_with_budget(&dataset, &req.query, &budget)
+                .map_err(|_| Rejection::UnsupportedQuery)?,
         )
     } else {
-        let result =
-            sparq_engine::query(&dataset, &req.query).map_err(|_| Rejection::UnsupportedQuery)?;
+        let result = sparq_engine::query_with_budget(&dataset, &req.query, &budget)
+            .map_err(|_| Rejection::UnsupportedQuery)?;
         let mut rows = result.rows;
         rows.sort_by_cached_key(|row| row_key(row));
         Answer::Select {

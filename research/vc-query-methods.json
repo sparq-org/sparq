@@ -499,7 +499,7 @@
           "artifact": "ArtifactIdentity::ZkvmGuest { artifact_digest: ArtifactPin.sha256, image_id } of the approved V5 guest",
           "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct"
         },
-        "query_profile": {"dialect": "urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3", "fragment": "urn:sparq:vcq:fragment:v3-static-admission"},
+        "query_profile": {"dialect": "urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5", "fragment": "urn:sparq:vcq:fragment:v5-static-admission"},
         "tuples": [
           {"contract": "select-bag", "authority": "verifier-agreed-anchor", "mode": "exact-bounded", "source_evidence": "issuer-authenticated", "status": "not-requested", "holder": "bearer-accepted", "assembly": "DatasetAssembly::UnionDefaultGraph", "suite": "suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf", "mapping": "map:v5-scoped-canonical-union", "linking": ["link:authenticated-dataset-evaluation"], "anchor": "host-public"},
           {"contract": "select-bag", "authority": "holder-declared", "mode": "exact-bounded", "source_evidence": "issuer-authenticated", "status": "not-requested", "holder": "bearer-accepted", "assembly": "DatasetAssembly::UnionDefaultGraph", "suite": "suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf", "mapping": "map:v5-scoped-canonical-union", "linking": ["link:authenticated-dataset-evaluation"], "anchor": "none"},
