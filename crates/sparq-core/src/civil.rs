@@ -196,6 +196,7 @@ mod tests {
     /// Every date of years -1000 to 3000, and every date of a whole 400-year cycle at both
     /// ends of the range the plain form can compute, agree with that form in both directions.
     #[test]
+    #[cfg_attr(miri, ignore = "exhaustive safe arithmetic, no unsafe on the path")]
     fn conversions_match_the_plain_i64_form() {
         let far = i64::MAX / 146_097 * 400 - 5_000;
         for years in [-1_000..=3_000, far..=far + 400, -far - 400..=-far] {

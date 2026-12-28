@@ -943,7 +943,8 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         None => (s, None),
     };
     let (year, month, dom) = parse_ymd(date)?;
-    let epoch_day = sparq_core::civil::days_from_civil(year, month, dom) as i64;
+    // An instant whose day number does not fit an i64 is rejected like any other bad date.
+    let epoch_day = i64::try_from(sparq_core::civil::days_from_civil(year, month, dom)).ok()?;
     let Some(rest) = rest else {
         return Some(UtcInstant { day: epoch_day, nanos_in_day: 0 });
     };
@@ -955,7 +956,7 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         + frac_nanos;
     let utc_nanos = local_nanos - (offset_min as i64) * 60_000_000_000;
     Some(UtcInstant {
-        day: epoch_day + utc_nanos.div_euclid(86_400_000_000_000),
+        day: epoch_day.checked_add(utc_nanos.div_euclid(86_400_000_000_000))?,
         nanos_in_day: utc_nanos.rem_euclid(86_400_000_000_000),
     })
 }
@@ -1154,6 +1155,11 @@ mod window_tests {
         assert!(!window_admits(None, Some("not-a-date"), Some(T1)), "bad notAfter → deny");
         assert!(!window_admits(Some("garbage"), None, Some(T1)), "bad notBefore → deny");
         assert!(!window_admits(None, Some(T2), Some("???")), "bad clock → deny");
+        // The day number of these years does not fit an i64.
+        for far in ["30000000000000000-01-01", "-9223372036854775807-01-01T00:00:00Z"] {
+            assert!(!window_admits(Some(far), None, Some(T1)), "notBefore {far} → deny");
+            assert!(!window_admits(None, Some(far), Some(T1)), "notAfter {far} → deny");
+        }
     }
 
     /// sq-0q7n — the feature-off fallback comparator MUST agree with the
@@ -1168,6 +1174,8 @@ mod window_tests {
             ("2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z"),      // equal
             ("2026-06-15T23:00:00-02:00", "2026-06-16T01:00:00Z"), // both 2026-06-16T01:00Z
             ("not-a-date", "2026-06-16T12:00:00Z"),                // None
+            ("30000000000000000-01-01T00:00:00Z", "2026-06-16T12:00:00Z"), // None
+            ("-9223372036854775807-01-01", "2026-06-16T12:00:00Z"), // None
         ] {
             assert_eq!(
                 super::cmp_datetime_instant_local(a, b),

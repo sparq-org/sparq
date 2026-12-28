@@ -492,22 +492,25 @@ pub fn push_string(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            b'\n' => "\\n",
-            b'\r' => "\\r",
-            b'\t' => "\\t",
-            0x08 => "\\b",
-            0x0C => "\\f",
-            b if b < 0x20 => "",
+        let short = match b {
+            b'"' | b'\\' => b,
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            0x08 => b'b',
+            0x0C => b'f',
+            b if b < 0x20 => 0,
             _ => continue,
         };
-        out.push_str(&s[start..i]);
-        if esc.is_empty() {
+        // Adjacent escapes have nothing between them to copy.
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if short == 0 {
             let _ = write!(out, "\\u{:04x}", b);
         } else {
-            out.push_str(esc);
+            out.push('\\');
+            out.push(char::from(short));
         }
         start = i + 1;
     }
