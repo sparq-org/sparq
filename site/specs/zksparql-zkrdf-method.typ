@@ -584,7 +584,7 @@ variable of a range comparison.
 Evaluate View step 1 evaluates each visible expression where it occurs, by Definition 2 of #cite("ZKSPARQL-ANSWERS") and with the
 extension of #mreq("VCQ-ANS-7") that compares `xsd:dateTimeStamp` as `xsd:dateTime`. A placeholder is a blank node there. Language tags
 of query constants are lowercased first. A cast to `xsd:boolean` or `xsd:integer` returns the canonical lexical form #cite("XMLSCHEMA11-2")
-of its value, after leading and trailing white space is removed from an `xsd:string` argument. The comparisons E1 and E2 raise errors.
+of its value, after leading and trailing white space is removed from an `xsd:string` argument. E1, E2 and E3 raise errors.
 
 - *E1.* `=`, `!=`, `IN` or `NOT IN` compares two literals that belong to two different groups. The groups are the numeric datatypes that
   #mreq("VCQ-ANS-7") recognizes, `xsd:string`, `xsd:boolean`, and the times `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`. A literal
@@ -592,6 +592,7 @@ of its value, after leading and trailing white space is removed from an `xsd:str
 - *E2.* A comparison operator, `IN` or `NOT IN` compares two values of `xsd:dateTime` or two of `xsd:date`, one with and one without a time
   zone, whose instants differ by at most 14 hours when the one without is read in time zone `Z`. The instant of an `xsd:date` is its start,
   and an `xsd:dateTimeStamp` counts as `xsd:dateTime`.
+- *E3.* A cast to `xsd:dateTime` has an argument of datatype `xsd:date`.
 
 A filter keeps a solution when the effective boolean value #cite("SPARQL12-QUERY") of each of its visible expressions is true, and an error counts
 as false. The effective boolean value of an `rdf:langString` literal is an error. After this evaluation V removes each solution that meets one of these conditions in an active scope.
@@ -623,7 +624,7 @@ Four cases exclude a solution of Q from every proof.
 - *R2.* The solution depends on an `OPTIONAL` part without a match, leaves a projected or grouping
   variable unbound, needs two credentials of one issuer, needs more than four credentials, or needs more pair comparisons than row 3 of Table 6 allows.
 - *R3.* The active scopes of the solution contain no triple pattern, as in a `UNION` arm that consists of `VALUES`.
-- *R4.* For compact matches, Definition 2 of #cite("ZKSPARQL-ANSWERS") keeps the solution but Evaluate View removes it, because E1 or E2 makes a visible expression an
+- *R4.* For compact matches, Definition 2 of #cite("ZKSPARQL-ANSWERS") keeps the solution but Evaluate View removes it, because E1, E2 or E3 makes a visible expression an
   error, because a term that a visible expression reads violates a requirement of Admit (F1), or because of F2 or F3 (@sec-zkrdf-visible).
 
 Under #mreq("VCQ-ANS-6") two credentials of one issuer and more than four credentials are credential exclusions, assigned
@@ -1453,7 +1454,7 @@ precedes `frame(gdst)`.
 = Appendix B. Implementation status <sec-zkrdf-status>
 
 This section is non-normative. The crate `crates/sparq-zkrdf` and the adapter `proof-methods/answers` of the sparq repository
-implement ASK v1, ASK v3 and ordered matches at sparq main revision `73fa7e891`. Typed and compact matches are under development. #cite("ZKSPARQL-IMPL") records entry points and tests.
+implement the methods of Table 2 that are not superseded at sparq revision `8292d3155`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
 
 = Appendix C. Requirement index <sec-zkrdf-req-index>
 

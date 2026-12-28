@@ -130,8 +130,8 @@ The test-vector plan adds the following cases.
   (#link("../zk-merkle-cryptosuite/#req-mrk-64")[MRK-64]). The
   #link("../zk-term-encodings/#req-enc-4")[ENC-4] timezone case expects the
   class `0x00` key for an ill-typed date-time in the leaf, root and message.
-+ For `eddsa-sha256-merkle-2026` and `schnorr-poseidon2-merkle-2026`, the
-  document cases cover each code point or range in
++ For `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
+  `mldsa44-poseidon2-merkle-2026`, the document cases cover each code point or range in
   #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62]. Expect
   `PROOF_TRANSFORMATION_ERROR` from Create Proof and from Verify Proof step 3
   (#link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]) and refusal of an
@@ -173,7 +173,12 @@ task.
     (`crates/sparq-zk-query`), by whole-tree opening with an issuer-attested
     configuration. The holder's verification that #link("../zk-merkle-cryptosuite/#req-mrk-52")[MRK-52] requires runs on
     N-Quads.], [`suites.rs`, `noir_pin.rs`, `live_noir.rs`],
-  [`mldsa44-sha256-merkle-2026`], [yes], [pending], [pending], [no],
+  [`mldsa44-poseidon2-merkle-2026`], [yes], [`sparq-merkle-suite`, module `mldsa`, at
+    commit `9e28048d8`], [The circuit library (`zk/noir-query/core`, module `suite_pq`)
+    and the circuit proof method, by whole-tree opening in revealed mode with listed
+    keys.], [`mldsa.rs` (unit tests). In `crates/sparq-zk-query`,
+    `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership`,
+    `pq_checks_signed_holder_literal` and the opt-in `pq_ml_dsa_request_round_trip`.],
   [`lms-poseidon2-merkle-2026`], [yes], [`sparq-merkle-suite`, module `hbs`,
     with the signature of `sparq-zk`, module `hbs`, at commit `9e28048d8`. The caller
     supplies a function `reserve(id, expected, next)` that atomically compares and
@@ -202,21 +207,14 @@ node and the hash `P`), composed as
 with the order that case 5 of the plan states, and no implementation of the member has
 reproduced its digests.
 
-At commit `9e28048d8` the repository also issues, verifies and opens credentials under
-the identifier `mldsa44-poseidon2-merkle-2026`, which pairs the Poseidon2 profile with
-ML-DSA-44. Its Multikey carries a digest of the public key under the private-use code
-`0x300004`. Its verifier takes the raw public key, released separately, and checks a
-signature over the 32-byte encoding of the suite's field element followed by the 32-byte
-encoding of the signed message. The tests `ml_dsa_member_executes_all_six_solid_targets`,
-`pq_checks_issuer_membership`, `pq_checks_signed_holder_literal` and
-`pq_ml_dsa_request_round_trip` in `crates/sparq-zk-query` cover it. This document does
-not register that identifier, and `mldsa44-sha256-merkle-2026` stays pending.
+No code implements the reserved identifier `mldsa44-sha256-merkle-2026`. Vector A.5 comes from
+the module `mldsa` through `site/scripts/vcq-vectors-gen`.
 
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document. The code of `lms-poseidon2-merkle-2026` at
 commit `9e28048d8` and the change under review for the indexed member compute comparison
-keys with the legacy timezone reading, which #link("../zk-term-encodings/#req-enc-4")[ENC-4] reserves for two older
+keys with the legacy timezone reading, which #link("../zk-term-encodings/#req-enc-4")[ENC-4] reserves for three other
 identifiers. The change under review refuses to issue a credential with a literal on
 which the two readings give different keys. The keys of the quads of every credential
 that it issues therefore agree with the reading of #link("../zk-term-encodings/#req-enc-4")[ENC-4], and the key of the
@@ -229,4 +227,5 @@ At sparq commit `941bc2de2`, the `sha256_salted` module of
 #link("../zk-term-encodings/#req-enc-12")[ENC-12] remains unestablished for
 the `sha256` module and the zkVM authorization table (`zk/sparql-evaluator/model`).
 Evidence for #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] remains
-open for `eddsa-sha256-merkle-2026` and `schnorr-poseidon2-merkle-2026`.
+open for `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
+`mldsa44-poseidon2-merkle-2026`.

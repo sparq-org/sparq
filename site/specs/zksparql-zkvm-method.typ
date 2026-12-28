@@ -167,7 +167,7 @@ Brackets give Answers’ item numbers. A dash marks a supplementary row.
 
 == Supported queries and results <sec-zkvm-queries>
 
-#rid("ZKVM-4") P and V MUST admit only SPARQL 1.2 SELECT, ASK or CONSTRUCT #cite("SPARQL12-QUERY") over the method dataset within 8192 UTF-8 bytes. They MUST reject dataset clauses, constructs outside Table~2 (including `GRAPH`) and algebra exceeding 1024 nodes.
+#rid("ZKVM-4") P and V MUST admit only SPARQL 1.2 SELECT, ASK or CONSTRUCT #cite("SPARQL12-QUERY") over the method dataset within 8192 UTF-8 bytes. They MUST reject dataset clauses (`FROM`, `FROM NAMED`), constructs outside Table~2 (including `GRAPH`) and algebra exceeding 1024 nodes.
 
 Test bytes, dataset clauses, `GRAPH`, templates and paths as written. For all other tests, form one unoptimized translation tree (#cite("SPARQL12-QUERY") § 18.3). Normalize it per Definition 5 (#msec("sec-answers")). ToList and ToMultiSet contribute no node, visit or level. They inherit their operand’s certainly bound variables and static emptiness (defined below).
 
@@ -197,7 +197,7 @@ Compute the #dfn[certainly bound variables] by pattern. Replace the set with ∅
   [Paths],[IRI, negated property set, inverse, alternative, sequence, `*`, `+`, `?`. Each match of each sequence member or repetition operand (including `?`) takes at least one step.],
   [Expressions],[Logical, comparison, arithmetic, `sameTerm`, `IN`, `NOT IN`, `IF`, `COALESCE`, `BOUND` and SPARQL 1.2 built-ins except `NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`, `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `hasLANG`, `hasLANGDIR`, `STRLANGDIR`],
   [Casts],[`xsd:integer`, `xsd:decimal`, `xsd:float`, `xsd:double`, `xsd:string`, `xsd:boolean`, `xsd:dateTime`],
-  [`EXISTS`, `NOT EXISTS`],[Nesting is limited to one level. The body contains only BGPs, joins, `UNION`, `FILTER` and `MINUS`. Each inner `BOUND` names a variable outside scope at the existence test.],
+  [`EXISTS`, `NOT EXISTS`],[Nesting is limited to one level. The body contains only BGPs, joins, `UNION` and `FILTER`. Each inner `BOUND` names a variable outside scope at the existence test.],
   [Grouping],[`GROUP BY` and built-in aggregates. Unless the grouped pattern is statically empty, each aggregate except `COUNT` takes as its operand a constant or a variable certainly bound by that pattern. For a grouping with any such aggregate, visit the grouped pattern. At each visited operator, visit exactly the operands used to derive its set. Allow ≤1024 operators, ≤128 levels below the pattern and ≤64 variables per set before emptiness replacement.],
   [Modifiers],[Projection (≤64 variables), `DISTINCT`, `REDUCED`, `ORDER BY`, `LIMIT`, `OFFSET`],
   [Terms],[IRIs, blank nodes and literals. Only literals without a base direction may carry language tags.],
@@ -213,7 +213,7 @@ Integer and decimal division return exact `xsd:decimal` through 18 fractional di
 
 SELECT is ordered exactly when its algebra root reaches `ORDER BY` through nothing but at most one projection and any number of `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` or `BIND` operators. Otherwise only solutions and multiplicities matter.
 
-An `xsd:date` starts at the `xsd:dateTime` for local midnight (`00:00:00`), with zone `Z` by default. `ORDER BY` follows the value and tie-breaking rules of #msec("sec-canonical-result").
+An `xsd:date` starts at the `xsd:dateTime` for local midnight (`00:00:00`), with zone `Z` by default. `ORDER BY` follows the value and tie-breaking rules of #msec("sec-canonical-result"). Evaluation leaves the relative order of two rows unspecified if they tie on every `ORDER BY` key or both have a blank node at the first key on which they differ, even if other cells differ. `LIMIT` and `OFFSET` can keep either row.
 
 Numeric comparisons use #cite("SPARQL12-QUERY") § 17.3 promotion and XPath arithmetic for the promoted type. For example, `9007199254740993 = 9007199254740992e0` is true after promotion to double, yet the latter sorts first in ascending order. Comparison alone, including sorting, never triggers #rref("ZKVM-7") cases 3 and 4.
 
@@ -228,6 +228,7 @@ Numeric comparisons use #cite("SPARQL12-QUERY") § 17.3 promotion and XPath arit
 + Evaluation exceeds a work budget of #rref("ZKVM-35").
 + The CONSTRUCT result has no triples, which `resultGraph` cannot carry (Create step 8).
 + Arithmetic including aggregation on finite `xsd:float` or `xsd:double` operands overflows the result type (#cite("XPATH-FUNCTIONS-31") § 4.2).
++ Some credential graph contains a blank node, and the operand of a `GROUP_CONCAT` is a variable that the translation tree of #rref("ZKVM-4") uses as a subject, a path endpoint, the object of a variable predicate or of an IRI predicate that has a blank-node object in some credential graph, or the target of a `BIND` or expression alias whose expression is not a constant.
 
 #rid("ZKVM-35") P and G MUST decide case 7 using exactly the evaluation budgets declared in the approved guest’s publication (#rref("ZKVM-26")). The declaration MUST name each budget, the resource counted, the counting rule and the bound.
 
@@ -992,6 +993,7 @@ The first method draft dates to 14 December 2026. Decisions through 16 December 
   [Normal form, cycles, fixed evaluation],[#rref("ZKVM-32"), #rref("ZKVM-37"), #rref("ZKVM-7"), #rref("ZKVM-24")],
   [Attribution, correlation, vectors],[@sec-zkvm-soundness, @sec-zkvm-link, @sec-zkvm-vectors],
   [Review corrections],[#rref("ZKVM-21"), #rref("ZKVM-38")],
+  [`MINUS` in `EXISTS`, `GROUP_CONCAT`, order],[Table~2, #rref("ZKVM-7") case 10, #rref("ZKVM-6")],
 )
 
 = References <sec-zkvm-refs>

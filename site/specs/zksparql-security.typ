@@ -165,9 +165,9 @@ A public literal’s key reveals the comparison value for classes `0x01`–`0x05
 
 = Merkle-root cryptosuites <sec-sec-merkle>
 
-In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 members (Ed25519 E and ML-DSA-44 ML) prefix quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI and hash-based PL) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
+In #cite("ZK-MERKLE-CRYPTOSUITE") Table 2, the original SHA-256 member (Ed25519 E) prefixes quads and parents with `0x00` and `0x01` #cite("RFC6962"). Salted Ed25519 (ES) labels quads, salts and leaves. The Poseidon2 members (Schnorr PS, indexed Schnorr PI, hash-based PL and ML-DSA-44 ML) also label nodes, metadata and messages. MA2 covers PI’s unlabelled root fold inside `MS26MESG` (#mrk("MRK-53")). Member identifiers separate messages under one hash even when lower digests coincide. Verification checks the algorithm independently.
 
-Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E and PS accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
+Verify Proof checks the member, salt, count, canonical roots, configuration and signature (#mrk("MRK-44")). Protected JSON-LD terms allow equivalent definitions and scoped overrides #cite("JSON-LD11"). Verification compares exact quads, IRIs and creation strings. Closed options preclude concealed expiry. Legacy URDNA2015 control characters can change hashes, labels and messages. E, PS and ML accept only agreeing forms (#mrk("MRK-62")). Status and validity remain separate.
 
 The member, count and salt fix shape and padding. Keys feed terms, quads, leaves, roots and signed messages. Substitution requires a collision or forgery. Singleton trees skip parents. Strict key checking (KCS) adds ENC-5 enforcement to method soundness. ENC-6/7 applicability remains separate.
 
@@ -185,7 +185,7 @@ MA4 distinguishes holder reconstruction from issuer attestation. Holders check c
   columns: (2fr,1fr,1.3fr),
   table.header([#cite("ZK-MERKLE-CRYPTOSUITE") Table 5 property], [C], [Q]),
   [Ed25519 / Baby Jubjub authentication including PI order under ISW], [`+` DLE / DLB], [− DL-Ed25519 / DL-BJJ],
-  [PL / ML authentication], [`+` HBP with MA2 / MLD], [`+` HBP with MA2 / MLD],
+  [PL / ML authentication], [`+` HBP with MA2 / MLD with CR-P2 for the key digest], [`+` Same premises],
   [Fixed tree and content binding under MA4], [`+` CR-SHA256 or CR-P2], [`+` Same premises at MA5 margins],
   [Message hiding with a secret uniform salt of 256 bits or one field element], [`+` MA3 under RF-SHA256 or RF-P2], [`+` MA3 at MA5 margins],
 )
@@ -664,7 +664,7 @@ Table 6 and ZKRDF-43 bound the verifier's work before pairings. The pair allowan
 == zkRDF compact matches <sec-sec-zkrdf-compact>
 
 Each visible expression reads only IRIs and literals of one solution (F1), which σ fixes, so it has the same value in every dataset
-that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1 and E2 therefore only
+that contains the views. An error in place of an argument's value leaves a result unchanged or makes it an error. E1, E2 and E3 therefore only
 remove solutions, and false acceptance (Definition 7) needs the same events as for typed matches.
 
 The aggregated range proof shows for each key that `M−X` equals, modulo r, a sum of some of its weights. The weights are not negative

@@ -610,7 +610,7 @@ Both services bound the query at validation (#msec("sec-alg-validate")). The ver
   [Hash],[Choose the other hash in every entry.],
   [Configuration],[Choose the other hash in every entry for that suite.],
 )
-Post-quantum `mldsa44-sha256-merkle-2026` needs its own row and analysis.
+Post-quantum `mldsa44-poseidon2-merkle-2026` needs its own row and analysis.
 
 Recorded acceptance documents the earlier decision, but later verification under a recoverable signing key cannot establish origin #cite("ZKSPARQL-SECURITY").
 

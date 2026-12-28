@@ -59,6 +59,7 @@
     {"id": "MRK-2", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-members", "classes": ["I", "V"], "level": "MUST"},
     {"id": "MRK-57", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-members", "classes": ["S"], "level": "MUST"},
     {"id": "MRK-3", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-vm", "classes": ["I", "V", "O"], "level": "MUST"},
+    {"id": "MRK-65", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-vm", "classes": ["I", "V", "O"], "level": "MUST"},
     {"id": "MRK-39", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-proof", "classes": ["I", "V", "D"], "level": "MUST"},
     {"id": "MRK-4", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-proof", "classes": ["V", "D"], "level": "MUST"},
     {"id": "MRK-5", "document": "zk-merkle-cryptosuite", "section": "sec-mrk-proof", "classes": ["V", "D"], "level": "MUST"},

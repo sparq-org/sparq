@@ -269,6 +269,13 @@ At sparq revision `941bc2de2`:
   configuration with that suite.
 - Test coverage of `EncodeResult` and the normal-form test remains unestablished.
 
+Revision `2fb1160db` (pull request 7565, not merged) changes the guest relation in `model/src/authenticated_rdf/dataset.rs`:
+
+- It refuses `DESCRIBE`, `FROM`, `FROM NAMED` and `MINUS` inside `EXISTS` from the query alone, and applies case 10 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] during evaluation. The tests `minus_is_admitted_outside_exists_only` and `concatenation_never_uses_a_dataset_label` in `model/tests/authenticated_rdf_dataset.rs` cover both.
+- It admits `GRAPH` over one graph per credential and the issuer graph, which #link("../zksparql-zkvm-method/#req-zkvm-4")[ZKVM-4] rejects, and refuses `GRAPH` together with `EXISTS` from the query alone.
+- `ORDER BY` compares two blank nodes by their labels in the dataset, and rows that tie on every key keep the order of evaluation (#link("../zksparql-zkvm-method/#req-zkvm-6")[ZKVM-6]). The adapter `host/src/vcq.rs` refuses ordered SELECT requests.
+- The adapter in `proof-methods/answers` uses the identifier `urn:sparq:vcq:method:risc0-authenticated-rdf:v6`.
+
 At `4b18f3d58`, the opt-in host control in `host/tests/vcq_authenticated_genuine.rs`
 covers concurrent use of one in-memory challenge store per case. Restart persistence
 lies outside that evidence (STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).

@@ -11,13 +11,10 @@ Abstract Circuit Intermediate Representation (ACIR, #link("../zksparql-circuit-m
 The code uses local requests and presentations. #link(<impl-circ-status>)[Implementation status]
 compares them with the circuit method and #link("../zksparql-circuit-method/#ref-ZKSPARQL-ANSWERS")[\[ZKSPARQL-ANSWERS\]].
 
-=== Unregistered ML-DSA-44 suite
+=== ML-DSA-44 suite without a configuration
 
-The code pairs the Poseidon2 profile with ML-DSA-44 in revealed mode, with a Multikey
-that holds a digest of the public key under the private-use code `0x300004`. The
-verifier takes the raw public key, released separately, and checks a signature over the
-32-byte encoding of the suite's field element followed by the 32-byte encoding of the
-message word.
+The code also opens `mldsa44-poseidon2-merkle-2026` (#link("../zk-merkle-cryptosuite/#req-mrk-65")[MRK-65])
+in revealed mode with listed keys. The circuit method defines no configuration for it.
 
 === Repository tests
 
@@ -49,7 +46,7 @@ See #context link(if target() == "html" { "#impl-circ-open" } else { <impl-circ-
   [V13], [Withdrawn.],
   [V14], [`js/zk-query/test` \ SHA-256 pins for catalogue programs and keys.],
   [V15], [`tests/closed_order.rs`: `order_preserves_multiplicity_and_breaks_ties_canonically` \ `tests/disclosure.rs`: `released_order_matches_the_engine_sequence` \ Solution order in the implementation.],
-  [V16], [At `9e28048d8`, `tests/solid_paths.rs` covers the K4 suite in `hash_based_member_executes_all_six_solid_targets` and `pq_checks_issuer_signature`. The unregistered `mldsa44-poseidon2-merkle-2026` suite has `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership` and `pq_checks_signed_holder_literal`. Both sets of six queries include a local holder check outside #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46]. Expect valid cases to pass and negative controls to fail. \
+  [V16], [At `9e28048d8`, `tests/solid_paths.rs` covers the K4 suite in `hash_based_member_executes_all_six_solid_targets` and `pq_checks_issuer_signature`. The `mldsa44-poseidon2-merkle-2026` suite, which has no configuration, has `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership` and `pq_checks_signed_holder_literal`. Both sets of six queries include a local holder check outside #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46]. Expect valid cases to pass and negative controls to fail. \
     In `tests/proofs.rs`, the opt-in tests `pq_hash_based_request_round_trip` (K4, hidden) and `pq_ml_dsa_request_round_trip` (ML-DSA-44, revealed) expect ASK `true` with listed keys and rejection of invalid presentations and replay. \
     For #link("../zk-signature-algorithms/#req-sig-3")[SIG-3], `noir_vectors_match_the_rust_signer` in `crates/sparq-zk/tests/hbs_noir_vectors.rs` checks fixture agreement. In `zk/compose/compose_core/src/hbs.nr`, `suite_vectors_verify` expects acceptance and the negative controls expect refusal. _Partly toolchain._],
   [V17], [`src/ecdsa_tests.rs` and `tests/proofs.rs` \ `w3c_rdfc_opening_and_query_controls` covers the K3 #link("../zksparql-circuit-method/#ref-VC-DI-ECDSA")[\[VC-DI-ECDSA\]] credential program for a default-graph ASK in hidden mode (`4ec3a3c5b122`). In both modes the opt-in `ecdsa_prepared_shape_and_signed_lexical_forms` test (`f500b53e5`) expects ASK `true` for a pair of zoned creation times. It expects the prover to refuse an unzoned time or an invalid leap day with `RDFC created` (#link("../zksparql-circuit-method/#req-circ-43")[CIRC-43], #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44]). _Toolchain._],

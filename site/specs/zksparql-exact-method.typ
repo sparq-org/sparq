@@ -597,7 +597,7 @@ An overflow double has value `V=v·U`, family 15 and identity `2²³⁶+7·2¹²
 
 Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a public pattern without outer variables. Otherwise admit either only when a group has at most one row or the operand is constant or a grouping key.
 
-#rid("EXACT-34") Rank MUST count strictly preceding rows under lexicographic ASC/DESC keys. For rank class Ri compute `key=i·2²⁴¹+offset`.
+#rid("EXACT-34") Rank MUST count strictly preceding rows under lexicographic ASC/DESC keys. MIN, MAX and a Slice with LIMIT 1 and no OFFSET MUST compare the row that they select directly with each other live row of their input. For rank class Ri compute `key=i·2²⁴¹+offset`.
 
 #table(columns: (30%,38%,1fr),
   table.header([Rank class],[Terms],[Offset]),
@@ -621,7 +621,6 @@ Subject keys under #col("COL-49") replace the IRI offset.
   [Signed objects],[Refuse an unscoped object identity in 0…S in a live row.],
   [Date column],[Require each code to equal, modulo r, an integer c with `cutoff−2²⁷<c≤cutoff+2²⁷`, and compare c with the cutoff. For a true answer require a valid #col("COL-27") date for one nonzero code at or before the cutoff, and for a false answer that no nonzero code is at or before the cutoff. Where the subject date is opened (#rref("EXACT-24")), also require it to be a valid date.],
   [Values],[Check numeric value ranges only if the program reads values or the page holds quantities.],
-  [Extrema, S>1],[If MIN or MAX, or ORDER BY under LIMIT 1 without OFFSET, has an input bound above 25, require the value V of each live operand and each key except #col("COL-49") subject keys to satisfy `−2¹²⁵≤V<2¹²⁵`.],
 )
 
 == Canonical result and EncodeResult <sec-exact-result>
@@ -920,7 +919,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules. Version 2 (profile `algebra-bn254-v13`, 24 December 2026) adds public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E, and #rref("EXACT-51") keeps version 1. On 28 December 2026 version 2 took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case and a snapshot digest of one permutation. Version 1 now refuses every `VERSION`, since its relation follows SPARQL 1.1 only where SPARQL 1.2 agrees. Later that day version 2 took the fold of the tail, three release words per cell and identities over family and value with S>1, the range of long extrema and shared coefficients in #rref("EXACT-19").
+The initial draft dates from 16 December 2026. Profile `algebra-bn254-v12` adds `columnSchema` and #rref("EXACT-46")–#rref("EXACT-49") and changes numeric identities, ranges and tie rules. Version 2 (profile `algebra-bn254-v13`, 24 December 2026) adds public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E, and #rref("EXACT-51") keeps version 1. On 28 December 2026 version 2 took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case and a snapshot digest of one permutation. Version 1 now refuses every `VERSION`, since its relation follows SPARQL 1.1 only where SPARQL 1.2 agrees. Later that day version 2 took the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row (#rref("EXACT-34")) and shared coefficients in #rref("EXACT-19").
 
 = Appendix E. Version 2 status snapshots <sec-exact-snapshot>
 
@@ -957,5 +956,5 @@ This appendix is normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revisions `61cd31141` (version 2, in an unmerged pull request) and `143ff5606` (version 1).]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revisions `3d82779b9` (version 2, in an unmerged pull request) and `143ff5606` (version 1).]),
 ))

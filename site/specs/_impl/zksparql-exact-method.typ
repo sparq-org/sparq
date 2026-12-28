@@ -6,7 +6,7 @@
 === Status of the exact prototype <impl-exact-status>
 
 The prototype consists of the crates `sparq-zk-exact` and `sparq-merkle-suite` at revisions
-`61cd31141` (version 2, profile `algebra-bn254-v13`, in a pull request that has not merged) and `143ff5606` (version 1, profile
+`3d82779b9` (version 2, profile `algebra-bn254-v13`, in a pull request that has not merged) and `143ff5606` (version 1, profile
 `algebra-bn254-v12`). Each supports `schnorr-poseidon2-columns-v3` in hidden mode with listed keys or a
 pinned list.
 
