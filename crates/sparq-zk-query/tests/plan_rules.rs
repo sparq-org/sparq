@@ -17,7 +17,8 @@ use sparq_zk_query::{
         evaluate_dataset, evaluate_with_vocabulary, Cell, Dataset, EncodeTerm, ResultValue, Trace,
     },
     lower::lower,
-    plan::{CanonicalOrder, Plan},
+    plan::{CanonicalOrder, Operator, Plan, Slot},
+    plan_closed::ClosedOperator,
     Error,
 };
 
@@ -446,14 +447,25 @@ impl Live {
     /// Carry another value of one column through every table and the answer.
     fn claims(&self, column: &str, value: Cell, diagnostic: &str) {
         let mut changed = self.trace.clone();
+        let names = self.plan.variable_names();
+        let target = names.iter().position(|name| name == column).unwrap() as u32;
+        // An aggregate reaches its name through a renamed column.
+        let alias = self
+            .plan
+            .nodes()
+            .iter()
+            .find_map(|node| match node.operator {
+                Operator::Closed(ClosedOperator::Extend {
+                    variable,
+                    value: Slot::Variable(source),
+                    ..
+                }) if variable == target => Some(source),
+                _ => None,
+            });
         for (table, node) in changed.tables.iter_mut().zip(self.plan.nodes()) {
-            let names = node.output.variables.iter();
-            let position = names
-                .map(|&v| self.plan.variable_names()[v as usize].as_str())
-                .position(|name| name == column);
-            for row in &mut table.rows {
-                if let Some(i) = position {
-                    row[i] = value;
+            for (i, &v) in node.output.variables.iter().enumerate() {
+                if v == target || Some(v) == alias {
+                    table.rows.iter_mut().for_each(|row| row[i] = value);
                 }
             }
         }
@@ -527,6 +539,13 @@ fn unbound_total_and_reduced_witness_controls() {
     };
     let expected = total("IF(isNumeric(?q), ?q, \"\")");
     Live::honest(&total("?q"), &expected, NUMBERS).claims("t", integer(3), "aggregate value");
+    let minimum = |min: &str| total("?q").replace("SUM(?q)", min);
+    let expected = minimum("IF(COUNT(?q) = COUNT(*), MIN(?q), ABS(\"\"))");
+    Live::honest(&minimum("MIN(?q)"), &expected, NUMBERS).claims(
+        "t",
+        integer(3),
+        "aggregate value",
+    );
     let reduced = "SELECT (COUNT(*) AS ?n) { { SELECT REDUCED ?z { ?s ?z ?o } } }";
     let distinct = reduced.replace("REDUCED", "DISTINCT");
     Live::honest(reduced, &distinct, NUMBERS).claims("n", integer(3), "aggregate value");
@@ -544,7 +563,8 @@ fn released_window_witness_controls() {
         NUMBERS,
     );
     assert_eq!(window.plan.result_schema().order, CanonicalOrder::Sequence);
-    assert_eq!(window.plan.result_schema().variables.len(), 2);
+    // The circuit keeps a computed column that it sorts and cuts with its row.
+    assert_eq!(window.plan.result_schema().variables.len(), 3);
     window.claims("p", integer(1), "");
     same(
         "SELECT DISTINCT ?ok ?p { ?s :p ?p BIND(?p >= 2 AS ?ok) } LIMIT 3",
