@@ -1296,9 +1296,6 @@ impl Database {
     ) -> Result<Cell> {
         let mut count = constant(0);
         let mut sum = constant(0);
-        let mut best = Cell::empty();
-        let keys = agg.quantity_page.map(|p| self.quantity_keys[&p].as_slice());
-        let mut best_key = vec![constant(0); keys.map_or(0, |_| QUANTITY_WORDS)];
         // Errors are fatal for SUM/AVG even when a preceding unbound
         // cell has the same empty identity under DISTINCT.
         let mut bad = errors
@@ -1325,44 +1322,6 @@ impl Database {
                 let x = values[i].clone();
                 on &= x.bound()?;
                 match agg.name {
-                    F::Max | F::Min => {
-                        self.extreme(&x, &on, values.len())?;
-                        let have = best.bound()?;
-                        let better = {
-                            let a = order::key(&x, &on, &self.iri_scope())?;
-                            let b = order::key(&best, &have, &self.iri_scope())?;
-                            let primary = order::before(&a, &b)?;
-                            let equal = a.is_eq(&b)?;
-                            let earlier = if let Some(keys) = keys {
-                                order::lex_before(&keys[i], &best_key)?
-                            } else if agg.encounter_ties {
-                                Bit::FALSE
-                            } else {
-                                // Only equal keys need the tie. They have
-                                // one sort, so the scopes cancel, and one
-                                // value. Their kinds can still differ.
-                                let mut gap = &x.id - &best.id;
-                                if let Some([r, ..]) = &self.powers {
-                                    gap -= (&x.kind - &best.kind) * r;
-                                }
-                                let gap = (&on & &equal).select(&gap, &constant(0))?;
-                                order::before(&gap, &constant(0))?
-                            };
-                            let less = primary | (equal & earlier);
-                            if agg.name == F::Min {
-                                less
-                            } else {
-                                !less
-                            }
-                        };
-                        let replace = &on & (!have | better);
-                        best = Cell::choose(&replace, &x, &best)?;
-                        if let Some(keys) = keys {
-                            for (word, saved) in keys[i].iter().zip(&mut best_key) {
-                                *saved = replace.select(word, saved)?;
-                            }
-                        }
-                    }
                     F::Sum | F::Avg => {
                         bad |= &on & !x.numeric()?;
                         decimal |= &on & x.is(DEC)?;
@@ -1381,7 +1340,7 @@ impl Database {
                 Bit::FALSE,
                 Bit::FALSE,
             )?)),
-            F::Min | F::Max => Ok(best),
+            F::Min | F::Max => self.extreme(agg, values.expect("extreme operand"), group, first),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
                 if agg.name == F::Avg {
@@ -1397,6 +1356,51 @@ impl Database {
             }
             _ => unreachable!(),
         }
+    }
+    /// MIN or MAX. Among equal values a signed scan order or the order of the
+    /// input decides, or else the identity of the term.
+    fn extreme(
+        &self,
+        agg: &Aggregate,
+        values: &[Cell],
+        group: &[Bit],
+        first: &[Bit],
+    ) -> Result<Cell> {
+        let keys = agg.quantity_page.map(|p| self.quantity_keys[&p].as_slice());
+        let max = agg.name == F::Max;
+        let mut live = vec![];
+        let mut tuples = vec![];
+        for (i, x) in values.iter().enumerate() {
+            let on = &group[i] & &first[i] & x.bound()?;
+            let mut tuple = vec![order::key(x, &on, &self.iri_scope())?];
+            if let Some(keys) = keys {
+                tuple.extend(keys[i].iter().cloned());
+            } else if !agg.encounter_ties {
+                // Equal keys have one sort, so the scopes cancel, and one
+                // value. Their kinds can still differ.
+                let mut id = x.id.clone();
+                if let Some([r, ..]) = &self.powers {
+                    id -= &x.kind * r;
+                }
+                tuple.push(on.select(&id, &constant(0))?);
+            }
+            if max {
+                tuple.iter_mut().for_each(|w| *w = constant(0) - &*w);
+            }
+            live.push(on);
+            tuples.push(tuple);
+        }
+        let mut best = Cell::empty();
+        for (pick, x) in order::top(&live, &tuples, 250, max)?
+            .into_iter()
+            .zip(values)
+        {
+            let pick = Wire::from(pick);
+            best.id += &pick * &x.id;
+            best.kind += &pick * &x.kind;
+            best.value += pick * &x.value;
+        }
+        Ok(best)
     }
 }
 // Round to nearest at the fixed scale, ties away from zero. The divisor is
