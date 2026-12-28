@@ -3,12 +3,11 @@
 
 use crate::table::{TermCell, Table, unbound};
 use crate::ops_core::Boolean;
-use crate::suite_constants::{DT_STRING, DT_LANGSTRING, DT_INTEGER, DT_DECIMAL, DT_DOUBLE,
+use crate::suite_constants::{DT_STRING, DT_LANGSTRING, DT_DATE, DT_DATETIME, DT_DATETIMESTAMP, DT_INTEGER, DT_DECIMAL, DT_DOUBLE,
     DT_FLOAT, DT_BOOLEAN, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER,
     DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG,
     DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
-use crate::expr_core::{Lane, Scalar, StringLane, TemporalLane, truth,
-    zero_numeric, TERM, BOOLEAN, NUMERIC, STRING, DATE, DATETIME};
+use crate::expr_core::{Lane, truth};
 use crate::{expr_core, expr_compare};
 
 pub struct Step {
@@ -41,8 +40,28 @@ fn numeric_or_boolean(dt:Field) -> bool {
 pub(crate) fn numeric_class(c: TermCell) -> bool {
     (c.kind == 3) & numeric_or_boolean(c.dt) & (c.dt != DT_BOOLEAN) & (c.key_class != 0)
 }
-fn is_string(cell:TermCell) -> bool {
-    cell.bound & (cell.kind == 3) & ((cell.key_class == 6) | (cell.key_class == 7))
+
+// A value read adds this to the class of a literal whose key alone gives the
+// wrong comparison: a string that has no value, and a dateTimeStamp that has
+// one. Only the evaluator sees such a class. Its results drop it.
+pub(crate) global MARK: u8 = 0x80;
+
+pub(crate) fn marked(mut cell: TermCell) -> TermCell {
+    cell.key_class = cell.key_class + MARK;
+    cell
+}
+
+pub(crate) fn unmarked(mut cell: TermCell) -> TermCell {
+    if cell.key_class >= MARK { cell.key_class = cell.key_class - MARK; }
+    cell
+}
+
+/// Mark the public constants that the plan lists.
+pub fn operands<let P: u32, let N: u32>(
+    mut parameters: [TermCell; P], positions: [u32; N],
+) -> [TermCell; P] {
+    for i in 0..N { parameters[positions[i]] = marked(parameters[positions[i]]); }
+    parameters
 }
 
 /// Leading scalar word of a checked suite temporal key, with canonical padding.
@@ -72,82 +91,26 @@ pub(crate) fn term_contract(cell:TermCell) -> crate::expr_term_contract::TermCel
         key_class:cell.key_class,key:cell.key,dt:cell.dt,lang:cell.lang,credential:cell.scope}
 }
 
-// Ordering uses the checked short-string key, whose zero padding preserves order.
-// Equality of strings with the same datatype delegates directly to shared term
-// identity. Other pairs retain the shared class and error dispatch.
-fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Scalar<32>>, bool) {
-    let mut value = Scalar {
-        tag: TERM, valid: true, boolean: false, number: zero_numeric(),
-        string: StringLane { bytes: [0; 32], len: 0, lang: 0 },
-        temporal: TemporalLane { key_class: 0, key: 0 },
-        term: term_contract(cell),
-    };
-    let invalid_ebv = cell.bound & (cell.kind == 3) & (cell.key_class == 0)
-        & numeric_or_boolean(cell.dt);
-    if cell.bound & (cell.kind == 3) {
-        let nan = crate::ops_key_number::nan(cell);
-        let prefix: Field = cell.key_class as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
-        if invalid_ebv & effective_boolean {
-            value.tag = if cell.dt == DT_BOOLEAN { BOOLEAN } else { NUMERIC };
-            value.valid = false;
-        } else if cell.key_class == 1 {
-            // EBV needs only the zero test. Comparisons below use the
-            // complete checked key, including the largest signed integers.
-            value.tag = NUMERIC;
-            let zero = prefix + crate::ops_closed_numeric::OFFSET;
-            value.number.magnitude = (cell.key != zero) as Field * expr_core::SCALE;
-        } else if effective_boolean & keyless_exact(cell) {
-            // Zero always has a compact key.
-            value.tag = NUMERIC;
-            value.number.magnitude = expr_core::SCALE;
-        } else if (cell.key_class == 2) | nan {
-            value.tag = NUMERIC;
-            if effective_boolean & !nan {
-                let word = temporal_payload_for_class(cell.key, 2);
-                value.number.magnitude = (word != 0x8000000000000000) as Field * expr_core::SCALE;
-            }
-        } else if cell.key_class == 5 {
-            value.tag = BOOLEAN;
-            value.boolean = cell.key != prefix;
-        } else if (cell.key_class == 3) | (cell.key_class == 4) | (cell.key_class == 8) {
-            value.tag = if cell.key_class == 8 { DATE } else { DATETIME };
-            value.temporal = TemporalLane { key_class: cell.key_class, key: temporal_payload_for_class(cell.key,cell.key_class) };
-        } else if (cell.key_class == 6) | (cell.key_class == 7) {
-            value.tag = STRING;
-            value.string.lang = if cell.dt == DT_STRING { 0 } else { cell.lang };
-            if class_only {
-                value.string.lang = if cell.dt == DT_STRING {0} else {1};
-            } else if effective_boolean {
-                let nonempty = (cell.key_class == 7) | (cell.key != prefix);
-                value.string.len = nonempty as u32;
-                value.string.bytes[0] = nonempty as u8;
-            } else {
-                assert(cell.key_class == 6, "string comparison capacity");
-                let bytes = cell.key.to_be_bytes::<32>();
-                for i in 0..30 {
-                    value.string.bytes[i] = bytes[i + 2];
-                    if bytes[i + 2] != 0 { value.string.len = i + 1; }
-                }
-            }
-        }
+// A checked key decides the effective Boolean value of every literal except a
+// value that the key does not hold. The holder refuses to prove that one.
+fn key_ebv(cell: TermCell) -> (Lane<bool>, bool) {
+    let class = cell.key_class;
+    let prefix = class as Field * crate::ops_closed_numeric::PREFIX;
+    let literal = cell.bound & (cell.kind == 3);
+    let nan = crate::ops_key_number::nan(cell);
+    assert(!literal | (class != 0x7f) | nan, "effective Boolean value without a key");
+    if literal & (class == 1) {
+        truth(cell.key != prefix + crate::ops_closed_numeric::OFFSET, false)
+    } else if literal & (class == 2) {
+        truth(temporal_payload_for_class(cell.key, 2) != 0x8000000000000000, false)
+    } else if literal & ((class == 5) | (class == 6)) {
+        truth(cell.key != prefix, false)
+    } else {
+        truth(literal & (class == 7), !(literal & ((class == 7) | nan)))
     }
-    (expr_core::lane(value), !cell.bound)
 }
 fn ebv(value: Value) -> (Lane<bool>, bool) {
-    if value.is_boolean { value.boolean }
-    else {
-        assert(!value.term.bound | (value.term.dt != DT_LANGSTRING), "language-tagged effective boolean value not yet supported");
-        expr_core::ebv(scalar(value.term, true, false))
-    }
-}
-// Equality classifies strings from their datatype. Their scalar payload
-// is unused; RDF identity remains in enc, while other types keep checked values.
-fn equality_view(mut cell:TermCell) -> TermCell {
-    if cell.bound & (cell.kind == 3) & ((cell.dt == DT_STRING) | (cell.dt == DT_LANGSTRING)) {
-        cell.key_class=6;
-        cell.key=6*0x1000000000000000000000000000000000000000000000000000000000000;
-    }
-    cell
+    if value.is_boolean { value.boolean } else { key_ebv(value.term) }
 }
 
 // Both possible literal encodings are public. Derive them with the suite
@@ -208,118 +171,69 @@ pub(crate) fn keyless_exact(cell: TermCell) -> bool {
     (cell.key_class == 0x7f) & ((cell.dt == DT_DECIMAL) | crate::term_key::integer_datatype(cell.dt))
 }
 
-// Stamps have no suite key. Other temporal values can lie outside
-// the compact year or fractional precision of their key.
-fn keyless_time(cell: TermCell) -> bool {
-    (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
-        | ((cell.key_class == 0x7f) & ((cell.dt == crate::suite_constants::DT_DATE)
-            | (cell.dt == crate::suite_constants::DT_DATETIME)))
+// No key holds the instant of this literal, if it has one.
+pub(crate) fn keyless_time(cell: TermCell) -> bool {
+    (cell.dt == DT_DATETIMESTAMP)
+        | ((cell.key_class == 0x7f) & ((cell.dt == DT_DATE) | (cell.dt == DT_DATETIME)))
 }
 
-fn calendar_type(cell: TermCell) -> bool {
-    (cell.dt == crate::suite_constants::DT_DATE)
-        | (cell.dt == crate::suite_constants::DT_DATETIME)
-        | (cell.dt == crate::suite_constants::DT_DATETIMESTAMP)
+pub(crate) fn valued(c: TermCell) -> bool {
+    (c.dt == DT_LANGSTRING) | ((c.key_class != 0) & ((c.key_class < MARK) | (c.dt != DT_STRING)))
 }
 
-// No key places this value on the timeline, if it has a place at all.
-fn unplaced(cell: TermCell) -> bool {
-    calendar_type(cell) & ((cell.key_class == 0) | (cell.key_class == 0x7f))
+// Table 8 on two terms with checked keys. The compiler admits a pair that
+// keys cannot decide only at a site that opens both spellings.
+fn compare_terms(op: u8, a: TermCell, b: TermCell) -> (Lane<bool>, bool) {
+    let equality = op == expr_compare::EQ;
+    let same = crate::table::same_term(a, b);
+    let family = (a.dt == b.dt) & valued(a) & valued(b);
+    let clock = |c: TermCell| (c.dt == DT_DATETIME) | (c.dt == DT_DATETIMESTAMP);
+    if !a.bound | !b.bound { truth(false, true) }
+    else if (a.kind != 3) | (b.kind != 3) { truth(equality & same, !equality) }
+    else if equality & same { truth(!crate::ops_key_number::nan(a), false) }
+    else if numeric_class(a) & numeric_class(b) {
+        if keyless_exact(a) | keyless_exact(b) {
+            // A compact key never equals a value without one.
+            let decided = (a.key_class == 1) | (b.key_class == 1);
+            assert(equality & decided, "comparison without a lexical form");
+            truth(false, false)
+        } else { crate::ops_key_number::compare(a, b, op) }
+    } else if family & (a.dt == DT_BOOLEAN) {
+        let x = a.key != 5 * crate::ops_closed_numeric::PREFIX;
+        let y = b.key != 5 * crate::ops_closed_numeric::PREFIX;
+        truth(expr_compare::relation(x == y, !x & y, x & !y, op), false)
+    } else if (family & (a.dt == DT_DATE)) | (valued(a) & valued(b) & clock(a) & clock(b)) {
+        assert(!keyless_time(a) & !keyless_time(b), "comparison without a lexical form");
+        // A key holds the instant of a value without a timezone as UTC.
+        expr_compare::time_relation(
+            temporal_payload_for_class(a.key, a.key_class) as u64,
+            temporal_payload_for_class(b.key, b.key_class) as u64, true, false, op,
+        )
+    } else if family & (a.dt == DT_STRING) & !equality {
+        // A short key is NUL-free. If a prefix has the same payload
+        // it must continue past that short string, even for U+0000.
+        // Two potential prefixes use the lexical evaluator instead.
+        assert((a.key_class != 7) | (b.key_class != 7), "string comparison capacity");
+        let x = a.key - a.key_class as Field * crate::ops_closed_numeric::PREFIX;
+        let y = b.key - b.key_class as Field * crate::ops_closed_numeric::PREFIX;
+        let eq = (x == y) & (a.key_class == b.key_class);
+        let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
+        truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
+    } else { truth(false, !equality | !valued(a) | !valued(b)) }
 }
 
-// Distinct literals of one datatype without a key. Such a pair is unequal
-// for a schema datatype and a type error for every other datatype.
-fn untyped_pair(a: TermCell, b: TermCell) -> bool {
-    a.bound & b.bound & (a.kind == 3) & (b.kind == 3) & (a.key_class == 0)
-        & (b.key_class == 0) & (a.dt == b.dt) & (a.dt != DT_LANGSTRING)
-        & !numeric_or_boolean(a.dt) & !calendar_type(a) & !crate::table::same_term(a, b)
-}
-
-fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
+fn compare(op: u8, a: Value, b: Value) -> (Lane<bool>, bool) {
     assert(op <= 4, "comparison instruction");
-    assert(!membership | (op == 0), "membership comparison instruction");
-    let mixed = a.is_boolean != b.is_boolean;
-    let a = if mixed { term(as_cell(a)) } else { a };
-    let b = if mixed { term(as_cell(b)) } else { b };
     if a.is_boolean & b.is_boolean {
-        let (av, ae) = a.boolean; let (bv, be) = b.boolean;
-        let mut left = scalar(unbound(), false, false);
-        let mut right = left;
-        let (mut x, _) = left; let (mut y, _) = right;
-        x.value.tag = BOOLEAN; x.value.boolean = av.value; x.value.term.bound = true;
-        x.capacity = av.capacity;
-        y.value.tag = BOOLEAN; y.value.boolean = bv.value; y.value.term.bound = true;
-        y.capacity = bv.capacity;
-        left = (x, ae); right = (y, be);
-        if membership { expr_compare::in_list(left, [right]) }
-        else { expr_compare::value_compare(left, right, op) }
-    } else if !a.is_boolean & !b.is_boolean {
-        let a = if op==0 {equality_view(a.term)}else{a.term};
-        let b = if op==0 {equality_view(b.term)}else{b.term};
-        if !a.bound | !b.bound { truth(false, true) } else {
-        let identity_pair = (op == 0) & ((a.kind != 3) | (b.kind != 3)
-            | ((a.dt == DT_STRING) & (b.dt == DT_STRING)));
-        if identity_pair {
-            expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
-                (Lane {value:term_contract(b),capacity:false},false))
-        } else {
-        if a.bound & b.bound & (a.kind == 3) & (b.kind == 3) {
-            let strings = is_string(a) & is_string(b);
-            assert((op == 0) | !strings | ((a.dt != DT_LANGSTRING) & (b.dt != DT_LANGSTRING)
-                & ((a.lang == 0) | (a.dt == DT_STRING)) & ((b.lang == 0) | (b.dt == DT_STRING))), "language-tagged string ordering not yet supported");
-        }
-        let string_pair = is_string(a) & is_string(b);
-        let same_string_type = string_pair & (a.dt == b.dt);
-        if (op != 0) & string_pair {
-            // A short key is NUL-free. If a prefix has the same payload
-            // it must continue past that short string, even for U+0000.
-            // Two potential prefixes use the lexical evaluator instead.
-            assert((a.key_class != 7) | (b.key_class != 7), "string comparison capacity");
-            let x = a.key - a.key_class as Field * crate::ops_closed_numeric::PREFIX;
-            let y = b.key - b.key_class as Field * crate::ops_closed_numeric::PREFIX;
-            let eq = (x == y) & (a.key_class == b.key_class);
-            let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
-            truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
-        } else if (op == 0) & ((a.dt == DT_LANGSTRING) | (b.dt == DT_LANGSTRING)) {
-            // A tagged string is unequal to every other literal, except that an
-            // ill-typed calendar value is an error. A keyless one that may be
-            // valid uses the opened path.
-            truth(crate::table::same_term(a, b), unplaced(a) | unplaced(b))
-        } else if (op == 0) & (keyless_time(a) | keyless_time(b)) {
-            // Another calendar operand uses the opened path. A Boolean,
-            // numeric or plain string parameter is a type error.
-            let same = crate::table::same_term(a, b);
-            truth(same, !same)
-        } else if (op == 0) & (keyless_exact(a) | keyless_exact(b)) {
-            // Compatible noncompact pairs and IEEE promotion use openings.
-            let other = if keyless_exact(a) { b } else { a };
-            truth(false, other.key_class != 1)
-        } else if (op == 0) & same_string_type {
-            expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
-                (Lane {value:term_contract(b),capacity:false},false))
-        } else {
-        // Under equality, same-type strings have already taken the identity arm.
-        // The remaining scalar dispatch needs only string classes, never bytes.
-        let class_only = !string_pair | (op == 0);
-        let (mut x, xe) = scalar(a, false, class_only);
-        let (mut y, ye) = scalar(b, false, class_only);
-        let result = if (x.value.tag == NUMERIC) & (y.value.tag == NUMERIC) {
-            crate::ops_key_number::compare(a, b, op)
-        } else {
-            x.value.number = zero_numeric(); y.value.number = zero_numeric();
-            if membership { expr_compare::in_list((x, xe), [(y, ye)]) }
-            else { expr_compare::value_compare((x, xe), (y, ye), op) }
-        };
-        // Credential-local blank labels retain their distinct scopes.
-        if op == 0 { expr_core::logical_and(result, truth(a.scope == b.scope, false)) }
-        else { result }
-        }
-        }
-        }
-    } else {
-        assert(false, "comparison of boolean expression and term not yet supported");
-        truth(false, true)
-    }
+        let (x, failed) = a.boolean;
+        let (y, unavailable) = b.boolean;
+        let (x_true, y_true) = (x.value, y.value);
+        (Lane {
+            value: expr_compare::relation(x_true == y_true, !x_true & y_true, x_true & !y_true, op)
+                & !failed & !unavailable,
+            capacity: x.capacity | y.capacity,
+        }, failed | unavailable)
+    } else { compare_terms(op, as_cell(a), as_cell(b)) }
 }
 
 pub fn evaluate<let R: u32, let V: u32, let P: u32, let E: u32>(
@@ -412,7 +326,7 @@ pub fn terms<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
 ) -> [TermCell;R] {
     let values = evaluate_rows(input, parameters, indices, steps);
     let mut cells = [unbound(); R];
-    for r in 0..R { cells[r] = as_cell(values[r]); }
+    for r in 0..R { cells[r] = unmarked(as_cell(values[r])); }
     cells
 }
 
@@ -458,18 +372,6 @@ pub fn evaluate_opened<
     flags(opened_rows(input, parameters, indices, steps, raw, reads, images))
 }
 
-// The read checker binds these bytes to the datatype of the row's cell.
-fn schema_datatype<let L: u32, let D: u32, let G: u32>(
-    raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
-) -> bool {
-    let prefix = "http://www.w3.org/2001/XMLSchema#".as_bytes();
-    let mut matches = true;
-    for i in 0..33 {
-        matches = matches & if i < D { raw.datatype[i] == prefix[i] } else { false };
-    }
-    matches
-}
-
 fn opened_rows<
     let R: u32, let V: u32, let P: u32, let I: u32, let E: u32,
     let K: u32, let L: u32, let D: u32, let G: u32,
@@ -482,19 +384,8 @@ fn opened_rows<
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
     let mut results = [error(); R];
-    let mut equalities = [false; K];
-    for s in 0..E {
-        let (family, column, _) = reads[s];
-        for k in 0..K {
-            equalities[k] = equalities[k] | ((column == k) & ((family == 1) | (family == 7)));
-        }
-    }
     for r in 0..R {
         if r < input.len {
-        let mut schema = [false; K];
-        for k in 0..K {
-            if equalities[k] { schema[k] = schema_datatype(raw[r][k]); }
-        }
         let mut values = [error(); E];
         for s in 0..E {
             let step = steps[s];
@@ -541,8 +432,7 @@ fn opened_rows<
                         let item = parameters[step.parameter + i];
                         let equal = if temporal { crate::ops_value::time_parameter(time, item, 0) }
                             else if decimal { crate::ops_value::decimal_parameter(images[r][column], item) }
-                            else if (opened != 0) & untyped_pair(needle.term, item) { truth(false, !schema[column]) }
-                            else { compare(0, needle, term(item), true) };
+                            else { compare(0, needle, term(item)) };
                         result = expr_core::logical_or(result, equal);
                     }
                 }
@@ -586,12 +476,6 @@ fn opened_rows<
                             crate::ops_value::decimal_parameter(image, other)
                         };
                         values[s] = boolean(equal);
-                    } else if columns & untyped_pair(a.term, b.term) {
-                        assert(i < K);
-                        values[s] = boolean(truth(false, !schema[i]));
-                    } else if (family == 7) & (step.comparison == 0) & untyped_pair(a.term, b.term) {
-                        assert(column < K);
-                        values[s] = boolean(truth(false, !schema[column]));
                     } else if (family == 7) & keyless_exact(cell) & (step.comparison == 0) {
                         assert(column < K);
                         let other = if reverse { a.term } else { b.term };
@@ -606,7 +490,7 @@ fn opened_rows<
                             cell, raw[r][column], parameter, family - 1, op,
                         ));
                     } else {
-                        values[s] = boolean(compare(step.comparison, a, b, step.op == 6));
+                        values[s] = boolean(compare(step.comparison, a, b));
                     }
                 } else if step.op == 3 {
                     values[s] = boolean(expr_core::logical_and(ebv(a), ebv(b)));
@@ -677,7 +561,11 @@ fn opened_stamp_compares_by_instant_in_both_directions_and_lists() {
     parameters[0] = boolean_cell(true);
     let steps = [load, member];
     let reads = [none, (1, 0, false)];
-    // An earlier type error is masked only by an active matching member.
+    // A member of another kind differs. One without a value is an error,
+    // which only an active matching member masks.
+    let differs = evaluate_opened(input, parameters, [1], steps, [[raw]], reads)[0];
+    assert(!differs.value & !differs.is_error);
+    parameters[0].key_class = 0;
     let miss = evaluate_opened(input, parameters, [1], steps, [[raw]], reads)[0];
     assert(!miss.value & miss.is_error);
     let hit = evaluate_opened(input, parameters, [2], steps, [[raw]], reads)[0];
@@ -764,111 +652,122 @@ fn opened_decimal_equality_lists_and_columns() {
     assert(!double.value & !double_error);
 }
 
-// A pair whose datatypes settle the result needs no spelling. Negation
-// keeps a type error, so an error cannot stand in for an unequal value.
-#[test]
-fn keyless_values_differ_from_tagged_strings_without_an_error() {
-    let mut tagged = unbound();
-    tagged.bound = true;
-    tagged.kind = 3;
-    tagged.enc = 1;
-    tagged.dt = DT_LANGSTRING;
-    tagged.lang = 7;
-    let mut other = tagged;
-    other.enc = 2;
-    let step = |op: u8, a: u32, b: u32| Step { op, a, b, parameter: 0, comparison: 0 };
-    let steps = [step(0, 0, 0), step(1, 0, 0), step(2, 0, 1), step(5, 2, 2)];
-    let reversed = [step(0, 0, 0), step(1, 0, 0), step(2, 1, 0), step(5, 2, 2)];
-    let check = |cell: TermCell, unequal: bool| {
-        let input = Table { len: 1, rows: [[cell]] };
-        for program in [steps, reversed] {
-            let result = evaluate(input, [tagged], program)[0];
-            assert_eq(result.value, unequal);
-            assert_eq(result.is_error, !unequal);
-        }
-    };
-    // Any schema or foreign datatype, ill-typed numbers and Booleans, a wide
-    // number, another tagged string and a resource.
-    other.dt = 99;
-    check(other, true);
-    for dt in [DT_INTEGER, DT_DECIMAL, DT_BOOLEAN, DT_DOUBLE] {
-        other.dt = dt;
-        check(other, true);
-    }
-    other.dt = DT_DECIMAL;
-    other.key_class = 0x7f;
-    check(other, true);
-    other.key_class = 0;
-    other.dt = DT_LANGSTRING;
-    check(other, true);
-    other.kind = 1;
-    other.dt = 0;
-    check(other, true);
-    other.kind = 3;
-    // An ill-typed date has no value to differ from the string.
-    other.dt = crate::suite_constants::DT_DATE;
-    check(other, false);
-    other.key_class = 8;
-    other.key = 8 * crate::ops_closed_numeric::PREFIX;
-    check(other, true);
-}
-
-#[test]
-fn schema_literals_without_a_key_are_unequal_only_with_their_datatype_opened() {
-    let mut time = unbound();
-    time.bound = true;
-    time.kind = 3;
-    time.enc = 1;
-    time.dt = 99;
-    let mut later = time;
-    later.enc = 2;
-    let mut raw = crate::ops_core_profile::empty::<8>();
-    let schema = "http://www.w3.org/2001/XMLSchema#time".as_bytes();
-    raw.datatype_len = schema.len();
-    for i in 0..schema.len() { raw.datatype[i] = schema[i]; }
-    let mut foreign = raw;
-    foreign.datatype[0] = 120;
-    let step = |op: u8, a: u32, b: u32, parameter: u32|
-        Step { op, a, b, parameter, comparison: 0 };
-    let none = (0, 0, false);
-    let pair = [step(0, 0, 0, 0), step(1, 0, 0, 0), step(2, 0, 1, 0)];
-    let list = [step(0, 0, 0, 0), step(8, 0, 0, 0)];
-    let columns = [step(0, 0, 0, 0), step(0, 0, 0, 1), step(2, 0, 1, 0)];
-    let one = Table { len: 1, rows: [[time]] };
-    let two = Table { len: 1, rows: [[time, later]] };
-    for known in [true, false] {
-        let raw = if known { raw } else { foreign };
-        let parameter = evaluate_opened(one, [later], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
-        let member = evaluate_opened(one, [later; 16], [1], list, [[raw]], [none, (1, 0, false)])[0];
-        let column = evaluate_opened(
-            two, [later], [0], columns, [[raw, raw]], [(1, 0, false), (1, 1, false), none],
-        )[0];
-        for result in [parameter, member, column] {
-            assert(!result.value);
-            assert_eq(result.is_error, !known);
-        }
-        let same = evaluate_opened(one, [time], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
-        assert(same.value & !same.is_error);
-        // Another datatype is a type error for every pair.
-        later.dt = 98;
-        let mixed = evaluate_opened(one, [later], [0], pair, [[raw]], [none, none, (7, 0, false)])[0];
-        assert(!mixed.value & mixed.is_error);
-        later.dt = 99;
-    }
-}
-
-#[test]
-fn wide_exact_numbers_are_true_and_calendar_values_have_no_boolean() {
+fn literal_cell(dt: Field, class: u8, enc: Field) -> TermCell {
     let mut cell = unbound();
     cell.bound = true;
     cell.kind = 3;
-    cell.enc = 1;
-    cell.key_class = 0x7f;
-    cell.dt = DT_DECIMAL;
+    cell.enc = enc;
+    cell.dt = dt;
+    cell.key_class = class;
+    cell.key = (class % MARK) as Field * crate::ops_closed_numeric::PREFIX;
+    cell
+}
+
+// Rows 3 and 5 of the operator table make a literal without a value an error
+// against every other literal. Row 6 makes two other values different. Negation
+// keeps the error, so an error cannot stand in for an unequal value.
+#[test]
+fn literals_of_different_kinds_differ_only_with_values() {
+    let step = |op: u8, a: u32, b: u32| Step { op, a, b, parameter: 0, comparison: 0 };
+    let steps = [step(0, 0, 0), step(1, 0, 0), step(2, 0, 1), step(5, 2, 2)];
+    let check = |a: TermCell, b: TermCell, unequal: bool| {
+        for pair in [(a, b), (b, a)] {
+            let input = Table { len: 1, rows: [[pair.0]] };
+            let result = evaluate(input, [pair.1], steps)[0];
+            assert_eq(result.value, unequal);
+            assert_eq(result.is_error, !unequal);
+        }
+        for op in 1..5 {
+            assert(compare_terms(op as u8, a, b).1);
+        }
+    };
+    let valued = [
+        literal_cell(DT_LANGSTRING, 0, 1), literal_cell(DT_STRING, 6, 2),
+        literal_cell(DT_STRING, 7, 3), literal_cell(DT_INTEGER, 1, 4),
+        literal_cell(DT_DOUBLE, 2, 5), literal_cell(DT_BOOLEAN, 5, 6),
+        literal_cell(DT_DATE, 8, 7), literal_cell(DT_DATETIME, 3, 8),
+        literal_cell(DT_DATETIMESTAMP, MARK, 9), literal_cell(DT_DECIMAL, 0x7f, 10),
+        literal_cell(DT_DATE, 0x7f, 11), literal_cell(DT_DATETIME, 0x7f, 12),
+    ];
+    let kind = [0, 1, 1, 2, 2, 3, 4, 5, 5, 2, 4, 5];
+    let invalid = [
+        literal_cell(99, 0, 21), literal_cell(DT_INTEGER, 0, 22), literal_cell(DT_DOUBLE, 0, 23),
+        literal_cell(DT_BOOLEAN, 0, 24), literal_cell(DT_DATE, 0, 25),
+        literal_cell(DT_DATETIMESTAMP, 0, 26), literal_cell(DT_STRING, MARK + 6, 27),
+        literal_cell(DT_STRING, MARK + 7, 28),
+    ];
+    for i in 0..12 {
+        for j in 0..12 {
+            if kind[i] != kind[j] { check(valued[i], valued[j], true); }
+        }
+        for bad in invalid { check(valued[i], bad, false); }
+        let mut resource = valued[i];
+        resource.enc = 40;
+        resource.kind = 1;
+        resource.dt = 0;
+        check(valued[i], resource, true);
+    }
+    for i in 0..8 {
+        for j in 0..8 {
+            if i != j { check(invalid[i], invalid[j], false); }
+        }
+        // Every term equals itself.
+        let same = compare_terms(0, invalid[i], invalid[i]);
+        assert(same.0.value & !same.1);
+    }
+    // Two tagged strings differ and have no order.
+    check(valued[0], literal_cell(DT_LANGSTRING, 0, 41), true);
+}
+
+#[test]
+fn a_time_without_a_zone_is_read_as_utc() {
+    let mut zoned = literal_cell(DT_DATETIME, 3, 1);
+    zoned.key += 5 * 0x100000000000000000000000000000000000000000000;
+    let mut local = literal_cell(DT_DATETIME, 4, 2);
+    local.key += 5 * 0x100000000000000000000000000000000000000000000;
+    assert(expr_core::filter_accept(compare_terms(0, zoned, local)));
+    assert(!compare_terms(1, zoned, local).0.value & !compare_terms(1, zoned, local).1);
+    local.key += 0x100000000000000000000000000000000000000000000;
+    assert(expr_core::filter_accept(compare_terms(1, zoned, local)));
+}
+
+fn truth_of(cell: TermCell) -> Boolean {
     let load = [Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 }];
-    let wide = evaluate(Table { len: 1, rows: [[cell]] }, [unbound()], load)[0];
-    assert(wide.value & !wide.is_error);
-    cell.dt = crate::suite_constants::DT_DATETIME;
-    let time = evaluate(Table { len: 1, rows: [[cell]] }, [unbound()], load)[0];
-    assert(!time.value & time.is_error);
+    evaluate(Table { len: 1, rows: [[cell]] }, [unbound()], load)[0]
+}
+
+#[test]
+fn only_values_with_a_boolean_have_a_truth_value() {
+    let failing = [
+        literal_cell(DT_LANGSTRING, 0, 1), literal_cell(DT_BOOLEAN, 0, 2),
+        literal_cell(DT_INTEGER, 0, 3), literal_cell(DT_DATE, 8, 4),
+        literal_cell(DT_DATETIMESTAMP, MARK, 5), literal_cell(DT_STRING, MARK + 6, 6),
+        literal_cell(DT_STRING, MARK + 7, 7), literal_cell(99, 0, 8),
+    ];
+    for cell in failing { assert(truth_of(cell).is_error); }
+    let text = truth_of(literal_cell(DT_STRING, 7, 9));
+    assert(text.value & !text.is_error);
+    let empty = truth_of(literal_cell(DT_STRING, 6, 10));
+    assert(!empty.value & !empty.is_error);
+}
+
+#[test(should_fail_with="effective Boolean value without a key")]
+fn a_wide_decimal_has_no_truth_value_from_its_key() {
+    let _truth = truth_of(literal_cell(DT_DECIMAL, 0x7f, 1));
+}
+
+#[test(should_fail_with="comparison without a lexical form")]
+fn two_wide_decimals_need_their_spellings() {
+    let _equal = compare_terms(0, literal_cell(DT_DECIMAL, 0x7f, 1), literal_cell(DT_DECIMAL, 0x7f, 2));
+}
+
+#[test]
+fn a_mark_never_leaves_the_evaluator() {
+    let bad = literal_cell(DT_STRING, 6, 1);
+    let load = [Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 }];
+    let out = terms(Table { len: 1, rows: [[marked(bad)]] }, [unbound()], [0], load)[0];
+    assert(crate::table::equal_cell(out, bad));
+    let constants = operands([bad, bad], [1]);
+    assert(crate::table::equal_cell(constants[0], bad));
+    assert_eq(constants[1].key_class, MARK + 6);
 }

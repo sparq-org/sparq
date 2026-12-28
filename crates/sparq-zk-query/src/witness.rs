@@ -925,7 +925,8 @@ fn render_slots(
 // The signed object, its padding and any later value read share the request's
 // public dimensions. Proof metadata has its own fixed ABI.
 // Equality with a public cell establishes the key. A literal without a
-// compact key still needs its lexical bytes to be compared.
+// compact key still needs its lexical bytes to be compared, and the key of a
+// string does not show whether the string has a value.
 pub(crate) fn needs_opening(
     cell: Cell,
     parameters: &[Cell],
@@ -934,7 +935,7 @@ pub(crate) fn needs_opening(
 ) -> bool {
     cell.bound
         && cell.kind == 3
-        && (matches!(cell.key_class, 0 | 0x7f) || !parameters.contains(&cell))
+        && (matches!(cell.key_class, 0 | 6 | 7 | 0x7f) || !parameters.contains(&cell))
         && !(identity_strings && cell.dt == string_datatype)
 }
 

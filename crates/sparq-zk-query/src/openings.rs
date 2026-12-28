@@ -6,13 +6,13 @@
 //! lowerer, the interpreter and the generator all ask this module, using only
 //! the query, its public data and the shape of the plan.
 use crate::{
-    interp::{Cell, DECIMAL_DATATYPE, INTEGER_DATATYPES, LANGUAGE_STRING_DATATYPE, STAMP_DATATYPE},
     plan::{Compare, ConstantClass, Expr, NodeId, Operator, Parameter, Plan, Slot, TermOp, Var},
     plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
 use oxrdf::{vocab::xsd, Term};
 
+#[cfg(test)]
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// The kinds of value a column or constant can hold, as a set.
@@ -52,10 +52,8 @@ impl Family {
     const WIDE_DATE: Self = Self(1 << 12);
     /// `dateTimeStamp` has no key, whether or not the spelling is valid.
     const STAMP: Self = Self(1 << 13);
-    /// An ill-typed literal, and every datatype outside the schema namespace.
+    /// An ill-typed literal, and every datatype without a SPARQL comparison.
     const INCOMPARABLE: Self = Self(1 << 14);
-    /// Another schema datatype. Values of one datatype compare by spelling.
-    const SCHEMA: Self = Self(1 << 15);
     const ANY: Self = Self(u16::MAX);
     const TERM: Self = Self(!1);
 
@@ -78,13 +76,7 @@ impl Family {
         if dt == xsd::DATE_TIME_STAMP {
             return Self::STAMP;
         }
-        let known = [xsd::BOOLEAN, xsd::DATE, xsd::DATE_TIME, xsd::DECIMAL]
-            .into_iter()
-            .chain([xsd::DOUBLE, xsd::FLOAT, xsd::STRING])
-            .any(|known| known == dt)
-            || sparq_core::is_integer_datatype(dt.as_str());
         match crate::temporal::comparison_key(l)[0] {
-            0 if !known && dt.as_str().starts_with(XSD) => Self::SCHEMA,
             0x7f if dt == xsd::DATE => Self::WIDE_DATE,
             0x7f if dt == xsd::DATE_TIME => Self::WIDE_DATE_TIME,
             0x7f if dt == xsd::DOUBLE || dt == xsd::FLOAT => Self::IEEE,
@@ -103,34 +95,6 @@ impl Family {
             8 => Self::DATE,
             0x7f => Self::WIDE,
             _ => Self::INCOMPARABLE,
-        }
-    }
-
-    /// A cell commits to its datatype without revealing the name, so another
-    /// keyless literal can belong to any datatype.
-    pub(crate) fn of_cell(cell: &Cell) -> Self {
-        if !cell.bound {
-            Self::UNBOUND
-        } else if cell.kind != 3 {
-            Self::RESOURCE
-        } else if cell.dt == *LANGUAGE_STRING_DATATYPE {
-            Self::LANGUAGE
-        } else if cell.dt == *STAMP_DATATYPE {
-            Self::STAMP
-        } else if cell.key_class == 0x7f {
-            if cell.ieee() {
-                Self::IEEE
-            } else if cell.dt == *DECIMAL_DATATYPE || INTEGER_DATATYPES.contains(&cell.dt) {
-                Self::WIDE
-            } else if cell.dt == *crate::interp::DATE_DATATYPE {
-                Self::WIDE_DATE
-            } else {
-                Self::WIDE_DATE_TIME
-            }
-        } else if cell.key_class == 0 && !cell.typed() {
-            Self::SCHEMA | Self::INCOMPARABLE
-        } else {
-            Self::of_class(cell.key_class)
         }
     }
 }
@@ -153,38 +117,23 @@ pub(crate) fn needs_lexical(op: Compare, a: Family, b: Family) -> bool {
     let numeric = F::EXACT | F::WIDE | F::IEEE;
     let clock = F::DATE_TIME | F::WIDE_DATE_TIME;
     let dates = F::DATE | F::WIDE_DATE;
-    // No key shows whether one of these is on the timeline. If it is not, the
-    // result is an error even against a value of a kind that it cannot equal.
-    let unplaced = F::STAMP | F::WIDE_DATE_TIME | F::WIDE_DATE;
     let pairs: &[(F, F)] = if op == Compare::Equal {
         &[
             (F::WIDE, F::WIDE | F::IEEE),
-            (unplaced, F::STAMP | clock | dates | F::LANGUAGE),
-            (F::SCHEMA, F::SCHEMA),
+            (F::STAMP | F::WIDE_DATE_TIME, F::STAMP | clock),
+            (F::WIDE_DATE, dates),
         ]
     } else {
         &[
             (F::WIDE, numeric),
             (F::STAMP | F::WIDE_DATE_TIME, F::STAMP | clock),
             (F::WIDE_DATE, dates),
-            (F::SCHEMA, F::SCHEMA),
-            (F::LANGUAGE, F::LANGUAGE),
             (F::LONG_STRING, F::LONG_STRING),
         ]
     };
     pairs
         .iter()
         .any(|&(x, y)| (a.meets(x) && b.meets(y)) || (b.meets(x) && a.meets(y)))
-}
-
-/// The same question for two distinct checked cells.
-pub(crate) fn cells_need_lexical(op: Compare, a: &Cell, b: &Cell) -> bool {
-    let (x, y) = (Family::of_cell(a), Family::of_cell(b));
-    let same_type = a.dt == b.dt && a.lang == b.lang;
-    if x == y && (x.meets(Family::SCHEMA) || x == Family::LANGUAGE) {
-        return same_type && needs_lexical(op, x, y);
-    }
-    needs_lexical(op, x, y)
 }
 
 fn result(op: TermOp) -> Family {
@@ -415,19 +364,7 @@ impl<'a> Families<'a> {
         }
     }
 
-    /// Whether an effective Boolean value depends on a spelling that the
-    /// expression cannot read. A language-tagged string has no key, so
-    /// testing whether it is empty needs one as well.
-    pub(crate) fn exposed_boolean(
-        &self,
-        e: &Expr,
-        lookup: &impl Fn(Var) -> Family,
-        access: Access,
-    ) -> bool {
-        self.value(e, lookup).meets(Family::LANGUAGE) || self.exposed_term(e, lookup, access)
-    }
-
-    /// Whether some comparison inside a term expression is undecided.
+    /// Whether some comparison inside an expression is undecided.
     pub(crate) fn exposed_term(
         &self,
         e: &Expr,
@@ -438,15 +375,11 @@ impl<'a> Families<'a> {
             return false;
         }
         let nested = |e: &Expr| self.exposed_term(e, lookup, access);
-        let boolean = |e: &Expr| self.exposed_boolean(e, lookup, access);
         match e {
             Expr::Term(_) => false,
-            Expr::Call(TermOp::If, args) => {
-                boolean(&args[0]) || nested(&args[1]) || nested(&args[2])
-            }
             Expr::Call(_, args) => args.iter().any(nested),
-            Expr::And(a, b) | Expr::Or(a, b) => boolean(a) || boolean(b),
-            Expr::Not(a) => boolean(a),
+            Expr::And(a, b) | Expr::Or(a, b) => nested(a) || nested(b),
+            Expr::Not(a) => nested(a),
             Expr::Compare(op, a, b) => {
                 nested(a) || nested(b) || self.exposed_pair(*op, a, b, lookup, access)
             }
@@ -521,7 +454,7 @@ impl<'a> Families<'a> {
         access: Access,
     ) -> bool {
         match p {
-            Predicate::Expression(e) => self.exposed_boolean(e, lookup, access),
+            Predicate::Expression(e) => self.exposed_term(e, lookup, access),
             // This evaluator reads keys alone. An exact value without one
             // has to use a computed column.
             Predicate::Arithmetic(_) => {
@@ -565,7 +498,7 @@ impl Plan {
                         })
                     }),
                 Operator::Filter(input, e) => {
-                    families.exposed_boolean(e, &|v| families.column(*input, v), Access::Columns)
+                    families.exposed_term(e, &|v| families.column(*input, v), Access::Columns)
                 }
                 Operator::Closed(
                     C::Filter {
@@ -593,7 +526,7 @@ impl Plan {
                     right,
                     condition: Some(e),
                     context,
-                }) => families.exposed_boolean(
+                }) => families.exposed_term(
                     e,
                     &|v| families.condition(*left, *right, *context, v),
                     Access::Keys,
@@ -646,7 +579,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{capacity::Bounds, interp::EncodeTerm, lower::lower};
+    use crate::{capacity::Bounds, lower::lower};
     use oxrdf::{Literal, NamedNode};
 
     fn terms() -> Vec<Term> {
@@ -715,17 +648,12 @@ mod tests {
     }
 
     #[test]
-    fn keys_decide_exactly_the_pairs_that_need_no_spelling() {
-        let source = |term| crate::numeric::Source {
-            term: Some(term),
-            blank: None,
-        };
+    fn folding_has_the_value_of_every_comparison_that_keys_decide() {
+        use crate::value::{compare, keyed};
         let terms = terms();
         for a in &terms {
             for b in &terms {
                 let parameters = [a.clone(), b.clone()].map(Parameter::Term);
-                let cells =
-                    [a, b].map(|term| crate::credential::SuiteEncoder.encode(term).unwrap());
                 let term = |p| Box::new(Expr::Term(Slot::Parameter(p)));
                 for op in [
                     Compare::Equal,
@@ -734,35 +662,14 @@ mod tests {
                     Compare::Greater,
                     Compare::GreaterOrEqual,
                 ] {
-                    let needed = needs_lexical(op, Family::of_term(a), Family::of_term(b));
-                    // A cell can hide a datatype but never understates a need.
-                    let distinct = !cells[0].same_term(cells[1]);
-                    assert!(
-                        !cells_need_lexical(op, &cells[0], &cells[1]) || needed || {
-                            let foreign = Family::SCHEMA | Family::INCOMPARABLE;
-                            Family::of_cell(&cells[0]) == foreign
-                        }
-                    );
-                    if needed && distinct {
-                        continue;
-                    }
                     let expr = Expr::Compare(op, term(0), term(1));
-                    let folded = crate::interp::constant_ebv(&expr, &parameters);
-                    let Ok(expected) = crate::numeric::direct(op, source(a), source(b)) else {
-                        // A date without an instant has no order, even with itself.
-                        assert!(
-                            needed && !matches!(folded, Ok((_, false))),
-                            "{a} {op:?} {b}"
-                        );
-                        continue;
-                    };
-                    match folded {
-                        Ok((value, error)) if !needed => {
-                            assert_eq!((!error).then_some(value), expected, "{a} {op:?} {b}")
-                        }
-                        // Folding keeps an error as an expression.
-                        Ok((value, false)) => assert_eq!(Some(value), expected, "{a} {op:?} {b}"),
-                        Ok((_, true)) | Err(_) => assert!(needed, "{a} {op:?} {b}"),
+                    let folded = crate::interp::constant_boolean(&expr, &parameters);
+                    if keyed(op, a, b) {
+                        // A keyed calendar value is on the timeline.
+                        let expected = compare(op, a.into(), b.into()).unwrap();
+                        assert_eq!(folded.unwrap(), expected, "{a} {op:?} {b}");
+                    } else {
+                        assert!(folded.is_err(), "{a} {op:?} {b}");
                     }
                 }
             }
@@ -786,7 +693,7 @@ mod tests {
             (Literal::from(1), true),
             (
                 Literal::new_language_tagged_literal("abc", "en").unwrap(),
-                false,
+                true,
             ),
             (Literal::from(1.0), false),
             (

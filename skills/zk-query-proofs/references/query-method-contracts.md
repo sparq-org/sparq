@@ -344,9 +344,10 @@ is constant. The read site checks each typed key against its lexical form,
 including for date compared with dateTime. Plain strings can use authenticated
 identity when every use permits it. Ordering a string against a number or
 a date against a dateTime produces an expression error. FILTER drops the row
-even under negation and BIND leaves its variable unbound. Comparing dateTime
-values with and without a timezone still exceeds the profile. Private
-reads still require a supported opening or an exact public parameter match.
+even under negation and BIND leaves its variable unbound. A dateTime without
+a timezone compares as UTC. Private
+reads still require a supported opening or, other than for strings, an exact
+public parameter match.
 
 For the closed-world integration, `credential::assemble_dataset` takes complete
 opened credential cells, envelope-authenticated issuer cells and the request

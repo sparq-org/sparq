@@ -620,6 +620,9 @@ pub(super) fn generate(
                     if op == TermOp::LiteralComparison {
                         let (cmp, literal) = crate::lexical::comparison(args, plan);
                         let source = opened(variable);
+                        let oxrdf::Term::Literal(literal) = literal else {
+                            unreachable!("literal comparison")
+                        };
                         let bytes = literal.value().as_bytes();
                         let code = cmp as u8;
                         if literal.datatype() == oxrdf::vocab::xsd::STRING {
@@ -627,10 +630,9 @@ pub(super) fn generate(
                                 "core::ops_text::compare_literal({source}, {bytes:?}, {code})"
                             ));
                         } else {
-                            let n = sparq_substrate::numeric::as_numeric(literal);
-                            let single = n.map_or(0, |v| v.f32().to_bits());
-                            let double = n.map_or(0, |v| v.f64().to_bits());
-                            values.push(format!("core::ops_number::compare_literal({source}, {bytes:?}, {code}, {}, {single}, {double})", n.is_some()));
+                            let single = literal.value().parse::<f32>().expect("number").to_bits();
+                            let double = literal.value().parse::<f64>().expect("number").to_bits();
+                            values.push(format!("core::ops_number::compare_literal({source}, {bytes:?}, {code}, {single}, {double})"));
                         }
                         continue;
                     }
@@ -743,7 +745,8 @@ pub(super) fn generate(
                 values.push(
                     public_column(expr, *input, schema(*input), ids).unwrap_or_else(|| {
                         let program = steps(expr, schema(*input), ids, plan);
-                        format!("ops_core_expr::terms(t{input}, parameters, indices, {program})")
+                        let (view, operands) = (view(i, *input, wiring), operands(plan));
+                        format!("ops_core_expr::terms({view}, {operands}, indices, {program})")
                     }),
                 );
             }
@@ -878,7 +881,7 @@ pub(super) fn generate(
                 ev.dedup();
             }
             let (ctx, cc) = match context {
-                Some(c) => (format!("t{c}"), columns(schema(*c), &ev)),
+                Some(c) => (view(i, *c, wiring), columns(schema(*c), &ev)),
                 None => (
                     "core::table::empty::<1, 1>()".into(),
                     array(std::iter::repeat_n("1".into(), ev.len().max(1))),
@@ -894,7 +897,7 @@ pub(super) fn generate(
                     }
                     .source()])
                 });
-            writeln!(out,"    core::ops_closed_negation::left_join_indexed(t{left}, t{right}, {}, {}, {ctx}, {}, {cc}, parameters, indices, {program}, {}, t{i});",cols(*left),cols(*right),columns(vars,&ev),condition.is_some()).unwrap();
+            writeln!(out,"    core::ops_closed_negation::left_join_indexed([t{left}, {}], [t{right}, {}], {}, {}, {ctx}, {}, {cc}, {}, indices, {program}, {}, t{i});",view(i,*left,wiring),view(i,*right,wiring),cols(*left),cols(*right),columns(vars,&ev),operands(plan),condition.is_some()).unwrap();
         }
         C::BindBoolean {
             input,
@@ -950,12 +953,14 @@ fn predicate_source(
             vars.sort_unstable();
             vars.dedup();
             format!(
-                "t{input}, t{c}, {}, {}",
+                "{}, {}, {}, {}",
+                view(node, input, wiring),
+                view(node, c, wiring),
                 columns(input_vars, &vars),
                 columns(context_vars, &vars)
             )
         } else {
-            format!("t{input}")
+            view(node, input, wiring)
         };
         (source, vars)
     };
@@ -1005,7 +1010,7 @@ fn predicate_source(
                 "evaluate"
             };
             let (program, left, right) = arithmetic_steps(e, &vars, ids);
-            writeln!(out,"    let {name} = core::ops_closed_arith::{function}({source}, parameters, {program}, {}, {left}, {right});",e.op as u8).unwrap();
+            writeln!(out,"    let {name} = core::ops_closed_arith::{function}({source}, {}, {program}, {}, {left}, {right});",operands(plan),e.op as u8).unwrap();
         }
         Predicate::Expression(e) => {
             let (source, vars) = expression_input();
@@ -1031,7 +1036,8 @@ fn predicate_source(
             };
             writeln!(
                 out,
-                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {}{});",
+                "    let {name} = core::ops_closed_expr::{function}({source}, {}, indices, {}{});",
+                operands(plan),
                 array(program.iter().map(Step::source)),
                 opened.unwrap_or_default()
             )
@@ -1424,6 +1430,16 @@ pub(super) fn text_filter(
     Ok(())
 }
 
+// The table that an evaluator reads: the checked one where the node has a
+// value read of this input.
+fn view(node: usize, input: NodeId, wiring: &Wiring<'_>) -> String {
+    let site = wiring.widths[node].sites.iter().find(|s| s.input == input);
+    match site.filter(|_| wiring.mode != GenerationMode::Operator) {
+        Some(site) => site.view(node),
+        None => format!("t{input}"),
+    }
+}
+
 fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(), Error> {
     let plan = wiring.plan;
     let inputs = &mut wiring.inputs;
@@ -1437,6 +1453,7 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
             site.input,
             &site.columns,
         )?;
+        let (view, operands) = (site.view(i), operands(plan));
         let columns = array(site.columns.iter().map(usize::to_string));
         if site.profiled() {
             let checker = if site.identity_strings {
@@ -1446,7 +1463,7 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
             };
             writeln!(
                 out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, {}, parameters);",
+                "    let {view} = core::ops_core_reads::{checker}(t{}, {name}, {columns}, {}, {operands});",
                 site.input,
                 array(site.profiles.iter().map(u32::to_string))
             )
@@ -1459,7 +1476,7 @@ fn emit_reads(i: usize, wiring: &mut Wiring<'_>, out: &mut String) -> Result<(),
             };
             writeln!(
                 out,
-                "    core::ops_core_reads::{checker}(t{}, {name}, {columns}, parameters);",
+                "    let {view} = core::ops_core_reads::{checker}(t{}, {name}, {columns}, {operands});",
                 site.input
             )
             .unwrap();

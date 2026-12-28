@@ -476,13 +476,16 @@ pub fn n0_cases() -> Vec<N0Case> {
 }
 
 #[allow(dead_code)]
-pub fn mixed_string_queries() -> Vec<(String, bool)> {
+/// The answer of the specification and the one of the engine, which reports an
+/// error for `=` between two kinds of values and gives a value to a string
+/// with an excluded code point.
+pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
     let mut cases = vec![];
     for lhs in [
         "\"a\"",
         "\"a-long-string-with-the-same-prefix-and-an-extra-suffix\"",
     ] {
-        for (rhs, expected) in [
+        for (rhs, engine) in [
             ("\"a\"@en", true),
             ("1", false),
             (
@@ -493,11 +496,12 @@ pub fn mixed_string_queries() -> Vec<(String, bool)> {
             ("<urn:a>", true),
         ] {
             for (left, right) in [(lhs, rhs), (rhs, lhs)] {
-                cases.push((format!("ASK {{ FILTER(!({left} = {right})) }}"), expected));
+                let query = format!("ASK {{ FILTER(!({left} = {right})) }}");
+                cases.push((query, true, engine));
             }
         }
     }
-    for (lhs, rhs, expected) in [
+    for (lhs, rhs, engine) in [
         (r#""a\u0000""#, r#""a""#, true),
         (r#""\u0000""#, r#""\u0000""#, false),
         (r#""\u0000""#, r#""""#, true),
@@ -510,7 +514,8 @@ pub fn mixed_string_queries() -> Vec<(String, bool)> {
         ("\"a\"@en", "\"a\"@en", false),
         ("\"a\"@en", "\"a\"@fr", true),
     ] {
-        cases.push((format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"), expected));
+        let query = format!("ASK {{ FILTER(!({lhs} = {rhs})) }}");
+        cases.push((query, engine && !lhs.contains("\\u0000"), engine));
     }
     cases
 }

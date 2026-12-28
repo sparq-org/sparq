@@ -3,6 +3,10 @@
 //! Constants and private values share every rule here: see [`Number`].
 use crate::{
     plan::{Compare, Expr, Slot, TermOp as Op},
+    value::{
+        boolean, compare as direct, distinct_from_numbers, effective_boolean, logical, relation,
+        Source,
+    },
     Error,
 };
 use num_bigint::BigInt;
@@ -266,16 +270,13 @@ pub(crate) struct Operand<'a> {
     /// A computed value outside the exact tower. Every use is a refusal.
     pub(crate) lost: bool,
     pub(crate) number: Option<Number>,
+    /// A term that differs from every number.
     pub(crate) identity: bool,
 }
 
 impl<'a> Operand<'a> {
     pub(crate) fn constant(term: &'a Term) -> Self {
-        let identity = match term {
-            Term::Literal(l) => l.language().is_some(),
-            _ => true,
-        };
-        Self::read(Some(term), identity)
+        Self::read(Some(term), distinct_from_numbers(term))
     }
 
     pub(crate) fn read(term: Option<&'a Term>, identity: bool) -> Self {
@@ -342,8 +343,8 @@ pub(crate) fn amount<'a>(e: &Expr, lookup: &impl Fn(&Slot) -> Operand<'a>) -> Op
 }
 
 fn compare(op: Compare, a: Operand<'_>, b: Operand<'_>) -> Result<Option<bool>, Error> {
-    // Numeric equality with an IRI, blank node or language string is
-    // false. A failed arithmetic operand instead propagates its error.
+    // A resource and every value of another datatype differ from a number.
+    // A failed arithmetic operand instead propagates its error.
     if op == Compare::Equal && ((a.identity && b.numeric()) || (b.identity && a.numeric())) {
         return Ok(Some(false));
     }
@@ -376,135 +377,6 @@ fn ordered(a: Operand<'_>, b: Operand<'_>) -> Option<Option<std::cmp::Ordering>>
         return sparq_substrate::numeric::cmp_plain_decimal(&lexical(a)?, &lexical(b)?).map(Some);
     }
     Some(a.number?.num().cmp_relational(b.number?.num()))
-}
-
-pub(crate) fn relation(op: Compare, order: std::cmp::Ordering) -> bool {
-    match op {
-        Compare::Equal => order.is_eq(),
-        Compare::Less => order.is_lt(),
-        Compare::LessOrEqual => order.is_le(),
-        Compare::Greater => order.is_gt(),
-        Compare::GreaterOrEqual => order.is_ge(),
-    }
-}
-
-fn logical(a: Option<bool>, b: Option<bool>, decisive: bool) -> Option<bool> {
-    if a == Some(decisive) || b == Some(decisive) {
-        Some(decisive)
-    } else {
-        a.and(b)
-    }
-}
-
-// A direct list member retains its RDF identity. An arithmetic subtree
-// instead produces a promoted number or an expression error. Blank nodes
-// carry their scoped cell and have no lexical opening.
-#[derive(Clone, Copy)]
-pub(crate) struct Source<'a> {
-    pub(crate) term: Option<&'a Term>,
-    pub(crate) blank: Option<crate::interp::Cell>,
-}
-
-fn boolean(l: &Literal) -> Option<bool> {
-    if l.datatype() != xsd::BOOLEAN {
-        return None;
-    }
-    match l.value() {
-        "1" | "true" => Some(true),
-        "0" | "false" => Some(false),
-        _ => None,
-    }
-}
-
-pub(crate) fn direct(op: Compare, x: Source<'_>, y: Source<'_>) -> Result<Option<bool>, Error> {
-    use crate::temporal::{is_calendar, place, well_formed};
-    let eq = op == Compare::Equal;
-    if x.blank.is_some() || y.blank.is_some() {
-        return Ok(match (x.blank, y.blank) {
-            (Some(a), Some(b)) if eq => Some(a.same_term(b)),
-            _ if eq && (x.term.is_some() || y.term.is_some()) => Some(false),
-            _ => None,
-        });
-    }
-    let (Some(x), Some(y)) = (x.term, y.term) else {
-        return Ok(None);
-    };
-    let (Term::Literal(a), Term::Literal(b)) = (x, y) else {
-        return Ok(eq.then_some(x == y));
-    };
-    if eq && a == b {
-        return Ok(Some(!as_numeric(a).is_some_and(Num::is_nan)));
-    }
-    let (s, t) = (a.datatype().as_str(), b.datatype().as_str());
-    if !is_calendar(s) && !is_calendar(t) {
-        return Ok(untimed(op, a, b));
-    }
-    if (is_calendar(s) && !well_formed(a.value(), s))
-        || (is_calendar(t) && !well_formed(b.value(), t))
-    {
-        return Ok(None);
-    }
-    if !is_calendar(s) || !is_calendar(t) {
-        let tagged = a.language().is_some() || b.language().is_some();
-        return Ok((eq && tagged).then_some(false));
-    }
-    // A date is never a dateTime. Only one family needs the instants.
-    if (a.datatype() == xsd::DATE) != (b.datatype() == xsd::DATE) {
-        return Ok(eq.then_some(false));
-    }
-    let order = place(a.value(), s)?
-        .zip(place(b.value(), t)?)
-        .and_then(|(x, y)| x.compare(y));
-    Ok(order.map(|order| relation(op, order)))
-}
-
-// Two distinct literals of which neither has a calendar datatype.
-fn untimed(op: Compare, a: &Literal, b: &Literal) -> Option<bool> {
-    let eq = op == Compare::Equal;
-    let order = if a.language().is_some() || b.language().is_some() {
-        if a.language() != b.language() {
-            return eq.then_some(false);
-        }
-        a.value().cmp(b.value())
-    } else if a.datatype() == xsd::BOOLEAN || b.datatype() == xsd::BOOLEAN {
-        boolean(a)?.cmp(&boolean(b)?)
-    } else if plain(a) && plain(b) {
-        sparq_substrate::numeric::cmp_plain_decimal(a.value(), b.value())?
-    } else if let (Some(left), Some(right)) = (as_numeric(a), as_numeric(b)) {
-        return Some(
-            left.cmp_relational(right)
-                .is_some_and(|ord| relation(op, ord)),
-        );
-    } else {
-        let dt = a.datatype();
-        if dt != b.datatype()
-            || !dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#")
-            || sparq_core::is_integer_datatype(dt.as_str())
-            || dt == xsd::DECIMAL
-            || dt == xsd::DOUBLE
-            || dt == xsd::FLOAT
-        {
-            return None;
-        }
-        a.value().cmp(b.value())
-    };
-    Some(relation(op, order))
-}
-
-fn effective_boolean(source: Source<'_>) -> Option<bool> {
-    let l = literal(source.term?)?;
-    let dt = l.datatype();
-    if dt == xsd::STRING || l.language().is_some() {
-        Some(!l.value().is_empty())
-    } else if dt == xsd::BOOLEAN {
-        Some(boolean(l).unwrap_or(false))
-    } else if dt == xsd::DECIMAL || sparq_core::is_integer_datatype(dt.as_str()) {
-        Some(plain(l) && l.value().bytes().any(|b| matches!(b, b'1'..=b'9')))
-    } else if dt == xsd::FLOAT || dt == xsd::DOUBLE {
-        Some(as_numeric(l).is_some_and(|n| !n.is_zero() && !n.is_nan()))
-    } else {
-        None
-    }
 }
 
 pub(crate) fn predicate<'a>(
@@ -670,7 +542,7 @@ fn cast(op: Op, input: &Term) -> Result<Option<Term>, Error> {
 /// The cast of a literal to `xsd:string`.
 fn string_text(l: &Literal) -> Option<String> {
     if l.datatype() == xsd::STRING {
-        return crate::lexical::xsd_string(l.value()).then(|| l.value().to_owned());
+        return (!crate::value::ill_typed_text(l.value())).then(|| l.value().to_owned());
     }
     if l.datatype() == xsd::DATE_TIME {
         return crate::lexical::date_time_text(l.value());
@@ -682,30 +554,6 @@ fn string_text(l: &Literal) -> Option<String> {
         return Some(exact_text(l.value(), false));
     }
     Number::of(l).map(|n| float_string(n.num()))
-}
-
-pub(crate) fn against_literal(
-    op: Compare,
-    term: Option<&Term>,
-    identity: bool,
-    constant: &Literal,
-) -> Option<bool> {
-    if op == Compare::Equal && identity {
-        return Some(false);
-    }
-    let l = literal(term?)?;
-    if constant.datatype() == xsd::STRING {
-        return (l.datatype() == xsd::STRING)
-            .then(|| relation(op, l.value().cmp(constant.value())));
-    }
-    if plain(l) {
-        return sparq_substrate::numeric::cmp_plain_decimal(l.value(), constant.value())
-            .map(|o| relation(op, o));
-    }
-    // Neither operand is computed, so neither can leave the tower.
-    let operand = |l| Operand::from_literal(Some(l), false);
-    let order = ordered(operand(l), operand(constant))?;
-    Some(order.is_some_and(|o| relation(op, o)))
 }
 
 impl crate::plan::Plan {

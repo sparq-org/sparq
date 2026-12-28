@@ -101,12 +101,13 @@ Issuance preserves the supplied graph.
 Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.
-In FILTER, membership and released bindings, a language-tagged literal compares
-unequal to every other literal except an ill-typed date or dateTime, which is an
-expression error. A plain string compared with a number, boolean or date raises
-an expression error. So do two distinct literals if either one is ill-typed or
-they have an unsupported datatype. Distinct literals of one further XSD type,
-such as `xsd:time`, are unequal.
+In FILTER, membership and released bindings, values of two kinds compare
+unequal, such as a string and a number. Ordering them is an expression error, and
+so is ordering two language-tagged strings. Comparing two distinct literals is an
+expression error if either one is ill-typed, has an unsupported datatype or is an
+`xsd:string` with U+0000, U+FFFE or U+FFFF. A date or dateTime without a timezone
+counts as UTC. Invalid literals and language-tagged strings have no effective
+boolean value.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 

@@ -296,14 +296,12 @@ fn strings_booleans_and_dates() {
         false,
     );
     b.temporal.key_class = 4;
-    // A missing timezone makes the comparison indeterminate through
-    // fourteen hours. The next millisecond establishes a strict order.
-    for key in [1, 50400000, 50400001] {
-        b.temporal.key = key;
-        let ordered = key == 50400001;
-        check_bool(value_compare((lane(a), false), (lane(b), false), LT), ordered, !ordered);
-        check_bool(value_compare((lane(b), false), (lane(a), false), GT), ordered, !ordered);
-    }
+    // A missing timezone is read as UTC.
+    check_bool(value_compare((lane(a), false), (lane(b), false), LT), true, false);
+    check_bool(value_compare((lane(b), false), (lane(a), false), GT), true, false);
+    b.temporal.key = a.temporal.key;
+    b.term.enc = a.term.enc + 1;
+    check_bool(value_compare((lane(a), false), (lane(b), false), EQ), true, false);
 }
 #[test]
 fn arithmetic_examples_and_boundaries() {
@@ -610,8 +608,8 @@ fn literal_dispatch_matches_recommendation() {
     for other in [scalar(NUMERIC), scalar(DATE), scalar(BOOLEAN)] {
         for pair in [[plain, other], [other, plain]] {
             let result = value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ);
-            check_bool(result, false, true);
-            check_bool(logical_not(result), false, true);
+            check_bool(result, false, false);
+            check_bool(logical_not(result), true, false);
         }
     }
     check_bool(

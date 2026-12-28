@@ -273,16 +273,15 @@ fn suite_signature_opening_and_named_admission_guards_are_observable() {
 }
 
 #[test]
-fn noncompact_ordering_requires_the_vocabulary_for_bound_cells() {
+fn noncompact_ordering_reads_the_spelling_of_a_bound_cell() {
     let rdf =
         r#"<urn:s> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
     let query = "ASK { ?s <urn:p> ?x FILTER(?x > 0) }";
     let plan = lower(query, B).unwrap();
     let cells = [authenticated::sign(rdf, 0).cells(0).unwrap()];
-    assert_eq!(
-        evaluate(&plan, &cells, &SuiteEncoder).unwrap_err(),
-        Error::Invalid("missing RDF vocabulary".into())
-    );
+    // The cell opens its own spelling, with and without a vocabulary.
+    let trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
     let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
         &plan,
         &cells,
@@ -548,7 +547,7 @@ fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() 
 }
 
 #[test]
-fn suite_value_keys_and_public_lexical_ebv_match_the_engine() {
+fn suite_value_keys_and_public_truth_values() {
     use sparq_zk_query::interp::EncodeTerm;
     let integer = oxrdf::Literal::new_typed_literal(
         "0",
@@ -568,8 +567,12 @@ fn suite_value_keys_and_public_lexical_ebv_match_the_engine() {
     for text in [r#""word"@en"#, r#"""@en"#] {
         let query = format!("ASK {{VALUES ?x {{{text}}} FILTER(?x)}}");
         let plan = lower(&query, B).unwrap();
-        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-        fixture_support::assert_engine(&query, "", &trace.result);
+        // A language-tagged string has no truth value. The engine reads its text.
+        assert_eq!(
+            evaluate(&plan, &[], &SuiteEncoder).unwrap().result,
+            ResultValue::Ask(false),
+            "{query}"
+        );
     }
 }
 

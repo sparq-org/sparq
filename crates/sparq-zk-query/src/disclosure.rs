@@ -314,7 +314,7 @@ impl Plan {
     }
 }
 
-/// Fold only EBV positions. An error is observable under NOT, AND and OR.
+/// Fold only Boolean values. An error is observable under NOT, AND and OR.
 /// Keep it as an expression, and never turn a capacity refusal into false.
 pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
     if matches!(expr, Expr::Term(_)) {
@@ -323,7 +323,7 @@ pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
     let mut constant = true;
     expr.visit_variables(&mut |_| constant = false);
     if constant && plan.parameters.len() < crate::lower::MAX_PARAMETERS {
-        if let Ok((value, false)) = interp::constant_ebv(expr, &plan.parameters) {
+        if let Ok(Some(value)) = interp::constant_boolean(expr, &plan.parameters) {
             *expr = folded_boolean(plan, value);
         }
     } else {

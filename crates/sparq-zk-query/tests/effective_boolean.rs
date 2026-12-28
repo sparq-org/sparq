@@ -1,6 +1,9 @@
-//! The effective boolean value of a private term in every condition.
+//! The effective boolean value of a private term in every condition. The
+//! engine evaluates the rest of each query.
 #[path = "support/fixture.rs"]
 mod fixture_support;
+#[path = "support/operators.rs"]
+mod operators;
 
 use fixture_support::{assert_engine, dataset, FixtureEncoder};
 use sparq_zk_query::{
@@ -25,6 +28,8 @@ fn terms() -> Vec<String> {
         "\"\"@en",
         "\"\"",
         "\"a\"",
+        "\"\\uFFFF\"",
+        "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000\"",
         "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"",
         "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"@en",
         "<urn:i>",
@@ -62,18 +67,39 @@ fn terms() -> Vec<String> {
     terms
 }
 
+/// A valid number or dateTime without a comparison key.
+fn opaque(rdf: &str) -> bool {
+    let zeros = "0".repeat(60);
+    let (small, large) = (format!("-0.{zeros}1\""), format!("\"1{zeros}\""));
+    ["0.0000000000000000001", &small, &large, "999999999999-"]
+        .iter()
+        .any(|text| rdf.contains(text))
+}
+
+fn direct(query: &str) -> bool {
+    query == "SELECT ?s { ?s <urn:p> ?x FILTER(⟦?x⟧) }"
+}
+
 #[test]
 fn every_condition_reads_any_private_term() {
     let terms = terms();
     let mut graphs = vec![];
     for step in [1, 5, 11] {
         for start in (0..terms.len()).step_by(4) {
+            let pair = |i: usize| [i, i + step].map(|i| terms[i % terms.len()].clone());
             let row = |i: usize| {
-                let x = &terms[i % terms.len()];
-                let y = &terms[(i + step) % terms.len()];
+                let [x, y] = pair(i);
                 format!("<urn:s{i}> <urn:p> {x} .\n<urn:s{i}> <urn:q> {y} .\n")
             };
-            graphs.push((start..start + 4).map(row).collect::<String>());
+            let values = |i: usize| {
+                let [x, y] = pair(i);
+                (format!("<urn:s{i}>"), vec![("x", x), ("y", y)])
+            };
+            let rows = start..start + 4;
+            graphs.push((
+                rows.clone().map(row).collect::<String>(),
+                rows.map(values).collect::<Vec<_>>(),
+            ));
         }
     }
     let mut failures = vec![];
@@ -91,18 +117,33 @@ fn every_condition_reads_any_private_term() {
         "SELECT ?s { ?s <urn:p> ?z OPTIONAL { ?s <urn:p> ?x FILTER(isIRI(?x)) } ?s <urn:q> ?y FILTER({xy}) }",
         "SELECT ?s { { ?s <urn:p> ?x } UNION { ?s <urn:q> ?y } FILTER({xy}) }",
         "SELECT ?s { ?s <urn:p> ?z MINUS { ?s <urn:p> ?x . ?s <urn:q> ?y FILTER({xy}) } }",
-        "SELECT ?x (COUNT(*) AS ?n) { ?s <urn:p> ?x } GROUP BY ?x HAVING({x})",
-        "SELECT ?s (SAMPLE(?x) AS ?m) { ?s <urn:p> ?x } GROUP BY ?s HAVING(SAMPLE(?x))",
+        "SELECT ?s ?x (COUNT(*) AS ?n) { ?s <urn:p> ?x } GROUP BY ?s ?x HAVING({x})",
+        "SELECT ?s (SAMPLE(?x) AS ?m) { ?s <urn:p> ?x } GROUP BY ?s HAVING(⟦SAMPLE(?x) ≡ ?x⟧)",
         "SELECT ?s { ?s <urn:p> ?x BIND(!({x}) AS ?r) } ORDER BY ?r ?s",
         "SELECT (SUM(IF({x}, 1, 0)) AS ?n) { ?s <urn:p> ?x }",
     ] {
         let conditions: &[&str] = if shape.contains("{xy}") {
-            &["?x && ?y", "?x || ?y", "!?x || !?y", "!(?x && !?y)", "?x && BOUND(?y)", "?x = ?y || ?x"]
+            &[
+                "⟦?x⟧ && ⟦?y⟧",
+                "⟦?x⟧ || ⟦?y⟧",
+                "!⟦?x⟧ || !⟦?y⟧",
+                "!(⟦?x⟧ && !⟦?y⟧)",
+                "⟦?x⟧ && BOUND(?y)",
+                "⟦?x = ?y⟧ || ⟦?x⟧",
+            ]
         } else {
-            &["?x", "!?x", "!!?x", "?x && true", "COALESCE(?x, false)", "IF(?x, false, true)"]
+            &[
+                "⟦?x⟧",
+                "!⟦?x⟧",
+                "!!⟦?x⟧",
+                "⟦?x⟧ && true",
+                "⟦COALESCE(?x, false) ≡ ?x⟧",
+                "IF(⟦?x⟧, false, true)",
+            ]
         };
         for condition in conditions {
-            let query = shape.replace("{xy}", condition).replace("{x}", condition);
+            let written = shape.replace("{xy}", condition).replace("{x}", condition);
+            let query = operators::split(&written, &[]).0;
             let plan = match lower(&query, BOUNDS) {
                 Ok(plan) => plan,
                 Err(e) => {
@@ -114,12 +155,17 @@ fn every_condition_reads_any_private_term() {
                 failures.push(format!("generation: {e}: {query}"));
                 continue;
             }
-            for rdf in &graphs {
+            for (rdf, rows) in &graphs {
                 let (cells, vocabulary) = dataset(rdf);
                 match evaluate_with_vocabulary(&plan, &cells, &FixtureEncoder, vocabulary) {
+                    // Only a filter by the term itself opens it.
+                    Err(e) if opaque(rdf) && !direct(&written) => {
+                        assert!(e.to_string().contains("effective boolean value"), "{e}");
+                    }
                     Err(e) => failures.push(format!("evaluation: {e}: {query}\n{rdf}")),
                     Ok(trace) => {
-                        let same = || assert_engine(&query, rdf, &trace.result);
+                        let expected = operators::split(&written, rows).1;
+                        let same = || assert_engine(&expected, rdf, &trace.result);
                         if catch_unwind(AssertUnwindSafe(same)).is_err() {
                             failures.push(format!("answer: {query}\n{rdf}"));
                         }

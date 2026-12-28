@@ -51,9 +51,11 @@ enum Expected {
     Error,
     /// The engine's own answer.
     Engine,
+    /// An error by the SPARQL operator table. The engine may compare spellings.
+    NoValue,
     Refused,
 }
-use Expected::{Engine, Error as Unbound, Exact, Refused};
+use Expected::{Engine, Error as Unbound, Exact, NoValue, Refused};
 
 fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
     let actual = run(query, rdf);
@@ -76,6 +78,7 @@ fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
         }
         (Unbound, Ok(rows)) if rows[0][0].is_none() && engine(query, rdf) != *rows => Ok(()),
         (Engine, Ok(rows)) if engine(query, rdf) == *rows => Ok(()),
+        (NoValue, Ok(rows)) if *rows == [[None]] => Ok(()),
         _ => fail("expected"),
     }
 }
@@ -639,7 +642,7 @@ fn absolute_order_is_exact_or_refused() {
 }
 
 #[test]
-fn unordered_families_and_double_spelling_follow_the_engine() {
+fn unordered_families_have_no_order_and_double_spelling_follows_the_engine() {
     let iri = |v: &str| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#anyURI>");
     for (x, y) in [
         ("\"a\"@en".to_owned(), "\"b\"@en".to_owned()),
@@ -655,7 +658,7 @@ fn unordered_families_and_double_spelling_follow_the_engine() {
                 format!("SELECT ?r {{ ?s <urn:p> ?x BIND(?x {op} {y} AS ?r) }}"),
                 format!("SELECT ?r {{ BIND({x} {op} {y} AS ?r) }}"),
             ] {
-                check(Engine, &query, &rdf).unwrap();
+                check(NoValue, &query, &rdf).unwrap();
             }
         }
     }

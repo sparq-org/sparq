@@ -365,21 +365,24 @@ fn private_branch_and_comparison_operands_keep_their_rdf_type() {
 <urn:c> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#float> .
 <urn:d> <urn:p> "4"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
     let (data, vocabulary) = dataset(rdf);
-    for body in [
-        r#"FILTER(BOUND(?x) && ?x)"#,
-        r#"FILTER(UCASE(?x))"#,
-        r#"BIND(?x AS ?y) FILTER(COALESCE(?y, 1))"#,
-        r#"FILTER(IF(COALESCE(?x, false), true, false))"#,
-        r#"FILTER(?x < "b"@en)"#,
-        r#"FILTER(CONCAT(?x, ?x) < UCASE(?x) || ?x < "b"@en)"#,
-        r#"FILTER(?x IN (1 / 0, "abc"@en, 4))"#,
+    // A language-tagged string has neither a truth value nor an order. The
+    // engine gives it both, so it only looks up the rows here.
+    for (body, rows) in [
+        (r#"FILTER(BOUND(?x) && ?x)"#, "<urn:d>"),
+        (r#"FILTER(UCASE(?x))"#, ""),
+        (r#"BIND(?x AS ?y) FILTER(COALESCE(?y, 1))"#, "<urn:d>"),
+        (r#"FILTER(IF(COALESCE(?x, false), true, false))"#, "<urn:d>"),
+        (r#"FILTER(?x < "b"@en)"#, ""),
+        (r#"FILTER(CONCAT(?x, ?x) < UCASE(?x) || ?x < "b"@en)"#, ""),
+        (r#"FILTER(?x IN (1 / 0, "abc"@en, 4))"#, "<urn:a>, <urn:d>"),
     ] {
         let query = format!("SELECT ?s {{ ?s <urn:p> ?x {body} }}");
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary.clone())
             .unwrap()
             .result;
-        assert_engine(&query, rdf, &result);
+        let expected = format!("SELECT ?s {{ ?s <urn:p> ?x FILTER(?s IN ({rows})) }}");
+        assert_engine(&expected, rdf, &result);
         sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
     }
 }
@@ -402,16 +405,16 @@ fn language_filters_agree_with_engine() {
 
 #[test]
 fn mixed_string_equality_checks_method_and_engine_results() {
-    for (query, expected) in fixture_support::mixed_string_queries() {
+    for (query, expected, engine) in fixture_support::mixed_string_queries() {
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate(&plan, &[], &FixtureEncoder).unwrap().result;
         assert_eq!(result, ResultValue::Ask(expected), "{query}");
-        fixture_support::assert_engine(&query, "", &result);
+        fixture_support::assert_engine(&query, "", &ResultValue::Ask(engine));
     }
 }
 
 #[test]
-fn malformed_numeric_and_boolean_ebv_is_false_without_a_sparql_error() {
+fn a_malformed_literal_has_no_effective_boolean_value() {
     for datatype in [
         "integer",
         "decimal",
@@ -424,23 +427,26 @@ fn malformed_numeric_and_boolean_ebv_is_false_without_a_sparql_error() {
             format!("ASK {{FILTER(!\"bad\"^^<http://www.w3.org/2001/XMLSchema#{datatype}>)}}");
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate(&plan, &[], &FixtureEncoder).unwrap().result;
-        assert_eq!(result, ResultValue::Ask(true));
-        fixture_support::assert_engine(&query, "", &result);
+        // The engine reads it as false. SPARQL 1.2 makes it an error.
+        assert_eq!(result, ResultValue::Ask(false));
+        fixture_support::assert_engine(&query, "", &ResultValue::Ask(true));
     }
 }
 
 #[test]
-fn zero_bytes_in_public_strings_preserve_ebv_identity_and_order() {
-    for (query, expected) in [
-        (r#"ASK { FILTER("\u0000") }"#, true),
-        (r#"ASK { FILTER(!"\u0000") }"#, false),
-        (r#"ASK { FILTER("" = "\u0000") }"#, false),
-        (r#"ASK { FILTER("a" = "a\u0000") }"#, false),
-        (r#"ASK { FILTER("a" < "a\u0000") }"#, true),
-        (r#"ASK { FILTER("a\u0000" < "a") }"#, false),
+fn a_string_with_an_excluded_code_point_has_no_value() {
+    // The engine gives such a string the value of its code points.
+    for (query, expected, engine) in [
+        (r#"ASK { FILTER("\u0000") }"#, false, true),
+        (r#"ASK { FILTER(!"\u0000") }"#, false, false),
+        (r#"ASK { FILTER("a\uFFFE" = "a\uFFFE") }"#, true, true),
+        (r#"ASK { FILTER("" != "\uFFFF") }"#, false, true),
+        (r#"ASK { FILTER("a" = "a\u0000") }"#, false, false),
+        (r#"ASK { FILTER("a" < "a\u0000") }"#, false, true),
+        (r#"ASK { FILTER("a\u0000" < "a") }"#, false, false),
     ] {
         let expected = ResultValue::Ask(expected);
-        fixture_support::assert_engine(query, "", &expected);
+        fixture_support::assert_engine(query, "", &ResultValue::Ask(engine));
         assert_eq!(
             evaluate(&lower(query, BOUNDS).unwrap(), &[], &FixtureEncoder)
                 .unwrap()
@@ -452,7 +458,7 @@ fn zero_bytes_in_public_strings_preserve_ebv_identity_and_order() {
 
 #[test]
 fn plain_string_identity_ignores_unused_key_classes() {
-    use sparq_zk_query::credential::SuiteEncoder;
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate_with_vocabulary};
     let query = "ASK {?s <urn:p> ?x FILTER(?x NOT IN (\"different\"))}";
     let plan = lower(query, BOUNDS).unwrap();
     let term = oxrdf::Literal::new_simple_literal("value").into();
@@ -464,7 +470,9 @@ fn plain_string_identity_ignores_unused_key_classes() {
         cells[2].key = [0; 32];
         let data = [CredentialCells { quads: vec![cells] }];
         assert_eq!(
-            evaluate(&plan, &data, &SuiteEncoder).unwrap().result,
+            evaluate_with_vocabulary(&plan, &data, &SuiteEncoder, vec![term.clone()])
+                .unwrap()
+                .result,
             ResultValue::Ask(true)
         );
     }
@@ -472,7 +480,7 @@ fn plain_string_identity_ignores_unused_key_classes() {
 
 #[test]
 fn plain_string_equality_class_is_derived_from_its_datatype() {
-    use sparq_zk_query::credential::SuiteEncoder;
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate_with_vocabulary};
     let plan = lower("ASK {?s <urn:p> ?x FILTER(?x = 1)}", BOUNDS).unwrap();
     let term = oxrdf::Literal::new_simple_literal("value").into();
     let mut cells = quad(&iri("urn:s"), &iri("urn:p"), &term);
@@ -483,10 +491,11 @@ fn plain_string_equality_class_is_derived_from_its_datatype() {
     cells[2].key_class = numeric.key_class;
     cells[2].key = numeric.key;
     assert_eq!(
-        evaluate(
+        evaluate_with_vocabulary(
             &plan,
             &[CredentialCells { quads: vec![cells] }],
-            &SuiteEncoder
+            &SuiteEncoder,
+            vec![term]
         )
         .unwrap()
         .result,

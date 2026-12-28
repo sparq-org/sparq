@@ -29,6 +29,21 @@ pub(crate) fn is_string(dt: Field) -> bool {
     (dt == DT_STRING) | (dt == DT_LANGSTRING)
 }
 
+// A string that holds U+0000, U+FFFE or U+FFFF has no value: XML has none of
+// these characters. The spelling is well-formed UTF-8.
+pub(crate) fn ill_typed<let L: u32>(text: BoundedVec<u8, L>) -> bool {
+    let mut bad = false;
+    let mut last = [0; 2];
+    for i in 0..L {
+        let b = text.get_unchecked(i);
+        let used = i < text.len();
+        let end = (last == [0xef, 0xbf]) & ((b == 0xbe) | (b == 0xbf));
+        bad = bad | (used & ((b == 0) | end));
+        last = [last[1], b];
+    }
+    bad
+}
+
 pub(crate) fn relation<let L: u32, let M: u32>(
     x: BoundedVec<u8, L>, y: BoundedVec<u8, M>, op: u8,
 ) -> bool {
@@ -37,8 +52,8 @@ pub(crate) fn relation<let L: u32, let M: u32>(
     crate::expr_compare::string_compare(left.value, right.value, op)
 }
 
-// At least one column comes from a string producer. Ordering requires
-// both operands to be strings with the same language, including no tag.
+// At least one column comes from a string producer. Only two simple strings
+// with values have an order.
 pub fn order<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32, let E: u32, let H: u32>(
     left: [Opened<L, D, G>; R], right: [Opened<M, E, H>; R], op: u8,
 ) -> [TermCell; R] {
@@ -47,8 +62,8 @@ pub fn order<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32, let E: 
     for r in 0..R {
         let a = crate::expr_term_contract::read(left[r]);
         let b = crate::expr_term_contract::read(right[r]);
-        let dt = a.cell.datatype();
-        if is_string(dt) & (dt == b.cell.datatype()) & (a.cell.language() == b.cell.language()) {
+        if (a.cell.datatype() == DT_STRING) & (b.cell.datatype() == DT_STRING)
+            & !ill_typed(a.lexical) & !ill_typed(b.lexical) {
             result[r] = boolean(relation(a.lexical, b.lexical, op));
         }
     }
@@ -62,7 +77,7 @@ pub fn compare_literal<let R: u32, let L: u32, let D: u32, let G: u32, let M: u3
     let right = BoundedVec::<u8, M>::from_array(constant);
     for r in 0..R {
         let a = crate::expr_term_contract::read(input[r]);
-        if a.cell.datatype() == DT_STRING {
+        if (a.cell.datatype() == DT_STRING) & !ill_typed(a.lexical) {
             result[r] = boolean(relation(a.lexical, right, op));
         }
     }

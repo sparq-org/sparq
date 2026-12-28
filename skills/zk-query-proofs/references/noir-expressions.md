@@ -145,6 +145,11 @@ evaluates itself.
   MAX, a calendar accessor or a dateTime cast needs the instant. Term identity,
   `STR`, `DATATYPE` and comparisons with other families need none.
 
+Comparisons and effective Boolean values follow SPARQL 1.2 where the engine
+does not: the engine reports an error for `=` between two kinds of values, orders
+two language-tagged strings and gives invalid literals a false value. A constant
+expression has the value that the circuit gives the same private operands.
+
 The interpreter returns `Error::Capacity` in these cases. `IF` and `COALESCE`
 evaluate every branch over private operands, so an unused branch can refuse.
 Over constants and `VALUES` only the selected branch counts.
@@ -175,11 +180,12 @@ that lexical space.
 `IF` and `COALESCE` can select private values of different types. A failed
 comparison in a skipped arm leaves the selected arm unchanged. Use
 `IF(?x / 3 > 1, ?x, 0)` to compare the quotient before selecting a term.
-Numeric zero, NaN and empty language strings have false effective Boolean
-value. Computed strings compare on the complete lexical bytes, with
-matching language tags required for ordering. If just one dateTime has
-a timezone, a gap of at most 14 hours gives an indeterminate comparison.
-A larger gap gives the UTC order, including the fractional seconds.
+Numeric zero, NaN and empty strings have false effective Boolean value.
+An invalid literal, a language-tagged string or an `xsd:string` with U+0000,
+U+FFFE or U+FFFF has none, which is an error. Computed strings compare on the
+complete lexical bytes. Ordering two language-tagged strings is an error.
+A date or dateTime without a timezone counts as UTC, including the
+fractional seconds.
 Use the Wide opening profile for a signed `xsd:dateTimeStamp`. Equality,
 ordering and `IN` compare instants across offsets and with `xsd:dateTime`.
 For example, midnight UTC equals 01:00 at +01:00 on the same day.

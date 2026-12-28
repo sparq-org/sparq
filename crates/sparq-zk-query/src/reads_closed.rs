@@ -17,6 +17,10 @@ impl ReadSite {
     pub fn name(&self, node: usize) -> String {
         format!("closed_reads_{node}_{}", self.input)
     }
+    /// The checked input as the evaluators read it.
+    pub fn view(&self, node: usize) -> String {
+        format!("view_{node}_{}", self.input)
+    }
     pub fn profiled(&self) -> bool {
         self.profiles.iter().any(|&p| p != READ_ALL)
     }
@@ -47,7 +51,11 @@ fn identity_strings(p: &Predicate) -> bool {
     match p {
         Predicate::Expression(e) => crate::codegen::identity_string_reads(e),
         Predicate::Arithmetic(_) => false,
-        Predicate::Not(a) => identity_strings(a),
+        // Only a negated value read tells an error from false.
+        Predicate::Not(a) => match &**a {
+            Predicate::Expression(_) | Predicate::And(..) | Predicate::Or(..) => false,
+            a => identity_strings(a),
+        },
         Predicate::And(a, b) | Predicate::Or(a, b) => identity_strings(a) && identity_strings(b),
         Predicate::Exists(_) | Predicate::SemiJoin(_) => true,
         // Membership reads no value, so it never forces a value-mode site; it is
@@ -65,7 +73,10 @@ pub(crate) fn sites(
     let mut typed = BTreeMap::new();
     if let Some(filter) = text {
         inputs.push(filter.input);
-        identities = true;
+        identities = !filter
+            .steps
+            .iter()
+            .any(|s| matches!(s, crate::plan_reads::TextStep::Not(_)));
         for step in &filter.steps {
             if let crate::plan_reads::TextStep::Ordinary(p) = step {
                 profiles(p, plan, &mut typed);
@@ -88,7 +99,12 @@ pub(crate) fn sites(
                 },
             ) => {
                 profiles(p, plan, &mut typed);
-                identities = identity_strings(p);
+                // BIND leaves its variable unbound after an error.
+                let binds = matches!(
+                    &plan.nodes()[node].operator,
+                    Operator::Closed(C::BindBoolean { .. })
+                );
+                identities = !binds && identity_strings(p);
                 inputs.push(*input);
                 inputs.extend(context);
             }

@@ -1,7 +1,7 @@
 //! Casts of one authenticated column. Every requested cast of a row reads
 //! the same whitespace-free text, digits and rounded images. The sources are
 //! those of SPARQL 17.5, and every result has its canonical XSD 1.1 form.
-use crate::expr_arith::{narrow_double, widen_float};
+use crate::expr_arith::{narrow_float, widen_float};
 use crate::expr_core::FLOAT;
 use crate::ops_decimal as fixed;
 use crate::ops_lexical::{literal, Opened};
@@ -312,7 +312,7 @@ fn row<let L: u32, let N: u32, let W: u32>(
         if exact | string {
             narrow = parse_float_parts(form.digits, true).0.bits;
             if exact & (value.number.magnitude == 0) { narrow = 0; }
-        } else if !float { narrow = narrow_double(bits); }
+        } else if !float { narrow = narrow_float(bits, 1) as u64; }
         if boolean { narrow = if yes { 0x3f800000 } else { 0 }; }
         short = digits(narrow, true, scales);
     }
@@ -386,21 +386,6 @@ fn copy<let L: u32, let W: u32>(text: BoundedVec<u8, L>) -> BoundedVec<u8, W> {
     BoundedVec::from_parts_unchecked(bytes, text.len())
 }
 
-// Whether the UTF-8 bytes have none of U+0000, U+FFFE and U+FFFF.
-fn xsd_string<let L: u32>(text: BoundedVec<u8, L>) -> bool {
-    let mut valid = true;
-    let mut one: u8 = 0;
-    let mut two: u8 = 0;
-    for i in 0..L {
-        let b = text.get_unchecked(i);
-        let bad = (b == 0) | ((two == 0xef) & (one == 0xbf) & (b >= 0xbe));
-        valid = valid & !((i < text.len()) & bad);
-        two = one;
-        one = b;
-    }
-    valid
-}
-
 fn string_cast<let L: u32>(
     value: Parsed<L>, own: Shortest, wide: u64, boolean: bool, yes: bool,
 ) -> TermCell {
@@ -424,7 +409,7 @@ fn string_cast<let L: u32>(
             if yes { [116, 114, 117, 101, 0] } else { "false".as_bytes() }, if yes { 4 } else { 5 },
         ));
     } else if dated { text = date; }
-    if exact | real | boolean | dated | iri | (string & xsd_string(value.text)) {
+    if exact | real | boolean | dated | iri | (string & !crate::ops_text::ill_typed(value.text)) {
         crate::ops_lexical::string(text)
     } else { unbound() }
 }
