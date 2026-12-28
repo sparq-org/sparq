@@ -41,6 +41,9 @@ updates:
       # yrs >=0.27 uses if-let guards requiring Rust 1.95; keep the Rust 1.88 MSRV.
       - dependency-name: "yrs"
         versions: [">= 0.27.0"]
+      # object_store 0.14.3 pulls parking_lot 0.13, which requires Rust 1.95.
+      - dependency-name: "object_store"
+        versions: [">= 0.14.3"]
 
   # ---- GitHub Actions ----
   - package-ecosystem: github-actions

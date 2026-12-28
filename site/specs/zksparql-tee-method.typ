@@ -329,7 +329,7 @@ only when the vector supplies the EP reply.
   [#decl("4")], [Queries], [The method supports SPARQL 1.2 #cite("SPARQL12-QUERY") SELECT, ASK and CONSTRUCT over the default graph with simple entailment (@sec-tee-queries).],
   [#decl("5")], [Result kind], [Exact answer (#rref("TEE-4"))],
   [#decl("6")], [Trust], [@sec-tee-trust and @sec-tee-pq],
-  [#decl("7")], [Beyond x], [See @sec-tee-learns and @sec-tee-link for document contents, proof length and response timing.],
+  [#decl("7")], [Disclosures], [Only the query answer conveys credential claims. See @sec-tee-learns and @sec-tee-link for document contents, proof length and response timing.],
   [#decl("8a")], [Compatibility], [See Table 4. EP reads RDF quads. The holder service runs Obtain Credential Graph (#mreq("VCQ-ISS-1")) on each JSON document. Verify Proof and Convert Payload (#msec("sec-conversion")) both convert to RDF using the #msec("sec-issuance-model") loader with only the two protocol contexts of #mreq("VCQ-DOC-2"), held locally under #mreq("VCQ-DOC-3") (#msec("sec-vocab-defs")). On the first load of another context via a credential or node `@context`, scoped context or `@import`, Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR`.],
   [#decl("8b")], [Dataset], [Assign `g0`, `g1`, … to whole credentials by ascending document hash. Refuse repeated identity values.],
   [#decl("8c")], [Issuers and modes], [Both suites support only listed keys with hidden signatures.],
@@ -535,7 +535,7 @@ issuance profiles, encodings and guest checks. EP uses #zreq("ZKVM-24") under
   [`vcq:MerkleRoot`\ `lms-poseidon2-merkle-2026`], ..unsupported, [Add a zkVM row, Poseidon2 and EP verification of stateful hash signatures (#cite("ZK-SIGNATURE-ALGORITHMS") #ssec("sec-sig-hbs")).],
   [`vcq:MerkleRoot`\ `mldsa44-sha256-merkle-2026`], ..unsupported, [Add a zkVM row that recomputes leaves and root under the original SHA-256 profile with the base key profile and XML Schema timezones. EP would verify ML-DSA-44. Legacy #enc("ENC-4") literal keys can yield different leaves from `eddsa-sha256-merkle-2026` (#esec("sec-enc-vec-keys"), first contrasting date-time).],
   [`vcq:MerkleRoot`\ `schnorr-poseidon2-merkle-pos-2026`], ..unsupported, [Add a zkVM row and recompute every root, including the index, from all quads.],
-  [`vcq:Columns`\ `schnorr-poseidon2-columns-v2`], ..unsupported, [Add a zkVM row. EP would recompute the #cite("ZK-COLUMNAR-CREDENTIALS") message from all quads and verify #sig("SIG-1").],
+  [`vcq:Columns`\ `schnorr-poseidon2-columns-v3`], ..unsupported, [Add a zkVM row. EP would recompute the #cite("ZK-COLUMNAR-CREDENTIALS") message from all quads and verify #sig("SIG-1").],
   [Reserved / `vcq:VcSdJwt`], ..unsupported, [This reserved IRI lacks a conversion. Define the main profile first.],
   [Reserved / `vcq:SdJwtVc`], ..unsupported, [This reserved IRI lacks a conversion. Define the main profile first.],
 )
@@ -699,7 +699,7 @@ Use the dataset text and issuance link of #zsec("sec-zkvm-dataset").
 Identical credentials, salt, suite, authorization table, limits and effective hash
 give the same k here and in the zkVM method’s hidden mode. One agreed request
 restricted to hidden mode can list both. Full disclosure #cite("ZKSPARQL-DISCLOSURE") gives the same k under
-the zkVM commitment conditions but requires a separate agreed request.
+the zkVM commitment conditions and needs a request that allows revealed mode.
 
 Under #mreq("VCQ-MTH-10"), `EncodeResult` errors cause `RESULT_NOT_PROVABLE_ERROR`
 at `Evaluate` 5 and failure at `Verify` 3. At `Prove` 2 they cause refusal during
@@ -1603,9 +1603,9 @@ Merkle literal exclusion cites MRK-62 for suites outside this method.
     EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
     https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
-    Credentials]. Unofficial Proposal Draft, 16 December 2026. `zksparql-answers`.]),
+    Credentials]. Unofficial Proposal Draft, 24 December 2026. `zksparql-answers`.]),
   ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
-    Unofficial Proposal Draft, 16 December 2026. `zksparql-zkvm-method`.]),
+    Unofficial Proposal Draft, 24 December 2026. `zksparql-zkvm-method`.]),
 ))
 
 == Informative references <sec-tee-refs-informative>
@@ -1660,23 +1660,23 @@ This section is non-normative.
     "2.0". https://trustedcomputinggroup.org/resource/tpm-library-specification/.]),
   ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
     Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft,
-    16 December 2026. `zk-columnar-credentials`.]),
+    24 December 2026. `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
-    Verifiable Credentials]. Unofficial Proposal Draft, 16 December 2026.
+    Verifiable Credentials]. Unofficial Proposal Draft, 24 December 2026.
     `zk-merkle-cryptosuite`.]),
   ("ZK-SIGNATURE-ALGORITHMS", [The sparq project.
     #link("../zk-signature-algorithms/")[#emph[Poseidon2 Signature Algorithms for Verifiable
-    Credentials]]. Unofficial Proposal Draft, 16 December 2026. `zk-signature-algorithms`.]),
+    Credentials]]. Unofficial Proposal Draft, 24 December 2026. `zk-signature-algorithms`.]),
   ("ZK-TERM-ENCODINGS", [The sparq project. #link("../zk-term-encodings/")[#emph[RDF Term
     Encodings and Primitive Profiles for Zero-Knowledge Proofs]]. Unofficial Proposal Draft,
-    16 December 2026. `zk-term-encodings`.]),
+    24 December 2026. `zk-term-encodings`.]),
   ("ZKSPARQL-DISCLOSURE", [The sparq project. #emph[Disclosure Proof Methods for SPARQL
-    Query Answers]. Unofficial Proposal Draft, 16 December 2026. `zksparql-disclosure-methods`.]),
+    Query Answers]. Unofficial Proposal Draft, 24 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [The sparq project.
     #link("../zksparql-implementation-report/")[#emph[Implementation Report for SPARQL Query
-    Answers over Verifiable Credentials]]. Non-normative report, 16 December 2026.
+    Answers over Verifiable Credentials]]. Non-normative report, 24 December 2026.
     `zksparql-implementation-report`.]),
   ("ZKSPARQL-SECURITY", [The sparq project. #link("../zksparql-security/")[#emph[Security
-    Analysis of the ZK-SPARQL Specifications]]. Informative, 16 December 2026.
+    Analysis of the ZK-SPARQL Specifications]]. Informative, 24 December 2026.
     `zksparql-security`.]),
 ))
