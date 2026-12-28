@@ -11,7 +11,8 @@ pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
 
 // An injective interval per ordered family. Reversible IRI encodings
 // preserve byte order. Numeric promotion and error/unbound precede sorting.
-pub(super) fn key(x: &Cell, live: &Bit, scope: &Wire) -> Result<Wire> {
+// `id` is the encoded identity of the cell if it is a string.
+fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire) -> Result<Wire> {
     let iri = x.is(IRI)?;
     let payload = (live & &iri).select(&(&x.id - scope - iri_base()), &constant(0))?;
     let _ = payload.bounded_bits(240)?;
@@ -36,6 +37,10 @@ pub(super) fn key(x: &Cell, live: &Bit, scope: &Wire) -> Result<Wire> {
         )?;
         ok |= mode;
     }
+    // A short string is one term per value. Signed words that disagree would
+    // tie with the real term, and the row order would decide between them.
+    let string = Wire::from(live & x.is(STRING)?);
+    string.mul_equals(&(id - &x.value - Fr::from(TEXT_BASE)), &constant(0))?;
     // Reserve the low bit for zone presence. Adjacent instants must be
     // distinct even when only the earlier one has a zone.
     v += (x.is(DATETIME)? | x.is(LOCAL_TIME)?).select(&x.value, &constant(0))?;
@@ -44,6 +49,13 @@ pub(super) fn key(x: &Cell, live: &Bit, scope: &Wire) -> Result<Wire> {
     live.select(&v, &constant(0))
 }
 impl Database {
+    pub(super) fn sort_key(&self, x: &Cell, live: &Bit) -> Result<Wire> {
+        let id = match &self.powers {
+            Some([r, square, _]) => &x.id - r * Fr::from(STRING) - &x.value * square,
+            None => x.id.clone(),
+        };
+        key(x, &id, live, &self.iri_scope())
+    }
     /// The sort tuple of every row. Descending keys are negated, so smaller
     /// tuples always come first.
     fn tuples(
@@ -66,7 +78,7 @@ impl Database {
                     all[i].clone()
                 } else {
                     let x = self.expr(e, &r, graph)?;
-                    vec![key(&x, &r.live, &self.iri_scope())?]
+                    vec![self.sort_key(&x, &r.live)?]
                 };
                 tuple.extend(
                     words
@@ -277,7 +289,9 @@ pub(super) fn count_slice(rows: &mut [Row], start: usize, end: usize) -> Result<
 /// `2^(bits - 1)` compare correctly, whatever the other rows hold.
 ///
 /// With nested cuts, one row can still remove another at each level, each at
-/// most `2^249` away. [`CUTS`] such steps never lead around the field.
+/// most `2^249` away. [`CUTS`] such steps never lead around the field. Cuts
+/// side by side can add their steps too. The work limit keeps them few: each
+/// ORDER BY is charged for the square of its row bound.
 pub(super) fn top(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Result<Vec<Bit>> {
     assert_eq!(live.len(), tuples.len(), "one tuple per row");
     let cs = tuples.iter().fold(live.cs(), |cs, t| cs.or(t.cs()));

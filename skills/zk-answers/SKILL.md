@@ -646,7 +646,8 @@ The following limits apply to private data.
   see [signed name views](references/exact-order.md#signed-name-views).
 
 Use up to 16384 query bytes, 96 nodes, 256 parameters, sixteen columns and
-8192 candidate rows per node and up to 100,000 work units. Release at
+8192 candidate rows per node and up to 100,000 work units. Nest at most 16
+levels of LIMIT, OFFSET, MIN and MAX in total. Release at
 most 256 rows or triples within a one MiB carrier. A single possible
 blank column can use one label per row. Multiple interacting SELECT
 columns and interacting graph blanks allow up to five distinct labels. CONSTRUCT accepts up to
