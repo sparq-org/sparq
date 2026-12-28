@@ -1,20 +1,14 @@
 //! RDF answers reconstructed into the stored plan's public statement.
 
 use crate::{
-    canonical_result::term_key,
     credential::SuiteEncoder,
-    interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
-    interp_closed_order::OrderKey,
-    plan::{CanonicalOrder, Plan, Var},
-    statement::number,
+    interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue},
+    plan::{CanonicalOrder, Plan},
+    value_order::release_order,
     Error,
 };
 use oxrdf::{BlankNode, Term};
-use sparq_core::temporal::{ExactTemporal, TemporalKind};
-use sparq_merkle_suite::key_class;
-use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
-use sparq_substrate::numeric::{cmp_plain_decimal, f64_exact_decimal, parse_xsd_f64, Num};
-use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// Released RDF terms, preserving row order, duplicates and unbound columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +84,7 @@ impl Answer {
             // The circuit proves the whole sequence.
             true
         } else {
-            let order = release_order(terms, rows, &plan.disclosure.order)?;
+            let order = release_order(terms, &plan.disclosure.order)?;
             order.into_iter().eq(0..rows.len())
         };
         if !ordered {
@@ -108,42 +102,27 @@ impl Answer {
         Ok(match self {
             Self::Ask(value) => ResultValue::Ask(*value),
             Self::Construct { ntriples } => return crate::construct::encode(ntriples, encoder),
-            Self::Select { variables, rows } => ResultValue::Select {
-                variables: variables.clone(),
-                rows: rows
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|term| match term {
-                                None => Ok(Cell::default()),
-                                Some(Term::BlankNode(b)) => {
-                                    let label = b
-                                        .as_str()
-                                        .strip_prefix('b')
-                                        .and_then(|s| s.parse::<u32>().ok())
-                                        .filter(|n| *n < u32::MAX)
-                                        .ok_or_else(|| {
-                                            Error::Invalid("result blank-node label".into())
-                                        })?;
-                                    if b.as_str() != format!("b{label}") {
-                                        return Err(Error::Invalid(
-                                            "result blank-node label".into(),
-                                        ));
-                                    }
-                                    Ok(Cell {
-                                        bound: true,
-                                        kind: 2,
-                                        // CIRC-13 numbers label b<j> as j + 1.
-                                        enc: number(u64::from(label) + 1),
-                                        ..Cell::default()
-                                    })
-                                }
-                                Some(term) => encoder.encode(term),
-                            })
-                            .collect()
-                    })
-                    .collect::<Result<_, Error>>()?,
-            },
+            Self::Select { variables, rows } => {
+                // Labels are b0, b1, ... by first appearance in the rows.
+                let mut next = 0;
+                let mut cell = |term: &Option<Term>| match term {
+                    None => Ok(Cell::default()),
+                    Some(Term::BlankNode(b)) => {
+                        let label = blank_label(b)?;
+                        if label > next {
+                            return Err(invalid_label());
+                        }
+                        next = next.max(label + 1);
+                        Ok(interp::blank_label(label + 1))
+                    }
+                    Some(term) => encoder.encode(term),
+                };
+                let rows = rows.iter().map(|row| row.iter().map(&mut cell).collect());
+                ResultValue::Select {
+                    variables: variables.clone(),
+                    rows: rows.collect::<Result<_, Error>>()?,
+                }
+            }
         })
     }
     /// Release a canonical RDF answer using the trusted plan and vocabulary.
@@ -162,7 +141,7 @@ impl Answer {
         plan: &Plan,
         vocabulary: impl IntoIterator<Item = &'a Term>,
         encoder: &impl EncodeTerm,
-        labels: Option<&mut [[u32; 2]]>,
+        mut labels: Option<&mut [Vec<u32>]>,
     ) -> Result<Self, Error> {
         let mut catalog: Vec<_> = vocabulary.into_iter().cloned().collect();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
@@ -195,7 +174,7 @@ impl Answer {
             if cell.kind == 2 {
                 let label = u32::from_be_bytes(cell.enc[28..].try_into().unwrap());
                 if cell.enc[..28] != [0; 28] || label == 0 {
-                    return Err(Error::Invalid("result blank-node label".into()));
+                    return Err(invalid_label());
                 }
                 return Ok(Some(Term::BlankNode(
                     BlankNode::new(format!("b{}", label - 1))
@@ -231,11 +210,8 @@ impl Answer {
             },
         };
         if plan.result_schema().order == CanonicalOrder::TermEncoding {
-            if let ResultValue::Select { rows, .. } = answer.keyed(encoder)? {
-                let Self::Select { rows: terms, .. } = &mut answer else {
-                    unreachable!()
-                };
-                let order = release_order(terms, &rows, &plan.disclosure.order)?;
+            if let Self::Select { rows: terms, .. } = &mut answer {
+                let order = release_order(terms, &plan.disclosure.order)?;
                 let mut original = std::mem::take(terms);
                 *terms = order
                     .into_iter()
@@ -243,226 +219,37 @@ impl Answer {
                     .collect();
             }
         }
+        // Number the blank nodes by first appearance in the presented rows.
+        if let Self::Select { rows, .. } = &mut answer {
+            let mut names = BTreeMap::new();
+            for term in rows.iter_mut().flatten() {
+                if let Some(Term::BlankNode(b)) = term {
+                    let next = names.len();
+                    let label = *names.entry(blank_label(b)?).or_insert(next as u32);
+                    *b = BlankNode::new_unchecked(format!("b{label}"));
+                }
+            }
+            for n in labels.iter_mut().flat_map(|rows| rows.iter_mut()).flatten() {
+                if *n != 0 {
+                    let label = names.get(&(*n - 1));
+                    *n = label.ok_or_else(invalid_label)? + 1;
+                }
+            }
+        }
         Ok(answer)
     }
 }
 
-/// Canonical row order: the ORDER BY conditions, then the released columns by
-/// canonical term order. Blank nodes tie, because their labels follow the rows.
-fn release_order(
-    terms: &[Vec<Option<Term>>],
-    rows: &[Row],
-    keys: &[OrderKey],
-) -> Result<Vec<usize>, Error> {
-    let mut order: Vec<_> = (0..rows.len()).collect();
-    order.sort_by_cached_key(|&i| {
-        terms[i]
-            .iter()
-            .map(|t| term_key(t.as_ref()))
-            .collect::<Vec<_>>()
-    });
-    // Stable sorts from the last key to the first keep that order for ties.
-    for key in keys.iter().rev() {
-        let mut column = Vec::with_capacity(rows.len());
-        for (row, terms) in rows.iter().zip(terms) {
-            let (Some(cell), Some(term)) = (row.get(key.column), terms.get(key.column)) else {
-                return Err(Error::Invalid("ORDER BY column".into()));
-            };
-            let lexical = match term {
-                Some(Term::NamedNode(iri)) => iri.as_str(),
-                Some(Term::Literal(l)) => l.value(),
-                _ => "",
-            };
-            column.push(ReleasedKey::new(cell, lexical, false)?);
-        }
-        order.sort_by(|&a, &b| {
-            let cmp = compare_terms(&column[a], &column[b]).expect("validated scalar keys");
-            if key.descending {
-                cmp.reverse()
-            } else {
-                cmp
-            }
-        });
-    }
-    Ok(order)
+fn invalid_label() -> Error {
+    Error::Invalid("result blank-node label".into())
 }
 
-/// Adapter for the engine's total order. Value keys come from re-encoding
-/// the released term. Lexical comparisons use the entire RDF spelling.
-struct ReleasedKey<'a> {
-    cell: &'a Cell,
-    kind: LiteralKind,
-    lexical: &'a str,
-    absolute: bool,
-    number: Option<Num>,
-    temporal: Option<ExactTemporal<'a>>,
-}
-
-impl<'a> ReleasedKey<'a> {
-    fn new(cell: &'a Cell, lexical: &'a str, absolute: bool) -> Result<Self, Error> {
-        use key_class::*;
-        let dt = cell.opening.parts()[1];
-        let number = Num::of_parts(lexical, dt).map(|n| if absolute { n.abs() } else { n });
-        if absolute && number.is_none() && crate::numeric::plain_parts(lexical, dt) {
-            return Err(crate::numeric::beyond());
-        }
-        // The suite comparison payload can omit valid instants, including
-        // timezone-bearing dates and the end-of-day spelling of midnight.
-        // A value without an instant has no position at all.
-        let temporal = if absolute {
-            None
-        } else {
-            crate::temporal::place(lexical, dt)?
-        };
-        let kind = match cell.key_class {
-            _ if number.is_some() => LiteralKind::Numeric,
-            // A valid exact lexical may exceed the arithmetic tower or the
-            // comparison key scale. ORDER BY still compares its full value.
-            DECIMAL => LiteralKind::Numeric,
-            UNREPRESENTABLE
-                if dt == oxrdf::vocab::xsd::DECIMAL.as_str()
-                    || dt
-                        .strip_prefix("http://www.w3.org/2001/XMLSchema#")
-                        .is_some_and(sparq_merkle_suite::keys::integer_type) =>
-            {
-                LiteralKind::Numeric
-            }
-            BOOLEAN => LiteralKind::Boolean,
-            _ if matches!(temporal, Some(t) if t.kind == TemporalKind::DateTime) => {
-                LiteralKind::DateTime
-            }
-            _ if temporal.is_some() => LiteralKind::Date,
-            STRING | STRING_PREFIX => LiteralKind::String,
-            _ => match dt {
-                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" => LiteralKind::Lang,
-                _ => LiteralKind::Other,
-            },
-        };
-        Ok(Self {
-            cell,
-            kind,
-            lexical,
-            absolute,
-            number,
-            temporal,
-        })
-    }
-
-    fn exact_lexical(&self) -> Option<String> {
-        match self.number {
-            Some(n) if n.to_dec().is_some() => Some(n.lexical()),
-            Some(n) => f64_exact_decimal(n.f64()),
-            None => Some(self.lexical.to_owned()),
-        }
-    }
-}
-
-/// Stable sorts put the projected RDF identities after all explicit keys.
-/// Ordinals can only distinguish occurrences with identical projections.
-pub(crate) fn permutation(
-    rows: &[Row],
-    schema: &[Var],
-    projection: &[Var],
-    keys: &[crate::plan::SortKey],
-    derived: &crate::lexical::Terms,
-) -> Result<Vec<usize>, Error> {
-    let mut order: Vec<_> = (0..rows.len()).collect();
-    order.sort_by_cached_key(|&i| {
-        projection
-            .iter()
-            .map(|&v| interp::lookup(schema, &rows[i], v).identity())
-            .collect::<Vec<_>>()
-    });
-    for key in keys.iter().rev() {
-        let Some(column) = key.column else { continue };
-        let values: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                let cell = &row[column];
-                ReleasedKey::new(cell, cell.lexical(derived), key.absolute)
-            })
-            .collect::<Result<_, _>>()?;
-        order.sort_by(|&a, &b| {
-            let cmp = compare_terms(&values[a], &values[b]).expect("scalar keys");
-            if key.descending {
-                cmp.reverse()
-            } else {
-                cmp
-            }
-        });
-    }
-    Ok(order)
-}
-
-/// Refuse a member that has no position in the total order.
-pub(crate) fn check_position(c: Cell, terms: &crate::lexical::Terms) -> Result<(), Error> {
-    ReleasedKey::new(&c, c.lexical(terms), false).map(drop)
-}
-
-pub(crate) fn aggregate_less(
-    a: Cell,
-    b: Cell,
-    terms: &crate::lexical::Terms,
-) -> Result<bool, Error> {
-    let order = compare_terms(
-        &ReleasedKey::new(&a, a.lexical(terms), false)?,
-        &ReleasedKey::new(&b, b.lexical(terms), false)?,
-    );
-    Ok(order.expect("scalar keys").is_lt())
-}
-
-impl CompareTerm for ReleasedKey<'_> {
-    fn term_class(&self) -> TermClass {
-        if self.absolute && self.number.is_none() {
-            return TermClass::ErrorOrUnbound;
-        }
-        match self.cell.kind {
-            0 => TermClass::ErrorOrUnbound,
-            1 => TermClass::Iri,
-            2 => TermClass::Blank,
-            _ => TermClass::Literal,
-        }
-    }
-    fn literal_kind(&self) -> LiteralKind {
-        self.kind
-    }
-    fn value_str(&self) -> Option<String> {
-        Some(self.lexical.to_owned())
-    }
-    fn as_f64(&self) -> Option<f64> {
-        self.number
-            .map(Num::f64)
-            .or_else(|| parse_xsd_f64(self.lexical))
-    }
-    fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
-        if let (Some(a), Some(b)) = (self.number, other.number) {
-            if let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) {
-                if let Some(cmp) = x.cmp(y) {
-                    return Some(cmp);
-                }
-            } else {
-                return Some(a.cmp_total(b));
-            }
-        }
-        cmp_plain_decimal(&self.exact_lexical()?, &other.exact_lexical()?)
-    }
-    fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
-        if let (Some(a), Some(b)) = (self.temporal, other.temporal) {
-            return Some(a.compare_total(b));
-        }
-        match self.kind {
-            LiteralKind::DateTime | LiteralKind::Date => {
-                Some(self.temporal?.compare_total(other.temporal?))
-            }
-            LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => {
-                Some(self.lexical.cmp(other.lexical))
-            }
-            _ => Some(self.cell.key.cmp(&other.cell.key)),
-        }
-    }
-    fn triple_parts(&self) -> Option<[Self; 3]> {
-        None
-    }
+/// The number of a released label, which has one spelling.
+fn blank_label(b: &BlankNode) -> Result<u32, Error> {
+    let label = b.as_str().strip_prefix('b').and_then(|s| s.parse().ok());
+    label
+        .filter(|n| *n < u32::MAX && b.as_str() == format!("b{n}"))
+        .ok_or_else(invalid_label)
 }
 
 #[cfg(test)]

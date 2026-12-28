@@ -43,13 +43,10 @@ pub mod ops_closed_extend;
 pub mod ops_closed_substitute;
 mod ops_closed_tests;
 pub mod ops_closed_graph;
-pub mod ops_closed_group;
-pub mod ops_closed_order;
+mod ops_term_order;
 mod ops_sequence_numeric;
 pub mod ops_sequence;
 pub mod ops_concat;
-mod ops_closed_group_tests;
-mod ops_closed_order_tests;
 
 pub mod ops_closed_numeric;
 pub mod ops_closed_group_plan;

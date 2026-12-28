@@ -118,7 +118,8 @@ evaluates itself.
   operation takes precedence, as in `?x + "a"`.
 - A valid literal outside the range keeps its term. Unary plus,
   `xsd:string`, `xsd:boolean`, a direct comparison with another exact
-  literal and `ORDER BY ?x` use its digits. `ORDER BY ABS(?x)` refuses.
+  literal and `ORDER BY ?x` use its digits. `ORDER BY ABS(?x)` refuses, also
+  for the least 128-bit integer. ABS of a term that is no number is unbound.
 - A valid date, dateTime or dateTimeStamp without a 64-bit instant refuses
   with `calendar range` when a comparison in its own family, ORDER BY, MIN,
   MAX, a calendar accessor or a dateTime cast needs the instant. Term identity,
@@ -194,12 +195,10 @@ bounds, uniqueness, padding and order with the `ORDER BY` comparator.
 It gives equal values the same rank. For a column supplied by one side
 of a join, each occurrence takes its rank from the checked source row.
 
-Extrema preserve the selected term and use the engine's total order,
-including NaN before other numbers and exact comparison when two values
-round to the same double. Among ties, `MIN` keeps the first and `MAX`
-the last in canonical input order. As in `ORDER BY`, a blank-node
-comparison uses the raw label, so
-the chosen term can reveal the relative order of private labels.
+Extrema preserve the selected term and use the value order of `ORDER BY`
+over every kind of term. NaN sorts after all numbers, strings and calendar
+values. Among ties, `MIN` keeps the first and `MAX` the last in canonical
+input order. All blank nodes tie.
 
 Totals use numeric promotion and check the returned RDF spellings. A sum of
 integers stays exact in the signed 128-bit range and refuses outside it. Even a
@@ -207,4 +206,5 @@ constant operand
 or an operand from `VALUES` may repeat privately after a join. The
 accumulator accounts for the selected rows. Members add in canonical table order. An
 unbound operand or a failed operand expression makes `SUM` and `AVG`
-unbound. `SUM` over no rows is zero, and `AVG` is zero when no row has a value. Extrema skip failed expressions.
+unbound. `SUM` over no rows is zero, and `AVG` is zero when no row has a value.
+`MAX` skips unbound operands and failed expressions. Either leaves `MIN` unbound.

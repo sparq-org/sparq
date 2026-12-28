@@ -1,52 +1,9 @@
-//! Bridge between suite-prefixed keys and the complete grouping relation.
-use crate::table::{TermCell,Table,check_table};
-use crate::ops_closed_group::{Aggregate, NumericTypes, Having};
-use crate::ops_closed_numeric::{PREFIX,encode};
-use crate::suite_constants::{DT_INTEGER, DT_DECIMAL, LANG_EMPTY};
-pub(crate) fn normalize(mut c: TermCell) -> TermCell {
-    if c.bound & (c.kind == 3) & (c.key_class == 1) {
-        let bytes=c.key.to_be_bytes::<32>();
-        assert((bytes[0] == 0) & (bytes[1] == 1), "suite numeric key prefix");
-        let lang=LANG_EMPTY;
-        assert(c.lang == lang, "numeric language");
-        c.key=c.key-PREFIX;c.lang=0;
-    }
-    c
-}
-pub fn group<let A:u32,let R:u32,let V:u32,let G:u32,let M:u32,let W:u32>(
-    input:Table<A,V>,out:Table<R,W>,columns:[u32;G],specs:[Aggregate;M],
-) {
-    expressions(input, out, columns, specs, [false; M]);
-}
+//! Complete grouping over checked tables, shared by every aggregate.
+use crate::table::{TermCell,Table,check_table,same_row,same_term};
 
-pub fn expressions<let A:u32,let R:u32,let V:u32,let G:u32,let M:u32,let W:u32>(
-    input: Table<A,V>, out: Table<R,W>, columns: [u32;G], specs: [Aggregate;M],
-    computed: [bool; M],
-) {
-    check_table(input);check_table(out);
-    // The public plan tells us which columns were produced by an expression.
-    // Its failure bit is the absence of the checked result on a real row.
-    let mut errors = [[false; M]; A];
-    for m in 0..M {
-        for v in 0..V {
-            if computed[m] & (specs[m].column == v) {
-                for i in 0..A { errors[i][m] = (i < input.len) & !input.rows[i][v].bound; }
-            }
-        }
-    }
-    let mut normalized=input;let mut expected=out;
-    for i in 0..A {for v in 0..V {normalized.rows[i][v]=normalize(input.rows[i][v]);}}
-    for i in 0..R {for v in 0..W {expected.rows[i][v]=normalize(out.rows[i][v]);}}
-    let types=NumericTypes {integer_dt:DT_INTEGER,decimal_dt:DT_DECIMAL};
-    let having=Having {enabled:false,column:0,comparison:0,rhs:crate::table::unbound()};
-    if (G == 0) & (R > 0) {
-        assert(out.len <= 1, "operator length");
-        let singleton=Table {rows:[expected.rows[0]],len:expected.len};
-        crate::ops_closed_group::group(normalized,singleton,columns,specs,errors,types,having,encode);
-    } else {
-        crate::ops_closed_group::group(normalized,expected,columns,specs,errors,types,having,encode);
-    }
-}
+/// Tags: COUNT(*)=0, COUNT=1, SUM=2, MIN=3, MAX=4, AVG=5, SAMPLE=6.
+/// COUNT(*) uses the input width as its column.
+pub struct Aggregate { pub kind: u8, pub column: u32, pub distinct: bool }
 
 // The public output capacity bounds every group. Checking membership in
 // both directions proves coverage and rules out duplicate or invented keys.
@@ -67,7 +24,7 @@ pub fn partitions<let A: u32, let V: u32, let R: u32, let W: u32, let G: u32>(
             for k in 0..G {
                 let a = input.rows[i][columns[k]];
                 let b = out.rows[r][k];
-                member = member & crate::table::same_term(a, b);
+                member = member & same_term(a, b);
             }
             if member & !found {
                 for k in 0..G {
@@ -90,20 +47,29 @@ pub struct Members<let A: u32> {
     pub(crate) errors: [bool; A],
 }
 
-// `strict` is a public plan flag. It makes an unbound operand an error of
-// the group, as for every SUM, every AVG and each computed operand.
+// DISTINCT is per group and keeps the first of equal terms, or of equal rows
+// for COUNT(*). An unbound operand is an error of its row.
 pub fn members<let A: u32, let V: u32, let G: u32>(
     input: Table<A, V>, columns: [u32; G], spec: Aggregate,
-    strict: bool,
 ) -> Members<A> {
     assert(spec.column <= V);
     let mut values = [crate::table::unbound(); A];
     let mut errors = [false; A];
+    let mut selected = [false; A];
     for i in 0..A {
         if spec.column < V { values[i] = input.rows[i][spec.column]; }
-        errors[i] = strict & !values[i].bound;
+        errors[i] = !values[i].bound;
+        let mut duplicate = false;
+        if spec.distinct {
+            for j in 0..i {
+                let mut same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
+                    else { same_term(values[i], values[j]) };
+                for c in columns { same = same & same_term(input.rows[i][c], input.rows[j][c]); }
+                duplicate = duplicate | same;
+            }
+        }
+        selected[i] = (i < input.len) & !duplicate;
     }
-    let selected = crate::ops_closed_group::selection(input, columns, values, errors, spec);
     Members { selected, errors }
 }
 
@@ -160,4 +126,24 @@ pub fn check_promoted<Env, let R: u32, let W: u32, let G: u32, let M: u32>(
             }
         }
     }
+}
+
+#[test]
+fn distinct_members_keep_the_first_of_equal_terms_per_group() {
+    let id = |n: Field| {
+        let mut c = crate::table::unbound();
+        c.bound = true;
+        c.kind = 1;
+        c.enc = n;
+        c
+    };
+    let none = crate::table::unbound();
+    let input = Table {
+        rows: [[id(1), none], [id(1), none], [id(1), id(7)], [id(1), id(7)], [id(2), id(7)], [none; 2]], len: 5,
+    };
+    let distinct = members(input, [0], Aggregate { kind: 1, column: 1, distinct: true });
+    assert_eq(distinct.selected, [true, false, true, false, true, false]);
+    assert_eq(distinct.errors, [true, true, false, false, false, true]);
+    let all = members(input, [0], Aggregate { kind: 1, column: 1, distinct: false });
+    assert_eq(all.selected, [true, true, true, true, true, false]);
 }

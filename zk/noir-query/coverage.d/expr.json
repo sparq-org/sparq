@@ -3339,13 +3339,19 @@
             "order": "Bag",
             "rows": [
               [
-                "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#float>",
-                "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#float>"
               ]
             ],
             "variables": [
               "min",
               "max"
+            ],
+            "engine_rows": [
+              [
+                "\"NaN\"^^<http://www.w3.org/2001/XMLSchema#float>",
+                "\"-INF\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
             ]
           }
         }

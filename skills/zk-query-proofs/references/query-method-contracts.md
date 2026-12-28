@@ -472,9 +472,12 @@ supplies the digest. `Layout::reconstruct` (supplied-cell programs) has no such 
 and refuses a nonzero digest.
 
 SELECT answers follow the canonical row order. ORDER BY keys compare by value within
-the groups numeric, string, boolean, dateTime, date and language string. Ties and
-unordered results use canonical term order. `encode_for_plan` refuses another order.
-Blank nodes are labelled `b0`, `b1` and so on.
+the groups numeric, string, boolean, dateTime, date and language string, then all
+other literals. Ties and unordered results use canonical term order.
+`encode_for_plan` refuses another order. Blank nodes are labelled `b0`, `b1` and so
+on by first appearance in the presented rows, and another numbering is refused. The
+private `labels` witness links each released table cell to its label, and the circuit
+checks that labels and blank nodes correspond one to one.
 
 The ABI also carries `revealed_count: u32` and the blocks `revealed_messages`,
 `revealed_keys`, `revealed_methods` and `revealed_issuers`, each `[Field; C]`, after the
@@ -549,7 +552,7 @@ nodes. `Plan::released_variables()` lists the SELECT variables and
 `result_schema()` lists the physical columns after removing eligible
 extensions. Lowering folds checked constant arithmetic in filters, including
 public subexpressions beside private operands. `Answer::release` applies the
-engine's term order to unsliced outer keys with a canonical row tie-break.
+value order to unsliced outer keys with a canonical row tie-break.
 Projected equality on language-tagged literals compares both lexical form
 and tag. `Answer::encode_for_plan` checks this sequence, projected terms
 and boolean expressions and, for `Plan::released_set()`, uniqueness.
@@ -841,39 +844,34 @@ The wide profile admits datatype IRIs of up to 256 bytes and language tags
 of up to 128 bytes. The request and public constants determine these widths.
 For ORDER BY, the verifier uses `sparq_core::temporal::ExactTemporal` for
 disclosed keys. Private keys use the same calendar validation as suite
-openings with a separate checked seconds calculation, complete fractional
-digits and timezone presence. A timezone is required for dateTimeStamp.
-Invalid values sort with other unrecognized literals. A valid value whose
-instant does not fit 64-bit seconds refuses. A missing timezone
-sorts first when instants coincide in ascending order. Float and double keys
+openings with a separate checked seconds calculation and complete fractional
+digits. A missing timezone reads as UTC. Invalid values, dateTimeStamps and NaN
+sort last with unknown datatypes, by canonical term order. A valid value whose
+instant does not fit 64-bit seconds refuses. Float and double keys
 are checked against the spelling with round-to-nearest, ties-to-even.
-NaN sorts before negative infinity. Decimal and integer comparisons retain
+Decimal and integer comparisons retain
 all digits, including when distinct values round to the same double.
-An ill-typed numeric term sorts with other literals and produces an error
-as an ABS argument. A valid number outside the
-[exact range](noir-expressions.md#differences-from-the-engine) refuses there. At
-the minimum signed decimal mantissa, ABS promotes to
-binary64. The circuit checks the selected value against both rounding midpoints.
+A term that is no number has an unbound ABS key. A valid number outside the
+[exact range](noir-expressions.md#differences-from-the-engine) refuses there.
 
-Full key ties use the projected row in column order. Compare each column
-by bound flag, term encoding, kind and credential scope, all ascending.
-The occurrence index breaks ties between identical projections. For example,
+Full key ties use the projected row, column by column in schema order, by canonical
+term order. Rows that then differ only in blank nodes stay tied. For example,
 `1`, `1.0` and `1E0` have equal numeric keys. The engine may visit a complete
 tie in a different order, so a slice through it can select different rows.
 Use another explicit ORDER BY key to resolve such ties across implementations.
-MIN and MAX use the same total order on bound operands. For complete ties,
+MIN and MAX use the same total order. An unbound operand leaves MIN without a
+value and MAX skips it. For complete ties,
 MIN takes the first occurrence in canonical input order and MAX the last. A sorted
 CONSTRUCT uses template variables in order of first appearance. SUM and AVG
 add in canonical table order, which decides the result when a floating-point
 sum rounds or an integer sum overflows on the way. GROUP_CONCAT
 visits direct inline VALUES in source order. For other inputs it checks a
 permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
-identity and unbound arguments contribute neither text nor a separator.
-SPARQL leaves member order unspecified, so scan order in another evaluation
-can give a different concatenation. A blank member makes that group's
+identity. SPARQL leaves member order unspecified, so scan order in another
+evaluation can give a different concatenation. A member that is neither an
+`xsd:string` nor a language-tagged literal, or is unbound, leaves that group's
 concatenation unbound. The circuit uses an empty opening for a blank,
-including a synthetic graph name. ORDER BY, MIN and MAX compare raw
-credential blank labels. The rows released can reveal their relative order.
+including a synthetic graph name. Blank nodes tie in ORDER BY, MIN and MAX.
 The compiler follows ORDER BY and GROUP_CONCAT operands through aliases.
 A request-scoped graph name uses a dedicated encoding, so ordering that
 column fails during lowering. Unrelated public constants do not widen
@@ -883,7 +881,7 @@ slice, including matches in the issuer graph when the pattern admits it.
 COUNT(DISTINCT *) ignores query blank labels when comparing solutions.
 A variable absent from all solutions is an unbound group key or argument.
 On nonempty input this key produces a single group. COUNT of an absent
-variable is zero, SUM is unbound, AVG is zero, and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
+variable is zero, SUM and GROUP_CONCAT are unbound and AVG is zero. A later sort or concatenation reads the full string. For a
 group with at most N members, L bytes per member and S bytes per separator,
 the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request

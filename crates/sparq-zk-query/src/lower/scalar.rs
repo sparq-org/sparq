@@ -1615,56 +1615,10 @@ impl Builder {
             return Ok(Lexical);
         }
         let empty = public_graph()?;
-        let mut names = variables.clone();
-        names.extend(aggregates.iter().map(|(v, _)| v.clone()));
-        let mut group = group.clone();
-        let G::Group { aggregates, .. } = &mut group else {
-            unreachable!()
-        };
-        // The engine skips an unbound variable of SUM and AVG. Here it is an
-        // error like any other operand that is not a number. A count of the
-        // values of each AVG finds the groups without any.
-        let mut counts = vec![];
-        for (at, (_, agg)) in aggregates.iter_mut().enumerate() {
-            if let FunctionCall {
-                name: name @ (Sum | Avg),
-                expr,
-                ..
-            } = agg
-            {
-                if *name == Avg {
-                    counts.push((variables.len() + at, expr.clone()));
-                }
-                *expr = E::If(
-                    Box::new(E::FunctionCall(F::IsNumeric, vec![expr.clone()])),
-                    Box::new(expr.clone()),
-                    Box::new(E::Literal("".into())),
-                );
-            }
-        }
-        let mut selected = names.clone();
-        for (at, expr) in &counts {
-            let count = Variable::new_unchecked(format!("#count-{at}"));
-            selected.push(count.clone());
-            let count_values = FunctionCall {
-                name: Count,
-                expr: expr.clone(),
-                distinct: false,
-            };
-            aggregates.push((count, count_values));
-        }
-        let mut rows = self.exact_group(&empty, selected, &group)?;
-        let zero = oxrdf::Term::from(oxrdf::Literal::from(0_i64));
-        for row in &mut rows {
-            for (i, (at, _)) in counts.iter().enumerate() {
-                if row[names.len() + i].as_ref() == Some(&zero) {
-                    row[*at] = Some(zero.clone());
-                }
-            }
-            row.truncate(names.len());
-        }
+        let rows = self.exact_group(&empty, (columns, bindings), variables, aggregates)?;
+        let names = variables.iter().chain(aggregates.iter().map(|(v, _)| v));
         self.plan.scalar_program = true;
-        let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
+        let columns = names.map(|v| self.variable(v.as_str())).collect();
         let values = rows
             .into_iter()
             .map(|row| row.into_iter().map(|t| t.map(|t| self.folded(t))).collect())

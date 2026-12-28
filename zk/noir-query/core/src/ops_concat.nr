@@ -11,6 +11,11 @@ fn string_cell<let L: u32>(text: BoundedVec<u8,L>) -> TermCell {
     crate::ops_core_suite::table_cell(term)
 }
 
+fn string_literal(c: TermCell) -> bool {
+    c.bound & (c.kind == 3)
+        & ((c.dt == crate::suite_constants::DT_STRING) | (c.dt == crate::suite_constants::DT_LANGSTRING))
+}
+
 fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u32,
     let D: u32, let T: u32>(
     input: Table<A,V>, group: [TermCell;W], keys: [u32;G], column: u32, distinct: bool,
@@ -23,14 +28,12 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
     let mut invalid = false;
     for i in 0..A {
         let cell = input.rows[i][column];
-        let mut take = (i < input.len) & cell.bound;
+        let mut take = i < input.len;
         for k in 0..G {
             take = take & same_term(group[k], input.rows[i][keys[k]]);
         }
-        // STR of a blank node is an error for its group. Never
-        // incorporate a credential-local blank label into the literal.
-        invalid = invalid | (take & (cell.kind == 2));
-        take = take & (cell.kind != 2);
+        // An unbound value or another term is an error for its group.
+        invalid = invalid | (take & !string_literal(cell));
         if distinct {
             for j in 0..A {
                 if j < i {
@@ -75,10 +78,9 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
     for key in keys { assert(key < V, "concat key"); }
     let members = crate::ops_sequence::permuted(input, permutation);
     for i in 0..A {
+        // Only a string literal is read. Any other member is padding here.
         let member = members.rows[i][column];
-        // STR fails on blanks, including synthetic graph subjects with no
-        // credential spelling. Require canonical padding for the unused read.
-        let operand = if member.kind == 2 { crate::table::unbound() } else { member };
+        let operand = if string_literal(member) { member } else { crate::table::unbound() };
         crate::ops_lexical::check_read(operand, reads[i]);
         if inline {
             assert(permutation[i] == i, "concat public sequence");

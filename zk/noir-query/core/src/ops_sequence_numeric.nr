@@ -13,7 +13,7 @@ type Magnitude = [u64; 78];
 global BASE: u128 = 1000000000000000000;
 
 pub(crate) struct Number {
-    // NaN, -INF, negative finite, zero, positive finite, +INF.
+    // -INF, negative finite, zero, positive finite and +INF, from one.
     kind: u8,
     magnitude: Magnitude,
 }
@@ -140,11 +140,11 @@ fn finite(negative: bool, zero: bool, infinite: bool, magnitude: Magnitude) -> N
     Number { kind, magnitude }
 }
 
-// ABS has the arithmetic domain and refuses a valid operand outside it. Raw
-// ordering also admits such decimal and integer values.
-fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
+// ABS has the arithmetic domain and refuses a valid operand or result outside
+// it. Raw ordering also admits such decimal and integer values.
+fn arithmetic<let L: u32>(p: Parts<L>) -> bool {
     let mut mantissa: u128 = 0;
-    let limit: u128 = (1_u128 << 127) - (!p.negative) as u128;
+    let limit: u128 = (1_u128 << 127) - 1;
     let mut fits = true;
     for i in 0..L {
         if i < p.count {
@@ -153,35 +153,15 @@ fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
             if fits { mantissa = mantissa * 10 + digit; }
         }
     }
-    (fits, fits & (mantissa == (1_u128 << 127)))
-}
-
-fn exact<let L: u32, let M: u32>(
-    p: Parts<L>, magnitude: Magnitude, absolute: bool, minima: [u64; M],
-) -> Number {
-    let (fits, overflow) = if absolute { arithmetic(p) } else { (true, false) };
-    assert(fits, "exact number range");
-    let mut number = finite(p.negative & !absolute, p.significant == 0, false, magnitude);
-    if overflow {
-        // abs(i128::MIN) promotes to double. The last table entry
-        // includes all remaining scales if they round to zero.
-        assert(p.effective <= 0, "decimal scale");
-        let scale = (-p.effective) as u32;
-        let index = if scale < M { scale } else { M - 1 };
-        assert(index < M, "decimal ABS index");
-        let bits = minima[index];
-        let (rounded_abs, infinite) = rounded(magnitude, bits, false);
-        number = finite(false, bits == 0, infinite, rounded_abs);
-    }
-    number
+    fits
 }
 
 // Both exact order and the IEEE rounding proof consume the same decimal
 // limbs. Extreme IEEE exponents are checked directly against zero/infinity.
-pub(crate) fn parse<let L: u32, let M: u32>(
-    p: Parts<L>, floating: bool, single: bool, absolute: bool, minima: [u64; M],
-    class: u8, key: Field,
-) -> (bool, Number) {
+// NaN is no number here, and the second result states it.
+pub(crate) fn parse<let L: u32>(
+    p: Parts<L>, floating: bool, single: bool, absolute: bool, class: u8, key: Field,
+) -> (bool, bool, Number) {
     let order = p.effective + p.significant as i32;
     let nonzero = p.significant != 0;
     let huge = p.inf | (nonzero & (order > 309));
@@ -195,11 +175,11 @@ pub(crate) fn parse<let L: u32, let M: u32>(
     let x = lexical(digits, digits.effective);
     let mut result = empty();
     if !floating {
-        (true, exact(p, x, absolute, minima))
+        assert(!absolute | arithmetic(p), "exact number range");
+        (true, false, finite(p.negative & !absolute, p.significant == 0, false, x))
     } else {
         if p.nan {
             assert(class == CLASS_UNREPRESENTABLE, "IEEE NaN");
-            result.kind = 0;
         } else if p.inf | p.valid {
             assert(class == CLASS_DOUBLE, "IEEE key class");
             let wide = crate::expr_open::ieee_bits(key - CLASS_DOUBLE as Field * PREFIX);
@@ -217,7 +197,7 @@ pub(crate) fn parse<let L: u32, let M: u32>(
         } else {
             assert(class == CLASS_NONE, "IEEE invalid");
         }
-        (p.nan | p.inf | p.valid, result)
+        ((p.inf | p.valid) & !p.nan, p.nan, result)
     }
 }
 
@@ -263,5 +243,5 @@ fn order_profile_reject_supplied_ieee_key() {
         "0.1".as_bytes(), 3,
     ));
     let payload: Field = 0xbff0000000000000 * 0x100000000000000000000000000000000000000000000;
-    let _bad = parse(p, true, false, false, [0], CLASS_DOUBLE, CLASS_DOUBLE as Field * PREFIX + payload);
+    let _bad = parse(p, true, false, false, CLASS_DOUBLE, CLASS_DOUBLE as Field * PREFIX + payload);
 }

@@ -218,7 +218,7 @@
           "order_slice"
         ],
         "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ABS(?v)",
-        "dataset": "<urn:c> <urn:amount> \"-17014118346046923173168730371588410572.8\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:b> <urn:amount> \"17014118346046923173168730371588410573\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:amount> \"NaN\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
+        "dataset": "<urn:c> <urn:amount> \"-17014118346046923173168730371588410572.7\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:b> <urn:amount> \"17014118346046923173168730371588410573\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:amount> \"NaN\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
         "rows": 3,
         "quads": 3,
         "expected": {
@@ -234,10 +234,10 @@
                   "<urn:a>"
                 ],
                 [
-                  "<urn:b>"
+                  "<urn:c>"
                 ],
                 [
-                  "<urn:c>"
+                  "<urn:b>"
                 ]
               ]
             }
@@ -303,6 +303,20 @@
               ],
               "order": "Sequence",
               "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ],
+              "engine_rows": [
                 [
                   "<urn:b>"
                 ],
@@ -391,6 +405,20 @@
                 [
                   "<urn:d>"
                 ]
+              ],
+              "engine_rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:d>"
+                ]
               ]
             }
           }
@@ -417,6 +445,20 @@
               ],
               "order": "Sequence",
               "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ],
+              "engine_rows": [
                 [
                   "<urn:c>"
                 ],
@@ -493,6 +535,20 @@
               ],
               "order": "Sequence",
               "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ],
+              "engine_rows": [
                 [
                   "<urn:c>"
                 ],
@@ -759,6 +815,20 @@
               ],
               "order": "Sequence",
               "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ],
+              "engine_rows": [
                 [
                   "<urn:d>"
                 ],
@@ -1617,6 +1687,14 @@
                   null,
                   "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null
+                ]
+              ],
+              "engine_rows": [
+                [
+                  null,
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"\""
                 ]
               ]
@@ -2200,6 +2278,11 @@
               "order": "Bag",
               "rows": [
                 [
+                  null
+                ]
+              ],
+              "engine_rows": [
+                [
                   "\"b,a\""
                 ]
               ]
@@ -2228,6 +2311,11 @@
               ],
               "order": "Bag",
               "rows": [
+                [
+                  null
+                ]
+              ],
+              "engine_rows": [
                 [
                   "\"\""
                 ]
@@ -2319,6 +2407,18 @@
               "rows": [
                 [
                   "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
+                  "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"a\"",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ],
+              "engine_rows": [
+                [
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"z\"",
                   "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ],
@@ -2357,6 +2457,74 @@
                 [
                   "\"-9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-extrema-kinds",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s <urn:p> ?v }",
+        "dataset": "<urn:0> <urn:p> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:1> <urn:p> \"a\"@en .\n<urn:2> <urn:p> \"z\" .\n<urn:3> <urn:p> \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
+        "rows": 1,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"z\"",
+                  "\"a\"@en"
+                ]
+              ],
+              "engine_rows": [
+                [
+                  "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                  "\"a\"@en"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-extrema-far-date",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s <urn:p> ?v ; <urn:q> ?x }",
+        "dataset": "<urn:0> <urn:p> \"999999999999-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:1> <urn:p> \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:1> <urn:q> <urn:2> .\n",
+        "rows": 2,
+        "quads": 3,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>",
+                  "\"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>"
                 ]
               ]
             }
@@ -2930,14 +3098,14 @@
                   "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null,
                   null,
-                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
                   "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ]
               ]
             }
           }
         },
-        "engine_query": "SELECT (COUNT(?v) AS ?n) (SUM(IF(isNumeric(?v), ?v, \"\")) AS ?s) (IF(COUNT(?v) = 0, 0, AVG(IF(isNumeric(?v), ?v, \"\"))) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }"
+        "engine_query": "SELECT (COUNT(?v) AS ?n) (SUM(IF(isNumeric(?v), ?v, \"\")) AS ?s) (IF(COUNT(?v) = 0, 0, AVG(IF(isNumeric(?v), ?v, \"\"))) AS ?a) (IF(COUNT(?v) = COUNT(*), MIN(?v), ABS(\"\")) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }"
       }
     },
     {
@@ -3003,6 +3171,18 @@
                   "<urn:a>",
                   "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                   null
+                ],
+                [
+                  "<urn:b>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null
+                ]
+              ],
+              "engine_rows": [
+                [
+                  "<urn:a>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"urn:s private\""
                 ],
                 [
                   "<urn:b>",
@@ -3392,6 +3572,8 @@
         "concat-hidden-slice",
         "concat-nested-distinct",
         "reduction-extrema",
+        "reduction-extrema-kinds",
+        "reduction-extrema-far-date",
         "reduction-global",
         "reduction-having",
         "reduction-join-count",

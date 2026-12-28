@@ -1494,30 +1494,35 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             }
         }
         for (n, table) in trace.tables.iter().enumerate() {
-            let mut changed = trace.clone();
-            if table.rows.is_empty() {
-                changed.tables[n].rows.push(vec![
-                    Cell::default();
-                    plan.nodes()[n].output.variables.len()
-                ]);
-            } else if table.rows[0].is_empty() {
-                changed.tables[n].rows.pop();
+            // Only the table changes. The signed openings stay in place, even
+            // when no term has the altered identity.
+            let name = format!("t{n} = ");
+            let old = input.lines().find(|l| l.starts_with(&name)).unwrap();
+            let altered = if table.rows.first().is_some_and(|row| !row.is_empty()) {
+                let (before, rest) = old.split_once("enc = \"").unwrap();
+                let (enc, after) = rest.split_once('"').unwrap();
+                let digit = if enc.ends_with('0') { '1' } else { '0' };
+                format!("{before}enc = \"{}{digit}\"{after}", &enc[..enc.len() - 1])
             } else {
-                changed.tables[n].rows[0][0].enc[31] ^= 1;
-            }
-            let mutated =
-                prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
-            // Replacing just the table keeps the honest signed openings in
-            // place even when the altered cell no longer has a known preimage.
-            let mutated = if mode == GenerationMode::Suite {
-                let name = format!("t{n} = ");
-                let old = input.lines().find(|l| l.starts_with(&name)).unwrap();
-                let new = mutated.lines().find(|l| l.starts_with(&name)).unwrap();
-                assert_ne!(old, new);
-                input.replacen(old, new, 1)
-            } else {
-                mutated
+                let mut changed = trace.clone();
+                let rows = &mut changed.tables[n].rows;
+                if rows.pop().is_none() {
+                    rows.push(vec![
+                        Cell::default();
+                        plan.nodes()[n].output.variables.len()
+                    ]);
+                }
+                let changed =
+                    prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]);
+                let changed = changed.unwrap();
+                changed
+                    .lines()
+                    .find(|l| l.starts_with(&name))
+                    .unwrap()
+                    .to_owned()
             };
+            assert_ne!(old, altered);
+            let mutated = input.replacen(old, &altered, 1);
             let error = driver.execute(&mutated, "altered_table").unwrap_err();
             assert!(
                 matches!(&error, sparq_zk_compose::driver::DriverError::Tool { tool, stderr }

@@ -2,9 +2,9 @@
 //! answer. In particular a predicate on a discarded row is never public.
 use crate::{
     interp::{self, row_key, Cell, ResultValue, Row},
-    interp_closed_order::OrderKey,
     plan::{CanonicalOrder, Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
     plan_closed::{ClosedOperator as C, Predicate},
+    value_order::OrderKey,
     Error,
 };
 use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
@@ -82,39 +82,33 @@ impl Plan {
         if self.form != ResultForm::Select {
             return;
         }
-        // The outermost level ends in Project or Ordered, then DISTINCT,
-        // then a slice. Ordered applies its own projection and slice.
+        // The outermost level ends in Project or Ordered, then DISTINCT, then
+        // a slice. Ordered applies its own projection and slice. A window or
+        // a hidden sort key reads the computed columns, so they stay nodes.
         let mut head = self.result;
-        let mut modifiers = 0;
+        let mut window = false;
         let mut input = loop {
             match &self.nodes[head as usize].operator {
-                Operator::Slice { input, .. } => head = *input,
+                Operator::Slice { input, .. } => {
+                    window = true;
+                    head = *input;
+                }
                 Operator::Distinct(input) => {
                     self.disclosure.distinct = true;
                     head = *input;
                 }
                 Operator::Project(input) => break *input,
-                Operator::Ordered {
-                    input, distinct, ..
-                } => {
+                Operator::Ordered { distinct, .. } => {
                     self.disclosure.distinct |= distinct;
-                    break *input;
+                    return;
                 }
                 _ => return,
             }
-            modifiers += 1;
         };
-        if self.result - head != modifiers {
+        if window {
             return;
         }
         let projection = self.result_schema().variables.clone();
-        let sorted: Vec<Option<Var>> = match &self.nodes[head as usize].operator {
-            Operator::Ordered { input, keys, .. } => {
-                let schema = &self.nodes[*input as usize].output.variables;
-                keys.iter().map(|k| k.column.map(|c| schema[c])).collect()
-            }
-            _ => vec![],
-        };
         let mut columns = projection.clone();
         // The lowered graph is topological. Peel a contiguous tail only, so
         // no other consumer (including a captured EXISTS) can refer to it.
@@ -148,7 +142,6 @@ impl Plan {
             };
             if source + 1 != input
                 || !projection.contains(&target)
-                || sorted.contains(&Some(target))
                 || self
                     .disclosure
                     .order
@@ -175,29 +168,11 @@ impl Plan {
         self.result -= removed;
         // Every later node belongs to the outermost level, and each reads the
         // node before it.
-        let schema = self.nodes[input as usize].output.variables.clone();
         for id in input + 1..=self.result {
             let node = &mut self.nodes[id as usize];
             node.output.variables.clone_from(&columns);
             match &mut node.operator {
-                Operator::Project(source)
-                | Operator::Distinct(source)
-                | Operator::Slice { input: source, .. } => *source = id - 1,
-                Operator::Ordered {
-                    input: source,
-                    keys,
-                    ..
-                } => {
-                    *source = id - 1;
-                    for (key, var) in keys.iter_mut().zip(&sorted) {
-                        key.column = var.map(|v| {
-                            schema
-                                .iter()
-                                .position(|&x| x == v)
-                                .expect("sort key below the split")
-                        });
-                    }
-                }
+                Operator::Project(source) | Operator::Distinct(source) => *source = id - 1,
                 _ => unreachable!("outermost solution modifiers"),
             }
         }

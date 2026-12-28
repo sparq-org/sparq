@@ -239,59 +239,86 @@ pub fn ask<let R: u32, let V: u32>(input: Table<R, V>, result: bool) {
     assert(result == (input.len > 0), "ASK result");
 }
 
-pub fn select<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
+/// Release the rows under the labels of the presentation. The verifier numbers
+/// blank nodes by first appearance in the rows it presents, an order that the
+/// table does not have. The labels are a witness: two cells hold one label
+/// exactly if they hold one blank node.
+fn relabel<let R: u32, let V: u32>(input: Table<R, V>, labels: [[u32; V]; R]) -> Table<R, V> {
+    let mut released = input;
+    for r in 0..R { for v in 0..V {
+        let original = input.rows[r][v];
+        let blank = (r < input.len) & original.bound & (original.kind == 2);
+        for prior_row in 0..r + 1 { for prior_col in 0..V {
+            if (prior_row < r) | (prior_col < v) {
+                let prior = input.rows[prior_row][prior_col];
+                // An earlier row than a live row is live.
+                let both = blank & prior.bound & (prior.kind == 2);
+                assert(
+                    !both
+                        | (same_term(original, prior)
+                            == (labels[r][v] == labels[prior_row][prior_col])),
+                    "released blank label",
+                );
+            }
+        } }
+        if blank {
+            released.rows[r][v] = TermCell {
+                bound: true, kind: 2, enc: labels[r][v] as Field, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
+            };
+        } else {
+            released.rows[r][v].key_class = 0;
+            released.rows[r][v].key = 0;
+        }
+    } }
+    released
+}
+
+pub fn select<let R: u32, let V: u32>(
+    input: Table<R, V>, labels: [[u32; V]; R], result: Table<R, V>,
+) {
     check_table(input);
-    let released = label_rows!();
-    crate::table::assert_canonicalized(released,result);
+    crate::table::assert_canonicalized(relabel(input, labels), result);
 }
 
 /// Preserve the entire proved sequence including order and duplicates.
+/// The table is in presented order, so its own order numbers the blank nodes.
 pub fn select_sequence<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
-    crate::ops_closed_order::check_sequence(input);
-    let released = label_rows!();
+    crate::table::check_storage(input);
+    let mut released = input;
+    let mut labels: u32 = 0;
+    for r in 0..R { for v in 0..V {
+        let original = input.rows[r][v];
+        if (r < input.len) & original.bound & (original.kind == 2) {
+            let mut seen = false;
+            let mut label: Field = 0;
+            for prior_row in 0..r + 1 { for prior_col in 0..V {
+                if ((prior_row < r) | (prior_col < v))
+                    & same_term(original, input.rows[prior_row][prior_col]) {
+                    seen = true;
+                    label = released.rows[prior_row][prior_col].enc;
+                }
+            } }
+            if !seen { labels = labels + 1; label = labels as Field; }
+            released.rows[r][v] = TermCell {
+                bound: true, kind: 2, enc: label, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
+            };
+        } else {
+            released.rows[r][v].key_class = 0;
+            released.rows[r][v].key = 0;
+        }
+    } }
     assert(released.len == result.len, "operator length");
     for i in 0..R {
         assert(crate::table::equal_row(released.rows[i], result.rows[i]), "canonical permutation");
     }
 }
 
-// Inline this block at all release sites. A separate runtime call changes
-// the compiled witness numbering and keys of existing plain SELECT plans.
-comptime fn label_rows() -> Quoted {
-    quote { {
-            let mut released = input;
-            let mut labels: u32 = 0;
-            for r in 0..input.rows.len() { for v in 0..V {
-                let original = input.rows[r][v];
-                if (r < input.len) & original.bound & (original.kind == 2) {
-                    let mut seen = false;
-                    let mut label: Field = 0;
-                    for prior_row in 0..input.rows.len() { for prior_col in 0..V {
-                        let before = (prior_row < r) | ((prior_row == r) & (prior_col < v));
-                        if before & same_term(original, input.rows[prior_row][prior_col]) {
-                            seen = true;
-                            label = released.rows[prior_row][prior_col].enc;
-                        }
-                    } }
-                    if !seen { labels = labels + 1; label = labels as Field; }
-                    released.rows[r][v] = TermCell {
-                        bound: true, kind: 2, enc: label, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
-                    };
-                } else {
-                    released.rows[r][v].key_class = 0;
-                    released.rows[r][v].key = 0;
-                }
-            } }
-            released
-    } }
-}
-
 /// Terminal SELECT only. The verifier checks uniqueness after re-encoding.
-/// Relabeling the entire canonical bag encounters blanks in exactly the
-/// same order as visiting the first row of each run.
-pub fn released_set<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, out: Table<R, V>) {
+pub fn released_set<let A: u32, let R: u32, let V: u32>(
+    input: Table<A, V>, labels: [[u32; V]; A], out: Table<R, V>,
+) {
     check_table(input);
-    let released = label_rows!();
+    let released = relabel(input, labels);
     check_table(out);
     let mut witnessed = [false; R];
     for i in 0..A {

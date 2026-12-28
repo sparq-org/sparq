@@ -260,8 +260,16 @@ fn a_total_over_an_unbound_operand_has_no_value() {
         panic!("SELECT")
     };
     assert_eq!((rows.len(), bound(rows)), (2, 1));
+    // MIN has no value either. The engine skips the unbound rows.
+    let minimum =
+        |min: &str| format!("SELECT ({min} AS ?t) {{ ?s :p ?p OPTIONAL {{ ?s :q ?q }} }}");
+    agrees_with(
+        &minimum("MIN(?q)"),
+        &minimum("IF(COUNT(?q) = COUNT(*), MIN(?q), ABS(\"\"))"),
+        NUMBERS,
+    );
     // The other aggregates skip an unbound variable, as the engine does.
-    for aggregate in ["COUNT(?q)", "MIN(?q)", "MAX(?q)", "SAMPLE(?q)"] {
+    for aggregate in ["COUNT(?q)", "MAX(?q)", "SAMPLE(?q)"] {
         agrees(
             &format!("SELECT ({aggregate} AS ?t) {{ ?s :p ?p OPTIONAL {{ ?s :q ?q }} }}"),
             NUMBERS,
@@ -296,6 +304,9 @@ fn reduced_is_distinct_at_every_level() {
         assert_eq!(bytes(query, BOUNDS), bytes(&distinct, BOUNDS), "{query}");
         agrees_with(query, &distinct, repeated);
     }
+    let graph = "CONSTRUCT { ?s :p _:b } { SELECT REDUCED ?s { ?s :p ?o } }";
+    let distinct = graph.replace("REDUCED", "DISTINCT");
+    assert_eq!(bytes(graph, BOUNDS), bytes(&distinct, BOUNDS));
 }
 
 #[test]

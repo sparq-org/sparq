@@ -384,8 +384,13 @@ fn private_reductions_cover_the_rows_discarded_before_release() {
             "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v }",
             "SELECT ?s { ?s <urn:p> ?v . ?t <urn:p> ?v } ORDER BY ?s ?t LIMIT 1 OFFSET 2",
             "SELECT ?s { { ?s <urn:p> ?v } UNION { VALUES ?s { <urn:e> } } } ORDER BY ?s LIMIT 1",
-            "SELECT (GROUP_CONCAT(?v) AS ?x) { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v } }",
         ],
+    );
+    let rdf = "<urn:a> <urn:p> \"one\" .\n<urn:b> <urn:p> \"one\" .\n\
+               <urn:c> <urn:p> \"two\" .\n<urn:d> <urn:p> \"three\" .\n";
+    check_private_reductions(
+        rdf,
+        &["SELECT (GROUP_CONCAT(?v) AS ?x) { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v } }"],
     );
 }
 
@@ -755,7 +760,7 @@ fn private_decimal_sum_can_grow_a_leading_zero_before_ordering() {
     let witness = prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
     let keys = witness
         .lines()
-        .find(|line| line.starts_with("keys_"))
+        .find(|line| line.starts_with("ordered_"))
         .unwrap();
     assert!(keys.contains(&format!("lexical_len = {}", width + 1)));
 }
@@ -770,11 +775,12 @@ fn integer_values_groups_open_the_same_operands_as_private_groups() {
         );
         let plan = lower(&query, SMALL).unwrap();
         let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-        // An unbound variable of SUM and AVG is an error in this method.
+        // An unbound operand leaves SUM, AVG and MIN without a value.
         let number = "(IF(isNumeric(?x), ?x, \"\"))";
         let expected = query
             .replace("SUM(?x)", &format!("SUM{number}"))
-            .replace("AVG(?x)", &format!("IF(COUNT(?x) = 0, 0, AVG{number})"));
+            .replace("AVG(?x)", &format!("IF(COUNT(?x) = 0, 0, AVG{number})"))
+            .replace("MIN(?x)", "IF(COUNT(?x) = COUNT(*), MIN(?x), ABS(\"\"))");
         fixture::assert_engine(&expected, "", &trace.result);
         let witness = prover_toml(&plan, &[], &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
         let mut columns = witness.lines().filter(|line| line.starts_with("lexical_"));
@@ -856,11 +862,10 @@ fn complete_numeric_ties_agree_as_a_bag_and_slice_canonically() {
     };
     let canonical = release(ordered, &data);
     assert_eq!(canonical.len(), 3);
-    use sparq_zk_query::interp::EncodeTerm;
-    let keys = canonical
-        .iter()
-        .map(|row| SuiteEncoder.encode(row[0].as_ref().unwrap()).unwrap().enc);
-    assert!(keys.is_sorted());
+    let subjects = canonical.iter().map(|row| row[0].as_ref().unwrap());
+    assert!(subjects
+        .map(|t| t.to_string())
+        .eq(["<urn:a>", "<urn:b>", "<urn:c>"]));
     for _ in 0..3 {
         data[0].quads.rotate_left(1);
         assert_eq!(release(ordered, &data), canonical);

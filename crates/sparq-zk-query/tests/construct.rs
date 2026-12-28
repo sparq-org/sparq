@@ -171,7 +171,7 @@ fn appendix_a_escapes_determine_graph_bytes_and_private_blank_labels() {
             [2; 32],
         )
         .unwrap();
-        assert!(witness.contains("graph_labels = [[0, 1], [0, 2], [1, 0], [2, 0],"));
+        assert!(witness.contains("labels = [[0, 1], [0, 2], [1, 0], [2, 0],"));
     }
 }
 

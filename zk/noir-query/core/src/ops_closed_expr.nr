@@ -214,23 +214,3 @@ fn closed_reads_refuse_forged_date_on_nonoutput_not_exists_claim() {
     let mut reads=[[crate::ops_core_profile::empty::<65>()];4];reads[0]=[raw];
     crate::ops_core_reads::check(input,reads,[0]);
 }
-fn fraction(digit:u8,key_digit:u8)->crate::suite_entry::BoundedTermOpening<65,41,1> {
-    let mut raw=crate::ops_core_profile::empty::<65>();raw.bound=true;raw.kind=3;
-    raw.lexical[0]=48;raw.lexical[1]=46;raw.lexical[2]=digit+48;raw.lexical_len=3;
-    let dt="http://www.w3.org/2001/XMLSchema#decimal".as_bytes();
-    for i in 0..dt.len() {raw.datatype[i]=dt[i];}raw.datatype_len=dt.len();
-    raw.key=(crate::ops_closed_numeric::PREFIX+crate::ops_closed_numeric::OFFSET+key_digit as Field*100000000000000000).to_be_bytes::<31>();raw
-}
-fn minimum_reads(forged:bool) {
-    let a=fraction(3,3);let b=fraction(4,if forged {5}else{4});
-    let input=crate::table::canonicalize(crate::table::append(crate::table::append(crate::table::empty::<4,1>(),[read_cell(a)],true),[read_cell(b)],true));
-    let mut reads=[[crate::ops_core_profile::empty::<65>()];4];
-    for i in 0..2 {reads[i]=[if crate::table::same_term(input.rows[i][0],read_cell(a)) {a}else{b}];}
-    crate::ops_core_reads::check(input,reads,[0]);
-    let out=crate::table::append(crate::table::empty::<4,1>(),[read_cell(a)],true);
-    crate::ops_closed_group_plan::group(input,out,[],[crate::ops_closed_group::Aggregate{kind:3,column:0,distinct:false}]);
-}
-#[test]
-fn closed_reads_check_honest_recycled_minimum_inputs(){minimum_reads(false);}
-#[test(should_fail_with="key disagrees with lexical form")]
-fn closed_reads_refuse_forged_nonminimum_recycled_figure(){minimum_reads(true);}

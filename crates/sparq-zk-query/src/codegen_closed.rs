@@ -346,8 +346,7 @@ fn lexical_columns(
             limits.object, limits.datatype, limits.language
         )
         .unwrap();
-        let reader = if ordered { "open_ordered" } else { "open" };
-        let open = format!("core::ops_lexical::{reader}(t{source}, {col}, {name})");
+        let open = format!("core::ops_lexical::open(t{source}, {col}, {name})");
         let mut numeric = matches!(op, C::Group { aggregates, .. }
             if aggregates.iter().any(|a| a.total() && a.operand == Some(variable)));
         let casts = casts(bindings, &columns, *column);
@@ -1073,7 +1072,7 @@ fn predicate_source(
 
 fn aggregate_spec(a: &crate::plan_closed::GroupAggregate, column: usize) -> String {
     format!(
-        "core::ops_closed_group::Aggregate {{ kind: {}, column: {column}, distinct: {} }}",
+        "core::ops_closed_group_plan::Aggregate {{ kind: {}, column: {column}, distinct: {} }}",
         a.kind as u8, a.distinct
     )
 }
@@ -1110,16 +1109,15 @@ fn group_source(
     for (m, a) in aggregates.iter().enumerate() {
         let c = a.operand.map(column).unwrap_or(sentinel);
         let spec = aggregate_spec(a, c);
-        let fails = a.fails_unbound();
         let id = *shared
-            .entry((c, a.distinct, fails, a.total(), a.lexical))
+            .entry((c, a.distinct, a.total(), a.lexical))
             .or_insert(m);
         let selection = format!("selection_{i}_{id}");
         let value = format!("value_{i}_{id}");
         if id == m {
             writeln!(
                 out,
-                "    let {selection} = {group}::members(t{input}, {columns}, {spec}, {fails});"
+                "    let {selection} = {group}::members(t{input}, {columns}, {spec});"
             )
             .unwrap();
             if a.total() {

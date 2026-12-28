@@ -170,7 +170,7 @@ pub(super) fn evaluate(
             keys,
             aggregates,
         } => {
-            crate::interp_closed_group_plan::evaluate(
+            crate::interp_closed_group::evaluate(
                 &tables[*input as usize],
                 schema(*input),
                 keys,

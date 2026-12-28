@@ -1276,6 +1276,27 @@ impl Plan {
 
     // A keyless public term can be an operand at an ordinary value-read
     // site, even when it also appears in the verifier's parameter table.
+    /// The input columns whose spelling an ORDER BY reads: its keys, then its
+    /// other output columns, which settle ties. At least one.
+    pub(crate) fn ordered_columns(&self, node: &Node) -> Vec<usize> {
+        let Operator::Ordered { input, keys, .. } = &node.operator else {
+            unreachable!("ordered node")
+        };
+        let schema = &self.nodes[*input as usize].output.variables;
+        let outputs = node.output.variables.iter();
+        let outputs = outputs.filter_map(|v| schema.iter().position(|x| x == v));
+        let mut columns = vec![];
+        for column in keys.iter().filter_map(|k| k.column).chain(outputs) {
+            if !columns.contains(&column) {
+                columns.push(column);
+            }
+        }
+        if columns.is_empty() {
+            columns.push(0);
+        }
+        columns
+    }
+
     pub(crate) fn needs_vocabulary(&self) -> bool {
         self.lexical_reads()
             || !self.disclosure.bindings.is_empty()
@@ -1284,7 +1305,9 @@ impl Plan {
                 .iter()
                 .enumerate()
                 .any(|(i, node)| match &node.operator {
-                    Operator::Filter(_, _) => true,
+                    Operator::Filter(..) | Operator::Ordered { .. } | Operator::Concat { .. } => {
+                        true
+                    }
                     Operator::Closed(_) => !crate::reads_closed::sites(self, i, None).is_empty(),
                     _ => false,
                 })

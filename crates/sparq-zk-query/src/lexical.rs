@@ -431,7 +431,13 @@ impl Terms {
                 Parameter::Term(t) => Some(t),
                 _ => None,
             });
-            for term in terms.iter().chain(parameters) {
+            // The scans of the issuer registry supply these two themselves.
+            let registry = [
+                crate::credential::VERIFIED_ISSUER,
+                crate::credential::VERIFIED_ISSUERS,
+            ]
+            .map(|iri| oxrdf::NamedNode::new_unchecked(iri).into());
+            for term in terms.iter().chain(parameters).chain(&registry) {
                 if matches!(term, Term::NamedNode(_) | Term::Literal(_)) {
                     out.source.insert(encoder.encode(term)?.enc, term.clone());
                 }
@@ -459,14 +465,29 @@ impl Terms {
         Ok(source)
     }
 
+    /// The term of a cell for ordering. A blank node stands for any other,
+    /// because no order compares labels.
+    pub(crate) fn term(&self, cell: Cell) -> Result<Option<std::borrow::Cow<'_, Term>>, Error> {
+        use std::borrow::Cow;
+        let source = self.source(cell);
+        Ok(if !cell.bound {
+            None
+        } else if source.blank.is_some() {
+            Some(Cow::Owned(oxrdf::BlankNode::new_unchecked("b").into()))
+        } else if let Some(term) = source.term {
+            Some(Cow::Borrowed(term))
+        } else {
+            Some(Cow::Owned(recovered(cell)?))
+        })
+    }
+
     pub(crate) fn computed(&self) -> impl Iterator<Item = &Term> {
         self.derived.values()
     }
 
     fn recover(&mut self, cell: Cell) -> Result<(), Error> {
-        if let Err(missing) = self.required_source(cell) {
-            let term = crate::witness_closed::computed(cell).map_err(|_| missing)?;
-            self.derived.insert(cell.enc, term);
+        if self.required_source(cell).is_err() {
+            self.derived.insert(cell.enc, recovered(cell)?);
         }
         Ok(())
     }
@@ -537,56 +558,30 @@ impl Terms {
         self.store(result)
     }
 
+    /// SUM, AVG, MIN or MAX of the cells of one group. An extremum is the
+    /// selected cell itself, including the scope of a blank node.
     pub(crate) fn aggregate(
         &mut self,
-        spec: &crate::plan_closed::GroupAggregate,
-        cells: impl Iterator<Item = Cell>,
+        kind: crate::interp_closed_group::AggregateKind,
+        cells: &[Cell],
     ) -> Result<Cell, Error> {
-        use crate::interp_closed_group::AggregateKind as K;
-        use crate::numeric::{plain, Number};
-        use sparq_substrate::numeric::ArithOp;
-        if !spec.total() {
-            let mut best = Cell::default();
-            for c in cells.filter(|c| c.bound) {
-                self.recover(c)?;
-                crate::answer::check_position(c, self)?;
-                if !best.bound
-                    || crate::answer::aggregate_less(c, best, self)? == (spec.kind == K::Min)
-                {
-                    best = c;
-                }
+        use crate::interp_closed_group::{extremum, total, AggregateKind as K};
+        for &cell in cells {
+            if cell.kind != 2 {
+                self.recover(cell)?;
             }
-            return Ok(best);
         }
-        // Partial sums follow the row order. One outside the exact tower
-        // refuses the aggregate, unless some member is not a number.
-        let mut sum = Ok(Number::integer(0));
-        let mut count = 0;
-        for cell in cells {
-            if !cell.bound {
-                continue;
-            }
-            self.recover(cell)?;
-            let Some(Term::Literal(l)) = self.get(cell) else {
-                return Ok(Cell::default());
-            };
-            sum = match (sum, Number::of(l)) {
-                (sum, Some(n)) => {
-                    sum.and_then(|s| Ok(s.binop(n, ArithOp::Add)?.expect("numeric sum")))
-                }
-                _ if plain(l) => Err(crate::numeric::beyond()),
-                _ => return Ok(Cell::default()),
-            };
-            count += 1;
+        let terms = cells
+            .iter()
+            .map(|&c| self.term(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let members: Vec<_> = terms.iter().map(Option::as_deref).collect();
+        if matches!(kind, K::Sum | K::Avg) {
+            let value = total(kind == K::Avg, &members)?;
+            return self.store(value);
         }
-        let sum = sum?;
-        let average = spec.kind == K::Avg;
-        let value = if average && count != 0 {
-            sum.binop(Number::integer(count), ArithOp::Div)?
-        } else {
-            Some(sum)
-        };
-        self.store(value.map(|n| crate::numeric::result(n, !average)))
+        let best = extremum(kind == K::Max, &members)?;
+        Ok(best.map(|i| cells[i]).unwrap_or_default())
     }
 
     fn store(&mut self, result: Option<Term>) -> Result<Cell, Error> {
@@ -597,6 +592,11 @@ impl Terms {
         self.derived.insert(result.enc, term);
         Ok(result)
     }
+}
+
+fn recovered(cell: Cell) -> Result<Term, Error> {
+    crate::witness_closed::computed(cell)
+        .map_err(|_| Error::Invalid("missing RDF vocabulary".into()))
 }
 
 pub(crate) fn base_iri<'a>(args: &[Expr], plan: &'a Plan) -> &'a str {

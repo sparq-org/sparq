@@ -19,9 +19,7 @@ pub mod envelope_policy;
 mod float_output;
 pub mod interp;
 pub mod interp_closed_group;
-mod interp_closed_group_plan;
 mod interp_closed_join;
-pub mod interp_closed_order;
 pub mod issuer_policy;
 mod lexical;
 pub mod lower;
@@ -38,6 +36,7 @@ pub mod revealed;
 pub mod statement;
 mod temporal;
 mod unicode;
+mod value_order;
 pub mod witness;
 pub mod witness_closed;
 

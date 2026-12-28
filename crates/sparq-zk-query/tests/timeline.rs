@@ -4,7 +4,7 @@
 #[path = "support/fixture.rs"]
 mod fixture_support;
 
-use fixture_support::{assert_engine, assert_engine_sequence, dataset, FixtureEncoder};
+use fixture_support::{assert_engine, dataset, FixtureEncoder};
 use sparq_zk_query::{
     answer::Answer,
     capacity::Bounds,
@@ -85,13 +85,22 @@ fn a_far_value_is_refused_wherever_its_instant_matters() {
         for query in [
             format!("SELECT ?s {{ ?s <urn:p> ?x FILTER(?x > {far}) }}"),
             "SELECT ?s { ?s <urn:p> ?x . ?s <urn:q> ?y FILTER(?x > ?y) }".into(),
+        ] {
+            refused(&query, &rdf);
+        }
+        // A dateTimeStamp sorts by its spelling, which needs no instant.
+        for query in [
             "SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x".into(),
             "SELECT ?s { ?s <urn:p> ?x } ORDER BY DESC(?x) LIMIT 1".into(),
             "SELECT (MIN(?x) AS ?m) { ?s <urn:p> ?x }".into(),
             "SELECT ?s (MAX(?x) AS ?m) { ?s <urn:p> ?x } GROUP BY ?s".into(),
             format!("SELECT (MAX(?x) AS ?m) {{ VALUES ?x {{ {far} {near} }} }}"),
         ] {
-            refused(&query, &rdf);
+            if datatype == "dateTimeStamp" {
+                run(&query, &rdf).unwrap_or_else(|e| panic!("{query}: {e}"));
+            } else {
+                refused(&query, &rdf);
+            }
         }
         if datatype != "date" {
             for f in [
@@ -188,35 +197,58 @@ fn stamps() -> Vec<String> {
     terms
 }
 
-/// Whether the engine gives both terms one position.
-fn tied(a: &str, b: &str) -> bool {
-    let first = |a, b| {
-        let rdf = format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n");
-        let graph = sparq_core::Graph::load_str(&rdf, "ntriples").unwrap();
-        let query = "SELECT ?s { ?s <urn:p> ?x } ORDER BY ?x ?s";
-        sparq_engine::query(&graph, query).unwrap().rows.remove(0)
-    };
-    first(a, b) == first(b, a)
+/// The rank of a term of [`stamps`] in value order and its key within the rank.
+/// The engine compares a stamp by its instant and puts a missing zone first.
+fn position(term: &str) -> (u8, &str) {
+    let datatype = term.rsplit_once('#').map_or(term, |(_, dt)| dt);
+    let value = term.split('"').nth(1).unwrap_or(term);
+    match datatype {
+        "<urn:x>" => (0, ""),
+        "integer>" => (1, ""),
+        "\"2024\"" => (2, ""),
+        "dateTime>" if value == "2023-12-31T23:59:59.9999Z" => (3, "a"),
+        "dateTime>" if value == "2024-01-01T00:00:00.0001Z" => (3, "c"),
+        "dateTime>" if !value.ends_with("Z05:30") && value != "now" => (3, "b"),
+        "date>" if value == "2024-01-01" => (4, ""),
+        _ => (5, term),
+    }
 }
 
 #[test]
-fn stamps_and_malformed_zones_order_like_the_engine() {
+fn stamps_and_malformed_zones_follow_the_value_order() {
     let every = stamps();
     for a in &every {
         for b in &every {
             let rdf = format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n");
-            for query in [
-                "SELECT ?s ?x { ?s <urn:p> ?x } ORDER BY ?x ?s",
-                "SELECT ?s ?x { ?s <urn:p> ?x } ORDER BY DESC(?x) ?s LIMIT 1",
-                "SELECT (MIN(?x) AS ?a) (MAX(?x) AS ?b) { ?s <urn:p> ?x }",
-            ] {
-                // Either of two equal members is a minimum and a maximum.
-                if query.contains("MIN") && a != b && tied(a, b) {
-                    continue;
-                }
+            let order = position(a).cmp(&position(b));
+            let row = |s: &str| {
+                let term = if s == "<urn:a>" { a } else { b };
+                [s.to_owned(), term.clone()]
+            };
+            let rows = |query: &str| {
                 let (_, answer) =
                     run(query, &rdf).unwrap_or_else(|e| panic!("{query}: {e}\n{rdf}"));
-                assert_engine_sequence(query, &rdf, &answer);
+                let Answer::Select { rows, .. } = answer else {
+                    panic!("SELECT")
+                };
+                let text = |t: &Option<oxrdf::Term>| t.as_ref().unwrap().to_string();
+                let rows = rows.iter().map(|r| [text(&r[0]), text(&r[1])]);
+                rows.collect::<Vec<_>>()
+            };
+            let mut subjects = ["<urn:a>", "<urn:b>"];
+            if order.is_gt() {
+                subjects.reverse();
+            }
+            let sorted = rows("SELECT ?s ?x { ?s <urn:p> ?x } ORDER BY ?x ?s");
+            assert_eq!(sorted, subjects.map(row), "{rdf}");
+            let last = if order.is_lt() { "<urn:b>" } else { "<urn:a>" };
+            let sorted = rows("SELECT ?s ?x { ?s <urn:p> ?x } ORDER BY DESC(?x) ?s LIMIT 1");
+            assert_eq!(sorted, [row(last)], "{rdf}");
+            // Either of two tied members is a minimum and a maximum.
+            if order.is_ne() || a == b {
+                let [low, high] = subjects.map(|s| row(s)[1].clone());
+                let extrema = rows("SELECT (MIN(?x) AS ?a) (MAX(?x) AS ?b) { ?s <urn:p> ?x }");
+                assert_eq!(extrema, [[low, high]], "{rdf}");
             }
         }
     }

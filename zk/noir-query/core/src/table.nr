@@ -73,7 +73,7 @@ pub fn row_less<let V: u32>(a: [TermCell; V], b: [TermCell; V]) -> bool {
     less
 }
 
-fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
+pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
     assert(table.len<=R,"table capacity");
     for i in 0..R {for v in 0..V {
         check_cell(table.rows[i][v]);

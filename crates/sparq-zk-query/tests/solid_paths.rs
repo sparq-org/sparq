@@ -2150,7 +2150,7 @@ mod post_quantum {
         assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "20d0b86aca3c0c586a67a9f4e85b8fd9f9da2b6138fbca2b01e6d2e86322024a"
+            "57aacadbc3b5114ac741ef1711a5b838bde4a4483e25ee83ca649ba8bdf6257c"
         );
         assert_eq!(
             default.hash(),

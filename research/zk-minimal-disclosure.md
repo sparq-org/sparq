@@ -57,12 +57,11 @@ The pass never publishes a new operand to make a computation movable.
 
 For an unsliced outer ORDER BY on released variables the circuit binds the
 canonical multiset including multiplicity. The verifier re-encodes the RDF
-terms and uses the engine's shared `compare_terms` order. Literal families
-have a fixed rank. Numeric ties in the floating-point view are compared
-again with exact keys. Strings, language-tagged literals and IRIs use the
-full lexical value, including any suffix beyond a shared prefix. Unsupported
-literal types, mixed local and zoned datetimes and out-of-range keys produce
-named refusals.
+terms and applies the [value order](../skills/zk-query-proofs/SKILL.md) that the
+circuit uses. Literal families have a fixed rank and numbers compare by exact
+value. Strings, language-tagged literals and IRIs use the full lexical value,
+including any suffix beyond a shared prefix. All other literals follow in
+canonical term order. Out-of-range calendar keys refuse.
 
 The verifier starts from canonical encoded row identities and stably sorts
 from the last ORDER BY key to the first. DESC reverses the comparison of
@@ -87,7 +86,7 @@ moves on account of its answer.
 Internal duplicate elimination still runs in the circuit. Terminal DISTINCT
 and REDUCED use set equality, choosing full duplicate elimination for REDUCED.
 The gadget checks the canonical input and computes result-local blank labels
-in first occurrence order. Repeated equal rows introduce no new labels.
+in the order of the presented rows. Repeated equal rows introduce no new labels.
 The same conversion strips private value keys. For every active input row
 there must be an equal active result row. For every active result row there
 must be an equal active input row. Padding cannot witness either inclusion,
