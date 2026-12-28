@@ -198,6 +198,9 @@ per pair. Then:
   a perfect simulation;
 - when `a = b`: `d = 0` ⇒ `m = 0` deterministically — the simulator holding "equal" outputs `0`.
 
+The opened shares must show `m` and nothing more, which is why the open adds a random sharing of
+zero (`mpc-simulator-sketch.md` §3.1, precondition 4).
+
 Hence — **as a masked-opening distribution/leakage lemma** — the honestly-computed opened value `m`,
 conditioned on the equality bit, is perfectly simulatable from that bit alone: the open adds nothing
 beyond the bit in an honest execution. **This lemma is NOT a proof that `secure_equal` realizes the

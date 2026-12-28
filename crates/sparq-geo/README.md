@@ -54,9 +54,9 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   results for point, line, polygon, and multipart operands in both orders.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
-- **Geometry results** — polygon overlays return decimal operand coordinates of up to
-  about 13 digits unchanged, and wind shells counter-clockwise and holes clockwise. A
-  single surface is a `POLYGON`; a single boundary ring is a `LINESTRING`.
+- **Geometry results** — polygon overlays return decimal operand coordinates unchanged,
+  up to about nine digits across the extent, and wind shells counter-clockwise and holes
+  clockwise. An overlay with one surface is a `POLYGON`; a single boundary ring is a `LINESTRING`.
 - **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
   interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
   CRS84. GML `Point` and `LineString` accept a blank `posList` without `count`
@@ -67,7 +67,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
   (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and
   `gml:Surface` with a fixed `5°` step, and projects 3-D coordinates onto XY.
-  Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`.
+  Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`. Out-of-range or very complex input is an error too ([limits](../../skills/geosparql/SKILL.md)).
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
   proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).

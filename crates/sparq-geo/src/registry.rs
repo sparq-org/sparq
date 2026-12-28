@@ -68,6 +68,7 @@
 //! the differential tests below pin it across all 24 relations and
 //! `geof:relate`.
 
+use crate::crossings::{check_prepared, check_relation_of, Operand};
 use crate::geof::{self, Unit};
 use crate::literal::GeoGeometry;
 use crate::vocab::{GEOF_NS, GML_LITERAL, WKT_LITERAL};
@@ -97,14 +98,16 @@ use std::rc::Rc;
 /// unchanged.
 struct PreparedGeoGeometry {
     prepared: PreparedGeometry<'static, Geometry<f64>, f64>,
+    /// What the limits on relations need.
+    operand: Operand,
 }
 
 impl PreparedGeoGeometry {
     /// Indexes `g` once (edge R*-tree build + self-noding) for repeated
-    /// relates. Infallible: preparation is a pure restructuring of the
-    /// geometry, deferring nothing to the later relates.
-    fn new(g: &GeoGeometry) -> Self {
-        Self { prepared: PreparedGeometry::from(g.geometry.clone()) }
+    /// relates. It is an error if the geometry is too complex for that.
+    fn new(g: &GeoGeometry) -> Result<Self, GeoError> {
+        let operand = check_prepared(&g.geometry)?;
+        Ok(Self { prepared: PreparedGeometry::from(g.geometry.clone()), operand })
     }
 }
 
@@ -132,6 +135,10 @@ struct RelateArg {
 /// behaviour is unchanged too.
 fn de9im_matrix(a: &RelateArg, b: &RelateArg) -> Result<IntersectionMatrix, String> {
     geof::ensure_compatible(&a.geom, &b.geom).map_err(|e| e.to_string())?;
+    let of_a = a.prepared.as_ref().map(|p| &p.operand);
+    let of_b = b.prepared.as_ref().map(|p| &p.operand);
+    check_relation_of((&a.geom.geometry, of_a), (&b.geom.geometry, of_b))
+        .map_err(|e| e.to_string())?;
     Ok(match (&a.prepared, &b.prepared) {
         (Some(pa), Some(pb)) => pa.prepared.relate(&pb.prepared),
         (Some(pa), None) => pa.prepared.relate(&b.geom.geometry),
@@ -290,7 +297,7 @@ mod geom_cache {
                 if prepare_on_hit && entry.prepared.is_none() {
                     #[cfg(test)]
                     PREPARE_COUNT.with(|c| c.set(c.get() + 1));
-                    entry.prepared = Some(Rc::new(PreparedGeoGeometry::new(&entry.geom)));
+                    entry.prepared = PreparedGeoGeometry::new(&entry.geom).ok().map(Rc::new);
                 }
                 (entry.geom.clone(), entry.prepared.clone())
             })
@@ -411,13 +418,24 @@ fn unit_iri<'a>(name: &str, args: &'a [Term], i: usize) -> Result<&'a str, Strin
     }
 }
 
-/// The numeric value of argument `i` (any literal whose lexical form parses as f64 —
-/// the engine hands numerics over as their typed literals).
+/// An `xsd:double` result; one that is not finite is an expression error.
+fn double_term(name: &str, v: f64) -> Result<Term, String> {
+    if v.is_finite() {
+        Ok(Term::Literal(Literal::from(v)))
+    } else {
+        Err(format!("geof:{name}: the result is not finite"))
+    }
+}
+
+/// The numeric value of argument `i` (any literal whose lexical form parses as a finite
+/// f64 — the engine hands numerics over as their typed literals).
 fn num_arg(name: &str, args: &[Term], i: usize) -> Result<f64, String> {
     match &args[i] {
-        Term::Literal(l) => l.value().parse::<f64>().map_err(|_| {
-            format!("geof:{name}: argument {} must be numeric, got {l}", i + 1)
-        }),
+        Term::Literal(l) => {
+            l.value().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| {
+                format!("geof:{name}: argument {} must be a finite number, got {l}", i + 1)
+            })
+        }
         other => Err(format!("geof:{name}: argument {} must be numeric, got {other}", i + 1)),
     }
 }
@@ -453,7 +471,7 @@ type GeomSetOp = fn(&GeoGeometry, &GeoGeometry) -> Result<GeoGeometry, GeoError>
 /// * `envelope` / `boundary` / `centroid` / `convexHull` `(g)` ->
 ///   `geo:wktLiteral`;
 /// * `simplify(g, tolerance)` -> Douglas–Peucker-simplified `geo:wktLiteral`;
-/// * `buffer(g, radius, unitIri)` -> `geo:wktLiteral` (POLYGON or MULTIPOLYGON);
+/// * `buffer(g, radius, unitIri)` -> `geo:wktLiteral` (a MULTIPOLYGON);
 /// * `intersection` / `union` / `difference` / `symDifference` `(g1, g2)` ->
 ///   `geo:wktLiteral` (point-set ops: polygon overlay plus the well-defined
 ///   line/point cases — see `geof` for the supported matrix);
@@ -491,7 +509,7 @@ pub fn geof_registry() -> FunctionRegistry {
         let b = geom_arg("distance", args, 1)?;
         let unit = Unit::from_iri(unit_iri("distance", args, 2)?).map_err(|e| e.to_string())?;
         let d = geof::distance(&a, &b, unit).map_err(|e| e.to_string())?;
-        Ok(Term::Literal(Literal::from(d)))
+        double_term("distance", d)
     });
 
     // Unary numeric functions: geometry -> xsd:double.
@@ -508,7 +526,7 @@ pub fn geof_registry() -> FunctionRegistry {
         reg.register(format!("{GEOF_NS}{name}"), move |args: &[Term]| {
             arity(name, args, 1)?;
             let g = geom_arg(name, args, 0)?;
-            Ok(Term::Literal(Literal::from(f(&g).map_err(|e| e.to_string())?)))
+            double_term(name, f(&g).map_err(|e| e.to_string())?)
         });
     }
 
@@ -636,7 +654,7 @@ pub fn geof_registry() -> FunctionRegistry {
         });
     }
 
-    // geof:buffer(?g, ?radius, ?unitIri) -> geo:wktLiteral.
+    // geof:buffer(?g, ?radius, ?unitIri) -> geo:wktLiteral (a MULTIPOLYGON).
     reg.register(format!("{GEOF_NS}buffer"), |args: &[Term]| {
         arity("buffer", args, 3)?;
         let g = geom_arg("buffer", args, 0)?;
@@ -939,7 +957,7 @@ mod tests {
         else {
             panic!("literal")
         };
-        assert!(l.value().starts_with("POLYGON("), "got {}", l.value());
+        assert!(l.value().contains("MULTIPOLYGON"), "got {}", l.value());
         assert!(buffer(&[wkt("POINT(0 51)"), wkt("POINT(0 0)"), metre]).is_err());
         assert!(buffer(&[wkt("POINT(0 51)"), radius, Term::NamedNode(NamedNode::new_unchecked("http://ex/furlong"))]).is_err());
     }
@@ -1210,7 +1228,7 @@ mod tests {
                 let plain = format!("{:?}", a.geometry.relate(&b.geometry));
                 let arg = |g: &GeoGeometry, prepared: bool| RelateArg {
                     geom: Rc::new(g.clone()),
-                    prepared: prepared.then(|| Rc::new(PreparedGeoGeometry::new(g))),
+                    prepared: prepared.then(|| Rc::new(PreparedGeoGeometry::new(g).unwrap())),
                 };
                 for (pa, pb) in [(false, false), (true, false), (false, true), (true, true)] {
                     let m = de9im_matrix(&arg(&a, pa), &arg(&b, pb)).unwrap();
@@ -1228,7 +1246,7 @@ mod tests {
         let expected = geof::sf_equals(&a, &b).unwrap_err().to_string();
         let pa = RelateArg {
             geom: Rc::new(a.clone()),
-            prepared: Some(Rc::new(PreparedGeoGeometry::new(&a))),
+            prepared: Some(Rc::new(PreparedGeoGeometry::new(&a).unwrap())),
         };
         let pb = RelateArg { geom: Rc::new(b), prepared: None };
         assert_eq!(de9im_matrix(&pa, &pb).unwrap_err(), expected);

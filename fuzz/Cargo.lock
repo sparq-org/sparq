@@ -796,8 +796,6 @@ dependencies = [
 [[package]]
 name = "i_overlay"
 version = "4.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
 dependencies = [
  "i_float 1.16.0",
  "i_key_sort",
@@ -1818,6 +1816,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "same-file",
+ "sparq-jsonld",
  "winapi-util",
  "windows-sys 0.61.2",
 ]
@@ -1879,6 +1878,7 @@ version = "0.1.9"
 dependencies = [
  "geo",
  "geo-types",
+ "i_overlay 4.5.2",
  "i_overlay 7.0.2",
  "oxrdf 0.3.3",
  "quick-xml",
