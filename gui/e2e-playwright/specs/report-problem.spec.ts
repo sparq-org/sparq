@@ -69,6 +69,21 @@ test.describe("report a problem", () => {
     }
   });
 
+  test("Escape closes only a palette opened over the dialog, and the edits stay", async ({
+    page,
+  }) => {
+    await page.getByRole("button", { name: "Report a problem" }).click();
+    await page.locator("[data-report-text]").fill("my edited report");
+    await page.keyboard.press("ControlOrMeta+k");
+    await expect(page.locator("[cmdk-root]")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator("[cmdk-root]")).toHaveCount(0);
+    await expect(page.locator("[data-report-text]")).toHaveValue("my edited report");
+
+    await page.keyboard.press("Escape");
+    await expect(page.locator("[data-report-dialog]")).toHaveCount(0);
+  });
+
   test("opens the edited text in the system browser, from the palette", async ({ page }) => {
     await page.keyboard.press("ControlOrMeta+k");
     await page.getByPlaceholder(/Run a tool/).fill("report a problem");

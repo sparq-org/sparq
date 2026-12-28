@@ -23,6 +23,7 @@ import {
   type ReportKind,
 } from "@/lib/problem-report";
 import { isTauriRuntime, nativeOpenProjectPage } from "@/lib/tauri-ipc";
+import { useDialogEscape } from "@/lib/use-dialog-escape";
 import { useWorkspace } from "@/lib/workspace-context";
 
 const FIELD_CLASS =
@@ -34,16 +35,10 @@ export function ReportProblem({ activeTool }: { activeTool: string }) {
   // Mounted with the shell, so errors from before the dialog opens are there to report.
   React.useEffect(() => watchUnhandledErrors(window), []);
 
-  // The dialog's own Escape handling starts a moment after it opens. Until then the closing
-  // command palette would take the key.
-  React.useLayoutEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing) setOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [open]);
+  const escape = useDialogEscape(
+    open,
+    React.useCallback(() => setOpen(false), []),
+  );
 
   const commands = React.useMemo<PaletteCommand[]>(
     () => [
@@ -73,6 +68,7 @@ export function ReportProblem({ activeTool }: { activeTool: string }) {
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm" />
         <DialogPrimitive.Content
+          {...escape}
           className="fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] w-[min(42rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 flex-col gap-3 overflow-y-auto rounded-xl bg-card p-4 text-sm text-card-foreground shadow-2xl ring-1 ring-foreground/10"
           data-report-dialog
         >
