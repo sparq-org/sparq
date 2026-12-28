@@ -462,7 +462,9 @@ four-flatmates pipeline.
    accounting guard (`Σ_{C ∋ p} subjects == void:distinctSubjects` over distinct set keys).
    Without the declaration, a truncated / unknown / non-partition summary **declines**;
    falsely declaring completeness can drop answers (lose recall), like authority completeness.
-   *(P3, depends Phase 2)*
+   `route_live_combinations` enumerates the combinations that survive and feeds only those to the
+   Phase-3 routing. The cost win itself still needs an executor that works per combination:
+   `sparq-mpc`'s pipeline takes one routing for the whole query. *(P3, depends Phase 2)*
 7. **Phase 7 — B7 authorisation hook (WAC/ACP-aware source skipping).** **[NOT STARTED —
    needs the §9 Q4 decision; only the reserved `participates` field exists (Phase 1), which
    Phase 2 reads as a bare participation flag, NOT as access control]** Design + wire the

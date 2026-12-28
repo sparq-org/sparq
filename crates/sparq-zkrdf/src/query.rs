@@ -4,14 +4,17 @@
 use crate::filters::{filters, satisfies};
 use crate::patterns::Patterns;
 use crate::range::Bounds;
-use crate::{Answer, Error, Fact, Result, Selection, View};
-use oxrdf::{BlankNode, Term, Variable};
-use spargebra::algebra::GraphPattern as Pattern;
+use crate::{Answer, Error, Fact, Profile, Result, Selection, View};
+use oxrdf::{BlankNode, Literal, Term, Variable};
+use spargebra::algebra::{Expression, GraphPattern as Pattern};
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared_with_budget, PreparedQuery, QueryBudget};
+use sparq_engine::{query_prepared_with_budget_detailed, PreparedQuery, QueryBudget, QueryFailure};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+const MAX_ROWS: usize = 100_000;
 
 pub(crate) type Row = HashMap<Variable, Term>;
 pub(crate) type Claims = HashSet<(BlankNode, Variable, usize)>;
@@ -48,10 +51,27 @@ pub(crate) struct Plan {
     v1: bool,
     form: Form,
     group: Vec<Variable>,
-    limit: Option<usize>,
+    pub(super) limit: Option<usize>,
     prepared: PreparedQuery,
     plaintext: Option<PreparedQuery>,
     patterns: Patterns,
+}
+
+// Whether a valid ASK query has a solution modifier. The algebra does not
+// tell a HAVING condition from a filter inside the pattern. Another condition
+// at the end of the text stays alone only if the query has no HAVING, and it
+// is no longer a query after any later modifier.
+fn ask_has_modifier(text: &str) -> bool {
+    let probe = SparqlParser::new().parse_query(&format!("{text}\nHAVING(true)"));
+    let Ok(Query::Ask {
+        pattern: Pattern::Project { inner, .. },
+        ..
+    }) = probe
+    else {
+        return true;
+    };
+    !matches!(&*inner, Pattern::Filter { expr: Expression::Literal(lit), .. }
+        if *lit == Literal::from(true))
 }
 
 impl Plan {
@@ -81,7 +101,8 @@ impl Plan {
         })
     }
 
-    pub fn parse(text: &str, v1: bool) -> Result<Self> {
+    pub fn parse(text: &str, profile: Profile) -> Result<Self> {
+        let v1 = profile.is_v1();
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
@@ -116,7 +137,7 @@ impl Plan {
                 return Err(Error::UnsupportedQuery);
             };
             while let Pattern::Filter { expr, inner: next } = *inner {
-                filters(&expr, true, &mut legacy)?;
+                filters(&expr, profile, &mut legacy)?;
                 inner = next;
             }
             let triples = match inner.as_ref() {
@@ -139,9 +160,12 @@ impl Plan {
             for part in triples.iter().flat_map(|p| [&p.subject, &p.object]) {
                 match part {
                     TermPattern::Variable(_) | TermPattern::NamedNode(_) => {}
-                    TermPattern::Literal(lit) if v1 || lit.direction().is_none() => {}
+                    TermPattern::Literal(lit) if profile.permits(lit) => {}
                     _ => return Err(Error::UnsupportedQuery),
                 }
+            }
+            if ask_has_modifier(text) {
+                return Err(Error::UnsupportedQuery);
             }
             Pattern::Project { variables, inner }
         } else {
@@ -171,14 +195,12 @@ impl Plan {
             let mut parts = Vec::new();
             for triple in template {
                 let fact = [triple.subject, triple.predicate.into(), triple.object];
-                if fact.iter().any(|p| {
-                    !matches!(
-                        p,
-                        TermPattern::NamedNode(_)
-                            | TermPattern::Literal(_)
-                            | TermPattern::Variable(_)
-                            | TermPattern::BlankNode(_)
-                    )
+                if fact.iter().any(|part| match part {
+                    TermPattern::Literal(lit) => !profile.permits(lit),
+                    TermPattern::NamedNode(_)
+                    | TermPattern::Variable(_)
+                    | TermPattern::BlankNode(_) => false,
+                    _ => true,
                 }) {
                     return Err(Error::UnsupportedQuery);
                 }
@@ -213,7 +235,8 @@ impl Plan {
         let mut required = form.projection().to_vec();
         required.extend_from_slice(&group);
         required.extend(legacy.keys().cloned());
-        let (mut patterns, deferred) = Patterns::prepare(pattern.clone(), &required, false)?;
+        let (mut patterns, deferred) =
+            Patterns::prepare(pattern.clone(), &required, profile, false)?;
         if ask {
             patterns.scopes[0].ranges = legacy;
         }
@@ -233,7 +256,9 @@ impl Plan {
         let plaintext = if patterns.optional
             || (!ask && patterns.scopes.iter().any(|s| !s.ranges.is_empty()))
         {
-            Some(prepare(Patterns::prepare(pattern, &required, true)?.1)?)
+            Some(prepare(
+                Patterns::prepare(pattern, &required, profile, true)?.1,
+            )?)
         } else {
             None
         };
@@ -267,33 +292,12 @@ impl Plan {
         } else {
             Evaluation::StrictWallet
         };
-        let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
-        if policy == Selection::SeparateMasks {
-            self.retain_compatible(&mut rows)?;
-        }
-        Ok(rows)
-    }
-
-    // Reverse the input before the stable projection sort to explore
-    // the opposite order within ties. With no discarded row all these
-    // alternatives are already available to the ordinary witness search.
-    pub fn alternate_masks(&self, facts: Vec<Fact>, shuffle: bool) -> Option<Witnesses> {
-        let mut rows = self.wallet_rows(facts, Selection::Available).ok()?;
-        let count = rows.len();
-        if shuffle {
-            for i in (1..count).rev() {
-                rows.swap(i, draw_index(i + 1));
-            }
-        } else {
-            rows.reverse();
-        }
-        self.retain_compatible(&mut rows).ok()?;
-        (rows.len() < count).then(|| self.witnesses(rows))
+        self.evaluate(facts, &Claims::new(), mode)
     }
 
     // Price alternatives with the same per-position visibility used for
     // mask compatibility. Repeated patterns may use one signed position.
-    fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
+    pub(crate) fn row_disclosure(&self, row: &Row) -> Result<(Vec<Fact>, Disclosure)> {
         let single = std::slice::from_ref(row);
         let facts: Vec<_> = self.origins(single).into_iter().collect();
         let origins = facts.iter().enumerate().map(|(i, f)| (f, 3 * i)).collect();
@@ -310,41 +314,6 @@ impl Plan {
         Ok((facts, local))
     }
 
-    // A signed slot has one visibility in a view. Compare the visibility
-    // needed by each match alone, before combining their join equalities.
-    // Ignoring a conflicting row must not reserve any of its other slots.
-    fn retain_compatible(&self, rows: &mut Vec<Row>) -> Result<()> {
-        self.sort_rows(rows, |row| row);
-        let mut masks = HashMap::new();
-        let mut kept = Vec::new();
-        for row in rows.drain(..) {
-            let (facts, local) = self.row_disclosure(&row)?;
-            let required = facts.iter().enumerate().map(|(i, fact)| {
-                // Both mandatory statements share the root subject, and their
-                // predicates and objects are always public.
-                let key = if crate::rdf::required(fact) {
-                    &fact[..1]
-                } else {
-                    &fact[..]
-                };
-                let mask: [bool; 3] = std::array::from_fn(|j| local.classes[3 * i + j].is_some());
-                (key, mask)
-            });
-            if required
-                .clone()
-                .any(|(key, mask)| masks.get(key).is_some_and(|m| *m != mask))
-            {
-                continue;
-            }
-            for (key, mask) in required {
-                masks.entry(key.to_vec()).or_insert(mask);
-            }
-            kept.push(row);
-        }
-        *rows = kept;
-        Ok(())
-    }
-
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
         let mut graph = Graph::new();
         graph
@@ -352,7 +321,7 @@ impl Plan {
             .map_err(|_| Error::Evaluation)?;
         let signed: HashSet<_> = facts.into_iter().collect();
         let budget = QueryBudget {
-            max_rows: Some(100_000),
+            max_rows: Some(MAX_ROWS),
             ..QueryBudget::unlimited()
         };
         // Keep the plaintext engine's original scope for a strict holder.
@@ -363,8 +332,12 @@ impl Plan {
             .as_ref()
             .filter(|_| mode == Evaluation::StrictWallet)
             .unwrap_or(&self.prepared);
-        let result =
-            query_prepared_with_budget(&graph, query, &budget).map_err(|_| Error::Evaluation)?;
+        let result = query_prepared_with_budget_detailed(&graph, query, &budget).map_err(
+            |error| match error {
+                QueryFailure::Budget(_) | QueryFailure::Capacity(_) => Error::Capacity,
+                QueryFailure::Evaluation(_) => Error::Evaluation,
+            },
+        )?;
         let mut rows = vec![];
         let mut unsupported = false;
         'solution: for terms in result.rows {
@@ -383,6 +356,10 @@ impl Plan {
                 }
                 continue;
             }
+            // Validate at most once per row. A comparison can consult
+            // the bindings, but only a surviving row requires them.
+            let inputs = LazyCell::new(|| self.patterns.inputs(&row));
+            let signed_vars = LazyCell::new(|| self.patterns.signed_variables(&row));
             let mut matches = true;
             for (index, scope) in self.patterns.active(&row) {
                 for (var, bounds) in &scope.ranges {
@@ -404,7 +381,13 @@ impl Plan {
                             }
                             Ok((bounds.lo..=bounds.hi).contains(&x))
                         }
-                        Some(Term::Literal(lit)) => satisfies(lit, *bounds),
+                        Some(Term::Literal(lit)) => satisfies(lit, *bounds, || {
+                            // A public equality on a triple variable still
+                            // needs a signed term in the active UNION arm.
+                            self.patterns.profile == Profile::TypedMatches
+                                && !signed_vars.contains(var)
+                                && inputs.as_ref().is_ok_and(|vars| vars.contains(var))
+                        }),
                         _ if self.v1 => return Err(Error::UnsupportedComparison),
                         _ => Ok(false),
                     };
@@ -420,7 +403,7 @@ impl Plan {
                 }
             }
             if matches {
-                self.patterns.inputs(&row)?;
+                inputs.as_ref().map_err(|&error| error)?;
                 if self
                     .form
                     .projection()
@@ -459,20 +442,22 @@ impl Plan {
         self.by_keys(rows, self.witness_keys(), |r| self.witness_cost(r), tie)
     }
 
-    fn witness_keys(&self) -> Option<&[Variable]> {
+    pub(crate) fn has_fresh_nodes(&self) -> bool {
+        let Form::Construct { template, .. } = &self.form else {
+            return false;
+        };
+        let mut terms = template.iter().flatten();
+        terms.any(|t| matches!(t, TermPattern::BlankNode(_)))
+    }
+
+    pub(crate) fn witness_keys(&self) -> Option<&[Variable]> {
         match &self.form {
             Form::Ask => Some(&[][..]),
             // Equal named bindings produce the same graph triples. Retain
             // multiplicity if each solution can allocate fresh template
             // nodes, or if the verifier needs evidence of a filled slice.
-            Form::Construct {
-                variables,
-                template,
-            } if self.limit.is_none()
-                && !template
-                    .iter()
-                    .flatten()
-                    .any(|t| matches!(t, TermPattern::BlankNode(_))) =>
+            Form::Construct { variables, .. }
+                if self.limit.is_none() && !self.has_fresh_nodes() =>
             {
                 Some(variables.as_slice())
             }
@@ -488,19 +473,12 @@ impl Plan {
     // The holder may omit indistinguishable duplicates from an unsliced
     // SELECT bag. The verifier always uses the original query unchanged.
     pub fn bag_representatives(&self, choices: Witnesses) -> Option<Witnesses> {
-        let Form::Select {
-            variables,
-            distinct: false,
-        } = &self.form
-        else {
-            return None;
-        };
-        if self.limit.is_some() || !self.group.is_empty() {
+        if !self.is_reducible() {
             return None;
         }
         Some(self.by_keys(
             choices.take_first(),
-            Some(variables),
+            Some(self.form.projection()),
             |r| self.witness_cost(r),
             || 0,
         ))
@@ -510,62 +488,102 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
-        self.estimate(row, &Reuse::default())
-    }
-
-    fn estimate(&self, row: &Row, reuse: &Reuse<'_>) -> (i128, usize) {
-        let Ok((mut facts, local)) = self.row_disclosure(row) else {
+        let Ok(terms) = self
+            .row_disclosure(row)
+            .and_then(|(facts, local)| self.cost_terms(row, facts, local))
+        else {
             return (i128::MAX, usize::MAX);
         };
-        let mut bytes = 0;
-        let mut count = 0;
-        for (fact, classes) in facts.iter_mut().zip(local.classes.chunks_exact(3)) {
-            if crate::rdf::required(fact) {
-                continue;
+        terms.iter().fold((0, 0), |(bytes, count), (term, mask)| {
+            (
+                bytes + term.bytes(*mask),
+                count + usize::from(term.is_fact()),
+            )
+        })
+    }
+
+    fn cost_terms<'r>(
+        &self,
+        row: &'r Row,
+        facts: Vec<Fact>,
+        local: Disclosure,
+    ) -> Result<Vec<(Expense<'r>, usize)>> {
+        let mut terms = Vec::with_capacity(facts.len() + local.ranges.len());
+        for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
+            if !crate::rdf::required(&fact) {
+                let mask = slots.iter().enumerate().fold(0, |bits, (i, slot)| {
+                    bits | (usize::from(slot.is_none()) << i)
+                });
+                terms.push((Expense::Statement(fact), mask));
             }
-            let previous = reuse.statements.get(fact);
-            let uses = reuse.frequency.get(fact).map_or(1, Uses::count);
-            if let Some(masked) = previous {
-                bytes -= crate::rdf::statement_delta(masked);
-            } else {
-                count += 1;
-            }
-            for (i, (term, class)) in fact.iter_mut().zip(classes).enumerate() {
-                if class.is_some() && previous.is_none_or(|old| old[i].is_blank_node()) {
-                    *term = Term::BlankNode(crate::placeholder(0));
-                }
-            }
-            let delta = crate::rdf::statement_delta(fact);
-            // A costly shared statement can pay for itself over several
-            // rows. A saving is credited once when we first reveal it.
-            bytes += if previous.is_none() && uses > 1 && delta > 0 {
-                (delta as usize).div_ceil(uses) as i128
-            } else {
-                delta
-            };
         }
         for (_, var, scope) in local.ranges {
-            let bounds = self.patterns.scopes[scope].ranges[&var];
-            // The variable and optional scope are part of the wire key.
-            // Count a separator per entry. The complete frame handles the
-            // first entry and claims shared across rows.
-            let key = crate::RangeKey {
-                node: crate::placeholder(0),
-                variable: var.as_str().to_owned(),
-                scope,
-            };
-            let header = crate::encode_presentation(&key.size_sample())
-                .expect("serializable range entry")
-                .len();
-            let uses = reuse
-                .ranges
-                .get(&(scope, &var, &row[&var]))
-                .map_or(1, Uses::count);
-            if uses != 0 {
-                bytes += (header + 1 + bounds.bit_bytes()).div_ceil(uses) as i128;
-            }
+            let bytes = self.range_bytes(scope, &var);
+            let (var, value) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
+            terms.push((Expense::Range(scope, var, value, bytes), 0));
         }
-        (bytes, count)
+        Ok(terms)
+    }
+
+    // The frame's share of one range proof, with its separator.
+    pub(crate) fn range_bytes(&self, scope: usize, var: &Variable) -> usize {
+        let key = crate::RangeKey {
+            node: crate::placeholder(0),
+            variable: var.as_str().to_owned(),
+            scope,
+        };
+        let header = crate::encode_presentation(&key.size_sample())
+            .expect("serializable range entry")
+            .len();
+        header + 1 + self.patterns.scopes[scope].ranges[var].bit_bytes()
+    }
+
+    pub(crate) fn tuple(&self, row: &Row) -> Vec<Term> {
+        let columns = self.form.projection().iter();
+        columns.map(|v| row[v].clone()).collect()
+    }
+
+    // The triples that one solution adds to the graph of a CONSTRUCT whose
+    // solutions are a set. No other form can vary its rows for one answer.
+    pub(crate) fn output(&self, tuple: &[Term]) -> Option<Vec<String>> {
+        self.witness_keys()?;
+        self.lines(tuple)
+    }
+
+    // The triples of one solution, numbering its fresh nodes from the start.
+    pub(crate) fn lines(&self, tuple: &[Term]) -> Option<Vec<String>> {
+        let Form::Construct {
+            variables,
+            template,
+        } = &self.form
+        else {
+            return None;
+        };
+        let rows = [tuple.to_vec()];
+        let graph = construct(template, variables, &rows, template.len());
+        Some(match graph {
+            Ok(Answer::Construct { nquads }) => nquads.lines().map(str::to_owned).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    // Whether a holder may leave out indistinguishable duplicates.
+    pub(crate) fn is_reducible(&self) -> bool {
+        let bag = matches!(self.form, Form::Select { distinct, .. } if !distinct);
+        bag && self.limit.is_none() && self.group.is_empty()
+    }
+
+    // The part of a result known from some of its rows, for size bounds.
+    pub(crate) fn partial(&self, rows: Vec<Vec<Term>>) -> Answer {
+        match &self.form {
+            Form::Select { variables, .. } => Answer::Select {
+                variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
+                rows,
+            },
+            _ => Answer::Construct {
+                nquads: String::new(),
+            },
+        }
     }
 
     // Retain the original signed-view order. A holder estimate must
@@ -601,7 +619,7 @@ impl Plan {
         cost
     }
 
-    fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
+    pub(crate) fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
         rows.sort_by_cached_key(|item| {
             self.form
                 .projection()
@@ -629,20 +647,14 @@ impl Plan {
                 });
                 groups[index].push(row);
             }
-            // Try the inexpensive combination first across all keys,
-            // before the bounded search starts enumerating alternatives.
-            // Final cost and random ties use the exact candidate frame.
-            for group in groups.iter_mut().filter(|g| g.len() > 1) {
-                group.sort_by_cached_key(|row| (price(row), tie()));
-            }
         } else {
             groups = rows.into_iter().map(|row| vec![row]).collect();
         }
         let count = self.limit.unwrap_or(groups.len()).min(groups.len());
         let mut tied_from = count;
         if self.limit.is_some() {
-            // Keep the entire run straddling the slice. Each of its
-            // occurrences can be used at most once in a filled LIMIT.
+            // Every group agrees on the projection. Keep all candidates
+            // tied at the boundary before pricing the surviving groups.
             self.sort_rows(&mut groups, |group| &group[0]);
             if count > 0 && count < groups.len() {
                 let same = |g: &Vec<Row>| {
@@ -656,10 +668,13 @@ impl Plan {
                     tied_from -= groups[..count].iter().rev().take_while(|g| same(g)).count();
                 }
                 groups.truncate(count + extra);
-                if extra > 0 {
-                    groups[tied_from..].sort_by_cached_key(|g| price(&g[0]));
-                }
             }
+        }
+        for group in groups.iter_mut().filter(|g| g.len() > 1) {
+            group.sort_by_cached_key(|row| (price(row), tie()));
+        }
+        if tied_from < count {
+            groups[tied_from..].sort_by_cached_key(|g| price(&g[0]));
         }
         Witnesses {
             groups,
@@ -697,6 +712,30 @@ impl Plan {
         }
     }
 
+    // The solutions over a masked view that an answer has to match. Solutions
+    // of equal rank follow the inline choices and view positions they use.
+    // Neither the engine's order nor a random placeholder can decide a tie.
+    pub(crate) fn signed_rows(&self, view: &[View], claims: &Claims) -> Result<Vec<Row>> {
+        let mut positions = HashMap::new();
+        let mut facts = Vec::new();
+        for fact in view.iter().flat_map(|g| g.statements.iter().flatten()) {
+            positions.entry(fact).or_insert(facts.len());
+            facts.push(fact.clone());
+        }
+        let order = |row: &Row| {
+            let used: Vec<_> = self
+                .patterns
+                .triples(row)
+                .map(|p| positions.get(&substitute(p, row)).copied())
+                .collect();
+            (self.view_rank(row), self.patterns.choice_order(row), used)
+        };
+        let rows = self.evaluate(facts, claims, Evaluation::SignedView)?;
+        Ok(self
+            .by_keys(rows, self.witness_keys(), order, || 0)
+            .take_first())
+    }
+
     pub fn view_answer(
         &self,
         view: &[View],
@@ -704,23 +743,13 @@ impl Plan {
         max_size: usize,
         expected: &Answer,
     ) -> Result<Answer> {
-        let facts = view
-            .iter()
-            .flat_map(|g| g.statements.iter().flatten().cloned())
-            .collect();
         let as_verification_error = |err| match err {
             Error::ResultNotProvable => Error::WrongAnswer,
             other => other,
         };
         let rows = self
-            .by_keys(
-                self.evaluate(facts, claims, Evaluation::SignedView)
-                    .map_err(as_verification_error)?,
-                self.witness_keys(),
-                |row| self.view_rank(row),
-                || 0,
-            )
-            .take_first();
+            .signed_rows(view, claims)
+            .map_err(as_verification_error)?;
         if let Answer::Select { rows: claimed, .. } = expected {
             if rows.len() != claimed.len() {
                 return Err(Error::WrongAnswer);
@@ -782,6 +811,12 @@ impl Plan {
         }))
     }
 
+    pub(crate) fn can_distinguish(&self, rows: [&Row; 2], view: &[View]) -> bool {
+        let rows = rows.map(Row::clone);
+        self.check_multiplicity(&rows, view, self.form.projection(), 2)
+            .is_ok()
+    }
+
     // A duplicate projected tuple needs a distinction for each pair of
     // solutions. Different pairs can have different distinguishing patterns.
     // Cache the signed positions and the comparisons of repeated facts.
@@ -828,7 +863,8 @@ impl Plan {
                 sources[id] |= 1 << index;
             }
         }
-        let mut cache = HashMap::new();
+        let mut unresolved = Vec::new();
+        let mut repeated = false;
         // A filled LIMIT can collapse to one triple. Invalid template triples
         // can also omit fresh nodes. Bound the total pairwise work across all
         // groups even when the graph cannot bound the number of witnesses.
@@ -863,23 +899,47 @@ impl Plan {
             let mut unique = HashSet::new();
             let all_distinct = witnesses.iter().all(|key| unique.insert(key));
             if !all_distinct && public.len() == self.group.len() {
-                return Err(Error::ResultNotProvable);
-            }
-            // With one signed source per column, distinct position tuples
-            // already distinguish all solutions, even for a large product.
-            if all_distinct
-                && (0..witnesses[0].len()).all(|i| {
-                    witnesses
-                        .iter()
-                        .fold(u8::MAX, |mask, key| mask & sources[key[i]])
-                        != 0
-                })
-            {
+                repeated = true;
                 continue;
+            }
+            // A subset of columns can already distinguish every pair.
+            // Only use columns backed by one common deduplicated source
+            // or entirely visible triples. Other columns remain available
+            // for the bounded pairwise fallback.
+            if all_distinct {
+                let columns: Vec<_> = (0..witnesses[0].len())
+                    .filter(|&i| {
+                        witnesses
+                            .iter()
+                            .fold(u8::MAX, |mask, key| mask & sources[key[i]])
+                            != 0
+                            || witnesses
+                                .iter()
+                                .all(|key| facts[key[i]].iter().all(|t| !t.is_blank_node()))
+                    })
+                    .collect();
+                let mut keys = HashSet::new();
+                if columns.len() == witnesses[0].len()
+                    || (!columns.is_empty()
+                        && witnesses.iter().all(|row| {
+                            keys.insert(columns.iter().map(|&c| row[c]).collect::<Vec<_>>())
+                        }))
+                {
+                    continue;
+                }
             }
             remaining = remaining
                 .checked_sub(pairs(group.len()))
                 .ok_or(Error::Capacity)?;
+            unresolved.push((group, witnesses));
+        }
+        // Reserve the entire view first so hash iteration order cannot
+        // decide between a capacity refusal and a failed distinction.
+        if repeated {
+            return Err(Error::ResultNotProvable);
+        }
+        let mut cache = HashMap::new();
+        for (group, witnesses) in unresolved {
             for (i, a) in witnesses.iter().enumerate() {
                 for (j, b) in witnesses[..i].iter().enumerate() {
                     #[cfg(test)]
@@ -1054,7 +1114,8 @@ fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
 struct Uses {
     last: Option<usize>,
     fixed: usize,
-    tied: usize,
+    tied: Vec<usize>,
+    retired: usize,
 }
 
 impl Uses {
@@ -1066,46 +1127,207 @@ impl Uses {
         if group < choices.tied_from {
             self.fixed += 1;
         } else {
-            self.tied = (self.tied + 1).min(choices.count - choices.tied_from);
+            self.tied.push(group);
         }
     }
 
-    fn count(&self) -> usize {
-        self.fixed + self.tied
+    fn count(&self, seats: usize) -> usize {
+        self.fixed + (self.tied.len() - self.retired).min(seats)
+    }
+
+    fn retire(&mut self, tied: bool) {
+        if tied {
+            self.retired += 1;
+        } else {
+            self.fixed -= 1;
+        }
     }
 }
 
-// Marginal estimates are local to one trial. The full view still
-// determines all transitive visibility links and provider assignments.
-#[derive(Default)]
-struct Reuse<'a> {
-    statements: HashMap<Fact, Fact>,
-    frequency: HashMap<Fact, Uses>,
-    // Zero once the range has been included.
-    ranges: HashMap<(usize, &'a Variable, &'a Term), Uses>,
+// Compute each row's disclosure once. Identical statement masks and range
+// entries reuse their byte delta throughout the selection and revision passes.
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Expense<'r> {
+    Statement(Fact),
+    Range(usize, &'r Variable, &'r Term, usize),
 }
 
-impl<'a> Reuse<'a> {
-    fn record(&mut self, plan: &Plan, row: &'a Row) -> Result<()> {
-        let (facts, local) = plan.row_disclosure(row)?;
-        for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
-            let masked = self
-                .statements
-                .entry(fact.clone())
-                .or_insert_with(|| std::array::from_fn(|_| Term::BlankNode(crate::placeholder(0))));
-            for (i, slot) in slots.iter().enumerate() {
-                if slot.is_none() {
-                    masked[i] = fact[i].clone();
+impl Expense<'_> {
+    fn is_fact(&self) -> bool {
+        matches!(self, Self::Statement(_))
+    }
+    fn bytes(&self, mask: usize) -> i128 {
+        match self {
+            Self::Range(_, _, _, bytes) => *bytes as i128,
+            Self::Statement(fact) => crate::rdf::statement_delta(&std::array::from_fn(|i| {
+                if mask & (1 << i) == 0 {
+                    Term::BlankNode(crate::placeholder(0))
+                } else {
+                    fact[i].clone()
+                }
+            })),
+        }
+    }
+}
+
+struct Charge<'r> {
+    item: Expense<'r>,
+    uses: Uses,
+    selected: usize,
+    visible: [usize; 3],
+    deltas: [std::cell::OnceCell<i128>; 8],
+}
+
+impl<'r> Charge<'r> {
+    fn new(item: Expense<'r>) -> Self {
+        Self {
+            item,
+            uses: Uses::default(),
+            selected: 0,
+            visible: [0; 3],
+            deltas: Default::default(),
+        }
+    }
+    fn mask(&self) -> usize {
+        self.visible
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, &count)| bits | (usize::from(count > 0) << i))
+    }
+    fn bytes(&self, mask: usize) -> i128 {
+        *self.deltas[mask].get_or_init(|| self.item.bytes(mask))
+    }
+    fn update(&mut self, mask: usize, add: bool) -> bool {
+        let paid = self.selected != 0;
+        let old = self.mask();
+        let adjust = |n: &mut usize| if add { *n += 1 } else { *n -= 1 };
+        adjust(&mut self.selected);
+        for (i, n) in self.visible.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                adjust(n);
+            }
+        }
+        paid != (self.selected != 0) || old != self.mask()
+    }
+}
+
+#[derive(Default, Hash, Eq, PartialEq)]
+struct RowCost {
+    fixed: (i128, usize),
+    shared: Vec<(usize, usize)>,
+}
+
+impl RowCost {
+    fn price(&self, charges: &[Charge<'_>], seats: usize) -> (i128, usize) {
+        #[cfg(test)]
+        PRICES.set(PRICES.get() + 1);
+        let (mut bytes, mut count) = self.fixed;
+        for &(id, mask) in &self.shared {
+            let c = &charges[id];
+            if c.selected != 0 {
+                let old = c.mask();
+                bytes += c.bytes(old | mask) - c.bytes(old);
+            } else {
+                let delta = c.bytes(mask);
+                let uses = c.uses.count(seats);
+                bytes += if delta > 0 && uses > 1 {
+                    (delta as usize).div_ceil(uses) as i128
+                } else {
+                    delta
+                };
+                count += usize::from(c.item.is_fact());
+            }
+        }
+        (bytes, count)
+    }
+    fn select(
+        &self,
+        charges: &mut [Charge<'_>],
+        add: bool,
+        mut changed: Option<&mut BTreeSet<usize>>,
+    ) {
+        for &(id, mask) in &self.shared {
+            if charges[id].update(mask, add) {
+                if let Some(groups) = &mut changed {
+                    groups.extend(&charges[id].uses.tied);
                 }
             }
         }
-        for (_, var, scope) in local.ranges {
-            let (var, term) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
-            if let Some(uses) = self.ranges.get_mut(&(scope, var, term)) {
-                *uses = Uses::default();
+    }
+}
+
+#[cfg(test)]
+thread_local! {static PRICES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
+fn retire(group: &[RowCost], charges: &mut [Charge<'_>], tied: bool) {
+    let mut seen = HashSet::new();
+    for &(id, _) in group.iter().flat_map(|row| &row.shared) {
+        if seen.insert(id) {
+            charges[id].uses.retire(tied);
+        }
+    }
+}
+
+// Group identical cost functions, retaining each occurrence in input order.
+// Losing a seat can only increase an unpaid positive cost. Recalculate a
+// stale lower bound at the front. A newly paid cost can lower a price,
+// so refresh the affected queues immediately.
+fn choose_tied(
+    costs: &[Vec<RowCost>],
+    charges: &mut [Charge<'_>],
+    first: usize,
+    mut seats: usize,
+    picks: &mut Vec<(usize, usize)>,
+) {
+    let mut classes = HashMap::new();
+    let mut queues = Vec::<std::collections::VecDeque<usize>>::new();
+    let mut owner = vec![0; costs.len()];
+    for (i, group) in costs.iter().enumerate().skip(first) {
+        let class = *classes.entry(group).or_insert_with(|| {
+            queues.push(Default::default());
+            queues.len() - 1
+        });
+        owner[i] = class;
+        queues[class].push_back(i);
+    }
+    let price = |i: usize, charges: &[Charge<'_>], seats| {
+        costs[i]
+            .iter()
+            .enumerate()
+            .map(|(j, r)| (r.price(charges, seats), i, j))
+            .min()
+            .expect("nonempty witness group")
+    };
+    let mut prices: Vec<_> = queues.iter().map(|q| price(q[0], charges, seats)).collect();
+    let mut queue: BTreeSet<_> = prices.iter().copied().collect();
+    let mut changed = BTreeSet::new();
+    while seats > 0 {
+        let entry @ (_, i, j) = queue.pop_first().expect("remaining seat");
+        let class = owner[i];
+        let current = price(i, charges, seats);
+        if entry != current {
+            prices[class] = current;
+            queue.insert(current);
+            continue;
+        }
+        picks.push((i, j));
+        queues[class].pop_front();
+        changed.clear();
+        costs[i][j].select(charges, true, Some(&mut changed));
+        retire(&costs[i], charges, true);
+        seats -= 1;
+        if seats == 0 {
+            break;
+        }
+        let mut refresh = BTreeSet::from([class]);
+        refresh.extend(changed.iter().map(|&i| owner[i]));
+        for c in refresh {
+            queue.remove(&prices[c]);
+            if let Some(&next) = queues[c].front() {
+                prices[c] = price(next, charges, seats);
+                queue.insert(prices[c]);
             }
         }
-        Ok(())
     }
 }
 
@@ -1154,62 +1376,93 @@ impl Witnesses {
     // Price a combination across the answer. A short ground fact
     // saves hidden responses only the first time it is disclosed.
     // A range can be cheaper across many groups than in any one row.
-    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Row>> {
+    pub fn marginal(&self, plan: &Plan) -> Option<Vec<Picks>> {
         if self.count < 2 {
             return None;
         }
-        let mut reuse = Reuse::default();
-        let share_ranges = policy != Selection::SeparateMasks
-            && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty());
+        let mut charges = Vec::new();
+        let mut index = HashMap::new();
+        let mut costs = Vec::with_capacity(self.groups.len());
         for (i, group) in self.groups.iter().enumerate() {
+            let mut alternatives = Vec::with_capacity(group.len());
             for row in group {
-                for pattern in plan.patterns.triples(row) {
-                    let fact = substitute(pattern, row);
-                    reuse.frequency.entry(fact).or_default().observe(i, self);
+                let mut cost = RowCost::default();
+                let (facts, local) = plan.row_disclosure(row).ok()?;
+                for (item, mask) in plan.cost_terms(row, facts, local).ok()? {
+                    let id = *index.entry(item).or_insert_with_key(|item| {
+                        charges.push(Charge::new(item.clone()));
+                        charges.len() - 1
+                    });
+                    charges[id].uses.observe(i, self);
+                    cost.shared.push((id, mask));
                 }
-                if share_ranges {
-                    let (_, disclosure) = plan.row_disclosure(row).ok()?;
-                    for (_, var, scope) in disclosure.ranges {
-                        let (var, value) = row.get_key_value(&var)?;
-                        reuse
-                            .ranges
-                            .entry((scope, var, value))
-                            .or_default()
-                            .observe(i, self);
-                    }
+                alternatives.push(cost);
+            }
+            costs.push(alternatives);
+        }
+        // Private costs never interact with another group. Folding them
+        // into the base price lets interchangeable LIMIT rows share work.
+        for price in costs.iter_mut().flatten() {
+            price.shared.retain(|&(id, mask)| {
+                let c = &charges[id];
+                if c.uses.count(usize::MAX) > 1 {
+                    return true;
+                }
+                price.fixed.0 += c.bytes(mask);
+                price.fixed.1 += usize::from(c.item.is_fact());
+                false
+            });
+            price.shared.sort_unstable();
+        }
+        let mut picks = Vec::with_capacity(self.count);
+        let seats = self.count - self.tied_from;
+        for (i, group) in costs[..self.tied_from].iter().enumerate() {
+            let (j, row) = group
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.price(&charges, seats))?;
+            row.select(&mut charges, true, None);
+            retire(group, &mut charges, false);
+            picks.push((i, j));
+        }
+        if seats > 0 {
+            choose_tied(&costs, &mut charges, self.tied_from, seats, &mut picks);
+        }
+        // Local estimates miss visibility propagated along joins. Keep
+        // the forward choice for exact sizing even if repricing changes it.
+        let forward = picks.clone();
+        // Later selections can pay a cost passed over by an earlier
+        // choice. Remove that choice and its unique visibility first.
+        // With no seats left every unpaid cost counts in full.
+        for (i, j) in picks.iter_mut().rev() {
+            let group = &costs[*i];
+            if group.len() == 1 {
+                continue;
+            }
+            group[*j].select(&mut charges, false, None);
+            *j = (0..group.len()).min_by_key(|&k| (group[k].price(&charges, 0), k != *j))?;
+            group[*j].select(&mut charges, true, None);
+        }
+        let mut proposals = Vec::new();
+        for mut choice in [forward, picks] {
+            // Align tied LIMIT seats with the enumeration order. Keep
+            // indices so a priced choice can be removed before sampling.
+            choice[self.tied_from..].sort_unstable();
+            if choice
+                .iter()
+                .enumerate()
+                .any(|(at, &(i, j))| i != at || j != 0)
+            {
+                let pick = choice.into_iter().unzip();
+                if !proposals.contains(&pick) {
+                    proposals.push(pick);
                 }
             }
         }
-        let mut rows = Vec::with_capacity(self.groups.len());
-        for (index, group) in self.groups.iter().enumerate() {
-            let row = group.iter().min_by_key(|r| plan.estimate(r, &reuse))?;
-            if index < self.tied_from {
-                reuse.record(plan, row).ok()?;
-            }
-            rows.push(row);
-        }
-        if self.tied_from < self.count {
-            // Price the provisional slice in order. Later occurrences
-            // cannot earn the first one's saving on a common statement.
-            rows[self.tied_from..].sort_by_cached_key(|row| plan.estimate(row, &reuse));
-            let mut priced = Vec::with_capacity(rows.len() - self.tied_from);
-            for (i, row) in rows.drain(self.tied_from..).enumerate() {
-                priced.push((plan.estimate(row, &reuse), row));
-                if i < self.count - self.tied_from {
-                    reuse.record(plan, row).ok()?;
-                }
-            }
-            priced.sort_by_key(|(cost, _)| *cost);
-            rows.extend(priced.into_iter().map(|(_, row)| row));
-        }
-        rows.truncate(self.count);
-        rows.iter()
-            .zip(&self.groups)
-            .any(|(row, group)| *row != &group[0])
-            .then(|| rows.into_iter().cloned().collect())
+        (!proposals.is_empty()).then_some(proposals)
     }
 
-    fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
+    pub fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
         seats
             .into_iter()
             .zip(indices)
@@ -1240,6 +1493,7 @@ impl Witnesses {
         &self,
         plan: &Plan,
         tried: usize,
+        priced: &[Picks],
         mut choose: impl FnMut(usize) -> usize,
     ) -> Option<(Vec<Row>, u64)> {
         let mut ties = self.combinations();
@@ -1273,19 +1527,30 @@ impl Witnesses {
                 last = Some(pick);
             }
         }
-        let size = ties.size();
-        let remaining = size.checked_sub(visited).filter(|&n| n > 0)?;
-        // Both iterators use the same lexicographic order. An exhausted
-        // prefix in the full search is also a prefix among the ties.
-        if remaining <= visited {
-            let at = visited as usize + choose(remaining as usize);
-            return Some((self.rows(ties.picks().nth(at)?), remaining));
+        // The tied part of the prefix is also a prefix among the ties.
+        // Extra prices are unique, but can fall inside that prefix or
+        // outside the tied domain. Only remove the remaining ones.
+        let after_prefix = |pick: &Picks| last.as_ref().is_none_or(|prefix| pick > prefix);
+        let extras = priced
+            .iter()
+            .filter(|p| after_prefix(p) && ties.contains(p))
+            .count();
+        let omitted = visited + extras as u64;
+        let remaining = ties.size().checked_sub(omitted).filter(|&n| n > 0)?;
+        if remaining <= omitted {
+            let at = choose(remaining as usize);
+            let pick = ties
+                .picks()
+                .skip(visited as usize)
+                .filter(|p| !priced.contains(p))
+                .nth(at)?;
+            return Some((self.rows(pick), remaining));
         }
         // More than half of all draws qualify. Bound rejection sampling
         // even for a broken source of randomness.
         for _ in 0..128 {
             let pick = ties.sample(&mut choose);
-            if last.as_ref().is_none_or(|prefix| &pick > prefix) {
+            if after_prefix(&pick) && !priced.contains(&pick) {
                 return Some((self.rows(pick), remaining));
             }
         }
@@ -1294,7 +1559,7 @@ impl Witnesses {
 }
 
 // First choose the output occurrences, then a witness for each of them.
-type Picks = (Vec<usize>, Vec<usize>);
+pub(crate) type Picks = (Vec<usize>, Vec<usize>);
 
 struct Combinations {
     widths: Vec<usize>,
@@ -1436,6 +1701,94 @@ fn shared_charges_count_distinct_groups_and_only_available_limit_seats() {
     // latter can contribute. The other fixed group never uses the fact.
     for (group, total) in [(0, 1), (0, 1), (2, 2), (2, 2), (3, 3), (4, 3), (5, 3)] {
         uses.observe(group, &choices);
-        assert_eq!(uses.count(), total);
+        assert_eq!(uses.count(2), total);
     }
+    uses.retire(false);
+    assert_eq!(uses.count(2), 2);
+    uses.retire(true);
+    assert_eq!(uses.count(1), 1);
+    assert_eq!(uses.count(4), 3);
+    assert_eq!(uses.count(0), 0);
+}
+
+#[test]
+fn limit_reprices_a_shared_losing_cost_once_per_seat() {
+    let var = Variable::new("value").unwrap();
+    let value = Term::Literal(oxrdf::Literal::from(8));
+    let mut charge = Charge::new(Expense::Range(0, &var, &value, 512));
+    charge.uses.tied = (0..1024).collect();
+    let mut costs: Vec<_> = (0..1024)
+        .map(|_| {
+            vec![RowCost {
+                fixed: (-178, 1),
+                shared: vec![(0, 0)],
+            }]
+        })
+        .collect();
+    for n in [
+        -147, -145, -142, -140, -137, -134, -130, -125, -120, -113, -103, -91, -74, -49, -6, 62,
+    ] {
+        costs.push(vec![RowCost {
+            fixed: (n, 1),
+            shared: Vec::new(),
+        }]);
+    }
+    PRICES.set(0);
+    let mut picks = Vec::new();
+    choose_tied(&costs, &mut [charge], 0, 16, &mut picks);
+    assert_eq!(picks, (1024..1040).map(|i| (i, 0)).collect::<Vec<_>>());
+    assert!(PRICES.get() <= 64, "{} prices", PRICES.get());
+
+    // Equal cost functions still denote separate SPARQL occurrences.
+    let mut repeated = Vec::new();
+    let mut charge = Charge::new(Expense::Range(0, &var, &value, 512));
+    charge.uses.tied = (0..1024).collect();
+    choose_tied(&costs[..1024], &mut [charge], 0, 16, &mut repeated);
+    assert_eq!(repeated, (0..16).map(|i| (i, 0)).collect::<Vec<_>>());
+}
+
+#[test]
+fn typed_filter_inputs_are_checked_once_per_surviving_row() {
+    use crate::tests::{INPUT_CHECKS, SIGNED_SCANS};
+    let end = r#""2024-02-29T24:00:00Z"^^xsd:dateTime"#;
+    let next = r#""2024-03-01T00:00:00Z"^^xsd:dateTime"#;
+    let query = format!(
+        "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?s {{ ?s <urn:p> <urn:o>
+          VALUES (?a ?b ?c) {{ ({end} {end} {end}) ({end} {end} {end}) }}
+          FILTER(?a = {next} && ?b = {next} && ?c = {next})
+        }}"
+    );
+    let facts =
+        vec![["urn:s", "urn:p", "urn:o"].map(|s| Term::from(oxrdf::NamedNode::new(s).unwrap()))];
+    let plan = Plan::parse(&query, Profile::TypedMatches).unwrap();
+    for mode in [
+        Evaluation::StrictWallet,
+        Evaluation::AvailableWallet,
+        Evaluation::SignedView,
+    ] {
+        INPUT_CHECKS.set(0);
+        SIGNED_SCANS.set(0);
+        assert_eq!(
+            plan.evaluate(facts.clone(), &Claims::new(), mode)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(INPUT_CHECKS.get(), 2);
+        assert_eq!(SIGNED_SCANS.get(), 2);
+    }
+
+    // Canonical operands need no query-only check. A discarded row
+    // must not trigger final public binding validation.
+    let dropped = query.replace(end, next).replace("?a =", "?a >");
+    let plan = Plan::parse(&dropped, Profile::TypedMatches).unwrap();
+    INPUT_CHECKS.set(0);
+    SIGNED_SCANS.set(0);
+    assert!(plan
+        .evaluate(facts, &Claims::new(), Evaluation::SignedView)
+        .unwrap()
+        .is_empty());
+    assert_eq!(INPUT_CHECKS.get(), 0);
+    assert_eq!(SIGNED_SCANS.get(), 0);
 }
