@@ -255,18 +255,20 @@ esac
             "unbound_columns_are_identical_on_ties",
             "sample_subquery_starts_with_its_own_scope",
             "bound_copies_share_public_sort_and_count_demand",
-            "unknown_examples_retry_both_rows",
+            "lookup_keys_order_the_issued_rows",
             "bound_fallbacks_keep_the_direct_matrix",
             "distinct_subject_cuts",
             "count_discards_ranks_but_keeps_distinct_membership",
             "object_copies_use_one_public_tie_or_one_signed_key",
             "error_and_zero_are_distinct_sort_keys",
-            "ordered_page_admission_examples",
-            "ordered_page_lookup_pairs_use_one_document",
+            "pages::ordered_page_admission_follows_the_key_operands",
+            "pages::ordered_page_lookup_pairs_use_one_document",
+            "pages::every_operator_can_supply_a_page_key",
+            "request_policy_does_not_change_ordered_admission",
             "ordered_filters_keep_boolean_requirements_in_scope",
-            "ordered_values_try_the_last_pair_with_a_required_lookup",
-            "ordered_examples_follow_only_live_binding_consumers",
-            "independent_type_lookups_share_the_order_search",
+            "ordered_values_keep_rows_with_a_required_lookup",
+            "ordered_pages_follow_only_live_bindings",
+            "independent_type_lookups_keep_ordered_pages",
             "ordered_pages_enforce_signed_times_and_issuer_selection",
         ]
         expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
@@ -274,10 +276,6 @@ esac
                         "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
         expected.extend([
             "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
-            "test plan::eval::operands::order_checks_only_referenced_parameters ... ok",
-            "test plan::eval::operands::repeated_aliases_share_example_work ... ok",
-            "test plan::eval::operands::ordered_lookups_charge_distinct_trials ... ok",
-            "test plan::eval::operands::conflicting_filter_requirements_remove_priority ... ok",
             "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
         ])
         with tempfile.TemporaryDirectory() as tmp:
@@ -300,14 +298,26 @@ exit "$STATUS"
                     result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
 
-    def test_exact_and_documentation_results_control_required_check(self):
+    def test_native_zkrdf_and_published_exchange_run_together_in_parallel(self):
+        jobs = workflow_jobs(CI_FAST)
+        job = jobs["test-zkrdf"]
+        self.assertNotIn("    needs:", job)
+        self.assertNotIn("continue-on-error:", job)
+        self.assertNotRegex(job, r"(?m)^ +if:")
+        self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", job)
+        self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", job)
+        self.assertIn('--ignored --exact "$test_name"', job)
+        self.assertIn("grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'", job)
+        self.assertNotIn("sparq-zkrdf", jobs["test"])
+
+    def test_exact_zkrdf_and_documentation_results_control_required_check(self):
         aggregate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", aggregate)
         self.assertEqual(re.findall(r"^    if: .+$", aggregate, re.M), ["    if: always()"])
         self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
         needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
         script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
-        for required in ("test-exact", "test-exact-compact", "evaluator-docs"):
+        for required in ("test-exact", "test-exact-compact", "test-zkrdf", "evaluator-docs"):
             self.assertIn(required, needs)
             for status in ("success", "failure", "cancelled", "skipped"):
                 with self.subTest(job=required, status=status):
@@ -570,6 +580,44 @@ class ExactEvaluatorSelection(unittest.TestCase):
         for path in ("Cargo.lock", "Cargo.toml"):
             self.assertFalse(path.startswith(selector.PR_PREFIXES) or path in selector.PR_FILES,
                              path)
+
+    def test_pull_request_prefixes_cover_the_evaluator_path_closure(self):
+        # Check the PR gate independently of the broader push classifier.
+        # A parent prefix can cover nested crates such as the guest workspaces.
+        required = {f"{crate.relative_to(ROOT).as_posix()}/"
+                    for crate in evaluator_path_closure()}
+        self.assertIn("crates/sparq-zkrdf/", required)
+        missing = sorted(path for path in required if not path.startswith(selector.PR_PREFIXES))
+        self.assertEqual(missing, [], "evaluator dependencies missing from PR_PREFIXES")
+
+    def test_detached_proof_tests_cover_native_zkrdf_changes(self):
+        # Only the detached workspace exercises the full answer envelope budget.
+        answers = ROOT / "proof-methods/answers"
+        native = (answers / _manifest(answers)["dependencies"]["sparq-zkrdf"]["path"]).resolve()
+        workflow = ROOT / ".github/workflows/proof-methods.yml"
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                paths = trigger_paths(workflow, event)
+                # A later exclusion can cancel either required inclusion.
+                self.assertEqual([path for path in paths if path.startswith("!")], [])
+                self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
+                self.assertIn("proof-methods/**", paths)
+
+    def test_trigger_paths_never_returns_a_partial_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workflow = Path(tmp) / "workflow.yml"
+            prefix = ("on:\n  push:\n    paths:\n      - 'proof-methods/**'\n"
+                      "\n      # Keep reading after comments and blank lines.\n")
+            workflow.write_text(prefix + '      - "!proof-methods/subdir/**"  # excluded\n'
+                                "    branches:\n      - 'main'\n")
+            self.assertEqual(trigger_paths(workflow, "push"),
+                             ["proof-methods/**", "!proof-methods/subdir/**"])
+            workflow.write_text(prefix + "      - crates/sparq-zkrdf/**\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push path entry"):
+                trigger_paths(workflow, "push")
+            workflow.write_text("on:\n  push:\n    paths: ['proof-methods/**']\n")
+            with self.assertRaisesRegex(ValueError, "unsupported push paths list"):
+                trigger_paths(workflow, "push")
 
     def test_every_execution_input_is_relevant(self):
         for path in EXACT_INPUTS:

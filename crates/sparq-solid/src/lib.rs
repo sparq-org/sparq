@@ -82,7 +82,7 @@ pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, Wa
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 pub use fixture::{acp_fixture, wac_fixture};
-pub use budget::{default_auth_budget, AuthBudget};
+pub use budget::{default_auth_budget, AuthBudget, AuthLedger};
 pub use materialize::{
     auth_allowance_refusal, default_auth_limits, is_auth_allowance_refusal, materialize_acp,
     materialize_acp_with, materialize_acp_with_credentials, materialize_wac, AuthAllowance,
@@ -279,6 +279,7 @@ pub struct PodStore {
     // can never be more stale than the auth view it guards, and a read-only workload never
     // pays for it.
     group_docs: OnceLock<FxHashSet<String>>,
+    input_group_docs: OnceLock<FxHashSet<String>>,
     // sq-3jtd.6: the cache key ([`SessionKey`]) spans all three session
     // dimensions — agent, client, AND issuer — so two sessions differing only by issuer
     // (e.g. the same WebID vouched for by a trusted vs an untrusted IdP) never collide on
@@ -524,6 +525,7 @@ impl PodStore {
             epoch: 0,
             acl_index: OnceLock::new(), // sq-j8qtt: built lazily on first decide
             group_docs: OnceLock::new(), // #55: built lazily on first update
+            input_group_docs: OnceLock::new(),
             cache: session_cache::SessionCache::new(), // sq-cnuqd: bounded + sharded
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
@@ -629,6 +631,25 @@ impl PodStore {
         self.materialize_wac_scoped(ReindexScope::Full)
     }
 
+    /// Materialize WAC on the request ledger already used for ingestion.
+    /// Input enumeration and closure work consume its remaining allowances.
+    pub fn materialize_wac_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(ReindexScope::Full, ledger)
+    }
+
+    /// Materialize ACP using its stored context and the request's remaining ledger.
+    pub fn materialize_acp_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.usable_acp_context()?;
+        let (provenance, credentials) = self.acp_context.clone();
+        self.materialize_acp_ledger(&provenance, &credentials, ReindexScope::Full, false, ledger)
+    }
+
     /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
     /// an access-control write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update
     /// that rebuilds the view (one changing an access-control or group document, or the
@@ -649,20 +670,24 @@ impl PodStore {
     /// other pod's cached view (issue #1571). The public method keeps the full-clear default.
     /// sq-b7k7u.
     fn materialize_wac_scoped(&mut self, scope: ReindexScope) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(scope, &mut AuthLedger::new(self.auth_budget))
+    }
+
+    /// The one WAC install path: the store's own rebuilds and request-ledger builds
+    /// ([`PodStore::materialize_wac_in`]) differ only in the ledger they spend.
+    fn materialize_wac_ledger(
+        &mut self,
+        scope: ReindexScope,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
         // The provenance pruning below enumerates this store's resources, which BUILDS their
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
         let mut clock = materialize::Clock::start();
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
         let enumerate_millis = clock.lap();
-        let mut stats = materialize::materialize_wac_with_deadline(
-            &mut self.graph,
-            self.auth_limits,
-            self.auth_budget,
-            deadline,
-        )?;
+        let mut stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
         stats.add_assembly(enumerate_millis);
         clock.lap(); // the materialization timed its own phases
         // Stored creator and owner facts of resources gone with their access control resource
@@ -1133,18 +1158,34 @@ impl PodStore {
         scope: ReindexScope,
         supplied: bool,
     ) -> Result<MaterializeStats, String> {
-        // Metered, and before anything is installed — see [`PodStore::materialize_wac_scoped`].
+        self.materialize_acp_ledger(
+            provenance,
+            credentials,
+            scope,
+            supplied,
+            &mut AuthLedger::new(self.auth_budget),
+        )
+    }
+
+    /// The one ACP install path, shared with [`PodStore::materialize_acp_in`].
+    fn materialize_acp_ledger(
+        &mut self,
+        provenance: &AccessProvenance,
+        credentials: &VerifiedCredentials,
+        scope: ReindexScope,
+        supplied: bool,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        // Metered, and before anything is installed — see [`PodStore::materialize_wac_ledger`].
         let mut clock = materialize::Clock::start();
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
         let enumerate_millis = clock.lap();
-        let mut stats = materialize::materialize_acp_with_deadline(
+        let mut stats = materialize::materialize_acp_in(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
-            self.auth_budget,
-            deadline,
+            ledger,
         )?;
         stats.add_assembly(enumerate_millis);
         clock.lap(); // the materialization timed its own phases
@@ -1231,14 +1272,27 @@ impl PodStore {
         // `.acl` write that starts (or stops) referencing a group document is reflected on
         // the next update's re-materialization decision.
         self.group_docs.take();
+        self.input_group_docs.take();
+    }
+
+    /// Group documents read by the installed WAC model, from accepted controls only.
+    /// ACP and stores without an installed WAC view return an empty set.
+    pub fn input_group_docs(&self) -> &FxHashSet<String> {
+        self.input_group_docs.get_or_init(|| {
+            if self.installed_acp == Some(false) {
+                loader::accepted_group_docs(&self.graph)
+            } else {
+                FxHashSet::default()
+            }
+        })
     }
 
     /// The graphs the current access-control documents reference via `acl:agentGroup`,
     /// built lazily on the first update of a generation and reused across it
     /// (issue #55). `reindex` empties the cell, so this can never outlive an
-    /// ACL change. See [`loader::referenced_group_docs`] for why it is an
-    /// over-approximation and why that is the safe direction.
-    fn group_docs(&self) -> &FxHashSet<String> {
+    /// ACL change. The set includes references from incomplete grants too, so a
+    /// document can be included even when that reference contributes no grant.
+    pub fn group_docs(&self) -> &FxHashSet<String> {
         self.group_docs.get_or_init(|| loader::referenced_group_docs(&self.graph))
     }
 
@@ -2692,8 +2746,8 @@ impl PodStore {
     /// [`PodStore::materialize_odrl_permission_conditional`]: persist each ODRL
     /// **prohibition** covering the request's action and target as an unconditional ACP
     /// **deny** (`auth:effect auth:Deny` on `auth:Public`) that does not depend on who
-    /// triggered materialization. Until #6743 re-checks the party per request, a
-    /// party-scoped prohibition denies every session on the target. The deny
+    /// triggered materialization. Use [`PodStore::attach_odrl_policy`] instead
+    /// to check the party and constraints on each request. The stored deny
     /// **overrides** any allow for the same target and mode (deny-overrides). See
     /// [`odrl_bridge::materialize_prohibition_conditional`] for the full rationale.
     #[cfg(feature = "odrl-bridge")]
@@ -2870,12 +2924,10 @@ impl PodStore {
     /// (issue #6743), with the session's agent as party and its clock as request time.
     /// Every authorizing entry point (the reads, views and queries,
     /// [`PodStore::wac_allow`], [`PodStore::decide`], [`PodStore::decide_batch`],
-    /// [`PodStore::decide_create`] and every update) then grants `Read` where an attached
-    /// permission permits `odrl:read` through `decide`, on a graph that exists and that
-    /// the last static materialization covered, where the static decision is
-    /// authoritative and does not explicitly deny it, and refuses a mode some attached
-    /// prohibition applies to. See [`odrl_enforce`] for the action-to-mode mapping and the graphs it
-    /// never touches.
+    /// [`PodStore::decide_create`] and every update) checks applicable prohibitions.
+    /// Permissions can grant `Read`, `Write` and `Append` on eligible existing graphs
+    /// through `sparq_policy::decide`. See [`odrl_enforce`] for the action-to-mode mapping
+    /// and eligibility rules.
     ///
     /// The policy is trusted input from the embedding application, like the
     /// [`AccessProvenance`] and [`VerifiedCredentials`] channels: nothing a session writes
@@ -2890,11 +2942,20 @@ impl PodStore {
         self.odrl.attach(policy)
     }
 
-    /// Record `asset odrl:partOf collection` as evidence on every request the attached
-    /// policies evaluate, so a rule targeting the collection covers the asset.
+    /// Record trusted `asset odrl:partOf collection` evidence for attached policies.
+    /// A rule targeting the collection then covers the asset until the application
+    /// calls [`PodStore::remove_odrl_asset_membership`] or [`PodStore::detach_odrl_policies`].
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
         self.odrl.add_asset_membership(asset.into(), collection.into());
+    }
+
+    /// Withdraw the `asset odrl:partOf collection` evidence recorded by
+    /// [`PodStore::add_odrl_asset_membership`]. The next request uses the remaining
+    /// memberships and the same attached policies. An absent edge is a no-op.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_asset_membership(&mut self, asset: &str, collection: &str) {
+        self.odrl.remove_asset_membership(asset, collection);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.

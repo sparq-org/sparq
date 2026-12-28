@@ -135,3 +135,16 @@ fn empty_wkt_lexical_form_has_no_dimensions() {
     let mixed = parse_wkt_literal("GEOMETRYCOLLECTION(POINT(1 2),POLYGON EMPTY)").unwrap();
     assert_eq!(mixed.metadata().dimension, Some(0));
 }
+
+#[test]
+fn empty_members_of_multi_geometries_round_trip() {
+    for wkt in [
+        "MULTILINESTRING((0 0,1 1),EMPTY)",
+        "MULTIPOLYGON(EMPTY,((0 0,1 0,1 1,0 0)))",
+        "MULTIPOLYGON(((0 0,1 0,1 1,0 0)),EMPTY)",
+    ] {
+        let parsed = parse_wkt_literal(wkt).unwrap();
+        assert_eq!(parsed.to_wkt_literal(), wkt);
+        assert_eq!(parse_wkt_literal(&parsed.to_wkt_literal()).unwrap(), parsed);
+    }
+}
