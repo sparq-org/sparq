@@ -320,7 +320,7 @@ def unmet(src):
         found |= {(q, "quantum") for q in re.findall(ref, m.group(1))}
         if " and for every" in m.group(3):
             found |= {(q, "all") for q in re.findall(ref, m.group(1))}
-    if not found:
+    if not found and not re.search(rf"[Tt]he method meets {listed}", text):
         raise ReadError(f"{src.path.name}: no sentence states the unmet requirements")
     return found
 

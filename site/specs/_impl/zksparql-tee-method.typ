@@ -284,7 +284,7 @@ Table 4 of the method lists the two registered suites. The table below also cove
     `verify_attested`.],
 )
 
-Table 10. TEE entry points and local operations.
+TEE entry points and local operations.
 
 *Answers adapter.* On both platforms `TeeAttestation` uses the SHA-256 digest of
 its canonical request RDF as the guest nonce. Its JSON proof wraps the journal

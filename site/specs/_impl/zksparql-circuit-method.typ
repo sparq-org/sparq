@@ -236,8 +236,8 @@ for a holder acting as issuer. The service decides on that issuer at step 14.
 
 Holder binding under K4 is refused
 (#link("../zksparql-circuit-method/#req-circ-46")[CIRC-46]). Admitting it in a later release
-needs an amendment of #link("../zksparql-answers/#req-vcq-chk-3")[VCQ-CHK-3] in the main
-specification that admits, for each distinct holder key in scope, method-declared evidence
+needs an amendment of #link("../zksparql-answers/#req-vcq-chk-3")[VCQ-CHK-3] in
+Answers that admits, for each distinct holder key in scope, method-declared evidence
 of knowledge of one preimage of that key in a proof bound to the whole request, with the
 secret input and the witness of Create Answer Presentation, the confidentiality of that
 evidence under #link("../zksparql-answers/#req-vcq-mod-1")[VCQ-MOD-1], including the

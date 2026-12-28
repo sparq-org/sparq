@@ -788,7 +788,7 @@ Projection and verify the signature.
   [`ed25519-columns-link-v3`],[Strict Ed25519 (#enc("ENC-13")) with #enc("ENC-12") keys],[32/64],
   [`mldsa44-columns-link-v3`],[Pure ML-DSA-44, `ML-DSA.Verify` with an empty context string #cite("FIPS204")],[1312/2420])
 
-The linkable method supports these two suites with listed keys in revealed mode and no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")).
+The linkable method (`urn:sparq:vcq:method:exact-g16-linkable:compact:v2`, #rref("COL-44")) supports these two suites with listed keys in revealed mode and no other row of #msec("sec-profile-registry") (#mreq("VCQ-MTH-8")).
 
 #rid("COL-43") The typed key selects the suite. I/V/O MUST use its
 identifier as `suite` in #rref("COL-15") and below.

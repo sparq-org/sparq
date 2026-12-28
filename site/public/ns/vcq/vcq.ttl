@@ -346,7 +346,7 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
   rdfs:comment "A Groth16 proof of a constraint system derived from one query over columnar credentials."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
 <urn:sparq:vcq:method:exact-g16:v2> rdfs:label "Exact Proof Method, version 2 (provisional)"@en ;
-  rdfs:comment "Version 2 of the exact proof method, with one public input per statement word and fixed-depth status snapshots. Provisional identifier."@en ;
+  rdfs:comment "Version 2 of the exact proof method, with public inputs for the statement words the relation reads and fixed-depth status snapshots. Provisional identifier."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-exact-method/#sec-exact-declaration> .
 <urn:sparq:vcq:method:exact-whir:v1> rdfs:label "Post-Quantum Exact Proof Method"@en ;
   rdfs:comment "A transparent hash-based proof of a constraint system derived from one query over columnar credentials in ML-DSA-44 signed registries."@en ;

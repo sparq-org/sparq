@@ -559,7 +559,7 @@ The cases do not apply to values that the planner computes (#plan("PLAN-19"), #p
 
 == Issuance profiles, issuer policy, signature modes <sec-circ-suites>
 
-*Table 5. Compatibility* (#mreq("VCQ-MTH-8"). Table 1 row 8d lists the supported checks.)
+*Table 5. Compatibility* (#mreq("VCQ-MTH-8")). Table 1 row 8d lists the supported checks.
 
 #table(
   columns: (1fr, 1.7fr, 0.9fr, 0.7fr, 1.2fr),
@@ -1279,7 +1279,7 @@ Rejection causes `METHOD_PROOF_ERROR` and unavailability causes `BACKEND_UNAVAIL
 This section is non-normative.
 
 #mreq("VCQ-MTH-6") defines *proved*, *proved within bounds*, *tested* and
-*assumed*. What tests do not cover is assumed.
+*assumed*. What neither a test nor a proof covers is assumed.
 
 == What the verifier trusts <sec-circ-trust>
 

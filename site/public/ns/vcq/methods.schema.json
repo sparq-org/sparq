@@ -53,7 +53,7 @@
         },
         "status": {
           "enum": ["current", "provisional", "superseded", "reserved"],
-          "description": "A provisional method can change under the same IRI if its specification permits this, or has no conforming deployment yet. Implementations refuse a superseded or reserved IRI."
+          "description": "A provisional method is one whose specification permits changes under the same IRI, or one with no conforming deployment yet. Implementations refuse a superseded or reserved IRI."
         },
         "supersededBy": {
           "type": "array",
