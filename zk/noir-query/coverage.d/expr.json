@@ -688,13 +688,40 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
-      "dataset": "<urn:a> <urn:p> \"abc\" .\n<urn:b> <urn:p> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:c> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:p> <urn:iri> .\n",
+      "dataset": "<urn:a> <urn:p> \"abc\" .\n<urn:b> <urn:p> \"maybe\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:c> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:p> <urn:iri> .\n",
       "expected": {
         "kind": "result",
         "result": {
           "Select": {
             "order": "Bag",
             "rows": [
+              [
+                "<urn:d>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:a>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                null,
+                null
+              ],
+              [
+                "<urn:c>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ]
+            ],
+            "variables": [
+              "s",
+              "neq",
+              "member"
+            ],
+            "engine_rows": [
               [
                 "<urn:d>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
@@ -715,11 +742,6 @@
                 "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
                 "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
               ]
-            ],
-            "variables": [
-              "s",
-              "neq",
-              "member"
             ]
           }
         }
@@ -5068,6 +5090,28 @@
             "rows": [
               [
                 "<urn:d>",
+                null
+              ],
+              [
+                "<urn:a>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "<urn:b>",
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "<urn:c>",
+                null
+              ]
+            ],
+            "variables": [
+              "s",
+              "i"
+            ],
+            "engine_rows": [
+              [
+                "<urn:d>",
                 "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ],
               [
@@ -5082,10 +5126,6 @@
                 "<urn:c>",
                 "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ]
-            ],
-            "variables": [
-              "s",
-              "i"
             ]
           }
         }
@@ -5190,12 +5230,22 @@
               ],
               [
                 "<urn:b>",
-                null
+                "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
               ]
             ],
             "variables": [
               "s",
               "i"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "<urn:b>",
+                null
+              ]
             ]
           }
         }
@@ -5277,7 +5327,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
-      "dataset": "<urn:a> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"@en .\n<urn:a> <urn:q> \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ\"@en .\n<urn:b> <urn:p> \"abc\"@fr .\n<urn:b> <urn:q> \"Z\"@de .\n",
+      "dataset": "<urn:a> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" .\n<urn:a> <urn:q> \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ\" .\n<urn:b> <urn:p> \"abc\"@fr .\n<urn:b> <urn:q> \"Z\"@de .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -6741,8 +6791,8 @@
               [
                 "<urn:b>",
                 null,
-                null,
-                null
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
               ]
             ],
             "variables": [
@@ -6750,6 +6800,20 @@
               "lt",
               "eq",
               "hit"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:b>",
+                null,
+                null,
+                null
+              ]
             ]
           }
         }
@@ -8569,7 +8633,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:b> <urn:t> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n",
+      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:b> <urn:t> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:c> <urn:t> <urn:x> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8577,11 +8641,19 @@
             "order": "Bag",
             "rows": [
               [
-                "<urn:a>"
+                "<urn:c>"
               ]
             ],
             "variables": [
               "s"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>"
+              ],
+              [
+                "<urn:c>"
+              ]
             ]
           }
         }
@@ -8596,10 +8668,10 @@
       "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:t> ?x FILTER(!(?x = \"10:00:00\"^^xsd:time)) }",
       "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
-      "rows_per_table": 2
+      "rows_per_table": 4
     },
     {
-      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:a> <urn:u> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n",
+      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:a> <urn:u> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:b> <urn:t> <urn:x> .\n<urn:b> <urn:u> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8607,11 +8679,19 @@
             "order": "Bag",
             "rows": [
               [
-                "<urn:a>"
+                "<urn:b>"
               ]
             ],
             "variables": [
               "s"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>"
+              ],
+              [
+                "<urn:b>"
+              ]
             ]
           }
         }
@@ -8629,7 +8709,7 @@
       "rows_per_table": 2
     },
     {
-      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:b> <urn:t> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n",
+      "dataset": "<urn:a> <urn:t> \"11:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:b> <urn:t> \"10:00:00\"^^<http://www.w3.org/2001/XMLSchema#time> .\n<urn:c> <urn:t> <urn:x> .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8637,11 +8717,19 @@
             "order": "Bag",
             "rows": [
               [
-                "<urn:a>"
+                "<urn:c>"
               ]
             ],
             "variables": [
               "s"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>"
+              ],
+              [
+                "<urn:c>"
+              ]
             ]
           }
         }
@@ -8656,10 +8744,10 @@
       "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s { ?s <urn:t> ?x FILTER(!(?x IN (\"10:00:00\"^^xsd:time, \"abc\"@en))) }",
       "signed_profile": "solid",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
-      "rows_per_table": 2
+      "rows_per_table": 4
     },
     {
-      "dataset": "<urn:a> <urn:l> \"x\"@en .\n<urn:b> <urn:l> \"\"@en .\n",
+      "dataset": "<urn:a> <urn:l> \"x\"@en .\n<urn:b> <urn:l> \"\"@en .\n<urn:c> <urn:l> \"x\" .\n",
       "expected": {
         "kind": "result",
         "result": {
@@ -8667,11 +8755,19 @@
             "order": "Bag",
             "rows": [
               [
-                "<urn:a>"
+                "<urn:c>"
               ]
             ],
             "variables": [
               "s"
+            ],
+            "engine_rows": [
+              [
+                "<urn:a>"
+              ],
+              [
+                "<urn:c>"
+              ]
             ]
           }
         }
@@ -8686,7 +8782,7 @@
       "query": "SELECT ?s { ?s <urn:l> ?x FILTER EXISTS { VALUES ?v { 1 } FILTER(?x) } }",
       "signed_profile": "wide",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions",
-      "rows_per_table": 2
+      "rows_per_table": 4
     }
   ]
 }

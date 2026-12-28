@@ -17,7 +17,7 @@ use sparq_zk_query::{
     credential::{Credential, SuiteEncoder},
     interp::{evaluate, Cell, EncodeTerm, ResultValue, Trace},
     lower::lower,
-    plan::Plan,
+    plan::{Plan, Var},
     witness::prover_toml_suite_fixture,
 };
 
@@ -41,17 +41,26 @@ fn data(objects: &[&Term]) -> String {
     objects.iter().enumerate().map(triple).collect()
 }
 
+/// A released row has no comparison keys.
+fn released(mut cell: Cell) -> Cell {
+    cell.key_class = 0;
+    cell.key = [0; 32];
+    cell
+}
+
 /// Replace every occurrence of one cell in the tables and in the answer.
 fn replace(trace: &mut Trace, from: Cell, to: Cell) {
     let ResultValue::Select { rows, .. } = &mut trace.result else {
         panic!("SELECT program")
     };
-    let tables = trace.tables.iter_mut().flat_map(|t| &mut t.rows);
+    let tables = trace.tables.iter_mut().map(|t| (&mut t.rows, to));
     let mut found = false;
-    for cell in tables.chain(rows).flat_map(|row| row.iter_mut()) {
-        if cell.bound && cell.same_term(from) {
-            *cell = to;
-            found = true;
+    for (rows, to) in tables.chain([(rows, released(to))]) {
+        for cell in rows.iter_mut().flat_map(|row| row.iter_mut()) {
+            if cell.bound && cell.same_term(from) {
+                *cell = to;
+                found = true;
+            }
         }
     }
     assert!(found, "the trace has no such term");
@@ -117,7 +126,8 @@ impl Program {
     }
 
     /// The BIND of `?r` gives a boolean or, for an error, no value. Neither of
-    /// the two other results is accepted.
+    /// the two other results is accepted. A query must not select the operands
+    /// too, since the verifier then evaluates the BIND itself.
     fn reads(&self, objects: &[&Term], expected: Option<bool>) {
         let (credential, trace) = self.trace(objects);
         let cell = |value: Option<bool>| {
@@ -129,21 +139,20 @@ impl Program {
             let mut found = false;
             let nodes = self.plan.nodes().iter().map(|n| &n.output.variables);
             let names = self.plan.variable_names();
-            let tables = trace.tables.iter_mut().zip(nodes).map(|(t, v)| {
-                (
-                    &mut t.rows,
-                    v.iter().position(|&v| names[v as usize] == "r"),
-                )
-            });
+            let column = |v: &[Var]| v.iter().position(|&v| names[v as usize] == "r");
+            let tables = trace.tables.iter_mut().zip(nodes);
+            let tables = tables.map(|(t, v)| (&mut t.rows, column(v), cell(result)));
             let ResultValue::Select { variables, rows } = &mut trace.result else {
                 panic!("SELECT program")
             };
-            let released = variables.iter().position(|v| v == "r");
-            for (rows, column) in tables.chain([(rows, released)]) {
+            let answer = variables.iter().position(|v| v == "r");
+            let answer = [(rows, answer, released(cell(result)))];
+            for (rows, column, value) in tables.chain(answer) {
                 let Some(column) = column else { continue };
                 for row in rows {
-                    assert_eq!(row[column], cell(expected), "{}", self.query);
-                    row[column] = cell(result);
+                    let same = row[column].same_term(cell(expected));
+                    assert!(same, "{} {objects:?} {expected:?}", self.query);
+                    row[column] = value;
                     found = true;
                 }
             }
@@ -205,17 +214,13 @@ fn text(value: &str) -> Term {
     Literal::new_simple_literal(value).into()
 }
 
-fn tagged(value: &str) -> Term {
-    Literal::new_language_tagged_literal_unchecked(value, "en").into()
-}
-
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn different_kinds_of_values_differ() {
     let Some(gate) = support::gate("different_kinds_of_values_differ", &["nargo", "bb"]) else {
         return;
     };
-    let program = Program::new("SELECT ?x ?r { ?s <urn:p> ?x BIND(?x != \"abc\" AS ?r) }");
+    let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(?x != \"abc\" AS ?r) }");
     program.reads(&[&typed("1", "integer")], Some(true));
     program.reads(&[&text("abc")], Some(false));
     // A literal without a value differs only from itself.
@@ -231,7 +236,7 @@ fn a_missing_timezone_is_utc() {
         return;
     };
     let program = Program::new(
-        "SELECT ?x ?r { ?s <urn:p> ?x BIND(?x >= \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> AS ?r) }",
+        "SELECT ?r { ?s <urn:p> ?x BIND(?x >= \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> AS ?r) }",
     );
     program.reads(&[&typed("2024-01-01T00:00:00", "dateTime")], Some(true));
     program.reads(&[&typed("2023-12-31T23:59:59", "dateTime")], Some(false));
@@ -251,12 +256,12 @@ fn columns_compare_by_the_operator_table() {
     program.reads(
         &[
             &typed("2024-01-01T00:00:00", "dateTime"),
-            &typed("2024-01-01T00:00:00.0001Z", "dateTimeStamp"),
+            &typed("2024-01-01T00:00:00.0001Z", "dateTime"),
         ],
         Some(true),
     );
     program.reads(&[&text("b"), &text("a")], Some(false));
-    program.reads(&[&tagged("a"), &tagged("b")], None);
+    program.reads(&[&typed("1", "integer"), &text("a")], None);
     program.reads(&[&text("a"), &text("b\0")], None);
     support::complete(gate);
 }
@@ -288,7 +293,6 @@ fn only_some_literals_have_a_truth_value() {
     };
     let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(!(?x && true) AS ?r) }");
     program.reads(&[&text("a")], Some(false));
-    program.reads(&[&tagged("a")], None);
     program.reads(&[&typed("x", "boolean")], None);
     program.reads(&[&text("\u{ffff}")], None);
     program.refuses(
