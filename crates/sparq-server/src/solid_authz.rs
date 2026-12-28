@@ -1992,21 +1992,8 @@ async fn trust_authz_decide(
     #[cfg(feature = "backup")]
     let stateful = base.is_some();
     let st = state.clone();
-    let budget = state.authz_build_pool().body_budget();
-    #[cfg(test)]
-    let pool = state.authz_build_pool().clone();
     let response = match on_build_pool(state, move || {
-        trust_authz_decide_blocking(
-            &trust,
-            &req,
-            base.as_deref(),
-            &resource,
-            mode,
-            st.config(),
-            budget,
-            #[cfg(test)]
-            &pool.trust_verification_calls,
-        )
+        trust_authz_decide_blocking(&st, &trust, &req, base.as_deref(), &resource, mode)
     })
     .await
     {
@@ -2025,14 +2012,12 @@ async fn trust_authz_decide(
 
 #[cfg(feature = "solid-authz-trust")]
 fn trust_authz_decide_blocking(
+    state: &AppState,
     trust_val: &serde_json::Value,
     req: &AuthzRequest,
     base: Option<&PodStore>,
     resource: &str,
     mode: sparq_solid::Mode,
-    config: &crate::http::ServerConfig,
-    budget: sparq_solid::AuthBudget,
-    #[cfg(test)] verification_calls: &std::sync::atomic::AtomicUsize,
 ) -> Response {
     use sparq_trust::{
         admit, derive_effective_rules, policy::TrustRule, AdmittedFact,
@@ -2041,6 +2026,10 @@ fn trust_authz_decide_blocking(
     use sparq_trust::graph::{Certification, CertScope};
     use sparq_zk::sig::public_key_from_hex;
     use oxrdf::NamedNode;
+
+    let config = state.config();
+    #[cfg(test)]
+    let verification_calls = &state.authz_build_pool().trust_verification_calls;
 
     // ── 1. Parse the trust block object ──────────────────────────────────────
     let trust_obj = match trust_val.as_object() {
@@ -2394,6 +2383,7 @@ fn trust_authz_decide_blocking(
         _ => {
             let result = match base {
                 None => {
+                    let budget = state.authz_build_pool().body_budget();
                     let mut ledger = AuthLedger::with_source_limit(budget, config.max_body_bytes);
                     build_store_with_admitted_in(req, &all_admitted, &mut ledger)
                 }
