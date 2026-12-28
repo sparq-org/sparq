@@ -1367,9 +1367,11 @@ impl CompareTerm for Value {
         // mixing value-ordered and type-error pairs is intransitive — the very bug this rank
         // removes; pre-sq-74oy4 the lenient `as_num` wrongly kept such a lexical Numeric).
         // A computed boolean (whose f64 view is 0.0/1.0) classifies as Boolean, keeping it in
-        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`).
+        // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`). An
+        // ill-formed boolean is Other: "1" = "true" by value, but "maybe" is lexically
+        // between them, so keeping it in the Boolean kind made the order cyclic.
         match lit_kind(self) {
-            LitKind::Bool(_) => LiteralKind::Boolean,
+            LitKind::Bool(Some(_)) => LiteralKind::Boolean,
             LitKind::Num(_) if as_num(self).is_some() || beyond_tower_lexical(self).is_some() => {
                 LiteralKind::Numeric
             }
@@ -1377,7 +1379,7 @@ impl CompareTerm for Value {
             LitKind::Lang(..) => LiteralKind::Lang,
             LitKind::DateTime(Some(_)) => LiteralKind::DateTime,
             LitKind::Date(Some(_)) => LiteralKind::Date,
-            // Ill-formed numerics/temporals, other-XSD, unknown datatypes (and the
+            // Ill-formed numerics/booleans/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
         }
