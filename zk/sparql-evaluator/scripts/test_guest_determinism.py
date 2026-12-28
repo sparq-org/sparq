@@ -572,8 +572,10 @@ class GuestDeterminismTests(unittest.TestCase):
 
                 with self.subTest(part=part, change=change.__name__), \
                         tempfile.TemporaryDirectory() as tmp:
-                    with self.assertRaisesRegex(ValueError, message):
+                    with self.assertRaisesRegex(ValueError, message) as caught:
                         self.repeat(Path(tmp), tamper)
+                    if change in (lost_record, changed_count):
+                        self.assertEqual(caught.exception.__notes__, [f"in {part}"])
                     self.assertFalse((Path(tmp) / "output/summary.json").exists())
 
     def test_a_failed_command_fails_the_run_and_keeps_its_evidence(self):
@@ -583,11 +585,28 @@ class GuestDeterminismTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, part)
 
             with self.subTest(part=part), tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
                     self.repeat(Path(tmp), tamper)
+                self.assertEqual(caught.exception.__notes__, [f"in {part}"])
                 output = Path(tmp) / "output"
                 self.assertFalse((output / "summary.json").exists())
                 self.assertIn(part, (output / "debugger.log").read_text().split())
+
+    def test_observed_commands_get_their_own_driver_and_must_succeed(self):
+        def wrapper(directory, runtime, seed, counters):
+            return directory / f"{runtime}-{seed}-{counters.parent.name}"
+
+        echo = [sys.executable, "-c",
+                "import os, sys; print(os.environ['RISC0_SERVER_PATH'], *sys.argv[1:]); sys.exit(len(sys.argv) > 2)"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "wrapper", side_effect=wrapper):
+            output = Path(tmp)
+            raw = output / "raw"
+            for seed in (3, 4):
+                gate.observed(output, "runtime", seed, f"part-{seed}", [*echo, "one"], raw)
+                driver, argument = raw.read_text().split()
+                self.assertEqual((Path(driver).name, argument), (f"runtime-{seed}-part-{seed}", "one"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.observed(output, "runtime", 5, "part-5", [*echo, "one", "two"], raw)
 
     def test_changed_corpus_membership_requires_review(self):
         with tempfile.TemporaryDirectory() as tmp:

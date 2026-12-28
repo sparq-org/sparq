@@ -536,24 +536,37 @@ def paper_repeat(output, binary, runtime, campaign, seed):
     return sorted((snapshot(record) for record in records), key=lambda r: tuple(r[k] for k in KEY))
 
 
+def named(task, *name):
+    """Say which corpus command or comparison an error belongs to."""
+    try:
+        return task()
+    except Exception as error:
+        error.add_note(f"in {'-'.join(map(str, name))}")
+        raise
+
+
 def run(output, binary, runtime, workers):
     """Run every corpus under every startup reply, `workers` independent commands at a time."""
     output.mkdir(parents=True, exist_ok=False)
     exact, canonical = (binary.with_name(name) for name in ("exact_determinism", "canon_differential"))
     try:
         with ThreadPoolExecutor(workers) as pool:
-            # Longest commands first, so that none is left to run alone at the end.
-            tasks = {(campaign, seed): pool.submit(paper_repeat, output, binary, runtime, campaign, seed)
-                     for campaign in ("main", "sweep") for seed in SAMPLES}
-            tasks["canonical"] = pool.submit(canonical_differential, output, canonical, runtime)
+            # One short command first to fail early, then the longest, so that none is
+            # left to run alone at the end.
+            tasks = {("exact", SAMPLES[0]): pool.submit(exact_repeat, output, exact, runtime, SAMPLES[0])}
+            tasks |= {(campaign, seed): pool.submit(paper_repeat, output, binary, runtime, campaign, seed)
+                      for campaign in ("main", "sweep") for seed in SAMPLES}
+            tasks["canonical",] = pool.submit(canonical_differential, output, canonical, runtime)
             for seed in SAMPLES:
                 tasks["determinism", seed] = pool.submit(paper_repeat, output, binary, runtime,
                                                          "determinism", seed)
+            for seed in SAMPLES[1:]:
                 tasks["exact", seed] = pool.submit(exact_repeat, output, exact, runtime, seed)
             finished, _ = wait(tasks.values(), return_when=FIRST_EXCEPTION)
             pool.shutdown(wait=False, cancel_futures=True)
-            for task in finished:
-                task.result()
+            for name, task in tasks.items():
+                if task in finished:
+                    named(task.result, *name)
     finally:
         merge(output, [f"exact-{seed}" for seed in SAMPLES], "exact-randomness.jsonl")
         merge(output, [f"{campaign}-{seed}" for seed in SAMPLES for campaign in CAMPAIGNS],
@@ -563,7 +576,7 @@ def run(output, binary, runtime, workers):
     first = {name: tasks[name, SAMPLES[0]].result() for name in ("exact", *CAMPAIGNS)}
     for name, expected in first.items():
         for seed in SAMPLES[1:]:
-            compare(expected, tasks[name, seed].result())
+            named(lambda: compare(expected, tasks[name, seed].result()), name, seed)
     validate_observations(read_records(output / "exact-randomness.jsonl"), 3, SAMPLES)
     per_sample = sum(2 if row["admitted"] else 1 for name in CAMPAIGNS for row in first[name])
     validate_observations(read_records(output / "randomness.jsonl"), per_sample, SAMPLES)

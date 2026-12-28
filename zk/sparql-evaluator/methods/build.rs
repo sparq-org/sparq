@@ -1,8 +1,7 @@
 // SDK guest compilation with explicit source-path remapping.
 // zkp-14.5: the optional V5 guest reuses this child build. The exact
 // guest keeps its flags, target subdirectory, manifest, lock and constants in
-// `methods.rs`, so the feature is intended not to change its bytes or image ID
-// (pending a byte comparison against the previous build; not yet measured).
+// `methods.rs`, so the feature is intended not to change its bytes or image ID.
 use std::{env, fs, path::PathBuf, thread};
 
 /// One independently locked guest workspace and the names generated for it.
@@ -131,8 +130,8 @@ fn main() {
         guests.extend([&AUTHRDF_PHASES, &CANON_CHECK]);
         sources.push("zk/sparql-evaluator/methods/guest-canon");
     }
-    // Each guest has its own lock, target subdirectory and outputs, so the builds
-    // share nothing; a failed one panics its thread and fails this script.
+    // Each guest has its own lock, target subdirectory and outputs, and Cargo
+    // locks the shared `CARGO_HOME`; a failed build panics its thread and fails this script.
     thread::scope(|scope| {
         for guest in guests {
             let build = &build;
@@ -197,7 +196,7 @@ impl Build {
             command.env("CARGO_BUILD_JOBS", jobs);
         }
         let status = command.status().expect("real guest compilation process");
-        assert!(status.success(), "real guest compilation failed");
+        assert!(status.success(), "guest build failed: {}", guest.stem());
         let user = fs::read(
             target
                 .join("riscv32im-risc0-zkvm-elf/release")
