@@ -1843,6 +1843,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-jsonld"
+version = "0.1.9"
+
+[[package]]
 name = "sparq-merkle-suite"
 version = "0.1.9"
 dependencies = [
@@ -2008,6 +2012,7 @@ dependencies = [
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-spargebra",
  "sparq-vc",
  "subtle",
