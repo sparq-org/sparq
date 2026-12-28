@@ -431,7 +431,8 @@ four-flatmates pipeline.
      and a changed hidden operand are each refused before an input is shared; two holders given
      different plans refuse each other's commitments; a verifier with its own plan rejects a
      response made under another one; a plan that names a source outside the roster is refused; an
-     unplanned signed run gives the same digests as before. *(P3, depends 5a)*
+     unplanned signed run gives the same digests as before; a plan that does not describe the run is
+     refused. *(P3, depends 5a)*
    - **5c — binding in the proof.** **[BLOCKED** on `proof.rs` ceasing to be a stub, on the
      external audit (`sq-qhy4`) and on the coZK re-audit (`sq-9hrn`)**]** The proof's statement is
      about the query and all committed graphs of the roster. `bind_plan_to_proof` returns
@@ -564,8 +565,11 @@ words stay in the statement for the disclosure check.
   version 2 of the domain tag. The leakage envelope does not declare these. So the commitment and its
   digest are for parties that have the query, not for publication: the digest has no random part, and
   an outsider could test guesses against it.
-- *Limits.* The pipeline takes no plan and routes its operators in a fixed way, so a caller must check
-  that the accepted plan describes it. The patterns and operators are derived from the query text by
+- *The run.* The pipeline takes no plan and routes its operators in a fixed way,
+  `sparq_mpc::federated_routing`. The parties pass it as `PlanInputs::run_routing`, and a plan that
+  routes an operator differently is refused. The pipeline reads the input of every holder on the
+  roster, so a plan that leaves one of them out is refused too.
+- *Limits.* The patterns and operators are derived from the query text by
   the caller, and nothing compares them with it.
 - The combinations that `route_live_combinations` selects are not in the commitment. The pipeline
   does not use them today. Once an executor does, they must be committed or recomputed.

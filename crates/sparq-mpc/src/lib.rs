@@ -452,9 +452,10 @@ pub use sort_merge_join::Aggregate;
 pub use term_encode::{encode_term, Collision, EncodeError, KeyEncoder, DOMAIN_TAG};
 // sq-6y92: the federated-pipeline driver surface (architecture §4.3).
 pub use pipeline::{
-    audit_signed_response, federation_holder_id, run_federated, run_federated_signed,
-    run_federated_through, run_federated_with, signed_run_terms, verify_signed_response,
-    FederatedQuery, FederatedResponse, Flatmate, OperatorRouting, Routing, SignedFederatedResponse,
+    audit_signed_response, federated_routing, federation_holder_id, run_federated,
+    run_federated_signed, run_federated_through, run_federated_with, signed_run_terms,
+    verify_signed_response, FederatedQuery, FederatedResponse, Flatmate, OperatorRouting, Routing,
+    SignedFederatedResponse,
 };
 // #7380: signed input commitments. Evidence for an audit, not a proof (module docs).
 pub use signed_outcome::{

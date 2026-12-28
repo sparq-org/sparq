@@ -9,10 +9,10 @@ use sparq_fedplan_mpc::{
     RatificationOutcome, RoutingPolicy, SeamError, SourcePrivacyDescriptor,
 };
 use sparq_mpc::{
-    accept_commitments, commit_inputs, run_federated_signed, signed_run_terms,
+    accept_commitments, commit_inputs, federated_routing, run_federated_signed, signed_run_terms,
     verify_signed_response, BindingError, FederatedQuery, Flatmate, Holder, HolderId,
-    HolderPublicKey, HolderSigningKey, InMemorySeenChallenges, MpcError, OperatorClass, Routing,
-    RunTerms, ShamirBackend, SignedFederatedResponse, VerifierChallenge,
+    HolderPublicKey, HolderSigningKey, InMemorySeenChallenges, MpcError, OperatorClass,
+    OperatorRouting, Routing, RunTerms, ShamirBackend, SignedFederatedResponse, VerifierChallenge,
 };
 
 const NAMES: [&str; 3] = ["alice", "bob", "carol"];
@@ -60,6 +60,7 @@ fn keys() -> Vec<HolderSigningKey> {
 struct View {
     bgp: Bgp,
     operators: Vec<QueryOperator>,
+    run_routing: Vec<OperatorRouting>,
     sources: Vec<SourceDescriptor>,
     privacy: Vec<SourcePrivacyDescriptor>,
     policy: RoutingPolicy,
@@ -104,6 +105,7 @@ impl View {
                     salary(),
                 ),
             ],
+            run_routing: federated_routing(100_000),
             sources: (0..3).map(source).collect(),
             privacy: NAMES.map(privacy).to_vec(),
             policy: RoutingPolicy::Default,
@@ -119,6 +121,7 @@ impl View {
         PlanInputs {
             bgp: &self.bgp,
             operators: &self.operators,
+            run_routing: &self.run_routing,
             sources: &self.sources,
             privacy: &self.privacy,
             policy: self.policy,
@@ -241,13 +244,7 @@ fn planner_holders_and_verifier_agree_on_one_plan() {
 
     let signed = run(&accepted[0]);
     // The pipeline takes no plan, so check that this plan describes what it did.
-    assert_eq!(signed.response.routing.len(), plan.routing.routing.len());
-    for (ran, planned) in signed.response.routing.iter().zip(&plan.routing.routing) {
-        assert_eq!(
-            (&ran.operator, ran.routing),
-            (&planned.operator, planned.routing)
-        );
-    }
+    assert_eq!(signed.response.routing, plan.routing.routing);
 
     // The verifier's lists have another order, and that does not matter.
     let mut verifier = view.clone();
@@ -401,8 +398,8 @@ fn holders_with_different_plans_refuse_each_other_before_sharing() {
     }
 }
 
-/// A planner cannot widen what a holder discloses by changing its published policy, nor give a
-/// name on the roster to somebody else.
+/// A planner cannot widen what a holder discloses by changing its published policy, and a
+/// holder that is not on the roster accepts nothing.
 #[test]
 fn a_holder_refuses_a_changed_policy_and_a_foreign_roster() {
     let mut widened = View::agreed();
@@ -536,8 +533,18 @@ fn a_plan_that_a_disclosure_policy_forbids_is_refused() {
         );
     }
 
-    // Under the strict policy the join is hidden instead, and the same mark forbids nothing.
+    // Under the strict policy the plan hides the join, and the same mark forbids nothing. But
+    // the pipeline discloses it all the same, so the plan does not describe the run.
     view.policy = RoutingPolicy::Strict;
+    for refusal in [
+        plan_query(&view.inputs()).map(drop),
+        accept_plan(&view.inputs(), &claimed, as_bob).map(drop),
+        view.accept_as_verifier(&claimed).map(drop),
+    ] {
+        assert_eq!(refusal, Err(SeamError::RunRoutedDifferently { index: 0 }));
+    }
+    // A run that hid the join would fit.
+    view.run_routing[0].routing = Routing::Hidden(OperatorClass::EqualityJoin);
     let claimed = view.plan().commitment;
     assert!(accept_plan(&view.inputs(), &claimed, as_bob).is_ok());
 
@@ -560,6 +567,85 @@ fn a_plan_that_a_disclosure_policy_forbids_is_refused() {
             }
         ))
     ));
+}
+
+/// The parties accept only a plan that says what the run does with every operator.
+#[test]
+fn a_plan_that_does_not_describe_the_run_is_refused() {
+    type Change = fn(&mut View);
+    let changes: [(Change, usize); 5] = [
+        (|v| v.run_routing[1].routing = Routing::Disclosed, 1),
+        (
+            |v| v.run_routing[1].routing = Routing::Hidden(OperatorClass::Comparison),
+            1,
+        ),
+        // The query asks for another threshold than the operators say.
+        (|v| v.run_routing = federated_routing(100_001), 2),
+        (|v| drop(v.run_routing.pop()), 2),
+        (|v| drop(v.operators.pop()), 2),
+    ];
+    let claimed = View::agreed().plan().commitment;
+    for (n, (change, index)) in changes.into_iter().enumerate() {
+        let mut view = View::agreed();
+        change(&mut view);
+        for refusal in [
+            view.accept_as_holder(0, &claimed),
+            view.accept_as_verifier(&claimed),
+        ] {
+            assert_eq!(
+                refusal,
+                Err(SeamError::RunRoutedDifferently { index }),
+                "change {n}"
+            );
+        }
+    }
+}
+
+/// The run sums the input of every holder on the roster, so all of them must be on the plan.
+#[test]
+fn a_holder_on_the_roster_that_the_plan_leaves_out_is_refused() {
+    let mut view = View::agreed();
+    let own = SourcePrivacyDescriptor::builder(SourceId::new("bob"))
+        .public_predicate(FACTS[0])
+        .public_predicate(FACTS[1])
+        .public_predicate(FACTS[2])
+        .participates(false)
+        .build();
+    view.privacy[1] = own.clone();
+    let claimed = View::agreed().plan().commitment;
+    let as_bob = PlanParty::Holder {
+        source: &source(1),
+        privacy: &own,
+    };
+    for refusal in [
+        plan_query(&view.inputs()).map(drop),
+        accept_plan(&view.inputs(), &claimed, as_bob).map(drop),
+        view.accept_as_holder(0, &claimed).map(drop),
+        view.accept_as_verifier(&claimed).map(drop),
+    ] {
+        assert!(
+            matches!(&refusal, Err(SeamError::DescriptorMismatch { source_id, detail, .. })
+                if source_id == "bob" && detail.contains("not on the plan")),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// The order of the two public parameters is part of the format.
+#[test]
+fn the_plan_digest_comes_before_the_descriptor_digest() {
+    let view = View::agreed();
+    let commitment = view.plan().commitment;
+    let accepted = view.accept_as_verifier(&commitment).unwrap();
+    assert_eq!(accepted.plan_digest(), commitment.plan_digest());
+    assert_ne!(accepted.plan_digest(), accepted.descriptor_digest());
+    assert_eq!(
+        accepted.as_parameters(),
+        [
+            commitment.plan_digest().as_be_bytes().as_slice(),
+            accepted.descriptor_digest().as_be_bytes().as_slice()
+        ]
+    );
 }
 
 /// The verifier builds the terms from its own view, so a response that was signed under another

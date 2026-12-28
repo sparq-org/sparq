@@ -62,10 +62,10 @@
 //!   ([`MpcBackend::run_secure`]) then a secure comparison that
 //!   opens only the verdict ([`crate::compare`]). Routed `Hidden`.
 //!
-//! The routing is data the (untrusted, §4.1) planner produces; the driver does
-//! not trust it for *soundness* (the disclosed-key join independently re-checks
-//! the key is present, and the differential-vs-union-store test is the
-//! correctness anchor), only as the hint for WHICH protocol each operator runs.
+//! The routing is fixed ([`federated_routing`]). The driver takes no plan, so a plan from the
+//! (untrusted, §4.1) planner only describes a run if it has this routing; `accept_plan` in
+//! `sparq-fedplan-mpc` refuses any other. The disclosed-key join independently checks that the
+//! key is present, and the differential-vs-union-store test is the correctness anchor.
 //!
 //! ## Security tier (stated, not papered over)
 //!
@@ -114,13 +114,36 @@ pub enum Routing {
 /// One per-operator routing decision in the federated plan: a human label for the
 /// operator + where it is routed. Surfaced in [`FederatedResponse::routing`] so the
 /// disclosed-vs-hidden split (RQ2a) is auditable, not implicit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorRouting {
     /// Human-readable name of the operator (e.g. `"membership-join"`,
     /// `"salary-threshold"`).
     pub operator: String,
     /// Where it is routed (disclosed-in-the-clear vs hidden-in-MPC).
     pub routing: Routing,
+}
+
+/// How every run of this module routes its operators: it discloses the results of the holders'
+/// fragments and joins them in the clear, and it sums the private inputs of **all** holders and
+/// compares the sum with `threshold` inside the MPC.
+///
+/// The routing is fixed: no plan changes it. A party that accepts a plan has to compare the
+/// plan with this first (`accept_plan` in `sparq-fedplan-mpc` does so).
+pub fn federated_routing(threshold: u64) -> Vec<OperatorRouting> {
+    vec![
+        OperatorRouting {
+            operator: "membership-join (global-IRI key-on-key)".into(),
+            routing: Routing::Disclosed,
+        },
+        OperatorRouting {
+            operator: "salary-cumulative-sum".into(),
+            routing: Routing::Hidden(OperatorClass::LinearAggregate),
+        },
+        OperatorRouting {
+            operator: format!("salary-threshold (> {threshold})"),
+            routing: Routing::Hidden(OperatorClass::Comparison),
+        },
+    ]
 }
 
 /// One flatmate's input to the federation: an identity, the holder's own wallet
@@ -413,20 +436,7 @@ fn evaluate(
     // federated answer. (Already in `disclosed_result` / `over_threshold`.)
 
     // === The explicit per-operator routing (RQ2a, §4.3 step 3). ===
-    let routing = vec![
-        OperatorRouting {
-            operator: "membership-join (global-IRI key-on-key)".into(),
-            routing: Routing::Disclosed,
-        },
-        OperatorRouting {
-            operator: "salary-cumulative-sum".into(),
-            routing: Routing::Hidden(OperatorClass::LinearAggregate),
-        },
-        OperatorRouting {
-            operator: format!("salary-threshold (> {})", query.threshold),
-            routing: Routing::Hidden(OperatorClass::Comparison),
-        },
-    ];
+    let routing = federated_routing(query.threshold);
 
     // === Step 6 (ProofStatement): assemble the REAL statement structure. ===
     // Its `disclosed_result` is the real disclosed join result (the correctness

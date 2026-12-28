@@ -136,6 +136,13 @@ pub enum SeamError {
     /// The plan that the planner claims is not the one the caller recomputed. The list is never
     /// empty. Returned by [`accept_plan`](crate::accept_plan).
     PlanDiverged(Vec<PlanDivergence>),
+    /// The run has another number of operators than the plan, or its operator at `index` has
+    /// another label, route or class. Returned by [`plan_query`](crate::plan_query) and
+    /// [`accept_plan`](crate::accept_plan).
+    RunRoutedDifferently {
+        /// The first position at which the two differ.
+        index: usize,
+    },
     /// A holder's disclosure policy or the verifier's budget refuses the plan. Never holds
     /// [`RatificationOutcome::Ratified`]. Returned by [`accept_plan`](crate::accept_plan).
     PlanNotRatified(RatificationOutcome),
@@ -180,6 +187,11 @@ impl std::fmt::Display for SeamError {
                 f,
                 "sparq-fedplan-mpc: the claimed plan differs from the recomputed one in {} place(s)",
                 divergences.len()
+            ),
+            SeamError::RunRoutedDifferently { index } => write!(
+                f,
+                "sparq-fedplan-mpc: operator {index} of the run is not the one in the plan, or \
+                 is routed differently"
             ),
             SeamError::PlanNotRatified(outcome) => {
                 let detail = match outcome {
