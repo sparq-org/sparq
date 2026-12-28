@@ -186,7 +186,7 @@ pub(super) fn conforms(
     node: &Term,
     severity: SeverityPolicy,
 ) -> Result<bool, String> {
-    if !model.ill_formed.is_empty() || !model.pre_binding_failures.is_empty() {
+    if model.has_unreliable_shapes() {
         return Err("Shape validation failed".into());
     }
     crate::functions::check_failures(|| {

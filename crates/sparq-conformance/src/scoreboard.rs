@@ -26,10 +26,8 @@
 //!
 //! The SHACL + geo + Solid runners are NOT re-implemented here. They depend on
 //! `sparq-shacl` / `sparq-geo` / `sparq-solid`, and this crate must stay free of
-//! those deps — exactly the constraint `crates/sparq-shacl/tests/w3c_core.rs`
-//! records in its own header ("Manifest-walking helpers are modelled on
-//! `sparq-conformance`'s (copied, not shared — that crate is dev-only and must not
-//! become a dependency)"). Pulling sparq-shacl/sparq-geo/sparq-solid into the
+//! those deps — exactly the constraint `crates/sparq-shacl/tests/support/manifest.rs`
+//! records for its own manifest walker. Pulling sparq-shacl/sparq-geo/sparq-solid into the
 //! conformance crate would invert that and couple the SPARQL/inference scoreboard
 //! to the SHACL/geo/Solid build.
 //! So consolidation happens at the REPORTING layer: the floors live here as the

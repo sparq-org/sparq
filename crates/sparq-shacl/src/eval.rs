@@ -209,6 +209,25 @@ pub(crate) fn conforms_node(
     Validator::new(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
 }
 
+/// The keys of the checks in which the node violates one of the shapes, with the shapes
+/// graph as the data graph.
+pub(crate) fn violating<'m, K, I: IntoIterator<Item = usize>>(
+    shapes: &'m ShapesModel,
+    checks: impl Iterator<Item = (K, &'m Term, I)>,
+) -> Vec<K> {
+    let mut v = Validator::new(&shapes.source, shapes, SeverityPolicy::Shacl12);
+    let mut results = Vec::new();
+    checks
+        .filter_map(|(key, node, sids)| {
+            results.clear();
+            for sid in sids {
+                v.validate_shape_at(sid, node, None, &mut results);
+            }
+            (!results.is_empty()).then_some(key)
+        })
+        .collect()
+}
+
 #[cfg(feature = "shacl-af")]
 pub(crate) fn conditions_met(
     data: &Graph,
@@ -490,9 +509,11 @@ struct Validator<'a> {
     /// re-hashes a predicate IRI string.
     compiled_comparands: Vec<FxHashMap<usize, PathIds>>,
     /// (sq-j9hls) Dictionary ids of shapes-graph constants
-    /// (`sh:hasValue` / `sh:in` members), memoised per term (`None` = absent
+    /// (`sh:hasValue`), memoised per term (`None` = absent
     /// from the data dictionary — such a constant can exactly-equal no data id).
     term_ids: FxHashMap<Term, Option<Id>>,
+    /// The data ids of each `sh:in` list, keyed by `(shape id, component index)`.
+    in_lists: FxHashMap<(usize, usize), Rc<FxHashSet<Id>>>,
     /// The current top-level shape selected just one distinct focus.
     single_focus: bool,
     /// Fixed closed shapes share allowed predicate IDs within this data dictionary.
@@ -553,6 +574,7 @@ impl<'a> Validator<'a> {
             class_closures: FxHashMap::default(),
             compiled_comparands,
             term_ids: FxHashMap::default(),
+            in_lists: FxHashMap::default(),
             single_focus: false,
             closed: FxHashMap::default(),
         }
@@ -901,10 +923,14 @@ impl<'a> Validator<'a> {
         self.term_id(t).is_some_and(|tid| ids.contains(&tid))
     }
 
-    /// Id twin of the per-value `sh:in` membership check (`any(equal_value)`): RDF-term
-    /// equality, so id equality.
-    fn in_list_id(&mut self, v: Id, list: &[Term]) -> bool {
-        list.iter().any(|m| self.term_id(m) == Some(v))
+    /// The data ids of the members of an `sh:in` list. Membership is RDF-term equality,
+    /// so id equality.
+    fn in_list_ids(&mut self, sid: usize, comp_idx: usize, list: &[Term]) -> Rc<FxHashSet<Id>> {
+        let data = self.data;
+        let ids = self.in_lists.entry((sid, comp_idx));
+        Rc::clone(
+            ids.or_insert_with(|| Rc::new(list.iter().filter_map(|m| data.id_of(m)).collect())),
+        )
     }
 
     /// For fixed closed shapes, materialize terms only for disallowed pairs.
@@ -1430,8 +1456,9 @@ impl<'a> Validator<'a> {
                 }
                 Component::In(list) => {
                     tick_idfast_ext();
+                    let members = self.in_list_ids(sid, comp_idx, list);
                     for &v in ids {
-                        if !self.in_list_id(v, list) {
+                        if !members.contains(&v) {
                             out.push(self.result(
                                 sid,
                                 focus(),
@@ -2685,7 +2712,7 @@ impl<'a> Validator<'a> {
         focus: &Term,
         values: &[Term],
         cidx: usize,
-        args: &[Option<Term>],
+        args: &[(usize, Term)],
         path_validator: Option<&PreparedComponentValidator>,
         out: &mut Vec<ValidationResult>,
     ) {
@@ -2713,11 +2740,9 @@ impl<'a> Validator<'a> {
 
         // Parameter pre-bindings, common to every value node / the SELECT run.
         // `$paramName` ← bound arg; absent optionals contribute no binding.
-        let param_bindings = comp
-            .parameters
+        let param_bindings = args
             .iter()
-            .zip(args.iter())
-            .filter_map(|(p, arg)| arg.as_ref().map(|term| (p.var.as_str(), term)));
+            .map(|(p, term)| (comp.parameters[*p].var.as_str(), term));
         // `$PATH` (SHACL §6.3): a property PATH, not a term, so it cannot ride the
         // VALUES table the `$this`/`$value`/`$paramName` bindings use. Instead the
         // chosen validator is RE-PARSED per property shape with the path's SPARQL
