@@ -257,8 +257,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - For expressions over shown terms and shorter range proofs, issue with
   `Profile::CompactMatches.issue(&issuer, triples)?`, set the request profile
   to `Profile::CompactMatches` and pin `compact_matches_iri()`. It accepts the
-  queries of `Profile::TypedMatches` too, except HAVING and `VERSION "1.1"` with
-  a condition on a shown term. See
+  queries of `Profile::TypedMatches` too, except a `VERSION` other than `"1.2"`
+  and HAVING with a condition on a shown term. See
   [expressions over shown terms](#expressions-over-shown-terms). One proof
   covers all ranges, and its size grows slowly with their number. The sum of
   the widths of all ranges in bits is at most 32768, otherwise `prove` and
@@ -376,8 +376,8 @@ A literal with an invalid value or another datatype has no value here.
   after `IN` cost most. A condition inside an OPTIONAL is evaluated on pairs of
   rows, so it allows fewer rows. Rows that a FILTER removes count too. Holder
   and verifier apply the same limit.
-- A query with `VERSION "1.1"` and such an expression is refused. It asks for
-  other boolean values than this profile uses.
+- This profile refuses a query with a `VERSION` other than `"1.2"`, with or
+  without such an expression.
 - A query with HAVING and such an expression is refused. A comparison of a shown
   variable counts as such an expression. Move the condition into a FILTER.
 
@@ -461,7 +461,10 @@ not. A list of UNIONs has at most 64 arms and a query at most 128 UNIONs, or
 `admit` returns `Capacity`. These limits hold for every profile, also for older
 presentations. They apply after parsing, and the parser refuses some long
 queries itself (`UnsupportedQuery`), so limit the length of a query from
-someone else first.
+someone else first. The parser also regroups some joins of more than 256
+elements, and these can pass although a shorter list is refused. An admitted
+query can still need much time and memory in `prove`, for example a join of
+wide UNIONs. Run it with a limit on both if the query comes from someone else.
 A failed holder self-check can instead yield `ResultNotProvable`.
 
 Two more changes apply to `ordered-v1`. Solutions of equal rank now follow the

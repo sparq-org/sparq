@@ -254,12 +254,21 @@ fn expressions_that_no_view_can_justify_are_refused() {
             assert_eq!(found.is_ok(), accepted, "{query} {found:?}");
         }
     }
-    // The boolean values of another version do not apply.
-    let query = "SELECT ?x { ?s :p ?x FILTER(!?x) }";
-    for (version, accepted) in [("1.1", false), ("1.2", true), ("other", false)] {
-        let query = format!("VERSION '{version}' {PREFIX}{query}");
-        let declaration = Profile::CompactMatches.declaration();
-        assert_eq!(declaration.admit(&query).is_ok(), accepted, "{version}");
+    // The answers specification admits one version only.
+    for query in [
+        "SELECT ?x { ?s :p ?x FILTER(!?x) }",
+        "SELECT ?x { ?s :p ?x }",
+    ] {
+        for (version, accepted) in [
+            ("1.1", false),
+            ("1.2", true),
+            ("1.2-basic", false),
+            ("other", false),
+        ] {
+            let query = format!("VERSION '{version}' {PREFIX}{query}");
+            let declaration = Profile::CompactMatches.declaration();
+            assert_eq!(declaration.admit(&query).is_ok(), accepted, "{query}");
+        }
     }
 }
 

@@ -171,6 +171,11 @@ impl Plan {
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
+        // The answers specification admits no other version. The older
+        // profiles ignore the version, and their behaviour is frozen.
+        if profile.has_visible_expressions() && versions.iter().any(|v| v != "1.2") {
+            return Err(Error::UnsupportedQuery);
+        }
         let (pattern, template, ask) = match query {
             Query::Ask {
                 dataset: None,
