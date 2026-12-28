@@ -86,8 +86,8 @@ pub enum LiteralKind {
     /// A numeric literal (or computed numeric) with a lenient `f64` view — orders by
     /// exact numeric value, `NaN` first (see [`compare_terms`]).
     Numeric = 0,
-    /// An `xsd:boolean` literal or computed boolean — `false < true`; ill-formed
-    /// boolean lexicals order lexically (consistently: `"false" < "true"`).
+    /// A well-formed `xsd:boolean` or computed boolean orders by value, `false < true`.
+    /// Ill-formed boolean lexicals belong to [`LiteralKind::Other`].
     Boolean = 1,
     /// A well-formed `xsd:dateTime` / `xsd:dateTimeStamp` — orders by timeline.
     DateTime = 2,

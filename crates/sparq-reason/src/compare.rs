@@ -278,13 +278,13 @@ impl CompareTerm for IdTerm<'_> {
             return LiteralKind::Numeric; // an inline id IS a well-formed xsd:integer
         }
         match self.kind() {
-            Kind::Bool(_) => LiteralKind::Boolean,
+            Kind::Bool(Some(_)) => LiteralKind::Boolean,
             Kind::Num(_) if self.as_f64().is_some() => LiteralKind::Numeric,
             Kind::Str(_) => LiteralKind::String,
             Kind::Lang(..) => LiteralKind::Lang,
             Kind::DateTime(Some(_)) => LiteralKind::DateTime,
             Kind::Date(Some(_)) => LiteralKind::Date,
-            // Ill-formed numerics/temporals, other-XSD, unknown datatypes (and the
+            // Ill-formed booleans/numerics/temporals, other-XSD, unknown datatypes (and the
             // unreachable non-literal case — `compare_terms` gates on the class).
             _ => LiteralKind::Other,
         }
@@ -498,6 +498,17 @@ mod tests {
         assert_eq!(compare_ids(&d, a, b), Ordering::Less);
         assert_eq!(compare_ids(&d, b, a), Ordering::Greater);
         assert_eq!(compare_ids(&d, a, a), Ordering::Equal);
+    }
+
+    #[test]
+    fn boolean_order_is_transitive_across_invalid_spellings() {
+        let mut d = Dict::new();
+        let ordered = ["false", "1", "f"].map(|s| lit(&mut d, s, XSD_BOOLEAN));
+        for (i, &a) in ordered.iter().enumerate() {
+            for (j, &b) in ordered.iter().enumerate() {
+                assert_eq!(compare_ids(&d, a, b), i.cmp(&j));
+            }
+        }
     }
 
     /// The strict arm decides dateTime by TIMELINE (cross-timezone), not lexically —
