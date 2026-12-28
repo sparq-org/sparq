@@ -23,9 +23,10 @@
 //! - the trusted creator/owner and credential channels, and the bridged ODRL and trust grants
 //!   installed on top of the view, none of which is document content;
 //! - the global residue, which the scoped materializer ([`crate::scoped`]) carries outside
-//!   every origin's slice (design record §3.2, §4): the candidate seeds (`solidx:isCandAgent`, `isCandClient`,
-//!   `isCandIssuer`) that every policy adds to and every lattice-top matcher reads, with the
-//!   matcher accept-set facts they widen in the view (decision-inert by the record's §2.3),
+//!   every origin's slice (design record §3.2, §4): the candidate seeds
+//!   (`solidx:isCandAgent`, `isCandClient`, `isCandIssuer`) that every policy adds to and
+//!   every lattice-top matcher reads, with the matcher accept-set facts they widen in the
+//!   view (decision-inert by the record's §2.3),
 //!   and the WAC `auth:acceptedAcl` marks the loader puts on every resource with an accepted
 //!   ACL once any ACL is rejected (a resource's walk to its governing ACL stays in its origin,
 //!   and only that origin's ACLs mark it rejected);

@@ -1399,8 +1399,8 @@ impl PodStore {
     }
 
     /// The single whole re-index seam (`self.auth` is assigned nowhere else, and patched only
-    /// by [`PodStore::install_scoped`] — the #1577 sweep). Rebuilds the auth view and persistent structural ACL index in lock-step, and
-    /// invalidates the session cache at `scope`:
+    /// by [`PodStore::install_scoped`] — the #1577 sweep). Rebuilds the auth view and persistent
+    /// structural ACL index in lock-step, and invalidates the session cache at `scope`:
     ///
     /// - [`ReindexScope::Full`] clears every session's cached set (a change that could touch
     ///   any pod — a wholesale re-materialization, a bridge/trust grant, a wildcard update);

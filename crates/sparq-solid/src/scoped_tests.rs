@@ -467,7 +467,9 @@ fn assert_equals_fresh(store: &PodStore, acp: bool, what: &str) {
             issuer,
             now: None,
         };
-        for mode in [Mode::Read, Mode::Write, Mode::Control] {
+        // Attached policies decide on top of the view.
+        let modes = [Mode::Read, Mode::Write, Mode::Control];
+        for mode in modes.into_iter().filter(|_| !store.odrl_attached()) {
             assert_eq!(
                 *store.accessible(&s, mode),
                 auth.accessible(&s, mode),
@@ -1062,6 +1064,121 @@ mod bridged {
             assert!(!store.decide(&session, resource, Mode::Read).allow);
             assert_equals_fresh(&store, acp, "a withdrawn grant");
         }
+    }
+
+    /// The mark a new, refused document of a resource with no path puts on it at another
+    /// origin withholds the bridged grant too.
+    #[test]
+    fn a_refused_document_withholds_a_bridged_grant_on_a_resource_with_no_path() {
+        let (resource, who) = ("https://bare.ex", agent(8));
+        for acp in [false, true] {
+            let extra = format!("<{resource}> <https://ex.dev/p> \"x\" <{resource}> .\n");
+            // A store with a refused document already, so WAC has its marks.
+            let bad = |r: &str| {
+                let doc = format!("{r}{}", if acp { ".acr" } else { ".acl" });
+                format!(
+                    "INSERT DATA {{ GRAPH <{doc}> {{ <{doc}#r> <{ACL}agent> <urn:sparq:x> }} }}"
+                )
+            };
+            let mut store = ready(acp, 9, &extra);
+            change_rules(&mut store, acp, &bad("https://pod8.ex/e"));
+            put(&mut store, acp, 0, &agent(1), "Read").expect("puts");
+            let request = Request::new("http://www.w3.org/ns/odrl/2/read")
+                .on(resource)
+                .by(&who);
+            store
+                .materialize_odrl_permission(&policy("permission", resource, &who), &request)
+                .expect("bridges");
+            let session = Session {
+                agent: Some(&who),
+                ..Session::default()
+            };
+            let readable = |store: &PodStore| {
+                let graphs = store.accessible(&session, Mode::Read);
+                graphs.iter().any(|g| g.as_str() == resource)
+            };
+            assert!(readable(&store), "acp: {acp}");
+            let effects = sparq_engine::data_update_effects(&bad(resource), &Default::default());
+            store
+                .commit_update(&effects.unwrap().unwrap(), None, acp, true)
+                .expect("commits");
+            assert_eq!(how(&store), (Some(2), None), "acp: {acp}");
+            assert!(!readable(&store), "acp: {acp}");
+            assert!(!store.decide(&session, resource, Mode::Read).allow);
+        }
+    }
+
+    /// Policies attached and detached between the writes: every decision is the one of a store
+    /// materialized from scratch with the same policies attached.
+    fn attached(acp: bool) {
+        let mut allowed = 0;
+        for seed in 30..32 {
+            let mut rng = Rng::new(seed);
+            let mut run = Run::new(&mut rng, acp);
+            let mut policies: Vec<ValidatedPolicy> = Vec::new();
+            for n in 0..40 {
+                if n % 12 == 11 {
+                    run.store.detach_odrl_policies();
+                    policies.clear();
+                } else if n % 3 == 0 {
+                    let kind = rng.pick(&["permission", "permission", "prohibition"]);
+                    let new = policy(kind, &a_resource(&mut rng), &agent(rng.below(3)));
+                    run.store.attach_odrl_policy(new.clone()).expect("attaches");
+                    policies.push(new);
+                }
+                let rebuilds = run.ran.values().sum::<usize>();
+                step(&mut run, &mut rng);
+                if run.ran.values().sum::<usize>() == rebuilds {
+                    continue;
+                }
+                let mut fresh = PodStore::new(run.store.graph.fork());
+                fresh.set_auth_budget(run.store.auth_budget);
+                let (provenance, credentials) = &run.store.acp_context;
+                if acp {
+                    fresh.materialize_acp_with_credentials(provenance, credentials)
+                } else {
+                    fresh.materialize_wac()
+                }
+                .expect("materializes");
+                for policy in &policies {
+                    fresh.attach_odrl_policy(policy.clone()).expect("attaches");
+                }
+                for who in 0..3 {
+                    let who = agent(who);
+                    let session = Session {
+                        agent: Some(&who),
+                        ..Session::default()
+                    };
+                    for mode in [Mode::Read, Mode::Write] {
+                        assert_eq!(
+                            *run.store.accessible(&session, mode),
+                            *fresh.accessible(&session, mode),
+                            "{who} {mode:?}, step {n} of {seed}"
+                        );
+                    }
+                    for r in (0..=PODS).flat_map(|p| (0..5).map(move |r| resource(p, r))) {
+                        for mode in [Mode::Read, Mode::Write] {
+                            let ours = run.store.decide(&session, &r, mode);
+                            let theirs = fresh.decide(&session, &r, mode);
+                            assert_eq!(ours, theirs, "{who} {mode:?} {r}, step {n} of {seed}");
+                            allowed += usize::from(ours.allow);
+                        }
+                    }
+                }
+            }
+            assert!(run.ran["scoped"] > 10, "{:?}", run.ran);
+        }
+        assert!(allowed > 0, "nothing was allowed");
+    }
+
+    #[test]
+    fn attached_policies_decide_as_over_a_fresh_wac_view() {
+        attached(false);
+    }
+
+    #[test]
+    fn attached_policies_decide_as_over_a_fresh_acp_view() {
+        attached(true);
     }
 
     /// A refresh starts from the static view of the last rebuild, a scoped one included.
