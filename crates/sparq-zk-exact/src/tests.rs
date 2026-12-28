@@ -1298,5 +1298,22 @@ fn calendar_agreement() {
 
 mod bags;
 mod checks;
+#[path = "../tests/differential/mod.rs"]
+mod differential;
+
+#[test]
+fn generated_assignments() {
+    differential::run(20, |req, plan, wallet| {
+        let selected = wallet.iter().collect::<Vec<_>>();
+        let relation = Relation::select(req, plan, &selected, &Inputs::default()).unwrap();
+        let answer = (
+            relation.statement.answer,
+            relation.statement.release.select.clone(),
+        );
+        let template = artifacts::local(req.shape_for(plan));
+        assert!(checks::valid(&template, relation), "unsatisfied assignment");
+        answer
+    });
+}
 
 mod linkable;
