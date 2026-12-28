@@ -10,6 +10,7 @@
 //! never goes without its key. A crash in between leaves a last record whose
 //! envelope was never committed; opening the log drops it. The journal tells
 //! which case it is, so before it is pruned a marker confirms the last record.
+//! Every earlier record is confirmed by the one after it, whole or torn.
 
 use crate::envelope::{Admission, DeltaEnvelope, Limits};
 use crate::journal::{frame, sync_parent_dir, RecordReader};
@@ -113,7 +114,9 @@ impl KeyLog {
             }
             match replica.envelope_bytes(&id)? {
                 Some(journalled) if journalled == bytes => {}
-                None if replica.frontier().contains(&id) => unconfirmed = Some(start),
+                None if replica.frontier().contains(&id) => {
+                    unconfirmed = Some((start, format!("{key:?} (sequence {})", id.counter())));
+                }
                 _ => {
                     uncommitted = Some(start);
                     continue;
@@ -127,18 +130,22 @@ impl KeyLog {
             };
             log.entries.insert(key.to_owned(), entry);
         }
-        if let Some(offset) = unconfirmed {
-            return Err(CrdtError::CorruptJournal {
-                offset,
-                reason: "idempotency log: the journal was pruned without it, so the last key may \
-                         stand for an envelope that was never committed"
-                    .into(),
-            });
-        }
         log.end = uncommitted.unwrap_or(scan.offset);
         if log.end < len {
-            file.set_len(log.end)?;
-            file.sync_data()?;
+            // What is cut off here is what confirmed the record before it.
+            log.file = Some(file);
+            log.rewrite()?;
+            return Ok(log);
+        }
+        if let Some((offset, key)) = unconfirmed {
+            return Err(CrdtError::CorruptJournal {
+                offset,
+                reason: format!(
+                    "idempotency log {}: the journal was pruned without it, so the last key, \
+                     {key}, may stand for an envelope that was never committed",
+                    log.path.display()
+                ),
+            });
         }
         log.file = Some(file);
         Ok(log)
@@ -200,20 +207,25 @@ impl KeyLog {
     }
 
     /// Forgets the keys `keep` rejects, given each key and the sequence it
-    /// committed. Returns how many. The file is replaced atomically.
+    /// committed. Returns how many. After an error the log must be opened again.
     pub(super) fn retain(
         &mut self,
         mut keep: impl FnMut(&str, u64) -> bool,
     ) -> Result<usize, CrdtError> {
         let before = self.entries.len();
-        let kept: Vec<(&String, &Entry)> = self
-            .entries
-            .iter()
-            .filter(|(key, entry)| keep(key, entry.sequence))
-            .collect();
-        let dropped = before - kept.len();
-        let Some(file) = self.file.as_mut().filter(|_| dropped > 0) else {
-            return Ok(0);
+        self.entries.retain(|key, entry| keep(key, entry.sequence));
+        let dropped = before - self.entries.len();
+        if dropped > 0 {
+            self.rewrite()?;
+        }
+        Ok(dropped)
+    }
+
+    /// Atomically replaces the file by one with exactly the present entries, all
+    /// of them confirmed.
+    fn rewrite(&mut self) -> Result<(), CrdtError> {
+        let Some(file) = &mut self.file else {
+            return Ok(());
         };
         let tmp_path = self.path.with_extension("log.tmp");
         let mut tmp = OpenOptions::new()
@@ -222,24 +234,20 @@ impl KeyLog {
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
-        let mut entries = BTreeMap::new();
         let mut end = 0;
-        for (key, entry) in kept {
+        for (key, entry) in &mut self.entries {
             let bytes = read(file, entry)?;
             let record = frame(REC_KEY, &payload(&entry.request, key, &bytes));
             tmp.write_all(&record)?;
             end += record.len() as u64;
-            let offset = end - bytes.len() as u64;
-            entries.insert(key.clone(), Entry { offset, ..*entry });
+            entry.offset = end - bytes.len() as u64;
         }
         append(&mut tmp, &mut end, &frame(REC_SETTLED, &[]))?;
         std::fs::rename(&tmp_path, &self.path)?;
         self.file = Some(tmp);
         self.end = end;
         self.settled = true;
-        self.entries = entries;
-        sync_parent_dir(&self.path)?;
-        Ok(dropped)
+        sync_parent_dir(&self.path)
     }
 }
 

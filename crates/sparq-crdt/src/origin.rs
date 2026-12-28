@@ -110,6 +110,13 @@ impl OriginEvaluator {
     ///
     /// `skolem` is a setting of the dataset: every origin must use the same
     /// base, reserved for minted IRIs (`CRDT-BNODE-2`).
+    ///
+    /// Fails with [`CrdtError::CorruptJournal`] if the journal was pruned through
+    /// a plain [`Replica`] and so no longer shows whether the last idempotency
+    /// key was committed. The error names the file and the key. All other keys
+    /// are sound, but the way out is to delete that file, `requests.log`, and
+    /// this forgets **every** key: a late retry of any earlier request then runs
+    /// again as a new one. Delete it only when no such retry can come.
     pub fn open(
         dir: &Path,
         id: ReplicaId,
@@ -238,8 +245,7 @@ impl OriginEvaluator {
     /// their keys.
     ///
     /// Do not prune the directory of an evaluator through a plain [`Replica`]:
-    /// [`OriginEvaluator::open`] fails if it can no longer tell whether the last
-    /// key was committed.
+    /// [`OriginEvaluator::open`] may then fail, also after a clean shutdown.
     pub fn checkpoint(&mut self, prunable: &CausalSummary) -> Result<usize, CrdtError> {
         self.check_usable()?;
         self.failed = true;
@@ -340,7 +346,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = open(&dir);
         let first = keyed(&mut a, INSERT, "k1");
-        let length = fs::metadata(dir.path().join(KEYS_FILE)).unwrap().len();
         let before = view(&a);
         // The commit of "k2" up to and including its key record.
         let delta = a.replica.state().prepare([], []);
@@ -351,10 +356,7 @@ mod tests {
         drop(a);
         let mut a = open(&dir);
         assert_eq!(view(&a), before);
-        assert_eq!(
-            fs::metadata(dir.path().join(KEYS_FILE)).unwrap().len(),
-            length
-        );
+        assert_eq!(a.keys.get("k2").unwrap(), None);
         assert_eq!(keyed(&mut a, INSERT, "k1"), first);
         // The retry of "k2" is the first time it runs.
         assert_ne!(keyed(&mut a, INSERT, "k2"), envelope.encode());
@@ -504,8 +506,46 @@ mod tests {
             drop(b);
             match try_open(&dir) {
                 Ok(mut a) => assert!(confirmed && a.keys.get("k").unwrap().is_some()),
-                Err(CrdtError::CorruptJournal { offset: 0, .. }) => assert!(!confirmed),
+                Err(CrdtError::CorruptJournal { offset: 0, reason }) => {
+                    let path = dir.path().join(KEYS_FILE);
+                    assert!(!confirmed && reason.contains(path.to_str().unwrap()));
+                    assert!(reason.contains("\"k\" (sequence 1)"), "{reason}");
+                }
                 Err(other) => panic!("{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_a_later_record_confirms_stays_confirmed() {
+        // How the log goes on after the committed "k1".
+        for later in ["uncommitted key", "torn key", "forgotten key"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = open(&dir);
+            let first = keyed(&mut a, INSERT, "k1");
+            if later == "forgotten key" {
+                keyed(&mut a, INSERT, "k2");
+                a.retain_keys(|key, _| key == "k1").unwrap();
+            } else {
+                let envelope = a.replica.seal(a.replica.state().prepare([], [])).unwrap();
+                let digest = keys::digest(INSERT);
+                a.keys.record("k2", digest, &envelope).unwrap();
+            }
+            drop(a);
+            if later == "torn key" {
+                let path = dir.path().join(KEYS_FILE);
+                let log = fs::read(&path).unwrap();
+                fs::write(&path, &log[..log.len() - 1]).unwrap();
+            }
+            let mut b = plain(&dir, b"a");
+            let all = b.frontier().clone();
+            b.checkpoint(&all).unwrap();
+            drop(b);
+            // The first time may remove what confirms the key.
+            for _ in 0..2 {
+                let mut a = try_open(&dir).unwrap_or_else(|e| panic!("{later}: {e}"));
+                assert_eq!(keyed(&mut a, INSERT, "k1"), first);
+                assert_eq!(a.keys.get("k2").unwrap(), None);
             }
         }
     }
