@@ -275,6 +275,22 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     );
   });
 
+  test("the built-in lens starts with a sample, and shows all links of an opened node or says what is missing", async ({
+    page,
+  }) => {
+    const rows = Array.from({ length: 250 }, (_, i) => `ex:hub ex:to ex:n${i} .`).join("\n");
+    await replaceStore(page, `PREFIX ex: <${EX}>\n${rows}`);
+    await page.locator("[data-lens-start]").click();
+    await expect(page.locator("[data-graph-edge]")).toHaveCount(40);
+    await expect(page.locator("[data-lens-news]")).toContainText("starts with a sample: up to 40");
+    await expect(page.locator("[data-lens-truncated]")).toHaveCount(0);
+    await lensNode(page, ex("hub")).click();
+    await expect(page.locator("[data-lens-truncated]")).toContainText(
+      "101 nodes and 101 links are not drawn",
+    );
+    await expect(page.locator("[data-lens-panel]")).toContainText("the first 200 of 250 rows");
+  });
+
   test("changed data is announced, and an old graph is not mixed with new answers", async ({
     page,
   }) => {
@@ -301,6 +317,7 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
 
     await button("Edit").click();
     const editor = page.locator("[data-lens-editor]");
+    await expect(editor.getByLabel("Name")).toBeFocused();
     const good = await editor.locator("#lens-query-expand").inputValue();
     await editor.getByLabel("Name").fill("Mine");
     await editor.locator("#lens-query-expand").fill("CONSTRUCT { ?node ?p ?o } WHERE { ?node ?p }");
@@ -314,6 +331,8 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     await editor.locator("#lens-query-panel").fill("");
     await editor.getByRole("button", { name: "Save lens" }).click();
     await expect(editor).toHaveCount(0);
+    // The button that was pressed is gone, so the keyboard focus moves on to the lens list.
+    await expect(select).toBeFocused();
     await expect(select.locator("option")).toHaveText(["Links around a node", "Mine"]);
 
     // It belongs to the workspace, so it is there after a reload, and it still works.
@@ -333,8 +352,12 @@ CONSTRUCT { ?r ?p ?o . ex:alice ex:knows ex:bob } WHERE { ?r ex:source ex:gossip
     await importLens(page, Buffer.concat(chunks).toString());
     await expect(select.locator("option")).toHaveText(["Links around a node", "Mine", "Mine (2)"]);
 
-    await button("Delete").click();
-    await button("Yes, delete").click();
+    await button("Delete").press("Enter");
+    await button("Keep").press("Enter");
+    await expect(button("Delete")).toBeFocused();
+    await button("Delete").press("Enter");
+    await button("Yes, delete").press("Enter");
+    await expect(select).toBeFocused();
     await expect(select.locator("option")).toHaveText(["Links around a node", "Mine"]);
   });
 

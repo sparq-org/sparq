@@ -34,6 +34,7 @@ import { downloadText } from "@/lib/download";
 import { useEngine, type QueryOutcome } from "@/lib/engine-context";
 import {
   DEFAULT_LENS,
+  DEFAULT_LENS_NOTE,
   exportLens,
   importLens,
   LENS_SLOTS,
@@ -54,7 +55,6 @@ import {
   expandNode,
   isDrawn,
   isExpanded,
-  MAX_LENS_TRIPLES,
   openGraph,
   readAnswer,
   unreadTriples,
@@ -93,6 +93,9 @@ interface Selection {
 
 type Editing = { id: string | null; title: string; name: string; queries: LensQueries };
 
+/** Looks for a button that is `aria-disabled` so that it can keep the focus. */
+const INACTIVE = "aria-disabled:cursor-default aria-disabled:opacity-50";
+
 const EMPTY_STYLES: StyleMap = new Map();
 const START = "start";
 
@@ -100,13 +103,21 @@ function plural(n: number, one: string): string {
   return `${n.toLocaleString("en")} ${one}${n === 1 ? "" : "s"}`;
 }
 
+/** Rows read from a SELECT query of a lens. The side panel is a list to read, so it has fewer. */
+const MAX_STYLE_ROWS = 2_000;
+const MAX_PANEL_ROWS = 200;
+
 const MAX_CELL_CHARS = 500;
+
+function clip(text: string): string {
+  return text.length > MAX_CELL_CHARS ? `${text.slice(0, MAX_CELL_CHARS)}…` : text;
+}
 
 function cellText(t: SparqlTerm | undefined): string {
   if (!t) return "";
-  const text =
-    t.type === "uri" ? abbreviateIri(t.value) : t.type === "literal" ? t.value : formatTerm(t);
-  return text.length > MAX_CELL_CHARS ? `${text.slice(0, MAX_CELL_CHARS)}…` : text;
+  return clip(
+    t.type === "uri" ? abbreviateIri(t.value) : t.type === "literal" ? t.value : formatTerm(t),
+  );
 }
 
 /** What went wrong with an answer, or null when it has the wanted kind. */
@@ -136,6 +147,18 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
   const [problem, setProblem] = React.useState<string | null>(null);
   const [news, setNews] = React.useState<string | null>(null);
   const fileRef = React.useRef<HTMLInputElement>(null);
+
+  // Some buttons go away when they are pressed. The keyboard focus then goes to what is left,
+  // and not back to the top of the page.
+  const selectRef = React.useRef<HTMLSelectElement>(null);
+  const deleteRef = React.useRef<HTMLButtonElement>(null);
+  const focusNext = React.useRef<typeof selectRef | typeof deleteRef | null>(null);
+  React.useLayoutEffect(() => {
+    const target = focusNext.current?.current;
+    if (!target) return;
+    target.focus();
+    focusNext.current = null;
+  });
 
   // The graph as the async code sees it: an answer applies to what is open when it arrives.
   const openRef = React.useRef<OpenLens | null>(null);
@@ -177,7 +200,8 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     let outcome: QueryOutcome;
     try {
       const query = lensQueryText(from, slot, terms);
-      const result = await run(query, { signal: controller.signal, rowCap: MAX_LENS_TRIPLES });
+      const rowCap = slot === "panel" ? MAX_PANEL_ROWS : MAX_STYLE_ROWS;
+      const result = await run(query, { signal: controller.signal, rowCap });
       outcome = result.outcome;
     } catch (err) {
       outcome = { kind: "error", message: err instanceof Error ? err.message : String(err) };
@@ -213,10 +237,15 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
         for (const t of fresh) styled.current.delete(`${kind} ${keyOfRdfTerm(t)}`);
         return;
       }
+      const title = LENS_SLOTS.find((s) => s.slot === slot)?.title;
       if (outcome.kind === "select") {
         set((styles) => mergeStyles(styles, outcome.results.results?.bindings ?? [], kind));
+        if (outcome.truncated) {
+          setProblem(
+            `${title}: only the first ${plural(MAX_STYLE_ROWS, "row")} of ${outcome.totalRows.toLocaleString("en")} were used, so some looks are missing.`,
+          );
+        }
       } else {
-        const title = LENS_SLOTS.find((s) => s.slot === slot)?.title;
         setProblem(`${title}: ${answerProblem(outcome, "select")}`);
       }
     }
@@ -247,7 +276,8 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     setNews(
       graph.model.nodes.length === 0
         ? "The start query returned nothing to draw."
-        : `Showing ${plural(graph.model.nodes.length, "node")} and ${plural(graph.model.edges.length, "link")}.`,
+        : `Showing ${plural(graph.model.nodes.length, "node")} and ${plural(graph.model.edges.length, "link")}.` +
+            (lens.start === DEFAULT_LENS.start ? ` ${DEFAULT_LENS_NOTE}` : ""),
     );
     await style(lens, graph);
   };
@@ -340,6 +370,11 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
     return id;
   };
 
+  const closeEditor = () => {
+    setEditing(null);
+    focusNext.current = selectRef;
+  };
+
   const save = (name: string, queries: LensQueries) => {
     if (!editing) return;
     if (editing.id === null) add(name, queries);
@@ -350,7 +385,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
       void store(stored.lenses.map((l) => (l.id === id ? saved : l)));
       choose(id);
     }
-    setEditing(null);
+    closeEditor();
   };
 
   const readFile = async (file: File) => {
@@ -391,7 +426,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
           label,
           info?.type && `type ${info.type.label}`,
           info?.rank !== undefined && `rank ${info.rank.toLocaleString("en")}`,
-          node.term.nt !== label && node.term.nt,
+          node.term.nt !== label && clip(node.term.nt),
           !openable && "cannot be opened",
         ]
           .filter(Boolean)
@@ -429,7 +464,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
         name={editing.name}
         queries={editing.queries}
         onSave={save}
-        onCancel={() => setEditing(null)}
+        onCancel={closeEditor}
       />
     );
   }
@@ -446,6 +481,7 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
         <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
           Lens
           <select
+            ref={selectRef}
             value={lens.id}
             onChange={(e) => choose(e.target.value)}
             className="h-7 max-w-64 rounded-md border bg-background px-2 text-xs text-foreground"
@@ -503,16 +539,25 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
               onClick={() => {
                 void store(stored.lenses.filter((l) => l.id !== lens.id));
                 choose(DEFAULT_LENS.id);
+                focusNext.current = selectRef;
               }}
             >
               Yes, delete
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setConfirmDelete(false)}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setConfirmDelete(false);
+                focusNext.current = deleteRef;
+              }}
+            >
               Keep
             </Button>
           </span>
         ) : (
           <Button
+            ref={deleteRef}
             size="sm"
             variant="outline"
             disabled={builtIn}
@@ -558,8 +603,11 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
           <Button
             size="sm"
             variant="destructive"
-            disabled={busy.size === 0}
+            // Not `disabled`: the pressed button would drop the keyboard focus.
+            aria-disabled={busy.size === 0}
+            className={INACTIVE}
             onClick={() => {
+              if (busy.size === 0) return;
               cancel();
               setNews("Stopped.");
             }}
@@ -584,7 +632,10 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
             size="sm"
             variant="outline"
             className="ml-auto h-6"
-            onClick={() => void setGraphLenses(stored.lenses)}
+            onClick={() => {
+              void setGraphLenses(stored.lenses);
+              focusNext.current = selectRef;
+            }}
           >
             Remove
           </Button>
@@ -668,7 +719,8 @@ export function GraphLensView({ inferred }: { inferred: InferredAffordance | nul
               <Button
                 size="sm"
                 variant="outline"
-                disabled={stale && selected.state === "closed"}
+                aria-disabled={stale && selected.state === "closed"}
+                className={INACTIVE}
                 onClick={() => toggle(selection.key, selection.term)}
               >
                 {{ open: "Close node", closed: "Open node", loading: "Stop opening" }[
@@ -741,7 +793,7 @@ function Details({ outcome }: { outcome: QueryOutcome }) {
           {rows.map((row, i) => (
             <tr key={i} className="align-top">
               {vars.map((v) => (
-                <td key={v} className="break-words border-b py-1 pr-2" title={formatTerm(row[v]).slice(0, MAX_CELL_CHARS)}>
+                <td key={v} className="break-words border-b py-1 pr-2" title={clip(formatTerm(row[v]))}>
                   {cellText(row[v])}
                 </td>
               ))}

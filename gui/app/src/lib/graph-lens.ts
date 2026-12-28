@@ -84,6 +84,13 @@ const PREFIXES = `PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 `;
 
+/** How the built-in lens starts: a sample that is easy to take in, not the whole store. */
+const START_LINKS = 40;
+const START_PLAIN = 10;
+export const DEFAULT_LENS_NOTE =
+  `This lens starts with a sample: up to ${START_LINKS} links from the default graph, ${START_LINKS} from ` +
+  `named graphs, and ${START_PLAIN} plain values. Open a node for all of its links.`;
+
 /**
  * The built-in lens. It assumes nothing about the data: it looks at the default graph and every
  * named graph, prefers links over plain values (the side panel lists those), and falls back to
@@ -97,16 +104,16 @@ WHERE {
   {
     { SELECT ?s ?p ?o WHERE {
         ?s ?p ?o FILTER(!isLiteral(?o) && ?p != rdf:reifies)
-      } LIMIT 40 }
+      } LIMIT ${START_LINKS} }
     UNION
     { SELECT ?s ?p ?o WHERE {
         GRAPH ?g { ?s ?p ?o } FILTER(!isLiteral(?o) && ?p != rdf:reifies)
-      } LIMIT 40 }
+      } LIMIT ${START_LINKS} }
     UNION
     # Things that have only plain values.
     { SELECT ?s ?p ?o WHERE {
         ?s ?p ?o MINUS { ?s ?q ?link FILTER(!isLiteral(?link)) }
-      } LIMIT 10 }
+      } LIMIT ${START_PLAIN} }
   }
   # What is said about each link.
   BIND(TRIPLE(?s, ?p, ?o) AS ?t)
@@ -131,8 +138,7 @@ WHERE {
   }
   # Plain values are in the side panel, unless they are annotated.
   FILTER(COALESCE(!isLiteral(?o) || BOUND(?r), ?q != rdf:reifies))
-}
-LIMIT 200`,
+}`,
   nodes: `${PREFIXES}PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 PREFIX schema: <http://schema.org/>
 PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
@@ -156,8 +162,7 @@ GROUP BY ?edge`,
   panel: `SELECT ?property ?value
 WHERE {
   { ?node ?property ?value } UNION { GRAPH ?g { ?node ?property ?value } }
-}
-LIMIT 100`,
+}`,
 };
 
 // ---------------------------------------------------------------------------

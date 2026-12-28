@@ -15,7 +15,7 @@ export const MAX_LENS_TRIPLES = 2_000;
 
 export interface LensAnswer {
   statements: readonly RdfStatement[];
-  /** Triples in the answer that were not read. */
+  /** Triples in the answer that were not read: over the limit, or not understood. */
   unread: number;
 }
 
@@ -41,7 +41,8 @@ export function readAnswer(ntriples: string): LensAnswer {
     const next = ntriples.indexOf("\n", at);
     at = next < 0 ? ntriples.length : next + 1;
   }
-  return { statements: parseNTriples(ntriples.slice(0, end)).statements, unread };
+  const { statements, passthrough } = parseNTriples(ntriples.slice(0, end));
+  return { statements, unread: unread + passthrough.length };
 }
 
 function drawn(start: LensAnswer, expansions: LensGraph["expansions"]): GraphModel {

@@ -11,6 +11,7 @@ import {
   graphTermLabel,
   MAX_ANNOTATION_DEPTH,
   MAX_ANNOTATION_FACTS,
+  MAX_ANNOTATION_FACTS_TOTAL,
   RDF_REIFIES,
   type Annotation,
   type GraphLimits,
@@ -121,6 +122,21 @@ test("a widely shared nest of annotations stays within its limits", () => {
   assert.equal(depth(annotations), MAX_ANNOTATION_DEPTH);
   assert.ok(countAnnotationFacts(annotations) <= MAX_ANNOTATION_FACTS);
   assert.equal(annotationsCut, true);
+});
+
+test("many annotated edges share one limit, and every one keeps a badge", () => {
+  const lines = Array.from({ length: 100 }, (_, i) => {
+    const link = `${ex("a")} ${ex("p")} ${ex(`n${i}`)}`;
+    const facts = Array.from({ length: 40 }, (_, j) => `_:r${i} ${ex("x")} "${j}"`);
+    return [link, `_:r${i} ${REIFIES} <<( ${link} )>>`, ...facts];
+  }).flat();
+  const m = model(lines);
+  const counts = m.edges.map((e) => countAnnotationFacts(e.annotations));
+  assert.equal(counts[0], 40);
+  assert.ok(counts.every((n) => n > 0));
+  const total = counts.reduce((a, b) => a + b, 0);
+  assert.ok(total <= MAX_ANNOTATION_FACTS_TOTAL + m.edges.length, `${total} facts`);
+  assert.ok(m.edges.every((e, i) => e.annotationsCut === counts[i] < 40));
 });
 
 test("triple terms elsewhere become nodes, with nested terms in a short caption", () => {

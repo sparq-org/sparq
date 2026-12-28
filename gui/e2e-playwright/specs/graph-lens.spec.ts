@@ -56,8 +56,12 @@ test.describe("graph lenses with SERVICE (desktop persona)", () => {
     await expect(alice).not.toHaveAttribute("aria-busy");
     // …and so do Stop and a new start.
     await alice.click();
-    await page.locator("[data-lens-view]").getByRole("button", { name: "Stop", exact: true }).click();
+    const stop = page.locator("[data-lens-view]").getByRole("button", { name: "Stop", exact: true });
+    await stop.press("Enter");
     await expect(alice).not.toHaveAttribute("aria-busy");
+    // It has nothing left to stop, but the keyboard focus stays on it.
+    await expect(stop).toHaveAttribute("aria-disabled", "true");
+    await expect(stop).toBeFocused();
     await alice.click();
     await start.click();
     await expect(alice).not.toHaveAttribute("aria-busy");

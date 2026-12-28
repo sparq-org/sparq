@@ -15,6 +15,8 @@ export const RDF_REIFIES = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
 export const MAX_ANNOTATION_DEPTH = 4;
 /** Facts shown per edge: nested annotations can share reifiers, so the tree can grow fast. */
 export const MAX_ANNOTATION_FACTS = 100;
+/** And for the whole graph, which can have many annotated edges. */
+export const MAX_ANNOTATION_FACTS_TOTAL = 2_000;
 
 const LABEL_CHARS = 24;
 
@@ -100,6 +102,11 @@ export function buildGraphModel(
   }
 
   const reifiersOf = new Map<string, RdfTerm[]>();
+  const add = <T>(map: Map<string, T[]>, key: string, value: T) => {
+    const list = map.get(key);
+    if (list) list.push(value);
+    else map.set(key, [value]);
+  };
   const described = new Map<string, RdfStatement>();
   const reifiers = new Set<string>();
   const outgoing = new Map<string, RdfStatement[]>();
@@ -108,14 +115,10 @@ export function buildGraphModel(
     if (st.o.kind === "triple" && isReification(st)) {
       const { s, p, o } = st.o;
       const key = tripleKeyOfTerms(s, p, o);
-      reifiersOf.set(key, [...(reifiersOf.get(key) ?? []), st.s]);
+      add(reifiersOf, key, st.s);
       described.set(key, { s, p, o });
       reifiers.add(subject);
-    } else {
-      const facts = outgoing.get(subject);
-      if (facts) facts.push(st);
-      else outgoing.set(subject, [st]);
-    }
+    } else add(outgoing, subject, st);
   }
 
   // Facts about a reifier live on the badge, unless something drawn points at the reifier: then
@@ -128,11 +131,14 @@ export function buildGraphModel(
     const object = keyOfRdfTerm(st.o);
     if (!reifiers.has(object) || drawnReifiers.has(object)) continue;
     drawnReifiers.add(object);
-    queue.push(...(outgoing.get(object) ?? []));
+    for (const fact of outgoing.get(object) ?? []) queue.push(fact);
   }
 
+  let totalBudget = MAX_ANNOTATION_FACTS_TOTAL;
   const annotate = (tripleKey: string) => {
-    let budget = MAX_ANNOTATION_FACTS;
+    // Always enough for one reifier and one fact, so that no annotated edge loses its badge.
+    const allowed = Math.max(2, Math.min(MAX_ANNOTATION_FACTS, totalBudget));
+    let budget = allowed;
     let cut = false;
     const walk = (key: string, path: readonly string[]): Annotation[] =>
       (reifiersOf.get(key) ?? []).flatMap((reifier) => {
@@ -159,6 +165,7 @@ export function buildGraphModel(
         return [{ reifier, facts }];
       });
     const annotations = walk(tripleKey, []);
+    totalBudget -= allowed - budget;
     return { annotations, annotationsCut: cut };
   };
 

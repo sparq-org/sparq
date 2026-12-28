@@ -71,4 +71,7 @@ test("a huge answer is read up to the limit, and the rest is counted", () => {
   const { statements, unread } = readAnswer(`${text}\n`);
   assert.deepEqual([statements.length, unread], [MAX_LENS_TRIPLES, 5]);
   assert.deepEqual(readAnswer(""), { statements: [], unread: 0 });
+  // A line that cannot be read is counted as well, not dropped in silence.
+  const odd = readAnswer(`${link("a", "b")}\n<http://ex/a> <http://ex/p> <<( broken .\n`);
+  assert.deepEqual([odd.statements.length, odd.unread], [1, 1]);
 });

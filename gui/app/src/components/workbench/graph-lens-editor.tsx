@@ -54,6 +54,8 @@ export function GraphLensEditor({
       const { outcome } = await run(queries[slot], { mode: "explain" });
       if (outcome.kind === "error") found[slot] = outcome.message;
     }
+    // Cancelled while the engine was still checking.
+    if (!formRef.current) return;
     setChecking(false);
     setProblems(found);
     const first = LENS_SLOTS.find(({ slot }) => found[slot]);
@@ -69,7 +71,7 @@ export function GraphLensEditor({
       data-lens-editor
       onSubmit={(e) => {
         e.preventDefault();
-        void save();
+        if (!checking && status.kind === "ready") void save();
       }}
     >
       <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
@@ -80,6 +82,8 @@ export function GraphLensEditor({
           </label>
           <input
             id={nameId}
+            // The button that opened this form is gone.
+            autoFocus
             value={name}
             maxLength={MAX_LENS_NAME_CHARS}
             onChange={(e) => setName(e.target.value)}
@@ -123,7 +127,8 @@ export function GraphLensEditor({
         })}
       </div>
       <div className="flex gap-2 border-t bg-card px-3 py-2">
-        <Button type="submit" size="sm" disabled={checking || status.kind !== "ready"}>
+        <Button type="submit" size="sm" aria-disabled={checking || status.kind !== "ready"}
+          className="aria-disabled:cursor-default aria-disabled:opacity-50">
           {checking && <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" />}
           Save lens
         </Button>
