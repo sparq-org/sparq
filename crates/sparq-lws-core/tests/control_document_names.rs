@@ -1,5 +1,6 @@
 //! Creating a resource whose name reads as an access-control document (`.acl`, `.acr`), in any
-//! spelling, over HTTP: a POST never does, every other create takes `acl:Control` (issue #4964).
+//! spelling, over HTTP: a POST never does, every other create takes `acl:Control` as well as the
+//! mode of the operation (issue #4964).
 #![cfg(not(target_arch = "wasm32"))]
 
 mod common;
@@ -23,11 +24,17 @@ const BASE: &str = common::BASE_URL;
 const OWNER: Option<&str> = Some(common::WEBID);
 /// Holds Read and Write.
 const WRITER: Option<&str> = Some("https://writer.example/#me");
+/// Holds Read and Control.
+const CONTROLLER: Option<&str> = Some("https://controller.example/#me");
 /// Holds what everyone does: Append.
 const APPENDER: Option<&str> = Some("https://appender.example/#me");
 
 const INSERT: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>. \
     <#p> a solid:InsertDeletePatch; solid:inserts { <#s> <urn:p> <urn:o>. }.";
+
+/// Takes out what [`INSERT`] put in.
+const DELETE: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>. \
+    <#p> a solid:InsertDeletePatch; solid:deletes { <#s> <urn:p> <urn:o>. }.";
 
 struct Pod {
     app: Router,
@@ -51,10 +58,12 @@ impl Pod {
              <#o> a acl:Authorization; acl:agent <{}>; {scope};
                  acl:mode acl:Read, acl:Write, acl:Control.
              <#w> a acl:Authorization; acl:agent <{}>; {scope}; acl:mode acl:Read, acl:Write.
+             <#c> a acl:Authorization; acl:agent <{}>; {scope}; acl:mode acl:Read, acl:Control.
              <#a> a acl:Authorization; acl:agentClass <http://xmlns.com/foaf/0.1/Agent>; {scope};
                  acl:mode acl:Append.",
             OWNER.unwrap(),
-            WRITER.unwrap()
+            WRITER.unwrap(),
+            CONTROLLER.unwrap()
         );
         store
             .write(&root, Bytes::new(), "text/turtle")
@@ -123,8 +132,18 @@ impl Pod {
     }
 
     async fn patch(&self, agent: Option<&str>, path: &str) -> StatusCode {
+        self.patch_with(agent, path, INSERT).await
+    }
+
+    async fn patch_with(&self, agent: Option<&str>, path: &str, patch: &str) -> StatusCode {
         let headers = [("content-type", "text/n3")];
-        self.call(agent, "PATCH", path, &headers, INSERT).await.0
+        self.call(agent, "PATCH", path, &headers, patch).await.0
+    }
+
+    async fn wac_allow(&self, agent: Option<&str>, path: &str) -> String {
+        let (status, headers, _) = self.call(agent, "HEAD", path, &[], "").await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        headers["wac-allow"].to_str().unwrap().to_owned()
     }
 
     /// Whether the owner finds a resource at `path`.
@@ -238,6 +257,82 @@ async fn a_put_or_patch_creates_an_access_control_document_only_with_control() {
 }
 
 #[tokio::test]
+async fn control_does_not_stand_in_for_the_mode_of_the_operation() {
+    for path in OTHER_SPELLINGS.into_iter().chain(["/note"]) {
+        let pod = Pod::new(&[]).await;
+        assert_eq!(
+            pod.put(CONTROLLER, path).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        // An insert-only patch asks for Append, which everyone holds.
+        assert_eq!(
+            pod.patch(CONTROLLER, path).await,
+            StatusCode::CREATED,
+            "{path}"
+        );
+        assert_eq!(
+            pod.put(CONTROLLER, path).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            pod.patch_with(CONTROLLER, path, DELETE).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            pod.patch_with(OWNER, path, DELETE).await,
+            StatusCode::NO_CONTENT,
+            "{path}"
+        );
+    }
+    let pod = Pod::new(&[]).await;
+    for expected in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+        let status = pod.put(CONTROLLER, "/dir.acl/").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(pod.put(OWNER, "/dir.acl/").await, expected);
+    }
+    // `.acl` itself is governed by Control alone.
+    assert_eq!(pod.put(CONTROLLER, "/note.acl").await, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn wac_allow_leaves_out_a_write_that_would_be_refused() {
+    let pod = Pod::new(&["/note.ACL", "/note"]).await;
+    for dir in ["/dir.acr/", "/dir/"] {
+        assert_eq!(pod.put(OWNER, dir).await, StatusCode::CREATED);
+    }
+    for (agent, path, expected) in [
+        (WRITER, "/note.ACL", r#"user="read",public="""#),
+        (
+            OWNER,
+            "/note.ACL",
+            r#"user="read write append control",public="""#,
+        ),
+        (
+            CONTROLLER,
+            "/note.ACL",
+            r#"user="read append control",public="""#,
+        ),
+        (
+            WRITER,
+            "/note",
+            r#"user="read write append",public="append""#,
+        ),
+        // A member can still be posted.
+        (WRITER, "/dir.acr/", r#"user="read append",public="append""#),
+        (
+            WRITER,
+            "/dir/",
+            r#"user="read write append",public="append""#,
+        ),
+    ] {
+        assert_eq!(pod.wac_allow(agent, path).await, expected, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn a_put_or_patch_of_an_ordinary_name_is_unchanged() {
     let pod = Pod::new(&[]).await;
     for name in ["note.ttl", "aclremap", "acl", "a%2Facl", "x%20y"] {
@@ -303,6 +398,10 @@ async fn a_restore_recreates_such_a_name_only_with_control() {
         );
         let (status, ..) = pod.call(WRITER, "POST", "/.trash/", &json, &restore).await;
         assert_eq!(status, by_writer, "{path}");
+        let (status, ..) = pod
+            .call(CONTROLLER, "POST", "/.trash/", &json, &restore)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
         if by_writer != StatusCode::CREATED {
             let (status, ..) = pod.call(OWNER, "POST", "/.trash/", &json, &restore).await;
             assert_eq!(status, StatusCode::CREATED, "{path}");

@@ -38,7 +38,8 @@ pub mod wac_allow;
 
 pub use acl::{AclScope, Requester};
 pub use mode::{
-    create_mode, is_acl_resource, mode_for_operation, names_control_document, AccessMode,
+    is_acl_resource, mode_for_operation, names_control_document, write_also_requires_control,
+    AccessMode,
 };
 pub use wac::{AclCandidate, Decision, ReadDecision, WacAuthorizer};
 pub use wac_allow::{wac_allow_header, EffectivePermissions};

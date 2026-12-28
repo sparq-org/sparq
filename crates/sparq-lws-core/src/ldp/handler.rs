@@ -42,7 +42,9 @@ use crate::acl_cache::AclCache;
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, ReadDecision, WacAuthorizer};
 use crate::authz::wac_allow::wac_allow_header;
-use crate::authz::{create_mode, mode_for_operation, names_control_document, AccessMode};
+use crate::authz::{
+    mode_for_operation, names_control_document, write_also_requires_control, AccessMode,
+};
 use crate::error::ServerError;
 use crate::ldp::conditional;
 use crate::ldp::content::{
@@ -360,7 +362,8 @@ impl<S: Store> LdpState<S> {
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
         let required = mode_for_operation(method, &target.iri, target.is_container);
-        self.authorize_mode(target, required, token, origin).await
+        self.authorize_mode(&target.iri, required, token, origin)
+            .await
     }
 
     /// Single-pass READ authorization over ONE combined read-plan round-trip (read-2 —
@@ -474,25 +477,48 @@ impl<S: Store> LdpState<S> {
     /// sequential k+1 per-candidate probes (see [`authorize_planned_iri`](Self::authorize_planned_iri)).
     async fn authorize_mode(
         &self,
-        target: &LdpTarget,
+        target_iri: &str,
         required: AccessMode,
         token: &VerifiedToken,
         origin: Option<&str>,
     ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
         // An `.acl` resource is governed by Control regardless of the operation/content.
-        let required = if crate::authz::is_acl_resource(&target.iri) {
+        let required = if crate::authz::is_acl_resource(target_iri) {
             AccessMode::Control
         } else {
             required
         };
         match self
-            .authorize_planned_iri(&target.iri, required, token, origin)
+            .authorize_planned_iri(target_iri, required, token, origin)
             .await?
         {
             Decision::Allow(modes) => Ok(modes),
             Decision::Unauthenticated => Err(self.unauthenticated()),
             Decision::Forbidden => Err(ServerError::Forbidden),
         }
+    }
+
+    /// [`authorize_mode`](Self::authorize_mode) for a write that can create `target_iri`: where the
+    /// name is another spelling of an access-control document's, the requester needs `required` AND
+    /// `acl:Control` ([`write_also_requires_control`]).
+    pub(crate) async fn authorize_write(
+        &self,
+        target_iri: &str,
+        required: AccessMode,
+        token: &VerifiedToken,
+        origin: Option<&str>,
+    ) -> Result<std::collections::BTreeSet<AccessMode>, ServerError> {
+        let granted = self
+            .authorize_mode(target_iri, required, token, origin)
+            .await?;
+        if write_also_requires_control(target_iri) && !granted.contains(&AccessMode::Control) {
+            return Err(if token.web_id.is_none() {
+                self.unauthenticated()
+            } else {
+                ServerError::Forbidden
+            });
+        }
+        Ok(granted)
     }
 
     /// Run WAC for an EXPLICIT (`target_iri`, mode), where `target_iri` may be a synthetic container
@@ -973,8 +999,8 @@ async fn serve_read_once<S: Store>(
     add_acl_link(&mut out, &target);
     // WAC-Allow (Solid Protocol): advertise the requester's + the public's effective access modes for
     // this target. Both audiences were resolved by `authorize_read` above in the SAME pass as the
-    // access decision (no second ACL walk/read/parse) — `perms` is serialised directly.
-    let wac_allow = wac_allow_header(&perms);
+    // access decision (no second ACL walk/read/parse).
+    let wac_allow = wac_allow_header(&perms.advertised_for(&target.iri));
     set_str(&mut out, HeaderName::from_static("wac-allow"), &wac_allow);
 
     // READ preconditions (RFC 9110 §13), evaluated AFTER authorization (so a 304 can never leak the
@@ -1164,14 +1190,16 @@ pub async fn put_handler<S: Store>(
     //    a server-opaque, collision-free name — the containment-mutating create primitive). Documented
     //    in the ADR.
     //  - **`.acl` target**: routes to `acl:Control` on the protected resource (managing access rules) —
-    //    `mode_for_operation`/`authorize` already override the mode to Control for an `.acl`, and for a
-    //    PUT to any other spelling of an access-control document's name (`create_mode`).
+    //    `authorize_write` overrides the mode to Control for an `.acl`, and asks for Control as well
+    //    as Write for any other spelling of an access-control document's name.
     //
     // Authorize BEFORE any target-dependent `meta()`/existence probe (the V1 timing closure): the
     // under-authorized denial is returned with no observable dependence on whether the target exists,
     // and the access decision itself reads ONLY `.acl` resources (never the target's own bytes/meta).
     let origin = request_origin(&headers);
-    let granted = state.authorize("PUT", &target, &token, origin).await?;
+    let granted = state
+        .authorize_write(&target.iri, AccessMode::Write, &token, origin)
+        .await?;
 
     // V4 (`research/lws-design-records.md` §6): a conditional precondition is a
     // CONTENT/MEMBERSHIP-derived validator — a requester lacking `acl:Read` on the target must NOT
@@ -1504,7 +1532,7 @@ pub(crate) async fn delete_resource<S: Store>(
     };
     let origin = request_origin(&headers);
     let granted = state
-        .authorize_mode(&target, target_mode, &token, origin)
+        .authorize_mode(&target.iri, target_mode, &token, origin)
         .await?;
     if !is_acl {
         let parent = state.nearest_existing_container(&target.iri).await?;
@@ -1715,8 +1743,8 @@ pub async fn patch_handler<S: Store>(
     // under-authorized requester:
     //  - an INSERT-ONLY patch (no `solid:deletes`) needs `acl:Append`;
     //  - a patch with ANY delete needs `acl:Write` (a delete removes existing triples);
-    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override), and so does any other
-    //    spelling of an access-control document's name (`create_mode`).
+    //  - an `.acl` target needs `acl:Control` (the `authorize_mode` override); any other spelling of
+    //    an access-control document's name needs `acl:Control` too (`authorize_write`).
     //
     // This UNIFIES the prior create-vs-modify split (which authorized create-on-PATCH via
     // `authorize_create` = parent-`acl:Append`). That split was the **V3** existence oracle: an agent
@@ -1738,9 +1766,8 @@ pub async fn patch_handler<S: Store>(
     } else {
         AccessMode::Append
     };
-    let required = create_mode(&target.iri, required);
     let granted = state
-        .authorize_mode(&target, required, &token, origin)
+        .authorize_write(&target.iri, required, &token, origin)
         .await?;
 
     // V4 (`research/lws-design-records.md` §6) — the `solid:where` READ-gate. A patch carrying a

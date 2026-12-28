@@ -81,15 +81,12 @@ pub fn names_control_document(iri: &str) -> bool {
     is_control_document_name(path)
 }
 
-/// The mode a write that can create `target` requires, given the `mode` the operation asks for: a
-/// name that reads as an access-control document in any spelling takes [`AccessMode::Control`].
-/// Decided on the name alone, so a create and an overwrite are refused alike.
-pub fn create_mode(target: &str, mode: AccessMode) -> AccessMode {
-    if names_control_document(target) {
-        AccessMode::Control
-    } else {
-        mode
-    }
+/// Whether a write that can create `iri` requires [`AccessMode::Control`] IN ADDITION to its own
+/// mode: `iri` reads as an access-control document but is not the `.acl` that governs access (where
+/// Control alone decides, [`mode_for_operation`]). Decided on the name alone, so a create and an
+/// overwrite are refused alike.
+pub fn write_also_requires_control(iri: &str) -> bool {
+    names_control_document(iri) && !is_acl_resource(iri)
 }
 
 /// Map an HTTP method + target to the single WAC [`AccessMode`] the operation requires.
@@ -100,9 +97,8 @@ pub fn create_mode(target: &str, mode: AccessMode) -> AccessMode {
 ///  - `POST` to a **container** → [`AccessMode::Append`] (adding a member is appending; `Write`
 ///    subsumes `Append`, so a writer also satisfies it). `POST` to a non-container → `Write` (the
 ///    handler rejects it on other grounds anyway).
-///  - `PUT`/`PATCH` → [`AccessMode::Write`], or [`AccessMode::Control`] where the name reads as an
-///    access-control document in any spelling ([`create_mode`]).
-///  - `DELETE` (and anything else that mutates) → [`AccessMode::Write`].
+///  - `PUT`/`PATCH`/`DELETE` (and anything else that mutates) → [`AccessMode::Write`]. A `PUT` or
+///    `PATCH` can need Control as well: [`write_also_requires_control`].
 ///
 /// `is_container` is whether the target IRI names a container (trailing slash); it only affects POST.
 pub fn mode_for_operation(method: &str, target: &str, is_container: bool) -> AccessMode {
@@ -118,8 +114,7 @@ pub fn mode_for_operation(method: &str, target: &str, is_container: bool) -> Acc
                 AccessMode::Write
             }
         }
-        "PUT" | "PATCH" => create_mode(target, AccessMode::Write),
-        // DELETE and any other mutating verb.
+        // PUT, PATCH, DELETE, and any other mutating verb.
         _ => AccessMode::Write,
     }
 }
@@ -170,27 +165,21 @@ mod tests {
     }
 
     #[test]
-    fn a_write_that_can_create_a_control_document_requires_control() {
+    fn control_is_additional_for_every_spelling_but_dot_acl() {
         for target in [
             "https://pod.example/a/secret.acr",
             "https://pod.example/a/secret.ACL",
             "https://pod.example/a/secret%2Eacl",
             "https://pod.example/a/secret.acl/",
         ] {
-            for method in ["PUT", "PATCH"] {
-                assert_eq!(
-                    mode_for_operation(method, target, false),
-                    AccessMode::Control,
-                    "{method} {target}"
-                );
-            }
-            // Only `.acl` itself governs access, so what is stored under the other names is read
-            // and deleted like any resource.
-            assert_eq!(mode_for_operation("GET", target, false), AccessMode::Read);
-            assert_eq!(
-                mode_for_operation("DELETE", target, false),
-                AccessMode::Write
-            );
+            assert!(write_also_requires_control(target), "{target}");
+            assert_eq!(mode_for_operation("PUT", target, false), AccessMode::Write);
+        }
+        for target in [
+            "https://pod.example/a/secret.acl",
+            "https://pod.example/a/secret",
+        ] {
+            assert!(!write_also_requires_control(target), "{target}");
         }
     }
 
