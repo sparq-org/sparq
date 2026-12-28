@@ -834,6 +834,18 @@ mod tests {
         );
     }
 
+    // A parameter bound to a literal in a subject slot yields no RDF triple.
+    #[test]
+    fn update_literal_bound_as_a_subject_writes_nothing() {
+        let pu = PreparedUpdate::parse(
+            "INSERT { ?who <http://ex/note> 1 . <http://ex/x> <http://ex/note> ?who } WHERE { }",
+        )
+        .unwrap()
+        .bind("who", value::string("bob"))
+        .unwrap();
+        assert_eq!(update_prepared(&g(), &pu).unwrap().len(), g().len() + 1);
+    }
+
     // UPDATE in place over the bound algebra.
     #[test]
     fn update_in_place_prepared_works() {

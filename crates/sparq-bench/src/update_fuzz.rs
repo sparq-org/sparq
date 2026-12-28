@@ -149,7 +149,7 @@
 //! Every case is reproducible from its seed; on failure the log carries
 //! `MISMATCH seed=N` lines plus a `FIRST FAILING CASE:` block (the same
 //! machine-parseable contract as `fuzz.rs`, consumed by
-//! `scripts/ci-file-differential-failure.py`).
+//! `scripts/ci_report_finding.py`).
 
 use oxigraph::store::Store;
 use oxrdf::vocab::xsd;
@@ -1460,7 +1460,7 @@ pub fn run(seed_start: u64, count: u64) {
             Err(detail) => {
                 mismatch += 1;
                 // One machine-greppable line per failing seed (the contract
-                // scripts/ci-file-differential-failure.py parses).
+                // scripts/ci_report_finding.py parses).
                 eprintln!("MISMATCH seed={}", seed);
                 if first_repro.is_none() {
                     first_repro = Some(format!("seed={}\n{}", seed, detail));

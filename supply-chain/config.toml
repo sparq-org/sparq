@@ -28,6 +28,9 @@ audit-as-crates-io = true
 [policy.ark-relations]
 audit-as-crates-io = true
 
+[policy."i_overlay:4.5.2"]
+audit-as-crates-io = true
+
 [policy.risc0-build]
 audit-as-crates-io = true
 
