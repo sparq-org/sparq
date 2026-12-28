@@ -52,7 +52,25 @@ root context cache works with either setting.
 The value type is the crate's own tiny `Json` AST (no `serde_json`). Parse with
 `Json::parse(&str)`, render with `value.write(&mut String)`. `Json::parse` rejects arrays
 and objects nested deeper than `json::MAX_DEPTH` with a `JsonParseError`, so the recursive
-walks over a parsed value stay within the stack.
+walks over a parsed value stay within the stack. Before handing untrusted bytes to a JSON-LD
+processor that recurses (such as `oxjsonld`), run `untrusted::check_untrusted_jsonld(bytes)`:
+an iterative check that refuses, with a `JsonParseError` instead of a stack overflow, arrays
+and objects nested more than `json::MAX_UNTRUSTED_NESTING` (128) deep and term definitions in
+a `@context` that chain more than 128 long (`{"t0": "t1:x", "t1": "t2:x", …}`), a `@context`
+array of more than 128 entries, and `@import` (which merges another document's terms into a
+context, so neither document alone shows a chain). It also refuses a document that would make
+`oxjsonld` hold memory or do work out of proportion to its size, such as one long `@vocab` written out
+for thousands of keys, or a large array deep inside other objects; pass the length of a long base IRI
+with `check_untrusted_jsonld_with_base`. And it refuses `@list` or `@set` directly inside a term whose
+`@container` is `@graph`, on which `oxjsonld` panics, a `@context` that puts a keyword together from
+parts, such as `"@vocab": "@"`, and a term whose IRI is empty. `untrusted::is_limit(message)` tells such a refusal from a syntax error. Then read the parser's quads through `untrusted::limited(bytes.len(), quads)`,
+which stops when their text passes the same limit. `rdf_text` has the same text limits for Turtle,
+TriG, N-Triples, N-Quads and N3. The check returns a `RecursionCost`; when remote contexts are loaded,
+check each and add their `total()`s, and check the document with
+`check_untrusted_jsonld_with_contexts`, which takes the context documents too.
+`json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
+arrives in pieces. The `sparq-core` JSON-LD loaders, the Solid/LWS server and the wasm
+`loadJsonLdWithContexts` run it on every JSON-LD document.
 
 ### The four operations
 

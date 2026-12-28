@@ -130,3 +130,18 @@ fn malformed_shapes_are_a_tool_error_not_a_protocol_error() {
         .as_str()
         .is_some_and(|text| text.contains("invalid SHACL shapes graph")));
 }
+
+#[test]
+fn shapes_that_expand_far_beyond_their_size_are_refused() {
+    let shapes = |uses: usize| {
+        let long = "a".repeat(50_000);
+        format!("@prefix p: <http://e/{long}/> .\n{}", "p:s p:p p:o .\n".repeat(uses))
+    };
+    let mut server = server(DATA_MISSING_NAME);
+    let refused = |response: &Value| {
+        response["result"]["isError"] == true
+            && response["result"]["content"][0]["text"].as_str().is_some_and(|text| text.contains("expand"))
+    };
+    assert!(refused(&validate(&mut server, json!(shapes(20_000)))));
+    assert!(!refused(&validate(&mut server, json!(shapes(10)))));
+}
