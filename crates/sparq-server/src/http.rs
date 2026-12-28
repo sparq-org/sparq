@@ -59,6 +59,9 @@ use crate::exec::{
     apply_update_dataset, prepare_parsed, DatasetOverride, ParsedQuery, PrepareError, QueryForm,
     UpdateDatasetError, UsingOverride,
 };
+#[cfg(feature = "http2")]
+use crate::client_progress::SocketProgress;
+use crate::client_progress::{ClientProgress, ObservedStream};
 use crate::negotiate::{
     negotiate_graph, negotiate_graph_or_406, negotiate_or_406, Format, GraphFormat,
 };
@@ -274,15 +277,24 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Maximum in-flight requests; excess requests are shed with 429.
     pub max_concurrent: usize,
-    /// How many streamed JSON SELECTs may wait for a slow client while they are all that keeps
-    /// a superseded store generation in memory. Default 4.
-    ///
-    /// It matters only when the store is written while a client reads slowly. Such a stream
-    /// first buffers the rest of its result (up to 8 MiB, or `max_query_bytes` if smaller) so
-    /// that the generation can be released. A result that does not fit needs one of these
-    /// permits; without one the client must keep reading, and is cut off when it does not take
-    /// the next piece (at most 2 MiB) within 10 seconds. `0` grants no permits.
+    /// How many streamed JSON SELECTs may stay paused for longer than
+    /// [`stale_stream_timeout`](Self::stale_stream_timeout). `0` allows none. Default 4.
     pub max_stale_streams: usize,
+    /// How long the client of a streamed JSON SELECT may accept no bytes while its stream is all
+    /// that keeps a superseded store generation in memory. Default 60 seconds; `None` never cuts
+    /// a client off for this.
+    ///
+    /// It matters only when the store is written during the response and the rest of the result
+    /// is too large to buffer (8 MiB, or `max_query_bytes` if smaller). Any bytes the client's
+    /// system acknowledges restart the time, so a client that keeps accepting them is never cut
+    /// off, however slow.
+    /// A client that pauses for longer needs one of the
+    /// [`max_stale_streams`](Self::max_stale_streams) permits until it reads again; without one
+    /// its response is truncated with reason `snapshot-pressure`.
+    ///
+    /// The cost is memory: a slow client that keeps reading holds its generation until its
+    /// result is evaluated or `query_timeout` ends it.
+    pub stale_stream_timeout: Option<Duration>,
     /// (sq-2gqr) **Slow-loris guard — connection header-read deadline.** The maximum
     /// time a freshly-accepted HTTP/1 connection may take to transmit its COMPLETE request-header
     /// block. A client that dribbles headers byte-by-byte (the classic slow-loris) otherwise holds
@@ -919,6 +931,7 @@ impl Default for ServerConfig {
             max_concurrent: 32,
             // #3119: as many again as the generations the ring keeps for itself.
             max_stale_streams: sparq_serve::DEFAULT_RETAIN,
+            stale_stream_timeout: Some(Duration::from_secs(60)),
             // sq-2gqr: a 15s header-read deadline closes the slow-loris hole ON by
             // default. `axum::serve` configures hyper's auto-Builder WITHOUT a timer, so hyper's
             // own 30s header_read_timeout default is inert (it requires a Timer) — meaning the
@@ -1158,7 +1171,8 @@ impl ServerConfig {
     /// writer-side WHERE deadline that bounds writer-queue head-of-line blocking from a slow
     /// UPDATE; seconds, `0`/unset disables — the update WHERE budget is then the plain
     /// `query_timeout`), `SPARQ_MAX_BODY_BYTES`, `SPARQ_MAX_CONCURRENT`,
-    /// `SPARQ_MAX_STALE_STREAMS`,
+    /// `SPARQ_MAX_STALE_STREAMS`, `SPARQ_STALE_STREAM_TIMEOUT` (seconds; `0` disables,
+    /// default 60),
     /// `SPARQ_HEADER_READ_TIMEOUT` (sq-2gqr: the slow-loris connection header-read
     /// deadline in seconds; `0` disables, default 15),
     /// `SPARQ_BODY_READ_TIMEOUT` (sq-lodb: the slow-body request-body read/idle
@@ -1202,6 +1216,9 @@ impl ServerConfig {
         }
         if let Some(n) = env_parse::<usize>("SPARQ_MAX_STALE_STREAMS") {
             cfg.max_stale_streams = n;
+        }
+        if let Some(secs) = env_parse::<u64>("SPARQ_STALE_STREAM_TIMEOUT") {
+            cfg.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
         }
         // sq-2gqr: slow-loris header-read deadline (seconds); `0` disables it (an
         // unbounded header read, the pre-fix behaviour), anything else sets the deadline.
@@ -2638,11 +2655,12 @@ fn spawn_server_writer(
     Arc::new(Writer::spawn(ring, applier, config))
 }
 
-/// A handle on the ring that serves requests; under `backup` it follows an online restore.
+/// A handle on the ring that serves requests. Under `backup` it follows an online restore, and is
+/// weak so that a streaming worker cannot keep the writer, and its lock on a durable store, alive.
 #[cfg(not(feature = "backup"))]
 pub(crate) type ServingRing = Arc<GenerationRing<Graph>>;
 #[cfg(feature = "backup")]
-pub(crate) type ServingRing = Arc<ArcSwap<ServingCore>>;
+pub(crate) type ServingRing = std::sync::Weak<ArcSwap<ServingCore>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -3136,7 +3154,7 @@ impl AppState {
         #[cfg(feature = "backup")]
         let core = Arc::new(ArcSwap::from_pointee(ServingCore { ring, writer }));
         #[cfg(feature = "backup")]
-        let serving = Arc::clone(&core);
+        let serving = Arc::downgrade(&core);
         #[cfg(not(feature = "backup"))]
         let serving = Arc::clone(&ring);
         let stale_pins = Arc::new(StalePins::new(serving, &config));
@@ -5423,6 +5441,7 @@ where
             }
         };
 
+        let (stream, socket) = ObservedStream::new(stream);
         let io = TokioIo::new(stream);
         // sq-lodb: apply the (optional) slow-body read/idle deadline around this
         // connection's clone of the router, then hand the composed tower service to hyper.
@@ -5430,6 +5449,7 @@ where
         let service = ServiceBuilder::new()
             .layer(Extension(ConnectInfo(remote)))
             .layer(body_timeout_layer.clone())
+            .map_response(move |response| ClientProgress::attach(response, &socket))
             .service(app.clone());
         let hyper_service = TowerToHyperService::new(service);
         let signal_tx = signal_tx.clone();
@@ -5591,6 +5611,7 @@ where
         let signal_tx = signal_tx.clone();
         let close_rx = close_tx.subscribe();
         let tls_acceptor = tls_acceptor.clone();
+        let (stream, socket) = ObservedStream::new(stream);
         tokio::spawn(async move {
             if let Some(acceptor) = tls_acceptor {
                 // A peer that never completes TLS must not prevent shutdown from draining. The
@@ -5606,8 +5627,7 @@ where
                     Ok(stream) => {
                         serve_auto_connection(
                             stream,
-                            remote,
-                            TransportScheme::Https,
+                            Peer { remote, transport: TransportScheme::Https, socket },
                             app,
                             header_read_timeout,
                             body_read_timeout,
@@ -5622,8 +5642,7 @@ where
             } else {
                 serve_auto_connection(
                     stream,
-                    remote,
-                    TransportScheme::Http,
+                    Peer { remote, transport: TransportScheme::Http, socket },
                     app,
                     header_read_timeout,
                     body_read_timeout,
@@ -5644,12 +5663,19 @@ where
     Ok(())
 }
 
+/// What [`serve_auto_connection`] tells the requests and responses of one connection about it.
+#[cfg(feature = "http2")]
+struct Peer {
+    remote: std::net::SocketAddr,
+    transport: TransportScheme,
+    socket: Arc<SocketProgress>,
+}
+
 /// sq-oprna.6: one auto-detected HTTP/1.1 or HTTP/2 connection.
 #[cfg(feature = "http2")]
 async fn serve_auto_connection<I>(
     stream: I,
-    remote: std::net::SocketAddr,
-    transport: TransportScheme,
+    Peer { remote, transport, socket }: Peer,
     app: Router,
     header_read_timeout: Option<Duration>,
     body_read_timeout: Option<Duration>,
@@ -5670,6 +5696,7 @@ async fn serve_auto_connection<I>(
         .layer(Extension(ConnectInfo(remote)))
         .layer(Extension(transport))
         .layer(body_timeout_layer)
+        .map_response(move |response| ClientProgress::attach(response, &socket))
         .service(app);
     let hyper_service = TowerToHyperService::new(service);
     let io = TokioIo::new(stream);
@@ -7358,8 +7385,8 @@ pub(crate) enum SendStop {
     Deadline,
     /// The query was cancelled (`DELETE /queries/{id}`) while the worker waited.
     Cancelled,
-    /// The client stopped reading while its stream held a superseded generation without a
-    /// permit (see [`crate::stream_pin`]).
+    /// The client paused for too long while its stream held a superseded generation (see
+    /// [`crate::stream_pin`]).
     Stalled,
 }
 
@@ -7399,9 +7426,8 @@ struct StreamOutcome {
     complete: std::sync::atomic::AtomicBool,
     /// The engine-style abort message for a stream that ended without a terminal item.
     stop: std::sync::OnceLock<String>,
-    /// How many pieces of a SELECT body the connection has taken: shows a waiting worker that
-    /// a slow client is still reading.
-    taken: std::sync::atomic::AtomicUsize,
+    /// Shows a waiting SELECT worker that a slow client is still reading.
+    client: Arc<ClientProgress>,
 }
 
 impl StreamOutcome {
@@ -7632,8 +7658,9 @@ fn qvalue_is_positive(raw: &str) -> bool {
 }
 
 /// A chunk of twice this size or more goes to the connection in pieces, so that a slow client's
-/// progress shows: the parallel serialiser emits chunks of many megabytes.
-const BODY_PIECE_BYTES: usize = 1024 * 1024;
+/// progress shows even where the socket is not observed (HTTP/3): the parallel serialiser emits
+/// chunks of many megabytes.
+const BODY_PIECE_BYTES: usize = 64 * 1024;
 
 /// (sq-7d3dj.26) Where a [`StreamingJsonBody`] is in its lifecycle.
 #[derive(Clone, Copy)]
@@ -7673,7 +7700,7 @@ enum BodyState {
 ///    design forbids.
 /// 2. **A signal the client cannot miss.** If the client negotiated trailers (`TE: trailers`)
 ///    the body closes normally and emits `X-Sparq-Truncated: <reason>` (`deadline` | `max-rows`
-///    | `max-bytes` | `cancelled` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
+///    | `max-bytes` | `cancelled` | `snapshot-pressure` | `panic` | `error`), or `X-Sparq-Complete: true` on the happy
 ///    path. If it did not — hyper would drop a trailers frame anyway — the body instead FAILS
 ///    the frame, which aborts the chunked stream without its terminating zero-length chunk, so
 ///    the client sees a transport error. Either way the truncation is loud.
@@ -7790,7 +7817,7 @@ impl http_body::Body for StreamingJsonBody {
                     };
                     match item {
                         StreamItem::Chunk(mut bytes) => {
-                            this.outcome.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            this.outcome.client.piece_taken();
                             // The rest keeps at least one piece, so the document-closing bytes
                             // stay together at its end.
                             if this.held.is_none() && bytes.len() >= 2 * BODY_PIECE_BYTES {
@@ -7913,7 +7940,7 @@ async fn stream_select_json(
         let _held = held;
         with_engine_scope_allow(&allow, || {
             let StreamPin { gen, stale } = pin;
-            let mut sender = PinnedSender::new(&gen, &stale, &limits, &tx, &worker_outcome.taken);
+            let mut sender = PinnedSender::new(&gen, &stale, &limits, &tx, &worker_outcome.client);
             let mut stopped = false;
             let mut sink = |chunk: String| match sender.push(chunk) {
                 Ok(()) => std::ops::ControlFlow::Continue(()),
@@ -7933,9 +7960,8 @@ async fn stream_select_json(
                 return;
             }
             // The rest is owned text: release the generation before waiting for the client.
-            let (backlog, permit) = sender.finish();
+            let backlog = sender.finish();
             drop(gen);
-            drop(permit);
             for piece in backlog {
                 if let Err(stop) = limits.send(&tx, StreamItem::Chunk(piece)) {
                     worker_outcome.record_stop(stop);
@@ -8031,6 +8057,7 @@ async fn stream_select_json(
                 std::collections::VecDeque::with_capacity(2);
             queued.push_back(StreamItem::Chunk(first));
             queued.push_back(StreamItem::Chunk(second));
+            let client = Arc::clone(&outcome.client);
             let body = axum::body::Body::new(StreamingJsonBody {
                 queued,
                 rx: Some(rx),
@@ -8041,7 +8068,8 @@ async fn stream_select_json(
             });
             let builder = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, ct);
+                .header(header::CONTENT_TYPE, ct)
+                .extension(client);
             // RFC 9110 §6.6.1: announce the trailer fields that may follow the body, so a
             // client knows to look for the completeness verdict. Only for a client that
             // negotiated them — hyper drops the frame otherwise.
@@ -14112,6 +14140,21 @@ mod from_env_tests {
         let result = ServerConfig::from_env();
         std::env::remove_var("SPARQ_MAX_STALE_STREAMS");
         assert_eq!(result.unwrap().max_stale_streams, 0, "0 is a valid value: no permits");
+    }
+
+    #[test]
+    fn from_env_reads_sparq_stale_stream_timeout() {
+        let _env = env_guard();
+        for (value, expected) in [("0", None), ("7", Some(std::time::Duration::from_secs(7)))] {
+            std::env::set_var("SPARQ_STALE_STREAM_TIMEOUT", value);
+            let result = ServerConfig::from_env();
+            std::env::remove_var("SPARQ_STALE_STREAM_TIMEOUT");
+            assert_eq!(result.unwrap().stale_stream_timeout, expected, "0 turns the limit off");
+        }
+        assert_eq!(
+            ServerConfig::default().stale_stream_timeout,
+            Some(std::time::Duration::from_secs(60))
+        );
     }
 
     #[test]

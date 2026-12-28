@@ -9,12 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **sparq-server:** slow readers no longer keep superseded store generations in memory
-  while the store is being written. Materialised results release their generation before
-  sending. A streamed JSON SELECT buffers a bounded remainder; larger ones need one of
-  `ServerConfig::max_stale_streams` permits (`--max-stale-streams`,
-  `SPARQ_MAX_STALE_STREAMS`, default 4) or a client that keeps reading, and are otherwise
-  truncated with reason `snapshot-pressure`.
+- **sparq-server:** paused clients no longer keep superseded store generations in memory
+  indefinitely while the store is being written. Materialised results release their generation
+  before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client
+  accepts no bytes for `ServerConfig::stale_stream_timeout` (`--stale-stream-timeout`,
+  `SPARQ_STALE_STREAM_TIMEOUT`, default 60 seconds, `0` = off), it needs one of
+  `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
+  default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
+  bytes is not cut off by this, however slow.
 
 - **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
   or explicit combined-budget selection. The default infers it from the existing

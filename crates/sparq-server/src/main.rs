@@ -7,7 +7,7 @@
 //!                [--persist DIR]
 //!                [--auth-token TOKEN] [--auth-token-read]
 //!                [--query-timeout SECS] [--update-where-timeout SECS] [--max-body-bytes N] [--max-concurrent N]
-//!                [--max-stale-streams N]
+//!                [--max-stale-streams N] [--stale-stream-timeout SECS]
 //!                [--max-results N] [--max-query-rows N] [--max-decompress-ratio N]
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
@@ -88,8 +88,11 @@
 //!                             unchanged. [on, env SPARQ_ADAPTIVE_COMMIT=0 to disable]
 //!   --max-body-bytes N        maximum request body in bytes              [1048576, env SPARQ_MAX_BODY_BYTES]
 //!   --max-concurrent N        maximum in-flight requests (429 beyond)    [32, env SPARQ_MAX_CONCURRENT]
-//!   --max-stale-streams N     how many streamed SELECTs may wait for a slow client while they keep
-//!                             a superseded store generation in memory [4, env SPARQ_MAX_STALE_STREAMS]
+//!   --stale-stream-timeout S  how many SECONDS a client may pause while its streamed SELECT keeps a
+//!                             superseded store generation in memory; a client that keeps accepting bytes
+//!                             is never cut off by it; 0 disables   [60, env SPARQ_STALE_STREAM_TIMEOUT]
+//!   --max-stale-streams N     how many such clients may pause for longer than that
+//!                             (0 = none)                           [4, env SPARQ_MAX_STALE_STREAMS]
 //!   --header-read-timeout S   [sq-2gqr] slow-loris guard: max SECONDS a connection may take
 //!                             to send its complete request-header block (closes the connection +
 //!                             frees the concurrency slot if exceeded), 0 disables
@@ -304,6 +307,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--max-stale-streams" => {
                 config.max_stale_streams = parse_flag(&mut args, "--max-stale-streams")?
+            }
+            "--stale-stream-timeout" => {
+                let secs: u64 = parse_flag(&mut args, "--stale-stream-timeout")?;
+                config.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
             }
             // sq-2gqr: slow-loris connection header-read deadline (seconds); 0 disables
             // it (unbounded header read — the pre-fix behaviour). Default 15s. See
@@ -652,7 +659,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
                      [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
                      [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
-                     [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] \
+                     [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
                      [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
@@ -936,7 +943,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     eprintln!("loaded {} triples", graph.len());
     eprintln!(
-        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} max-results={} \
+        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} stale-stream-timeout={} max-results={} \
          max-query-rows={} max-query-bytes={} max-decompress-ratio={}x max-subscriptions={} \
          max-subscriptions-per-conn={}",
         config
@@ -957,6 +964,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.max_body_bytes,
         config.max_concurrent,
         config.max_stale_streams,
+        config
+            .stale_stream_timeout
+            .map_or("off".into(), |t| format!("{}s", t.as_secs())),
         config.max_results.map_or("off".into(), |n| n.to_string()),
         // sq-ebii/sq-s5is: memory caps (row + byte) + decompression-ratio cap.
         config

@@ -11,23 +11,27 @@
 //! 1. The worker buffers the rest of the result, up to [`BUFFER_BYTES`], instead of waiting.
 //!    Most results then finish evaluating and the generation is released; the buffered bytes
 //!    are sent at the client's pace.
-//! 2. A result that does not fit needs one of the
-//!    [`max_stale_streams`](crate::ServerConfig::max_stale_streams) permits to keep waiting.
-//! 3. Without a permit the client has to keep reading: it is cut off (a reported truncation,
-//!    never a short result that looks complete) when it does not take the next piece, at
-//!    most 2 MiB, within [`STALL`].
+//! 2. A result that does not fit is sent while it is evaluated, for as long as the client keeps
+//!    accepting bytes, however slowly ([`ClientProgress`]).
+//! 3. A client that accepts nothing for
+//!    [`stale_stream_timeout`](crate::ServerConfig::stale_stream_timeout) needs one of the
+//!    [`max_stale_streams`](crate::ServerConfig::max_stale_streams) permits to stay paused, and
+//!    returns it when it reads again. Without one it is cut off: a reported truncation, never a
+//!    short result that looks complete.
 //!
 //! Nothing here blocks: permits are only ever tried, the ring lock is held for one lookup, and
 //! the writer never waits for a reader. A client that keeps up never reaches any of it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, Semaphore};
 
+use crate::client_progress::ClientProgress;
 use crate::http::{
     PinnedGen, SendLimits, SendStop, ServerConfig, ServingRing, StreamItem, STREAM_SEND_POLL,
 };
@@ -36,19 +40,18 @@ use crate::http::{
 /// `max_query_bytes` lowers it.
 const BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
-/// How long a client may take over the next piece of its result while its stream holds a
-/// superseded generation without a permit.
-const STALL: Duration = Duration::from_secs(10);
-
 /// The server-wide limits on streams that hold a superseded generation.
 pub(crate) struct StalePins {
     ring: ServingRing,
     permits: Semaphore,
     buffer_bytes: usize,
-    stall: Duration,
-    /// How often a waiting stream found no permit.
+    idle_limit: Option<Duration>,
+    /// How often a waiting stream saw its client accept more.
     #[cfg(test)]
-    refused: AtomicUsize,
+    progressed: AtomicUsize,
+    /// How many seconds the tests have moved the clock forward.
+    #[cfg(test)]
+    skipped: AtomicU64,
 }
 
 impl StalePins {
@@ -59,17 +62,28 @@ impl StalePins {
             buffer_bytes: config
                 .max_query_bytes
                 .map_or(BUFFER_BYTES, |max| max.min(BUFFER_BYTES)),
-            stall: STALL,
+            idle_limit: config.stale_stream_timeout,
             #[cfg(test)]
-            refused: Default::default(),
+            progressed: Default::default(),
+            #[cfg(test)]
+            skipped: Default::default(),
         }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + Duration::from_secs(self.skipped.load(Ordering::SeqCst));
+        #[cfg(not(test))]
+        Instant::now()
     }
 
     /// Whether the serving ring itself still holds `gen`. Compared by identity: an online
     /// restore starts a new ring whose numbers can repeat.
     fn retains(&self, gen: &PinnedGen) -> bool {
         #[cfg(feature = "backup")]
-        let ring = &self.ring.load().ring;
+        let Some(ring) = self.ring.upgrade().map(|core| core.load().ring.clone()) else {
+            return false;
+        };
         #[cfg(not(feature = "backup"))]
         let ring = &self.ring;
         ring.at(gen.number())
@@ -90,11 +104,9 @@ pub(crate) struct PinnedSender<'g, 'a> {
     stale: &'a StalePins,
     limits: &'a SendLimits,
     tx: &'a mpsc::Sender<StreamItem>,
-    /// How many pieces of the body the connection has taken so far.
-    taken: &'a AtomicUsize,
+    client: &'a ClientProgress,
     /// Set once the ring has dropped `gen`; it never takes a generation back.
     superseded: bool,
-    permit: Option<SemaphorePermit<'a>>,
     backlog: VecDeque<Bytes>,
     backlog_bytes: usize,
 }
@@ -105,16 +117,15 @@ impl<'g, 'a> PinnedSender<'g, 'a> {
         stale: &'a StalePins,
         limits: &'a SendLimits,
         tx: &'a mpsc::Sender<StreamItem>,
-        taken: &'a AtomicUsize,
+        client: &'a ClientProgress,
     ) -> Self {
         Self {
             gen,
             stale,
             limits,
             tx,
-            taken,
+            client,
             superseded: false,
-            permit: None,
             backlog: VecDeque::new(),
             backlog_bytes: 0,
         }
@@ -130,34 +141,46 @@ impl<'g, 'a> PinnedSender<'g, 'a> {
         }
         self.backlog_bytes += chunk.len();
         self.backlog.push_back(chunk);
-        let mut taken = self.taken.load(Ordering::Relaxed);
-        let mut idle_since = Instant::now();
+        let mut seen = None;
+        let mut idle_since = self.stale.now();
+        // Held only while the client is paused beyond the limit.
+        let mut permit = None;
         while !self.backlog.is_empty() {
-            let buffer = self.backlog_bytes <= self.stale.buffer_bytes && self.is_superseded();
+            let superseded = self.is_superseded();
+            let buffer = superseded && self.backlog_bytes <= self.stale.buffer_bytes;
             let wait = if buffer {
                 Duration::ZERO
             } else {
                 STREAM_SEND_POLL
             };
-            match self.limits.reserve(self.tx, wait)? {
-                Some(slot) => {
-                    let Some(chunk) = self.backlog.pop_front() else {
-                        break;
-                    };
+            if let Some(slot) = self.limits.reserve(self.tx, wait)? {
+                if let Some(chunk) = self.backlog.pop_front() {
                     self.backlog_bytes -= chunk.len();
                     slot.send(StreamItem::Chunk(chunk));
                 }
-                None if buffer => return Ok(()),
-                None if self.may_wait() => {}
-                None => {
-                    let now_taken = self.taken.load(Ordering::Relaxed);
-                    if now_taken != taken {
-                        taken = now_taken;
-                        idle_since = Instant::now();
-                    } else if idle_since.elapsed() >= self.stale.stall {
-                        return Err(SendStop::Stalled);
-                    }
-                }
+                continue;
+            }
+            if buffer {
+                return Ok(());
+            }
+            let Some(idle_limit) = self.stale.idle_limit else {
+                continue;
+            };
+            let now = self.stale.now();
+            if !superseded {
+                idle_since = now; // The pin costs nothing yet.
+                continue;
+            }
+            let progress = Some(self.client.observe());
+            if progress != seen {
+                seen = progress;
+                idle_since = now;
+                permit = None;
+                #[cfg(test)]
+                self.stale.progressed.fetch_add(1, Ordering::SeqCst);
+            } else if permit.is_none() && now.duration_since(idle_since) >= idle_limit {
+                let granted = self.stale.permits.try_acquire();
+                permit = Some(granted.map_err(|_| SendStop::Stalled)?);
             }
         }
         Ok(())
@@ -168,22 +191,9 @@ impl<'g, 'a> PinnedSender<'g, 'a> {
         self.superseded
     }
 
-    /// Whether this stream may keep its generation however long the client takes.
-    fn may_wait(&mut self) -> bool {
-        if self.permit.is_none() && self.is_superseded() {
-            self.permit = self.stale.permits.try_acquire().ok();
-            #[cfg(test)]
-            if self.permit.is_none() {
-                self.stale.refused.fetch_add(1, Ordering::Relaxed);
-            }
-            return self.permit.is_some();
-        }
-        true
-    }
-
-    /// The bytes still to be sent, and the permit to drop once the generation is released.
-    pub(crate) fn finish(self) -> (VecDeque<Bytes>, Option<SemaphorePermit<'a>>) {
-        (self.backlog, self.permit)
+    /// The bytes still to be sent once the generation is released.
+    pub(crate) fn finish(self) -> VecDeque<Bytes> {
+        self.backlog
     }
 }
 
@@ -196,14 +206,16 @@ mod tests {
     /// About 6 MiB of results: far more than the socket buffers of a client that does not
     /// read, and less than `BUFFER_BYTES`.
     const ROWS: usize = 6_000;
+    /// More than the sockets and a slowly reading client take in while a test runs.
+    const MANY_ROWS: usize = 5 * ROWS;
     /// A guard against hanging. No test waits for time to pass.
     const GUARD: Duration = Duration::from_secs(120);
     const SELECT: &str = "SELECT * WHERE { ?s ?p ?o }";
 
     /// No query timeout: only the limits under test can release a generation.
-    fn state(max_stale_streams: usize) -> AppState {
+    fn state(max_stale_streams: usize, rows: usize) -> AppState {
         let fill = "x".repeat(900);
-        let nt: String = (0..ROWS)
+        let nt: String = (0..rows)
             .map(|i| format!("<http://ex/s{i}> <http://ex/p> \"{fill}\" .\n"))
             .collect();
         let config = ServerConfig {
@@ -214,10 +226,51 @@ mod tests {
         AppState::with_config(Graph::load_str(&nt, "ntriples").unwrap(), config)
     }
 
-    fn limit(state: &mut AppState, buffer_bytes: usize, stall: Duration) {
+    /// The time a client may pause. Far longer than a test takes, so that it passes only when a
+    /// test moves the clock with [`skip`].
+    const LIMIT: Duration = Duration::from_secs(10_000);
+
+    /// A result that is not buffered at all.
+    fn unbuffered(max_stale_streams: usize, idle_limit: Option<Duration>) -> AppState {
+        let mut state = state(max_stale_streams, MANY_ROWS);
         let stale = Arc::get_mut(&mut state.stale_pins).expect("not serving yet");
-        stale.buffer_bytes = buffer_bytes;
-        stale.stall = stall;
+        stale.buffer_bytes = 0;
+        stale.idle_limit = idle_limit;
+        state
+    }
+
+    fn skip(state: &AppState, time: Duration) {
+        state
+            .stale_pins
+            .skipped
+            .fetch_add(time.as_secs(), Ordering::SeqCst);
+    }
+
+    fn progressed(state: &AppState) -> usize {
+        state.stale_pins.progressed.load(Ordering::SeqCst)
+    }
+
+    fn free_permits(state: &AppState) -> usize {
+        state.stale_pins.permits.available_permits()
+    }
+
+    /// Lets the limit pass several times while the client reads nothing: its kernel may accept
+    /// more bytes for a while.
+    async fn pause(state: &AppState) {
+        for _ in 0..12 {
+            tokio::time::sleep(2 * STREAM_SEND_POLL).await;
+            skip(state, LIMIT);
+        }
+    }
+
+    /// Reads a little at a time until the server has seen that the client is not paused.
+    async fn read_until_seen(state: &AppState, reader: &mut reqwest::Response) -> Vec<u8> {
+        let (mut body, before) = (Vec::new(), progressed(state));
+        while progressed(state) == before {
+            body.extend(reader.chunk().await.unwrap().expect("more to read"));
+            tokio::time::sleep(2 * STREAM_SEND_POLL).await;
+        }
+        body
     }
 
     async fn listen(state: &AppState) -> String {
@@ -313,7 +366,7 @@ mod tests {
     /// still connected, and each still gets every row of the snapshot it started on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn idle_readers_release_superseded_generations_and_lose_nothing() {
-        let state = state(0);
+        let state = state(0, ROWS);
         let url = listen(&state).await;
         let readers = idle_readers(&state, &url, 3).await;
         write_until(&state, "idle readers hold superseded generations", |s| {
@@ -330,64 +383,124 @@ mod tests {
         }
     }
 
-    /// Results too large to buffer: one permit keeps one idle reader, the others are cut off
+    /// Results too large to buffer: one permit keeps one paused reader, the others are cut off
     /// without anything that parses as a complete result.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_permitted_idle_readers_keep_a_result_that_does_not_fit() {
-        let mut state = state(1);
-        limit(&mut state, 0, Duration::from_millis(100));
+    async fn only_permitted_readers_may_pause_for_longer_than_the_limit() {
+        let state = unbuffered(1, Some(LIMIT));
         let url = listen(&state).await;
         let readers = idle_readers(&state, &url, 3).await;
         write_until(&state, "readers without a permit hold generations", |s| {
-            live(s) == retained(s) + 1 && s.stream_workers_in_flight() == 1
+            skip(s, LIMIT);
+            live(s) == retained(s) + 1 && s.stream_workers_in_flight() == 1 && free_permits(s) == 0
         })
         .await;
-        assert_eq!(
-            state.stale_pins.permits.available_permits(),
-            0,
-            "the remaining reader has the permit"
-        );
         let mut complete = 0;
         for reader in readers {
             if let Ok(body) = reader.bytes().await {
-                assert!(rows(&body) >= ROWS);
+                assert!(rows(&body) >= MANY_ROWS);
                 complete += 1;
             }
         }
         assert_eq!(complete, 1);
     }
 
-    /// A client that reads is never cut off, however little may be buffered.
+    /// However slowly a client reads, and with no permit and nothing buffered, it gets the
+    /// whole result: every bit of progress restarts the limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reading_client_gets_the_whole_result_without_a_permit() {
-        let mut state = state(0);
-        limit(&mut state, 0, GUARD);
+    async fn a_slow_client_that_keeps_reading_is_never_cut_off() {
+        let state = unbuffered(0, Some(LIMIT));
         let url = listen(&state).await;
-        let reader = idle_readers(&state, &url, 1).await.remove(0);
-        write_until(&state, "the reader was never without a permit", |s| {
-            s.stale_pins.refused.load(Ordering::Relaxed) > 0
+        let mut reader = idle_readers(&state, &url, 1).await.remove(0);
+        write_until(&state, "the generation is not superseded", |s| {
+            progressed(s) > 0
         })
         .await;
+        let mut body = Vec::new();
+        for _ in 0..5 {
+            body.extend(read_until_seen(&state, &mut reader).await);
+            skip(&state, LIMIT * 3 / 4);
+        }
+        #[cfg(unix)]
         assert!(
-            live(&state) > retained(&state),
-            "the result is still being read from its snapshot"
+            body.len() < 3 << 20,
+            "progress showed only after {} bytes: the socket is not observed",
+            body.len()
         );
-        assert_eq!(rows(&reader.bytes().await.unwrap()), ROWS);
+        assert_eq!(state.stream_workers_in_flight(), 1, "still evaluating");
+        assert!(live(&state) > retained(&state), "from its own snapshot");
+        body.extend(reader.bytes().await.unwrap());
+        assert_eq!(rows(&body), MANY_ROWS);
+    }
+
+    /// The same rule while one chunk waits all the time, as a large one does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progress_restarts_the_limit_while_a_chunk_waits() {
+        let state = unbuffered(0, Some(LIMIT));
+        let gen = state.current();
+        write_until(&state, "the generation is not superseded", |_| true).await;
+        let client = Arc::new(ClientProgress::default());
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(tx.try_send(StreamItem::Done).is_ok(), "fills the channel");
+        let (stale, reading) = (Arc::clone(&state.stale_pins), Arc::clone(&client));
+        let worker = tokio::task::spawn_blocking(move || {
+            let limits = SendLimits::default();
+            PinnedSender::new(&gen, &stale, &limits, &tx, &reading).push("chunk".into())
+        });
+        for _ in 0..5 {
+            let (before, end) = (progressed(&state), Instant::now() + GUARD / 4);
+            client.piece_taken();
+            while progressed(&state) == before {
+                assert!(!worker.is_finished(), "cut off while reading");
+                assert!(Instant::now() < end, "reading does not count as progress");
+                tokio::time::sleep(STREAM_SEND_POLL).await;
+            }
+            skip(&state, LIMIT * 3 / 4);
+        }
+        rx.recv().await;
+        assert_eq!(worker.await.unwrap(), Ok(()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_client_that_disconnects_releases_its_permit_and_generation() {
-        let mut state = state(1);
-        limit(&mut state, 0, GUARD);
+    async fn without_a_limit_a_paused_client_is_never_cut_off() {
+        let state = unbuffered(0, None);
         let url = listen(&state).await;
-        let reader = idle_readers(&state, &url, 1).await;
-        write_until(&state, "no permit taken", |s| {
-            s.stale_pins.permits.available_permits() == 0
-        })
-        .await;
+        let reader = idle_readers(&state, &url, 1).await.remove(0);
+        write_until(&state, "the generation is not superseded", |_| true).await;
+        pause(&state).await;
+        assert_eq!(rows(&reader.bytes().await.unwrap()), MANY_ROWS);
+    }
+
+    /// The limit starts only when writes have superseded the generation: until then a pause
+    /// costs nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pausing_on_a_retained_generation_is_free() {
+        let state = unbuffered(0, Some(LIMIT));
+        let url = listen(&state).await;
+        let reader = open(&url, SELECT, "application/sparql-results+json").await;
+        pause(&state).await;
+        assert_eq!(rows(&reader.bytes().await.unwrap()), MANY_ROWS);
+    }
+
+    /// A permit is held only during a long pause: reading again returns it, and so does a
+    /// disconnect, which also releases the generation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_returns_its_permit_when_it_reads_again_or_disconnects() {
+        let state = unbuffered(1, Some(LIMIT));
+        let url = listen(&state).await;
+        let mut reader = idle_readers(&state, &url, 1).await.remove(0);
+        let paused = |s: &AppState| {
+            skip(s, LIMIT);
+            free_permits(s) == 0
+        };
+        write_until(&state, "no permit taken", paused).await;
+        read_until_seen(&state, &mut reader).await;
+        assert_eq!(free_permits(&state), 1, "the client reads again");
+        assert_eq!(state.stream_workers_in_flight(), 1, "still evaluating");
+        write_until(&state, "no permit taken again", paused).await;
         drop(reader);
         write_until(&state, "the disconnected reader holds on", |s| {
-            s.stale_pins.permits.available_permits() == 1 && live(s) == retained(s)
+            free_permits(s) == 1 && live(s) == retained(s)
         })
         .await;
     }
@@ -395,7 +508,7 @@ mod tests {
     /// The other formats evaluate to owned terms first, so no slow reader holds a generation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn materialised_formats_release_the_generation_before_sending() {
-        let state = state(0);
+        let state = state(0, ROWS);
         let url = listen(&state).await;
         let csv = open(&url, SELECT, "text/csv").await;
         commit(
@@ -420,5 +533,29 @@ mod tests {
         );
         assert_eq!(csv.text().await.unwrap().lines().count(), 1 + ROWS);
         assert_eq!(construct.text().await.unwrap().lines().count(), ROWS + 1);
+    }
+
+    /// A worker can outlive the server for a moment. A restart in the same process must still
+    /// be able to open the durable store.
+    #[cfg(feature = "backup")]
+    #[test]
+    fn a_streaming_worker_does_not_keep_the_durable_store_open() {
+        let dir = std::env::temp_dir().join(format!("sparq-stream-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = || {
+            let config = ServerConfig {
+                persist_dir: Some(dir.clone()),
+                ..ServerConfig::default()
+            };
+            AppState::try_with_config(Graph::load_str("", "ntriples").unwrap(), config)
+        };
+        let state = start().unwrap();
+        let held_by_worker = Arc::clone(&state.stale_pins);
+        drop(state);
+        let reopened = start().map(drop);
+        drop(held_by_worker);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("lock"));
+        reopened.expect("the store is still locked");
     }
 }

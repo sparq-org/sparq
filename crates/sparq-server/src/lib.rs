@@ -149,6 +149,10 @@ pub mod solid_authz;
 #[cfg(feature = "templates")]
 pub mod templates;
 
+/// Whether the client of a streamed response is still accepting it.
+#[cfg(feature = "server")]
+mod client_progress;
+
 /// Limits on streamed SELECTs that hold a superseded store generation for a slow client.
 #[cfg(feature = "server")]
 mod stream_pin;

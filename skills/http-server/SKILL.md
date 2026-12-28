@@ -207,7 +207,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
 - `struct ServerConfig { query_timeout: Option<Duration>, update_where_timeout: Option<Duration>,
   adaptive_commit: bool,
   max_body_bytes: usize,
-  max_concurrent: usize, max_stale_streams: usize, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
+  max_concurrent: usize, max_stale_streams: usize, stale_stream_timeout: Option<Duration>, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
@@ -437,12 +437,35 @@ serialises, so a slow reader can keep a generation in memory after writes have s
 When that happens (the ring has dropped the generation and the client has not taken a chunk for
 one 50 ms poll), the worker buffers the rest of the result, up to 8 MiB or `max_query_bytes` if
 that is smaller, releases the generation as soon as evaluation ends, and sends the buffered bytes
-at the client's pace. A result that does not fit needs one of the `max_stale_streams` permits
-(default 4) to keep waiting. Without a permit the client must keep reading: if it does not take
-the next piece of the result (at most 2 MiB) within 10 seconds, the body is truncated with reason
-`snapshot-pressure`; raise `max_stale_streams` for many concurrent exports over very slow links. Clients that keep up, and
-all clients of a store that is not being written, are not affected. The buffers are bounded by
-8 MiB × `max_concurrent`.
+at the client's pace.
+
+A result that does not fit is sent while it is evaluated, and what happens depends on the client:
+
+- **It keeps accepting bytes, however slowly:** nothing here cuts it off. Any bytes accepted
+  restart the time.
+- **It pauses,** accepting nothing for `stale_stream_timeout` (`--stale-stream-timeout`, default 60
+  seconds) after the generation was superseded: it needs one of the `max_stale_streams` permits
+  (default 4), and returns it when it reads again. If none is free, the body is truncated with
+  reason `snapshot-pressure`, signalled like every other truncation (see above): the
+  `X-Sparq-Truncated` trailer, or an aborted chunked stream (a stream reset on HTTP/2), and never
+  a document that parses. Retry the query, or read faster and process afterwards.
+
+`--stale-stream-timeout 0` turns the limit off, so that no client is truncated for this reason.
+`--max-stale-streams 0` is the strictest setting: no client may pause for longer than the limit.
+
+The trade-off is memory. A generation shares unchanged data with its successors, so holding one
+costs what the writes since have replaced, up to a whole copy after the store has been compacted. A
+stream that is reading, has a permit, or runs with the limit off holds its generation until its
+result is evaluated or `query_timeout` ends it, so with the query timeout off or raised, up to
+`max_concurrent` slow streams can each hold one. The buffers add at most 8 MiB × `max_concurrent`.
+Clients that keep up, and all clients of a store that is not being written, are not affected.
+
+"Accepted" means acknowledged by the client's network stack, which is all a server can see: a client
+that takes less from its own receive buffer within the limit than its system waits for before asking
+for more looks paused. On an HTTP/2 connection, bytes accepted for any of its streams count.
+`sparq_server::serve` and `serve_tls` count the bytes on Unix; over HTTP/3, on other systems, or
+under a listener of your own, progress shows in coarser steps, so allow more time for very slow
+clients.
 
 The buffered library writers `sparq_server::graph::triples_to_{ntriples,turtle,rdfxml}` return
 `Result<String, String>`: a writer refusal is an `Err`, never a truncated document.
@@ -1614,7 +1637,8 @@ env overrides the default.
 | `--no-adaptive-commit` | `SPARQ_ADAPTIVE_COMMIT` (`0` disables) | adaptive **on** | **adaptive group-commit**: a serial interactive client commits in engine-time (µs) instead of paying a fixed group-commit window; concurrent load still batches. Pure latency change — FIFO/atomicity/durability unchanged. `--no-adaptive-commit` restores the always-windowed writer (`sq-p7kk5`) |
 | `--max-body-bytes N` | `SPARQ_MAX_BODY_BYTES` | `1048576` | body cap → `413` |
 | `--max-concurrent N` | `SPARQ_MAX_CONCURRENT` | `32` | in-flight cap, load-shed → `429` |
-| `--max-stale-streams N` | `SPARQ_MAX_STALE_STREAMS` | `4` | **slow readers during writes**: how many streamed JSON SELECTs whose result is too large to buffer may wait for a slow client while they keep a superseded store generation in memory; see "Slow readers and old generations" |
+| `--stale-stream-timeout SECS` | `SPARQ_STALE_STREAM_TIMEOUT` | `60` (`0`=off) | **paused readers during writes**: how long the client of a streamed JSON SELECT too large to buffer may accept no bytes while its stream keeps a superseded store generation in memory; any progress restarts it. Exceeded without a free permit → truncated with reason `snapshot-pressure`; see "Slow readers and old generations" |
+| `--max-stale-streams N` | `SPARQ_MAX_STALE_STREAMS` | `4` (`0`=none) | how many such clients may pause for longer than `--stale-stream-timeout` |
 | `--header-read-timeout SECS` | `SPARQ_HEADER_READ_TIMEOUT` | `15` (`0`=off) | **slow-loris guard**: max time a connection may take to send its complete request-header block — enforced at hyper's HTTP/1 connection layer by `sparq_server::serve` (NOT `axum::serve`, which never installs a timer so its header deadline is inert), so it fires BEFORE a handler and frees the concurrency slot a dribbling client would otherwise hold forever; connection closed when exceeded (`sq-2gqr`) |
 | `--body-read-timeout SECS` | `SPARQ_BODY_READ_TIMEOUT` | `30` (`0`=off) | **slow-body guard** (complement to `--header-read-timeout`): idle deadline between consecutive request-**body** reads — applied by `sparq_server::serve` via a `tower_http` `RequestBodyTimeoutLayer`. Closes the slow-**body** dribble a complete-header client could otherwise use (declare a large `Content-Length`, send a few bytes, stall) to hold the slot under `--max-body-bytes` and before `--query-timeout` starts. The timer RESETS after each received chunk, so an honest large upload is not penalised — only an idle stall is; body read fails → request aborted (`sq-lodb`) |
 | `--max-results N` | `SPARQ_MAX_RESULTS` | unlimited (`0`=off) | result/solution cap (SELECT + CONSTRUCT/DESCRIBE WHERE-solutions + EXPLAIN ANALYZE; not ASK/GSP-read/UPDATE) → honest `413` (not truncation) |
