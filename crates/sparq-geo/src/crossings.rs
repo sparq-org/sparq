@@ -541,6 +541,9 @@ pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), G
         place.then(v.x.total_cmp(&w.x)).then(v.y.total_cmp(&w.y))
     });
     near.dedup_by_key(|n| (n.0, n.2));
+    // An edge that a ring repeats gets its vertices each time, so the total is counted.
+    let most = max.max(near.len());
+    let mut added = 0;
     for ring in operands.iter_mut().flatten() {
         let mut path = Vec::with_capacity(ring.len());
         for (a, b) in edges(ring) {
@@ -550,6 +553,10 @@ pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), G
                 continue; // It has no length.
             };
             let of_line = near.partition_point(|n| n.0 < i)..near.partition_point(|n| n.0 <= i);
+            added += of_line.len();
+            if added > most {
+                return Err(too_complex());
+            }
             let through = near[of_line].iter().map(|n| n.2);
             if line.start == a {
                 path.extend(through);
@@ -953,6 +960,16 @@ mod tests {
         };
         assert!(shared(50).is_ok());
         assert!(shared(600).is_err());
+        // One edge, repeated `n` times, with `n` vertices of the other operand next to it.
+        let repeated = |n: i32| {
+            let there_and_back = (0..2 * n).map(|i| (f64::from(i % 2) * 1e9, 0.));
+            let along = (1..=n).map(|i| (f64::from(i) * 1e5, f64::from(i % 2)));
+            let a = there_and_back.chain([(5e8, -1e9)]).map(Coord::from);
+            let b = along.chain([(5e8, 1e9)]).map(Coord::from);
+            share_near_vertices(&mut [vec![a.collect()], vec![b.collect()]])
+        };
+        assert!(repeated(50).is_ok());
+        assert!(repeated(1_000).is_err());
     }
 
     #[test]
