@@ -140,9 +140,9 @@ two only, the collection of the view:
 3. the rows and computed terms that one step of the evaluation holds, when the limit is set;
 4. a SELECT response, when the limit is set.
 
-By default an evaluation has no memory limit. It ends at the deadline or when the request does,
-and a query with a very large intermediate result may need more memory than the host has before
-then. Set the limit to refuse such a query. That has a cost: under any limit, however high, the
+By default an evaluation has no memory limit. The response ends at the deadline; the work stops at
+its next check after the deadline or the end of the request. A query with a very large intermediate
+result may need more memory than the host has before then. Set the limit to refuse such a query. That has a cost: under any limit, however high, the
 engine declines the plans that cannot count what they hold, so some queries, among them `OPTIONAL`
 and `NOT EXISTS` over several patterns, can run very much slower.
 

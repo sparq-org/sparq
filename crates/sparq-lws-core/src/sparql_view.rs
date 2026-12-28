@@ -51,8 +51,8 @@ pub struct SparqlLimits {
     /// dataset come on top, so set it well below what the host can spare.
     ///
     /// `None`, the default, bounds collecting the view alone: its names and documents, and the
-    /// N-Quads, at 16 GiB each (2 GiB where addresses are 32 bits wide). Evaluation then ends at
-    /// `timeout` or when the request does, and its memory is not bounded. Any value set here, however
+    /// N-Quads, at 16 GiB each (2 GiB where addresses are 32 bits wide). The memory of evaluation is
+    /// then not bounded; it stops at its next check after `timeout`. Any value set here, however
     /// high, disables the engine's plans that cannot count what they hold, so some queries run
     /// much slower.
     pub max_working_bytes: Option<usize>,
