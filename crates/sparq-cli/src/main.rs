@@ -1751,14 +1751,16 @@ enum Compression {
     Zstd,
 }
 
-/// Whether the core loader can read the lines of `path` in chunks, several at a
-/// time. That takes positional reads of an uncompressed regular file. With one
-/// rayon thread the reader is better, as it parses beside the reads and the merge.
-fn reads_in_chunks(path: &str) -> bool {
-    cfg!(unix)
-        && rayon::current_num_threads() > 1
-        && split_compression(path).1.is_none()
-        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+/// Loads a large uncompressed file of N-Triples in chunks, several at a time. `None`
+/// leaves it to the reader, which also reports any error. With one rayon thread the
+/// reader is better, as it parses beside the reads and the merge.
+fn load_in_chunks(path: &str, format: &str) -> Option<sparq_core::Graph> {
+    // Opening and closing a pipe would disturb its writer.
+    let regular = || std::fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    if rayon::current_num_threads() == 1 || split_compression(path).1.is_some() || !regular() {
+        return None;
+    }
+    sparq_core::Graph::load_file_in_chunks(&std::fs::File::open(path).ok()?, format)
 }
 
 fn split_compression(path: &str) -> (&str, Option<Compression>) {
@@ -1952,11 +1954,8 @@ fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
     // N-Triples streams block-by-block (parallel parse, no full decompressed copy in RAM); other
     // formats need the whole document buffered for the parallel statement-splitter.
     if matches!(format, "ntriples" | "n-triples") {
-        if reads_in_chunks(path) {
-            // The reader below reports any error.
-            if let Ok(graph) = sparq_core::Graph::load_file(path, format) {
-                return graph;
-            }
+        if let Some(graph) = load_in_chunks(path, format) {
+            return graph;
         }
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
         sparq_core::Graph::load_reader_parallel(reader, format).unwrap_or_else(|e| die(e))
@@ -2129,7 +2128,6 @@ mod post_load_tests {
         let triples = "<urn:s> <urn:p> \"猫\" .\n<urn:s> <urn:p> <urn:o> .\n";
         let turtle = "@prefix : <http://ex/> .\n:s :p \"é\" ; :q :o, :o .\n";
         let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .\n";
-        let streams = !cfg!(unix) || rayon::current_num_threads() == 1;
         for (format, text, reader) in [
             ("turtle", turtle, false),
             ("ttl", turtle, false),
@@ -2137,8 +2135,8 @@ mod post_load_tests {
             ("application/turtle", turtle, false),
             ("nt", triples, false),
             ("application/n-triples", triples, false),
-            ("ntriples", triples, streams),
-            ("n-triples", triples, streams),
+            ("ntriples", triples, true),
+            ("n-triples", triples, true),
             ("nq", quad, false),
             ("application/n-quads", quad, false),
             ("nquads", quad, true),
@@ -2178,6 +2176,36 @@ mod post_load_tests {
                     }
                 }
             }
+        }
+        std::fs::remove_file(base).unwrap();
+        std::fs::remove_file(gzip).unwrap();
+    }
+
+    /// Only a large file is worth chunks, and only with several threads. An error
+    /// leaves it to the reader, and so does a compressed file.
+    #[cfg(unix)]
+    #[test]
+    fn large_files_of_lines_bypass_the_reader_on_several_threads() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("sparq-lines-{}.nt", std::process::id()));
+        let gzip = base.with_extension("nt.gz");
+        let long = "x".repeat(1 << 20);
+        let text: String = (0..10)
+            .map(|i| format!("<urn:s{i}> <urn:p> \"{long}\" .\n<urn:s{i}> <urn:q> _:b{i} .\n"))
+            .collect();
+        std::fs::write(&base, &text).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(text.as_bytes()).unwrap();
+        std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+        let expected = diff_triples(&sparq_core::Graph::load_str(&text, "nt").unwrap());
+        for (threads, path, reader) in [(3, &base, false), (1, &base, true), (3, &gzip, true)] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                let graph = load_quiet_raw(path.to_str().unwrap(), "ntriples");
+                let read = EVENTS.take().contains(&Event::Reader);
+                assert_eq!(read, reader, "{threads} {path:?}");
+                assert_eq!(diff_triples(&graph), expected);
+            });
         }
         std::fs::remove_file(base).unwrap();
         std::fs::remove_file(gzip).unwrap();
@@ -2240,18 +2268,12 @@ mod post_load_tests {
             Ok("compressed") => StoreProfile::Compressed,
             other => panic!("unexpected child profile {other:?}"),
         };
-        // Whether a load uses the reader depends on the platform and the threads.
-        let events = || {
-            let mut events = EVENTS.take();
-            events.retain(|event| *event != Event::Reader);
-            events
-        };
-        let mut expected = vec![Event::Ready(profile)];
+        let mut expected = vec![Event::Reader, Event::Ready(profile)];
         #[cfg(feature = "mimalloc")]
         expected.push(Event::Collected);
 
         let graph = load_quiet(file, "ntriples");
-        assert_eq!(events(), expected, "query load");
+        assert_eq!(EVENTS.take(), expected, "query load");
         let data = std::fs::read_to_string(file).unwrap();
         let rows = data.lines().map(str::to_owned).collect();
         assert_eq!(diff_triples(&graph), rows);
@@ -2276,10 +2298,10 @@ mod post_load_tests {
         assert_eq!(actual, scan_bytes(&oracle));
         // N3 reads its source directly, bypassing open_reader in both profiles.
         let closure_events = match profile {
-            StoreProfile::Raw => &expected[1..],
-            StoreProfile::Compressed => &expected[..],
+            StoreProfile::Raw => &expected[2..],
+            StoreProfile::Compressed => &expected[1..],
         };
-        assert_eq!(events(), closure_events, "standalone closure");
+        assert_eq!(EVENTS.take(), closure_events, "standalone closure");
 
         let mut args = vec![
             String::new(),
@@ -2289,12 +2311,12 @@ mod post_load_tests {
         ];
         expected.push(Event::Sampled);
         cmd_memstat(&args);
-        assert_eq!(events(), expected, "memstat");
+        assert_eq!(EVENTS.take(), expected, "memstat");
 
         args.push("compressed".into());
-        expected[0] = Event::Ready(StoreProfile::Compressed);
+        expected[1] = Event::Ready(StoreProfile::Compressed);
         cmd_memstat(&args);
-        assert_eq!(events(), expected, "memstat with positional override");
+        assert_eq!(EVENTS.take(), expected, "memstat with positional override");
     }
 
     #[test]

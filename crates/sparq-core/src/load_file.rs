@@ -10,14 +10,32 @@ impl Graph {
     /// Loads one UTF-8 file with the same format names and default-graph semantics as
     /// [`load_str`](Self::load_str). Requires the `mmap` feature. On Unix with `parallel`,
     /// a large regular file of N-Triples is parsed in chunks and not held as a whole. On one
-    /// thread this includes Turtle with one statement per line. Any other input is buffered
-    /// first, and so is invalid input. For streaming input, see [`load_reader`](Self::load_reader).
+    /// thread this includes Turtle with one statement per line, unless `native-ttl` is enabled.
+    /// Any other input is buffered first, and so is invalid input. For streaming input, see
+    /// [`load_reader`](Self::load_reader).
     ///
     /// File errors propagate unchanged. Invalid UTF-8, unknown formats and RDF parse
     /// errors return [`io::ErrorKind::InvalidData`].
     pub fn load_file(path: impl AsRef<Path>, format: &str) -> io::Result<Self> {
         let (dict, triples) = parse_file(File::open(path)?, format)?;
         Ok(Self::from_parts(dict, triples))
+    }
+
+    /// Loads `file` in chunks as [`load_file`](Self::load_file) does, but returns `None` where
+    /// that would go on to buffer the whole text. Requires the `mmap` feature.
+    ///
+    /// `None` also means invalid input, a failed read, a file that changed meanwhile and a
+    /// cursor that is not at the start. It does not say which, so load the file in another way
+    /// then. The cursor stays where it was.
+    #[must_use]
+    pub fn load_file_in_chunks(file: &File, format: &str) -> Option<Self> {
+        #[cfg(all(unix, feature = "parallel"))]
+        return chunks::parse(file, format).map(|(dict, rows)| Self::from_parts(dict, rows));
+        #[cfg(not(all(unix, feature = "parallel")))]
+        {
+            let _ = (file, format);
+            None
+        }
     }
 }
 
@@ -177,6 +195,46 @@ mod tests {
                     }
                 });
         }
+    }
+
+    /// The caller reads the file in another way after `None`, so the cursor and the errors
+    /// are left to it, and nothing is read as a whole.
+    #[cfg(all(unix, feature = "parallel"))]
+    #[test]
+    fn chunks_leave_the_cursor_and_decline_what_they_cannot_load() {
+        use std::io::Seek;
+        let dir = ScratchDir::create(&std::env::temp_dir(), "cursor").unwrap();
+        let path = dir.path().join("data");
+        let long = "x".repeat(PARALLEL_MIN_BYTES / 8);
+        let rows = (0..9).map(|i| format!("<urn:s> <urn:p{i}> \"{long}\" .\n"));
+        let text: String = rows.collect();
+        std::fs::write(&path, &text).unwrap();
+        WHOLE_READS.set(0);
+        let load = |file: &File, format| Graph::load_file_in_chunks(file, format);
+        let mut file = File::open(&path).unwrap();
+        for format in ["nt", "ntriples"] {
+            let graph = load(&file, format).unwrap();
+            assert_same(&graph, &Graph::load_str(&text, "nt").unwrap());
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
+        for offset in [1, text.find('\n').unwrap() as u64 + 1, text.len() as u64] {
+            file.seek(io::SeekFrom::Start(offset)).unwrap();
+            assert!(load(&file, "nt").is_none());
+            assert_eq!(file.stream_position().unwrap(), offset);
+        }
+        for (text, format) in [
+            (format!("{text}invalid"), "nt"),
+            (format!("invalid\n{text}"), "nt"),
+            (text.clone(), "nquads"),
+            ("<urn:s> <urn:p> <urn:o> .".to_owned(), "nt"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let mut file = File::open(&path).unwrap();
+            assert!(load(&file, format).is_none());
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
+        assert!(load(&File::open(dir.path()).unwrap(), "nt").is_none());
+        assert_eq!(WHOLE_READS.get(), 0);
     }
 
     #[cfg(all(unix, feature = "parallel"))]

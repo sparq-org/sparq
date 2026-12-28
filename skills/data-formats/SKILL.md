@@ -276,8 +276,14 @@ pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph,
 // With mmap, load a UTF-8 file. Same format aliases and folding of named
 // graphs as load_str. Invalid UTF-8 and RDF return std::io::ErrorKind::InvalidData.
 // On Unix with parallel enabled, large regular files are read in parallel. N-Triples, and on
-// one thread Turtle with one statement per line, are parsed in chunks and not held as a whole.
+// one thread Turtle with one statement per line (without native-ttl), are parsed in chunks and
+// not held as a whole.
 pub fn load_file(path: impl AsRef<std::path::Path>, format: &str) -> std::io::Result<Graph>
+
+// The same chunks without the fallback. None for any other file, for invalid input and for a file
+// that changes meanwhile or whose cursor is not at the start. Then load it in another way, such as
+// load_reader_parallel, which streams it and reports the error.
+pub fn load_file_in_chunks(file: &std::fs::File, format: &str) -> Option<Graph>
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
 // (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
