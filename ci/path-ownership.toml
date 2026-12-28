@@ -340,7 +340,7 @@ crates = ["sparq-conformance"]
 # [lanes]).
 [[map]]
 pattern = "fuzz/seeds/**"
-crates = ["sparq-conformance", "sparq-canon"]
+crates = ["sparq-conformance", "sparq-canon", "sparq-reason"]
 
 # [FABLE-5] sq-1s2.4 (PR #3622): the browser age-gate's precomputed `operand_enc`
 # anchors, read at runtime by sparq-zk-compose's build-time drift guard
