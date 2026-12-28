@@ -74,7 +74,7 @@ Full disclosure (FD) and selective disclosure (SD) use N-Quads for RDF fixtures.
 
 Table 8 covers `proof-methods/answers/tests` on 16 December 2026 (`4b18f3d58`).
 
-=== From Appendix B (Implementation status)
+=== Implementation status
 
 This non-normative section covers `proof-methods/answers` at `4b18f3d58`.
 See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing.
@@ -111,8 +111,8 @@ At sparq revision `941bc2de2`:
 
 - Recognized datatypes (#link("../zksparql-answers/#req-vcq-ans-7")[VCQ-ANS-7]): both
   methods evaluate the query with the general SPARQL engine `sparq-engine`, which compares
-  datatypes outside that set (#link(<impl-answers-code-status>)[code status of the main
-  specification]).
+  datatypes outside that set (#link(<impl-answers-code-status>)[code status of
+  Answers]).
 - Conformance to #link("../zksparql-disclosure-methods/#req-disc-10")[DISC-10],
   Table 6 row 13 and #link("../zksparql-disclosure-methods/#req-disc-23")[DISC-23] remains unestablished.
 - #link("../zksparql-disclosure-methods/#req-disc-21")[DISC-21]: the `bbs-2023` code (`zk/sparql-evaluator/model`, module

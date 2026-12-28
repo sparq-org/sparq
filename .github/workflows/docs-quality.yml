@@ -245,10 +245,13 @@ jobs:
           # `{{#include ../../README.md:anchor}}` / `{{#rustdoc_include}}` directives:
           # they are not markdown link syntax, so lychee's extractor never emits them
           # as URIs (verified locally against lychee 0.23.0, the pinned version).
+          # crates/sparq-py/vendor is a link to vendor/, whose upstream READMEs point at files
+          # that exist only upstream; `.markdownlint-cli2.jsonc` ignores `**/vendor` too.
           args: >-
             --offline
             --include-fragments
             --no-progress
+            --exclude-path '^crates/sparq-py/vendor/'
             README.md AGENTS.md ASSURANCE.md CONTRIBUTING.md SECURITY.md CHANGELOG.md CLAUDE.md
             './skills/**/*.md' './docs/**/*.md' './crates/**/*.md' './book/**/*.md'
           fail: true
@@ -1241,6 +1244,7 @@ jobs:
             --cache
             --max-cache-age 1d
             --accept 200..=206,429
+            --exclude-path '^crates/sparq-py/vendor/'
             README.md AGENTS.md CONTRIBUTING.md SECURITY.md CHANGELOG.md
             './skills/**/*.md' './docs/**/*.md' './crates/**/*.md'
           fail: false
