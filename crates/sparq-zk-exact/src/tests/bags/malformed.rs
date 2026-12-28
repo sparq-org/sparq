@@ -1,7 +1,7 @@
 //! Issuers sign arbitrary tables. Such rows may be odd terms, but they never
 //! pass for unused rows, unbound cells or terms of another credential.
 use super::*;
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use oxrdf::{Literal, NamedNode};
 use sparq_merkle_suite::columns::table::{encode, Table, BLANK, IRI, STRING};
 
@@ -235,6 +235,7 @@ fn a_released_term_covers_its_value() {
         ("CONSTRUCT { <urn:r> <urn:o> ?o } WHERE { ?s :next ?o FILTER NOT EXISTS { ?o :returned true } }", 0),
     ] {
         let r = req(q, 2);
+        let plan = r.admit(r.verification_key).unwrap();
         let template = local(r.shape().unwrap());
         for flip in [false, true] {
             let wallet = |b| if flip { [b, &a] } else { [&a, b] };
@@ -252,8 +253,8 @@ fn a_released_term_covers_its_value() {
             }
             assert!(valid(&template, p), "{q}");
             // No released bag stands for the odd credential.
-            let odd = evaluate(&r, &wallet(&odd));
-            assert!(!valid(&template, odd), "{q}");
+            let odd = Relation::select(&r, &plan, &wallet(&odd), &Inputs::default());
+            assert!(!odd.is_ok_and(|p| valid(&template, p)), "{q}");
         }
     }
 }
@@ -440,4 +441,42 @@ fn two_names_with_one_value_cannot_hide_a_third_party_row() {
     let hidden =
         p.is_ok_and(|p| valid(&local(r.shape().unwrap()), p.clone()) && !p.statement.answer);
     assert!(!hidden);
+}
+
+#[test]
+fn no_signed_string_comes_before_the_empty_one() {
+    let name = "<https://schema.org/name>";
+    let empty = Imported::import(&credential(1, &format!("<urn:9> {name} \"\" .\n"))).unwrap();
+    let last = format!("\"{}\"", "\u{10ffff}".repeat(3));
+    let highest = Imported::import(&credential(1, &format!("<urn:9> {name} {last} .\n"))).unwrap();
+    let b = format!("<urn:1> {name} \"b\" .\n");
+    let regular = Imported::import(&credential(2, &b)).unwrap();
+    let base = Fr::from(columns::table::TEXT_BASE);
+    // Values outside the range of a string, beside the identity that fits.
+    let beyond = Fr::from(1u128 << 108);
+    let far = Fr::from(2).pow([240]);
+    for (honest, order, values) in [
+        (&empty, "?x", [-Fr::from(1), -beyond, -far * Fr::from(8)]),
+        (&highest, "DESC(?x)", [beyond, far, far * Fr::from(4)]),
+    ] {
+        let q = format!(
+            "ASK {{ <urn:9> {name} ?x MINUS {{ SELECT ?x {{ ?s {name} ?x }} ORDER BY {order} LIMIT 1 }} }}"
+        );
+        assert!(!answer(&q, &[honest, &regular]));
+        let r = req(&q, 2);
+        let plan = r.admit(r.verification_key).unwrap();
+        for value in values {
+            let odd = forge(2, &b, |t| {
+                t.pages[NAME][0][3] = base + value;
+                t.pages[NAME][0][5] = value;
+            });
+            for slots in [[honest, &odd], [&odd, honest]] {
+                let p = Relation::select(&r, &plan, &slots, &Inputs::default());
+                let removed = p.is_ok_and(|p| {
+                    p.statement.answer && valid(&local(r.shape().unwrap()), p.clone())
+                });
+                assert!(!removed, "{order} {value}");
+            }
+        }
+    }
 }

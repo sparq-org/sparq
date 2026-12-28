@@ -1584,4 +1584,83 @@ mod odd_rows {
             assert!(!shown(columns::SCHEMA, &amount("x", 1), b, edit, query));
         }
     }
+
+    const NAMES: usize = 5;
+
+    fn name(s: &str, v: &str) -> String {
+        format!("<urn:{s}> <https://schema.org/name> \"{v}\" .\n")
+    }
+
+    // The facts `b` cannot change a regular answer `honest` in either slot
+    // order after `edit`.
+    fn unmoved(
+        a: &str,
+        b: &str,
+        edit: impl FnOnce(&mut Table, &Table),
+        query: &str,
+        honest: bool,
+    ) {
+        let (issuers, wallet) = credentials(columns::SCHEMA, a, b, edit);
+        let query = format!("PREFIX n: <https://schema.org/> PREFIX : <urn:> {query}");
+        let mut r = pq_request(issuers, &query);
+        r.max_credentials = 2;
+        r.max_results = 256;
+        let plan = r.admit(r.verification_key).unwrap();
+        for order in [[0, 1], [1, 0]] {
+            let slots = order.map(|i| &wallet[i]);
+            if let Ok(rel) = Relation::select(&r, &plan, &slots, &chosen()) {
+                assert!(rel.statement.answer == honest || !satisfied_pq(rel));
+            }
+        }
+    }
+
+    #[test]
+    fn no_signed_string_comes_before_the_empty_one() {
+        let (a, b) = (name("9", ""), name("1", "b"));
+        let query = "ASK { :9 n:name ?x MINUS { SELECT ?x { ?s n:name ?x } ORDER BY ?x LIMIT 1 } }";
+        let base = Fr::from(columns::table::TEXT_BASE);
+        for value in [
+            encode(&Literal::from("b").into()).unwrap()[2],
+            -Fr::from(1),
+            -Fr::from(2).pow([244]),
+        ] {
+            let edit = |t: &mut Table, _: &Table| {
+                t.pages[NAMES][0][3] = base + value;
+                t.pages[NAMES][0][5] = value;
+            };
+            unmoved(&a, &b, edit, query, false);
+        }
+    }
+
+    #[test]
+    fn two_names_with_one_value_remove_no_row() {
+        let word = |s: &str| encode(&Literal::from(s).into()).unwrap();
+        let subject = encode(&NamedNode::new_unchecked("urn:1").into()).unwrap()[0];
+        let facts = ["1", "2"].map(|s| name(s, "a") + &name(s, "b")).concat();
+        let rest = |s: &str| {
+            format!("{{ {{ :{s} n:name ?x }} MINUS {{ SELECT ?x {{ :{s} n:name ?x }} ORDER BY ?x LIMIT 1 }} }}")
+        };
+        let query = format!(
+            "ASK {{ :9 n:name ?x MINUS {} MINUS {} }}",
+            rest("1"),
+            rest("2")
+        );
+        let edit = |t: &mut Table, _: &Table| {
+            let page = &mut t.pages[NAMES];
+            page.sort_by_key(|row| {
+                let first = if row[0] == subject { "b" } else { "a" };
+                (
+                    row[0] == Fr::from(0),
+                    row[0] != subject,
+                    row[3] != word(first)[0],
+                )
+            });
+            for row in page.iter_mut().filter(|row| row[3] == word("b")[0]) {
+                row[5] = word("a")[2];
+            }
+        };
+        let a = name("9", "a");
+        unmoved(&a, &facts, |_, _| (), &query, true);
+        unmoved(&a, &facts, edit, &query, true);
+    }
 }

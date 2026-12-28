@@ -11,42 +11,55 @@ pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
 
 // An injective interval per ordered family. Reversible IRI encodings
 // preserve byte order. Numeric promotion and error/unbound precede sorting.
-// `id` is the encoded identity of the cell if it is a string.
-fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire) -> Result<Wire> {
+// `id` is the encoded identity of the cell if it is a string. With several
+// credentials every signed word must also stay in the interval of its family.
+fn key(x: &Cell, id: &Wire, live: &Bit, scope: &Wire, several: bool) -> Result<Wire> {
     let iri = x.is(IRI)?;
-    let payload = (live & &iri).select(&(&x.id - scope - iri_base()), &constant(0))?;
-    let _ = payload.bounded_bits(240)?;
-    let family = |n: u64| Fr::from(n) * Fr::from(2).pow([241]);
-    let mut v =
-        Wire::from(x.is(BLANK)?) * family(1) + Wire::from(iri.clone()) * family(2) + payload;
-    let mut ok = !x.bound()? | x.is(BLANK)? | iri;
+    let blank = x.is(BLANK)?;
+    let string = x.is(STRING)?;
+    let mut family = Wire::from(blank.clone()) + Wire::from(iri.clone()) * Fr::from(2);
+    let mut payload = iri.select(&(&x.id - scope - iri_base()), &constant(0))?;
+    let mut ok = !x.bound()? | blank | &iri;
     for (i, mode) in [
         x.numeric()?,
         x.is(BOOL)?,
         x.is(DATETIME)? | x.is(LOCAL_TIME)?,
         x.is(DATE)?,
-        x.is(STRING)?,
+        string.clone(),
         x.short_language()?,
     ]
     .into_iter()
     .enumerate()
     {
-        v += mode.select(
-            &(&x.value + Fr::from(OFFSET) + family(i as u64 + 3)),
-            &constant(0),
-        )?;
+        payload += mode.select(&(&x.value + Fr::from(OFFSET)), &constant(0))?;
+        family += Wire::from(mode.clone()) * Fr::from(i as u64 + 3);
         ok |= mode;
     }
-    // A short string is one term per value. Signed words that disagree would
-    // tie with the real term, and the row order would decide between them.
-    let string = Wire::from(live & x.is(STRING)?);
-    string.mul_equals(&(id - &x.value - Fr::from(TEXT_BASE)), &constant(0))?;
+    // A string has no sign. Nothing comes before the empty one.
+    payload -= Wire::from(string.clone()) * Fr::from(OFFSET);
     // Reserve the low bit for zone presence. Adjacent instants must be
     // distinct even when only the earlier one has a zone.
-    v += (x.is(DATETIME)? | x.is(LOCAL_TIME)?).select(&x.value, &constant(0))?;
-    v += Wire::from(x.is(DATETIME)?);
+    payload += (x.is(DATETIME)? | x.is(LOCAL_TIME)?).select(&x.value, &constant(0))?;
+    payload += Wire::from(x.is(DATETIME)?);
+    let payload = live.select(&payload, &constant(0))?;
+
+    // A short string is one term per value. Signed words that disagree would
+    // tie with the real term, and the row order would decide between them.
+    let string = live & string;
+    (id - &x.value - Fr::from(TEXT_BASE)).require_zero_when(&string)?;
+    let no_iri = iri.is_constant() && !iri.value()?;
+    if several || !no_iri {
+        let bits = payload.bounded_bits(if no_iri { 128 } else { 240 })?;
+        if several {
+            let high: Wire = bits[9 * TEXT_BYTES..]
+                .iter()
+                .map(|b| Wire::from(b.clone()))
+                .sum();
+            high.require_zero_when(&string)?;
+        }
+    }
     ok.conditional_enforce_equal(&Bit::TRUE, live)?;
-    live.select(&v, &constant(0))
+    Ok(payload + live.select(&family, &constant(0))? * Fr::from(2).pow([241]))
 }
 impl Database {
     pub(super) fn sort_key(&self, x: &Cell, live: &Bit) -> Result<Wire> {
@@ -54,7 +67,7 @@ impl Database {
             Some([r, square, _]) => &x.id - r * Fr::from(STRING) - &x.value * square,
             None => x.id.clone(),
         };
-        key(x, &id, live, &self.iri_scope())
+        key(x, &id, live, &self.iri_scope(), self.powers.is_some())
     }
     /// The sort tuple of every row. Descending keys are negated, so smaller
     /// tuples always come first.
