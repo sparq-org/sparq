@@ -41,7 +41,7 @@ fn unimplemented() -> Vec<String> {
     v
 }
 
-/// Measured at 04ecbb4 (2026-11-12), in both feature states.
+/// Measured at the pinned revision, in both feature states.
 const BASELINE_PASS_CORE: usize = 55;
 const BASELINE_PASS_AF: usize = 55;
 
