@@ -41,7 +41,8 @@ pub struct DpOutputCost {
     /// The number of slots that were released: the true size plus the padding, or `B` when that
     /// is smaller.
     pub released: usize,
-    /// The padding slots that entered the second shuffle: `2k` for each of the `t + 1` draws.
+    /// The padding slots that were shared: `2k` for each of the `t + 1` draws. They enter the
+    /// second shuffle, if there is one.
     pub padding_slots: usize,
     /// The second shuffle, or `None` when all `B` slots were released.
     pub resize_shuffle: Option<ShuffleCost>,
@@ -456,6 +457,18 @@ mod tests {
                 assert_eq!(cost.padding_slots, draws.len() * most as usize);
                 assert_eq!(cost.resize_shuffle.is_none(), wanted == bound);
                 assert_eq!(cost.stage.opens, 0);
+                // One open for the size, and one for each slot of the second shuffle.
+                let shuffled = cost.resize_shuffle.map_or(0, |s| s.items);
+                assert_eq!(cost.opens, 1 + shuffled);
+                if let Some(shuffle) = cost.resize_shuffle {
+                    assert_eq!(shuffle.items, bound + cost.padding_slots);
+                    // A network for `m` items has the sum of `ceil(log2 i)` switches, for `i` up
+                    // to `m`. Each switch moves the bit, the tag and the limbs.
+                    let log2 = |i: usize| i.next_power_of_two().trailing_zeros() as usize;
+                    let network: usize = (1..=shuffle.items).map(log2).sum();
+                    let width = 2 + shares.slots()[0].1.len();
+                    assert_eq!(shuffle.switches, network * width);
+                }
                 let slots = shares.reconstruct().unwrap();
                 assert_eq!(slots.len(), wanted);
                 let dummies = slots.iter().filter(|s| **s == OutputSlot::Dummy).count();

@@ -419,7 +419,7 @@ impl std::fmt::Debug for HiddenKeyedRows {
 ///   `m == 0 ⇔ keys equal`; for unequal keys `m` is a uniform-random nonzero
 ///   field element, so opening it reveals ONLY the match bit — never either key
 ///   value, never their difference. This is the standard MPC equality-to-zero
-///   test ([`shamir::mul_shares_raw`] + [`shamir::reconstruct_degree`]).
+///   test ([`shamir::secure_equal`]).
 /// - On a match, the DISCLOSED payload columns are emitted (they are disclosed
 ///   by the disclosure-minimisation rule, convention #4 — only the *key* is
 ///   hidden). The keys are NEVER reconstructed.

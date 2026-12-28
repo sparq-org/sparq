@@ -607,6 +607,23 @@ pub(crate) mod test_sources {
         WrongX,
     }
 
+    impl Malformation {
+        pub(crate) fn apply(self, shares: &mut Vec<Share>) {
+            match self {
+                Malformation::Short => {
+                    shares.pop();
+                }
+                Malformation::Long => {
+                    let x = shares.len() as u64 + 1;
+                    shares.push(Share { x, y: Fp::zero() });
+                }
+                Malformation::Permuted => shares.swap(0, 1),
+                Malformation::DuplicateX => shares[1].x = shares[0].x,
+                Malformation::WrongX => shares[0].x = 0,
+            }
+        }
+    }
+
     /// Every [`Malformation`], for tests that sweep them all.
     pub(crate) const ALL_MALFORMATIONS: [Malformation; 5] = [
         Malformation::Short,
@@ -671,18 +688,7 @@ pub(crate) mod test_sources {
                 return Ok(shares);
             }
             self.fired = true;
-            match self.how {
-                Malformation::Short => {
-                    shares.pop();
-                }
-                Malformation::Long => {
-                    let x = shares.len() as u64 + 1;
-                    shares.push(Share { x, y: Fp::zero() });
-                }
-                Malformation::Permuted => shares.swap(0, 1),
-                Malformation::DuplicateX => shares[1].x = shares[0].x,
-                Malformation::WrongX => shares[0].x = 0,
-            }
+            self.how.apply(&mut shares);
             Ok(shares)
         }
     }
@@ -1210,6 +1216,20 @@ mod tests {
             _: SecretColumn,
         ) -> Result<(SecretColumn, ShuffleCost), MpcError> {
             unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_sharing_of_zero_refuses_a_malformed_mask() {
+        use test_sources::{ALL_MALFORMATIONS, SHAPE_REFUSAL};
+        for how in ALL_MALFORMATIONS {
+            let mut mask: Vec<Share> = (1..=5u64).map(|x| Share { x, y: Fp::one() }).collect();
+            let good = mask.clone();
+            how.apply(&mut mask);
+            let masks = [good, mask].into_iter().collect();
+            let refused = PreparedMasks { n: 5, t: 2, masks }.shared_zero_2t();
+            let err = refused.unwrap_err().to_string();
+            assert!(err.contains(SHAPE_REFUSAL), "{how:?}: {err}");
         }
     }
 

@@ -98,6 +98,11 @@
 //! drawn. A charge is recorded before the protocol starts, so a release that fails halfway
 //! stays charged.
 //!
+//! The plan of a release is public, and the relying party knows the exact rows of earlier
+//! releases. A bound, `epsilon` or `sensitivity` that is chosen from those rows can show their
+//! number to the compute parties. No budget covers that. Choose each plan before the rows arrive,
+//! or only from public values and earlier released sizes.
+//!
 //! Each account limits what the releases for one relying party reveal. A compute party that
 //! takes part in releases for several relying parties sees all of them, and its limit is the sum
 //! over those accounts. The ledger lives in memory only. A caller that needs the budget to

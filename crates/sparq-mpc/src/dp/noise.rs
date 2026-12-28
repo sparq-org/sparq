@@ -108,7 +108,8 @@ impl DpParams {
     ///
     /// Refuses a `delta` above `epsilon`, because the sampler could then need very many attempts
     /// (see the parent module). Also refuses parameters whose shift would exceed
-    /// [`MAX_NOISE_SHIFT`], and fractions too large for the integer arithmetic.
+    /// [`MAX_NOISE_SHIFT`], a `delta` too small for the precision of the search for the shift
+    /// (62 bits after the binary point), and fractions too large for the integer arithmetic.
     pub fn new(epsilon: Ratio, delta: Ratio, sensitivity: u64) -> Result<Self, MpcError> {
         let refuse = |why: String| Err(MpcError::Protocol(format!("noised output size: {why}")));
         if epsilon.num == 0 {
@@ -142,7 +143,8 @@ impl DpParams {
             }),
             None => refuse(format!(
                 "epsilon {epsilon}, delta {delta} and sensitivity {sensitivity} need a shift \
-                 above MAX_NOISE_SHIFT = {MAX_NOISE_SHIFT}"
+                 above MAX_NOISE_SHIFT = {MAX_NOISE_SHIFT}, or delta is too small for the 62-bit \
+                 precision of the search for one"
             )),
         }
     }
@@ -704,6 +706,9 @@ mod tests {
         assert!(DpParams::new(e, d, MAX_NOISE_SHIFT + 1).is_err());
         // The shift would be too large.
         assert!(DpParams::new(ratio(1, 1 << 40), ratio(1, 1 << 40), 1).is_err());
+        // A shift of about 44 would do, but the bounds are not tight enough to show it.
+        let tiny = DpParams::new(e, ratio(1, 1 << 63), 1).unwrap_err();
+        assert!(tiny.to_string().contains("62-bit precision"), "{tiny}");
         // The shift would be small, but nearly every attempt of the sampler would fail.
         assert!(DpParams::new(ratio(1, 1 << 40), d, 1).is_err());
         assert!(DpParams::new(ratio(999, 1_000_000), d, 1).is_err());

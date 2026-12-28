@@ -34,7 +34,9 @@ impl BudgetAccount {
 /// One account for each relying party, with exact sums and basic composition.
 ///
 /// The rule "stop when a sum would exceed the budget" also holds when the parameters of a release
-/// depend on earlier results. The proof is by induction on the number of releases. Let the budget
+/// depend on earlier released sizes. It does not cover parameters that depend on the received
+/// rows, because these are exact and the plan is public. Below, a result is a released size. The
+/// proof is by induction on the number of releases. Let the budget
 /// be `(E, F)`. Let the first release cost `(x, y)` and have the result `o`. Whatever `o` is, the
 /// later releases stay within `(E - x, F - y)`. Take a set `S` of sequences of all results, and let
 /// `S_o` be the later results that complete `o` to a member of `S`. Then
