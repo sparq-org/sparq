@@ -2,13 +2,13 @@
 
 ## Scope and grammar source
 
-This implements the approved #7326 design: syntax, variable well-formedness,
+This implements the approved #7326 design: syntax, well-formedness,
 dependency stratification and the `infer` operation. It does not expose a
 separate goal-directed query operation. The default-off `sparql-rl` feature is
 independent of `shacl-af`; neither validation nor the default wasm bundle gains
 an execution hook or dependency when it is off.
 
-The source is W3C data-shapes `04ecbb4`, `sparql12-rl/index.html` and its included
+The source is W3C data-shapes `81ce3541`, `sparql12-rl/index.html` and its included
 `sparql-rl-grammar.bnf`, productions 1–161. The parser retains ordered
 BASE/PREFIX/VERSION/IMPORTS declarations, DATA, rule heads, base-only flags and
 ordered rule elements. Keywords are case insensitive except `a`; tokens use
@@ -31,28 +31,21 @@ entries. None of the listed entries is withdrawn.
 | --- | --- | --- | ---: | ---: |
 | syntax | RulesPositiveSyntaxTest | Accept syntax | 146 | 146 / 0 / 0 |
 | syntax | RulesNegativeSyntaxTest | Reject syntax | 66 | 66 / 0 / 0 |
-| wellformed | RulesPositiveWellFormednessTest | Accept scope | 14 | 12 / 2 / 0 |
-| wellformed | RulesNegativeWellFormednessTest | Reject scope | 19 | 19 / 0 / 0 |
+| wellformed | RulesPositiveWellFormednessTest | Accept rule set | 40 | 40 / 0 / 0 |
+| wellformed | RulesNegativeWellFormednessTest | Reject rule set | 46 | 46 / 0 / 0 |
 | stratification | RulesPositiveStratificationTest | Stratification exists | 11 | 11 / 0 / 0 |
 | stratification | RulesNegativeStratificationTest | Reject closed cycle | 10 | 10 / 0 / 0 |
-| eval | RulesEvalTest | Inference graph isomorphic to result | 65 | 64 / 1 / 0 |
-| eval2 | RulesEvalTest | Inference graph isomorphic to result | 6 | 6 / 0 / 0 |
+| eval | RulesEvalTest | Inference graph isomorphic to result | 66 | 66 / 0 / 0 |
+| eval2 | RulesEvalTest | Inference graph isomorphic to result | 4 | 4 / 0 / 0 |
 | examples | RulesEvalTest | Inference graph isomorphic to result | 5 | 5 / 0 / 0 |
-| Total | | | 342 | 339 / 3 / 0 |
+| Total | | | 394 | 394 / 0 / 0 |
 
 The parser alone settles the 212 syntax entries. The other stages now execute;
 negative tests pass only on rejection by their corresponding stage. Resource
 exhaustion or an earlier syntax error cannot satisfy a negative semantic test.
-The feature-off census remains 0 / 342 / 0. Manifest totals, pass floors, failure
-ceilings and zero-skip ceilings are pinned in the runner. EARL includes all 342
-outcomes when both rule features are enabled.
-
-Three fixtures disagree with the pinned spec: `wellformed-group-04` and
-`eval-group-09` reuse an earlier non-key variable inside GROUP, while
-`wellformed-group-09` reuses a local name in a second GROUP. The spec's initial
-`GUin = Uin union (Vin minus keys)` and subsequent inUse propagation forbid these
-reuses. The processor follows those definitions and reports the failures rather
-than changing the fixtures or treating them as passes.
+The feature-off census is 0 / 394 / 0. The runner pins the exact counts of each
+manifest in both feature states. EARL includes all 394 outcomes when both rule
+features are enabled. There are no known fixture/spec disagreements at this pin.
 
 ## Preparation
 
@@ -67,16 +60,18 @@ FILTER and SET expression variables must have values at the required position;
 assignment/aggregate targets must be fresh. NOT locals do not escape. GROUP
 imports only keys, checks its inner pattern with the prescribed initial in-use
 set, and exports keys and aggregate targets. Repeated group keys denote a set.
+A body blank node label may occur in only one triple pattern block, counting the
+blocks inside NOT and GROUP. Labels in the head and in other rules are unrelated.
 
 Dependency analysis unifies body patterns and head templates with variables
 standardized apart. It preserves repeated-variable equality and recursively
 matches triple terms, enforces RDF subject/predicate domains, and gives template
 blank nodes a blank-node domain. NOT
-contributes closed dependencies unless it is NOT DATA. SET, GROUP, head blank
+contributes closed dependencies unless it is NOT GROUND. SET, GROUP, head blank
 nodes and variable-bearing head triple terms make a rule run once, closing all
-its dependencies. WHERE DATA has no inference dependencies. Stratum relaxation
+its dependencies. WHERE GROUND has no inference dependencies. Stratum relaxation
 rejects any cycle containing a closed edge. The standalone stratification API
-is independent of variable well-formedness; inference performs both checks.
+is independent of well-formedness; inference performs both checks.
 
 ## Evaluation and shared seams
 
