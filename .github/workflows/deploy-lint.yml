@@ -7,7 +7,9 @@
 name: deploy-lint
 
 on:
+  # Pull requests cover branches; a push run on every branch would repeat them.
   push:
+    branches: [main]
     paths:
       - "deploy/**"
       - ".github/workflows/deploy-lint.yml"
