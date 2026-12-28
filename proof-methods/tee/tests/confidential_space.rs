@@ -147,6 +147,17 @@ fn rejections() {
         sign(&key_a(), &header(), &claims)
     };
 
+    let accept = |token: String| {
+        let proof = TeeProof {
+            attestation: token.into_bytes(),
+            ..proof.clone()
+        };
+        assert_eq!(
+            cs::verify(&request, &statement, &proof, &policy, now).unwrap(),
+            statement
+        );
+    };
+
     // The untouched token verifies, so each rejection below is its own.
     let valid = sign(&key_a(), &header(), &good);
     let accepted = TeeProof {
@@ -232,20 +243,17 @@ fn rejections() {
         reject(with(&["aud"], json!(["https://other.example"]))),
         "attestation token is for another audience"
     );
-    assert!(
-        cs::verify(
-            &request,
-            &statement,
-            &TeeProof {
-                attestation: with(&["aud"], json!(["https://other.example", AUDIENCE]))
-                    .into_bytes(),
-                ..proof.clone()
-            },
-            &policy,
-            now
-        )
-        .is_ok()
-    );
+    for aud in [
+        json!(["https://other.example", AUDIENCE]),
+        json!([AUDIENCE, AUDIENCE]),
+        json!([]),
+    ] {
+        assert_eq!(
+            reject(with(&["aud"], aud)),
+            "attestation token is for another audience"
+        );
+    }
+    accept(with(&["aud"], json!([AUDIENCE])));
 
     // Validity window and freshness.
     assert_eq!(
@@ -350,8 +358,67 @@ fn rejections() {
     );
     assert_eq!(
         reject(with(&["submods", "container"], json!({}))),
-        "workload image is not accepted"
+        "malformed workload image digest"
     );
+    assert_eq!(
+        reject(with(&["submods", "container"], json!(null))),
+        "attestation does not describe the workload"
+    );
+    // Only `sha256:` and 64 lowercase hexadecimal digits, even if listed.
+    for digest in [
+        format!("sha256:{}", "AB".repeat(32)),
+        format!("sha256:{}", "42".repeat(31)),
+        format!("sha256:{}", "42".repeat(33)),
+        format!("sha384:{}", "42".repeat(32)),
+        "42".repeat(32),
+    ] {
+        let listed = TrustPolicy {
+            image_digests: vec![digest.clone()],
+            ..policy.clone()
+        };
+        let token = with(&["submods", "container", "image_digest"], json!(digest));
+        assert!(cs::stated_image_digest(token.as_bytes()).is_err());
+        assert_eq!(
+            reject_at(token, &listed, now),
+            "malformed workload image digest"
+        );
+    }
+    assert_eq!(cs::stated_image_digest(valid.as_bytes()).unwrap(), DIGEST);
+
+    // Launch settings that replace the command or the environment.
+    let container = |name: &str, value: Value| {
+        let mut claims = good.clone();
+        claims["submods"]["container"][name] = value;
+        sign(&key_a(), &header(), &claims)
+    };
+    for args in [json!(["--x"]), json!([""])] {
+        assert_eq!(
+            reject(container("cmd_override", args)),
+            "workload command was replaced at launch"
+        );
+    }
+    assert_eq!(
+        reject(container("env_override", json!({"REPS": ""}))),
+        "workload environment was changed at launch"
+    );
+    for (name, value) in [
+        ("cmd_override", json!("--x")),
+        ("cmd_override", json!([1])),
+        ("env_override", json!(["REPS=1"])),
+    ] {
+        assert_eq!(
+            reject(container(name, value)),
+            "malformed attestation token claims"
+        );
+    }
+    for (name, value) in [
+        ("cmd_override", json!([])),
+        ("cmd_override", json!(null)),
+        ("env_override", json!({})),
+        ("env_override", json!(null)),
+    ] {
+        accept(container(name, value));
+    }
 
     // Nonces: wrong, missing, swapped, a single string, extra.
     let wrong_digest = vec![hex(&[9; 32]), nonces[1].clone()];

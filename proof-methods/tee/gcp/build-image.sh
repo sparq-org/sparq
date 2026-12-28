@@ -7,7 +7,8 @@
 # The image has one layer: the static (x86_64-unknown-linux-musl)
 # sparq-vcq-tee-cs binary and a CA bundle. Its config carries the Confidential
 # Space launch policy: container logs may be redirected (to the serial
-# console), and the operator may set REPS, IMAGE_DIGEST and AUDIENCE.
+# console). The operator can neither replace the command nor set an
+# environment variable, so the settings of the measurement are fixed here.
 #
 # The last line on stdout is the pushed image by digest,
 #   europe-west2-docker.pkg.dev/<repository>@sha256:<hex>
@@ -15,6 +16,8 @@
 # run.sh. Everything else goes to stderr.
 #
 # Environment:
+#   REPS        (21) repetitions per query and credential count, fixed in the
+#               image, so another value gives another image digest
 #   REGISTRY    (europe-west2-docker.pkg.dev)
 #   REPOSITORY  (sparq-zk-paper-bench/sparq-tee/sparq-vcq-tee-cs)
 #   TAG         (the git commit of this checkout)
@@ -36,6 +39,11 @@ REPOSITORY=${REPOSITORY:-sparq-zk-paper-bench/sparq-tee/sparq-vcq-tee-cs}
 TAG=${TAG:-$(git -C "$ROOT" rev-parse HEAD)}
 CA_BUNDLE=${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
 PUSH=${PUSH:-1}
+export REPS=${REPS:-21}
+if [[ ! $REPS =~ ^[1-9][0-9]*$ ]]; then
+  echo "REPS must be a positive integer" >&2
+  exit 2
+fi
 TARGET=x86_64-unknown-linux-musl
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct)}
 export SOURCE_DATE_EPOCH
@@ -106,12 +114,11 @@ config = encode({
         "Env": [
             "PATH=/usr/local/bin",
             "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
-            "REPS=21",
+            "REPS=" + os.environ["REPS"],
         ],
         "WorkingDir": "/",
         "Labels": {
             "tee.launch_policy.log_redirect": "always",
-            "tee.launch_policy.allow_env_override": "REPS,IMAGE_DIGEST,AUDIENCE",
         },
     },
     "rootfs": {"type": "layers", "diff_ids": [sha256(layer_tar)]},

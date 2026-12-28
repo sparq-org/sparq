@@ -150,9 +150,9 @@ attestation service, which checks the VM's AMD SEV or Intel TDX report and the
 measured boot of the Confidential Space image and the container it launches.
 The verifier therefore trusts the hardware vendor, Google's attestation service
 and its signing keys, and the measured image identified by its digest.
-Pinning the digest also pins the image's launch policy, so an approved image
-must leave command override disabled: the verifier does not inspect
-`cmd_override` or `env_override` in the token. As on
+The verifier refuses a token whose launch replaced the command
+(`cmd_override`) or set an environment variable (`env_override`). Approve only
+images whose launch policy allows neither. As on
 Nitro, the evidence is transferable and the proof is not zero-knowledge in the
 cryptographic sense; RS256 is not a post-quantum signature. Tests run the
 verifier against tokens signed with locally generated RSA keys.
@@ -166,16 +166,17 @@ and credential count to the serial console. Entry `answers` goes through the
 challenge each time (a query the method refuses gets one line with its
 refusal); entry `building-block` calls `confidential_space::verify_attested`
 over a model request whose nonce is a counter. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
-musl binary, CA bundle, launch policy allowing log redirect and environment
-overrides of `REPS`, `IMAGE_DIGEST` and `AUDIENCE` only) without a
+musl binary, CA bundle, launch policy allowing log redirect only) without a
 container daemon, pushes it to Artifact Registry and prints the image by
-digest, which is the approved image digest. `tee/gcp/run.sh` runs that image
+digest, which is the approved image digest. `REPS` (default 21) is fixed in the
+image at build time. `tee/gcp/run.sh` runs that image
 on one Confidential VM, which Compute Engine deletes after two hours at the
-latest, collects the result lines and deletes the VM:
+latest, collects the result lines, checks the image digest they state and
+deletes the VM:
 
 ```sh
 proof-methods/tee/gcp/build-image.sh            # prints REGISTRY/REPOSITORY@sha256:...
-proof-methods/tee/gcp/run.sh REGISTRY/REPOSITORY@sha256:... 21
+proof-methods/tee/gcp/run.sh REGISTRY/REPOSITORY@sha256:...
 ```
 
 Research prototypes, not externally audited.

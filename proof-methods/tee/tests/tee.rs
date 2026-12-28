@@ -270,6 +270,67 @@ fn rejections() {
 }
 
 #[test]
+fn each_cbor_item_is_read_exactly_and_headers_name_only_the_algorithm() {
+    use ciborium::Value;
+    let mut nitro = TestNitro::new();
+    let policy = nitro.policy();
+    let request = fixtures::request(query("Q2"), DatasetAuthority::HolderDeclared, NONCE);
+    let (statement, proof) = present(&mut nitro, &request, 1);
+    let now = now_ms();
+    let check = |attestation: Vec<u8>| {
+        let proof = TeeProof {
+            attestation,
+            ..proof.clone()
+        };
+        verify(&request, &statement, &proof, &policy, now).map_err(|e| e.0)
+    };
+    let digest = sparq_vcq_tee::statement_digest(&statement);
+    let payload = encode(&nitro.payload(&digest, &NONCE));
+    let int = |n: i64| Value::Integer(n.into());
+    let header = |entries: &[(i64, i64)]| {
+        encode(&Value::Map(
+            entries.iter().map(|&(k, v)| (int(k), int(v))).collect(),
+        ))
+    };
+    let es384 = header(&[(1, -35)]);
+    let with_tail = |bytes: &[u8]| [bytes, &[0xf6]].concat();
+    let document = nitro.sign_parts(es384.clone(), vec![], payload.clone());
+
+    assert_eq!(check(document.clone()), Ok(statement.clone()));
+    // The tag 18 is optional: `d2` is its one-byte encoding.
+    assert_eq!(document[0], 0xd2);
+    assert_eq!(check(document[1..].to_vec()), Ok(statement.clone()));
+
+    let trailing = "attestation has bytes after a CBOR item";
+    assert_eq!(check(with_tail(&document)), Err(trailing));
+    assert_eq!(
+        check(nitro.sign_parts(with_tail(&es384), vec![], payload.clone())),
+        Err(trailing)
+    );
+    assert_eq!(
+        check(nitro.sign_parts(es384.clone(), vec![], with_tail(&payload))),
+        Err(trailing)
+    );
+    assert_eq!(
+        check(nitro.sign_parts(es384, vec![(int(4), int(0))], payload.clone())),
+        Err("attestation has an unprotected header")
+    );
+    for entries in [
+        &[][..],
+        &[(1, -35), (4, 0)],
+        &[(4, 0), (1, -35)],
+        &[(1, -35), (1, -35)],
+        &[(3, -35)],
+    ] {
+        assert_eq!(
+            check(nitro.sign_parts(header(entries), vec![], payload.clone())),
+            Err("attestation protected header is not the algorithm"),
+            "{entries:?}"
+        );
+    }
+}
+
+#[test]
 fn enclave_rejects_what_disclosed_rejects() {
     let mut nitro = TestNitro::new();
     let request = fixtures::request(

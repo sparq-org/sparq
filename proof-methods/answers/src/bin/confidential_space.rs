@@ -17,8 +17,11 @@
 //! The issuer's signing keys are fetched once at start-up over HTTPS (OIDC
 //! discovery, then its `jwks_uri`); verification itself uses no network.
 //!
-//! Environment:
-//! - `IMAGE_DIGEST` (required): the approved image digest, `sha256:<hex>`.
+//! The driver's verifier accepts the image digest that its own first token
+//! states, and reports it. Compare that digest with the image you launched.
+//!
+//! Environment, set only in the image config. The launch policy lets the
+//! operator set no variable, and the verifier refuses a token that lists one:
 //! - `REPS`: repetitions per query and credential count (default 21).
 //! - `AUDIENCE`: the token audience (default the method identifier).
 //! - `SSL_CERT_FILE`: PEM CA bundle (default
@@ -52,6 +55,7 @@ use sparq_vcq_disclosed::fixtures::{self, QUERIES};
 use sparq_vcq_tee::confidential_space::{
     self as cs, DISCOVERY_URL, Jwks, TOKEN_PATH, TokenAttester, TokenTransport, TrustPolicy,
 };
+use sparq_vcq_tee::protocol::Attester;
 use sparq_vcq_tee::{Statement, TeeProof, http, protocol};
 use sparq_zk_answers::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError, Enclave, EnclaveRequest,
@@ -186,13 +190,13 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e3
 }
 
-fn image_digest() -> Result<String, String> {
-    let digest = std::env::var("IMAGE_DIGEST").map_err(|_| "IMAGE_DIGEST is not set")?;
-    let hex = digest
-        .strip_prefix("sha256:")
-        .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("IMAGE_DIGEST is not sha256:<64 hex>")?;
-    Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
+/// The digest of the running image, from a token that attests nothing else.
+fn image_digest(attester: &mut TokenAttester<LauncherSocket>) -> Result<String, String> {
+    let token = attester.attest(&[0; 32], &[0; 32]).map_err(|e| {
+        let detail = attester.last_error.take().unwrap_or_default();
+        format!("image digest: {e}: {detail}")
+    })?;
+    cs::stated_image_digest(&token).map_err(|e| e.to_string())
 }
 
 /// What the workload timed and returned in its last run as the
@@ -392,8 +396,9 @@ fn run() -> Result<serde_json::Value, String> {
         .filter(|reps| *reps > 0)
         .ok_or("REPS is not a positive integer")?;
     let audience = env_or("AUDIENCE", sparq_vcq_tee::METHOD_ID);
-    let image_digest = image_digest()?;
     let socket = env_or("TEE_SOCKET", cs::LAUNCHER_SOCKET);
+    let mut attester = TokenAttester::new(audience.clone(), LauncherSocket(socket.clone()));
+    let image_digest = image_digest(&mut attester)?;
 
     let tls = tls_config()?;
     let jwks_uri = cs::jwks_uri(&https_get(DISCOVERY_URL, &tls)?).map_err(|e| e.to_string())?;
@@ -401,7 +406,6 @@ fn run() -> Result<serde_json::Value, String> {
     let jwks_key_ids: Vec<String> = jwks.key_ids().map(str::to_owned).collect();
     let mut policy = TrustPolicy::new(jwks, audience.clone(), vec![image_digest.clone()]);
     policy.allow_debug_image = std::env::var("ALLOW_DEBUG_IMAGE").is_ok_and(|v| v == "1");
-    let mut attester = TokenAttester::new(audience.clone(), LauncherSocket(socket.clone()));
 
     let mut counter = 0u64;
     let mut lines = 0;
