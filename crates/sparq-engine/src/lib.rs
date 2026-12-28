@@ -807,6 +807,10 @@ pub use rustc_hash::FxHashSet;
 /// installed thread-locally and propagated into the engine's rayon workers),
 /// and uninstalled when the closure returns. Composes with [`with_functions`]
 /// in either nesting order.
+///
+/// Start queries from threads of your own, not from tasks on Rayon's global pool. There, a thread
+/// that waits for part of one query can start another, which then sees the first one's view. The
+/// same holds for every other `with_*` scope.
 pub fn with_view<T>(v: &DatasetView, f: impl FnOnce() -> T) -> T {
     let _guard = exec::view::install(v);
     f()
@@ -1233,6 +1237,20 @@ pub fn update_in_place_prepared_with_budget(
     budget: &QueryBudget,
 ) -> Result<(), String> {
     update::update_in_place_algebra_with_budget(graph, &prepared.update, None, None, budget)
+}
+
+/// Sets the stack of the threads that share the work of a large query, for a program that answers
+/// untrusted queries. Call it before the first query: `false` means that the threads exist already.
+/// Without the `parallel` feature there are none.
+#[doc(hidden)]
+pub fn set_worker_stack_size(bytes: usize) -> bool {
+    #[cfg(feature = "parallel")]
+    return rayon::ThreadPoolBuilder::new().stack_size(bytes).build_global().is_ok();
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = bytes;
+        false
+    }
 }
 
 /// Executes a SPARQL query string against a graph, materialising the solutions.

@@ -36,7 +36,7 @@
 //!   directory-backed store such an operation must still be the whole request: a request
 //!   with several operations that includes one is refused there;
 //! - a target whose graph name cannot be determined statically — a `CLEAR`/`DROP` of
-//!   `ALL`/`NAMED` graphs — is treated *conservatively*: the actor must be able to write
+//!   `NAMED` graphs — is treated *conservatively*: the actor must be able to write
 //!   **every** named graph currently in the store, or the whole update is denied.
 //!
 //! After a permitted update that touched an `.acl`/`.acr`/group document, the auth view
@@ -86,7 +86,7 @@ struct WriteReqs {
     /// apply ([`authorize_writes`]).
     var_graphs: bool,
     /// The update has a target whose graph cannot be determined statically (a
-    /// `CLEAR`/`DROP` `ALL`/`NAMED`): the actor must be able to write every named graph in the store, in this
+    /// `CLEAR`/`DROP NAMED`): the actor must be able to write every named graph in the store, in this
     /// mode, or the update is denied.
     wildcard: Option<Need>,
     /// The update is known to touch an auth-view input (an `.acl`/`.acr` or group
@@ -187,8 +187,10 @@ fn push_clear_drop_target(reqs: &mut WriteReqs, target: &GraphTarget) {
     match target {
         GraphTarget::DefaultGraph => reqs.touches_default = true,
         GraphTarget::NamedNode(n) => push_graph(reqs, n, Need::Write),
-        // NAMED / ALL touch every (named) graph — conservative wildcard at Write.
-        GraphTarget::NamedGraphs | GraphTarget::AllGraphs => raise_wildcard(reqs, Need::Write),
+        // NAMED touches every named graph — conservative wildcard at Write.
+        GraphTarget::NamedGraphs => raise_wildcard(reqs, Need::Write),
+        // ALL includes the default graph, so it is denied whatever the named graphs grant.
+        GraphTarget::AllGraphs => reqs.touches_default = true,
     }
 }
 
@@ -260,7 +262,7 @@ fn allowed(auth: &AuthIndex, s: &Session, g: &NamedNode, need: Need, odrl: &Gate
 }
 
 /// Every named graph currently in the store except the reserved auth view. Used by the
-/// conservative *wildcard* check (CLEAR/DROP ALL|NAMED, or a var-graph op that bailed): the
+/// conservative *wildcard* check (`CLEAR`/`DROP NAMED`): the
 /// actor must hold write on every *user* graph, and the auth view is never user-writable, so
 /// excluding it here is correct — the auth view is protected by re-materialization, not by a
 /// write grant.
@@ -526,17 +528,11 @@ pub(crate) fn check(
     if let Some(need) = reqs.wildcard {
         for g in store_named_graphs(graph) {
             // For a wildcard the per-graph need still respects the control-doc
-            // convention (writing an .acl under a CLEAR ALL needs the Write grant that
+            // convention (writing an .acl under a CLEAR NAMED needs the Write grant that
             // only Control-holders have).
             let g_need = strongest(need, need_for_graph(g.as_str(), need));
             if !allowed(auth, session, &g, g_need, odrl) {
-                return Err(format!(
-                    "update denied: a graph-wildcard operation (variable GRAPH target or \
-                     CLEAR/DROP ALL|NAMED) requires {} permission on every graph, but the \
-                     session lacks it on <{}>",
-                    need_label(need),
-                    g.as_str()
-                ));
+                return Err(wildcard_denied());
             }
         }
     }
@@ -661,7 +657,7 @@ pub(crate) fn check_effects(
                 GraphTarget::NamedGraphs => {
                     // Each graph it empties is checked, the auth-view inputs among them included.
                     for g in store_named_graphs(graph) {
-                        need_on(&g, Need::Write)?;
+                        need_on(&g, Need::Write).map_err(|_| wildcard_denied())?;
                     }
                     for g in &written {
                         need_on(g, Need::Write)?;
@@ -679,6 +675,13 @@ pub(crate) fn check_effects(
         }
     }
     Ok(rules)
+}
+
+/// The refusal of a `CLEAR`/`DROP NAMED`. Like the request, it names no graph.
+fn wildcard_denied() -> String {
+    "update denied: CLEAR/DROP NAMED requires write permission on every named graph, and the \
+     session does not hold it"
+        .to_owned()
 }
 
 fn need_label(n: Need) -> &'static str {

@@ -519,7 +519,8 @@ and what each leaks.
 
 **The cheapest high-leverage privacy upgrade** remains **differential-privacy result-size /
 output-cardinality** (ShrinkWrap/SAQE/Doquet/Adore): pad to a *noisy* (ε,δ)-private
-cardinality instead of the catastrophic full-obliviousness `|L|·|R|`. Bead **sq-shk5 OPEN**.
+cardinality instead of the catastrophic full-obliviousness `|L|·|R|`. Bead **sq-shk5**, built in
+`crates/sparq-mpc/src/dp.rs`.
 For the aggregate query the result is a fixed-size boolean so L1 is already closed there; the
 moment a query returns a *set*, L1 is live. **Residual-leak honesty:** DP result-size leaks
 the query exists + an (ε,δ)-noised size, and the budget *composes* over repeated queries (must
@@ -667,7 +668,7 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    CLOSED** — secret-shared match bit, no per-pair open), so L1/L2 are closed on the all-pairs
    path already; sq-ujz8 only cuts the `O(|L|·|R|)` work to ~linear.
 4. **DP result-size / output-cardinality + ε-budget.** Cheapest privacy win for any
-   set-returning query. Bead **sq-shk5 (OPEN)** ✅ tracked.
+   set-returning query. Bead **sq-shk5**, built in `crates/sparq-mpc/src/dp.rs`.
 5. **IT-MAC for the degree-2t equality open at minimal N=2t+1.** Promotes `secure_equal` from
    semi-honest-only to detect/abort at minimal N; also closes the coZK-2025/1026 confidentiality
    interaction. **[RECONCILED 2026-06-16] Now beaded and IN FLIGHT:** the authenticated-sharing
@@ -836,7 +837,7 @@ landed via **sq-sxm**; `transport.rs` (real loopback multi-process TCP transport
 Beads **[RECONCILED 2026-06-16]:** sq-pwr / sq-0jsc / sq-1s2 (epics — `sq-1s2` ZK-soundness
 17/17 CLOSED, re-audited SOUND); CLOSED gaps: sq-dvuc / sq-rrz4 / sq-py8h / sq-6y92 / sq-bwwl /
 sq-km34.1 / sq-18lk / sq-mq8q / sq-a6p1 / sq-uu0u / sq-m34i / sq-7q9i / sq-jnkm / sq-1vt /
-sq-sxm / sq-tg6b; OPEN gaps: sq-ujz8 / sq-shk5 / sq-yyro / sq-6d6g / sq-km34.2–.9 / sq-38zk /
+sq-sxm / sq-tg6b; built since: sq-shk5 (`dp.rs`); OPEN gaps: sq-ujz8 / sq-yyro / sq-6d6g / sq-km34.2–.9 / sq-38zk /
 sq-aaop / sq-4i39 / sq-hoaj (netem/EC2 scale-out) / sq-qhy4 (external audit, P0) /
 sq-f7bu (M4-v1 attestation gate) / sq-9hrn (collaborative coZK re-audit); DEFERRED: sq-bjl
 (collaborative-proof / distributed-attestation spike).

@@ -105,6 +105,7 @@ vc-bridge = [
     "dep:sha2",
     "dep:serde_json",
     "dep:oxjsonld",
+    "dep:sparq-jsonld",
     "dep:bs58",
 ]
 
@@ -202,6 +203,10 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 #     and major as `sparq-vc`'s.
 serde_json = { version = "1", optional = true }
 oxjsonld = { workspace = true, optional = true }
+#   * sparq-jsonld — only its iterative recursion bound, run on the document and every
+#     supplied context before `oxjsonld` (which recurses per nesting level and per
+#     term-definition link) parses them.
+sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.9", optional = true, default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 
 # [dev-dependencies] removed: the W3C rdf-canon suite (and its serde_json/sha2
