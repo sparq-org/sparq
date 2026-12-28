@@ -52,6 +52,7 @@ fn binding_blocks_reach_the_server_as_the_client_means_them() {
         r#""a = \"b\" \\""#,
         "\"tab\\tnewline\\n\"@en",
         "\"1 2\"^^<http://ex/pair>",
+        "<<( <http://ex/s> <http://ex/p> \"a b\" )>>",
     ];
     let mut data = String::new();
     for (i, name) in names.iter().enumerate() {
@@ -91,13 +92,21 @@ fn binding_blocks_reach_the_server_as_the_client_means_them() {
         bind("elsewhere", ex("n2")),
         bind("o", ex("n1")),
     ];
+    let to_f7 = FragPattern::new(var("x"), var("via"), PatternTerm::Bound(ex("f7")));
+    let no_predicate = vec![
+        bind("via", literal("\"knows\"")),
+        bind("via", FragTerm::Blank("b".to_string())),
+    ];
+    let one_predicate = [no_predicate.clone(), vec![bind("via", ex("knows"))]].concat();
 
     for (pattern, bindings, expected) in [
-        (&name_of("label"), &by_name, 4),
+        (&name_of("label"), &by_name, 5),
         (&knows, &by_subject, 2 * 130),
         (&knows, &by_both, 1),
-        (&knows, &overlapping, 130 + 4),
-        (&knows, &unrelated, 5 * 130),
+        (&knows, &overlapping, 130 + 5),
+        (&knows, &unrelated, 6 * 130),
+        (&to_f7, &no_predicate, 0),
+        (&to_f7, &one_predicate, 6),
     ] {
         let source = |max_mpr| {
             let transport = HttpFragmentTransport::from_guard(&guard);

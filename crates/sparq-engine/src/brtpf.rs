@@ -4,8 +4,8 @@
 //!
 //! One solution mapping per line. A mapping is a list of `position=term` pairs separated by
 //! ASCII whitespace, where `position` is `s`, `p` or `o` (or `subject`, `predicate`,
-//! `object`) and `term` is an N-Triples term. Whitespace inside a quoted literal belongs to
-//! the literal. Line breaks never occur inside a term, because N-Triples escapes them.
+//! `object`) and `term` is an N-Triples term. Whitespace inside a quoted literal or a
+//! triple term belongs to the term. Line breaks never occur inside a term, because N-Triples escapes them.
 
 use std::fmt::{Display, Write};
 
@@ -60,23 +60,27 @@ pub fn split_pairs(line: &str) -> impl Iterator<Item = &str> {
         if rest.is_empty() {
             return None;
         }
-        let (mut quoted, mut escaped) = (false, false);
-        let end = rest
-            .bytes()
-            .position(|b| {
-                if escaped {
-                    escaped = false;
-                } else if quoted {
-                    escaped = b == b'\\';
-                    quoted = b != b'"';
-                } else {
-                    quoted = b == b'"';
-                    return b.is_ascii_whitespace();
+        let bytes = rest.as_bytes();
+        let (mut end, mut quoted, mut triple_terms) = (0, false, 0u32);
+        while let Some(&byte) = bytes.get(end) {
+            match byte {
+                b'\\' if quoted => end += 1,
+                b'"' => quoted = !quoted,
+                _ if quoted => {}
+                b'<' if bytes[end..].starts_with(b"<<(") => {
+                    triple_terms += 1;
+                    end += 2;
                 }
-                false
-            })
-            .unwrap_or(rest.len());
-        let (pair, tail) = rest.split_at(end);
+                b')' if triple_terms > 0 && bytes[end..].starts_with(b")>>") => {
+                    triple_terms -= 1;
+                    end += 2;
+                }
+                _ if triple_terms == 0 && byte.is_ascii_whitespace() => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        let (pair, tail) = rest.split_at(end.min(rest.len()));
         rest = tail;
         Some(pair)
     })
@@ -95,6 +99,8 @@ mod tests {
             "\"tab\there\"^^<http://ex/dt>",
             "_:b0",
             "<http://ex/no\u{a0}break>",
+            "<<( <http://ex/a)> <http://ex/p> \")>> \" )>>",
+            "<<( _:b <http://ex/p> <<( _:b <http://ex/p> \"\\\" é\" )>> )>>",
         ];
         for a in terms {
             for b in terms {
@@ -115,7 +121,9 @@ mod tests {
         assert_eq!(split(" \t s=<a>\t \to=<b>  "), ["s=<a>", "o=<b>"]);
         assert!(split("").is_empty() && split("  ").is_empty());
         assert_eq!(split("nope x=<a>"), ["nope", "x=<a>"]);
-        assert_eq!(split("o=\"open s=<a>"), ["o=\"open s=<a>"]);
+        for open in ["o=\"open s=<a>", "o=\"open\\", "o=<<( s=<a>"] {
+            assert_eq!(split(open), [open]);
+        }
     }
 
     #[test]

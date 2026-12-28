@@ -100,6 +100,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ureq_egress::{Client, GuardedHttp};
+use sparq_engine::brtpf::Position;
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -1289,10 +1290,11 @@ fn descriptor_from_count(
 /// answers one triple pattern against a block of upstream `bindings`: it chunks the bindings
 /// into `maxMpR`-sized blocks, issues one paginated fragment request per block (the brTPF
 /// bind-join — the server returns only triples joining at least one attached binding), binds
-/// every returned triple back into the pattern, and concatenates the per-block matches. The
-/// result is **complete**: every upstream binding sits in exactly one block, and every
-/// matching triple for that block comes back, so no join result is lost. With an empty
-/// `bindings` slice brTPF degrades to a plain fragment scan (one unbound request).
+/// every returned triple back into the pattern, and returns each distinct match once. The
+/// result is **complete**: every upstream binding that can match a triple sits in exactly one
+/// block, and every matching triple for that block comes back, so no join result is lost.
+/// With an empty `bindings` slice, or a binding that shares no variable with the pattern,
+/// brTPF degrades to a plain fragment scan (one unbound request).
 ///
 /// `discover()` reports the brTPF [`Capability`] and a count-metadata [`SourceDescriptor`](sparq_fedplan::SourceDescriptor)
 /// for the open pattern (`?s ?p ?o`), the recall-safe upper-bound cardinality the planner
@@ -1321,15 +1323,26 @@ impl BrTpfSource {
 
     /// Answer `pattern` against this brTPF source, pushing `bindings` in `maxMpR`-bounded
     /// blocks (the brTPF bind-join). Returns the complete set of bound solution mappings.
-    /// An empty `bindings` slice issues a single unbound fragment scan.
+    /// Bindings that do not restrict the pattern issue a single unbound fragment scan: an
+    /// empty slice, or one with a binding that shares no variable with the pattern.
     pub fn solutions(
         &self,
         pattern: &FragPattern,
         bindings: &[FragBinding],
     ) -> Result<Vec<FragBinding>, FedError> {
-        let blocks = chunk_bindings(bindings, self.max_mpr);
-        if blocks.is_empty() {
-            // No upstream bindings → a plain unbound fragment scan (still complete).
+        let mut unrestricted = bindings.is_empty();
+        let mut possible: Vec<FragBinding> = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let bound = crate::wire::bound_positions(pattern, binding);
+            unrestricted |= bound.is_empty();
+            // A predicate is always an IRI, so a binding to another term matches no triple.
+            if !bound.iter().any(|(position, term)| {
+                *position == Position::Predicate && !matches!(term, FragTerm::Iri(_))
+            }) {
+                possible.push(binding.clone());
+            }
+        }
+        if unrestricted {
             let (rows, _) = drain_fragment(
                 self.transport.as_ref(),
                 &self.url,
@@ -1343,7 +1356,7 @@ impl BrTpfSource {
         // triple of the pattern is one row.
         let mut seen = HashSet::new();
         let mut all: Vec<FragBinding> = Vec::new();
-        for block in blocks {
+        for block in chunk_bindings(&possible, self.max_mpr) {
             let (rows, _) = drain_fragment(
                 self.transport.as_ref(),
                 &self.url,
@@ -2234,6 +2247,22 @@ mod tests {
             block_sizes.iter().all(|n| *n <= 2),
             "no request may exceed maxMpR=2"
         );
+        drop(reqs);
+
+        // Bindings that restrict nothing cost one unbound request, not one per block, and
+        // bindings that match nothing cost none.
+        rec.inner.requests.lock().unwrap().clear();
+        let unrelated = vec![vec![("other".to_string(), p("alice"))]; 5];
+        assert_eq!(brtpf.solutions(&knows_pattern(), &unrelated).unwrap().len(), 4);
+        assert_eq!(*rec.inner.requests.lock().unwrap(), [(0, None)]);
+        let any = FragPattern::new(
+            PatternTerm::Var("s".into()),
+            PatternTerm::Var("p".into()),
+            PatternTerm::Var("o".into()),
+        );
+        let literal = vec![vec![("p".to_string(), FragTerm::Literal("\"a\"".into()))]; 5];
+        assert!(brtpf.solutions(&any, &literal).unwrap().is_empty());
+        assert_eq!(rec.inner.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

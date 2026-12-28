@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spaces, and the page links of a `GET /tpf` response keep its `values` parameter. Before,
   the first was refused and every page after the first was unrestricted.
 
+- **sparq-fedclient:** a brTPF binding restricts the position its variable has in the
+  pattern, whatever the variable is called, and `BrTpfSource::solutions` returns each match
+  once. `encode_bindings_text` takes the pattern as its first argument.
+
 ## [0.1.10] - 2026-12-28
 
 A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can

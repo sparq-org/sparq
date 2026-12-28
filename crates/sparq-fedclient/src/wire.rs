@@ -364,33 +364,13 @@ pub fn decode_bindings(buf: &[u8]) -> Result<Vec<FragBinding>, WireError> {
 ///
 /// The result is empty when the block does not restrict the pattern: when it has no
 /// bindings, or when one of them shares no variable with the pattern and is therefore
-/// compatible with every triple. The request then carries no block at all. A binding that
-/// gives the predicate a literal or a blank node matches no triple and is left out.
+/// compatible with every triple. The request then carries no block at all.
 pub fn encode_bindings_text(pattern: &FragPattern, bindings: &[FragBinding]) -> String {
-    let positions = [
-        (Position::Subject, pattern.subject.as_var()),
-        (Position::Predicate, pattern.predicate.as_var()),
-        (Position::Object, pattern.object.as_var()),
-    ];
     let mut block = String::new();
     for binding in bindings {
-        let pairs: Vec<(Position, &FragTerm)> = positions
-            .iter()
-            .filter_map(|&(position, var)| {
-                let (_, term) = binding
-                    .iter()
-                    .find(|(name, _)| Some(name.as_str()) == var)?;
-                Some((position, term))
-            })
-            .collect();
+        let pairs = bound_positions(pattern, binding);
         if pairs.is_empty() {
             return String::new();
-        }
-        // No triple has such a predicate, and the server rejects a block that contains one.
-        if pairs.iter().any(|(position, term)| {
-            *position == Position::Predicate && !matches!(term, FragTerm::Iri(_))
-        }) {
-            continue;
         }
         write_mapping(
             &mut block,
@@ -398,6 +378,25 @@ pub fn encode_bindings_text(pattern: &FragPattern, bindings: &[FragBinding]) -> 
         );
     }
     block
+}
+
+/// The positions of `pattern` whose variables `binding` covers, with their terms.
+pub(crate) fn bound_positions<'a>(
+    pattern: &FragPattern,
+    binding: &'a FragBinding,
+) -> Vec<(Position, &'a FragTerm)> {
+    [
+        (Position::Subject, &pattern.subject),
+        (Position::Predicate, &pattern.predicate),
+        (Position::Object, &pattern.object),
+    ]
+    .into_iter()
+    .filter_map(|(position, term)| {
+        let var = term.as_var()?;
+        let (_, bound) = binding.iter().find(|(name, _)| name == var)?;
+        Some((position, bound))
+    })
+    .collect()
 }
 
 // ─── tests ──────────────────────────────────────────────────────────────────────────────
@@ -576,17 +575,6 @@ mod tests {
         ] {
             assert_eq!(encode_bindings_text(&spo(), &block), "");
         }
-    }
-
-    #[test]
-    fn text_wire_leaves_out_a_binding_no_triple_can_match() {
-        let predicate = |term| vec![("p".to_string(), term)];
-        let block = [
-            predicate(lit("\"knows\"")),
-            predicate(iri("http://ex/knows")),
-            predicate(FragTerm::Blank("b0".to_string())),
-        ];
-        assert_eq!(encode_bindings_text(&spo(), &block), "p=<http://ex/knows>");
     }
 
     #[test]
