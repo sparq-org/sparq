@@ -39,6 +39,9 @@ const PAR_ROWS: usize = PAR_THRESHOLD;
 const PAR_ROWS: usize = usize::MAX;
 /// Rows that take as long to join and write as one lookup in a compressed or updated index.
 const LOOKUP_WEIGHT: usize = 16;
+/// Rows that take as long to join as one that DISTINCT or LIMIT left takes to write. Dropping
+/// some rows of a full block does not make it too small for the pool.
+const WRITE_WEIGHT: usize = 2;
 /// Rows that are written before the text can leave, if one thread does the work.
 const WRITE_ROWS: usize = 512;
 
@@ -583,7 +586,9 @@ impl Pool {
     #[cfg(feature = "parallel")]
     fn has_room(&mut self) -> bool {
         use std::sync::atomic::{AtomicBool, Ordering};
-        const PATIENCE: std::time::Duration = std::time::Duration::from_micros(100);
+        // A sleeping worker can take a few hundred microseconds to wake up. Giving up on it
+        // costs far more, as one thread then does the whole step.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_micros(500);
         if rayon::current_thread_index().is_some() {
             return true; // The caller is a worker, so it does the work that nobody takes.
         }
@@ -1126,9 +1131,13 @@ impl Sink<'_> {
             },
         )?;
         let write = |r: Range<usize>| Ok((r.len(), out.write(&rows[r])));
-        pool.run(0..rows.len(), 1, WRITE_ROWS, write, |(n, text)| {
-            self.push(n, &text)
-        })?;
+        pool.run(
+            0..rows.len(),
+            WRITE_WEIGHT,
+            WRITE_ROWS,
+            write,
+            |(n, text)| self.push(n, &text),
+        )?;
         self.pool = pool;
         if self.remaining == 0 {
             Err(Stop::Full)
