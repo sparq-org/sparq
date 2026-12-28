@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 import pytest
@@ -64,11 +65,15 @@ def ip():
 
 @pytest.fixture
 def endpoint():
-    """A loopback endpoint: `reply` is what it answers, `seen` what it was sent."""
+    """A loopback endpoint: `reply` is what it answers, `seen` what it was sent.
+
+    With `drip` it sends a byte, waits that many seconds, sends the next one, and so on.
+    """
 
     class Endpoint(http.server.ThreadingHTTPServer):
         reply = (200, "application/sparql-results+json", '{"head":{},"boolean":true}')
         extra = {}
+        drip = 0
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -80,7 +85,15 @@ def endpoint():
             for name, value in self.server.extra.items():
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(text.encode())
+            if not self.server.drip:
+                self.wfile.write(text.encode())
+                return
+            try:
+                for byte in text.encode():
+                    self.wfile.write(bytes([byte]))
+                    time.sleep(self.server.drip)
+            except OSError:
+                pass  # the client gave up
 
         def log_message(self, *args):
             pass
@@ -167,7 +180,38 @@ def test_long_results_are_cut_and_say_so(ip):
     assert len(res) == 150
     assert html(ip, res).count("<tr>") == 101
     assert "first 100 of 150 solutions" in html(ip, res)
-    assert "first 100 of 150 solutions" in text(ip, res)
+    header, *rows, count = text(ip, res).split("\n")
+    assert len(rows) == 100 and count == "(first 100 of 150 solutions)"
+
+    triples = run(ip, "%%sparq big\nCONSTRUCT WHERE { ?s ?p ?o }")
+    assert triples.count("\n") == 150
+    *lines, count = text(ip, triples).split("\n")
+    assert len(lines) == 100 and count == "(first 100 of 150 lines)"
+
+
+def test_a_long_value_is_cut_where_it_is_shown(ip, endpoint):
+    long = "x" * 200_000
+    ip.user_ns["wide"] = sparq.Graph.load(
+        f'<http://ex/0> <http://ex/p> "{long}" .\n'
+        + "".join(f'<http://ex/{i}> <http://ex/p> "short" .\n' for i in range(1, 100))
+    )
+    res = run(ip, "%%sparq wide\nSELECT ?o ?s { ?s ?p ?o }")
+    triples = run(ip, "%%sparq wide\nCONSTRUCT WHERE { ?s ?p ?o }")
+    assert long in [row["o"].value for row in res] and long in triples
+    # One long value must not widen the other 99 rows by as much.
+    for shown in (html(ip, res), text(ip, res)):
+        assert "x" * 500 + "…" in shown and "x" * 501 not in shown and len(shown) < 100_000
+    assert max(map(len, text(ip, triples).split("\n"))) == 501
+
+    # An IRI, a tag or a variable name can be long as well.
+    endpoint.reply = (200, "application/sparql-results+json", results(
+        {long: {"type": "literal", "value": "v", "datatype": long}},
+        {long: {"type": "literal", "value": "v", "xml:lang": long}},
+        {long: {"type": "uri", "value": long}},
+        variables=[long],
+    ))
+    res = run(ip, f"%%sparq {endpoint.url}\nSELECT * {{}}")
+    assert len(html(ip, res)) < 5_000 and len(text(ip, res)) < 5_000
 
 
 def test_an_empty_string_does_not_look_unbound(ip):
@@ -225,11 +269,23 @@ def test_updates_only_when_asked_for(ip, endpoint):
     assert endpoint.seen[0][2] == {"update": ["CLEAR ALL"]}
 
 
+def test_an_update_is_applied_only_if_an_endpoint_says_so(ip, endpoint, capsys):
+    endpoint.reply = (204, "text/plain", "")
+    run(ip, f"%%sparq {endpoint.url} --update\nCLEAR ALL")
+    assert capsys.readouterr().out == "Update applied.\n"
+    # Fuseki answers `*/*` with a web page that says "Success"; plain text tells the two apart.
+    assert endpoint.seen[0][1]["Accept"].startswith("text/plain,")
+    # A sign-in page, or an app that serves its start page on every path.
+    endpoint.reply = (200, "text/html; charset=utf-8", "<html>Please sign in</html>")
+    assert "web page" in fails(ip, f"%%sparq {endpoint.url} --update\nCLEAR ALL")
+    assert "Update applied" not in capsys.readouterr().out
+
+
 def test_endpoint_request_and_terms(ip, endpoint):
     endpoint.reply = (200, "application/sparql-results+json; charset=utf-8", results(
         {
             "a": {"type": "uri", "value": "http://ex/a"},
-            "b": {"type": "literal", "value": "plain"},
+            "b": {"type": "literal", "value": "plain", "datatype": None},
             "c": {"type": "typed-literal", "value": "1", "datatype": "http://www.w3.org/2001/XMLSchema#integer"},
             "d": {"type": "literal", "value": "salam", "xml:lang": "ar", "its:dir": "rtl"},
             "e": {"type": "bnode", "value": "b0"},
@@ -297,9 +353,35 @@ def test_clear_errors(ip, endpoint):
         endpoint.reply = (200, "application/sparql-results+json", broken)
         assert "not a SPARQL JSON result" in fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
 
+    # Refused here: some endpoints run whatever arrives.
+    before = len(endpoint.seen)
+    assert "expected SELECT, ASK, CONSTRUCT or DESCRIBE" in fails(ip, f"%%sparq {endpoint.url}\nSELEC ?s")
+    assert len(endpoint.seen) == before
+
     endpoint.shutdown()
     endpoint.server_close()
     assert "cannot reach " + endpoint.url in fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
+
+
+def test_deeply_nested_json_is_a_clear_error(ip, endpoint):
+    endpoint.reply = (200, "application/sparql-results+json", "[" * 200_000)
+    assert "not a SPARQL JSON result" in fails(ip, f"%%sparq {endpoint.url}\nASK {{}}")
+
+
+@pytest.mark.parametrize("status, message", [(200, "timed out"), (500, "HTTP 500")])
+@pytest.mark.parametrize("drip", [0.05, 30], ids=["trickles", "stalls"])
+def test_a_slow_reply_is_given_up(ip, endpoint, status, message, drip):
+    # The timeout is for the whole reply: a byte now and then does not extend it.
+    endpoint.reply, endpoint.drip = (status, "application/sparql-results+json", " " * 200), drip
+    start = time.monotonic()
+    assert message in fails(ip, f"%%sparq {endpoint.url} --timeout 0.5\nASK {{}}")
+    assert time.monotonic() - start < 5
+
+
+def test_a_reply_that_breaks_off_is_an_error(ip, endpoint):
+    # Half a CONSTRUCT result still parses, so nobody would notice.
+    endpoint.reply, endpoint.extra = (200, "text/turtle", "<http://a> <http://b> 1 .\n"), {"Content-Length": "1000"}
+    assert "cannot reach" in fails(ip, f"%%sparq {endpoint.url}\nCONSTRUCT WHERE {{ ?s ?p ?o }}")
 
 
 def test_target_and_option_mistakes(ip):
@@ -310,3 +392,7 @@ def test_target_and_option_mistakes(ip):
     assert "user name or password" in fails(ip, "%%sparq http://u:p@localhost/sparql\nASK {}")
     for bad in ("%%sparq\nASK {}", "%%sparq g --nope\nASK {}", "%%sparq g extra\nASK {}", "%sparq g"):
         assert "usage" in fails(ip, bad)
+    message = fails(ip, "%%sparq http://u:pass@[::1/sparql\nASK {}")
+    assert "not a valid URL" in message and "pass" not in message
+    for seconds in ("0", "-1", "inf", "nan", "1e300", "soon"):
+        assert "--timeout" in fails(ip, f"%%sparq http://localhost/ --timeout {seconds}\nASK {{}}")

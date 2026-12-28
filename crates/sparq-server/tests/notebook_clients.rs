@@ -82,8 +82,8 @@ async fn graph_explorer_expands_a_node() {
     assert_eq!(summary.status(), StatusCode::NOT_FOUND);
 }
 
-/// Both clients ask for CONSTRUCT as SPARQL JSON results, which is not a standard answer to a
-/// CONSTRUCT. graph-explorer shows the 406; graph-notebook asks again for N-Triples.
+/// graph-explorer asks for CONSTRUCT as SPARQL JSON results, which is not a standard answer to
+/// a CONSTRUCT, and shows the 406. graph-notebook names no format and gets N-Triples.
 #[tokio::test]
 async fn construct_has_no_json_results_form() {
     let base = spawn().await;

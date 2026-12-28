@@ -5,6 +5,7 @@ import html
 import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,8 +15,10 @@ from IPython.core.magic import no_var_expand
 
 from .sparq import Graph, QueryResult, Term, __version__
 
-# A longer table is cut, and says so: every row costs the browser. The result has them all.
+# What is shown is cut, and says so: it costs the browser, and a notebook file saves it.
+# The result has it all.
 SHOWN_ROWS = 100
+SHOWN_CHARS = 500  # of one value, or of one line of triples
 
 _XSD = "http://www.w3.org/2001/XMLSchema#"
 _RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -51,7 +54,7 @@ def load(ipython):
         -o NAME            also keep the result in this variable
         --update           run a SPARQL Update; without it only queries run
         --token NAME       variable that holds the bearer token for the endpoint
-        --timeout SECONDS  how long to wait for the endpoint (default: 60)
+        --timeout SECONDS  how long to wait for the endpoint's whole reply (default: 60)
 
         One line, with the options first: people = %sparq TARGET SELECT ...
         """
@@ -71,13 +74,20 @@ class _Parser(argparse.ArgumentParser):
         raise UsageError(f"{message}\n{self.format_usage()}")
 
 
+def _seconds(text):
+    seconds = float(text)
+    if not 0 < seconds <= 86400:  # more than a socket takes overflows; this also refuses nan
+        raise argparse.ArgumentTypeError(f"{text} is not above 0 and at most 86400 seconds")
+    return seconds
+
+
 def _parse(line, cell):
     """The options and the SPARQL text of a magic call."""
     parser = _Parser(prog="%sparq" if cell is None else "%%sparq", add_help=False, allow_abbrev=False)
     parser.add_argument("-o", dest="out", metavar="NAME")
     parser.add_argument("--update", action="store_true")
     parser.add_argument("--token", metavar="NAME")
-    parser.add_argument("--timeout", type=float, default=60, metavar="SECONDS")
+    parser.add_argument("--timeout", type=_seconds, default=60, metavar="SECONDS")
     parser.add_argument("target", metavar="TARGET")
     if cell is None:
         parser.add_argument("sparql", nargs=argparse.REMAINDER, metavar="SPARQL")
@@ -126,7 +136,11 @@ def _target(variables, name):
         return target
     if not isinstance(target, str) or not re.match(r"https?://", target, re.IGNORECASE):
         raise UsageError(f"{name!r} is neither a sparq.Graph nor an http(s) URL")
-    if "@" in urllib.parse.urlsplit(target).netloc:
+    try:
+        host = urllib.parse.urlsplit(target).netloc
+    except ValueError:  # do not quote it: it may hold a password
+        raise UsageError("the endpoint is not a valid URL") from None
+    if "@" in host:
         raise UsageError("an endpoint URL cannot carry a user name or password; use --token")
     return target
 
@@ -160,27 +174,53 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _read(reply, deadline, limit=float("inf")):
+    """The body of a reply. Plain `read` waits for as long as a byte arrives now and then."""
+    parts, size = [], 0
+    while size < limit:
+        if time.monotonic() > deadline:
+            raise TimeoutError("timed out")
+        part = reply.read1(65536)
+        if not part:
+            if reply.length:  # `read1` does not mind a reply that breaks off
+                raise http.client.IncompleteRead(b"".join(parts), reply.length)
+            break
+        parts.append(part)
+        size += len(part)
+    return b"".join(parts).decode("utf-8", "replace")
+
+
 def _ask_endpoint(url, word, sparql, update, token, timeout):
     if not update and word not in _ANSWERS:
         raise UsageError(f"expected SELECT, ASK, CONSTRUCT or DESCRIBE, found {word!r}")
     kinds = () if update else _ANSWERS[word]
-    headers = {"Accept": ", ".join(kinds[:2]) or "*/*", "User-Agent": f"sparq-rdf/{__version__}"}
+    # An update has no result, but to `*/*` alone Fuseki reports success as a web page.
+    accept = "text/plain, */*;q=0.1" if update else ", ".join(kinds[:2])
+    headers = {"Accept": accept, "User-Agent": f"sparq-rdf/{__version__}"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     form = urllib.parse.urlencode({"update" if update else "query": sparql}).encode()
+    deadline = time.monotonic() + timeout
     try:
         request = urllib.request.Request(url, form, headers)
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout) as reply:
-            kind, body = reply.headers.get_content_type(), reply.read().decode("utf-8", "replace")
+            kind, body = reply.headers.get_content_type(), _read(reply, deadline)
     except urllib.error.HTTPError as error:
         with error:
             moved = error.headers.get("Location") if 300 <= error.code < 400 else None
-            detail = f"it moved to {moved}" if moved else error.read(1000).decode("utf-8", "replace")
+            try:
+                detail = f"it moved to {moved}" if moved else _read(error.fp, deadline, 1000)[:1000]
+            except (OSError, http.client.HTTPException):
+                detail = "its message did not arrive"
         raise UsageError(_printable(f"{url} answered HTTP {error.code} {error.reason}: {detail}")) from None
     except (OSError, ValueError, http.client.HTTPException) as error:
         reason = getattr(error, "reason", None) or error
         raise UsageError(_printable(f"cannot reach {url}: {reason}")) from None
     if update:
+        if kind == "text/html":
+            raise UsageError(
+                f"{url} answered with a web page, which does not say if the update ran; is it a SPARQL endpoint?"
+            )
         return None
     if kind not in kinds:
         raise UsageError(_printable(f"{url} answered with {kind}, not {kinds[0]}; is it a SPARQL endpoint?"))
@@ -188,7 +228,7 @@ def _ask_endpoint(url, word, sparql, update, token, timeout):
         return RdfText(body)
     try:
         return _read_results(json.loads(body))
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         raise UsageError(f"{url} answered with something that is not a SPARQL JSON result") from None
 
 
@@ -199,7 +239,11 @@ class RdfText(str):
     """Triples as text: a ``str`` that a notebook shows as lines instead of quoted."""
 
     def _repr_pretty_(self, p, cycle):
-        p.text(_printable(self.rstrip("\n"), keep="\n\t"))
+        lines = self.rstrip("\n").split("\n")
+        shown = [_printable(_short(line), keep="\t") for line in lines[:SHOWN_ROWS]]
+        if len(lines) > SHOWN_ROWS:
+            shown.append(f"(first {SHOWN_ROWS} of {len(lines)} lines)")
+        p.text("\n".join(shown))
 
 
 def _read_results(document):
@@ -225,7 +269,7 @@ def _read_term(term):
         raise ValueError(kind)
     language, direction = term.get("xml:lang"), term.get("its:dir")
     if language is None:
-        datatype = term.get("datatype", _XSD + "string")
+        datatype = term.get("datatype") or _XSD + "string"
     else:
         datatype = _RDF + ("dirLangString" if direction else "langString")
     return Term._make("literal", value, language, datatype, direction)
@@ -240,10 +284,14 @@ def _printable(text, keep=""):
     )
 
 
+def _short(text):
+    return text if len(text) <= SHOWN_CHARS else text[:SHOWN_CHARS] + "…"
+
+
 def _cell(term):
     """What a table shows for a term: its text, and the tag that follows a literal."""
     if term.kind != "literal":
-        return term.n3(), ""
+        return _short(term.n3()), ""
     if term.language:
         tag = f"@{term.language}" + (f"--{term.direction}" if term.direction else "")
     elif term.datatype == _XSD + "string":
@@ -252,7 +300,7 @@ def _cell(term):
         tag = "^^xsd:" + term.datatype[len(_XSD) :]
     else:
         tag = f"^^<{term.datatype}>"
-    return term.value or '""', tag  # an empty cell means unbound
+    return _short(term.value) or '""', _short(tag)  # an empty cell means unbound
 
 
 def _count(result):
@@ -270,7 +318,7 @@ def _to_html(result):
         value, tag = map(html.escape, _cell(term))
         return f"<td dir='auto' style='text-align:start'>{value}{f'<small>{tag}</small>' if tag else ''}</td>"
 
-    head = "".join(f"<th scope='col' style='text-align:start'>?{html.escape(name)}</th>" for name in result.vars)
+    head = "".join(f"<th scope='col' style='text-align:start'>{html.escape(_short(f'?{name}'))}</th>" for name in result.vars)
     rows = "".join(
         f"<tr>{''.join(cell(row.get(name)) for name in result.vars)}</tr>" for row in result[:SHOWN_ROWS]
     )
@@ -283,7 +331,7 @@ def _to_html(result):
 
 def _to_text(result):
     """The same table for a terminal."""
-    lines = [[f"?{name}" for name in result.vars]]
+    lines = [[_short(f"?{name}") for name in result.vars]]
     for row in result[:SHOWN_ROWS]:
         lines.append(["".join(_cell(row[name])) if name in row else "" for name in result.vars])
     lines = [[_printable(text) for text in line] for line in lines]

@@ -136,9 +136,9 @@ SELECT ?s ?age WHERE { ?s ex:age ?age }
 
 - The target is a variable that holds a `sparq.Graph` or an endpoint URL, or the URL itself: `%%sparq endpoint`.
 - `-o NAME` also keeps the result in a variable. The result is the same for a graph and an endpoint: SELECT gives a `QueryResult`, ASK a `bool`, CONSTRUCT and DESCRIBE a `str` that `Graph.load` reads.
-- Every `QueryResult` shows as a table once the extension is loaded, also one from `g.query(...)`. The table stops after 100 rows and says so; the variable has them all.
+- Every `QueryResult` shows as a table once the extension is loaded, also one from `g.query(...)`. The table stops after 100 rows, and triples after 100 lines, and both say so. A cell or a line of triples shows at most 500 characters. The variable has everything.
 - Updates need `--update`: `%%sparq g --update`. Without it, only queries run.
-- For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit. Redirects are reported and not followed.
+- For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit for the whole reply. Redirects are reported and not followed.
 - One line, options first: `people = %sparq g SELECT ?s { ?s ?p ?o }`.
 
 For graph-explorer and graph-notebook on a `sparq-server`, see [the recipes](../http-server/references/graph-explorer-and-notebook.md).
