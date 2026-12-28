@@ -366,15 +366,15 @@ fn a_primary_subject_key_does_not_replace_the_object_tie_break() {
         let r = numeric_request(&format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {key}"), 4);
         let report = r.explain();
         assert_eq!(report.first_failure, None);
-        let iri_words = columns::table::IRI_WORDS;
+        // Several credentials order a subject by its term, in one word, and add
+        // the identity to the signed words of each term.
         assert_eq!(
             report.comparison_bits,
-            28 * ((1 + iri_words - words) * 247
-                + if words == 0 {
-                    0
-                } else {
-                    (columns::table::QUANTITY_WORDS + words) * 250
-                })
+            28 * if words == 0 {
+                2 * 247
+            } else {
+                247 + (columns::table::QUANTITY_WORDS + words + 2) * 250
+            }
         );
         let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
         compare(&r, &reference(&[&doc]), &p);
@@ -793,7 +793,7 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
     for projection in ["?s ?x", "?x ?s"] {
         for (modifier, dedup) in [("", 0), ("DISTINCT ", 4)] {
             let query = format!("SELECT {modifier}{projection} {{ ?s :p ?x }} ORDER BY ?s");
-            let full = pairs * (columns::table::IRI_WORDS * 247 + dedup);
+            let full = pairs * (247 + dedup);
             for (suffix, comparisons) in [
                 ("", 0),
                 (" LIMIT 8", 0),
@@ -805,7 +805,7 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
                 assert_eq!(plan.first_failure, None, "{q}");
                 assert_eq!(
                     plan.comparison_bits,
-                    full + comparisons * columns::table::QUANTITY_WORDS * 250,
+                    full + comparisons * (columns::table::QUANTITY_WORDS + 1) * 250,
                     "{q}"
                 );
             }
@@ -817,7 +817,7 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
         assert_eq!(report(projection, " LIMIT 8"), full);
         assert_eq!(
             report(projection, " LIMIT 1"),
-            full + 8 * columns::table::QUANTITY_WORDS * 250
+            full + 8 * (columns::table::QUANTITY_WORDS + 1) * 250
         );
     }
 }
