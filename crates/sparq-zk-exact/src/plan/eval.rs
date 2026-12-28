@@ -541,10 +541,15 @@ impl Database {
     }
     /// An identity without its kind and value.
     fn bare(&self, x: &Cell) -> Wire {
-        match &self.powers {
-            Some([r, square, _]) => &x.id - &x.kind * r - &x.value * square,
-            None => x.id.clone(),
-        }
+        self.split(x)
+            .map_or_else(|| x.id.clone(), |[encoded, _]| encoded)
+    }
+    /// The two halves of an identity `x + (kind + value * r) * r` over several
+    /// credentials: x, with the scope of a blank node, and the bracket.
+    pub(super) fn split(&self, x: &Cell) -> Option<[Wire; 2]> {
+        let [r, ..] = self.powers.as_ref()?;
+        let rest = &x.kind + &x.value * r;
+        Some([&x.id - &rest * r, rest])
     }
     fn iri(&self, s: &str) -> Cell {
         let mut cell = iri(s);

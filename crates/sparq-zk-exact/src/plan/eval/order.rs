@@ -48,8 +48,9 @@ impl Database {
     /// checks bound the signed values of numbers only. A running extreme passes
     /// on by less than 2^249 at a time, so it takes 25 steps to go once around
     /// the field and past the value of another issuer. Up to 25 rows, one of
-    /// them honest, allow 24 steps. More rows need this check. Without scopes
-    /// there is no other issuer. A full rank needs no check: a cycle of three
+    /// them honest, allow 24 steps. More rows need this check. The planner
+    /// admits no extreme over the extremes of unchecked values, where steps
+    /// would add up. Without scopes there is no other issuer. A full rank needs no check: a cycle of three
     /// rows would have to add up to the field size.
     pub(super) fn extreme(&self, x: &Cell, live: &Bit, rows: usize) -> Result<()> {
         if self.powers.is_some() && rows > 25 {

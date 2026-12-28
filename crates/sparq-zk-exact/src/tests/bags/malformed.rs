@@ -32,6 +32,8 @@ fn answer(q: &str, wallet: &[&Imported]) -> bool {
 const CATEGORY: usize = 4;
 const ACCOUNT: usize = 1;
 const NAME: usize = 5;
+const AMOUNT: usize = 2;
+const NEXT: usize = 8;
 
 #[test]
 fn an_unused_row_never_joins_a_group() {
@@ -118,7 +120,6 @@ fn an_identity_covers_the_value() {
     let fact = |s: &str, v: u32| {
         format!("<urn:{s}> <urn:payments:amount> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
     };
-    const AMOUNT: usize = 2;
     let regular = Imported::import(&credential(1, &fact("x", 50))).unwrap();
     let fifty = regular.table().pages[AMOUNT][0][3];
     let sum = |distinct: &str, n: u32| {
@@ -176,6 +177,71 @@ fn a_climb_does_not_hide_the_last_name() {
     let hidden = Relation::select(&r, &plan, &wallet, &Inputs::default())
         .is_ok_and(|p| valid(&local(r.shape().unwrap()), p.clone()) && p.statement.answer);
     assert!(!hidden);
+}
+
+// Joins compare the identity, the kind and the value of a cell. A released
+// term stands for all three.
+#[test]
+fn a_released_term_covers_its_value() {
+    let int = "<http://www.w3.org/2001/XMLSchema#integer>";
+    let bool = "<http://www.w3.org/2001/XMLSchema#boolean>";
+    let a = Imported::import(&credential(
+        1,
+        &format!(
+            "<urn:n> <urn:payments:returned> \"true\"^^{bool} .\n\
+             <urn:k> <urn:payments:q> \"cat\" .\n\
+             <urn:k> <urn:payments:amount> \"100\"^^{int} .\n\
+             <urn:k> <https://schema.org/name> \"t\" .\n"
+        ),
+    ))
+    .unwrap();
+    let facts = format!(
+        "<urn:y> <urn:payments:next> <urn:n> .\n\
+         <urn:y> <urn:payments:category> \"cat\" .\n\
+         <urn:y> <urn:payments:amount> \"100\"^^{int} .\n\
+         <urn:y> <https://schema.org/name> \"c\" .\n"
+    );
+    let name = |s: &str| encode(&Literal::new_simple_literal(s).into()).unwrap();
+    let odd = forge(2, &facts, |t| {
+        for page in [AMOUNT, CATEGORY, NEXT] {
+            t.pages[page][0][5] = 5.into();
+        }
+        let row = t.pages[NAME].iter_mut().find(|row| row[3] == name("c")[0]);
+        row.unwrap()[5] = name("zzz")[2];
+    });
+    let regular = Imported::import(&credential(2, &facts)).unwrap();
+    for (q, rows) in [
+        ("SELECT ?o { ?s :next ?o FILTER NOT EXISTS { ?o :returned true } }", 0),
+        ("SELECT ?o { ?s :next ?o MINUS { ?o :returned true } }", 0),
+        ("SELECT ?c { ?s :category ?c FILTER NOT EXISTS { ?t :q ?c } }", 0),
+        ("SELECT DISTINCT ?o { { ?s :next ?o } UNION { ?o :returned true } }", 1),
+        ("SELECT DISTINCT ?v { ?s :amount ?v }", 1),
+        ("SELECT ?v (COUNT(*) AS ?n) { ?s :amount ?v } GROUP BY ?v", 1),
+        ("SELECT ?n { ?s <https://schema.org/name> ?n } ORDER BY DESC(?n) LIMIT 1", 1),
+        ("CONSTRUCT { <urn:r> <urn:o> ?o } WHERE { ?s :next ?o FILTER NOT EXISTS { ?o :returned true } }", 0),
+    ] {
+        let r = req(q, 2);
+        let template = local(r.shape().unwrap());
+        for flip in [false, true] {
+            let wallet = |b| if flip { [b, &a] } else { [&a, b] };
+            let p = evaluate(&r, &wallet(&regular));
+            let select = p.statement.release.select.as_ref();
+            assert!(select.is_none_or(|s| s.rows.len() == rows), "{q}");
+            for word in 0..3 * rows {
+                let mut p = p.clone();
+                let columns = p.statement.release.select.as_ref().unwrap().variables.len();
+                let limit = p.statement.shape.program.as_ref().unwrap().limit;
+                let words = &mut p.statement.release.words;
+                let first = words.len() - limit * (1 + 3 * columns) + 1;
+                words[first + word] += Fr::from(1);
+                assert!(!valid(&template, p), "{q}");
+            }
+            assert!(valid(&template, p), "{q}");
+            // No released bag stands for the odd credential.
+            let odd = evaluate(&r, &wallet(&odd));
+            assert!(!valid(&template, odd), "{q}");
+        }
+    }
 }
 
 #[test]

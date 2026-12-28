@@ -254,7 +254,7 @@ impl Program {
         } else if self.product.is_some() {
             4 // cardinality, result family, inclusive lower and upper bounds
         } else {
-            1 + self.output.len()
+            1 + self.output.len() * self.cell_width()
         }
     }
     // The relation lines each live row up with one released row. Only a
@@ -262,10 +262,23 @@ impl Program {
     fn aligned(&self) -> bool {
         self.resolver.is_none() && self.product.is_none()
     }
+    // Whether each released identity has the kind and the value of its term
+    // beside it. Over several credentials joins compare all three words, so a
+    // released term has to stand for all three as well.
+    fn whole(&self) -> bool {
+        self.slots > 1 && self.aligned() && self.text.is_none()
+    }
+    fn cell_width(&self) -> usize {
+        if self.whole() {
+            3
+        } else {
+            1
+        }
+    }
     // Whether the first word of each run also carries one bit per column,
     // set when the released term is an IRI. Text images have one family.
     fn kinds(&self) -> bool {
-        self.aligned() && self.text.is_none()
+        self.aligned() && self.text.is_none() && !self.whole()
     }
     fn tie(&self) -> Tie {
         if let Some(index) = self.object_tie {
@@ -363,11 +376,12 @@ impl Program {
                         if matches!(source, Term::NamedNode(_)) {
                             iris |= 1 << column;
                         }
-                        words.push(encode(&source).map_err(|_| Error::Encoding)?[0]);
+                        let term = encode(&source).map_err(|_| Error::Encoding)?;
+                        words.extend(&term[..self.cell_width()]);
                         continue;
                     }
-                    words.push(match cell {
-                        None => Fr::from(0),
+                    let term = match cell {
+                        None => [Fr::from(0); 3],
                         Some(Term::BlankNode(b)) => {
                             if !self.blanks[column] {
                                 return Err(Error::Encoding);
@@ -390,21 +404,22 @@ impl Program {
                             if i >= self.label_capacity {
                                 return Err(Error::Capacity);
                             }
-                            Fr::from(1 + i as u64)
+                            [Fr::from(1 + i as u64), Fr::from(BLANK), Fr::from(0)]
                         }
                         Some(t) => {
                             if matches!(t,Term::Literal(l) if l.direction().is_some()) {
                                 return Err(Error::Encoding);
                             }
-                            promotion::encode(t).map_err(|_| Error::Encoding)?[0]
+                            promotion::encode(t).map_err(|_| Error::Encoding)?
                         }
-                    });
+                    };
+                    words.extend(&term[..self.cell_width()]);
                 }
                 words[head] += Fr::from(iris << KIND_SHIFT);
             }
             words.resize(end, Fr::from(0));
         } else if self.construct() {
-            words.resize(words.len() + 1 + self.limit * 4, Fr::from(0));
+            words.resize(words.len() + 1 + self.limit * self.run_width(), Fr::from(0));
         }
         Ok(Release {
             select,
@@ -681,6 +696,13 @@ impl Program {
                     } else {
                         for (column, &v) in self.output.iter().enumerate() {
                             let cell = row.get(v);
+                            // The identity comes first and determines the
+                            // term, so the other two words of the term were
+                            // fixed before the factor too.
+                            if let (true, Some(halves)) = (self.whole(), db.split(&cell)) {
+                                ids.extend(halves);
+                                continue;
+                            }
                             // Without blank nodes in a column, no released
                             // word equals a scoped identity.
                             if self.blanks[column] {
@@ -713,12 +735,18 @@ impl Program {
                 }
                 let (head, step, iris) =
                     unfold(cs, &run[0], self.kinds(), self.ordered, run.len() - 1)?;
+                let width = self.cell_width();
                 let mut target = vec![];
                 let mut kinds = constant(0);
-                for (column, id) in run[1..].iter().enumerate() {
+                for (column, term) in run[1..].chunks_exact(width).enumerate() {
+                    let id = &term[0];
                     kinds += &iris[column] * (digit(column) + digit(column));
+                    let rest = match term {
+                        [_, kind, value] => Some(kind + value * factor),
+                        _ => None,
+                    };
                     if self.text.is_some() || !self.blanks[column] {
-                        target.push(id.clone());
+                        target.extend([Some(id.clone()), rest].into_iter().flatten());
                         continue;
                     }
                     seen += 1;
@@ -732,8 +760,10 @@ impl Program {
                         used[i] += &pick;
                         blank += pick;
                     }
-                    kinds += blank * digit(column);
-                    target.push(expected);
+                    if rest.is_none() {
+                        kinds += blank * digit(column);
+                    }
+                    target.extend([Some(expected), rest].into_iter().flatten());
                 }
                 if !self.ordered {
                     targets.push((head, kinds, target));
