@@ -112,6 +112,9 @@ earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::de
   or blame the sender: nothing changed, it is not in `frontier()`, and it can be offered again.
   What makes room: the missing envelopes for everything to do with gaps, removals for visible quads,
   or higher `Limits`. If the missing envelopes cannot be had, join a peer's snapshot.
+  Waiting may not help after an origin forged removals of dots that nobody minted: evict it, raise
+  `Limits::max_envelope_bytes` everywhere (`max_clock_entries` if they name unknown replicas), and
+  join snapshots.
   Deliver each origin's envelopes in sequence order, as `serve_missing` does: a replica takes them only
   up to `MAX_SEQUENCE_GAP` past the origin's unbroken run.
 - Use the **same `Limits` at every replica**. One with higher limits may build envelopes that its peers
@@ -130,7 +133,10 @@ earlier epoch: send it `replica.snapshot()?.encode()` and it calls `Snapshot::de
 ## Change the membership
 
 All replicas move together with `advance_epoch(new)`. Envelopes of an earlier epoch are then refused.
-If a peer missed one of yours, `reissue(&id)` commits its effect again under the new epoch.
+If a peer missed a few of yours, `reissue(&id)` commits their effect again under the new epoch. If it
+missed many, it must join a snapshot of a replica that has them: the originals leave a gap in your
+sequence there, and once they and everything you committed later, copies included, exceed
+`MAX_SEQUENCE_GAP`, it refuses the rest, new edits too.
 
 ## What it does not give you
 
