@@ -185,8 +185,8 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     hardening behind the SAME trait (deferred seam below).
 - **Honest scope / what is scaffolded (not faked):** the join is `O(|L|·|R|)`
   all-pairs (real circuit-PSI uses cuckoo bins — that ~linear optimisation is
-  **Q3 / RQ2b, NOT done**); the key→`Fp` encoding is the holder's responsibility
-  and needs a collision-resistant hash whose correctness is proven in-circuit in
+  **Q3 / RQ2b, NOT done** here; `three_party` has it for sums and counts); the
+  key→`Fp` encoding is the holder's responsibility and needs a collision-resistant hash whose correctness is proven in-circuit in
   production (here controlled so the differential is exact). The dealer's masking
   randomness is a **CSPRNG** (OS-seeded ChaCha20, `rng.rs`, sq-1vt) — a
   deterministic SplitMix64 is reachable only behind a test-only feature gate, so
@@ -364,7 +364,9 @@ credentialed host, so the measured envelope is not baked into any doc.
   the hidden-value join is `O(|L|·|R|)` all-pairs. `sort_merge_join` replaces that
   with `O(m log m)` compare-exchanges for unique-key, outer, semi, anti and COUNT/SUM joins.
   Many-to-many row output still needs all pairs, and the ~linear cuckoo-bin /
-  oblivious-hashing optimisation is **still open** (analysis + impl remain).
+  oblivious-hashing optimisation is **still open** for `HiddenValueJoin` (analysis + impl
+  remain). `three_party` uses cuckoo bins for sums and counts, where one holder knows all keys
+  of a fact row.
 - **Q4** (coZK soundness post-2025/1026) re-audited at **M4**.
 - **Hard dependency:** M1 (ZK foundation #3/#4/#5/#6/#8/#9/#12) gates M4 entirely
   and is a prerequisite for any relying-party meaning.

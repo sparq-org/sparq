@@ -317,10 +317,11 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
 | SH, HM, any N | **BUILT (naive)** | sparq runs **all-pairs** `O(\|L\|·\|R\|)` `secure_equal`. **SOTA is O(n log n)** ORQ sort-merge join-aggregation OR ~linear **circuit-PSI** (cuckoo+simple hashing; VOLE-PSI eprint 2021/266) | `HiddenValueJoin` all-pairs (`join.rs:443`); sort-merge for unique-key (inner and outer), semi, anti and COUNT/SUM (`sort_merge_join.rs`); the rest of bead **sq-ujz8 OPEN** |
+| SH, HM, **N=3**, sums and counts only | **BUILT** | cuckoo bins, no sort, no dealer | `three_party/` |
 | SH, HM, **disclosed global-IRI key** | **BUILT, crypto-free** | hash-join `O(\|L\|+\|R\|)` in cleartext — sparq's genuine lead (global IRIs as cross-holder join keys) | `DisclosedKeyJoin` (`join.rs:119`) |
 | Mal, HM, N=3 | KNOWN | **ORQ 4-party Fantastic Four** sort-merge; relational SOTA | not built |
 | Mal, DM | KNOWN | malicious circuit-PSI (VOLE-PSI, malicious, single equi-join only — does NOT compose into multi-pattern BGP) | no backend |
-| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan |
+| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan, except for the query class of `three_party` (semi-honest, three computing parties), which is planned from SPARQL |
 
 **Cost note (N, network):** all-pairs join is the **cost center** at every config (the parent
 record's ORQ anchor: even SOTA O(n log n) joins are minutes-to-tens-of-minutes on LAN, ×1.2–6.9
@@ -399,7 +400,7 @@ in the trusted-dealer model and without external review
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
 | disclosed key | **BUILT-able (verifier)** | recompute group-agg over disclosed keys | convention #4 (HAVING/GROUP-BY-over-hidden is *forbidden* in RQ1 by design) |
-| hidden key | **primitives BUILT; operator integration remaining** | **ORQ**: oblivious sort-on-key (P6) + segmented prefix-sum gated by a secret is-new-group bit (P4 chain) — O(n log n) work, O(log n) rounds | **[RECONCILED 2026-06-16]** sort substrate BUILT and P4/P5 (`sq-dvuc`/`sq-rrz4`) CLOSED — the segmented scan + is-new-group bit now have their primitives; the GROUP-BY operator integration is the remaining step |
+| hidden key | **primitives BUILT; operator integration remaining** | **ORQ**: oblivious sort-on-key (P6) + segmented prefix-sum gated by a secret is-new-group bit (P4 chain) — O(n log n) work, O(log n) rounds | **[RECONCILED 2026-06-16]** sort substrate BUILT and P4/P5 (`sq-dvuc`/`sq-rrz4`) CLOSED — the segmented scan + is-new-group bit now have their primitives; the GROUP-BY operator integration is the remaining step, except for the query class of `three_party` (semi-honest, three computing parties, public list of groups) |
 
 #### DISTINCT / ORDER BY / LIMIT (top-k)
 
