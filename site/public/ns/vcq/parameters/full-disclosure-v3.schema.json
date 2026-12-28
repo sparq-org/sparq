@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/full-disclosure-v3.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:full-disclosure:v3",
+  "$comment": "DISC-8: verificationKey is empty. DISC-9 fixes the members and their values.",
+  "type": "object",
+  "required": ["disclosure", "mode", "parameters", "profile", "suite"],
+  "additionalProperties": false,
+  "properties": {
+    "disclosure": {
+      "const": "credentials"
+    },
+    "mode": {
+      "const": "revealed"
+    },
+    "parameters": {
+      "type": "object",
+      "maxProperties": 0
+    },
+    "profile": {
+      "const": "credentialGraphs"
+    },
+    "suite": {
+      "enum": ["eddsa-rdfc-2022", "ecdsa-rdfc-2019"]
+    },
+    "inProofHash": {
+      "enum": ["urn:sparq:vcq:hash:sha-256", "urn:sparq:vcq:hash:poseidon2-bn254"]
+    }
+  }
+}
