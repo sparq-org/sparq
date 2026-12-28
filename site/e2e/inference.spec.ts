@@ -55,6 +55,8 @@ test("OWL 2 RL applies inverse and symmetric properties, and RDFS alone does not
 
   await page.getByRole("radio", { name: "RDFS", exact: true }).click();
   await page.getByRole("button", { name: "Reason", exact: true }).click();
+  // The list is empty while the reasoner runs too, so wait for its verdict.
+  await expect(page.getByText(/^No new triples were entailed/)).toBeVisible();
   await expect(derived(page)).toHaveCount(0);
 });
 

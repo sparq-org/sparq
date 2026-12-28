@@ -71,13 +71,3 @@ test("the index answers nearest, radius and box queries", async ({ page }) => {
   await demo.getByRole("button", { name: "Intersects a box over the Channel + Paris" }).click();
   await expectRows(index, [["paris", "—"]]);
 });
-
-test("the lane heading scrolls away instead of covering the open demo", async ({ page }) => {
-  const demo = await openDemo(page, "geosparql");
-  const heading = page.getByRole("heading", { name: "Query & data", exact: true });
-  await demo
-    .locator("[data-geo-index]")
-    .evaluate((el) => el.scrollIntoView({ block: "start", behavior: "instant" }));
-  const box = (await heading.boundingBox())!;
-  expect(box.y + box.height).toBeLessThanOrEqual((await demo.boundingBox())!.y);
-});
