@@ -139,6 +139,12 @@ Add a `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` (Keep-a-Changelog form
 Added / Changed / Fixed / Removed). Performance claims go in only with a pointer to the
 measurement (e.g. `bench/qlever-baselines.md`). Add the compare/tag link at the bottom.
 
+### v0.1.10
+
+Same pipeline as v0.1.9, outside the 24-hour interval. The Python source package needs the
+patched vendored crates, so check that the sdist build is green before dispatching
+`publish.yml`. npm has no 0.1.9, so publish all three npm packages again.
+
 ### v0.1.9
 
 Same pipeline as v0.1.8, well outside the 24-hour interval, so no cadence exception. Confirm
