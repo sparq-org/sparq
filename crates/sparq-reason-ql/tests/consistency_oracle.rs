@@ -24,7 +24,7 @@ use sparq_reason_ql::{
 const PRE: &str = r#"
 @prefix : <http://ex/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
 "#;
 
 fn ttl(src: &str) -> Vec<Triple> {
@@ -252,7 +252,8 @@ fn built_in_entities_keep_their_meaning() {
         ":r rdfs:subPropertyOf owl:topObjectProperty .",
         ":s rdfs:subPropertyOf owl:bottomObjectProperty .",
         ":A owl:disjointWith owl:Nothing .",
-        ":s owl:propertyDisjointWith :t . :a :s 1, \"x\" ; :t \"01\" . :b :t 1 .",
+        ":s owl:propertyDisjointWith :t . :a :s \"1\" ; :t \"01\", \"1\"@en . :b :t 1 .",
+        ":a :s 1, -01, 1.5, .5, 1e0, -1.5E-3, true, \"INF\"^^xsd:float .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{satisfied} {data}")));
         assert_eq!(verdict, QlConsistency::Consistent, "{satisfied}");
@@ -273,9 +274,17 @@ fn built_in_entities_keep_their_meaning() {
         // These say something about an individual or a value that no query looks at.
         ":a a [ owl:onProperty :r ; owl:someValuesFrom owl:Nothing ] .",
         "_:e owl:onProperty :s ; owl:someValuesFrom owl:Thing ; rdfs:subClassOf owl:Nothing . :c a _:e .",
-        ":s rdfs:range <http://www.w3.org/2001/XMLSchema#integer> . :a :s \"x\" .",
+        ":s rdfs:range xsd:integer . :a :s \"x\" .",
         ":s rdfs:range rdfs:Literal . :a :s :b .",
         ":s owl:propertyDisjointWith :t . :a :s 1 ; :t 01 .",
+        ":s owl:propertyDisjointWith :t . :a :s \"x\" ; :t \"x\"^^xsd:token .",
+        ":s owl:propertyDisjointWith :t . :a :s \"x\"@en ; :t 1 .",
+        ":s owl:propertyDisjointWith :t . :a :s 1 ; :t \"x\"@en .",
+        ":a :s \"x\"^^xsd:integer .",
+        ":a :s \"\"^^xsd:decimal .",
+        ":a :s \"1e\"^^xsd:double .",
+        ":a :s \"yes\"^^xsd:boolean .",
+        ":a :s \"soon\"^^xsd:dateTime .",
     ] {
         let verdict = check_consistency(&ttl(&format!("{universal} {data}")));
         assert!(

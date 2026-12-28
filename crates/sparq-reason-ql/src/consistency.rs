@@ -65,8 +65,9 @@
 // in db(A), and the canonical model of the positive inclusions is a model of the whole captured
 // KB — `Consistent`. That argument needs EVERY axiom captured: `fully_captured()` must hold
 // (nothing skipped or unrecognised) AND every negative axiom must be structurally in `neg_incl`
-// (`consistency_uncaptured == 0`). A KB failing either stays `Unknown` — fail-closed, NEVER
-// silently assumed consistent.
+// (`consistency_uncaptured == 0`). The queries compare literals as terms, so literals must also
+// be known to have values, and different ones where that matters (`literals_may_clash`). A KB
+// failing any of these stays `Unknown` — fail-closed, NEVER silently assumed consistent.
 //
 // (DL-Lite_F/A functionality assertions — not in OWL 2 QL — reach neither bucket: extraction
 // counts `owl:FunctionalProperty` typings in `unrecognised_schema`, blocking `fully_captured()`.)
@@ -93,7 +94,8 @@ use rustc_hash::FxHashMap;
 pub enum QlConsistency {
     /// The KB is satisfiable. Returned ONLY when the TBox is `fully_captured()` AND every
     /// negative axiom was structurally captured (`consistency_uncaptured == 0`) AND no
-    /// violation query matched — the completeness argument in the module header applies.
+    /// violation query matched AND no literal is left unchecked — the completeness argument in
+    /// the module header applies.
     Consistent,
     /// The KB is unsatisfiable: the carried negative inclusion's violation query (rewritten
     /// under the positive inclusions) matched the data. Sound at ANY capture level
@@ -126,12 +128,14 @@ pub enum QlConsistencyGap {
     },
     /// Some consistency-relevant axiom was not structurally captured into `TBox::neg_incl`
     /// (a NAMED-subject `owl:complementOf`, a disjointness / subClassOf-complement with a
-    /// non-basic operand, a datatype as a range), or disjoint properties may share a literal
-    /// value under two spellings — its violations are not covered by the composed queries.
+    /// non-basic operand, a datatype as a range) — its violations are not covered by the composed queries.
     UncapturedNegativeAxioms {
         /// `TBox::consistency_uncaptured`.
         uncaptured: usize,
     },
+    /// A literal may be ill-typed, or a subject has two literals that may be one value while
+    /// some properties are disjoint. The violation queries compare literals as terms only.
+    UncheckedLiterals,
 }
 
 /// Check DL-Lite_R KB consistency over `kb` (schema + data triples together, as extraction
@@ -165,27 +169,61 @@ pub fn check_consistency_with(tbox: &TBox, kb: &[Triple]) -> QlConsistency {
             uncaptured: tbox.consistency_uncaptured,
         });
     }
-    // Disjoint data properties also clash on two spellings of one value, which the queries
-    // compare as terms.
-    let disjoint_roles =
-        |ni: &NegativeInclusion| matches!(ni, NegativeInclusion::Role(a, b) if a != b);
-    let uncaptured = tbox.neg_incl.iter().filter(|ni| disjoint_roles(ni)).count();
-    if uncaptured > 0 && a_subject_has_two_typed_literals(kb) {
-        return QlConsistency::Unknown(QlConsistencyGap::UncapturedNegativeAxioms { uncaptured });
+    if literals_may_clash(tbox, kb) {
+        return QlConsistency::Unknown(QlConsistencyGap::UncheckedLiterals);
     }
     QlConsistency::Consistent
 }
 
-/// Whether some subject has two different literals whose datatypes give one value several
-/// spellings.
-fn a_subject_has_two_typed_literals(kb: &[Triple]) -> bool {
-    let mut first: FxHashMap<&NamedOrBlankNode, &Literal> = FxHashMap::default();
-    kb.iter().any(|t| match &t.object {
-        RdfTerm::Literal(l) if l.language().is_none() && l.datatype() != xsd::STRING => {
-            *first.entry(&t.subject).or_insert(l) != l
+/// Whether a literal may be ill-typed, or disjoint properties may give a subject one value
+/// under two spellings. The violation queries compare literals as terms and see neither.
+fn literals_may_clash(tbox: &TBox, kb: &[Triple]) -> bool {
+    let disjoint_roles = tbox
+        .neg_incl
+        .iter()
+        .any(|ni| matches!(ni, NegativeInclusion::Role(a, b) if a != b));
+    // Different terms have different values if they are all strings or language-tagged.
+    let plain = |l: &Literal| l.language().is_some() || l.datatype() == xsd::STRING;
+    let mut seen: FxHashMap<&NamedOrBlankNode, (&Literal, bool)> = FxHashMap::default();
+    kb.iter().any(|t| {
+        let RdfTerm::Literal(l) = &t.object else {
+            return false;
+        };
+        if !plain(l) && !is_well_typed(l) {
+            return true;
         }
-        _ => false,
+        let (first, all_plain) = seen.entry(&t.subject).or_insert((l, true));
+        *all_plain &= plain(l);
+        disjoint_roles && *first != l && !*all_plain
     })
+}
+
+/// Whether a typed literal is known to have a value. Datatypes that are not listed are not
+/// checked.
+fn is_well_typed(l: &Literal) -> bool {
+    let value = l.value();
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = |s: &'_ str| s.strip_prefix(['+', '-']).unwrap_or(s).to_owned();
+    let decimal = |s: &str| {
+        let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+        digits(whole) && digits(fraction) && !(whole.is_empty() && fraction.is_empty())
+    };
+    let datatype = l.datatype();
+    if datatype == xsd::INTEGER {
+        let number = unsigned(value);
+        !number.is_empty() && digits(&number)
+    } else if datatype == xsd::DECIMAL {
+        decimal(&unsigned(value))
+    } else if datatype == xsd::DOUBLE || datatype == xsd::FLOAT {
+        let (mantissa, exponent) = value.split_once(['e', 'E']).unwrap_or((value, "0"));
+        let exponent = unsigned(exponent);
+        matches!(value, "INF" | "-INF" | "NaN")
+            || (decimal(&unsigned(mantissa)) && !exponent.is_empty() && digits(&exponent))
+    } else if datatype == xsd::BOOLEAN {
+        matches!(value, "true" | "false" | "1" | "0")
+    } else {
+        false
+    }
 }
 
 /// The violation CQ body of one negative inclusion (boolean query — empty answer tuple).
