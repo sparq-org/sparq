@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::Expr;
+use crate::plan::{public::classify::CUTS, Expr};
 use ark_ff::{Field, PrimeField};
 
 pub(in crate::plan) const COUNT_BITS: usize = 15;
@@ -275,12 +275,16 @@ pub(super) fn count_slice(rows: &mut [Row], start: usize, end: usize) -> Result<
 /// So the order of two rows never depends on the tuple of a third one, which
 /// another issuer may have signed. Two tuples whose words differ by less than
 /// `2^(bits - 1)` compare correctly, whatever the other rows hold.
+///
+/// With nested cuts, one row can still remove another at each level, each at
+/// most `2^249` away. [`CUTS`] such steps never lead around the field.
 pub(super) fn top(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Result<Vec<Bit>> {
+    assert_eq!(live.len(), tuples.len(), "one tuple per row");
     let cs = tuples.iter().fold(live.cs(), |cs, t| cs.or(t.cs()));
     let named = named(live, tuples, bits, last);
     let pick = |i: usize| match &cs {
-        Cs::None => Ok(Bit::Constant(named == Some(i))),
-        cs => Bit::new_witness(cs.clone(), || Ok(named == Some(i))),
+        Cs::None => Ok(Bit::Constant(named.contains(&i))),
+        cs => Bit::new_witness(cs.clone(), || Ok(named.contains(&i))),
     };
     let picks = (0..live.len()).map(pick).collect::<Result<Vec<_>>>()?;
     let mut best = vec![constant(0); tuples.first().map_or(0, Vec::len)];
@@ -317,14 +321,16 @@ pub(super) fn top(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -
 
 #[cfg(test)]
 thread_local! {
-    static FORCED: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+    static FORCED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
 }
 
+const _: () = assert!(CUTS as u64 + 1 < Fr::MODULUS.0[3] >> (249 - 192));
+
 // The row an honest prover picks. Setup has no values and reads none.
-fn named(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Option<usize> {
+fn named(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Vec<usize> {
     #[cfg(test)]
-    if let Some(row) = FORCED.get() {
-        return row;
+    if let Some(rows) = FORCED.with_borrow(Clone::clone) {
+        return rows;
     }
     let half = Fr::from(2).pow([bits as u64 - 1]);
     let less = |a: &[Fr], b: &[Fr]| {
@@ -333,13 +339,13 @@ fn named(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Option<
     };
     let mut best: Option<(usize, Vec<Fr>)> = None;
     for (i, (on, tuple)) in live.iter().zip(tuples).enumerate() {
-        if !on.value().ok()? {
+        if !on.value().unwrap_or(false) {
             continue;
         }
-        let tuple = tuple
-            .iter()
-            .map(|w| w.value().ok())
-            .collect::<Option<Vec<_>>>()?;
+        let tuple = tuple.iter().map(|w| w.value());
+        let Ok(tuple) = tuple.collect::<Result<Vec<_>>>() else {
+            return vec![];
+        };
         if best
             .as_ref()
             .is_none_or(|(_, b)| less(&tuple, b).unwrap_or(last))
@@ -347,7 +353,7 @@ fn named(live: &[Bit], tuples: &[Vec<Wire>], bits: usize, last: bool) -> Option<
             best = Some((i, tuple));
         }
     }
-    Some(best?.0)
+    best.map(|(i, _)| i).into_iter().collect()
 }
 
 // Count strictly preceding rows. Equal projected tuples have interchangeable
@@ -461,9 +467,11 @@ mod tests {
                         continue;
                     }
                     assert!(cs.is_satisfied().unwrap());
-                    // No other choice satisfies the rows.
-                    for forced in (0..3).map(Some).chain([None]).filter(|f| *f != expected) {
-                        assert!(!forced_top(on, words, last, forced), "{code} {forced:?}");
+                    // No other set of rows satisfies the constraints.
+                    for set in 0..8 {
+                        let forced: Vec<_> = (0..3).filter(|i| set >> i & 1 == 1).collect();
+                        let honest = forced == Vec::from_iter(expected);
+                        assert_eq!(forced_top(on, words, last, forced), honest, "{code} {set}");
                     }
                 }
             }
@@ -471,8 +479,8 @@ mod tests {
     }
 
     // Repeat the check with a named row that the honest prover never picks.
-    fn forced_top(on: [bool; 3], words: [[u32; 2]; 3], last: bool, row: Option<usize>) -> bool {
-        FORCED.set(Some(row));
+    fn forced_top(on: [bool; 3], words: [[u32; 2]; 3], last: bool, rows: Vec<usize>) -> bool {
+        FORCED.set(Some(rows));
         let cs = ConstraintSystem::<Fr>::new_ref();
         let live = on.map(|b| Bit::new_witness(cs.clone(), || Ok(b)).unwrap());
         let tuples = words.map(|t| t.map(|w| alloc(&cs, u64::from(w).into()).unwrap()).to_vec());
@@ -483,17 +491,8 @@ mod tests {
 
     #[test]
     fn other_rows_cannot_reorder_two_rows() {
-        // Each word is less than 2^249 away from the one before it. Together
-        // they go once around the field, from below the first row to above
-        // the last one.
-        let step = Fr::from(2).pow([249]) - Fr::from(1);
-        let mut words = vec![Fr::from(5)];
-        while words.len() < 27 {
-            words.push(words[words.len() - 1] - step);
-        }
-        words.push(Fr::from(6));
-        let run = |row: usize| {
-            FORCED.set(Some(Some(row)));
+        let run = |words: &[Fr], row: usize| {
+            FORCED.set(Some(vec![row]));
             let cs = ConstraintSystem::<Fr>::new_ref();
             let live = vec![Bit::TRUE; words.len()];
             let tuples = words
@@ -504,7 +503,25 @@ mod tests {
             FORCED.set(None);
             cs.is_satisfied().unwrap()
         };
-        assert!(!run(words.len() - 1));
+        // Each word is less than 2^249 below the one before it. Together they
+        // go once around the field, from below the first row to above the last.
+        let step = Fr::from(2).pow([249]) - Fr::from(1);
+        let mut words = vec![Fr::from(5)];
+        while words.len() < 25 {
+            words.push(words[words.len() - 1] - step);
+        }
+        words.push(Fr::from(6));
+        for pair in words.windows(2) {
+            // Alone, the later row of each pair wins.
+            assert!(run(pair, 1) && !run(pair, 0));
+        }
+        assert!(run(&[words[0], words[25]], 0));
+        assert!(!run(&words, 25));
+        // The same rows without the long way round.
+        let near = [5u64, 9, 7, 8, 6].map(Fr::from);
+        for row in 0..near.len() {
+            assert_eq!(run(&near, row), row == 0);
+        }
     }
 
     #[test]
