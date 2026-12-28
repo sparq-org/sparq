@@ -292,7 +292,7 @@ export const SPECS: Spec[] = [
     date: "2026-07-15",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "A greenfield, implementation-ready proposal for named-graph-aware replicated RDF datasets: dotted add-wins observed-remove state, mandatory origin skolemisation, evaluate-at-origin SPARQL Update compilation, a canonical out-of-band delta journal, precisely scoped dataset convergence, and separate replica, delta-relay, and origin-evaluator conformance classes.",
+      "A proposal, partly implemented by the opt-in sparq-crdt crate, for named-graph-aware replicated RDF datasets: dotted add-wins observed-remove state, mandatory origin skolemisation, evaluate-at-origin SPARQL Update compilation, a canonical out-of-band delta journal, precisely scoped dataset convergence, and separate replica, delta-relay, and origin-evaluator conformance classes.",
   },
   {
     slug: "trust-expression",
