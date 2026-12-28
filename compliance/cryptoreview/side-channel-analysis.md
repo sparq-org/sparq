@@ -291,7 +291,9 @@ unchanged).
   one masking-RNG secret buffer `sparq-mpc` controls — `SecureRng::from_os` now seeds via a
   `Zeroizing` buffer and `Drop` best-effort-scrubs the cached keystream block. Irreducible residual,
   documented not claimed: the inner `ChaCha20Rng` key schedule is not scrubbable in place —
-  `rand_chacha` has no `zeroize` feature at the pinned `0.9` or the latest `0.10.0`; exposure LOW.)*
+  `rand_chacha` has no `zeroize` feature at the pinned `0.9` or the latest `0.10.0`; exposure LOW.
+  `sq-it50` then closed that residual, and since #3708 `SecureRng` uses the RustCrypto `chacha20`
+  crate with its `zeroize` feature, which scrubs the key and the output buffer on drop.)*
 - **`arkworks` (`ark-bn254` / `ark-ff` / `ark-ec` / `ark-ed-on-bn254`): constant-time NOT asserted by
   sparq.** sparq does **not** claim, and arkworks does **not** by default guarantee, constant-time
   field arithmetic or constant-time scalar multiplication. Every "appears constant-time at the
