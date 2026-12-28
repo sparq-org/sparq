@@ -227,7 +227,9 @@ esac
         job = jobs["test-zkrdf"]
         self.assertNotIn("    needs:", job)
         self.assertNotIn("continue-on-error:", job)
-        self.assertNotRegex(job, r"(?m)^ +if:")
+        # The only condition is the affected-crate scope, which test_ci_fast_scope.py checks.
+        self.assertEqual(set(re.findall(r"(?m)^ +if: .*$", job)),
+                         {"        if: steps.scope.outputs.any == 'true'"})
         self.assertIn("run: cargo test --locked -p sparq-zkrdf\n", job)
         self.assertIn("test_name=published_ask_exchange_checks_acceptance_and_refusal_codes", job)
         self.assertIn('--ignored --exact "$test_name"', job)

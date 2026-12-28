@@ -72,6 +72,8 @@ pub mod shared;
 pub mod store;
 pub mod strdist;
 pub mod temporal;
+#[cfg(feature = "untrusted-rdf")]
+pub mod untrusted;
 
 use dict::{Dict, Id};
 use temporal::Temporal;
@@ -1081,8 +1083,8 @@ impl Graph {
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in JsonLdParser::new().for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                for q in jsonld_quads(bytes, None)? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -1093,8 +1095,11 @@ impl Graph {
             // sparq-server GSP write-body + conformance paths already use.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
+                untrusted::rdfxml::check_rdfxml(bytes, 0)?;
+                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
                 for t in RdfXmlParser::new().for_slice(bytes) {
                     let t = t.map_err(|e| e.to_string())?;
+                    budget.count(&t)?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1181,11 +1186,8 @@ impl Graph {
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                let parser = JsonLdParser::new()
-                    .with_base_iri(base)
-                    .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                for q in parser.for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                for q in jsonld_quads(bytes, Some(base))? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -1194,11 +1196,14 @@ impl Graph {
             // has no named graphs, so nothing is folded. OPT-IN behind the `rdfxml` feature.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
+                untrusted::rdfxml::check_rdfxml(bytes, base.len())?;
                 let parser = RdfXmlParser::new()
                     .with_base_iri(base)
                     .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
                 for t in parser.for_slice(bytes) {
                     let t = t.map_err(|e| e.to_string())?;
+                    budget.count(&t)?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1323,8 +1328,11 @@ impl Graph {
         let mut index: HashMap<Option<Term>, usize> = HashMap::new();
         macro_rules! group {
             ($parser:expr) => {
-                for q in $parser.for_slice(bytes) {
-                    let q = q.map_err(|e| e.to_string())?;
+                group!(@ $parser.for_slice(bytes).map(|q| q.map_err(|e| e.to_string())))
+            };
+            (@ $quads:expr) => {
+                for q in $quads {
+                    let q = q?;
                     let g = match q.graph_name {
                         GraphName::DefaultGraph => None,
                         GraphName::NamedNode(n) => Some(Term::NamedNode(n)),
@@ -1360,7 +1368,9 @@ impl Graph {
             // per-graph bucketing applies — `@graph`/`@id` named graphs are preserved.
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
             #[cfg(feature = "jsonld")]
-            _ if is_jsonld_format(format) => group!(with_base!(JsonLdParser::new())),
+            _ if is_jsonld_format(format) => {
+                group!(@ jsonld_quads(bytes, base)?)
+            }
             // (sq-01yr) TriG is gated on its explicit alias set — NOT a catch-all —
             // mirroring the `parse_to_triples` Turtle fix (sq-m2pc). A typo'd or unsupported
             // dataset `format` now ERRORS here instead of silently parsing as TriG and
@@ -1959,6 +1969,9 @@ impl Graph {
     /// dictionary and triple buffer still grow in memory, so the full store only
     /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
     /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
+    ///
+    /// JSON-LD is the exception: it is read whole before parsing, so its recursion bound
+    /// (`sparq_jsonld::untrusted`) can be checked first, as in the in-memory loaders.
     pub fn load_reader<R: std::io::Read>(reader: R, format: &str) -> Result<Graph, String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
@@ -1991,13 +2004,18 @@ impl Graph {
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
-            // sq-dvyi: JSON-LD over a streaming reader (the CLI's file path).
+            // sq-dvyi: JSON-LD from a reader (the CLI's file path).
             // Graph name folded — `load_reader` is the triple-only entry point.
             // OPT-IN behind the `jsonld` feature (keeps the lean bundle free of oxjsonld).
+            // The document is read whole first: its recursion bound (nesting and term-definition
+            // chains, which can sit anywhere in it) must be checked before oxjsonld parses it.
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                for q in JsonLdParser::new().for_reader(reader) {
-                    let q = q.map_err(|e| e.to_string())?;
+                let mut bytes = Vec::new();
+                let mut reader = reader;
+                std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| e.to_string())?;
+                for q in jsonld_quads(&bytes, None)? {
+                    let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
                 }
             }
@@ -9283,6 +9301,39 @@ fn is_jsonld_format(format: &str) -> bool {
     matches!(format, "jsonld" | "json-ld" | "application/ld+json")
 }
 
+/// Refuses, with [`sparq_jsonld::untrusted`], JSON-LD that would make `oxjsonld` overflow the stack
+/// or panic (aborting a native process, breaking a wasm instance), or hold memory or do work out of
+/// proportion to its size, resolving relative IRIs against a base IRI of `base_length` bytes. Every
+/// JSON-LD loader calls it before it parses.
+#[cfg(feature = "jsonld")]
+fn check_untrusted_jsonld(bytes: &[u8], base_length: usize) -> Result<(), String> {
+    use sparq_jsonld::untrusted::{check_untrusted_jsonld_with_base, is_limit};
+    check_untrusted_jsonld_with_base(bytes, base_length).map(|_| ()).map_err(|e| {
+        if is_limit(&e.message) {
+            e.message
+        } else {
+            format!("invalid JSON-LD: {e}")
+        }
+    })
+}
+
+/// Parses JSON-LD that passes [`check_untrusted_jsonld`], and counts the text of what the parser
+/// yields.
+#[cfg(feature = "jsonld")]
+fn jsonld_quads<'a>(
+    bytes: &'a [u8],
+    base: Option<&str>,
+) -> Result<impl Iterator<Item = Result<oxrdf::Quad, String>> + use<'a>, String> {
+    check_untrusted_jsonld(bytes, base.map_or(0, str::len))?;
+    let mut parser = JsonLdParser::new();
+    if let Some(base) = base {
+        parser = parser
+            .with_base_iri(base)
+            .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+    }
+    Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
+}
+
 /// sq-f47w1 (survey §B1) Whether `format` names the RDF/XML serialization: the
 /// short key, the hyphenated spelling, and the IANA media type (`application/rdf+xml`, what
 /// an `Accept`-negotiated URL load reports). Kept in one place so every RDF/XML loader arm
@@ -10136,6 +10187,13 @@ fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
     (statements >= 2).then(|| (statements / target.max(1)).max(1))
 }
 
+/// The most directive text that the chunks of a document may repeat, all together. A document that
+/// alternates directives with statements would repeat it for every statement, so it is read serially.
+#[cfg(feature = "parallel")]
+fn replay_limit(bytes: &[u8]) -> usize {
+    bytes.len().saturating_add(1 << 16)
+}
+
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
 /// fall back to serial. Each chunk is `directive-snapshot + a run of statements`, so every
 /// prefix/base in scope at that chunk's start is re-declared in the chunk.
@@ -10157,7 +10215,8 @@ fn turtle_group_size(statements: usize, target: usize) -> Option<usize> {
 ///   oxttl parse still rejects it — see that fn.)
 ///
 /// Still bails (→ serial): anything the scanner cannot cleanly delimit (a truncated/malformed
-/// directive or statement, which the serial oxttl parser then rejects).
+/// directive or statement, which the serial oxttl parser then rejects), and a document whose
+/// directives, replayed for every chunk, would come to more text than the document.
 ///
 /// BLANK NODES do not force a serial fallback. (They used to bail this function out — and 42
 /// `_:` labels among the 1.5 M statements of the real Wikidata slice silently forfeited the
@@ -10190,6 +10249,7 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
     // Replay directives in document order, including redefinitions and relative bases.
     let mut directives = Vec::new();
     let mut bodies = Vec::new();
+    let mut replayed = 0;
     let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
     while let Some(unit) = units.next() {
         match unit {
@@ -10204,6 +10264,10 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
                     };
                     span.end = next.end;
                     units.next();
+                }
+                replayed += directives.len();
+                if replayed > replay_limit(bytes) {
+                    return None;
                 }
                 bodies.push((directives.len(), &bytes[span]));
             }
@@ -10357,7 +10421,8 @@ struct TrigStmt {
 ///
 /// Correctness is paramount: anything the scanner cannot cleanly delimit (a `triplesOrGraph`
 /// subject that is not a simple label, an anonymous-blank-node graph label, a truncated block, a
-/// `}`-before-`{` imbalance, …) returns `None` and the loader runs the proven serial path — and
+/// `}`-before-`{` imbalance, …), or directives that would come to more text than the document once
+/// replayed for every chunk, returns `None` and the loader runs the proven serial path — and
 /// even a clean split is only ACCEPTED if every chunk re-parses (the loader redoes serially on any
 /// per-chunk parse error), so an over-eager split can never silently change the result.
 ///
@@ -10475,6 +10540,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
     // defined) — split a group at any change of either.
     let per = (stmts.len() / target.max(1)).max(1);
     let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut replayed = 0;
     let mut idx = 0;
     while idx < stmts.len() {
         let dirs_before = stmts[idx].dirs_before;
@@ -10489,6 +10555,10 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
         }
         let body_end = stmts[end_i - 1].end;
         let mut chunk = snapshot(dirs_before);
+        replayed += chunk.len();
+        if replayed > replay_limit(bytes) {
+            return None;
+        }
         match graph {
             // Default-graph statements: emit them bare (a valid TriG document body).
             None => chunk.extend_from_slice(&bytes[group_start..body_end]),
@@ -11326,6 +11396,75 @@ mod tests {
         assert!(Graph::load_str("{ not json", "jsonld").is_err());
     }
 
+    /// JSON-LD nested past `sparq_jsonld::json::MAX_UNTRUSTED_NESTING` is an error from every
+    /// loader, never a stack overflow (`oxjsonld` recurses per nesting level: unbounded, about a
+    /// thousand levels overflow a 2 MiB thread stack in an optimised build and abort the process).
+    #[cfg(feature = "jsonld")]
+    #[test]
+    fn jsonld_over_deep_nesting_is_an_error_from_every_loader() {
+        fn nested(depth: usize) -> String {
+            format!("{}1{}", r#"{"http://ex/p":"#.repeat(depth), "}".repeat(depth))
+        }
+        let refused = |result: Result<Graph, String>, what: &str| {
+            let err = result.err().unwrap_or_else(|| panic!("{what}: over-deep JSON-LD loaded"));
+            assert!(err.contains("too deeply") || err.contains("chain more than"), "{what}: {err}");
+        };
+        // A chain of term definitions recurses per link at nesting depth 2.
+        let chain = |links: usize| {
+            let terms: String = (0..links).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
+            format!("{{\"@context\":{{{terms}\"t{links}\":\"http://ex/\"}},\"t0\":1}}")
+        };
+        for links in [1_000, 2_000, 10_000] {
+            let doc = chain(links);
+            refused(Graph::load_str(&doc, "jsonld"), "load_str, term chain");
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base, term chain");
+            refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset, term chain");
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base, term chain");
+            refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader, term chain");
+        }
+        for depth in [900, 1_000, 10_000, 100_000] {
+            let doc = nested(depth);
+            refused(Graph::load_str(&doc, "jsonld"), "load_str");
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base");
+            refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset");
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base");
+            refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader");
+            // A reader that hands the parser one byte at a time is checked across chunk edges.
+            struct OneByte<'a>(&'a [u8]);
+            impl std::io::Read for OneByte<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let Some((&first, rest)) = self.0.split_first() else { return Ok(0) };
+                    match buf.first_mut() {
+                        Some(slot) => {
+                            *slot = first;
+                            self.0 = rest;
+                            Ok(1)
+                        }
+                        None => Ok(0),
+                    }
+                }
+            }
+            refused(Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"), "load_reader, 1-byte chunks");
+        }
+        // At the bound every loader still parses (one triple per level). An unoptimised test
+        // build spends far more stack per parser level than a release build, so give it room.
+        let bound = sparq_jsonld::json::MAX_UNTRUSTED_NESTING;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(move || {
+                let doc = nested(bound);
+                assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), bound);
+                assert_eq!(Graph::load_dataset(&doc, "jsonld").unwrap().len(), bound);
+                assert_eq!(Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(), bound);
+                assert!(Graph::load_str(&nested(bound + 1), "jsonld").is_err());
+                // A chain one link short of the bound (the last term is a full IRI) still loads.
+                assert_eq!(Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(), 1);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     // sq-f47w1 (survey §B1) — RDF/XML ingest. These tests exercise the REAL
     // `parse_to_triples` RDF/XML arm (not a mock), and are gated on the OPT-IN `rdfxml`
     // feature so the lean default build (where `oxrdfxml` is not linked) does not see them.
@@ -11393,6 +11532,24 @@ mod tests {
                 && o == "<http://base.example/dir/bob>"),
             "relative IRIs must resolve against the base: {terms:?}"
         );
+    }
+
+    /// Both RDF/XML loaders refuse a document whose XML entities expand out of proportion.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_expanding_entities_error() {
+        let mut entities = String::from("<!ENTITY e0 \"xxxxxxxxxx\">");
+        for i in 1..=9 {
+            entities += &format!("<!ENTITY e{i} \"{}\">", format!("&e{};", i - 1).repeat(10));
+        }
+        let doc = format!(
+            "<!DOCTYPE rdf:RDF [{entities}]>\
+             <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
+             <rdf:Description rdf:about=\"http://ex/a\"><ex:p>&e9;</ex:p></rdf:Description></rdf:RDF>"
+        );
+        for result in [Graph::load_str(&doc, "rdfxml"), Graph::load_str_with_base(&doc, "rdfxml", "http://ex/")] {
+            assert_eq!(result.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        }
     }
 
     /// Malformed RDF/XML surfaces a parse error (not a silent empty graph), so a loader can
@@ -12148,6 +12305,23 @@ mod tests {
             "sharded chunked merge must equal serial up to anonymous bnode ids"
         );
         assert!(pt.len() >= 4 * miri_n(500), "expected the full triple set, got {}", pt.len());
+    }
+
+    /// Every chunk repeats the directives before it, so a document that alternates directives with
+    /// statements is read serially: its chunks would take quadratic time and memory.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn alternating_directives_are_not_repeated_for_every_statement() {
+        let document = |n: usize| -> String {
+            (0..n).map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n")).collect()
+        };
+        assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
+        assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
+        let large = document(20_000);
+        assert!(turtle_chunks(large.as_bytes(), 4).is_none());
+        assert!(trig_chunks(large.as_bytes(), 4).is_none());
+        assert_eq!(Graph::load_str(&large, "turtle").unwrap().len(), 20_000);
+        assert_eq!(Graph::load_dataset(&large, "trig").unwrap().len(), 20_000);
     }
 
     /// Regression for review 1398: a PN_LOCAL_ESC `\#` in a prefixed-name local

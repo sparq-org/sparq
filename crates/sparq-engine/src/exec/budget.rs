@@ -150,7 +150,7 @@ thread_local! {
 }
 
 // Private: callers cannot forget or drop a frame out of order.
-struct Guard<'a> {
+pub(in crate::exec) struct Guard<'a> {
     previous: Limits,
     exceeded: Option<BudgetExceeded>,
     capacity_exceeded: Option<EvaluationCapacity>,
@@ -475,6 +475,41 @@ pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), S
 pub(crate) fn failure() -> Option<QueryFailure> {
     CAPACITY_EXCEEDED.with(Cell::get).map(QueryFailure::Capacity)
         .or_else(|| EXCEEDED.with(Cell::get).map(QueryFailure::Budget))
+}
+
+/// Applies a [`snapshot`] on a worker thread until the guard drops, so that what the worker
+/// evaluates is limited like the rest of the query. The worker's own failure record starts empty:
+/// read [`failure`] before the guard drops and pass it to the initiating thread.
+///
+/// `charged` is what [`worker_charge`] gave for the runs of workers that have ended.
+#[cfg(feature = "parallel")]
+pub(in crate::exec) fn worker_install(limits: &Limits, charged: usize) -> Guard<'_> {
+    let extra_bytes = limits.extra_bytes.saturating_add(charged);
+    Guard {
+        previous: ACTIVE.with(|a| a.replace(Limits { extra_bytes, ..*limits })),
+        exceeded: EXCEEDED.with(Cell::take),
+        capacity_exceeded: CAPACITY_EXCEEDED.with(Cell::take),
+        _budget: std::marker::PhantomData,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// The bytes that this thread has added since `worker_install(limits, charged)`.
+#[cfg(feature = "parallel")]
+pub(in crate::exec) fn worker_charge(limits: &Limits, charged: usize) -> usize {
+    let now = ACTIVE.with(|a| a.get().extra_bytes);
+    now.saturating_sub(limits.extra_bytes.saturating_add(charged))
+}
+
+/// Records on this thread the failure that a worker met, and returns its error.
+#[cfg(feature = "parallel")]
+pub(in crate::exec) fn worker_failed(failure: QueryFailure) -> String {
+    match failure {
+        QueryFailure::Budget(cause) => record_worker_failure(cause),
+        QueryFailure::Capacity(reason) => CAPACITY_EXCEEDED.with(|e| e.set(Some(reason))),
+        QueryFailure::Evaluation(message) => return message,
+    }
+    check(0).expect_err("the failure was just recorded")
 }
 
 #[cfg(any(feature = "parallel", not(target_arch = "wasm32")))]
