@@ -2,7 +2,7 @@
 //! and denominator arithmetic outside the circuit supplies a candidate image.
 //! term_image proves that the decimal lies in its rounding interval.
 use std::collections::bounded_vec::BoundedVec;
-use crate::term_key::{at, digit, equals};
+use crate::term_key::{at, equals};
 
 // Base 2^32 limbs times a u64 factor, with at most a u64 carry.
 // The wide intermediate fits in 96 bits. No high limb may be lost.

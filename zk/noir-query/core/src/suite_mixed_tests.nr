@@ -92,7 +92,7 @@ fn mixed_long_index_within_capacity() {
     let s = ordered::<32>();
     let _o = mixed([s[0], s[1], pad()], [pad()], [4]);
 }
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn mixed_placement_cannot_reorder_the_tree() {
     let (s, l) = (ordered::<32>(), ordered::<64>());
     let _o = mixed([s[0], pad(), pad()], [l[1]], [0]);

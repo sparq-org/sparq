@@ -26,9 +26,7 @@ pub fn open_time<let L: u32>(cell: TermCell, lexical: BoundedVec<u8,L>) -> Times
         let dt = BoundedVec::<u8,64>::from_array("http://www.w3.org/2001/XMLSchema#dateTime".as_bytes());
         let checked = recompute_key_for(cell, lexical, dt, BoundedVec::<u8,1>::new(), DT_DATETIME).cell();
         if checked.key_class() == CLASS_DATE_TIME {
-            let bytes = checked.key().to_be_bytes::<32>();
-            let mut biased: u64 = 0;
-            for i in 0..8 { biased = biased * 256 + bytes[i + 2] as u64; }
+            let biased = crate::ops_core_expr::temporal_payload_for_class(checked.key(), CLASS_DATE_TIME) as u64;
             Timestamp { known: true, millis: (biased ^ 0x8000000000000000) as i64 }
         } else { unknown() }
     } else {

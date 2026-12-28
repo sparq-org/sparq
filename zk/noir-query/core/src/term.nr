@@ -116,11 +116,7 @@ pub fn open_lexical<let L: u32, let D: u32, let G: u32>(
     cell: TermCell, lexical: BoundedVec<u8, L>, datatype: BoundedVec<u8, D>, language: BoundedVec<u8, G>,
 ) {
     assert(cell.bound, "unbound lexical opening");
-    let key = cell.key.to_be_bytes::<32>();
-    assert(key[0] == 0, "key width");
-    let mut bytes = [0; 31];
-    for i in 0..31 { bytes[i] = key[i + 1]; }
-    let rebuilt = open_term(cell.kind, lexical, datatype, language, bytes, cell.credential);
+    let rebuilt = open_term(cell.kind, lexical, datatype, language, key_bytes(cell.key), cell.credential);
     assert((rebuilt.enc == cell.enc) & (rebuilt.identity == cell.identity) & (rebuilt.dt == cell.dt) & (rebuilt.lang == cell.lang)
         & (rebuilt.key_class == cell.key_class), "lexical opening differs");
 }
@@ -190,7 +186,59 @@ fn check_opened_key<let L: u32>(cell: TermCell, lexical: BoundedVec<u8, L>, expe
 
 /// Canonical unsigned field order, including values above the signed bit range.
 pub fn field_lt(a: Field, b: Field) -> bool {
-    a.lt(b)
+    // Safety: the order of the canonical halves proves the claimed answer.
+    let less = unsafe { less_hint(a, b) };
+    let x = std::field::bn254::decompose(a);
+    let y = std::field::bn254::decompose(b);
+    let (low, high) = if less { (x, y) } else { (y, x) };
+    assert_halves_in_order(low, high, less);
+    less
+}
+unconstrained fn less_hint(a: Field, b: Field) -> bool { a.lt(b) }
+
+/// Assert a < b, or a <= b if not strict, for the canonical 128-bit halves
+/// (low, high) of two fields.
+pub(crate) fn assert_halves_in_order(a: (Field, Field), b: (Field, Field), strict: bool) {
+    // Safety: a borrow that puts both differences in range proves the order.
+    let borrow = unsafe { borrow_hint(a, b, strict) } as Field;
+    let low = b.0 - a.0 - strict as Field + borrow * 0x100000000000000000000000000000000;
+    let high = b.1 - a.1 - borrow;
+    low.assert_max_bit_size::<128>();
+    high.assert_max_bit_size::<128>();
+}
+unconstrained fn borrow_hint(a: (Field, Field), b: (Field, Field), strict: bool) -> bool {
+    let borrow = b.0.lt(a.0) | (strict & (a.0 == b.0));
+    // Diagnostic only. The caller's ranges constrain the order.
+    assert(a.1.lt(b.1) | (!borrow & (a.1 == b.1)), "field order");
+    borrow
+}
+
+/// The order of two values below 2^B, from the sign of their difference.
+/// The caller establishes both bounds.
+pub(crate) fn bounded_lt<let B: u32>(a: Field, b: Field) -> bool {
+    std::static_assert(B <= 252, "difference without modular wrap");
+    // Safety: exactly one of the two differences is in range, because the
+    // other wraps to a value near the field modulus.
+    let less = unsafe { less_hint(a, b) };
+    let gap = if less { b - a - 1 } else { a - b };
+    gap.assert_max_bit_size::<B>();
+    less
+}
+
+/// The 31 bytes of a comparison key.
+pub(crate) fn key_bytes(key: Field) -> [u8; 31] {
+    // Safety: 31 bytes stay below the field modulus, so only one array has this sum.
+    let bytes = unsafe { key_bytes_hint(key) };
+    let mut sum: Field = 0;
+    for i in 0..31 { sum = sum * 256 + bytes[i] as Field; }
+    assert(sum == key, "key width");
+    bytes
+}
+unconstrained fn key_bytes_hint(key: Field) -> [u8; 31] {
+    let wide = key.to_be_bytes::<32>();
+    let mut bytes = [0; 31];
+    for i in 0..31 { bytes[i] = wide[i + 1]; }
+    bytes
 }
 
 /// RDF equality uses key-independent identity and issuer blank-node scope.
@@ -289,4 +337,32 @@ fn field_order_is_canonical_across_limb_and_modulus_boundaries() {
         0x2000000000000000000000000000000000000000000000000000000000000000,
         0 - 2, 0 - 1];
     for i in 0..9 { for j in 0..9 { assert(field_lt(values[i], values[j]) == (i < j)); } }
+}
+#[test]
+fn halves_in_order_cover_strict_and_equal_pairs() {
+    let limb = 0x100000000000000000000000000000000;
+    let values = [0, 1, limb - 1, limb, limb + 1, 2 * limb, -1];
+    for i in 0..7 { for j in i..7 {
+        let (a, b) = (std::field::bn254::decompose(values[i]), std::field::bn254::decompose(values[j]));
+        assert_halves_in_order(a, b, i < j);
+    } }
+}
+#[test(should_fail_with = "field order")]
+fn equal_halves_are_not_strictly_ordered() { assert_halves_in_order((3, 4), (3, 4), true); }
+#[test(should_fail_with = "field order")]
+fn the_high_half_decides_the_order() { assert_halves_in_order((0, 5), (9, 4), false); }
+#[test]
+fn bounded_order_matches_the_field_order() {
+    let top = 0x1000000000000000000000000000000000000000000000000000000000000;
+    let values = [0, 1, 2, top / 2, top - 2, top - 1];
+    for i in 0..6 { for j in 0..6 { assert(bounded_lt::<240>(values[i], values[j]) == (i < j)); } }
+}
+#[test]
+fn key_bytes_are_big_endian() {
+    let bytes = key_bytes(0x01020000000000000000000000000000000000000000000000000000000003);
+    assert((bytes[0] == 1) & (bytes[1] == 2) & (bytes[2] == 0) & (bytes[30] == 3));
+}
+#[test(should_fail_with = "key width")]
+fn a_key_has_no_thirty_second_byte() {
+    let _bytes = key_bytes(0x0100000000000000000000000000000000000000000000000000000000000000);
 }

@@ -1,7 +1,7 @@
 //! Lexical-to-key relations. No issuer-provided parse result is trusted.
 use std::collections::bounded_vec::BoundedVec;
 use crate::suite_constants::{CLASS_NONE, CLASS_DECIMAL, CLASS_DOUBLE, CLASS_DATE_TIME, CLASS_LOCAL_DATE_TIME, CLASS_BOOLEAN, CLASS_STRING, CLASS_STRING_PREFIX, CLASS_DATE, CLASS_UNREPRESENTABLE, DT_INTEGER, DT_DECIMAL, DT_DOUBLE, DT_FLOAT, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_DATE, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER, DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG, DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
-use crate::term::field_lt;
+use crate::term::bounded_lt;
 
 pub(crate) fn at<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> u8 {
     if i < text.len() { text.get_unchecked(i) } else { 0 }
@@ -199,22 +199,10 @@ pub(crate) fn decimal_order<let L: u32>(
         factor = factor * factor;
     }
     let limit = crate::ops_closed_numeric::OFFSET;
-    let large = (leading != 0) | !below(magnitude, limit);
+    let large = (leading != 0) | !bounded_lt::<240>(magnitude, limit);
     finish_decimal(dt, negative, valid, (magnitude != 0) | (leading != 0) | (trailing != 0),
         if large { limit } else { magnitude }, large | (trailing != 0))
 }
-
-// Compare two integers below 2^240 by the sign of their difference.
-fn below(a: Field, b: Field) -> bool {
-    // Safety: exactly one of the two differences is in range, because the
-    // other wraps to a value near the field modulus.
-    let less = unsafe { field_lt_hint(a, b) };
-    let gap = if less { b - a - 1 } else { a - b };
-    gap.assert_max_bit_size::<240>();
-    less
-}
-
-unconstrained fn field_lt_hint(a: Field, b: Field) -> bool { a.lt(b) }
 
 pub(crate) fn finish_decimal(
     dt: Field, negative: bool, mut valid: bool, nonzero: bool, magnitude: Field, overflow: bool,
@@ -234,7 +222,7 @@ pub(crate) fn finish_decimal(
     if dt == DT_UNSIGNEDINT { bound = 4294967295; valid = valid & !neg; }
     if dt == DT_UNSIGNEDSHORT { bound = 65535; valid = valid & !neg; }
     if dt == DT_UNSIGNEDBYTE { bound = 255; valid = valid & !neg; }
-    if bound != 0 { valid = valid & !overflow & !below(bound * 1000000000000000000, magnitude); }
+    if bound != 0 { valid = valid & !overflow & !bounded_lt::<240>(bound * 1000000000000000000, magnitude); }
     let rank = if negative { limit - magnitude } else { limit + magnitude };
     let key = if !valid { class_key(CLASS_NONE, 0) }
         else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }

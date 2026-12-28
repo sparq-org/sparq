@@ -156,7 +156,7 @@ where
 {
     key.assert_max_bit_size::<240>();
     let bias = crate::ops_closed_numeric::OFFSET;
-    let negative = key.lt(bias);
+    let negative = crate::term::bounded_lt::<240>(key, bias);
     let magnitude = if negative { bias - key } else { key - bias };
     let (whole, fraction) = div_small(magnitude, SCALE as u64);
     whole.assert_max_bit_size::<75>();

@@ -2,26 +2,8 @@
 use poseidon::poseidon2::Poseidon2;
 use compose::issuer::Point;
 use crate::suite_signature::verify;
-use crate::term::TermCell;
+use crate::term::{TermCell, assert_halves_in_order};
 use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
-
-unconstrained fn borrow_hint(a: (Field, Field), b: (Field, Field)) -> bool {
-    let borrow = !a.0.lt(b.0);
-    // Diagnostic only. The caller's ranges constrain the order.
-    assert(a.1.lt(b.1) | (!borrow & (a.1 == b.1)), "quads not strictly increasing");
-    borrow
-}
-
-/// Assert a < b for the canonical 128-bit halves (low, high) of two fields.
-fn assert_halves_increase(a: (Field, Field), b: (Field, Field)) {
-    let two128 = 0x100000000000000000000000000000000;
-    // Safety: with either borrow, both differences are in range only if a < b.
-    let borrow = unsafe { borrow_hint(a, b) } as Field;
-    let low = b.0 - a.0 - 1 + borrow * two128;
-    let high = b.1 - a.1 - borrow;
-    low.assert_max_bit_size::<128>();
-    high.assert_max_bit_size::<128>();
-}
 
 pub fn quad_hash(enc: [Field; 4]) -> Field {
     Poseidon2::hash([QUAD_DOMAIN, enc[0], enc[1], enc[2], enc[3]], 5)
@@ -56,7 +38,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
             assert(quad[3].kind() < KIND_LITERAL, "graph kind");
             let q = quad_hash([quad[0].enc(), quad[1].enc(), quad[2].enc(), quad[3].enc()]);
             let halves = std::field::bn254::decompose(q);
-            if i > 0 { assert_halves_increase(previous, halves); }
+            if i > 0 { assert_halves_in_order(previous, halves, true); }
             previous = halves;
             assert(salts[i] == leaf_salt(salt, i), "leaf salt not derived from tree salt");
             value = leaf(q, salt, i);

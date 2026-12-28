@@ -91,9 +91,9 @@ fn key_disagrees_with_lexical_form() {
 #[test(should_fail_with = "class disagrees with datatype")]
 fn class_disagrees_with_datatype() {let mut key=[0;31];key[0]=5;key[1]=1;let _cell=decimal(key);}
 
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn duplicated_quad() { let _root = credential_root([vector_quad(); 2], [leaf_salt(7, 0), leaf_salt(7, 1)], 7, 2); }
-#[test(should_fail_with = "quads not strictly increasing")]
+#[test(should_fail_with = "field order")]
 fn quads_out_of_order() { let qs = sorted(); let _root = credential_root([qs[1], qs[0]], [leaf_salt(7, 0), leaf_salt(7, 1)], 7, 2); }
 #[test(should_fail_with = "non-zero padding")]
 fn non_zero_padding() { let _root = credential_root([vector_quad(), other_quad()], [leaf_salt(7, 0), 0], 7, 1); }

@@ -123,10 +123,10 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
                 value.string.bytes[0] = nonempty as u8;
             } else {
                 assert(cell.key_class == 6, "string comparison capacity");
-                let bytes = cell.key.to_be_bytes::<32>();
+                let bytes = crate::term::key_bytes(cell.key);
                 for i in 0..30 {
-                    value.string.bytes[i] = bytes[i + 2];
-                    if bytes[i + 2] != 0 { value.string.len = i + 1; }
+                    value.string.bytes[i] = bytes[i + 1];
+                    if bytes[i + 1] != 0 { value.string.len = i + 1; }
                 }
             }
         }

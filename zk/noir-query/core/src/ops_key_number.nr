@@ -5,6 +5,7 @@ use crate::expr_core::{Lane, truth, SCALE};
 use crate::ops_closed_numeric::{OFFSET, PREFIX};
 use crate::suite_constants::{DT_FLOAT, DT_DOUBLE};
 use crate::table::TermCell;
+use crate::term::bounded_lt;
 
 pub(crate) fn nan(c: TermCell) -> bool {
     (c.key_class == 0x7f) & ((c.dt == DT_FLOAT) | (c.dt == DT_DOUBLE))
@@ -16,7 +17,7 @@ pub(crate) fn nan(c: TermCell) -> bool {
 fn mixed(exact: TermCell, ieee: TermCell) -> (bool, bool) {
     let payload = exact.key - PREFIX;
     payload.assert_max_bit_size::<240>();
-    let neg = payload.lt(OFFSET);
+    let neg = bounded_lt::<240>(payload, OFFSET);
     let mag = if neg { OFFSET - payload } else { payload - OFFSET };
     let word = crate::ops_core_expr::temporal_payload_for_class(ieee.key, 2) as u64;
     let sign = (word >> 63) == 0;
@@ -39,16 +40,16 @@ fn mixed(exact: TermCell, ieee: TermCell) -> (bool, bool) {
     let shift = if right { 1077 - e } else { e - 1077 };
     let factor = (1_u128 << (shift as u128)) as Field;
     let limit: Field = 0x100000000000000000000000000000;
-    let n = if right { (if mag.lt(limit) { mag } else { limit }) * factor } else { mag };
+    let n = if right { (if bounded_lt::<240>(mag, limit) { mag } else { limit }) * factor } else { mag };
     let d = if right { 1 } else { factor };
-    let mut lt = n.lt(lower * d) | (!even & (n == lower * d));
-    let mut gt = (upper * d).lt(n) | (!even & (n == upper * d));
+    let mut lt = bounded_lt::<250>(n, lower * d) | (!even & (n == lower * d));
+    let mut gt = bounded_lt::<250>(upper * d, n) | (!even & (n == upper * d));
     if (mag == 0) | (exponent < 963) | (exponent > 1202) {
         gt = (mag != 0) & (exponent < 963);
         lt = ((mag == 0) & (absolute != 0)) | (exponent > 1202);
         // Overflow to binary32 infinity rounds at 2^128 - 2^103.
         let overflow: Field = 0xffffff80000000000000000000000000 * SCALE;
-        if single & (absolute == 0x7ff0000000000000) { lt = mag.lt(overflow); }
+        if single & (absolute == 0x7ff0000000000000) { lt = bounded_lt::<240>(mag, overflow); }
     }
     let same = !lt & !gt & (neg == sign);
     let less = if neg != sign { neg } else if neg { gt } else { lt };
@@ -59,7 +60,8 @@ pub(crate) fn compare(a: TermCell, b: TermCell, op: u8) -> (Lane<bool>, bool) {
     if nan(a) | nan(b) { truth(false, false) }
     else if a.key_class == b.key_class {
         let eq = a.key == b.key;
-        let lt = a.key.lt(b.key);
+        // A checked key has 31 bytes.
+        let lt = bounded_lt::<248>(a.key, b.key);
         truth(relation(eq, lt, !eq & !lt, op), false)
     } else {
         let reverse = a.key_class == 2;

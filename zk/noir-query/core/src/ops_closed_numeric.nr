@@ -4,9 +4,9 @@ use crate::expr_core::{Lane,Numeric,DECIMAL,INTEGER,EXACT_LIMIT};
 pub global OFFSET:Field=0x800000000000000000000000000000000000000000000000000000000000;
 pub global PREFIX:Field=0x1000000000000000000000000000000000000000000000000000000000000;
 pub fn read(key:Field,decimal:bool)->(Lane<Numeric>,bool){
-    key.assert_max_bit_size::<240>();let negative=key.lt(OFFSET);
+    key.assert_max_bit_size::<240>();let negative=crate::term::bounded_lt::<240>(key, OFFSET);
     let magnitude=if negative {OFFSET-key}else{key-OFFSET};
-    let capacity=!magnitude.lt(EXACT_LIMIT);
+    let capacity=!crate::term::bounded_lt::<240>(magnitude, EXACT_LIMIT);
     let value=crate::expr_core::exact(if decimal {DECIMAL}else{INTEGER},negative & !capacity,if capacity {0}else{magnitude});
     (Lane{value,capacity},false)
 }
