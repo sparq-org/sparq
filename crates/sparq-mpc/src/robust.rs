@@ -69,8 +69,8 @@
 //!   ([`crate::shamir::reconstruct_degree`]): it detects/corrects when
 //!   `n > 2t+1`, but at exactly `n = 2t+1` degree `2t` has NO RS redundancy, so
 //!   the same no-redundancy non-detection above applies — a forged product share
-//!   is undetectable there. A true fix at `n = 2t+1` needs an information-
-//!   theoretic MAC (deferred WI-4, bead sq-6d6g), not RS redundancy.
+//!   is undetectable there. A fix at `n = 2t+1` needs an information-theoretic
+//!   MAC, not RS redundancy; [`crate::auth_join`] has the checked equality test.
 //!
 //! ## Algorithm — Berlekamp–Welch via Gaussian elimination over `F_p`
 //!
