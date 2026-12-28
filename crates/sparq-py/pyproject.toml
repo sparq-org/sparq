@@ -65,6 +65,13 @@ python-source = "python"
 # For RELEASE wheels use `maturin build --profile python-release` (release
 # optimisation + unwinding panics; the workspace's plain release profile is
 # panic=abort, which would turn any Rust panic into a hard interpreter abort).
+# The sdist carries the workspace Cargo.toml, and cargo must be able to read every
+# [patch.crates-io] directory named there, even one this crate does not use. maturin copies
+# only real path dependencies, so take all of vendor/. `include` refuses `..`, hence the
+# `vendor` link beside this file; the files land in the sdist's own vendor/. zk-sdk is left
+# out for its size: only the separate evaluator workspaces patch it in.
+include = [{ path = "vendor/**/*", format = "sdist" }]
+exclude = [{ path = "vendor/zk-sdk/**/*", format = "sdist" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
