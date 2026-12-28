@@ -84,7 +84,6 @@ const PREFIXES = `PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 `;
 
-/** How the built-in lens starts: a sample that is easy to take in, not the whole store. */
 /**
  * Ends a WHERE group with `?as ?ap ?ao`: the triple `?d` that the row describes, when the data
  * states it. Otherwise it would be drawn as described only. Without a `?d` the parts are "",
@@ -97,6 +96,7 @@ const IF_STATED = `BIND(COALESCE(SUBJECT(?d), "") AS ?d1)
     { ?d1 ?ap ?ao BIND(?d1 AS ?as) } UNION { GRAPH ?ag { ?d1 ?ap ?ao } BIND(?d1 AS ?as) }
   }`;
 
+/** How the built-in lens starts: a sample that is easy to take in, not the whole store. */
 const START_LINKS = 40;
 const START_PLAIN = 10;
 const START_DESCRIBED = 20;

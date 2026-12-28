@@ -8,8 +8,8 @@ export type QueryForm = "select" | "ask" | "construct" | "describe" | "update";
 /** An IRI in angle brackets, which can hold `\u00E9` and `\U0001F600` escapes. */
 const IRI_REF = /^<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>/;
 
-/** The end of a text in which the IRI of a BASE or PREFIX comes next. */
-const DECLARATION = /\b(?:BASE|PREFIX\s+[^\s:]*:)\s*$/i;
+/** BASE, VERSION and PREFIX, in a text whose IRIs and strings are blanked out. */
+const PROLOGUE = /^\s*(?:(?:BASE\b|VERSION\b|PREFIX\s+[^\s:]*:)\s*)*/i;
 
 /**
  * Blank out SPARQL string literals (single/double/long), `#` comments, and IRI refs in a query,
@@ -60,7 +60,7 @@ export function blankLiteralsCommentsAndIris(sparql: string): string {
     if (c === "<") {
       // IRI ref: skip only a whitespace-free <...> body (IRIs cannot contain whitespace),
       // leaving comparison operators like `?x < 5` alone.
-      prologue &&= DECLARATION.test(out);
+      prologue &&= prologueEnd(out) === out.length;
       const m = (prologue ? /^<[^>]*>/ : IRI_REF).exec(sparql.slice(i));
       if (m) {
         i += m[0].length;
@@ -78,9 +78,6 @@ export function blankLiteralsCommentsAndIris(sparql: string): string {
   }
   return out;
 }
-
-/** BASE, VERSION and PREFIX, in a text whose IRIs and strings are blanked out. */
-const PROLOGUE = /^\s*(?:(?:BASE\b|VERSION\b|PREFIX\s+[^\s:]*:)\s*)*/i;
 
 /** The offset of a query's first keyword after the prologue, in its blanked-out text. */
 export function prologueEnd(blanked: string): number {

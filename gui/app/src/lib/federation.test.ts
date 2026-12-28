@@ -68,6 +68,19 @@ test("queryUsesService – SERVICE inside a string literal / comment / IRI is NO
   );
 });
 
+test("queryUsesService – names that look like a declaration do not hide a SERVICE", () => {
+  const service = "SERVICE <http://e/sparql> { ?s ?q ?y }";
+  for (const start of [
+    "SELECT * { ?s ?p ?base FILTER(?base < 5)",
+    "BASE <http://b/> SELECT * { ?s ?p ?base FILTER(?base<5)",
+    "PREFIX ex: <http://ex/> SELECT * { ?s ?p ?x FILTER(ex:base < ?x)",
+    "PREFIX ex: <http://ex/> SELECT * { ?s ?prefix ex:a FILTER(?prefix < 5)",
+  ]) {
+    assert.equal(queryUsesService(`${start} ${service} }`), true, start);
+    assert.equal(queryUsesService(`${start} }`), false, start);
+  }
+});
+
 test("queryUsesService – a FILTER comparison before a real SERVICE does not swallow it", () => {
   // The `<` of `?x < 5` must NOT be treated as an IRI opener that eats the SERVICE keyword.
   assert.equal(
