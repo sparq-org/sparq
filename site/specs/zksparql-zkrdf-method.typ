@@ -357,7 +357,7 @@ of solutions at every point of an evaluation, whatever the join order.
   digits of a decimal operand or result, read as one integer without the point, leave −2^127…2^127−1.
 V MUST complete Evaluate View in every other case.
 
-#rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000.
+#rid("ZKRDF-44") P SHOULD output only proofs whose masked views have an evaluation size of at most 100,000 and, in compact matches, meet none of the cases of #rref("ZKRDF-43").
 
 == Compatibility <sec-zkrdf-compat>
 
@@ -1102,8 +1102,8 @@ kinds and spans of all range keys, the members of `range_proof` and one point `�
 + For i from 1 to κ append `ser(L_i) ‖ ser(R_i)` and set `v_i=ch("U_")`.
 + Append `ser(a) ‖ ser(b)`. Set `c=ch("C_")` and `β=ch("WEIGHT_")`.
 
-`λ[o_j+t]` is `z^(2+j)` times weight t of key j, and λ is 0 at padding positions. `f[i]` is the
-product of the `v_j`, for j from 1 to κ, at which the binary digit of i at 2^(κ−j) is 1, and 1 if there is none. π is the product of
+`λ[o_j+t]` is `z^(2+j)` times weight t of key j, and λ is 0 at padding positions. `ψ[i]` is the
+product of the `v_r`, for r from 1 to κ, at which the binary digit of i at 2^(κ−r) is 1, and 1 if there is none. π is the product of
 all `v_j`.
 
 *Verify Ranges* takes the range keys with their intervals, `range_proof`, the inputs t_1…t_n and `public`, the proof challenge c and, for each
@@ -1117,7 +1117,7 @@ key, the response `ρ_j` of its label.
   ```
   D1 = BP1*(t-δ) + H*tau - T1*x - T2*x^2 - Σ_j V_j*z^(2+j)
   D2 = A + S*x - H*mu + U*(g*(t-a*b)) + Σ_i (L_i*v_i + R_i*v_i^-1)
-       - Σ_i Gv[i]*(z + a*f[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*f[p-1-i]/π))
+       - Σ_i Gv[i]*(z + a*ψ[i]) + Σ_i Hv[i]*(z + y^-i*(λ[i] - b*ψ[p-1-i]/π))
   ```
 
 *Prove Ranges* takes the hidden integers and, for each key, the mask `θ_j` of its label. It computes the spans, applies Table 6 row 6 and
@@ -1515,7 +1515,7 @@ This section is non-normative.
 *16 December 2026.* Method `urn:sparq:vcq:method:zkrdf:v2`.
 
 *24 December 2026.* Methods of Table 2, matches of SELECT and CONSTRUCT queries, keyed statement order, and compact
-matches with visible expressions and an aggregated range proof.
+matches with visible expressions and an aggregated range proof. Verifiers of compact matches refuse uppercase hexadecimal, and the text states that verifiers of the other methods accept either case.
 
 #show heading: it => {
   if it.has("label") { it }

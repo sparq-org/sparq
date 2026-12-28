@@ -669,14 +669,13 @@ remove solutions, and false acceptance (Definition 7) needs the same events as f
 
 The aggregated range proof shows for each key that `M−X` equals, modulo r, a sum of some of its weights. The weights are not negative
 and add up to `d<2^65<r`, so the congruence holds over the integers and `X≤M≤X+d`. The powers `2^0,…,2^(w−2)` give every integer below
-`2^(w−1)`, and the last weight lies in 1…2^(w−1) when `d≥1`, so every integer in 0…d is such a sum. Clipping to the values of Table 14a,
-and the odd upper end when no `xsd:unsignedInt` can reach the upper bound, remove only integers that are the hidden integer M of no comparable literal, so the proved literals are those of the interval.
+`2^(w−1)`, and the last weight lies in 1…2^(w−1) when `d≥1`, so every integer in 0…d is such a sum. Clipping to Table 14a, and the replacement `Y=2*n(hi′)` when no `xsd:unsignedInt` can equal hi′, remove only integers that are the hidden integer M of no comparable literal, so the proved literals are those of the interval.
 The points Ω of the range keys tie each M to the response of its label. The factor β merges the two equations with an error of at
 most 1/r per challenge query.
 
 #cite("BULLETPROOFS") proves completeness, special honest-verifier zero knowledge and witness-extended emulation under the
 discrete logarithm assumption for its interactive aggregated range proof. Its Fiat–Shamir form is simulation-extractable in the random oracle
-model under that assumption #cite("DG-2023"), and #cite("AFK-2022") bounds the knowledge error by (Q+1)·κ for Q queries and interactive error κ.
+model under that assumption #cite("DG-2023"), and #cite("AFK-2022") bounds the knowledge error by (Q+1)·κ for Q queries and interactive error ε.
 The transcript contains the complete statement, as #cite("DMWG-2023") requires. ZR1 assumes that these results carry over to the
 weights other than powers of two, the powers `z^(2+j)`, the fold of Prove Ranges and the factor β, and assumes the
 composition with the signature proofs through shared masks and one challenge, which these results do not cover.
