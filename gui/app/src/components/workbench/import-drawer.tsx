@@ -98,7 +98,7 @@ import {
 import { maybeDecompressFile } from "@/lib/file-decompress";
 // [OPUS-5] sq-ixc3.13 — the URL ingest step, shared with the rail's re-fetch action.
 import { importUrlDocument } from "@/lib/import-url";
-import type { WorkspaceSourceMeta } from "@sparq/client";
+import { onTablistKeyDown, rovingTabIndex, type WorkspaceSourceMeta } from "@sparq/client";
 import { IngestMeter } from "@/components/workbench/ingest-meter";
 
 // ── Open-state context (so the rail / top bar / Cmd-K can open the drawer) ─────────────────────
@@ -577,7 +577,7 @@ function ImportDrawer({
           </DialogPrimitive.Description>
 
           {/* Tab strip. */}
-          <div className="flex border-b text-xs" role="tablist">
+          <div className="flex border-b text-xs" role="tablist" aria-label="Import method" onKeyDown={onTablistKeyDown}>
             <DrawerTab id="file" current={tab} onSelect={setTab} icon={FileUp} label="File" />
             <DrawerTab id="url" current={tab} onSelect={setTab} icon={Link2} label="URL" />
             <DrawerTab
@@ -699,6 +699,7 @@ function DrawerTab({
     <button
       role="tab"
       aria-selected={active}
+      tabIndex={rovingTabIndex(active)}
       data-import-tab={id}
       onClick={() => onSelect(id)}
       className={cn(

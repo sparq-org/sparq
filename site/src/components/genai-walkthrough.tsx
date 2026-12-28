@@ -63,7 +63,10 @@ function ResultTable({ q }: { q: Question }) {
     // ASK: zero variables, one unit row iff true.
     const isTrue = q.headRows.length > 0;
     return (
-      <div className="rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px]">
+      <div
+        className="rounded-lg border bg-muted/40 p-3 font-mono text-[12.5px]"
+        data-nlq-result
+      >
         ASK →{" "}
         <span className={cn("font-semibold", isTrue ? "text-[var(--success)]" : "text-[var(--warning)]")}>
           {isTrue ? "true" : "false"}
@@ -75,7 +78,7 @@ function ResultTable({ q }: { q: Question }) {
     );
   }
   return (
-    <div className="overflow-x-auto rounded-lg border">
+    <div className="overflow-x-auto rounded-lg border" data-nlq-result>
       <table className="w-full border-collapse font-mono text-[12px]">
         <thead>
           <tr className="border-b bg-muted/60">
@@ -261,7 +264,7 @@ export function GenaiWalkthrough() {
 
             {/* Generate */}
             {step >= 2 && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5" data-nlq-stage="generate">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Wand2 className="size-3.5" aria-hidden="true" />
                   generate
@@ -277,7 +280,7 @@ export function GenaiWalkthrough() {
 
             {/* Validate (and repair) */}
             {step >= 3 && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5" data-nlq-stage="validate">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <CheckCircle2 className="size-3.5" aria-hidden="true" />
                   validate — spargebra parse
@@ -297,7 +300,7 @@ export function GenaiWalkthrough() {
 
             {/* Repair (repair case only) — shows the fixed query. */}
             {hasRepair && step >= 4 && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5" data-nlq-stage="repair">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <AlertTriangle className="size-3.5" aria-hidden="true" />
                   repair — second completion (parses)
@@ -313,7 +316,7 @@ export function GenaiWalkthrough() {
 
             {/* Execute — REAL captured rows. */}
             {done && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5" data-nlq-stage="execute">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                   <Database className="size-3.5" aria-hidden="true" />
                   execute
