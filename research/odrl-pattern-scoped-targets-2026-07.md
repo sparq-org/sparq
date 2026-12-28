@@ -1,9 +1,9 @@
 # Pattern-scoped ODRL targets — sub-named-graph (triple-pattern) result masking
 
 Status: **implemented behind the off-by-default `pattern-scope` feature**: masking (§3),
-ODRL rules targeting pattern assets (§5, issue #2730) and the replica cache (§6, issue
-#3054) and updates by a session that sees or may change part of a graph (§8, issue
-#3053). Began as spike `sq-lrtc3.3` (epic `sq-lrtc3`,
+ODRL rules targeting pattern assets (§5, issue #2730) and the replica cache (§6, issue #3054)
+and updates by a session that sees or may change part of a graph (§8, issue #3053).
+Began as spike `sq-lrtc3.3` (epic `sq-lrtc3`,
 maintainer invariant "an ODRL policy over (requester, action, target=graph|**pattern**)
 gates the query"). Companion records: [`solid-access-control-design.md`](solid-access-control-design.md)
 (the WAC/ACP substrate + the DatasetView enforcement architecture this record must stay
@@ -225,8 +225,8 @@ there, by WAC, ACP or another policy. Deny overrides allow (§2.1).
 ### 5.1 Decision: evaluated per request, no `auth:PatternGrant` nodes
 
 The first version of this section materialized each rule as an `auth:PatternGrant` node in
-`<urn:sparq:auth>`, read back by `AuthIndex`. The policy layer has since moved (#6759,
-#6941, #7015): a stored grant now needs a decision that cannot change (`Permit::lasting()`:
+`<urn:sparq:auth>`, read back by `AuthIndex`. The policy layer has since moved (#6759, #6941, #7015):
+a stored grant now needs a decision that cannot change (`Permit::lasting()`:
 one named party, no constraint, no prohibition in the policy), and everything else is
 evaluated per request from policies attached to the store (`attach_odrl_policy`). Pattern
 targets belong on the second path, and the nodes are not needed:
