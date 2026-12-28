@@ -143,7 +143,9 @@ export function PolicyPlayground() {
               choose(next, next.variants[0]);
             }}
           />
-          <p className="text-sm text-muted-foreground">{scenario.summary}</p>
+          <p className="text-sm text-muted-foreground">
+            <span className="font-medium text-foreground">Preset:</span> {scenario.summary}
+          </p>
 
           <div className="grid gap-5 lg:grid-cols-2">
             <div className="flex min-w-0 flex-col gap-1.5">
