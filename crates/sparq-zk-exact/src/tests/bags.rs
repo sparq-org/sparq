@@ -78,9 +78,14 @@ fn bag(rows: &[Vec<Option<Term>>]) -> Vec<Vec<Option<String>>> {
     result.sort();
     result
 }
+// The method applies SPARQL 1.2 whether or not the query says so.
+fn labelled(query: &str) -> String {
+    format!("VERSION '1.2' {query}")
+}
 fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
+    let query = labelled(&r.query);
     if let Some(g) = &p.statement.release.graph {
-        let plain = sparq_engine::construct(graph, &r.query).unwrap();
+        let plain = sparq_engine::construct(graph, &query).unwrap();
         let expected = sparq_canon::canonicalize_nquads(
             &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
         )
@@ -89,7 +94,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
         assert_eq!(Construct::read(&g.json()).unwrap(), *g);
         assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
     } else if let Some(s) = &p.statement.release.select {
-        let plain = sparq_engine::query(graph, &r.query).unwrap();
+        let plain = sparq_engine::query(graph, &query).unwrap();
         assert_eq!(
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
@@ -122,7 +127,7 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
     } else {
         assert_eq!(
             p.statement.answer,
-            sparq_engine::ask(graph, &r.query).unwrap(),
+            sparq_engine::ask(graph, &query).unwrap(),
             "{}",
             r.query
         );

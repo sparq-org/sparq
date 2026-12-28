@@ -73,7 +73,10 @@ pub const MAX_INPUTS: usize = 256;
 ///
 /// 1. `binding`: [`Statement::digest`], the sponge over *all* statement words,
 ///    including those the relation never reads (request, context and type
-///    digests, key count, unused policy words). No row reads this input.
+///    digests, key count, unused policy words). No constraint reads this
+///    input. The key has an independent point for it, so a proof made for one
+///    value fails for another as long as Groth16 is weakly simulation
+///    extractable. The method specification states that assumption.
 /// 2. `holder`: with holder binding, the message the holder key signs, a
 ///    hash of the request digest.
 /// 3. `times`: validity instant and earliest creation, zero when unused.

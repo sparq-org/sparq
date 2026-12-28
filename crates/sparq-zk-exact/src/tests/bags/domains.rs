@@ -567,19 +567,29 @@ fn language_emptiness_and_datatype_are_independent() {
             Default::default(),
         )
         .unwrap();
-        for q in [
-            r#"ASK { ?s :amount ?v BIND(DATATYPE(IF(?v = 1, ""@en-us-x-abcdef, "x"@en)) AS ?t) FILTER(BOUND(?t)) }"#,
-            "ASK { ?s <urn:p> ?x FILTER(!?x) }",
-            r#"ASK { ?s <urn:p> ?x FILTER(?x != "a") }"#,
+        // A language-tagged string has no Boolean value, so neither the test
+        // nor its negation keeps the row.
+        for (q, expected) in [
+            (
+                r#"ASK { ?s :amount ?v BIND(DATATYPE(IF(?v = 1, ""@en-us-x-abcdef, "x"@en)) AS ?t) FILTER(BOUND(?t)) }"#,
+                true,
+            ),
+            ("ASK { ?s <urn:p> ?x FILTER(!?x) }", false),
+            ("ASK { ?s <urn:p> ?x FILTER(?x) }", false),
+            (
+                "ASK { ?s <urn:p> ?x FILTER(!COALESCE(?x || false, false)) }",
+                true,
+            ),
+            (r#"ASK { ?s <urn:p> ?x FILTER(?x != "a") }"#, true),
         ] {
             let mut r = req(q, 1);
             let p = check_result(&r, &doc);
-            assert!(p.statement.answer);
+            assert_eq!(p.statement.answer, expected, "{q}");
             constrained(&r, &p);
             r.issuers.truncate(1);
             r.issuers[0].key = IssuerKey::Linkable(native.public_key());
             let alt = evaluate(&r, &[&Imported::import_linkable(&other).unwrap()]);
-            assert!(alt.statement.answer);
+            assert_eq!(alt.statement.answer, expected, "{q}");
             constrained(&r, &alt);
         }
     }

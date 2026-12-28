@@ -60,7 +60,7 @@ fn escaped_ask_binds_the_original_source_and_matches_the_wallet() {
 #[test]
 fn extrema_cannot_change_having_by_switching_layout() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
-    let mut accepted = request("VERSION '1.1' SELECT ('a_b' AS ?y) {}");
+    let mut accepted = request("VERSION '1.2' SELECT ('a_b' AS ?y) {}");
     let setup = Setup::generate_for(&accepted).unwrap();
     let owner = setup.verifier().unwrap();
     accepted.verification_key = owner.digest();
@@ -80,7 +80,7 @@ fn extrema_cannot_change_having_by_switching_layout() {
         .unwrap();
     owner.verify(&accepted, &evidence).unwrap();
     let mut other = accepted.clone();
-    other.query = other.query.replace("VERSION '1.1'", "VERSION '1.2'");
+    other.query = other.query.replace("VERSION '1.2'", "VERSION '1.1'");
     before_preparation(&other, "UnsupportedQuery");
     assert_eq!(
         owner.verify(&other, &evidence),

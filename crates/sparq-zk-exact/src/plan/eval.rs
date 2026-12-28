@@ -319,6 +319,7 @@ fn open_keys<const N: usize>(
 // Multiples of the scope factor. A blank node takes its credential number,
 // from one to four, and the k-th unused row takes minus k in a group key.
 const IRI_SCOPE: u64 = 64;
+const _: () = assert!((crate::admission::MAX_SLOTS as u64) < IRI_SCOPE);
 // The multiple of a blank node minted by a CONSTRUCT template.
 const FRESH_SCOPE: u64 = 65;
 
@@ -654,15 +655,11 @@ impl Database {
                 Truth(all_defined | &hit, hit)
             }
             Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
+            // SPARQL 1.2 gives a language-tagged string no Boolean value.
             Test::Ebv(a) => {
                 let x = self.expr(a, row, graph)?;
                 Truth(
-                    x.numeric()?
-                        | x.is(BOOL)?
-                        | x.is(STRING)?
-                        | x.is(LONG)?
-                        | x.short_language()?
-                        | x.is(LANG_LONG)?,
+                    x.numeric()? | x.is(BOOL)? | x.is(STRING)? | x.is(LONG)?,
                     x.value.is_neq(&constant(0))?,
                 )
             }

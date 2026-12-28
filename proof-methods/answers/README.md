@@ -43,7 +43,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
-| `exact-g16:v1` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
+| `exact-g16:v2` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |

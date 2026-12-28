@@ -441,7 +441,7 @@ The routing driver records checked draft cases in separate `age-*` rows.
 
 ### Linkable exact answers
 
-Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v2`
+Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v3`
 with explicit consent. The sole additional disclosures are each credential's
 stable digest and signature. **Any verifier, observer or the issuer can link
 all presentations of that credential.** ML-DSA-44 makes only the issuer
@@ -597,7 +597,7 @@ Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The exact planner separately checks bounded VALUES tables and requires the default or VERSION 1.1 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The exact planner separately checks bounded VALUES tables and requires the default or VERSION 1.2 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

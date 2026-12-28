@@ -133,45 +133,49 @@ impl Slot {
 /// value, whose weighted sum is a nonzero integer below the field size. The
 /// opening is therefore the signed one.
 ///
-/// A miss requires that no nonzero code passes. The regular codes are at least
-/// zero and below 2^27, so the sum of those that pass vanishes only when each of
-/// them does. A hit names one passing code and derives it from the calendar.
-///
-/// An issuer may sign other words. A hit still shows one regular date that
-/// passes. A miss is the answer of an empty column, which the same issuer could
-/// have signed. The column belongs to one credential and only its issuer's
-/// answer depends on it, so nothing changes for the others.
+/// A miss requires that each code that passes is zero, the padding. A hit names
+/// one passing code and derives it from the calendar. A signed column therefore
+/// admits at most one answer, whatever codes the issuer signed.
 pub(crate) fn scan(cs: &Cs, dates: &[u32], cutoff: &Wire) -> Result<(Wire, Bit)> {
     let through = cutoff.value().ok();
     let first = dates
         .iter()
         .position(|&d| d != 0 && through.is_some_and(|c| Fr::from(d) <= c));
+    let codes: Vec<Fr> = dates.iter().map(|&d| d.into()).collect();
+    scan_at(cs, &codes, first.map(|i| (i, dates[i])), cutoff)
+}
+
+/// The constraints of [`scan`] for any signed codes and a claimed hit.
+pub(crate) fn scan_at(
+    cs: &Cs,
+    codes: &[Fr],
+    first: Option<(usize, u32)>,
+    cutoff: &Wire,
+) -> Result<(Wire, Bit)> {
     let boolean = |v| Bit::new_witness(cs.clone(), || Ok(v));
     let hit = boolean(first.is_some())?;
     let mut packed = vec![constant(COLUMN)];
-    let mut passing = constant(0);
     let mut picks = constant(0);
     let mut picked = constant(0);
-    for (b, block) in dates.chunks(7).enumerate() {
+    for (b, block) in codes.chunks(7).enumerate() {
         let mut word = constant(0);
         for i in 0..7 {
             word *= Fr::from(1u64 << 32);
             // Final padding is literal zero, with no witness slots.
             if let Some(&code) = block.get(i) {
-                let code = private(cs, code.into())?;
+                let code = private(cs, code)?;
                 let passes = &code * Wire::from(at_most(&code, cutoff)?);
-                let pick = Wire::from(boolean(first == Some(7 * b + i))?);
+                let pick = Wire::from(boolean(first.is_some_and(|(at, _)| at == 7 * b + i))?);
                 picked += &pick * &passes;
                 picks += pick;
-                passing += passes;
+                passes.conditional_enforce_equal(&constant(0), &!&hit)?;
                 word += code;
             }
         }
         packed.push(word);
     }
     picks.enforce_equal(&Wire::from(hit.clone()))?;
-    passing.conditional_enforce_equal(&constant(0), &!&hit)?;
-    let date = calendar(cs, first.map_or(10101, |i| dates[i]))?;
+    let date = calendar(cs, first.map_or(10101, |(_, date)| date))?;
     date.conditional_enforce_equal(&picked, &hit)?;
     Ok((sponge(&packed)?, hit))
 }

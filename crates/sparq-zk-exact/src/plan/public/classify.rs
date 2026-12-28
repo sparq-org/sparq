@@ -187,9 +187,11 @@ impl<'a> ExactQuery<'a> {
             return Err(NO);
         }
         let (query, versions) = parse_source(source)?;
-        if versions.iter().any(|v| v != "1.1") {
+        // The method evaluates every query under SPARQL 1.2.
+        if versions.iter().any(|v| v != "1.2") {
             return Err(NO);
         }
+        let versions = vec!["1.2".into()];
         let (pattern, select) = match &query {
             Query::Select {
                 pattern,

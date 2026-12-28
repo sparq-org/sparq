@@ -215,9 +215,13 @@ fn versioned_native_answers_are_independent_of_wallet() {
         assert_eq!(empty.rows.len(), count);
         if count == 1 {
             assert_eq!(empty.rows[0][0], Some(oxrdf::Literal::from("Ax").into()));
+        }
+        // Without a label the exact method still applies SPARQL 1.2, where
+        // the filter is an error.
+        if labels.iter().all(|label| *label == "1.2") {
             let plan = Plan::with_schema(&text, 1, 64, columns::WIDE_SCHEMA).unwrap();
             let actual = plan.program.unwrap().evaluate_public().unwrap().1;
-            assert_eq!(actual.select.unwrap().rows, expected);
+            assert!(actual.select.unwrap().rows.is_empty());
             assert_eq!(
                 Plan::bounded(&text, 1, 64).is_ok(),
                 Plan::bounded(body, 1, 64).is_ok()
@@ -402,9 +406,9 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
     for schema in SCHEMAS {
         for label in [
             "",
-            "VERSION '1.1'",
-            "VERSION '1.1' VERSION \"1.1\"",
-            r"VERSION '1.\u0031'",
+            "VERSION '1.2'",
+            "VERSION '1.2' VERSION \"1.2\"",
+            r"VERSION '1.\u0032'",
         ] {
             assert!(Plan::with_schema(&format!("{label} {age}"), 1, 64, schema)
                 .unwrap()
@@ -420,13 +424,13 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
         "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE {}",
     ] {
         for label in [
-            r"\u0056ERSION '\U00000031.1'",
-            "VERSION '1.2'",
+            r"\u0056ERSION '\U00000031.2'",
+            "VERSION '1.1'",
             "VERSION '1.2-basic'",
             "VERSION '1.3'",
             "VERSION '1.2' VERSION '1.1'",
             "VERSION '1.1' PREFIX e: <urn:e> VERSION '1.2'",
-            r"VERSION '1.\u0032'",
+            r"VERSION '1.\u0031'",
             r"\U00000056ERSION '\U00000031.2'",
             r"\u0023 x\U0000000AVERSION '1.2'",
             "# x\\u000A VERSION '1.2'\n",
@@ -435,11 +439,11 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
         }
     }
     let reading = "SELECT ?v { ?s <https://schema.org/name> ?v }";
-    let labelled = format!("VERSION '1.2' {reading}");
+    let labelled = format!("VERSION '1.1' {reading}");
     assert_eq!(
         ClosedSelectPreview::classify(&labelled),
         Ok(SelectClassification::Reads {
-            versions: vec!["1.2".into()]
+            versions: vec!["1.1".into()]
         })
     );
     refuse_live(&labelled);
@@ -447,7 +451,7 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
     Plan::with_schema(reading, 1, 64, columns::WIDE_SCHEMA).unwrap();
     assert_eq!(take_preparation_count(), 0);
     Plan::with_schema(
-        "VERSION '1.1' SELECT (1 AS ?v) {}",
+        "VERSION '1.2' SELECT (1 AS ?v) {}",
         1,
         64,
         columns::WIDE_SCHEMA,
@@ -468,13 +472,14 @@ fn escaped_tokens_use_the_production_grammar_on_the_original_bytes() {
             "SELECT ('é😃' AS ?v) {}",
         ),
         (
-            r"VERSION '1.1' SELECT (<urn:\u00E9> AS ?v) {}",
-            "VERSION '1.1' SELECT (<urn:é> AS ?v) {}",
+            r"VERSION '1.2' SELECT (<urn:\u00E9> AS ?v) {}",
+            "VERSION '1.2' SELECT (<urn:é> AS ?v) {}",
         ),
     ] {
         let parsed = ExactQuery::parse(escaped).unwrap();
         assert_eq!(parsed.source, escaped);
-        assert_eq!((parsed.query, parsed.versions), parse(plain).unwrap());
+        assert_eq!(parsed.query, parse(plain).unwrap().0);
+        assert_eq!(parsed.versions, ["1.2"]);
         let plan = Plan::with_schema(escaped, 1, 64, columns::WIDE_SCHEMA).unwrap();
         assert_eq!(plan.program.unwrap().source, escaped);
     }

@@ -4,7 +4,7 @@ Experimental, externally unaudited, unpublished and opt-in. The engine stays ind
 
 ## 🚀 Quickstart
 
-Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to `vec![columns::LICENCE.into()]` and one to sixteen issuers sharing one signed schema. Use `IssuerKey::Hidden(public_key)` for the default hidden method.
+Use `urn:sparq:vcq:method:exact-g16:v2` with `Request::allowed_types` set to `vec![columns::LICENCE.into()]` and one to sixteen issuers sharing one signed schema. Use `IssuerKey::Hidden(public_key)` for the default hidden method.
 Choose a maximum of one to four credentials and a minimum up to that maximum. For bearer use set `Checks::default()`, `trust_list: None` and `input_commitment: None`.
 
 **Exact answers cover only the credentials the holder presents.** Omitted eligible credentials can change absence, counts and rankings. Require `min_credentials >= 1` for negation, OPTIONAL, MINUS, groups, aggregates, slices including ORDER BY with LIMIT, and conditional or existence-valued expressions. A positive minimum still permits selection. For completeness, require an issuer-certified collection or an agreed dataset. Use a query-visible credential count when the number matters.
@@ -15,7 +15,7 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. For every form and schema, omit VERSION or use `VERSION '1.1'`. The production parser receives the original bytes. The parser rejects Unicode codepoint escapes outside strings and IRI references, even in comments. Both delimiter nesting and algebra depth are limited to 96. ADJUST is unsupported.
+Use timezone-free, positive four-digit years. Missing dates give false. For every form and schema, omit VERSION or use `VERSION '1.2'`. The method evaluates every query under SPARQL 1.2, where a language-tagged string has no Boolean value. The production parser receives the original bytes. The parser rejects Unicode codepoint escapes outside strings and IRI references, even in comments. Both delimiter nesting and algebra depth are limited to 96. ADJUST is unsupported.
 
 Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)` reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width. `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure. A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
 The cap applies to serialized bytes. Temporary memory can exceed it. A fresh preview counts rows and witnesses before expanding symbolic expressions. Only synthetic tests enable instance outlining. Production synthesis rejects it with `Error::Plan`. Key generation always checks the finalized dimensions before creating a key.

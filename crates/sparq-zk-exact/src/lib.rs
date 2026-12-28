@@ -22,8 +22,8 @@ pub use prover::PROVER;
 pub use status::Snapshot;
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
-pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
-pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v2";
+pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v2";
+pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v3";
 /// Request and statement profile for setup with direct public inputs.
 pub const PROFILE: &str = "algebra-bn254-v13";
 pub type Digest = [u8; 32];

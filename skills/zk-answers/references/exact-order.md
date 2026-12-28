@@ -284,7 +284,7 @@ deterministic output or a supported proof.
 
 The exact planner checks the original query before using the age shortcut,
 rebuilding a setup or choosing a layout. On every form and schema omit
-VERSION or use only `1.1`. ADJUST calls refuse even in a skipped arm of a
+VERSION or use only `1.2`, the semantics the method applies. ADJUST calls refuse even in a skipped arm of a
 data-reading query. The exact planner passes the original bytes to the
 production parser. Use `\u` and `\U` codepoint escapes in strings and
 IRI references only. They refuse outside those tokens, including in

@@ -350,8 +350,8 @@ fn ordered_profile_statement_context() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0x8adcfa9cdd9e5032d4a2673c270bb6a5_u128),
-            Fr::from(0x767d4e136b4ae23358c0770e4512cccc_u128),
+            Fr::from(0xc8694f8535056ed69639cfa1cd793048_u128),
+            Fr::from(0x53de387e2752ef2b95149c7f23882152_u128),
         ]
     );
 }
@@ -1133,6 +1133,21 @@ fn date_column_has_one_opening_and_an_exact_comparison() {
     let (digest, hit, ok) = run(&opening.dates[..columns::CAPACITY], cutoff);
     assert!(hit && ok);
     assert_eq!(digest, opening.date_digest());
+    // Whatever codes an issuer signs, one column has at most one answer. A
+    // passing code cannot hide behind its negation or behind padding.
+    use crate::relation::scan_at;
+    let claim = |codes: &[Fr], first| {
+        let cs = ConstraintSystem::new_ref();
+        let through = Wire::new_input(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+        let _ = scan_at(&cs, codes, first, &through).unwrap();
+        cs.is_satisfied().unwrap()
+    };
+    let code = Fr::from(20090522u32);
+    for codes in [[code, -code], [-code, code], [code, Fr::from(0)]] {
+        assert!(!claim(&codes, None));
+    }
+    assert!(claim(&[code, -code], Some((0, 20090522))));
+    assert!(claim(&[Fr::from(20090524u32), Fr::from(0)], None));
     // Moving 2^32 between neighbours keeps the packed word. The digits
     // leave the window of the comparison, on either side.
     let word = |a: u64, b: u64| Fr::from(a) * Fr::from(1u64 << 32) + Fr::from(b);
