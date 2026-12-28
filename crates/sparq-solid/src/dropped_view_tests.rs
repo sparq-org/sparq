@@ -112,6 +112,190 @@ mod odrl {
         });
     }
 
+    /// A prohibition materialized while the view is dropped is in force once the static
+    /// rules are materialized again, and a permission is not.
+    #[test]
+    fn a_deny_given_to_a_dropped_view_is_kept_for_the_next_one() {
+        let ttl = |rule: &str, party: &str| {
+            format!(
+                "@prefix odrl: <http://www.w3.org/ns/odrl/2/> .\n\
+                 <urn:pol/{rule}> a odrl:Set ; odrl:{rule} [ odrl:action odrl:read ; \
+                 odrl:target <{N1}> ; odrl:assignee <{party}> ] ."
+            )
+        };
+        let parse = |rule, party| parse_policy_str(&ttl(rule, party), "turtle").expect("parses");
+        let read = |party: &str| {
+            Request::new("http://www.w3.org/ns/odrl/2/read").on(N1).by(party)
+        };
+        let (deny, permit) = (parse("prohibition", BOB), parse("permission", ALICE));
+        let (bob, alice) = (read(BOB), read(ALICE));
+        type Install<'a> = &'a dyn Fn(&mut PodStore);
+        let denies: [(&str, Install<'_>); 5] = [
+            ("prohibition", &|s| {
+                s.materialize_odrl_prohibition(&deny, &bob).unwrap();
+            }),
+            ("conditional", &|s| {
+                s.materialize_odrl_prohibition_conditional(&deny, &bob).unwrap();
+            }),
+            ("policy", &|s| {
+                s.materialize_odrl_policy(&deny, &bob).unwrap();
+            }),
+            ("for each", &|s| {
+                s.materialize_odrl_policy_for_each(&deny, std::slice::from_ref(&bob)).unwrap();
+            }),
+            ("n3", &|s| {
+                s.materialize_odrl_n3(&ttl("prohibition", BOB), &bob).unwrap();
+            }),
+        ];
+        for (name, install) in denies {
+            let mut store = dropped_pod();
+            install(&mut store);
+            store.materialize_odrl_policy(&permit, &alice).unwrap();
+            store.materialize_odrl_permission(&permit, &alice).unwrap();
+            assert!(!store.may_install_grants(), "{name}: the drop was cleared");
+            store.materialize_wac().unwrap();
+            assert!(!reads(&store, BOB, N1), "{name}: the deny was lost");
+            assert!(!reads(&store, ALICE, N1), "{name}: a permission was kept");
+        }
+    }
+
+    type Install<'a> = &'a dyn Fn(&mut PodStore, &ValidatedPolicy, &Request) -> Result<(), String>;
+
+    fn turtle(rule: &str) -> String {
+        format!(
+            "@prefix odrl: <http://www.w3.org/ns/odrl/2/> . \
+             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+             <urn:pol/p> a odrl:Set ; {rule} ."
+        )
+    }
+
+    fn version(rule: &str) -> ValidatedPolicy {
+        parse_policy_str(&turtle(rule), "turtle").expect("parses")
+    }
+
+    fn rule(kind: &str, party: &str, more: &str) -> String {
+        format!(
+            "odrl:{kind} [ odrl:action odrl:read ; odrl:target <{N1}> ; \
+             odrl:assignee <{party}> {more} ]"
+        )
+    }
+
+    /// A version that no longer permits, materialized while the view is dropped, ends the
+    /// allow of the earlier one: the next static materialization does not bring it back.
+    #[test]
+    fn a_version_given_to_a_dropped_view_ends_the_allow_it_no_longer_grants() {
+        let permit = rule("permission", ALICE, "");
+        let v1 = version(&permit);
+        let installs: [(&str, Install<'_>); 4] = [
+            ("permission", &|s, p, r| s.materialize_odrl_permission(p, r).map(drop)),
+            ("conditional", &|s, p, r| s.materialize_odrl_permission_conditional(p, r).map(drop)),
+            ("policy", &|s, p, r| s.materialize_odrl_policy(p, r).map(drop)),
+            ("for each", &|s, p, r| {
+                s.materialize_odrl_policy_for_each(p, std::slice::from_ref(r)).map(drop)
+            }),
+        ];
+        let versions = [
+            ("withdrawn", rule("permission", BOB, ""), false),
+            ("refused", format!("odrl:conflict odrl:perm ; {permit}"), false),
+            ("still permits", format!("{permit} ; odrl:profile <urn:v2>"), true),
+        ];
+        for (name, install) in installs {
+            for (what, v2, kept) in &versions {
+                let mut store = pod();
+                install(&mut store, &v1, &request()).unwrap();
+                assert!(reads(&store, ALICE, N1), "{name}: the positive control grants nothing");
+                store.drop_auth_view();
+                install(&mut store, &version(v2), &request()).unwrap();
+                store.materialize_wac().unwrap();
+                assert_eq!(reads(&store, ALICE, N1), *kept, "{name}, {what}");
+            }
+        }
+        let mut store = pod();
+        store.materialize_odrl_policy(&v1, &request()).unwrap();
+        store.drop_auth_view();
+        store.materialize_odrl_n3(&turtle(&versions[0].1), &request()).unwrap();
+        store.materialize_wac().unwrap();
+        assert!(!reads(&store, ALICE, N1), "n3");
+    }
+
+    #[cfg(feature = "count-enforcement")]
+    #[test]
+    fn a_counted_version_given_to_a_dropped_view_ends_the_allow() {
+        let counter: Arc<dyn sparq_policy::UsageCounterStore + Send + Sync> =
+            Arc::new(sparq_policy::InMemoryCounterStore::new());
+        let mut store = pod();
+        let give = |store: &mut PodStore, party| {
+            let policy = version(&rule("permission", party, ""));
+            store.materialize_odrl_permission_counted(&policy, &request(), &counter).unwrap();
+        };
+        give(&mut store, ALICE);
+        assert!(reads(&store, ALICE, N1));
+        store.drop_auth_view();
+        give(&mut store, BOB);
+        store.materialize_wac().unwrap();
+        assert!(!reads(&store, ALICE, N1));
+    }
+
+    /// A refused version decides nothing, so on a dropped view as on a live one it gives no
+    /// deny, even for a prohibition the request leaves undecided.
+    #[test]
+    fn a_refused_version_gives_no_deny() {
+        let until = "; odrl:constraint [ odrl:leftOperand odrl:dateTime ; odrl:operator odrl:lt ; \
+                     odrl:rightOperand \"2030-01-01T00:00:00Z\"^^xsd:dateTime ]";
+        let undecided = rule("prohibition", BOB, until);
+        let req = Request::new("http://www.w3.org/ns/odrl/2/read").on(N1).by(BOB);
+        for (strategy, denied) in [("odrl:prohibit", true), ("odrl:perm", false)] {
+            let policy = version(&format!("odrl:conflict {strategy} ; {undecided}"));
+            let mut store = dropped_pod();
+            store.materialize_odrl_prohibition(&policy, &req).unwrap();
+            store.materialize_wac().unwrap();
+            assert_eq!(!reads(&store, BOB, N1), denied, "{strategy}, dropped view");
+        }
+        // The refresh of a tracked allow with it: the static grant beside it stays.
+        let mut store = pod();
+        let kind = odrl_bridge::BridgeKind::Policy;
+        store.materialize_odrl_policy(&version(&rule("permission", BOB, "")), &req).unwrap();
+        let refused = version(&format!("odrl:conflict odrl:perm ; {undecided}"));
+        assert_eq!(store.refresh_odrl_grant(&refused, &req, kind).unwrap(), (true, 1));
+        assert!(reads(&store, BOB, N1));
+    }
+
+    /// A materialization whose own write fails reports the error, and its deny is in force
+    /// once the static rules are materialized again.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_failed_write_loses_no_deny() {
+        let deny = turtle(&rule("prohibition", BOB, ""));
+        let denied = parse_policy_str(&deny, "turtle").unwrap();
+        let req = Request::new("http://www.w3.org/ns/odrl/2/read").on(N1).by(BOB);
+        let installs: [(&str, Install<'_>); 5] = [
+            ("prohibition", &|s, p, r| s.materialize_odrl_prohibition(p, r).map(drop)),
+            ("conditional", &|s, p, r| s.materialize_odrl_prohibition_conditional(p, r).map(drop)),
+            ("policy", &|s, p, r| s.materialize_odrl_policy(p, r).map(drop)),
+            ("for each", &|s, p, r| {
+                s.materialize_odrl_policy_for_each(p, std::slice::from_ref(r)).map(drop)
+            }),
+            ("n3", &|s, _, r| s.materialize_odrl_n3(&deny, r).map(drop)),
+        ];
+        for (at, (name, install)) in installs.into_iter().enumerate() {
+            let dir = std::env::temp_dir()
+                .join(format!("sparq-odrl-write-{at}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            pod().graph.save(&dir).unwrap();
+            let mut store = PodStore::new(Graph::open(&dir).unwrap());
+            store.materialize_wac().unwrap();
+            assert!(reads(&store, BOB, N1));
+            loader::FAIL_VIEW_WRITE.set(true);
+            let error = install(&mut store, &denied, &req).unwrap_err();
+            assert!(error.contains("injected"), "{name}: {error}");
+            assert!(!store.may_install_grants(), "{name}: the view is not dropped");
+            store.materialize_wac().unwrap();
+            assert!(!reads(&store, BOB, N1), "{name}: the deny was lost");
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// The ledger refresh rebuilds from the baseline captured before the drop, so a refresh
     /// that ran on a dropped view would grant again what the drop withdrew.
     #[test]

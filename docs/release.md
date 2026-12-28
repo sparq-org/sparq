@@ -436,8 +436,8 @@ cargo publish --workspace --dry-run --allow-dirty  # all 14 must package + verif
 
 cargo publish --allow-dirty -p sparq-spargebra
 cargo publish --allow-dirty -p sparq-codec
-cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-jsonld
+cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
 cargo publish --allow-dirty -p sparq-engine-service
 cargo publish --allow-dirty -p sparq-hdt
