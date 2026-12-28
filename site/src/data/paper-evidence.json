@@ -183,7 +183,7 @@
       "note": "Solid Access Control Policy (ACP) library-level decision-parity ratchet floor: a monotone lower bound on the number of minimal per-construct ACR scenarios whose (agent, client, mode, resource) allow/deny decisions all match the ACP spec semantics, run through materialize_acp + AuthIndex::accessible. Deterministic and machine-independent (a const a test asserts over a fixed scenario table), not a timing; CI-enforced; may only rise."
     },
     "conformance.cross_family_total": {
-      "value": 8490,
+      "value": 8505,
       "unit": "passing-assertions",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",
@@ -197,7 +197,7 @@
       "note": "Sum of the ratchet floors of every standards-conformance suite on the central scoreboard; the project's own extension ratchets are listed there too but are never summed in. A deterministic, CI-enforced, monotone index across crates that moves whenever any floor rises or a suite is added. It is NOT the sum of the individual floors recorded in this file: those cover only some of the suites, so a table that lists them must not present this as its column total."
     },
     "conformance.suite_count": {
-      "value": 46,
+      "value": 47,
       "unit": "suites",
       "environment": "canonical",
       "kind": "conformance-ratchet-floor",

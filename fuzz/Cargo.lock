@@ -796,8 +796,6 @@ dependencies = [
 [[package]]
 name = "i_overlay"
 version = "4.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
 dependencies = [
  "i_float 1.16.0",
  "i_key_sort",
@@ -1820,6 +1818,7 @@ dependencies = [
  "rustc-hash",
  "rustix",
  "same-file",
+ "sparq-jsonld",
  "winapi-util",
  "windows-sys 0.61.2",
 ]

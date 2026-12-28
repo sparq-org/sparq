@@ -1076,10 +1076,12 @@ dependencies = [
  "oxjsonld",
  "oxrdf",
  "oxttl",
+ "quick-xml",
  "rayon",
  "rustc-hash",
  "rustix",
  "same-file",
+ "sparq-jsonld",
  "winapi-util",
  "windows-sys",
 ]
