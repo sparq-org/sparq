@@ -1,5 +1,5 @@
 //! The lines of the Miller loop of the generator of the second group, as
-//! `pairing::lines` computes them. A test checks them.
+//! `pairing::walk` computes them. A test checks them.
 use super::pairing::Line;
 
 #[rustfmt::skip]
