@@ -1,12 +1,14 @@
 //! Access-controlled LWS query view; the protocol implementation is shared with Solid.
 
 use super::{access::Action, method_not_allowed, problem, Agent, LwsRequest, LwsState};
-use crate::ldp::content::classify;
+use crate::error::ServerResult;
+use crate::ldp::content::{classify, RdfFormat};
 use crate::sparql_protocol as protocol;
 use crate::sparql_view::{self, Deadline, QueryRefusal, Surface, View, ViewSource};
 use crate::store::Store;
 use axum::http::{header, Method};
 use axum::response::Response;
+use bytes::Bytes;
 use oxrdf::NamedNode;
 use std::collections::BTreeSet;
 
@@ -114,39 +116,55 @@ async fn assemble<S: Store + 'static>(
                 .strip_prefix(&root)
                 .is_some_and(|p| p.starts_with(".well-known/"))
             || !seen.insert(uri.clone())
-            || !state.visible(&uri)
         {
             continue;
+        }
+        // Set aside until a stuck change is put back: what it holds cannot be told now.
+        if !state.visible(&uri) {
+            return Err(QueryRefusal::Busy);
         }
         // Traverse containment regardless of permission on the container; membership itself
         // is never emitted, and a child may have its own independent grant.
         if uri.ends_with('/') {
-            let Ok(children) = state.store.list_children(&uri).await else {
-                continue;
-            };
-            queue.extend(children.into_iter().map(|child| child.as_str().to_string()));
+            let children = sparql_view::read(|| state.store.list_children(&uri)).await?;
+            queue.extend(
+                children
+                    .into_iter()
+                    .flatten()
+                    .map(|child| child.as_str().to_string()),
+            );
         }
-        if !state.allowed(Action::Read, &uri, agent).await {
-            continue;
-        }
-        let Ok(Some(meta)) = state.store.meta(&uri).await else {
-            continue;
-        };
-        let Ok(name) = NamedNode::new(uri.clone()) else {
+        let resource = sparql_view::read(|| authorized_resource(state, agent, &uri)).await?;
+        let Some(document) = resource.flatten() else {
             continue;
         };
-        let mut document = None;
-        if !uri.ends_with('/') {
-            if let Ok(format) = classify(Some(&meta.content_type)) {
-                let Ok(body) = state.store.read_at(&uri, &meta).await else {
-                    continue;
-                };
-                document = Some((format, body));
-            }
-        }
+        let Ok(name) = NamedNode::new(uri) else {
+            continue;
+        };
         view.admit(name, document)?;
     }
     Ok(view)
+}
+
+/// The resource at `uri` with its RDF document if it has one, or `None` when `agent` may not
+/// read it or nothing is there. A failed read or decision is an error, never `None`.
+async fn authorized_resource<S: Store + 'static>(
+    state: &LwsState<S>,
+    agent: &Agent,
+    uri: &str,
+) -> ServerResult<Option<Option<(RdfFormat, Bytes)>>> {
+    if !state.check(Action::Read, uri, agent).await? {
+        return Ok(None);
+    }
+    let Some(meta) = state.store.meta(uri).await? else {
+        return Ok(None);
+    };
+    let format = classify(Some(&meta.content_type)).ok();
+    let Some(format) = format.filter(|_| !uri.ends_with('/')) else {
+        return Ok(Some(None));
+    };
+    let body = state.store.read_at(uri, &meta).await?;
+    Ok(Some(Some((format, body))))
 }
 
 #[cfg(test)]
@@ -158,7 +176,7 @@ mod tests {
     use crate::sparql_view::{CpuGate, CpuGates};
     use crate::SparqlLimits;
     use axum::{
-        body::{to_bytes, Body, Bytes},
+        body::{to_bytes, Body},
         http::{Request, StatusCode},
         Router,
     };
@@ -348,6 +366,24 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!body.contains(BASE));
         assert!(!body.contains("urn:"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_decision_or_listing_fails_the_query_instead_of_dropping_a_graph() {
+        let (state, app) = fixture(Duration::from_secs(4)).await;
+        for (fault, of) in [
+            (
+                &state.store.fail_read_of,
+                super::super::meta_key(&format!("{BASE}/b")),
+            ),
+            (&state.store.fail_list_of, state.cfg.storage()),
+        ] {
+            *fault.lock().unwrap() = Some(of);
+            let response = query(&state, app.clone()).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            *fault.lock().unwrap() = None;
+        }
+        assert_generation(query(&state, app).await).await;
     }
 
     #[tokio::test]
@@ -807,69 +843,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_publication_rebuilds_an_overlapping_query_view() {
+    async fn a_set_aside_branch_refuses_the_query_until_it_is_back() {
         let (state, app) = fixture(Duration::from_secs(5)).await;
-        let mut undo = Vec::new();
-        for name in ["a0/", "z/"] {
-            let container = format!("{BASE}/{name}");
+        let container = format!("{BASE}/z/");
+        let child = format!("{container}r");
+        for (parent, iri, content_type) in [
+            (state.cfg.storage(), &container, LWS_JSON),
+            (container.clone(), &child, "text/plain"),
+        ] {
             state
                 .store
-                .create_in_container(&state.cfg.storage(), &container, Bytes::new(), LWS_JSON)
+                .create_in_container(&parent, iri, Bytes::new(), content_type)
                 .await
                 .unwrap();
-            let child = format!("{container}r");
-            state
-                .store
-                .create_in_container(&container, &child, Bytes::new(), "text/plain")
-                .await
-                .unwrap();
-            undo.push(super::super::Undo::Locked { iri: child });
-            if name == "a0/" {
-                state
-                    .store
-                    .create_in_container(
-                        &state.cfg.storage(),
-                        &format!("{BASE}/middle"),
-                        Bytes::from_static(b"<urn:s> <urn:p> 0 ."),
-                        "text/turtle",
-                    )
-                    .await
-                    .unwrap();
-            }
         }
-        // A recovery has restored the store and still holds both branches aside.
+        let undo = vec![super::super::Undo::Locked { iri: child }];
         let hidden = state.hide_all(vec![super::super::Unsettled::new(undo)]);
-        let release = Arc::new(Semaphore::new(0));
-        *state.store.hold_next_read_reply_of.lock().unwrap() =
-            Some((format!("{BASE}/middle"), release.clone()));
-        let reading = {
-            let state = state.clone();
-            tokio::spawn(async move {
-                call(
-                    &state,
-                    app,
-                    READER,
-                    "POST",
-                    PATH,
-                    "SELECT ?g { GRAPH ?g {} }",
-                )
-                .await
-            })
+        let list = || {
+            let text = "SELECT ?g { GRAPH ?g {} }";
+            call(&state, app.clone(), READER, "POST", PATH, text)
         };
-        wait_until(|| {
-            state
-                .store
-                .hold_next_read_reply_of
-                .lock()
-                .unwrap()
-                .is_none()
-        })
-        .await;
-        // The traversal skipped z/ and has not reached a0/ yet. They return together.
+        assert_assembly_busy(list().await).await;
+
         state.settle_hidden(hidden);
-        wait_until(|| state.visible(&format!("{BASE}/z/"))).await;
-        release.add_permits(1);
-        let response = reading.await.unwrap();
+        wait_until(|| state.visible(&container)).await;
+        let response = list().await;
         assert_eq!(response.status(), StatusCode::OK);
         let data: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
@@ -882,7 +880,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["/", "/a", "/b", "/a0/", "/a0/r", "/middle", "/z/", "/z/r"]
+            ["/", "/a", "/b", "/z/", "/z/r"]
                 .map(|path| format!("{BASE}{path}"))
                 .into_iter()
                 .collect()

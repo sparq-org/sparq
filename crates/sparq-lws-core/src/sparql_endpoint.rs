@@ -2,9 +2,9 @@
 //!
 //! The security boundary is dataset assembly, not query rewriting or result
 //! filtering: a resource enters the engine's graph only after the same planned
-//! per-resource WAC read decision used by LDP GET returns `Allow`. Any failed
-//! enumeration, authorization, byte read, media-type classification, or RDF
-//! parse excludes data in the safe direction.
+//! per-resource WAC read decision used by LDP GET returns `Allow`. A document that is
+//! no RDF, or does not parse, has no graph. An enumeration, authorization or byte read
+//! that fails refuses the query: an answer never leaves out what could not be read.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -17,12 +17,12 @@ use oxrdf::NamedNode;
 
 use crate::auth::VerifiedToken;
 use crate::authz::{is_acl_resource, AccessMode, ReadDecision, WacAuthorizer};
-use crate::error::ServerError;
-use crate::ldp::content::classify;
+use crate::error::ServerResult;
+use crate::ldp::content::{classify, RdfFormat};
 use crate::ldp::handler::LdpState;
 use crate::sparql_protocol::{self as protocol, ProtocolRequest};
 use crate::sparql_view::{self, Deadline, QueryRefusal, Surface, View, ViewSource};
-use crate::store::{Store, READ_RACE_RETRIES};
+use crate::store::Store;
 
 /// `GET /sparql?query=...` (SPARQL 1.1 Protocol query operation).
 pub(crate) async fn get_handler<S: Store>(
@@ -121,21 +121,19 @@ async fn assemble<S: Store>(
             continue;
         }
         if resource.ends_with('/') {
-            // Enumeration is server-authoritative. A failed branch is omitted in
-            // the safe direction; it never changes admission of another branch.
-            if let Ok(children) = state.store.list_children(&resource).await {
-                queue.extend(
-                    children
-                        .into_iter()
-                        .map(|child| child.as_str().to_owned())
-                        .filter(|child| child.starts_with(&root))
-                        // A record of the LWS surface is no member, and is never read here.
-                        .filter(|child| {
-                            !crate::ldp::target::names_linkset_record(child)
-                                && !crate::ldp::target::names_lws_service_record(child, &root)
-                        }),
-                );
-            }
+            let children = sparql_view::read(|| state.store.list_children(&resource)).await?;
+            queue.extend(
+                children
+                    .into_iter()
+                    .flatten()
+                    .map(|child| child.as_str().to_owned())
+                    .filter(|child| child.starts_with(&root))
+                    // A record of the LWS surface is no member, and is never read here.
+                    .filter(|child| {
+                        !crate::ldp::target::names_linkset_record(child)
+                            && !crate::ldp::target::names_lws_service_record(child, &root)
+                    }),
+            );
         }
     }
 
@@ -150,97 +148,81 @@ async fn assemble<S: Store>(
 
     let wac = WacAuthorizer::with_cache(&state.store, state.base_url(), &state.acl_cache);
     let mut view = View::new(&state.sparql_limits);
-    'candidates: for resource in candidates {
+    for resource in candidates {
         if deadline.passed() {
             return Err(QueryRefusal::Timeout);
         }
-        let required = if is_acl_resource(&resource) {
-            AccessMode::Control
-        } else {
-            AccessMode::Read
-        };
-        let acl_candidates = wac.read_plan_candidates(&resource);
-        let acl_iris = acl_candidates
-            .iter()
-            .map(|candidate| candidate.acl.clone())
-            .collect::<Vec<_>>();
-        let mut restarts = 0;
-        let (format, body) = 'attempt: loop {
-            let Ok(plan) = state.store.read_plan(&resource, &acl_iris).await else {
-                continue 'candidates;
-            };
-            let decision = wac
-                .authorize_read_planned(
-                    required,
-                    token.web_id.as_deref(),
-                    origin,
-                    &acl_candidates,
-                    &plan.acls,
-                )
-                .await;
-            // A governing ACL rewritten (and its bytes reclaimed) under the walk surfaces as
-            // `ResourceChanged`. That is NOT a denial: treating it as one would silently drop a
-            // readable graph from a successful answer (wrong counts, false ASK). Restart this
-            // candidate's plan + authorization like the body path below; 503 once exhausted.
-            let decision = match decision {
-                Err(ServerError::ResourceChanged) if restarts < READ_RACE_RETRIES => {
-                    restarts += 1;
-                    continue 'attempt;
-                }
-                Err(ServerError::ResourceChanged) => {
-                    return Err(ServerError::ResourceChanged.into())
-                }
-                other => other,
-            };
-            let admitted = matches!(decision, Ok(ReadDecision::Allow(_)));
-            // sq-elg47: compose the opt-in ODRL gate per candidate graph — a Deny
-            // excludes the graph from the authorized dataset even under a static WAC grant
-            // (deny-overrides); a Permit admits a Read-required graph WAC alone would exclude
-            // (permit-extends; never the Control-gated `.acl` auxiliaries). Compiled out entirely
-            // when the `odrl-authz` feature is off; an unattached gate changes nothing.
-            #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
-            let admitted = match state.odrl_gate.as_deref() {
-                Some(gate) => {
-                    use crate::authz::odrl::OdrlVerdict;
-                    match gate.decide_read(&resource, token.web_id.as_deref()) {
-                        OdrlVerdict::Deny => false,
-                        OdrlVerdict::Permit if required == AccessMode::Read => true,
-                        OdrlVerdict::Permit | OdrlVerdict::NotApplicable => admitted,
-                    }
-                }
-                None => admitted,
-            };
-            if !admitted {
-                continue 'candidates;
-            }
-            let Some(meta) = plan.target else {
-                continue 'candidates;
-            };
-            // RDF eligibility from the authorized metadata BEFORE any byte fetch: a readable
-            // non-RDF body (image, video, …) is never fetched only to be discarded.
-            let Ok(format) = classify(Some(&meta.content_type)) else {
-                continue 'candidates;
-            };
-            // `read_at` serves ONLY the version this attempt authorized (so `format` describes
-            // exactly these bytes). If a concurrent rewrite reclaimed it, restart this candidate's
-            // plan + authorization: the newer version may carry a different ACL.
-            match state.store.read_at(&resource, &meta).await {
-                Ok(body) => break (format, body),
-                Err(ServerError::ResourceChanged) if restarts < READ_RACE_RETRIES => {
-                    restarts += 1;
-                }
-                // Still racing after the bounded restarts: fail the query (503 + Retry-After)
-                // rather than silently answer over a dataset missing an authorized graph.
-                Err(ServerError::ResourceChanged) => {
-                    return Err(ServerError::ResourceChanged.into())
-                }
-                Err(_) => continue 'candidates,
-            }
+        // Each attempt plans and authorizes afresh: a version that replaced the planned one may
+        // be governed by a different ACL.
+        let document =
+            sparql_view::read(|| authorized_document(state, &wac, token, origin, &resource));
+        let Some(document) = document.await?.flatten() else {
+            continue;
         };
         let Ok(graph_name) = NamedNode::new(resource) else {
             continue;
         };
-        view.admit(graph_name, Some((format, body)))?;
+        view.admit(graph_name, Some(document))?;
     }
     Ok(view)
+}
+
+/// The RDF document at `resource`, or `None` when the caller may not read it, nothing is there
+/// or it is not RDF. A failed read or decision is an error, never `None`.
+async fn authorized_document<S: Store>(
+    state: &LdpState<S>,
+    wac: &WacAuthorizer<'_, S>,
+    token: &VerifiedToken,
+    origin: Option<&str>,
+    resource: &str,
+) -> ServerResult<Option<(RdfFormat, Bytes)>> {
+    let required = if is_acl_resource(resource) {
+        AccessMode::Control
+    } else {
+        AccessMode::Read
+    };
+    let acl_candidates = wac.read_plan_candidates(resource);
+    let acl_iris = acl_candidates
+        .iter()
+        .map(|candidate| candidate.acl.clone())
+        .collect::<Vec<_>>();
+    let plan = state.store.read_plan(resource, &acl_iris).await?;
+    let decision = wac
+        .authorize_read_planned(
+            required,
+            token.web_id.as_deref(),
+            origin,
+            &acl_candidates,
+            &plan.acls,
+        )
+        .await?;
+    let admitted = matches!(decision, ReadDecision::Allow(_));
+    // sq-elg47: compose the opt-in ODRL gate per candidate graph — a Deny
+    // excludes the graph from the authorized dataset even under a static WAC grant
+    // (deny-overrides); a Permit admits a Read-required graph WAC alone would exclude
+    // (permit-extends; never the Control-gated `.acl` auxiliaries). Compiled out entirely
+    // when the `odrl-authz` feature is off; an unattached gate changes nothing.
+    #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
+    let admitted = match state.odrl_gate.as_deref() {
+        Some(gate) => {
+            use crate::authz::odrl::OdrlVerdict;
+            match gate.decide_read(resource, token.web_id.as_deref()) {
+                OdrlVerdict::Deny => false,
+                OdrlVerdict::Permit if required == AccessMode::Read => true,
+                OdrlVerdict::Permit | OdrlVerdict::NotApplicable => admitted,
+            }
+        }
+        None => admitted,
+    };
+    let Some(meta) = plan.target.filter(|_| admitted) else {
+        return Ok(None);
+    };
+    // RDF eligibility from the authorized metadata BEFORE any byte fetch: a readable
+    // non-RDF body (image, video, …) is never fetched only to be discarded.
+    let Ok(format) = classify(Some(&meta.content_type)) else {
+        return Ok(None);
+    };
+    // `read_at` serves ONLY the version this attempt authorized (so `format` describes
+    // exactly these bytes).
+    Ok(Some((format, state.store.read_at(resource, &meta).await?)))
 }

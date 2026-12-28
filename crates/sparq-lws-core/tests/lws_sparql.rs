@@ -807,7 +807,7 @@ impl BlobStore for ControlledBlobs {
 }
 
 #[tokio::test]
-async fn a_failed_authorized_body_read_omits_the_resource_without_diagnostics() {
+async fn a_failed_authorized_body_read_fails_the_query_without_diagnostics() {
     let blobs = ControlledBlobs::default();
     let h = Harness::with_blobs(|_| {}, blobs.clone()).await;
     h.create("r1", "text/turtle", "<urn:fault> <urn:p> 1 .")
@@ -817,9 +817,13 @@ async fn a_failed_authorized_body_read_omits_the_resource_without_diagnostics() 
     blobs
         .fail_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = h.query(A, "SELECT ?g { GRAPH ?g {} }").await;
-    assert!(values(&result, "g").is_empty());
-    assert!(!result.to_string().contains("diagnostic"));
+    const GRAPHS: &str = "SELECT ?g { GRAPH ?g {} }";
+    let response = h.query_as(A, CLIENT, GRAPHS).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let problem = body_json(response).await;
+    assert!(!problem.to_string().contains("diagnostic"), "{problem}");
+    // The document is not in the view of a caller that may not read it.
+    assert!(h.graphs("https://id.example/nobody").await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

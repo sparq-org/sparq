@@ -629,8 +629,10 @@ async fn query_never_fetches_readable_non_rdf_bodies() {
 
 /// A [`SparqClient`] that, once `churn` is set, answers every `get_meta` of `churn_iri` with a
 /// brand-new version whose blob does not exist — exactly what a reader observes while that resource
-/// is rewritten (and its previous bytes reclaimed) during every one of its byte fetches.
+/// is rewritten (and its previous bytes reclaimed) during every one of its byte fetches. The
+/// listing of `unlisted` fails meanwhile.
 struct ChurningSparq {
+    unlisted: &'static str,
     inner: InMemorySparqClient,
     churn_iri: &'static str,
     churn: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -757,6 +759,9 @@ impl SparqClient for ChurningSparq {
         self.inner.fence(fence).await
     }
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
+        if container == self.unlisted && self.churn.load(Ordering::SeqCst) {
+            return Err(SparqError::Backend("opaque listing diagnostic".into()));
+        }
         self.inner.list_children(container).await
     }
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
@@ -773,6 +778,7 @@ async fn a_governing_acl_that_keeps_changing_fails_the_query_instead_of_dropping
     let churn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let store = CompositeStore::with_body_cache(
         ChurningSparq {
+            unlisted: "",
             inner: InMemorySparqClient::new(),
             churn_iri: ROOT_ACL,
             churn: std::sync::Arc::clone(&churn),
@@ -1101,4 +1107,97 @@ fn an_out_of_range_barrier_budget_is_refused() {
         };
         assert!(ldp.set_sparql_limits(limits).is_err());
     }
+}
+
+/// Fails each read of a body that starts with `failing`, once it is set.
+#[derive(Clone, Default)]
+struct FailingBlob {
+    inner: Arc<InMemoryBlobStore>,
+    failing: Arc<std::sync::Mutex<Option<&'static str>>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for FailingBlob {
+    async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        let body = self.inner.get(key).await?;
+        match *self.failing.lock().unwrap() {
+            Some(start) if body.starts_with(start.as_bytes()) => {
+                Err(BlobError::Backend("opaque read diagnostic".into()))
+            }
+            _ => Ok(body),
+        }
+    }
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        self.inner.put(key, body).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+        self.inner.exists(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+        self.inner.list().await
+    }
+    async fn delete_if_unchanged(&self, key: &str, generation: u64) -> Result<bool, BlobError> {
+        self.inner.delete_if_unchanged(key, generation).await
+    }
+}
+
+const VISIBLE: &str = "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o } }";
+
+async fn assert_refused(response: Response<Body>) {
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(body.as_ref(), b"internal server error");
+}
+
+#[tokio::test]
+async fn an_unreadable_body_or_acl_fails_the_query_instead_of_dropping_a_graph() {
+    for unreadable in ["<urn:a>", "<#own>"] {
+        let blobs = FailingBlob::default();
+        let store = CompositeStore::with_body_cache(
+            InMemorySparqClient::new(),
+            blobs.clone(),
+            BodyCache::disabled(),
+        );
+        Harness::seed(&store).await;
+        let own = format!(
+            "<#own> a <http://www.w3.org/ns/auth/acl#Authorization>; \
+             <http://www.w3.org/ns/auth/acl#agent> <{WEBID}>; \
+             <http://www.w3.org/ns/auth/acl#accessTo> <{ROOT}a>; \
+             <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> ."
+        );
+        seed_acl(&store, "https://pod.example/a.acl", &own).await;
+        *blobs.failing.lock().unwrap() = Some(unreadable);
+        let harness = Harness::over(store);
+        assert_refused(harness.direct_query(VISIBLE).await).await;
+
+        *blobs.failing.lock().unwrap() = None;
+        let rows = json(harness.direct_query(VISIBLE).await).await;
+        assert_eq!(binding_values(&rows, "g"), ["https://pod.example/a"]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_listing_fails_the_query_instead_of_dropping_its_members() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = CompositeStore::with_body_cache(
+        ChurningSparq {
+            unlisted: ROOT,
+            inner: InMemorySparqClient::new(),
+            churn_iri: "",
+            churn: Arc::clone(&failing),
+            version: Default::default(),
+        },
+        InMemoryBlobStore::new(),
+        BodyCache::disabled(),
+    );
+    Harness::seed(&store).await;
+    let harness = Harness::over(store);
+    failing.store(true, Ordering::SeqCst);
+    assert_refused(harness.direct_query(VISIBLE).await).await;
+    failing.store(false, Ordering::SeqCst);
+    let rows = json(harness.direct_query(VISIBLE).await).await;
+    assert_eq!(binding_values(&rows, "g"), ["https://pod.example/a"]);
 }

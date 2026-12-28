@@ -3,6 +3,7 @@
 //! [`ViewSource`], which decides what the caller may read.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -11,9 +12,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use oxrdf::NamedNode;
 
-use crate::error::ServerError;
+use crate::error::{ServerError, ServerResult};
 use crate::ldp::content::{parse_to_triples, RdfFormat};
 use crate::sparql_protocol::{self as protocol, AuthorizedDataset, ParsedQuery, ProtocolError};
+use crate::store::READ_RACE_RETRIES;
 
 /// How often a query collects its view beside concurrent changes before it makes them wait.
 const OPTIMISTIC_ATTEMPTS: usize = 2;
@@ -159,7 +161,10 @@ impl QueryRefusal {
 
     /// Mark `response`, which carries this refusal, as worth retrying when it is.
     pub(crate) fn mark(&self, mut response: Response) -> Response {
-        if matches!(self, Self::Busy) {
+        if matches!(
+            self,
+            Self::Busy | Self::Server(ServerError::ResourceChanged)
+        ) {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
@@ -239,7 +244,12 @@ impl View {
         Ok(())
     }
 
-    fn parse(mut self, surface: Surface) -> Result<AuthorizedDataset, ServerError> {
+    /// Parse the admitted documents, until `stopped`.
+    fn parse(
+        mut self,
+        surface: Surface,
+        stopped: impl Fn() -> bool,
+    ) -> Result<AuthorizedDataset, QueryRefusal> {
         let mut nquads = String::new();
         let mut malformed = BTreeSet::new();
         for Document {
@@ -249,6 +259,9 @@ impl View {
             body,
         } in self.documents
         {
+            if stopped() {
+                return Err(QueryRefusal::Timeout);
+            }
             let Ok(triples) = parse_to_triples(format, &body, name.as_str()) else {
                 malformed.insert(name.into_string());
                 continue;
@@ -260,7 +273,7 @@ impl View {
         if surface == Surface::Solid {
             self.graph_names.retain(|name| !malformed.contains(name));
         }
-        protocol::dataset(&nquads, self.graph_names)
+        Ok(protocol::dataset(&nquads, self.graph_names)?)
     }
 }
 
@@ -288,6 +301,22 @@ pub(crate) trait ViewSource: Sync {
     ) -> Option<Result<View, QueryRefusal>>;
 }
 
+/// One read of the storage for a view: `None` when nothing is there. A version replaced while it
+/// was read is read again, a bounded number of times. Any other failure refuses the query, which
+/// would otherwise be answered without what could not be read.
+pub(crate) async fn read<T, F: Future<Output = ServerResult<T>>>(
+    mut attempt: impl FnMut() -> F,
+) -> Result<Option<T>, QueryRefusal> {
+    let mut restarts = 0;
+    loop {
+        match attempt().await {
+            Err(ServerError::ResourceChanged) if restarts < READ_RACE_RETRIES => restarts += 1,
+            Err(ServerError::NotFound) => return Ok(None),
+            read => return Ok(Some(read?)),
+        }
+    }
+}
+
 /// Answer `query` over the view `source` collects.
 pub(crate) async fn answer<V: ViewSource>(
     source: &V,
@@ -300,27 +329,28 @@ pub(crate) async fn answer<V: ViewSource>(
     let answered = deadline.bound(async {
         let view = collect(source, limits, deadline).await?;
         let headers = headers.clone();
-        // Evaluation of an abandoned request ends at its next budget check.
+        // The CPU work of an abandoned request ends at its next check.
         let abandoned = CancelOnDrop::default();
+        let cancelled = Arc::clone(&abandoned.0);
         let mut budget = deadline.budget();
-        budget.cancel = Some(Arc::clone(&abandoned.0));
+        budget.cancel = Some(Arc::clone(&cancelled));
         let answer = platform::blocking(move || {
             #[cfg(test)]
             CpuGate::wait(gates.parsing);
-            let dataset = view.parse(V::SURFACE)?;
+            let dataset = view.parse(V::SURFACE, || cancelled.load(Ordering::Relaxed))?;
             #[cfg(test)]
             CpuGate::wait(gates.evaluation);
             let lws = V::SURFACE != Surface::Solid;
             if lws {
                 query.restrict_named(&dataset.graph_names);
             }
-            protocol::evaluate(query, &dataset, &headers, &budget, lws)
+            Ok(protocol::evaluate(query, &dataset, &headers, &budget, lws)?)
         })
         .await;
         if deadline.passed() {
             return Err(QueryRefusal::Timeout);
         }
-        Ok(answer.ok_or(QueryRefusal::Failed)??)
+        answer.ok_or(QueryRefusal::Failed)?
     });
     answered.await.unwrap_or(Err(QueryRefusal::Timeout))
 }
