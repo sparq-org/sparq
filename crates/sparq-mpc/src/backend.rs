@@ -782,13 +782,14 @@ pub trait MpcBackend {
     fn share_private_input(&self, holder: &Holder) -> Result<Vec<Self::Share>, MpcError>;
 
     /// [OPUS-4.8] sq-dwb5 — **batched / vector** secret-sharing of a holder's
-    /// private contribution: the holder surfaces a `Vec` of private integers (a
-    /// per-row hidden-value / salary vector / per-graph commitment column) via a
-    /// caller-supplied fragment, each row is Shamir-shared, and the result is
-    /// *positionally* row-bound — output index `i` is the sharing of the holder's
-    /// `i`-th private row. This generalises [`Self::share_private_input`] (which is
+    /// private contribution: the holder surfaces a `Vec` of private integers to
+    /// be added (such as a salary vector) via a caller-supplied fragment, each row is
+    /// Shamir-shared, and the result is *positionally* row-bound — output index `i` is
+    /// the sharing of the holder's `i`-th private row. This generalises [`Self::share_private_input`] (which is
     /// the `k = 1` special case) to MORE than one secret value per source, so the
-    /// secure aggregate / hidden-value join can range over many rows per holder.
+    /// secure aggregate can range over many rows per holder. An implementation may bound
+    /// each value so that sums cannot wrap, so this is not the way to share join keys or
+    /// commitments, which fill the whole field.
     ///
     /// **Row-binding contract.** The binding is POSITIONAL: every holder evaluates
     /// the SAME `fragment` projecting one integer column, ordered DETERMINISTICALLY.
@@ -797,8 +798,8 @@ pub trait MpcBackend {
     /// by their (secret) value LOCALLY, before any sharing**, so two holders' batches
     /// line up by position regardless of local row order; the values themselves never
     /// leave the holder — only their shares do (see
-    /// [`crate::shamir::ShamirBackend::share_private_inputs`]). Downstream (per-row
-    /// secure aggregate, hidden join) correlate across holders by output index. For a
+    /// [`crate::shamir::ShamirBackend::share_private_inputs`]). Downstream per-row
+    /// secure aggregates correlate across holders by output index. For a
     /// KEYED binding (element `i` ↔ a row id that IS disclosed), the caller pairs the
     /// returned batch with the holder's disclosed key column out-of-band and uses that
     /// public key — not the secret value — to define the cross-holder order.
