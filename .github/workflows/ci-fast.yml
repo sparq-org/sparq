@@ -221,6 +221,7 @@ jobs:
         if: steps.scope.outputs.any == 'true'
         run: cargo test --locked -p sparq-zkrdf
       - name: Count the instructions of products with private scalars
+        if: steps.scope.outputs.any == 'true'
         shell: bash
         run: |
           set -euo pipefail
