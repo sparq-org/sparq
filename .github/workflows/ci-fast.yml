@@ -278,8 +278,13 @@ jobs:
       - name: Which of these crates can the change affect?
         id: scope
         run: python3 scripts/ci_fast_scope.py sparq-zk-exact
+      # The answers adapter also routes to the circuit and zkRDF methods.
+      # Its own sources are tested by proof-methods.yml.
+      - name: Which of the routed crates can the change affect?
+        id: routing
+        run: python3 scripts/ci_fast_scope.py sparq-zk-exact sparq-zk-query sparq-zkrdf
       - name: Free runner disk
-        if: steps.scope.outputs.any == 'true'
+        if: steps.routing.outputs.any == 'true'
         run: ./scripts/ci-free-disk.sh
       - name: Native exact proofs and key validation
         if: steps.scope.outputs.any == 'true' && matrix.group != 'routing'
@@ -336,7 +341,7 @@ jobs:
                 artifacts::sum::tests::independent_bases_with_repeats_match_arkworks
                 artifacts::sum::tests::signed_windows_reconstruct_across_limbs
                 artifacts::sum::tests::validation_sums_match_arkworks_in_both_groups
-                artifacts::tests::approval_checks_both_dimensions_before_inlining
+                artifacts::tests::approval_checks_every_dimension_before_inlining
                 artifacts::tests::generation_refuses_before_inlining_but_finalizes_at_the_limit
                 artifacts::tests::synthesis_rejects_outlining_before_extraction
                 artifacts::tests::preview_includes_outlined_witnesses_and_rows
@@ -381,13 +386,13 @@ jobs:
             fi
           done
       - name: Recompute the exact blinding vector independently
-        if: steps.scope.outputs.any == 'true' && matrix.group == 'routing'
+        if: steps.routing.outputs.any == 'true' && matrix.group == 'routing'
         run: python3 scripts/tests/test_exact_blinding.py
       - name: Check routing wrapper selection and binary identity
-        if: steps.scope.outputs.any == 'true' && matrix.group == 'routing'
+        if: steps.routing.outputs.any == 'true' && matrix.group == 'routing'
         run: python3 scripts/tests/test_bench_routing.py
       - name: Verify the answers adapter and its nested exact draft
-        if: steps.scope.outputs.any == 'true' && matrix.group == 'routing'
+        if: steps.routing.outputs.any == 'true' && matrix.group == 'routing'
         env:
           EXPECTED: ${{ matrix.backend }}
         run: bash scripts/tests/test_exact_routing.sh ${{ matrix.features }}

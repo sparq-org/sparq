@@ -6,6 +6,7 @@ use ark_ed_on_bn254::EdwardsAffine;
 use ark_ff::Field;
 use ark_relations::gr1cs::SynthesisError;
 use std::any::TypeId;
+use zeroize::Zeroizing;
 
 struct Hints;
 
@@ -124,16 +125,44 @@ pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
 
 /// Inverses in the order that a run of incomplete additions divides. They
 /// only save inversions: the reader checks each one before using it.
-pub(super) type Inverses = std::vec::IntoIter<Fr>;
-
-// Each entry is a quotient n / d. Invert all of the d together.
-fn invert(quotients: Vec<(Fr, Fr)>) -> Inverses {
-    let (n, mut d): (Vec<_>, Vec<_>) = quotients.into_iter().unzip();
-    ark_ff::serial_batch_inversion_and_mul(&mut d, &Fr::ONE);
-    for (d, n) in d.iter_mut().zip(n) {
-        *d *= n;
+///
+/// They derive from signature and commitment secrets, so clear them on drop.
+#[derive(Default)]
+pub(super) struct Inverses {
+    values: Zeroizing<Vec<Fr>>,
+    next: usize,
+}
+impl Iterator for Inverses {
+    type Item = Fr;
+    fn next(&mut self) -> Option<Fr> {
+        let v = self.values.get(self.next).copied();
+        self.next += 1;
+        v
     }
-    d.into_iter()
+}
+
+type Quotients = Zeroizing<Vec<(Fr, Fr)>>;
+
+// Each entry is a quotient n / d. Invert the product of all nonzero d once.
+fn invert(quotients: &Quotients) -> Inverses {
+    let mut values = Zeroizing::new(Vec::with_capacity(quotients.len()));
+    let mut product = Fr::ONE;
+    for &(_, d) in quotients.iter() {
+        values.push(product);
+        if d != Fr::ZERO {
+            product *= d;
+        }
+    }
+    let mut inverse = product.inverse().unwrap_or_default();
+    for (v, &(n, d)) in values.iter_mut().zip(quotients.iter()).rev() {
+        if d == Fr::ZERO {
+            *v = Fr::ZERO;
+        } else {
+            *v *= inverse * n;
+            inverse *= d;
+        }
+    }
+    Inverses { values, next: 0 }
 }
 
 // The Montgomery u-coordinate (Z + Y) / (Z - Y) as a fraction.
@@ -148,7 +177,7 @@ pub(super) fn chain(
     points: &[EdwardsAffine],
 ) -> Result<Inverses> {
     let mut acc: Option<EdwardsProjective> = None;
-    let mut quotients = Vec::with_capacity(windows.len());
+    let mut quotients = Quotients::new(Vec::with_capacity(windows.len()));
     for ((b, xy), points) in bits.chunks(2).zip(windows).zip(points.chunks(4)) {
         let high = b.get(1).map_or(Ok(false), |b| b.value())?;
         let i = usize::from(b[0].value()?) + 2 * usize::from(high);
@@ -161,7 +190,7 @@ pub(super) fn chain(
             None => points[i].into(),
         });
     }
-    Ok(invert(quotients))
+    Ok(invert(&quotients))
 }
 
 /// The three divisors of each window of [`variable`]: 2 B v of [c]Q, then
@@ -170,7 +199,7 @@ pub(super) fn ladder(q: EdwardsProjective, u: [Fr; 2], bits: &[Bit]) -> Result<I
     let b = <EdwardsConfig as ark_ec::twisted_edwards::MontCurveConfig>::COEFF_B.double();
     let multiples = [q, q.double() + q];
     let mut acc = q;
-    let mut quotients = Vec::with_capacity(3 * bits.len() / 2);
+    let mut quotients = Quotients::new(Vec::with_capacity(3 * bits.len() / 2));
     for w in bits.chunks_exact(2).rev() {
         let (lo, hi) = (w[0].value()?, w[1].value()?);
         // v = (Z + Y) Z / ((Z - Y) X).
@@ -186,5 +215,5 @@ pub(super) fn ladder(q: EdwardsProjective, u: [Fr; 2], bits: &[Bit]) -> Result<I
         quotients.push((d * e, n * e - m * d));
         acc = sum + two;
     }
-    Ok(invert(quotients))
+    Ok(invert(&quotients))
 }

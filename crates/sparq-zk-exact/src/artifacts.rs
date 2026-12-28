@@ -72,18 +72,25 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     thread_local! {
         static SIZES: std::cell::RefCell<Vec<(Shape, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    SIZES.with(|sizes| {
-        let mut cache = sizes.borrow_mut();
-        if let Some((_, bytes)) = cache.iter().find(|(s, _)| s.same_template(&shape)) {
-            return Ok(*bytes);
+    let find = |sizes: &[(Shape, usize)]| {
+        let hit = sizes.iter().find(|(s, _)| s.same_template(&shape));
+        hit.map(|&(_, bytes)| bytes)
+    };
+    if let Some(bytes) = SIZES.with_borrow(|sizes| find(sizes)) {
+        return Ok(bytes);
+    }
+    // Synthesis can wait for the pool. This thread may then start another
+    // call, so hold no borrow here.
+    let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
+    SIZES.with_borrow_mut(|sizes| {
+        if find(sizes).is_none() {
+            if sizes.len() == 8 {
+                sizes.remove(0);
+            }
+            sizes.push((shape.clone(), bytes));
         }
-        let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
-        if cache.len() == 8 {
-            cache.remove(0);
-        }
-        cache.push((shape, bytes));
-        Ok(bytes)
-    })
+    });
+    Ok(bytes)
 }
 
 pub(crate) struct Template {

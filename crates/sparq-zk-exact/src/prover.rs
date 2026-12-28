@@ -11,7 +11,6 @@ use ark_ec::CurveGroup;
 use ark_ff::Field;
 use ark_groth16::{Groth16, Proof, ProvingKey};
 use ark_poly::EvaluationDomain;
-use rayon::prelude::*;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -135,12 +134,7 @@ impl Prover {
                 }
                 // Every original row must hold, also in release builds.
                 let rows = plan.rows.check(t, z)?;
-                let scalars = Zeroizing::new(
-                    z.par_iter()
-                        .with_min_len(512)
-                        .map(|&x| msm::Scalar::from_fr(x))
-                        .collect::<Result<Vec<_>>>()?,
-                );
+                let scalars = msm::Scalar::split_all(z)?;
                 // The quotient feeds only H. Overlap it with the other sums,
                 // which are independent and leave cores idle on their own.
                 let (high, ((a, b1), (b2, l))) = rayon::join(

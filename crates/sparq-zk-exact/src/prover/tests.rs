@@ -6,6 +6,7 @@ use ark_groth16::r1cs_to_qap::{LibsnarkReduction, R1CSToQAP};
 use ark_poly::GeneralEvaluationDomain;
 use ark_serialize::CanonicalSerialize;
 use rand::rngs::OsRng;
+use rayon::prelude::*;
 
 // Exercise real, already approved setups from the family-specific exchange
 // tests. Both backends receive the same private statement, including its

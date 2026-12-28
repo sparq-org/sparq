@@ -113,12 +113,7 @@ impl Table {
         if p.len() != self.beta_x.len() || p.len() != x.len() {
             return Err(Error::Plan);
         }
-        let z = zeroize::Zeroizing::new(
-            x.par_iter()
-                .with_min_len(256)
-                .map(|&t| Scalar::from_fr(t))
-                .collect::<Result<Vec<_>>>()?,
-        );
+        let z = Scalar::split_all(x)?;
         let wins = (0..128usize.div_ceil(w))
             .into_par_iter()
             .map(|k| {

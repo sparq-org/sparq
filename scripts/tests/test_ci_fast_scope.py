@@ -206,7 +206,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual({name: found for name, found in scopes.items() if found}, {
             "lint": [[*core, "sparq-reason"]],
             "test": [core, ["sparq-merkle-suite"]],
-            "test-exact": [["sparq-zk-exact"]],
+            "test-exact": [["sparq-zk-exact"], ["sparq-zk-exact", "sparq-zk-query", "sparq-zkrdf"]],
             "test-exact-compact": [["sparq-zk-exact"]],
             "test-zkrdf": [["sparq-zkrdf"]],
             "test-backing": [["sparq-core"]],

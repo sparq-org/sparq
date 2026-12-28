@@ -18,6 +18,16 @@ impl Scalar {
     pub(super) fn from_fr(x: Fr) -> Result<Self> {
         glv::split(x.into_bigint().0).map(Self)
     }
+    // Fill one buffer in place. A fallible collect would gather through
+    // vectors that are freed without being cleared.
+    pub(super) fn split_all(x: &[Fr]) -> Result<zeroize::Zeroizing<Vec<Self>>> {
+        let mut out = zeroize::Zeroizing::new(vec![Self::default(); x.len()]);
+        out.par_iter_mut()
+            .zip(x)
+            .with_min_len(512)
+            .try_for_each(|(s, &x)| Self::from_fr(x).map(|v| *s = v))?;
+        Ok(out)
+    }
 }
 #[path = "glv.rs"]
 pub(crate) mod glv;
