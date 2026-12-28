@@ -78,7 +78,7 @@ jobs:
         run: rustup show active-toolchain
 
       - name: Cache cargo artifacts
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           # This lane is routinely dispatched on a branch
           # (`gh workflow run datalog-souffle.yml --ref <branch>`), and a cache entry

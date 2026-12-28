@@ -104,7 +104,7 @@ evidence) · `AUDIT-READY` = doc/substrate in repo, certificate needs an org act
 | A.8.15 | Logging | AUDIT-READY | Logging is present and the *hygiene standard* is documented (`CONTRIBUTING.md`: no sensitive content in logs); structured-log/retention policy of a deployment is operator-owned. | sparq / Operator |
 | A.8.16 | Monitoring activities | IMPL(repo) / N/A(op) | Repo-side: CI monitors every push (`ci-fast.yml` per PR/push, `ci.yml` nightly), Scorecard, daily advisory watchdog. Runtime monitoring of a deployment is operator-owned. | sparq / Operator |
 | A.8.17 | Clock synchronization | N/A(op) | Operator infrastructure control. | Operator |
-| A.8.18 | Use of privileged utility programs | IMPL | Distroless `nonroot` image has **no shell / no package manager / no privileged utilities** to abuse (`Dockerfile` `gcr.io/distroless/cc-debian12:nonroot`). | sparq |
+| A.8.18 | Use of privileged utility programs | IMPL | Distroless `nonroot` image has **no shell / no package manager / no privileged utilities** to abuse (`Dockerfile` `gcr.io/distroless/cc-debian13:nonroot`). | sparq |
 | A.8.19 | Installation of software on operational systems | IMPL | Reproducible, pinned build: pinned base digest, `Cargo.lock`, SHA-pinned actions, SLSA-attested artifacts; CIS-Docker hardening in `compliance/cis/` (cross-ref). | sparq |
 | A.8.20 | Networks security | N/A(op) | Network controls (firewall, segmentation) are the operator's deployment env (Cyber-Essentials-style controls were *cut* — cert plan §0). | Operator |
 | A.8.21 | Security of network services | N/A(op) | Operator-owned (the gateway fronting sparq-server). | Operator |

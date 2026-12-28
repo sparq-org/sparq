@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://w3id.org/sparq/vcq/parameters/exact-g16-v1.schema.json",
+  "title": "Parameters of urn:sparq:vcq:method:exact-g16:v1",
+  "$comment": "columnSchema holds the ASCII bytes of a schema word from Table 3 of the columnar credentials specification, in the order LICENCE3, LICWIDE3, NUMERIC4, INDEXED3, TEXTMAP1, IRIPATH2. EXACT-9: minCredentials is at least 1 for the query forms and operators that the requirement lists.",
+  "type": "object",
+  "required": ["profile", "schema", "columnSchema", "allowedTypes", "maxCredentials", "minCredentials"],
+  "additionalProperties": false,
+  "properties": {
+    "profile": {
+      "const": "algebra-bn254-v12"
+    },
+    "schema": {
+      "const": "https://licensing.example/vocab#DrivingLicence"
+    },
+    "columnSchema": {
+      "enum": [
+        [76, 73, 67, 69, 78, 67, 69, 51],
+        [76, 73, 67, 87, 73, 68, 69, 51],
+        [78, 85, 77, 69, 82, 73, 67, 52],
+        [73, 78, 68, 69, 88, 69, 68, 51],
+        [84, 69, 88, 84, 77, 65, 80, 49],
+        [73, 82, 73, 80, 65, 84, 72, 50]
+      ]
+    },
+    "allowedTypes": {
+      "const": ["https://licensing.example/vocab#DrivingLicence"]
+    },
+    "maxCredentials": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4
+    },
+    "minCredentials": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["maxCredentials"],
+        "properties": {
+          "maxCredentials": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "minCredentials": {
+            "maximum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["maxCredentials"],
+        "properties": {
+          "maxCredentials": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "minCredentials": {
+            "maximum": 2
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["maxCredentials"],
+        "properties": {
+          "maxCredentials": {
+            "const": 3
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "minCredentials": {
+            "maximum": 3
+          }
+        }
+      }
+    }
+  ]
+}

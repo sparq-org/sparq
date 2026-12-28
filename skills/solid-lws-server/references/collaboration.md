@@ -110,7 +110,11 @@ After the last peer leaves, the room remains loaded for sixty seconds. Unloading
 waits for queued writes to complete. Compaction also runs with peers connected
 when `COMPACT_AFTER` is reached or retained log bytes reach twice `DOCUMENT_BYTES`.
 Compaction requires a remembered writer with current read, create and delete
-authority, checked before refreshing the room log and again after the refresh. Attempts that make no progress
+authority, checked before refreshing the room log and again after the refresh.
+In Solid mode delete authority is what an ordinary DELETE of a log file needs: Write on
+the member, through the ACL it inherits, and Write on the room container. A container ACL
+that grants Write with only `acl:accessTo` or only `acl:default` gives no delete authority.
+Attempts that make no progress
 wait one second initially, doubling to at most sixty seconds. A change to the
 remembered writer set resets this delay; further edits from an already remembered
 writer do not. Otherwise admission remains bounded by the file and replay-byte limits.

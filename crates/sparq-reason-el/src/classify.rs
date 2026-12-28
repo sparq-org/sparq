@@ -212,7 +212,7 @@ fn saturate_inner(
     // Worklist of (concept X, newly-added subsumer D) pairs: each represents "D just entered
     // S(X)". init seeds S(C) = {C, ⊤} for every concept and queues both memberships.
     let mut queue: Vec<(Concept, Concept)> = Vec::new();
-    seed_init_rows(&mut sat, 0, n, &mut queue);
+    seed_init_rows(&mut sat, 0..n as Concept, &mut queue);
 
     #[cfg(feature = "rbox")]
     drain(&mut sat, &ix, names, role_box, &mut queue);
@@ -221,17 +221,16 @@ fn saturate_inner(
     sat
 }
 
-/// Seeds `init` — `S(C) := {C, ⊤}` — for the concept rows `from..to`, queueing both memberships
+/// Seeds `init` — `S(C) := {C, ⊤}` — for the concept rows `rows`, queueing both memberships
 /// so the worklist processes them. Split out of [`saturate_inner`] (sq-clsv6) so the
-/// incremental path can seed only the rows a TBox edit newly minted, with IDENTICAL seeding
-/// semantics for old and new rows.
+/// incremental path can seed only the rows a TBox edit newly minted or reset, with IDENTICAL
+/// seeding semantics for old and new rows.
 fn seed_init_rows(
     sat: &mut Saturation,
-    from: usize,
-    to: usize,
+    rows: impl IntoIterator<Item = Concept>,
     queue: &mut Vec<(Concept, Concept)>,
 ) {
-    for c in from as Concept..to as Concept {
+    for c in rows {
         if sat.s[c as usize].insert(c) {
             queue.push((c, c));
         }
@@ -250,8 +249,7 @@ fn seed_init_rows(
 /// Contract the caller must uphold (the queue-item invariant every rule argument rests on): a
 /// pair `(X, D)` is in `queue` only if `D` has ALREADY been inserted into `S(X)`, and every
 /// membership whose rules have not yet been fired against `ix` IS in `queue`. Given that, the
-/// drain leaves `sat` closed under all rules — see the incremental soundness/completeness note
-/// in `incremental.rs`.
+/// drain leaves `sat` closed under all rules — see the argument on `resaturate`.
 fn drain(
     sat: &mut Saturation,
     ix: &AxiomIndex,
@@ -340,101 +338,221 @@ fn drain(
     }
 }
 
-/// sq-clsv6 (Phase E5, `incremental`): RESUMES an already-saturated [`Saturation`]
-/// after a MONOTONE TBox extension — `axioms` is the full post-edit axiom set and `added` the
-/// newly-extracted delta (so `axioms` is a superset of the pre-edit axiom set). Returns the
-/// number of retained memberships re-queued as the delta frontier (the incremental work measure).
+/// How much of a retained saturation [`resaturate`] had to touch.
+#[cfg(feature = "incremental")]
+pub struct Resumed {
+    /// Concept rows emptied because a removed axiom may have contributed to them.
+    pub reset: usize,
+    /// Retained memberships re-queued for a new axiom.
+    pub reseeded: usize,
+}
+
+/// What a TBox edit changed, over the SAME stable [`Names`].
+#[cfg(feature = "incremental")]
+#[derive(Default)]
+pub struct Delta {
+    pub removed: Vec<Normal>,
+    pub added: Vec<Normal>,
+    /// Self-restrictions no axiom mentions any more. CRs3 and the CR10 lift conclude `∃r.Self` only
+    /// while one does, and CRs1 turns that into a link, so dropping one is like dropping an axiom.
+    pub removed_self: Vec<Concept>,
+    /// Self-restrictions no axiom mentioned before.
+    pub added_self: Vec<(Concept, Role)>,
+}
+
+/// sq-clsv6 (Phase E5, `incremental`): RESUMES an already-saturated [`Saturation`] after a TBox
+/// edit. `axioms` is the full post-edit axiom set, `delta` its difference from the set `sat` is
+/// saturated under.
 ///
-/// The caller MUST have established that the edit is monotone (nothing retracted, no existing
-/// axiom's meaning changed) — `crate::incremental` owns that decision and falls back to a full
-/// re-classification otherwise. Under `rbox` the caller must also pass a `role_box` rebuilt from
-/// the SAME (unchanged) told role axioms at the post-edit role count.
+/// Under `rbox` the caller must also pass a `role_box` rebuilt from the SAME (unchanged) told role
+/// axioms at the post-edit role count.
 ///
 /// # Why the result is the same least fixpoint a from-scratch run computes
 ///
-/// Write `L` for the least fixpoint of the completion rules over `axioms` (what [`saturate`]
-/// would compute) and `S0` for the retained pre-edit state.
+/// Call `S(x)` together with the links `(x, _)` the ROW of `x`. Every rule concludes into one row
+/// and has a premise in that same row. Write `K` for the axioms that survive the edit, `L(T)` for
+/// the least fixpoint of the completion rules over `T`, and `S0` for the state left once
+/// [`affected_rows`] are emptied.
 ///
-/// * **`S0` is contained in `L` (nothing retained is wrong).** Every retained membership/link was
-///   derived by these same monotone rules from a SUBSET of `axioms` — monotonicity of the edit is
-///   exactly this premise — so it is derivable from `axioms` too, hence in `L`.
+/// * **`S0` is `L(K)` on the kept rows and empty on the others**, by the argument on
+///   [`affected_rows`]. In particular `S0` is contained in `L(axioms)`, since `K ⊆ axioms` and the
+///   rules are monotone.
 /// * **The resumed run ends closed under every rule.** The drain's invariant is "every membership
-///   whose rules have not yet fired against the CURRENT axiom index is queued". The seeding below
-///   re-establishes it: (a) rows minted by the edit get the full `init` seed; (b) for every axiom
-///   in `added`, every retained membership matching one of its TRIGGER keys is re-queued, so each
-///   new axiom is re-tried against the whole retained state; (c) axioms that are NOT new already
-///   fired against every retained membership before the edit, and fire again for anything
-///   inserted after it. Link-triggered CR4/CR5 (and the `rbox` CR10/CR11 closure) run inside
-///   `add_link` for every link the drain inserts, and no pre-existing link can need a new axiom
-///   without being reached: `ExistsSub(r, c, e)`'s membership-triggered arm is seeded by (b) via
-///   the key `c`, which visits every successor `Y` with `c` in `S(Y)` and from there every
-///   predecessor link already in `r_pred`.
-/// * **Therefore the result is `L`.** It is a fixpoint containing the `init` seeds, so it contains
-///   `L`; and it is built from `S0` (contained in `L`) by sound rule applications over `axioms`,
-///   so it is contained in `L`.
+///   whose rules have not yet fired against the CURRENT axiom index is queued". Take a rule
+///   instance whose premises all hold at the end. If one of them was inserted by the resumed run,
+///   the instance fired then: memberships are queued on insertion, and `add_link` fires the
+///   link-triggered CR4/CR5 (and the `rbox` CR10/CR11 closure) against the live state. Otherwise
+///   all its premises are in `S0`, hence so is its row, and either its axiom is in `K`, so that
+///   row is already closed under it, or the axiom is in `added`, and re-queueing every retained
+///   membership matching one of its TRIGGER keys fires it (`ExistsSub(r, c, e)` through the key
+///   `c`, which visits every successor `Y` with `c` in `S(Y)` and from there every predecessor
+///   link in `r_pred`). The premises of a newly used self-restriction are re-tried likewise.
+///   Rows minted or emptied get the full `init` seed.
+/// * **Therefore the result is `L(axioms)`.** It is a fixpoint containing the `init` seeds, so it
+///   contains `L(axioms)`; and it is built from `S0` by rule applications over `axioms`, so it is
+///   contained in it.
 ///
 /// Cost: one scan of the retained closure to locate the trigger contexts, then rule work only for
-/// the seeded frontier and its cascade — instead of re-firing every rule for every membership as
-/// a full re-saturation does. Internal FRESH normalization names are NOT reused across edits (the
-/// delta mints its own), so the concept index grows with edit history; the NAMED-class projection
-/// is unaffected (a fresh name never carries a dict id), which is why `tests/incremental.rs` can
-/// pin the projected hierarchy equal to a from-scratch run.
+/// the emptied rows, the seeded frontier and their cascade — instead of re-firing every rule for
+/// every membership as a full re-saturation does. Concepts are never dropped from `names`, so the
+/// index only grows with edit history; the NAMED-class projection is unaffected.
 #[cfg(feature = "incremental")]
 pub fn resaturate(
     sat: &mut Saturation,
     axioms: &[Normal],
-    added: &[Normal],
+    delta: &Delta,
     names: &Names,
     #[cfg(feature = "rbox")] role_box: &RoleBox,
-) -> usize {
+) -> Resumed {
     let ix = AxiomIndex::build(axioms);
     let retained_rows = sat.s.len();
     let n = names.concept_count();
     debug_assert!(n >= retained_rows, "the name table only ever grows");
 
-    let mut queue: Vec<(Concept, Concept)> = Vec::new();
-    // (a) rows the edit minted: the ordinary `init` seed, identical to a from-scratch run.
-    sat.s.resize(n, FxHashSet::default());
-    seed_init_rows(sat, retained_rows, n, &mut queue);
-
-    // (b) the delta frontier: every RETAINED membership that is a trigger key of a NEW axiom. A
-    // key that is itself a newly-minted concept needs no seeding — no retained S-set can contain
-    // it, and the membership that puts it there is queued when it is inserted.
-    let mut keys: FxHashSet<Concept> = FxHashSet::default();
-    for &ax in added {
-        match ax {
-            Normal::Sub(c, _) => {
-                keys.insert(c);
-            }
-            Normal::AndSub(c1, c2, _) => {
-                keys.insert(c1);
-                keys.insert(c2);
-            }
-            Normal::SubExists(c, _, _) => {
-                keys.insert(c);
-            }
-            Normal::ExistsSub(_, c, _) => {
-                keys.insert(c);
-            }
-        }
-    }
-    let mut seeded = 0usize;
-    if !keys.is_empty() {
-        for (x, members) in sat.s.iter().enumerate().take(retained_rows) {
-            for &m in members {
-                if keys.contains(&m) {
-                    queue.push((x as Concept, m));
-                    seeded += 1;
+    let reset = affected_rows(sat, delta, names);
+    for &x in &reset {
+        sat.s[x as usize].clear();
+        for (r, by_x) in &mut sat.r_succ {
+            let preds = sat.r_pred.get_mut(r);
+            if let (Some(succ), Some(preds)) = (by_x.remove(&x), preds) {
+                for f in succ {
+                    if let Some(xs) = preds.get_mut(&f) {
+                        xs.remove(&x);
+                    }
                 }
             }
         }
     }
 
+    // The delta frontier: every RETAINED membership that is a trigger key of a NEW axiom. A key
+    // that is itself a newly-minted concept needs no seeding — no retained S-set can contain it,
+    // and the membership that puts it there is queued when it is inserted.
+    let mut keys: FxHashSet<Concept> = FxHashSet::default();
+    for &ax in &delta.added {
+        match ax {
+            Normal::Sub(c, _) | Normal::SubExists(c, _, _) | Normal::ExistsSub(_, c, _) => {
+                keys.insert(c);
+            }
+            Normal::AndSub(c1, c2, _) => keys.extend([c1, c2]),
+        }
+    }
+    sat.s.resize(n, FxHashSet::default());
+    // A new self-restriction: the retained self-links (CRs3) and self-memberships (the CR10 lift)
+    // it is concluded from are tried again.
+    let mut queue: Vec<(Concept, Concept)> = Vec::new();
+    #[cfg(feature = "rbox")]
+    if !delta.added_self.is_empty() {
+        keys.extend((0..n as Concept).filter(|&c| names.self_role(c).is_some()));
+    }
+    for &(self_concept, r) in &delta.added_self {
+        if let Some(succ) = sat.r_succ.get(&r) {
+            for &a in names.nominal_concepts() {
+                if succ.get(&a).is_some_and(|fs| fs.contains(&a)) {
+                    add(&mut sat.s[a as usize], a, self_concept, &mut queue);
+                }
+            }
+        }
+    }
+    let mut reseeded = 0usize;
+    if !keys.is_empty() {
+        for (x, members) in sat.s.iter().enumerate() {
+            for &m in members {
+                if keys.contains(&m) {
+                    queue.push((x as Concept, m));
+                    reseeded += 1;
+                }
+            }
+        }
+    }
+
+    let minted = retained_rows as Concept..n as Concept;
+    seed_init_rows(sat, reset.iter().copied().chain(minted), &mut queue);
+
     #[cfg(feature = "rbox")]
     drain(sat, &ix, names, role_box, &mut queue);
     #[cfg(not(feature = "rbox"))]
     drain(sat, &ix, names, &mut queue);
-    seeded
+    Resumed {
+        reset: reset.len(),
+        reseeded,
+    }
+}
+
+/// The rows of `sat` that what `delta` drops can change, or more: every row OUTSIDE the result
+/// holds exactly what the surviving axioms derive for it. (The affected-context idea of Kazakov &
+/// Klinov, "Incremental Reasoning in OWL EL without Bookkeeping", ISWC 2013.)
+///
+/// `sat` holds every derivable fact, so it shows every rule instance that can occur in ANY
+/// derivation. A row is affected if
+///
+/// 1. a removed axiom has an instance concluding into it, or it holds a removed self-restriction, or
+/// 2. some instance concluding into it has a premise in an affected row. CR1–CR3, CR10 and the
+///    self-restriction rules read their own row only. CR4, CR5 and CR11 also read the row of a
+///    successor, so the affected rows are closed under PREDECESSORS in the link graph. CR6 merges
+///    `S(Y)` into `S(X)` for two members of one nominal's group, reading the rows on a path to `Y`
+///    from `X` or from some nominal. If one of those is affected, then so is the start of the
+///    path: `X` itself, or a nominal. Hence every row CR6 can merge into is affected once a
+///    nominal is.
+///
+/// By induction on a derivation of a fact in an unaffected row, its last step uses a surviving
+/// axiom (1) and premises in unaffected rows (2), so the surviving axioms derive it too.
+#[cfg(feature = "incremental")]
+fn affected_rows(sat: &Saturation, delta: &Delta, names: &Names) -> FxHashSet<Concept> {
+    let mut affected: FxHashSet<Concept> = FxHashSet::default();
+    let mut by_key: FxHashMap<Concept, Vec<Normal>> = FxHashMap::default();
+    // `c ⊑ c` concludes into exactly the rows that hold `c`.
+    by_key.extend(
+        delta
+            .removed_self
+            .iter()
+            .map(|&c| (c, vec![Normal::Sub(c, c)])),
+    );
+    for &ax in &delta.removed {
+        let (Normal::Sub(c, _)
+        | Normal::AndSub(c, _, _)
+        | Normal::SubExists(c, _, _)
+        | Normal::ExistsSub(_, c, _)) = ax;
+        by_key.entry(c).or_default().push(ax);
+    }
+    if by_key.is_empty() {
+        return affected;
+    }
+    let mut stack: Vec<Concept> = Vec::new();
+    for (y, s) in sat.s.iter().enumerate() {
+        let y = y as Concept;
+        for ax in s.iter().filter_map(|c| by_key.get(c)).flatten() {
+            match ax {
+                Normal::Sub(..) | Normal::SubExists(..) => stack.push(y),
+                Normal::AndSub(_, other, _) if s.contains(other) => stack.push(y),
+                Normal::AndSub(..) => {}
+                Normal::ExistsSub(r, _, _) => {
+                    stack.extend(
+                        sat.r_pred
+                            .get(r)
+                            .and_then(|m| m.get(&y))
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut merges_added = false;
+    while let Some(x) = stack.pop() {
+        if !affected.insert(x) {
+            continue;
+        }
+        for preds in sat.r_pred.values() {
+            stack.extend(preds.get(&x).into_iter().flatten());
+        }
+        if names.is_nominal(x) && !merges_added {
+            merges_added = true;
+            let groups = cr6_candidates(sat, names).into_values();
+            stack.extend(groups.filter(|xs| xs.len() > 1).flatten());
+        }
+    }
+    affected
 }
 
 /// sq-pbz04.2.1 — CR6, the safe-nominal completion rule (Baader–Brandt–Lutz,
@@ -477,16 +595,7 @@ fn cr6_pass(sat: &mut Saturation, names: &Names, queue: &mut Vec<(Concept, Conce
     if !names.has_nominals() {
         return false;
     }
-    // Group the concepts whose S-set holds a given nominal: candidates[{a}] = every X with
-    // {a} ∈ S(X). Only these can pair in CR6.
-    let mut candidates: FxHashMap<Concept, Vec<Concept>> = FxHashMap::default();
-    for (x, s) in sat.s.iter().enumerate() {
-        for &m in s {
-            if names.is_nominal(m) {
-                candidates.entry(m).or_default().push(x as Concept);
-            }
-        }
-    }
+    let candidates = cr6_candidates(sat, names);
     // Role-erased successor adjacency of ∪_r R(r), for the ⇝_R reachability side-condition.
     let mut adj: FxHashMap<Concept, FxHashSet<Concept>> = FxHashMap::default();
     for succ_by_x in sat.r_succ.values() {
@@ -544,6 +653,20 @@ fn cr6_pass(sat: &mut Saturation, names: &Names, queue: &mut Vec<(Concept, Conce
         }
     }
     changed
+}
+
+/// Groups the concepts whose S-set holds a given nominal: `[{a}]` = every `X` with `{a} ∈ S(X)`.
+/// Only the members of one group can pair in CR6.
+fn cr6_candidates(sat: &Saturation, names: &Names) -> FxHashMap<Concept, Vec<Concept>> {
+    let mut candidates: FxHashMap<Concept, Vec<Concept>> = FxHashMap::default();
+    for (x, s) in sat.s.iter().enumerate() {
+        for &m in s {
+            if names.is_nominal(m) {
+                candidates.entry(m).or_default().push(x as Concept);
+            }
+        }
+    }
+    candidates
 }
 
 /// Inserts `e` into `S(x)`, queueing `(x, e)` if it is new. The set is borrowed mutably by the
@@ -1089,4 +1212,133 @@ fn derive_chunk(
         }
     }
     out
+}
+
+#[cfg(all(test, feature = "incremental"))]
+mod tests {
+    use super::*;
+    #[cfg(feature = "rbox")]
+    use crate::normal::RoleAxiom;
+
+    /// Every row and link, in a comparable form.
+    type Closure = (
+        Vec<FxHashSet<Concept>>,
+        [FxHashSet<(Role, Concept, Concept)>; 2],
+    );
+
+    fn closure(sat: &Saturation) -> Closure {
+        let flat = |links: &FxHashMap<Role, FxHashMap<Concept, FxHashSet<Concept>>>| {
+            let rows = links
+                .iter()
+                .flat_map(|(&r, m)| m.iter().map(move |(&x, ys)| (r, x, ys)));
+            rows.flat_map(|(r, x, ys)| ys.iter().map(move |&y| (r, x, y)))
+                .collect()
+        };
+        (sat.s.clone(), [flat(&sat.r_succ), flat(&sat.r_pred)])
+    }
+
+    /// `resaturate` against `saturate` on arbitrary normal-form axioms, comparing the whole closure.
+    /// Graphs reach only the axiom shapes the normalizer emits, and show only the named classes.
+    #[test]
+    fn a_repaired_saturation_equals_a_fresh_one_in_every_row_and_link() {
+        for seed in 0..2000u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as usize % n
+            };
+            let mut names = Names::new();
+            let roles = [names.role(100), names.role(101)];
+            let mut concepts = vec![TOP, BOTTOM];
+            concepts.extend((1..7).map(|i| names.class(i)));
+            concepts.extend((10..13).map(|i| names.nominal(i)));
+            concepts.extend(roles.map(|r| names.self_concept(r)));
+            #[cfg(feature = "rbox")]
+            let role_box = RoleBox::build(
+                &[
+                    RoleAxiom::Sub(roles[0], roles[1]),
+                    RoleAxiom::Chain(roles[1], roles[1], roles[1]),
+                ],
+                names.role_count(),
+            );
+
+            let mut axioms: Vec<Normal> = Vec::new();
+            let mut sat: Option<Saturation> = None;
+            for step in 0..8 {
+                let mut delta = Delta::default();
+                let (drops, adds) = match step {
+                    0 => (0, 14),
+                    _ => (below(4).min(axioms.len()), below(3)),
+                };
+                for _ in 0..drops {
+                    delta.removed.push(axioms.swap_remove(below(axioms.len())));
+                }
+                for _ in 0..adds {
+                    let [c, d, e] = [(); 3].map(|()| concepts[below(concepts.len())]);
+                    let r = roles[below(2)];
+                    let ax = match below(4) {
+                        0 => Normal::Sub(c, d),
+                        1 => Normal::AndSub(c, d, e),
+                        2 => Normal::SubExists(c, r, d),
+                        _ => Normal::ExistsSub(r, c, d),
+                    };
+                    if !axioms.contains(&ax) && !delta.removed.contains(&ax) {
+                        axioms.push(ax);
+                        delta.added.push(ax);
+                    }
+                }
+                // What an extraction of `axioms` would leave in use.
+                let before: Vec<_> = names.self_concepts().collect();
+                names.begin_re_extraction();
+                for &ax in &axioms {
+                    let used = match ax {
+                        Normal::Sub(c, d) => [c, d, d],
+                        Normal::AndSub(c, d, e) => [c, d, e],
+                        Normal::SubExists(c, _, d) | Normal::ExistsSub(_, c, d) => [c, d, d],
+                    };
+                    for r in used
+                        .into_iter()
+                        .filter_map(|c| names.self_role(c))
+                        .collect::<Vec<_>>()
+                    {
+                        names.self_concept(r);
+                    }
+                }
+                let after: Vec<_> = names.self_concepts().collect();
+                delta.removed_self = before
+                    .iter()
+                    .filter(|s| !after.contains(s))
+                    .map(|&(c, _)| c)
+                    .collect();
+                delta.added_self = after.into_iter().filter(|s| !before.contains(s)).collect();
+
+                #[cfg(feature = "rbox")]
+                let fresh = || saturate(&axioms, &names, &role_box);
+                #[cfg(not(feature = "rbox"))]
+                let fresh = || saturate(&axioms, &names);
+                let repaired = match sat.take() {
+                    None => fresh(),
+                    Some(mut live) => {
+                        resaturate(
+                            &mut live,
+                            &axioms,
+                            &delta,
+                            &names,
+                            #[cfg(feature = "rbox")]
+                            &role_box,
+                        );
+                        live
+                    }
+                };
+                assert_eq!(
+                    closure(&repaired),
+                    closure(&fresh()),
+                    "seed {seed} step {step}: {axioms:?}"
+                );
+                sat = Some(repaired);
+            }
+        }
+    }
 }
