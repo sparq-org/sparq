@@ -7,9 +7,10 @@ use crate::{
     prove, prove_available_matches, prove_with_separate_masks, verify, Answer, Credential, Error,
     Presentation, QueryRequest, Result, ResultKind,
 };
-use oxrdf::BlankNode;
+use oxrdf::{BlankNode, NamedNode};
 
 const PREFIX: &str = "PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const OLDER: [Profile; 4] = [
     Profile::Ask,
     Profile::AskV3,
@@ -136,6 +137,9 @@ fn expressions_that_no_view_can_justify_are_refused() {
         "STR(xsd:dateTime(?x)) = '2'",
         "sameTerm(?x + 1, 2)",
         "DATATYPE(ABS(?x)) = xsd:integer",
+        "xsd:double(1e0) = ?x",
+        "xsd:double(xsd:double(STR(?x))) = 1",
+        "xsd:float(IF(?x = 1, 1, 1e0 * ?x)) = 1",
         "xsd:decimal(xsd:double(?x)) = 1",
         "LANGMATCHES(?x, 'en')",
         "LANGMATCHES(LANG(?x), '')",
@@ -228,6 +232,11 @@ fn expressions_that_no_view_can_justify_are_refused() {
         ),
         (format!("{having} (?h > 1) (STRLEN(?x) = 1)"), false),
         (
+            "SELECT ?having ?havinx { ?s :p ?having ; :q ?havinx FILTER(?having != ?havinx) }"
+                .into(),
+            true,
+        ),
+        (
             "SELECT ?Having { ?s :having ?Having FILTER(?Having != 'having') } # HAVING (true)"
                 .into(),
             true,
@@ -267,11 +276,98 @@ fn work_on_one_row_is_bounded() {
         admit(Profile::CompactMatches, &chain(24)),
         Err(Error::Capacity)
     );
-    let long = format!(
-        "SELECT ?x {{ ?s :p ?x FILTER(REGEX(CONCAT(?x, ?x, ?x), '{}')) }}",
-        "a".repeat(30_000)
-    );
-    assert_eq!(admit(Profile::CompactMatches, &long), Err(Error::Capacity));
+    let long = "a".repeat(30_000);
+    let grow = format!("REPLACE(REPLACE(?x, 'a', '{0}'), 'a', '{0}')", &long[..64]);
+    for (query, expected) in [
+        // Independent texts add up.
+        (
+            "SELECT * { ?s :p ?a ; :q ?b #BIND(CONCAT(?a, ' ', ?b) AS ?l) }".into(),
+            Ok(()),
+        ),
+        (
+            format!("SELECT ?x {{ ?s :p ?x FILTER(REGEX(CONCAT(?x, ?x, ?x), '{long}')) }}"),
+            Err(Error::Capacity),
+        ),
+        // A long text of the query counts by its length.
+        (
+            format!("SELECT ?x {{ ?s :p ?y VALUES ?x {{ 'a' }} FILTER({grow} != '') }}"),
+            Ok(()),
+        ),
+        (
+            format!("SELECT ?x {{ ?s :p ?y VALUES ?x {{ '{long}' }} FILTER({grow} != '') }}"),
+            Err(Error::Capacity),
+        ),
+        (
+            format!("SELECT ?x {{ ?s :p ?y BIND('{long}' AS ?x) FILTER({grow} != '') }}"),
+            Err(Error::Capacity),
+        ),
+    ] {
+        let binds = |i| format!("BIND(CONCAT(?a, ' ', ?b) AS ?l{i}) ");
+        let query = query.replace(
+            "#BIND(CONCAT(?a, ' ', ?b) AS ?l)",
+            &(0..100).map(binds).collect::<String>(),
+        );
+        let context = &query[..query.len().min(100)];
+        assert_eq!(
+            admit(Profile::CompactMatches, &query),
+            expected,
+            "{context}"
+        );
+    }
+}
+
+#[test]
+fn work_on_the_signed_terms_is_bounded() {
+    // Each step makes the text sixteen times as long.
+    let grow = (0..3).fold("?x".into(), |text: String, _| {
+        format!("REPLACE({text}, 'a', '{}')", "a".repeat(16))
+    });
+    let long = format!("SELECT ?x {{ ?s :p ?x FILTER(STRLEN({grow}) > 1) }}");
+    let pairs = "SELECT ?x ?y { ?s :p ?x OPTIONAL { ?t :q ?y FILTER(?x != ?y) } }";
+    let text = |length| format!(":s :p '{}' .", "a".repeat(length));
+    let texts = |count: usize| {
+        let row = |i| format!(":s{i} :p 'a{i}' ; :q 'b' . ");
+        (0..count).map(row).collect::<String>()
+    };
+    for (query, body, expected) in [
+        (&*long, text(2_000), None),
+        (&*long, text(40_000), Some(Error::Capacity)),
+        // A long text that no expression reads does not count.
+        (
+            &*long,
+            format!("{} :s :q '{}' .", text(10), "a".repeat(40_000)),
+            None,
+        ),
+        // A false condition of an OPTIONAL costs as much as a true one, but
+        // leaves no row that the engine could count.
+        (pairs, texts(20), None),
+        (&pairs.replace("!=", "="), texts(700), Some(Error::Capacity)),
+        (
+            "SELECT ?x ?y { ?s :p ?x ; :q ?y FILTER(?x != ?y) }",
+            texts(700),
+            None,
+        ),
+    ] {
+        let body = format!("{}{body}", PREFIX.replace("PREFIX", "\nPREFIX"));
+        let facts: Vec<crate::Fact> = oxttl::TurtleParser::new()
+            .for_slice(&body)
+            .map(|t| t.map(|t| [t.subject.into(), t.predicate.into(), t.object]))
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let query = format!("{PREFIX}{query}");
+        let plan = crate::query::Plan::parse(&query, Profile::CompactMatches).unwrap();
+        let view = [crate::View {
+            issuer: 0,
+            statements: facts.iter().cloned().map(Some).collect(),
+        }];
+        for found in [
+            plan.wallet_rows(facts.clone(), crate::Selection::Strict),
+            plan.wallet_rows(facts, crate::Selection::Available),
+            plan.signed_rows(&view, &Default::default()),
+        ] {
+            assert_eq!(found.err(), expected, "{query}");
+        }
+    }
 }
 
 const KEYS: [u8; 2] = [1, 2];
@@ -294,11 +390,17 @@ fn setup(query: &str, bodies: &[&str]) -> (QueryRequest, Vec<Credential>) {
 type Prove = fn(&QueryRequest, &[Credential]) -> Result<Presentation>;
 const HOLDERS: [Prove; 3] = [prove, prove_available_matches, prove_with_separate_masks];
 
-// Prove, send and verify. Every row must be a solution over the signed graphs.
-fn exchange(holder: Prove, request: &QueryRequest, wallet: &[Credential]) -> Result<Presentation> {
+// Prove, send and verify.
+fn send(holder: Prove, request: &QueryRequest, wallet: &[Credential]) -> Result<Presentation> {
     let bytes = holder(request, wallet)?.encode().unwrap();
     let p = Presentation::decode(request, &bytes).unwrap();
     assert_eq!(verify(request, &p), Ok(ResultKind::AuthenticatedMatches));
+    Ok(p)
+}
+
+// Every row must also be a solution over the signed graphs.
+fn exchange(holder: Prove, request: &QueryRequest, wallet: &[Credential]) -> Result<Presentation> {
+    let p = send(holder, request, wallet)?;
     assert_solutions(request, wallet, &p.result);
     // Apart from the credential root, a SELECT shows no term that is absent
     // from its answer and from the query.
@@ -472,6 +574,25 @@ fn every_group_of_functions_has_the_value_of_the_specification() {
             "true",
         ),
         ("'7'^^xsd:byte", "1", "ABS(-?x)", "7"),
+        // The engine casts this to a literal that is not valid.
+        (
+            "'INF'^^xsd:double",
+            "1",
+            "isNumeric(xsd:double(?x))",
+            "domain",
+        ),
+        (
+            "'-1e999'^^xsd:double",
+            "1",
+            "!isNumeric(xsd:double(?x))",
+            "domain",
+        ),
+        (
+            "'INF'",
+            "'-INF'^^xsd:double",
+            "xsd:double(?x) = -?y && isNumeric(xsd:float(?x))",
+            "true",
+        ),
         ("1.5", "1", "?x + ?y", "domain"),
         ("1", "'a'", "?x + ?y", "error"),
         ("'12'", "12.5", "xsd:integer(?x) = xsd:integer(?y)", "true"),
@@ -1136,6 +1257,64 @@ fn a_false_condition_or_a_placeholder_cannot_be_claimed() {
         let verdict = claim(&request, &wallet[0], hidden, result);
         assert_eq!(verdict.is_ok(), expected, "{verdict:?} {query}");
         assert_ne!(verdict, Err(Error::InvalidProof), "{query}");
+    }
+}
+
+#[test]
+fn an_infinite_number_has_no_wrong_cast() {
+    // Every other step is genuine, so only the row checks can refuse this.
+    for (value, sign) in [("INF", ""), ("-INF", "-"), ("-1e999", "-"), ("1e400", "")] {
+        for datatype in ["double", "float"] {
+            let term = format!("'{value}'^^xsd:{datatype}");
+            let body = format!(":a :p {term} .");
+            for (cast, shown) in [
+                ("!isNumeric(xsd:double(?x))", false),
+                ("isNumeric(xsd:double(?x))", false),
+                ("isNumeric(xsd:float(?x))", false),
+                ("!(xsd:double(?x) = ?x)", false),
+                ("isNumeric(?x * 1e0)", true),
+                (&*format!("?x = xsd:double('{sign}INF')"), true),
+            ] {
+                let query = format!("SELECT ?x {{ ?s :p ?x FILTER({cast}) }}");
+                let (request, wallet) = setup(&query, &[&body]);
+                for holder in HOLDERS {
+                    assert_eq!(
+                        exchange(holder, &request, &wallet).is_ok(),
+                        shown,
+                        "{term} {cast}"
+                    );
+                }
+                let datatype = NamedNode::new_unchecked(format!("{XSD}{datatype}"));
+                let row = vec![Literal::new_typed_literal(value, datatype).into()];
+                let result = Answer::Select {
+                    variables: vec!["x".into()],
+                    rows: vec![row],
+                };
+                let verdict = claim(&request, &wallet[0], "", result);
+                assert_eq!(verdict.is_ok(), shown, "{term} {cast} {verdict:?}");
+                assert_ne!(verdict, Err(Error::InvalidProof));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_unary_plus_gives_an_integer() {
+    for (x, expression, value) in [
+        ("'7'^^xsd:byte", "+?x", Some("7")),
+        ("'01'^^xsd:integer", "+?x", Some("1")),
+        ("'+1'^^xsd:long", "IF(?x = 1, +(+?x), 0)", Some("1")),
+        ("7.0", "+?x", None),
+        ("'a'", "+?x", None),
+    ] {
+        let query = format!("SELECT ?x ?z {{ ?s :p ?x BIND({expression} AS ?z) }}");
+        let (request, wallet) = setup(&query, &[&format!(":s :p {x} .")]);
+        for holder in HOLDERS {
+            let found = send(holder, &request, &wallet).ok();
+            let found = found.map(|p| cells(&p)[0][1].clone());
+            let expected = value.map(|n| format!("\"{n}\"^^<{XSD}integer>"));
+            assert_eq!(found, expected, "{expression} on {x}");
+        }
     }
 }
 

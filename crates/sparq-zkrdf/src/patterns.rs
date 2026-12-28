@@ -5,13 +5,17 @@ use crate::filters::filters;
 use crate::query::Row;
 use crate::range::Bounds;
 use crate::visible::{
-    is_canonical_integer, meets, Need, Reads, ANSWERED, MAX_WORK, SPELLED, TYPED,
+    is_canonical_integer, meets, size, Need, Reads, ANSWERED, MAX_WORK, SPELLED, TYPED, UNIT,
 };
 use crate::{Error, Profile, Result};
 use oxrdf::{Literal, Term, Variable};
 use spargebra::algebra::{Expression as Expr, Function, GraphPattern as Pattern};
 use spargebra::term::{GroundTerm, TermPattern};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The bytes that the visible expressions may read in one evaluation, for all
+/// rows and counting copies.
+const MAX_READ: usize = 1 << 27;
 
 type Bindings = Vec<(Variable, Term)>;
 
@@ -46,6 +50,10 @@ impl Scope {
     fn active(&self, row: &Row) -> bool {
         self.arm.as_ref().is_none_or(|(v, t)| row.get(v) == Some(t))
     }
+
+    pub fn reads(&self, var: &Variable) -> bool {
+        self.reads.contains_key(var)
+    }
 }
 
 pub(crate) struct Patterns {
@@ -58,9 +66,12 @@ pub(crate) struct Patterns {
     /// Whether the engine evaluates an expression over visible terms.
     pub expressions: bool,
     answer: Vec<Variable>,
-    // Bounds on the evaluated parts and on the growth of a text by BINDs.
+    // Evaluated parts of the visible expressions on one row, and the sizes of
+    // the values that they read from the query.
     work: usize,
-    growth: usize,
+    sizes: BTreeMap<Variable, usize>,
+    // Whether the condition of an OPTIONAL is one, which reads pairs of rows.
+    pairs: bool,
 }
 
 impl Patterns {
@@ -92,10 +103,14 @@ impl Patterns {
             expressions: false,
             answer: answer.to_vec(),
             work: 0,
-            growth: 1,
+            sizes: BTreeMap::new(),
+            pairs: false,
         };
+        if profile.has_visible_expressions() {
+            measure(&pattern, profile, &mut traces.sizes);
+        }
         let inner = traces.lower(pattern, 0)?;
-        if traces.work.saturating_mul(traces.growth) > MAX_WORK {
+        if traces.work > MAX_WORK {
             return Err(Error::Capacity);
         }
         if traces.scopes.iter().all(|s| s.patterns.is_empty()) {
@@ -109,6 +124,15 @@ impl Patterns {
                 variables,
             },
         ))
+    }
+
+    /// How many working rows the engine may have if an expression reads terms
+    /// of this length. The holder and the verifier use the same rule.
+    pub fn max_rows(&self, longest: usize) -> Result<usize> {
+        let row = self.work.saturating_mul(longest.max(UNIT)).max(1);
+        let rows = MAX_READ / row;
+        let rows = if self.pairs { rows.isqrt() } else { rows };
+        (rows > 0).then_some(rows).ok_or(Error::Capacity)
     }
 
     fn fresh(&mut self) -> Variable {
@@ -180,6 +204,7 @@ impl Patterns {
                 // Missing right matches would require absence evidence.
                 // A fresh marker detects even a ground OPTIONAL with no new columns.
                 self.optional = true;
+                let outside = self.work;
                 let expression = expression
                     .map(|expr| {
                         self.filter(scope, expr, &|v, signed| {
@@ -187,6 +212,7 @@ impl Patterns {
                         })
                     })
                     .transpose()?;
+                self.pairs |= self.work > outside;
                 let marker = self.fresh();
                 let value = Literal::from(true);
                 self.scopes[scope]
@@ -224,7 +250,6 @@ impl Patterns {
                     Expr::Literal(l) if self.profile.permits(l) => Term::Literal(l.clone()),
                     _ => {
                         let (read, integer) = read.ok_or(Error::UnsupportedQuery)?;
-                        self.growth = self.growth.saturating_mul(read.size);
                         self.record(scope, read);
                         let marker = self.fresh();
                         self.scopes[scope].computed.push(Computed {
@@ -235,7 +260,11 @@ impl Patterns {
                         inner = Box::new(Pattern::Extend {
                             inner,
                             variable: marker.clone(),
-                            expression,
+                            expression: if integer {
+                                computed(expression)
+                            } else {
+                                expression
+                            },
                         });
                         return Ok(Pattern::Extend {
                             inner,
@@ -308,7 +337,7 @@ impl Patterns {
             // The expression is on the list, but it reads a term that the
             // answer does not show. No FILTER may add this term to the view.
             let bound = |v: &Variable| binds(v, true);
-            let listed = Reads::new(self.profile, &bound).admit(&expr, TYPED);
+            let listed = Reads::new(self.profile, &self.sizes, &bound).admit(&expr, TYPED);
             if self.profile.has_visible_expressions() && listed.is_some() {
                 Error::UnsupportedQuery
             } else {
@@ -350,8 +379,8 @@ impl Patterns {
             return None;
         }
         let readable = |v: &Variable| binds(v, false) || self.answer.contains(v) && binds(v, true);
-        let mut reads = Reads::new(self.profile, &readable);
-        let size = reads.admit(expr, need)?;
+        let mut reads = Reads::new(self.profile, &self.sizes, &readable);
+        reads.admit(expr, need)?;
         for (var, need) in &mut reads.terms {
             if !binds(var, false) {
                 *need |= ANSWERED;
@@ -360,7 +389,6 @@ impl Patterns {
         Some(Read {
             terms: reads.terms,
             work: reads.work,
-            size,
         })
     }
 
@@ -485,7 +513,55 @@ type Binds<'a> = dyn Fn(&Variable, bool) -> bool + 'a;
 struct Read {
     terms: BTreeMap<Variable, Need>,
     work: usize,
-    size: usize,
+}
+
+// Find the sizes of all values from the query, inputs before results. A name
+// can have a value in several arms, and the largest one counts.
+fn measure(pattern: &Pattern, profile: Profile, sizes: &mut BTreeMap<Variable, usize>) {
+    let add = |sizes: &mut BTreeMap<Variable, usize>, v: &Variable, size: usize| {
+        let known = sizes.entry(v.clone()).or_default();
+        *known = size.max(*known);
+    };
+    match pattern {
+        Pattern::Join { left, right }
+        | Pattern::Union { left, right }
+        | Pattern::LeftJoin { left, right, .. } => {
+            measure(left, profile, sizes);
+            measure(right, profile, sizes);
+        }
+        Pattern::Filter { inner, .. } => measure(inner, profile, sizes),
+        Pattern::Extend {
+            inner,
+            variable,
+            expression,
+        } => {
+            measure(inner, profile, sizes);
+            // Lowering refuses any other expression.
+            let size = Reads::new(profile, sizes, &|_| true).admit(expression, 0);
+            add(sizes, variable, size.unwrap_or(1));
+        }
+        Pattern::Values {
+            variables,
+            bindings,
+        } => {
+            for (v, cell) in bindings.iter().flat_map(|row| variables.iter().zip(row)) {
+                add(sizes, v, cell.as_ref().map_or(1, |t| size(&t.to_string())));
+            }
+        }
+        _ => {}
+    }
+}
+
+// The engine returns the operand of a unary plus with its type and spelling.
+// An addition gives the integer that the specification asks for.
+fn computed(expr: Expr) -> Expr {
+    match expr {
+        Expr::UnaryPlus(a) => Expr::Add(a, Box::new(Expr::Literal(0.into()))),
+        Expr::If(condition, a, b) => {
+            Expr::If(condition, Box::new(computed(*a)), Box::new(computed(*b)))
+        }
+        other => other,
+    }
 }
 
 fn binds(p: &Pattern, v: &Variable, signed: bool) -> bool {

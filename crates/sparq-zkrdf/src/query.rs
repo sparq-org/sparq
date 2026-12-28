@@ -104,14 +104,30 @@ fn ask_has_modifier(text: &str) -> bool {
 
 // Whether a valid query uses the keyword HAVING. The algebra shows it as a
 // filter if there is no group. Another spelling renames a variable, an IRI, a
-// text or a comment with this word consistently, but is not a keyword.
+// text or a comment with this word consistently, but is not a keyword. No
+// word of the query may already have the new spelling.
 fn has_having(text: &str) -> bool {
     let mut bytes = text.as_bytes().to_vec();
-    for (start, word) in text.to_ascii_lowercase().match_indices("having") {
-        bytes[start + word.len() - 1] = b'x';
+    let lower = text.to_ascii_lowercase();
+    let is_new = |c: &char| *c != 'g' && !lower.contains(&format!("havin{c}"));
+    let Some(letter) = ('a'..='z').find(is_new) else {
+        return true;
+    };
+    for (start, word) in lower.match_indices("having") {
+        bytes[start + word.len() - 1] = letter as u8;
     }
     let renamed = String::from_utf8(bytes).expect("only ASCII letters change");
     SparqlParser::new().parse_query(&renamed).is_err()
+}
+
+fn can_match(pattern: &[TermPattern; 3], fact: &Fact) -> bool {
+    let mut parts = pattern.iter().zip(fact).enumerate();
+    parts.all(|(i, (part, term))| match (part, term) {
+        (TermPattern::Variable(_), _) => (0..i).all(|j| pattern[j] != *part || fact[j] == *term),
+        (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
+        (TermPattern::Literal(a), Term::Literal(b)) => a == b,
+        _ => false,
+    })
 }
 
 impl Plan {
@@ -123,22 +139,26 @@ impl Plan {
     // positive row. Keep all possible inputs to every arm, including
     // OPTIONAL, without counting unrelated padding as another choice.
     pub fn may_use(&self, fact: &Fact) -> bool {
-        self.patterns.scopes.iter().any(|scope| {
-            scope.patterns.iter().any(|pattern| {
-                pattern
-                    .iter()
-                    .zip(fact)
-                    .enumerate()
-                    .all(|(i, (part, term))| match (part, term) {
-                        (TermPattern::Variable(_), _) => {
-                            (0..i).all(|j| pattern[j] != *part || fact[j] == *term)
-                        }
-                        (TermPattern::NamedNode(a), Term::NamedNode(b)) => a == b,
-                        (TermPattern::Literal(a), Term::Literal(b)) => a == b,
-                        _ => false,
-                    })
-            })
-        })
+        let mut patterns = self.patterns.scopes.iter().flat_map(|s| &s.patterns);
+        patterns.any(|pattern| can_match(pattern, fact))
+    }
+
+    // The length of the longest signed term that an expression can read.
+    fn longest_read(&self, facts: &[Fact]) -> usize {
+        let scopes = &self.patterns.scopes;
+        let is_read = |part: &TermPattern| matches!(part, TermPattern::Variable(v) if scopes.iter().any(|s| s.reads(v)));
+        let mut longest = 0;
+        for pattern in scopes.iter().flat_map(|s| &s.patterns) {
+            if !pattern.iter().any(is_read) {
+                continue;
+            }
+            for fact in facts.iter().filter(|fact| can_match(pattern, fact)) {
+                for (_, term) in pattern.iter().zip(fact).filter(|(part, _)| is_read(part)) {
+                    longest = longest.max(term.to_string().len());
+                }
+            }
+        }
+        longest
     }
 
     pub fn parse(text: &str, profile: Profile) -> Result<Self> {
@@ -376,13 +396,17 @@ impl Plan {
     }
 
     fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
+        let mut max_rows = MAX_ROWS;
+        if self.patterns.expressions {
+            max_rows = max_rows.min(self.patterns.max_rows(self.longest_read(&facts))?);
+        }
         let mut graph = Graph::new();
         graph
             .apply_delta(&facts, &[])
             .map_err(|_| Error::Evaluation)?;
         let signed: HashSet<_> = facts.into_iter().collect();
         let mut budget = QueryBudget {
-            max_rows: Some(MAX_ROWS),
+            max_rows: Some(max_rows),
             ..QueryBudget::unlimited()
         };
         if self.patterns.expressions {

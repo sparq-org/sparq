@@ -31,8 +31,9 @@ pub(crate) const TYPED: Need = COMPARED | 128;
 const COMPARED: Need = 1;
 /// No language tag. The specification does not order tagged strings.
 const UNTAGGED: Need = 2;
-/// Not a float or a double. Its conversion to a decimal is up to the engine,
-/// and the engine converts a double to a float through a rounded text.
+/// Not a float or a double. Its conversion to a decimal is up to the engine.
+/// The engine casts it to a float or a double through a text, which rounds a
+/// second time and has no valid spelling for an infinite value.
 const EXACT: Need = 4;
 /// Only ASCII. The case of other letters depends on the Unicode version.
 const ASCII: Need = 8;
@@ -44,9 +45,16 @@ pub(crate) const SPELLED: Need = 32;
 /// The term must be in the answer. It is neither from the query nor computed.
 pub(crate) const ANSWERED: Need = 64;
 
-/// Evaluated parts of all expressions on one row, times the longest term or
-/// 128 bytes.
+/// The least length in bytes that a part of an expression counts for.
+pub(crate) const UNIT: usize = 128;
+/// Evaluated parts of all expressions on one row. A part counts as often as
+/// the longest term, or [`UNIT`], fits into its value.
 pub(crate) const MAX_WORK: usize = 1 << 16;
+
+/// The size of a term of the query.
+pub(crate) fn size(value: &str) -> usize {
+    1 + value.len() / UNIT
+}
 
 impl Profile {
     pub(crate) fn has_visible_expressions(self) -> bool {
@@ -97,16 +105,23 @@ pub(crate) struct Reads<'a> {
     /// Evaluated parts, counting a text as often as it was copied.
     pub work: usize,
     profile: Profile,
+    /// The sizes of values from the query. A signed term has the size 1.
+    sizes: &'a BTreeMap<Variable, usize>,
     /// Whether a variable is bound here and may be shown.
     readable: &'a dyn Fn(&Variable) -> bool,
 }
 
 impl<'a> Reads<'a> {
-    pub fn new(profile: Profile, readable: &'a dyn Fn(&Variable) -> bool) -> Self {
+    pub fn new(
+        profile: Profile,
+        sizes: &'a BTreeMap<Variable, usize>,
+        readable: &'a dyn Fn(&Variable) -> bool,
+    ) -> Self {
         Self {
             terms: BTreeMap::new(),
             work: 0,
             profile,
+            sizes,
             readable,
         }
     }
@@ -117,11 +132,11 @@ impl<'a> Reads<'a> {
         let size = match expr {
             Expr::Variable(v) => {
                 *self.terms.entry(v.clone()).or_default() |= need;
-                (self.readable)(v).then_some(1)
+                (self.readable)(v).then(|| self.sizes.get(v).copied().unwrap_or(1))
             }
-            Expr::NamedNode(iri) => meets(&iri.clone().into(), need).then_some(1),
+            Expr::NamedNode(iri) => meets(&iri.clone().into(), need).then(|| size(iri.as_str())),
             Expr::Literal(l) => {
-                (self.profile.permits(l) && meets(&l.clone().into(), need)).then_some(1)
+                (self.profile.permits(l) && meets(&l.clone().into(), need)).then(|| size(l.value()))
             }
             Expr::And(a, b) | Expr::Or(a, b) => self.all(&[a, b], TYPED),
             Expr::Not(a) => self.all(&[a], TYPED),
@@ -226,8 +241,9 @@ impl<'a> Reads<'a> {
             (Custom(cast), [a]) => match cast.as_ref() {
                 xsd::BOOLEAN | xsd::INTEGER => self.all(&[a], TYPED),
                 xsd::DECIMAL if need & SPELLED == 0 => self.all(&[a], TYPED | EXACT),
-                xsd::FLOAT if need & (SPELLED | EXACT) == 0 => self.all(&[a], TYPED | EXACT),
-                xsd::DOUBLE if need & (SPELLED | EXACT) == 0 => self.all(&[a], TYPED),
+                xsd::FLOAT | xsd::DOUBLE if need & (SPELLED | EXACT) == 0 => {
+                    self.all(&[a], TYPED | EXACT)
+                }
                 xsd::DATE | xsd::DATE_TIME if need & SPELLED == 0 => self.all(&[a], TYPED),
                 _ => None,
             },
