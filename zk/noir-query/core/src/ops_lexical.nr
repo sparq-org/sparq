@@ -163,7 +163,15 @@ fn length<let N: u32>(value: BoundedVec<u8, N>) -> TermCell {
     integer(false, count)
 }
 
+// Zero has one canonical spelling, so its cell is fixed when the library is
+// compiled. A count that the program fixes to zero then needs no hash at all.
 pub(crate) fn integer(negative: bool, magnitude: Field) -> TermCell {
+    let zero = comptime { computed_integer(false, 0) };
+    let computed = computed_integer(negative, magnitude);
+    if magnitude == 0 { zero } else { computed }
+}
+
+fn computed_integer(negative: bool, magnitude: Field) -> TermCell {
     magnitude.assert_max_bit_size::<128>();
     let value = magnitude as u128;
     let sign = negative & (value != 0);
@@ -222,6 +230,25 @@ pub fn project<let R: u32, let L: u32, let D: u32, let G: u32>(
         }
     }
     result
+}
+
+#[test]
+fn integer_cells_match_their_computed_spelling(magnitude_byte: u8) {
+    // Zero uses a cell fixed at compile time; every value must equal the cell
+    // that its own digits produce.
+    let magnitude = magnitude_byte as Field;
+    for value in [0, magnitude] {
+        assert(crate::table::equal_cell(integer(false, value), computed_integer(false, value)));
+        assert(crate::table::equal_cell(integer(true, value), computed_integer(true, value)));
+        let one_more = computed_integer(false, value + 1);
+        assert(!crate::table::equal_cell(integer(false, value), one_more));
+    }
+    assert(crate::table::equal_cell(integer(true, 0), integer(false, 0)));
+}
+
+#[test(should_fail)]
+fn integer_cells_keep_the_magnitude_range() {
+    let _cell = integer(false, 340282366920938463463374607431768211456);
 }
 
 #[test]

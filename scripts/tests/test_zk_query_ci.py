@@ -67,11 +67,10 @@ class QueryPrivacyDocs(unittest.TestCase):
 
 
 class QueryProfiles(unittest.TestCase):
-    def test_hosted_keeps_agreement_authentication_and_native_verification(self):
+    def test_hosted_keeps_authentication_and_native_verification(self):
         required = {
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
             "tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload",
-            "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
             "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
             "tests/proofs.rs::ecdsa_prepared_shape_and_signed_lexical_forms",
             "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
@@ -84,6 +83,7 @@ class QueryProfiles(unittest.TestCase):
             "tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
         }
         self.assertEqual(set(profile.HOSTED_TESTS), required)
+        self.assertNotIn(profile.AGREEMENT, required)  # Representative and full units run it.
         hosted = profile.steps(ROOT, "hosted")
         selected = [cmd for cmd, _ in hosted if "--exact" in cmd]
         self.assertEqual({cmd[cmd.index("--test") + 2] for cmd in selected},
@@ -193,6 +193,10 @@ class QueryProfiles(unittest.TestCase):
         full = gate.profile_keys(ROOT, sites, "query-full")
         hosted = gate.profile_keys(ROOT, sites, "query-hosted")
         package = gate.profile_keys(ROOT, sites, "query-package")
+        representative = gate.profile_keys(ROOT, sites, "query-representative")
+        self.assertEqual(len(representative), 1)
+        self.assertLess(representative, full)
+        self.assertFalse(representative & hosted)
         self.assertTrue(full and hosted)
         self.assertFalse(estate & full)
         self.assertFalse(package & (estate | full))
@@ -206,7 +210,7 @@ class QueryProfiles(unittest.TestCase):
         import yaml
         document = yaml.safe_load((ROOT / ".github/workflows/zk-toolchain.yml").read_text())
         self.assertFalse(gate.check_query_workflow(ROOT, document))
-        for name in ("query-hosted", "query-shard"):
+        for name in ("query-hosted", "query-shard", "query-agreement-shard"):
             for kind in ("DEV", "TEST"):
                 self.assertEqual(document["jobs"][name]["env"][f"CARGO_PROFILE_{kind}_DEBUG"], "0")
 
@@ -219,7 +223,7 @@ class QueryProfiles(unittest.TestCase):
         def step(job, name):
             return next(s for s in job["steps"] if s.get("name") == name)
 
-        jobs = ("query-hosted", "query-shard", "query-full", "query-partial")
+        jobs = ("query-hosted", "query-shard", "query-full", "query-partial", "query-agreement-shard", "query-agreement")
         for name in jobs:
             mutate("removed", name, lambda jobs, job, name=name: jobs.pop(name))
             mutate("job failure ignored", name, lambda _, job: job.update({"continue-on-error": True}))
@@ -234,24 +238,39 @@ class QueryProfiles(unittest.TestCase):
             mutate("case selection", name, lambda _, job: job["env"].update(SPARQ_QUERY_CASE_PART="1/2"))
         mutate("hosted runs the wrong profile", "query-hosted",
                lambda _, job: step(job, "Run hosted query profile").update(run="python3 scripts/zk_query_ci.py full"))
-        shard = "query-shard"
-        mutate("a missing shard", shard, lambda _, job: job["strategy"]["matrix"]["shard"].pop())
-        mutate("an excluded shard", shard, lambda _, job: job["strategy"]["matrix"].update(exclude=[{"shard": 1}]))
-        mutate("fail fast", shard, lambda _, job: job["strategy"].pop("fail-fast"))
-        mutate("another shard count", shard, lambda _, job: step(job, "Run query shard").update(
-            run=step(job, "Run query shard")["run"].replace("/24", "/25")))
-        mutate("a fixed selection", shard, lambda _, job: job["env"].update(QUERY_ONLY="common"))
-        mutate("records of other runs", shard, lambda _, job: step(
-            job, "Restore the completed units of an earlier attempt")["with"].update({"run-id": "1"}))
-        mutate("unpublished records", shard, lambda _, job: step(job, "Upload query shard evidence").pop("if"))
-        mutate("conditional tools", shard, lambda _, job: next(
-            s for s in job["steps"] if s.get("uses") == "./.github/actions/noir-toolchain").update({"if": "false"}))
-        for name in jobs[2:]:
+        for shard, count in (("query-shard", profile.FULL_SHARDS), ("query-agreement-shard", profile.REPRESENTATIVE_SHARDS)):
+            mutate("a missing shard", shard, lambda _, job: job["strategy"]["matrix"]["shard"].pop())
+            mutate("an excluded shard", shard, lambda _, job: job["strategy"]["matrix"].update(exclude=[{"shard": 1}]))
+            mutate("fail fast", shard, lambda _, job: job["strategy"].pop("fail-fast"))
+            mutate("another shard count", shard, lambda _, job, count=count: step(job, "Run query shard").update(
+                run=step(job, "Run query shard")["run"].replace(f"/{count}", f"/{count + 1}")))
+            mutate("a fixed selection", shard, lambda _, job: job["env"].update(QUERY_ONLY="common"))
+            mutate("records of other runs", shard, lambda _, job: step(
+                job, "Restore the completed units of an earlier attempt")["with"].update({"run-id": "1"}))
+            mutate("unpublished records", shard, lambda _, job: step(job, "Upload query shard evidence").pop("if"))
+            mutate("conditional tools", shard, lambda _, job: next(
+                s for s in job["steps"] if s.get("uses") == "./.github/actions/noir-toolchain").update({"if": "false"}))
+        for name, matrix, prefix in (("query-full", "query-shard", "zk-query-evidence"),
+                                     ("query-partial", "query-shard", "zk-query-evidence"),
+                                     ("query-agreement", "query-agreement-shard", "zk-query-agreement-evidence")):
             mutate("no dependency on the matrix", name, lambda _, job: job.pop("needs"))
-            mutate("ignored matrix result", name, lambda _, job: step(job, "Merge query shard evidence").update(
-                run=step(job, "Merge query shard evidence")["run"].replace("${{ needs.query-shard.result }}", "success")))
-            mutate("one shard's records", name, lambda _, job: step(
-                job, "Download query shard evidence")["with"].update(pattern="zk-query-evidence-1"))
+            mutate("ignored matrix result", name, lambda _, job, matrix=matrix: step(job, "Merge query shard evidence").update(
+                run=step(job, "Merge query shard evidence")["run"].replace("${{ needs." + matrix + ".result }}", "success")))
+            mutate("one shard's records", name, lambda _, job, prefix=prefix: step(
+                job, "Download query shard evidence")["with"].update(pattern=prefix + "-1"))
+        for name in ("query-agreement-shard", "query-agreement"):
+            mutate("a subset that hides it", name, lambda _, job: job.update(name="Noir query compiler agreement"))
+            mutate("the ledger of the sweep", name, lambda _, job: job["env"].update(
+                SPARQ_ZK_LIVE_LEDGER=job["env"]["SPARQ_ZK_LIVE_LEDGER"].replace("representative", "full")))
+        mutate("a subset in place of the sweep", "query-shard", lambda _, job: step(job, "Run query shard").update(
+            run=step(job, "Run query shard")["run"].replace(" full ", " representative ")))
+        mutate("records that reach the sweep", "query-agreement-shard", lambda _, job: step(
+            job, "Upload query shard evidence")["with"].update(name="zk-query-evidence-${{ matrix.shard }}"))
+        for label, crons in (("no weekly sweep", ["23 4 * * *"]), ("no schedule", [])):
+            changed = copy.deepcopy(document)
+            changed.get("on", changed.get(True))["schedule"] = [{"cron": cron} for cron in crons]
+            with self.subTest(label):
+                self.assertTrue(gate.check_query_workflow(ROOT, changed))
         mutate("a selection reported as full", "query-full", lambda jobs, _: jobs.update({"query-full": {
             **jobs["query-partial"], "name": "Noir query full contracts"}}))
         mutate("a partial run that hides it", "query-partial", lambda _, job: job.update(name="Noir query full contracts"))
@@ -507,6 +526,134 @@ class FullEvidence(unittest.TestCase):
             self.assertEqual(verify(ledger, shard)[0], 1)
             ledger.write_text("\n".join(line for line in lines if line != lines[-1]) + "\n")
             self.assertEqual(verify(ledger, shard, "3/24")[0], 1)
+
+
+class RepresentativeEvidence(unittest.TestCase):
+    """The bounded selection is complete in itself and never counts as the sweep."""
+
+    @classmethod
+    def setUpClass(cls):
+        sites, _ = gate.inventory(gate.collect(ROOT))
+        key = next(s.key for s in sites if s.ident == "sparq-zk-query/" + profile.AGREEMENT)
+        passing = sorted(profile.passing_cases(ROOT))
+        scope = [f"{n:064x}={passing[2 * n]},{passing[2 * n + 1]}" for n in range(profile.REPRESENTATIVE_PROGRAMS)]
+        cls.units = profile.representative_units(ROOT)
+        cls.records = {}
+        for index, shard in enumerate(profile.partition(cls.units, profile.REPRESENTATIVE_SHARDS), 1):
+            for unit in shard:
+                first, parts = unit.part
+                cls.records[unit.id] = {
+                    "unit": unit.id, "shard": f"{index}/{profile.REPRESENTATIVE_SHARDS}", "commit": "revision", "status": "passed",
+                    "cases": {"part": f"representative:{first}/{parts}", "scope": scope, "passed": scope[first - 1::parts]},
+                    **({"ledger": [f"enter {key}", f"complete {key}"]} if unit.ident else {})}
+
+    def check(self, records, *arguments):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            for number, record in enumerate(records.values()):
+                (Path(tmp) / f"{number}.json").write_text(json.dumps(record))
+            return profile.check_evidence(ROOT, Path(tmp), "revision", *arguments)[0]
+
+    def test_both_drivers_run_every_part_in_some_shard(self):
+        self.assertEqual({(u.kind, u.ident) for u in self.units}, {("cases", profile.AGREEMENT), ("js", "")})
+        shards = profile.partition(self.units, profile.REPRESENTATIVE_SHARDS)
+        self.assertEqual(Counter(u.id for shard in shards for u in shard), Counter(u.id for u in self.units))
+        weights = [sum(u.weight for u in shard) for shard in shards]
+        self.assertLess(max(weights), 1.3 * min(weights))
+        self.assertFalse({u.id for u in self.units} & {u.id for u in profile.full_units(ROOT)})
+        with self.assertRaises(ValueError):
+            profile.selected_units(ROOT, None, "js", "representative")
+
+    def test_complete_records_are_accepted_only_as_a_subset(self):
+        self.assertEqual(self.check(self.records, None, None, "representative"), [])
+        self.assertTrue(self.check(self.records))
+        # Neither may the label of a bounded part pass for a part of the sweep.
+        unit = next(u for u in profile.full_units(ROOT) if u.kind == "js")
+        scope = [str(n) for n in range(profile.PROGRAMS)]
+        index, parts = unit.part
+        record = {"unit": unit.id, "status": "passed",
+                  "cases": {"part": f"{index}/{parts}", "scope": scope, "passed": scope[index - 1::parts]}}
+        profile.check_record(unit, record)
+        record["cases"]["part"] = f"representative:{index}/{parts}"
+        with self.assertRaises(ValueError):
+            profile.check_record(unit, record)
+
+    def test_every_omission_is_reported(self):
+        native, js = (next(u.id for u in self.units if u.kind == kind) for kind in ("cases", "js"))
+
+        def shrink(kinds):
+            def change(records):
+                for unit in self.units:
+                    if unit.kind in kinds:
+                        cases = records[unit.id]["cases"]
+                        cases["scope"] = cases["scope"][1:]
+                        cases["passed"] = cases["scope"][unit.part[0] - 1::unit.part[1]]
+            return change
+
+        def rename(records):
+            for record in records.values():
+                for name in ("scope", "passed"):
+                    record["cases"][name] = [item + "-unknown" for item in record["cases"][name]]
+
+        changes = {
+            "no record": lambda r: r.pop(js),
+            "failed": lambda r: r[native].update(status="failed"),
+            "another revision": lambda r: r[native].update(commit="other"),
+            "a part of the sweep": lambda r: r[js]["cases"].update(part="1/14"),
+            "an uncompared program": lambda r: r[native]["cases"]["passed"].pop(),
+            "a program in one driver only": shrink({"js"}),
+            "programs of no passing case": rename,
+            "no completion": lambda r: r[native]["ledger"].pop(),
+        }
+        for label, change in changes.items():
+            records = copy.deepcopy(self.records)
+            change(records)
+            with self.subTest(label):
+                self.assertTrue(self.check(records, None, None, "representative"))
+
+    def test_the_aggregate_reports_a_subset(self):
+        def aggregate(directory, *arguments):
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", ["zk_query_ci.py", "aggregate", "--evidence", str(directory), *arguments]), \
+                 mock.patch.object(profile, "revision", return_value="revision"), \
+                 mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                os.environ.pop("SPARQ_ZK_LIVE_LEDGER", None)
+                return profile.main(), output.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for number, record in enumerate(self.records.values()):
+                (Path(tmp) / f"{number}.json").write_text(json.dumps(record))
+            bounded = ("--of", "representative", "--shards", str(profile.REPRESENTATIVE_SHARDS))
+            code, text = aggregate(tmp, *bounded)
+            self.assertEqual(code, 0, text)
+            self.assertIn("SUBSET, not full evidence", text)
+            self.assertNotIn("complete full inventory", text)
+            self.assertEqual(aggregate(tmp, *bounded, "--shard-result", "failure")[0], 1)
+            self.assertEqual(aggregate(tmp)[0], 1)
+
+    @mock.patch.object(gate, "static_findings", static_findings)
+    def test_the_gate_requires_the_records_and_one_completed_entry(self):
+        policy = {**gate.query_policy(ROOT), "revision": lambda _root: "revision"}
+
+        def verify(ledger, selected, *arguments):
+            with mock.patch.object(gate, "query_policy", return_value=policy), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return gate.verify_ledger(ROOT, ledger, selected, *arguments)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            records = Path(tmp) / "records"
+            records.mkdir()
+            for number, record in enumerate(self.records.values()):
+                (records / f"{number}.json").write_text(json.dumps(record))
+            ledger = Path(tmp) / "ledger.txt"
+            lines = next(r["ledger"] for r in self.records.values() if "ledger" in r)
+            ledger.write_text("\n".join(lines) + "\n")
+            self.assertEqual(verify(ledger, "query-representative", records), 0)
+            self.assertEqual(verify(ledger, "query-representative"), 1)
+            self.assertEqual(verify(ledger, "query-full", records), 1)
+            self.assertEqual(verify(ledger, "query-representative", records, "1/3"), 1)
+            ledger.write_text(lines[0] + "\n")
+            self.assertEqual(verify(ledger, "query-representative", records), 1)
 
 
 class ShardExecution(unittest.TestCase):

@@ -8,6 +8,8 @@ mod corpus_sources;
 mod descriptors;
 #[path = "support/fixture.rs"]
 mod fixture_support;
+#[path = "support/representatives.rs"]
+mod representatives;
 #[path = "../../sparq-zk-compose/tests/support/mod.rs"]
 mod support;
 use corpus_sources::{corpus, fragments, merged_manifest, root};
@@ -1584,18 +1586,13 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     part.finish();
 }
 
-#[test]
-#[ignore = "requires the pinned native query toolchain"]
-fn compiler_agreement_for_every_passing_plan() {
-    let Some(gate) = support::gate(
-        "compiler_agreement_for_every_passing_plan",
-        &["nargo", "bb", "node"],
-    ) else {
-        return;
-    };
+/// Every passing plan by hash, with its mode and the cases that share it.
+type PassingPrograms = std::collections::BTreeMap<[u8; 32], (Plan, GenerationMode, Vec<String>)>;
+
+fn passing_programs() -> PassingPrograms {
     let corpus = corpus();
     let manifest = merged_manifest();
-    let mut programs = std::collections::BTreeMap::new();
+    let mut programs = PassingPrograms::new();
     for entry in manifest["cases"]
         .as_array()
         .unwrap()
@@ -1614,6 +1611,52 @@ fn compiler_agreement_for_every_passing_plan() {
             .or_insert((plan, mode, vec![]));
         program.2.push(entry["id"].as_str().unwrap().to_owned());
     }
+    programs
+}
+
+fn representative_programs(programs: &PassingPrograms) -> std::collections::BTreeSet<String> {
+    let sources = programs.values().map(|(plan, mode, cases)| {
+        let source = representatives::main_source(&corpus_package(plan, *mode));
+        (descriptors::plan_hash(plan, *mode), (cases.clone(), source))
+    });
+    representatives::representatives(&sources.collect())
+}
+
+#[test]
+fn the_representative_programs_are_few_and_call_every_operator_family() {
+    let programs = passing_programs();
+    let chosen = representative_programs(&programs);
+    let mut families = [std::collections::BTreeSet::new(), Default::default()];
+    let mut cases = vec![];
+    for (plan, mode, ids) in programs.values() {
+        let source = representatives::main_source(&corpus_package(plan, *mode));
+        let called = representatives::families(&source).into_iter();
+        let called: Vec<_> = called.map(str::to_owned).collect();
+        if chosen.contains(&descriptors::plan_hash(plan, *mode)) {
+            families[1].extend(called.clone());
+            cases.extend(ids.clone());
+        }
+        families[0].extend(called);
+    }
+    assert!(families[0].len() > 50, "{:?}", families[0]);
+    assert_eq!(families[0], families[1]);
+    for id in representatives::PINNED_CASES {
+        assert!(cases.iter().any(|case| case == id), "{id} is not passing");
+    }
+    // A pull request compiles each of them twice with both compilers.
+    assert!(chosen.len() <= 60, "{} programs", chosen.len());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn compiler_agreement_for_every_passing_plan() {
+    let Some(gate) = support::gate(
+        "compiler_agreement_for_every_passing_plan",
+        &["nargo", "bb", "node"],
+    ) else {
+        return;
+    };
+    let mut programs = passing_programs();
     assert!(
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
@@ -1626,7 +1669,13 @@ fn compiler_agreement_for_every_passing_plan() {
         format!("{program}={}", cases.join(","))
     };
     let scope: Vec<_> = programs.values().map(item).collect();
-    let mut part = case_part::CasePart::from_env(&scope);
+    let bounded = representative_programs(&programs);
+    let bounded: Vec<_> = programs
+        .values()
+        .filter(|program| bounded.contains(&descriptors::plan_hash(&program.0, program.1)))
+        .map(item)
+        .collect();
+    let mut part = case_part::CasePart::from_env_or_representative(&scope, &bounded);
     programs.retain(|_, program| part.selects(&item(program)));
     let mut compared = std::collections::BTreeMap::new();
     for (hash, program) in &programs {
