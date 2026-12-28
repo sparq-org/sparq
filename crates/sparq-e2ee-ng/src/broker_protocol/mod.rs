@@ -48,7 +48,7 @@ mod wire;
 pub use auth::{AdmissionGrant, EpochAdvance, OpenAuth, PublishEvent};
 pub use client::{BrokerClient, Incoming};
 pub use message::{
-    peek_request_id, Cursor, ErrorCode, HelloAck, OpaqueBlock, Request, Response, WireLimits,
-    HEADER_MODE_OPAQUE, MAX_HANDSHAKE_BYTES, PROTOCOL_V0,
+    peek_asks_for_blocks, peek_request_id, Cursor, ErrorCode, HelloAck, OpaqueBlock, Request,
+    Response, WireLimits, HEADER_MODE_OPAQUE, MAX_HANDSHAKE_BYTES, PROTOCOL_V0,
 };
 pub use transport::{BrokerTransport, FrameBuffer, StreamTransport};
