@@ -25,9 +25,8 @@
 //!    `rdf:` / `rdfs:` / `xsd:` / `owl:` namespaces (owlrl's built-in datatype and
 //!    annotation-property typings plus the `owl:Thing`/`owl:Nothing` scaffolding,
 //!    ~100 triples emitted even for an empty input under
-//!    `axiomatic_triples=False`). Dropped from both sides. COROLLARY: the corpus
-//!    must not place user data at W3C-vocabulary subjects — a real divergence
-//!    there would be masked (see `bench/reason-diff/rl/capture.py`).
+//!    `axiomatic_triples=False`). Dropped from both sides, so a divergence there
+//!    is invisible; hence the corpus constraint below.
 //!
 //! Everything else — including entailments ABOUT user terms via W3C-vocabulary
 //! predicates/objects (e.g. `ex:C rdfs:subClassOf ex:D`) — is compared verbatim.
@@ -37,6 +36,9 @@
 //! * **No blank nodes.** Canonical multiset comparison across two tool stacks has
 //!   no stable bnode labels; [`canonical_lines`] errors on any bnode rather than
 //!   guessing an alignment. RDF lists / restrictions in the corpus use NAMED nodes.
+//! * **No W3C-vocabulary subjects.** Rule 2 above would mask any divergence about
+//!   them, so [`sparq_rl_closure_lines`] errors on a corpus triple whose subject is
+//!   in one of [`W3C_VOCAB_PREFIXES`].
 //! * Literals stay in canonical lexical form (sparq's dictionary inlines small
 //!   integers and re-renders them canonically, so `"01"^^xsd:integer` would
 //!   round-trip as `"1"^^xsd:integer` and produce a spurious diff).
@@ -249,9 +251,18 @@ pub fn diff_multisets(golden: &[String], ours: &[String]) -> (Vec<String>, Vec<S
 
 /// Parses one corpus `.nt` document, materializes sparq-reason's OWL 2 RL closure
 /// via the PUBLIC `materialize` entry point, and returns the normalized canonical
-/// line multiset.
+/// line multiset. Errors if the document breaks a corpus constraint (module docs).
 pub fn sparq_rl_closure_lines(nt_text: &str) -> Result<Vec<String>, String> {
     let (mut dict, mut triples) = Graph::parse_to_triples(nt_text, "ntriples")?;
+    if let Some(line) = canonical_lines(&dict, &triples)?
+        .iter()
+        .find(|l| is_w3c_vocab_subject(l))
+    {
+        return Err(format!(
+            "corpus triple `{line}` has a W3C-vocabulary subject — normalization drops \
+             such triples from both sides, so a divergence there would be masked"
+        ));
+    }
     sparq_reason::materialize(sparq_reason::Profile::OwlRl, &mut dict, &mut triples);
     Ok(normalize(&canonical_lines(&dict, &triples)?))
 }
@@ -374,6 +385,17 @@ mod tests {
             "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .",
         ]);
         assert_eq!(normalize(&input), v(&[&input[0], &input[1]]));
+    }
+
+    #[test]
+    fn corpus_with_a_w3c_vocab_subject_is_rejected() {
+        let ok = "<http://ex.org/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Thing> .\n";
+        assert!(sparq_rl_closure_lines(ok).is_ok());
+        for prefix in W3C_VOCAB_PREFIXES {
+            let bad = format!("{ok}{prefix}x> <http://ex.org/p> <http://ex.org/o> .\n");
+            let err = sparq_rl_closure_lines(&bad).unwrap_err();
+            assert!(err.contains("W3C-vocabulary subject"), "got: {err}");
+        }
     }
 
     #[test]
