@@ -23,6 +23,9 @@
 #   • open_validated_v2_tail_never_panics: same, with the magic + version-2 tag fixed so the
 #                                          budget targets the checked size-arithmetic and the
 #                                          index-validation loop.
+#   • provenance_from_bytes_never_panics (src/spqv_provenance.rs) and
+#     fingerprint_from_bytes_opt_never_panics (src/fingerprint.rs): the two header-block parsers
+#                                          that the proofs above replace with an arbitrary verdict.
 # `open_from_bytes` is the in-memory twin of the mmap'd `open`; both call the private
 # `open_validated`, so proving the in-memory path proves the B5 validator without Kani having
 # to model `mmap` / file I/O / FFI (which it cannot).
@@ -56,8 +59,7 @@
 # The single-job form of this lane FAILED every scheduled run from 2026-06-22 onward with
 # "runner lost communication" — CBMC is memory-hungry, a standard GitHub runner has ~7 GB RAM,
 # and the two slow validator harnesses exhausted it mid-solve, killing the whole runner AND its
-# check-run silently (the lane is informational, so nobody noticed for ~12 days). The fix is
-# entirely CI-side (no harness-source change — those are owned this tick by bead sq-og8u8):
+# check-run silently (the lane is informational, so nobody noticed for ~12 days). The fix:
 #   1. SPLIT per crate into a matrix, `fail-fast: false`. Each crate proof set runs on its OWN
 #      fresh ~7 GB runner in parallel, so one crate's memory pressure cannot starve the other,
 #      and one crate's death cannot hide the other's results.
@@ -69,14 +71,16 @@
 #   3. Every harness's PASS / FAIL / TIMEOUT (+ wall time, + a log tail on non-pass) is written
 #      to `$GITHUB_STEP_SUMMARY` and mirrored as `::warning::` / `::error::` annotations, so a
 #      failure is VISIBLE on the run page and silent-death cannot recur.
+#   4. The `.spqv` harnesses stub the callees outside their claim (`-Z stubbing`; the reasons are
+#      beside the stubs). Unrolling the real error formatting exhausted the runner's memory
+#      before the validator was reached.
 # A genuine counterexample (reachable panic/OOB/UB) ALWAYS ends the job red (honest). A TIMEOUT
-# reds the job too, EXCEPT for a suite marked `debt: true` (the two mmap-validator totality suites
-# whose bounding is tracked by sq-j3u6o): those exceed the 20m per-harness CBMC budget EVERY night,
+# reds the job too, EXCEPT for a suite marked `debt: true` (the dict mmap-validator totality suite,
+# whose bounding is tracked by sq-j3u6o): its harnesses exceed the 20m per-harness CBMC budget EVERY night,
 # so a pure timeout there is recorded LOUDLY (step summary + `::warning::`) but is NON-FATAL —
 # otherwise the whole `kani` workflow can never conclude `success` and stays red forever on
 # pre-existing, already-tracked solver-budget debt while
-# the 3 HEALTHY suites (25 substrate order-law proofs + 5 dict id-partition proofs + 6 engine
-# reducer proofs) DO verify green. Flip `debt` off the instant sq-j3u6o bounds those harnesses so
+# the HEALTHY suites DO verify green. Flip `debt` off the instant sq-j3u6o bounds those harnesses so
 # they gate normally again. No larger GitHub-hosted runner class or self-hosted runner is available
 # to this repo (`gh api /repos/sparq-org/sparq/actions/runners` == 0; every other workflow uses
 # `ubuntu-latest`), so option "beefier runner" is not currently reachable — recorded in the PR.
@@ -103,7 +107,7 @@
 # `kani` cfg is registered in sparq-vectors/Cargo.toml AND sparq-core/Cargo.toml [lints.rust]
 # so `-D warnings` is happy).
 #
-# UNTESTED-HERE (proof soundness): the harness BODIES were written against Kani's documented API
+# UNTESTED-HERE (proof soundness): the dict totality harness BODIES were written against Kani's documented API
 # and are validated on the first CI run — if a run surfaces an unwind-bound or API mismatch, fix
 # it in the harness source (sq-og8u8); the proof OBLIGATION is correct regardless. The workflow
 # MECHANICS (per-harness `--harness` selection, timeout classification, summary) were reproduced
@@ -191,23 +195,16 @@ jobs:
       max-parallel: 2
       matrix:
         # ADD A SUITE = ONE ENTRY (see header). harnesses = space-separated `#[kani::proof]`
-        # fn names in that crate; features = extra cargo features the harnesses need.
+        # fn names in that crate; features = extra cargo-kani arguments the harnesses need.
         suite:
           - name: "sparq-vectors (.spqv validator)"
             crate: sparq-vectors
-            features: ""
-            # KNOWN-TIMEOUT DEBT (bounding tracked by sq-j3u6o): both totality
-            # harnesses exceed the 20m per-harness CBMC budget on this ~7 GB runner and TIMEOUT
-            # every night. `debt: true` makes a pure TIMEOUT NON-FATAL for this suite (recorded
-            # LOUDLY in the step summary + a ::warning:: annotation, so the debt stays visible
-            # and under standing pressure) so a healthy night is not dragged red forever — while
-            # a REAL counterexample / build error (a Kani FAIL, exit ∉ {124,137}) STILL reds the
-            # job, so the no-verdict alarm still fires on a genuine proof regression. See the
-            # DEBT-TIER rationale block in the proof step below.
-            debt: true
+            features: "-Z stubbing"
             harnesses: >-
               open_from_bytes_never_panics
               open_validated_v2_tail_never_panics
+              provenance_from_bytes_never_panics
+              fingerprint_from_bytes_opt_never_panics
           # sq-63ups: the former single sparq-core entry is SPLIT so the five
           # fast id-partition/domain harnesses (all pass in seconds) report an honest
           # GREEN job instead of being dragged red every night by the two mmap-validator
@@ -228,10 +225,14 @@ jobs:
           - name: "sparq-core (dict mmap validator totality)"
             crate: sparq-core
             features: "--features mmap"
-            # KNOWN-TIMEOUT DEBT (bounding tracked by sq-j3u6o) — same class as the
-            # .spqv validator suite above: both harnesses exceed the 20m per-harness CBMC budget
-            # and TIMEOUT every night. `debt: true` => a pure TIMEOUT is non-fatal (loud warning
-            # only); a real Kani FAIL still reds the job so a genuine proof regression is caught.
+            # KNOWN-TIMEOUT DEBT (bounding tracked by sq-j3u6o): both totality
+            # harnesses exceed the 20m per-harness CBMC budget on this ~7 GB runner and TIMEOUT
+            # every night. `debt: true` makes a pure TIMEOUT NON-FATAL for this suite (recorded
+            # LOUDLY in the step summary + a ::warning:: annotation, so the debt stays visible
+            # and under standing pressure) so a healthy night is not dragged red forever — while
+            # a REAL counterexample / build error (a Kani FAIL, exit ∉ {124,137}) STILL reds the
+            # job, so the no-verdict alarm still fires on a genuine proof regression. See the
+            # DEBT-TIER rationale block in the proof step below.
             debt: true
             harnesses: >-
               validate_dict_bytes_never_panics
@@ -341,7 +342,7 @@ jobs:
           SUITE_CRATE: ${{ matrix.suite.crate }}
           SUITE_FEATURES: ${{ matrix.suite.features }}
           SUITE_HARNESSES: ${{ matrix.suite.harnesses }}
-          # "true" for a KNOWN-TIMEOUT-DEBT suite (the two mmap-validator totality suites whose
+          # "true" for a KNOWN-TIMEOUT-DEBT suite (the dict mmap-validator totality suite, whose
           # bounding is tracked by sq-j3u6o): a pure TIMEOUT is recorded LOUDLY but is NON-FATAL
           # for the job. A real Kani FAIL (counterexample/build error) stays fatal regardless.
           SUITE_DEBT: ${{ matrix.suite.debt && 'true' || 'false' }}
@@ -475,7 +476,7 @@ jobs:
           # genuine proof regression the no-verdict alarm must catch. A TIMEOUT reds the job too
           # (honest) UNLESS this is the KNOWN-TIMEOUT-DEBT suite (SUITE_DEBT=true, sq-j3u6o): for
           # those, a pure timeout is recorded LOUDLY above (warning annotation + step summary) but
-          # is NON-FATAL, so a normal night — healthy suites green, debt suites timing out as
+          # is NON-FATAL, so a normal night — healthy suites green, the debt suite timing out as
           # expected — lets the WORKFLOW conclude `success` and produce a real verdict for the
           # nightly formal-lane alarm, instead of being dragged red forever on pre-existing,
           # already-tracked solver-budget debt. Every result is recorded before this exits.
@@ -484,8 +485,8 @@ jobs:
           fi
           # A missing verdict is NEVER excused by the debt tier. `debt: true` tolerates a proof
           # that is KNOWN to need more than ${tmo} (recorded, bead-tracked); it does not tolerate
-          # a proof nobody has an answer for. In practice the two debt suites carry two harnesses
-          # each (2 × 20m, far inside the budget), so this can only fire on a suite that has
+          # a proof nobody has an answer for. In practice the debt suite carries two harnesses
+          # (2 × 20m, far inside the budget), so this can only fire on a suite that has
           # genuinely outgrown the runner — which must be loud, not absorbed.
           if [ "$had_unrun" -eq 1 ]; then
             exit 1
