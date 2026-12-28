@@ -18,8 +18,8 @@
 # NAME also carries the whole-word `advisory` token and is DECLARED in
 # .github/advisory-registry.json.
 #
-# FAILURE REPORTING. A failing category shows as a red job in the nightly run (and its artifacts);
-# nothing files issues automatically — read the nightly runs.
+# FAILURE REPORTING. A failing category shows as a red job in the nightly run (and its artifacts),
+# and nightly-alerts.yml keeps the lane's open issue current.
 #
 # HONEST COVERAGE NOTES (validate/extend on first CI runs; tracked as follow-ups, not silently):
 #   • The full-inventory AXE scan (sq-izpab) is now implemented in e2e/nightly/ and activated by
