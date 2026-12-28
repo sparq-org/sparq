@@ -29,7 +29,16 @@ fn words(section: &str, name: &str) -> Vec<u64> {
 
 #[test]
 fn engine_store_vector() {
-    let mut sections = VECTOR.trim().split("\n\n");
+    let (small, large) = VECTOR.split_once("\n# A second plan.").unwrap();
+    check_store_example(small);
+    // Its windows start at different words, and one key is in its second bucket.
+    check_store_example(large);
+    assert!(field(large, "M ").parse::<u32>().unwrap() > 2);
+    assert!(large.contains("\nchosen 1 bucket "));
+}
+
+fn check_store_example(example: &str) {
+    let mut sections = example.trim().split("\n\n").peekable();
     let plan = sections.next().unwrap();
     let run = bytes(field(plan, "run "));
     let digest = bytes(field(plan, "digest "));
@@ -70,7 +79,7 @@ fn engine_store_vector() {
         (key, rows)
     };
     let mut equations = vec![];
-    for section in sections.by_ref().take(max_rows as usize) {
+    while let Some(section) = sections.next_if(|s| s.starts_with("register amount ")) {
         let amount: u64 = field(section, "register amount ").parse().unwrap();
         let (_, rows) = key_and_rows(section);
         equations.extend(rows.map(|(u, row)| (u, row, amount)));
@@ -83,6 +92,7 @@ fn engine_store_vector() {
         pack(&t, bits).collect::<Vec<_>>(),
         words(sections.next().unwrap(), "T_packed")
     );
+    let digits = bits.div_ceil(4);
     let dot = |store: &[u64], u: usize, row: u128| {
         let start = 4 * (u * step as usize / 64);
         (0..128)
@@ -111,7 +121,7 @@ fn engine_store_vector() {
         let weight = matched * amount;
         assert_eq!(
             field(section, "dot_S "),
-            format!("{test:016x} dot_T {amount:02x} match {matched} weight {weight}")
+            format!("{test:016x} dot_T {amount:0digits$x} match {matched} weight {weight}")
         );
     }
 }
