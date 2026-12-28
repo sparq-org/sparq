@@ -70,6 +70,17 @@ fn licence_has_a_fixed_layout_and_one_extra_claim_in_the_flag_variant() {
     ]));
 }
 
+/// The rows as a bag. The native zkRDF verifier orders rows by N-Triples text,
+/// full disclosure by the canonical row order.
+fn unordered(outcome: Result<Answer, Rejection>) -> Result<Answer, Rejection> {
+    outcome.map(|mut answer| {
+        if let Answer::Select { rows, .. } = &mut answer {
+            rows.sort();
+        }
+        answer
+    })
+}
+
 #[test]
 fn selective_asks_and_authenticated_projections() {
     let authority = Authority::generate();
@@ -81,8 +92,8 @@ fn selective_asks_and_authenticated_projections() {
         if m == Method::ZkRdf {
             for id in ["export-select", "name"] {
                 assert_eq!(
-                    outcome_with(&authority, m, &ZkRdfMatches, id),
-                    outcome(&authority, Method::Full, id),
+                    unordered(outcome_with(&authority, m, &ZkRdfMatches, id)),
+                    unordered(outcome(&authority, Method::Full, id)),
                     "{id}"
                 );
             }

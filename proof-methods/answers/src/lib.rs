@@ -36,7 +36,6 @@ pub use vm::ZkVm;
 pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches, ZkRdfTypedMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sparq_zk_query::credential::Credential;
 use std::collections::BTreeMap;
@@ -106,7 +105,7 @@ pub enum QueryProfile {
     PositiveDisclosed,
 }
 
-/// Verifier-owned method configuration. Each (IRI, suite) pair occurs once in a request.
+/// Verifier-owned method configuration. Each method IRI occurs once in a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
     pub iri: &'static str,
@@ -314,11 +313,10 @@ pub fn prove(
         return Err(Rejection::Mode);
     }
     query::check(request, &declaration, None)?;
-    let salt = options.salt.unwrap_or_else(|| {
-        let mut salt = [0; 32];
-        OsRng.fill_bytes(&mut salt);
-        salt
-    });
+    let salt = match options.salt {
+        Some(agreed) => agreed,
+        None => sparq_vcq_tee::protocol::draw_salt().map_err(|_| Rejection::BackendUnavailable)?,
+    };
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
     let answer = envelope(request, digest, &declaration, evidence);
     // The original ASK adapter exposes its precise local errors.

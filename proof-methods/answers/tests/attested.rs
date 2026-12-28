@@ -102,7 +102,7 @@ fn envelope_binds(method: &dyn ProofMethod) -> (Request, AnswerPresentation, Wal
         verify(method, &req, &bytes, &elsewhere),
         Err(Rejection::Audience)
     );
-    let late = || req.valid_until;
+    let late = || req.valid_until + 1;
     let early = || req.valid_from - 1;
     for clock in [&late as &dyn Fn() -> u64, &early] {
         let outside = Verifier {

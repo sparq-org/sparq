@@ -9,6 +9,7 @@ use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS, credential_g
 
 const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
+const SUBJECT: &str = "https://www.w3.org/2018/credentials#credentialSubject";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
     oxttl::NTriplesParser::new()
@@ -296,7 +297,9 @@ fn evaluate(
                 .into_iter()
                 .map(|quads| {
                     let doc: Vec<_> = quads.into_iter().map(Triple::from).collect();
-                    view(&doc, |_| Ok(None))
+                    // An ECDSA SD proof authenticates a view. Every other
+                    // suite covers the whole credential.
+                    view(&doc, suite != VmSuite::EcdsaSd2023, |_| Ok(None))
                 })
                 .collect::<Outcome<_>>()?;
             (entries, Some(commitment))
@@ -321,17 +324,27 @@ fn selective_view(
     suite: SdCryptosuite,
 ) -> Outcome<VerifiedView> {
     let doc = parse(&credential.document)?;
-    view(&doc, |issuer| {
+    view(&doc, false, |issuer| {
         verify_sd(req, credential, &doc, issuer, suite, digest)
     })
 }
 
+// A `whole` credential states at least one subject on its root. A view can
+// leave it out.
 fn view(
     doc: &[Triple],
+    whole: bool,
     verify: impl FnOnce(&NamedNode) -> Outcome<Option<Vec<u8>>>,
 ) -> Outcome<VerifiedView> {
     let canonical = sd::canonical(doc)?;
-    let (_, issuer) = credential_root(doc)?;
+    let (root, issuer) = credential_root(doc)?;
+    if whole
+        && !doc
+            .iter()
+            .any(|t| t.subject == root && t.predicate.as_str() == SUBJECT)
+    {
+        return Err(Rejection::Credential);
+    }
     let scoped_key = verify(&issuer)?;
     Ok(VerifiedView {
         hash: Sha256::digest(&canonical).into(),
@@ -404,22 +417,43 @@ fn answer(
     } else {
         let result =
             sparq_engine::query(&dataset, &req.query).map_err(|_| Rejection::UnsupportedQuery)?;
-        let mut rows: Vec<_> = result
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|t| t.as_ref().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        rows.sort();
+        let mut rows = result.rows;
+        rows.sort_by_cached_key(|row| row_key(row));
         Answer::Select {
             variables: result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
-            rows,
+            rows: rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().map(ToString::to_string))
+                        .collect()
+                })
+                .collect(),
         }
     };
     Ok((answer, commitment))
+}
+
+/// The canonical row order: cells in projection order, unbound first, then
+/// blank nodes, IRIs, literals and triple terms, each kind by its N-Triples
+/// text. Blank nodes compare equal until the whole row ties, and then by label.
+fn row_key(row: &[Option<Term>]) -> (Vec<(u8, String)>, Vec<Option<String>>) {
+    let label = |cell: &Option<Term>| match cell {
+        Some(Term::BlankNode(node)) => Some(node.as_str().to_owned()),
+        _ => None,
+    };
+    let term = |cell: &Option<Term>| match cell {
+        None => (0, String::new()),
+        Some(Term::BlankNode(_)) => (1, String::new()),
+        Some(iri @ Term::NamedNode(_)) => (2, iri.to_string()),
+        Some(literal @ Term::Literal(_)) => (3, literal.to_string()),
+        // Admitted credentials hold no triple terms, so no row does either.
+        Some(triple @ Term::Triple(_)) => (4, triple.to_string()),
+    };
+    (
+        row.iter().map(term).collect(),
+        row.iter().map(label).collect(),
+    )
 }
 
 type Derived = (SignedCredential, VerifiedView);
@@ -654,6 +688,36 @@ mod tests {
         assert_eq!(selection_count([8, 9]), over);
         assert_eq!(selection_count([limit + 1]), over);
         assert_eq!(selection_count([usize::MAX, 2]), over);
+    }
+
+    #[test]
+    fn row_order_ranks_kinds_and_reads_blank_labels_last() {
+        let blank = |label: &str| Some(Term::from(BlankNode::new(label).unwrap()));
+        let iri = |iri: &str| Some(Term::from(named(iri).unwrap()));
+        let text = |text: &str| Some(Term::from(oxrdf::Literal::new_simple_literal(text)));
+        // The first column decides before the second. Blank nodes tie there,
+        // so the second cell decides before any label does.
+        let ordered = [
+            [None, text("z")],
+            [blank("c0_b"), None],
+            [blank("c0_b"), blank("c0_a")],
+            [blank("c1_a"), blank("c0_a")],
+            [blank("c0_a"), iri("urn:a")],
+            [iri("urn:a1"), None],
+            // `>` closes the shorter IRI and sorts after `1`.
+            [iri("urn:a"), None],
+            [text("a"), None],
+            [text("b"), None],
+        ];
+        for i in 0..ordered.len() {
+            for j in 0..ordered.len() {
+                assert_eq!(
+                    row_key(&ordered[i]).cmp(&row_key(&ordered[j])),
+                    i.cmp(&j),
+                    "{i} {j}"
+                );
+            }
+        }
     }
 
     #[test]

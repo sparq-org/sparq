@@ -28,7 +28,8 @@ The bank asserts completeness separately. The numeric ASK yields true and SELECT
 The zkRDF row refuses Q1 with `ZkRdf(ResultNotProvable)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
-Each query has one request. The matrix crosses every method IRI with every
+Each query has one request per issuance suite, since a request lists a method
+IRI once. The matrix crosses every method IRI with every
 issuance suite. A missing pairing prints `UnsupportedCryptosuite`. A supported
 pair can still refuse the query or require a configured proof backend.
 The decision column shows the verified result kind on acceptance. Each row
@@ -102,9 +103,10 @@ ECDSA SD and BBS base proofs require exactly `mandatoryPointers == ["/issuer"]`
 for private evaluation and holder derivation. Public verification checks
 the signed mandatory statements by index and can accept other mandatory sets.
 
-Each declaration pins one suite. The verifier can offer the same IRI for
-several suites. The local JSON presentation identifies the selected pair with
-`method` and `suite`. The request digest binds the suite to each issuer key and
+Each declaration pins one suite. A request offers each method IRI once and
+`digest` refuses a repeated one with `Rejection::InvalidRequest`, whatever the
+suites. Send one request per suite to accept several under one IRI.
+The local JSON presentation names the offer with `method` and `suite`. The request digest binds the suite to each issuer key and
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
@@ -135,11 +137,13 @@ Use [the Rust guide](../../skills/zk-answers/SKILL.md) and the
 [shared fixture](examples/answers/scenario.rs) to construct a wallet and request.
 Call `prove` and `verify` with a trusted local `ProofMethod`. The latter checks the
 encoded size before parsing, the SHA-256 digest of RDFC-1.0 request RDF, validity
-window, challenge, audience, method, key and parameters, optional commitment,
+window (both ends included), challenge, audience, method, key and parameters, optional commitment,
 mode, result form and row bound. It checks the evidence and time before consuming
 the challenge. The circuit checks revealed signatures through its native verifier.
 The outer digest serves as the circuit and zkRDF challenge and the guest's nonce.
 The circuit uses its compiled verification key and a digest of plan and bounds.
+A request with an agreed `commitment` may offer only `ResultKind::Exact`
+methods. Any other offer in it gives `Rejection::InvalidRequest`.
 The guest pin contains eight little-endian image ID words. The disclosure
 methods use the request's issuer keys directly and an empty method key.
 
@@ -155,7 +159,10 @@ before compiling a key.
 
 These methods accept one to four credentials. They check the count before
 processing credential contents and apply the V5 canonicalization work limits.
-They authenticate each credential before local evaluation.
+They authenticate each credential before local evaluation. Full disclosure
+requires a `cred:credentialSubject` on the credential root, except for ECDSA SD,
+whose proof covers a view. SELECT rows follow the specification's canonical row
+order: unbound, blank nodes, IRIs, then literals, each kind by N-Triples text.
 P-256 issuer and proof-scoped keys must be valid compressed SEC1 points
 with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and

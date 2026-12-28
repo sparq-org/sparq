@@ -41,15 +41,16 @@ images. See the crate README for the toolchains.
 Construct a trusted `Request` with the original query, issuer keys and verification
 method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
 [VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
-only once per request. To follow the spec, offer `FullDisclosure` and
+only once per request, and `Request::digest` refuses a repeated IRI with
+`Rejection::InvalidRequest`. Offer `FullDisclosure` and
 `FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+A request with an agreed `commitment` may offer only `ResultKind::Exact`
+methods and is refused the same way otherwise.
 
-Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
-allows the same IRI for different suites and rejects duplicate pairs.
 Choose the trusted adapter matching both `method` and `suite` in the local presentation.
 
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
-limits and use a half-open validity window in Unix seconds. This bearer profile
+limits and use a validity window in Unix seconds, both ends included. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
 
 ```rust
@@ -82,7 +83,9 @@ and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
-  RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
+  RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
+  `cred:credentialSubject` on the credential root for every suite but ECDSA SD,
+  and orders SELECT rows by the specification's canonical row order. Only the default graph is available
   to the guest. `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
   (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both

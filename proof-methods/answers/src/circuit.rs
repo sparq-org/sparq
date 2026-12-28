@@ -144,7 +144,8 @@ impl<'a> Circuit<'a> {
             challenge: Challenge32::new(digest).map_err(|_| Rejection::Challenge)?,
             audience: id(&req.audience)?,
             not_before: req.valid_from,
-            not_after: req.valid_until,
+            // The inner window excludes its end; the request's includes it.
+            not_after: req.valid_until.saturating_add(1),
             base_iri: None,
             describe_policy: None,
         })

@@ -82,7 +82,9 @@ pub struct IssuerKey {
     pub key: Key,
 }
 
-/// Local IssuerKeys profile. A key's type fixes its suite. Unix seconds, half-open window.
+/// Local IssuerKeys profile. A key's type fixes its suite. The window is in Unix
+/// seconds and includes both ends. Each method IRI has one offer. A request with an
+/// agreed `commitment` offers only methods that prove exact answers.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub query: String,
@@ -102,7 +104,7 @@ pub struct Request {
 
 impl Request {
     pub(crate) fn check_time(&self, now: u64) -> Outcome<()> {
-        if (self.valid_from..self.valid_until).contains(&now) {
+        if (self.valid_from..=self.valid_until).contains(&now) {
             Ok(())
         } else {
             Err(Rejection::Window)
@@ -120,6 +122,10 @@ impl Request {
             || self.keys.is_empty()
             || self.methods.is_empty()
             || self.modes.is_empty()
+            // The commitment fixes whole credentials, which only an exact
+            // answer accounts for.
+            || (self.commitment.is_some()
+                && self.methods.iter().any(|m| m.result_kind != ResultKind::Exact))
         {
             return Err(Rejection::InvalidRequest);
         }
@@ -218,7 +224,7 @@ impl Request {
         }
         let mut methods = HashSet::new();
         for (i, m) in self.methods.iter().enumerate() {
-            if !methods.insert((m.iri, m.suite)) {
+            if !methods.insert(m.iri) {
                 return Err(Rejection::InvalidRequest);
             }
             let node = format!("_:m{i}");
