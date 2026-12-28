@@ -9,7 +9,6 @@ use spargebra::{
     },
     term::{NamedNodePattern, TermPattern, Variable},
 };
-use sparq_merkle_suite::keys::key_class;
 
 impl Builder {
     pub(super) fn slot(&mut self, term: &TermPattern) -> Result<Slot, Error> {
@@ -199,26 +198,16 @@ pub(super) fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     if !matches!(local, "integer" | "decimal" | "float" | "double") {
         return None;
     }
-    // Validate before changing even one sign. A valid number outside the
-    // key range must still reach the normal capacity check.
-    if sparq_merkle_suite::comparison_key(&literal)[0] == key_class::NONE {
-        return Some(SignedConstant::Invalid);
-    }
-    if !negative {
-        return Some(SignedConstant::Value(literal));
-    }
-    let number = crate::numeric::Number::of(&literal)?.negated().ok()?;
-    let mut lexical = number.num().lexical();
-    // Computed decimals retain at least their first fractional digit.
-    if local == "decimal" {
-        if let Some(point) = lexical.find('.') {
-            lexical.truncate(lexical.trim_end_matches('0').len().max(point + 2));
-        }
-    }
-    Some(SignedConstant::Value(oxrdf::Literal::new_typed_literal(
-        lexical,
-        literal.datatype().into_owned(),
-    )))
+    let op = if negative {
+        TermOp::Negative
+    } else {
+        TermOp::Positive
+    };
+    // A number outside the exact range still reaches the capacity check.
+    Some(match crate::lexical::call(op, &[&literal.into()]).ok()? {
+        Some(oxrdf::Term::Literal(value)) => SignedConstant::Value(value),
+        _ => SignedConstant::Invalid,
+    })
 }
 
 // Inspect excluded functions even when they sit below an operator admitted in a later stage.

@@ -93,7 +93,7 @@ fn a_far_value_is_refused_wherever_its_instant_matters() {
         ] {
             refused(&query, &rdf);
         }
-        if datatype != "date" {
+        if datatype == "dateTime" {
             for f in [
                 "YEAR", "MONTH", "DAY", "HOURS", "MINUTES", "SECONDS", "TZ", "TIMEZONE",
             ] {

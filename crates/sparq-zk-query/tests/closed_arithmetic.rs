@@ -78,7 +78,7 @@ fn signed_bind_preserves_term_identity_and_unbound_errors() {
         "- 01",
         "- 0",
         "- 1.00",
-        "- 1e0",
+        "+ 1e0",
         r#"+ "+01"^^xsd:integer"#,
         r#"- "--1"^^xsd:integer"#,
     ] {
@@ -444,7 +444,7 @@ fn optional_union_reserves_every_match_and_fallback_before_the_next_join() {
 
 #[test]
 fn public_decimal_totals_keep_the_arithmetic_result_spelling() {
-    for (expr, source) in [("?x * ?x", "0.0000000001"), ("FLOOR(?x)", "2.5")] {
+    for (expr, source) in [("?x * ?x", "0.0000000001"), ("ABS(?x)", "2.5")] {
         let query = format!("SELECT (SUM({expr}) AS ?s) {{ VALUES ?x {{ {source} }} }}");
         checked_trace(&query, "");
     }

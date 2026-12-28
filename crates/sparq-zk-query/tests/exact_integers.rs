@@ -45,13 +45,15 @@ fn engine(query: &str, rdf: &str) -> Vec<Vec<Option<Term>>> {
 
 #[derive(Clone, Copy, Debug)]
 enum Expected {
-    /// A value which the engine rounds or does not define.
+    /// A value which the engine rounds, spells otherwise or does not define.
     Exact(&'static str),
+    /// A SPARQL error where the engine has a value.
+    Error,
     /// The engine's own answer.
     Engine,
     Refused,
 }
-use Expected::{Engine, Exact, Refused};
+use Expected::{Engine, Error as Unbound, Exact, Refused};
 
 fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
     let actual = run(query, rdf);
@@ -72,6 +74,7 @@ fn check(expected: Expected, query: &str, rdf: &str) -> Result<(), String> {
             }
             Ok(())
         }
+        (Unbound, Ok(rows)) if rows[0][0].is_none() && engine(query, rdf) != *rows => Ok(()),
         (Engine, Ok(rows)) if engine(query, rdf) == *rows => Ok(()),
         _ => fail("expected"),
     }
@@ -218,7 +221,12 @@ fn unary_operations_keep_the_integer_type() {
         ("CEIL({x})", MIN, "0", Exact(MIN)),
         ("FLOOR({x})", MAX, "0", Exact(MAX)),
         ("FLOOR({x})", OVER, "0", Refused),
-        ("CEIL({x})", "9223372036854775807.5^decimal", "0", Engine),
+        (
+            "CEIL({x})",
+            "9223372036854775807.5^decimal",
+            "0",
+            Exact("9223372036854775808.0^decimal"),
+        ),
     ]);
 }
 
@@ -266,7 +274,12 @@ fn casts_are_exact_or_refused() {
             Refused,
         ),
         ("xsd:integer({x})", "1.5^string", "0", Engine),
-        ("xsd:decimal({x})", "9223372036854775809", "0", Engine),
+        (
+            "xsd:decimal({x})",
+            "9223372036854775809",
+            "0",
+            Exact("9223372036854775809.0^decimal"),
+        ),
         ("xsd:decimal({x})", OVER, "0", Refused),
         (
             "xsd:decimal({x})",
@@ -274,11 +287,192 @@ fn casts_are_exact_or_refused() {
             "0",
             Refused,
         ),
-        ("xsd:double({x})", "9223372036854775809", "0", Engine),
+        (
+            "xsd:double({x})",
+            "9223372036854775809",
+            "0",
+            Exact("9.223372036854776E18^double"),
+        ),
         ("xsd:double({x})", OVER, "0", Refused),
         ("xsd:boolean({x})", "9223372036854775809", "0", Engine),
-        ("xsd:boolean({x})", OVER, "0", Exact("true^boolean")),
+        ("xsd:boolean({x})", OVER, "0", Refused),
         ("xsd:string({x})", OVER, "0", Engine),
+    ]);
+}
+
+/// PLAN-25: every computed number is canonical, and unary plus computes none.
+#[test]
+fn computed_numbers_have_the_canonical_form() {
+    everywhere(&[
+        ("{x} + {y}", "1.50^decimal", "1.50^decimal", Engine),
+        ("{x} + {y}", "1^double", "1", Exact("2.0E0^double")),
+        (
+            "{x} * {y}",
+            "1e5^double",
+            "1e5^double",
+            Exact("1.0E10^double"),
+        ),
+        ("{x} / {y}", "4", "2", Engine),
+        ("{x} - {y}", "0^double", "0^double", Exact("0.0E0^double")),
+        ("{x} * {y}", "3e38^float", "10^float", Engine),
+        ("{x} * {y}", "-1e308^double", "10", Engine),
+        (
+            "{x} * {y}",
+            "2.384185791015625E-7^double",
+            "2.384185791015625E-7^double",
+            Exact("5.6843418860808015E-14^double"),
+        ),
+        ("+{x}", "007.50^decimal", "0", Engine),
+        ("+{x}", "1e0^double", "0", Engine),
+        ("-{x}", "007.50^decimal", "0", Engine),
+        ("-{x}", "0^double", "0", Exact("-0.0E0^double")),
+        ("ABS({x})", "-10^float", "0", Exact("1.0E1^float")),
+        ("ROUND({x})", "2.5^decimal", "0", Exact("3.0^decimal")),
+        ("CEIL({x})", "-0.5^double", "0", Exact("-0.0E0^double")),
+        (
+            "xsd:decimal({x})",
+            "007.50^decimal",
+            "0",
+            Exact("7.5^decimal"),
+        ),
+        ("xsd:double({x})", "1^double", "0", Exact("1.0E0^double")),
+        ("xsd:float({x})", "+INF^float", "0", Exact("INF^float")),
+        ("xsd:integer({x})", "+007", "0", Engine),
+    ]);
+}
+
+/// PLAN-25: a cast reads the exact value, not a shortest spelling.
+#[test]
+fn casts_read_the_exact_value() {
+    everywhere(&[
+        ("xsd:decimal({x})", "1.1^float", "0", Exact("1.10000002384185791^decimal")),
+        ("xsd:decimal({x})", "1e23^double", "0", Exact("99999999999999991611392.0^decimal")),
+        ("xsd:decimal({x})", "0.0000019073486328125^double", "0", Exact("0.000001907348632812^decimal")),
+        ("xsd:decimal({x})", "1e300^double", "0", Exact("1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160.0^decimal")),
+        ("xsd:float({x})", "1.000000059604644775390625^double", "0", Exact("1.0E0^float")),
+        ("xsd:float({x})", "1e39^double", "0", Exact("INF^float")),
+        ("xsd:float({x})", "1e39^string", "0", Engine),
+        ("xsd:string({x})", "1000000^double", "0", Exact("1.0E6^string")),
+        ("xsd:string({x})", "999999.5^double", "0", Engine),
+        ("xsd:string({x})", "0.000001^double", "0", Engine),
+        ("xsd:string({x})", "-0^double", "0", Engine),
+        ("xsd:string({x})", "1.50^decimal", "0", Engine),
+        ("xsd:string({x})", "2024-12-31T24:00:00+00:00^dateTime", "0", Exact("2025-01-01T00:00:00Z^string")),
+        ("xsd:string({x})", "99999999999999999999-12-31T24:00:00^dateTime", "0", Exact("100000000000000000000-01-01T00:00:00^string")),
+        ("xsd:decimal({x})", " 1.0000000000000000000000000000000000000000 ^string", "0", Exact("1.0^decimal")),
+        ("xsd:boolean({x})", " 1 ^string", "0", Engine),
+    ]);
+}
+
+/// PLAN-25: any other source, and an invalid literal, is an error.
+#[test]
+fn casts_have_the_sources_of_sparql() {
+    everywhere(&[
+        ("xsd:string({x})", "2024-01-01^date", "0", Unbound),
+        (
+            "xsd:string({x})",
+            "2024-01-01T00:00:00Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+        ("xsd:string({x})", "x^integer", "0", Unbound),
+        ("xsd:string({x})", "P1D^dayTimeDuration", "0", Unbound),
+        (
+            "xsd:dateTime({x})",
+            "2024-01-01T00:00:00Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+        ("xsd:dateTime({x})", "2024-01-01^date", "0", Engine),
+        ("xsd:integer({x})", "1.0^string", "0", Engine),
+        ("xsd:boolean({x})", "yes^string", "0", Engine),
+        ("xsd:boolean({x})", "x^boolean", "0", Engine),
+        ("xsd:integer({x})", "INF^double", "0", Engine),
+        ("xsd:decimal({x})", "NaN^float", "0", Engine),
+        ("xsd:double({x})", "inf^string", "0", Engine),
+    ]);
+}
+
+/// PLAN-25: 24:00:00 is midnight of the next day, and a dateTimeStamp is an error.
+#[test]
+fn calendar_functions_use_the_value() {
+    everywhere(&[
+        ("DAY({x})", "2024-02-28T24:00:00^dateTime", "0", Engine),
+        ("YEAR({x})", "-0001-12-31T24:00:00^dateTime", "0", Engine),
+        (
+            "SECONDS({x})",
+            "2024-01-01T00:00:03^dateTime",
+            "0",
+            Exact("3.0^decimal"),
+        ),
+        (
+            "SECONDS({x})",
+            "2024-01-01T00:00:03.500^dateTime",
+            "0",
+            Engine,
+        ),
+        ("TZ({x})", "2024-01-01T00:00:03+00:00^dateTime", "0", Engine),
+        (
+            "xsd:dateTime({x})",
+            "2024-01-01T24:00:00.0^dateTime",
+            "0",
+            Engine,
+        ),
+        (
+            "xsd:dateTime({x})",
+            " 2024-01-01T24:00:00.0 ^string",
+            "0",
+            Engine,
+        ),
+        (
+            "YEAR({x})",
+            "2024-01-01T00:00:03Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+        (
+            "SECONDS({x})",
+            "2024-01-01T00:00:03Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+        (
+            "TZ({x})",
+            "2024-01-01T00:00:03Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+        (
+            "TIMEZONE({x})",
+            "2024-01-01T00:00:03Z^dateTimeStamp",
+            "0",
+            Unbound,
+        ),
+    ]);
+}
+
+/// PLAN-25: errors of STRDT and REPLACE, and any xsd:string is a string.
+#[test]
+fn string_functions_follow_the_text() {
+    everywhere(&[
+        (
+            "STRDT({x}, <http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>)",
+            "a^string",
+            "0",
+            Unbound,
+        ),
+        (
+            "STRDT({x}, <http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString>)",
+            "a^string",
+            "0",
+            Unbound,
+        ),
+        (r#"REPLACE({x}, "b*", "-")"#, "abc^string", "0", Unbound),
+        (r#"REPLACE({x}, "b+", "-")"#, "abc^string", "0", Engine),
+        (r#"REPLACE({x}, "^", "-")"#, "abc^string", "0", Unbound),
+        ("STRLEN({x})", "a\\uFFFFb^string", "0", Engine),
+        (r#"CONTAINS({x}, "b")"#, "a\\u0000b^string", "0", Engine),
+        ("xsd:string({x})", "a\\uFFFEb^string", "0", Unbound),
     ]);
 }
 
@@ -466,8 +660,18 @@ fn unordered_families_and_double_spelling_follow_the_engine() {
         }
     }
     everywhere(&[
-        ("xsd:string({x})", "1E10^double", "0", Engine),
-        ("xsd:string({x})", "10000000000^double", "0", Engine),
+        (
+            "xsd:string({x})",
+            "1E10^double",
+            "0",
+            Exact("1.0E10^string"),
+        ),
+        (
+            "xsd:string({x})",
+            "10000000000^double",
+            "0",
+            Exact("1.0E10^string"),
+        ),
         ("STR({x})", "1E10^double", "0", Engine),
     ]);
 }

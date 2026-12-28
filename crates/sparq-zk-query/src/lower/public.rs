@@ -7,7 +7,8 @@
 //! or dateTime outside the engine's timeline.
 use super::Builder;
 use crate::{
-    numeric::{beyond, direct, evaluate, plain, result, Number, Source},
+    lexical,
+    numeric::{beyond, direct, plain, result, Number, Source},
     plan::{Compare, TermOp},
     temporal::place,
     Error,
@@ -20,7 +21,57 @@ use spargebra::term::GroundTerm;
 use sparq_core::Graph;
 use sparq_substrate::numeric::ArithOp;
 
-/// The operation of a numeric expression and its operands.
+/// The operation of a function on RDF terms.
+fn function(function: &F) -> Option<TermOp> {
+    Some(match function {
+        F::Abs => TermOp::Abs,
+        F::Round => TermOp::Round,
+        F::Ceil => TermOp::Ceil,
+        F::Floor => TermOp::Floor,
+        F::Str => TermOp::Str,
+        F::Lang => TermOp::Lang,
+        F::Datatype => TermOp::Datatype,
+        F::StrLen => TermOp::StrLen,
+        F::EncodeForUri => TermOp::EncodeForUri,
+        F::UCase => TermOp::UCase,
+        F::LCase => TermOp::LCase,
+        F::Regex => TermOp::Regex,
+        F::Replace => TermOp::Replace,
+        F::StrStarts => TermOp::StrStarts,
+        F::StrEnds => TermOp::StrEnds,
+        F::Contains => TermOp::Contains,
+        F::StrBefore => TermOp::StrBefore,
+        F::StrAfter => TermOp::StrAfter,
+        F::LangMatches => TermOp::LangMatches,
+        F::StrLang => TermOp::StrLang,
+        F::StrDt => TermOp::StrDt,
+        F::SubStr => TermOp::SubStr,
+        F::Sha256 => TermOp::Sha256,
+        F::Sha384 => TermOp::Sha384,
+        F::Sha512 => TermOp::Sha512,
+        F::Year => TermOp::Year,
+        F::Month => TermOp::Month,
+        F::Day => TermOp::Day,
+        F::Hours => TermOp::Hours,
+        F::Minutes => TermOp::Minutes,
+        F::Seconds => TermOp::Seconds,
+        F::Tz => TermOp::Tz,
+        F::Timezone => TermOp::Timezone,
+        F::Custom(iri) => match iri.as_ref() {
+            xsd::INTEGER => TermOp::CastInteger,
+            xsd::DECIMAL => TermOp::CastDecimal,
+            xsd::FLOAT => TermOp::CastFloat,
+            xsd::DOUBLE => TermOp::CastDouble,
+            xsd::BOOLEAN => TermOp::CastBoolean,
+            xsd::STRING => TermOp::CastString,
+            xsd::DATE_TIME => TermOp::DateTime,
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// An operation and its operands.
 fn operation(e: &E) -> Option<(TermOp, Vec<&E>)> {
     Some(match e {
         E::Add(a, b) => (TermOp::Add, vec![a, b]),
@@ -29,24 +80,13 @@ fn operation(e: &E) -> Option<(TermOp, Vec<&E>)> {
         E::Divide(a, b) => (TermOp::Div, vec![a, b]),
         E::UnaryMinus(a) => (TermOp::Negative, vec![a]),
         E::UnaryPlus(a) => (TermOp::Positive, vec![a]),
-        E::FunctionCall(function, args) => {
-            let [arg] = args.as_slice() else { return None };
-            let op = match function {
-                F::Abs => TermOp::Abs,
-                F::Round => TermOp::Round,
-                F::Ceil => TermOp::Ceil,
-                F::Floor => TermOp::Floor,
-                F::Custom(iri) => match iri.as_ref() {
-                    xsd::INTEGER => TermOp::CastInteger,
-                    xsd::DECIMAL => TermOp::CastDecimal,
-                    xsd::FLOAT => TermOp::CastFloat,
-                    xsd::DOUBLE => TermOp::CastDouble,
-                    xsd::BOOLEAN => TermOp::CastBoolean,
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            (op, vec![arg])
+        E::FunctionCall(f, args) => {
+            // The engine expands a replacement with a reference to a group.
+            let reference = |e: &E| matches!(e, E::Literal(l) if l.value().contains('$'));
+            if matches!(f, F::Replace) && args.get(2).is_some_and(reference) {
+                return None;
+            }
+            (function(f)?, args.iter().collect())
         }
         _ => return None,
     })
@@ -64,40 +104,9 @@ fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
     })
 }
 
-/// Refuse a calendar function of a value without an instant.
-fn check_calendar(e: &E, operand: &Term) -> Result<(), Error> {
-    let E::FunctionCall(function, _) = e else {
-        return Ok(());
-    };
-    let cast = matches!(function, F::Custom(iri) if *iri == xsd::DATE_TIME);
-    let accessor = matches!(
-        function,
-        F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds | F::Timezone | F::Tz
-    );
-    let Term::Literal(l) = operand else {
-        return Ok(());
-    };
-    let (text, dt) = if cast && l.datatype() == xsd::STRING {
-        let text = l.value().trim_matches([' ', '\t', '\r', '\n']);
-        (text, xsd::DATE_TIME)
-    } else {
-        (l.value(), l.datatype())
-    };
-    if (cast || accessor) && dt != xsd::DATE {
-        place(text, dt.as_str())?;
-    }
-    Ok(())
-}
-
 /// Whether the engine reads this valid literal as malformed.
 fn far(term: &Term) -> bool {
     matches!(term, Term::Literal(l) if place(l.value(), l.datatype().as_str()).is_err())
-}
-
-/// Whether the engine reads this term as something other than an integer.
-fn wide(term: &Term) -> bool {
-    let Term::Literal(l) = term else { return false };
-    Number::of(l).map_or_else(|| plain(l), Number::wide)
 }
 
 fn expression(term: Term) -> Option<E> {
@@ -228,13 +237,6 @@ impl Builder {
             return Ok(value.map_or(node, |v| E::Literal(v.into())));
         }
         let Some((op, args)) = operation(&node) else {
-            if let E::FunctionCall(_, args) = &node {
-                if let [arg] = args.as_slice() {
-                    if let Some(term) = self.engine_value(arg, row)? {
-                        check_calendar(&node, &term)?;
-                    }
-                }
-            }
             return Ok(node);
         };
         let mut operands = Vec::with_capacity(args.len());
@@ -244,11 +246,10 @@ impl Builder {
             };
             operands.push(term);
         }
-        let value = evaluate(op, &operands[0], operands.get(1))?;
-        // The engine agrees on every other operation, and its own result
-        // keeps the documented spelling.
-        let exact = value.filter(|v| wide(v) || operands.iter().any(wide));
-        Ok(exact.and_then(expression).unwrap_or(node))
+        let value = lexical::call(op, &operands.iter().collect::<Vec<_>>())?;
+        // Negating a string is an error of the engine too.
+        let error = || E::UnaryMinus(Box::new(E::Literal(Literal::from(""))));
+        Ok(value.and_then(expression).unwrap_or_else(error))
     }
 
     /// The rows of a GROUP over a literal VALUES block. `names` lists its
@@ -301,8 +302,7 @@ impl Builder {
                 continue;
             }
             let total = matches!(name, AggregateFunction::Sum | AggregateFunction::Avg);
-            let unbound = matches!(expr, E::Coalesce(_) | E::If(..));
-            let failed = (total && !unbound).then(|| Literal::new_simple_literal("").into());
+            let failed = total.then(|| Literal::new_simple_literal("").into());
             let column = Variable::new_unchecked(format!("#member-{i}"));
             columns.push(column.clone());
             for (row, member) in bindings.iter_mut().zip(members) {
@@ -371,7 +371,7 @@ impl Builder {
     }
 }
 
-/// The exact aggregate if the engine's leaves its integer tier. `defined`
+/// The exact aggregate if every member is a number. `defined`
 /// states whether the engine found a number for every member.
 fn total<'a>(
     members: impl Iterator<Item = &'a Term> + Clone,
@@ -395,7 +395,6 @@ fn total<'a>(
     }
     let mut sum = Number::integer(0);
     let mut count = 0;
-    let mut rounded = false;
     for term in members {
         let Term::Literal(l) = term else {
             return Ok(None);
@@ -404,7 +403,6 @@ fn total<'a>(
             return Ok(None);
         };
         sum = sum.binop(value, ArithOp::Add)?.expect("numeric sum");
-        rounded |= value.wide() || sum.wide();
         count += 1;
     }
     if average && count != 0 {
@@ -412,5 +410,5 @@ fn total<'a>(
             .binop(Number::integer(count), ArithOp::Div)?
             .expect("nonzero count");
     }
-    Ok(rounded.then(|| result(sum, !average)))
+    Ok(Some(result(sum)))
 }
