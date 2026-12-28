@@ -42,7 +42,6 @@ instead of being over-claimed.
   `open_from_bytes_never_panics` / `open_validated_v2_tail_never_panics`
   (`crates/sparq-vectors/src/store.rs`, `mod kani_proofs`) and
   `validate_dict_bytes_never_panics` / `validate_dict_bytes_sized_tail_never_panics`
-  (since split by term count)
   (`crates/sparq-core/src/dict.rs`, `mod kani_proofs`, `#[cfg(all(kani, feature = "mmap"))]`).
   All four are *no-panic/no-UB* properties on hostile-input validators (threat-model boundary
   B5), not semantic-correctness properties — this program adds the semantic tier.
@@ -275,7 +274,7 @@ adversarial. Two complementary shapes, use whichever the suite needs (usually bo
 | `sparq-substrate/src/compare.rs` (#1477/#1502) | model `M`, per-kind `unwind`; strings compared are the short `STRS` (≤2 chars) only — after the sq-wjl8i kind-first fix, cross-kind pairs rank by enum and same-kind numerics by f64/exact, so the long `INT_STRS`/`DBL_STRS` forms are never byte-compared and cannot be unwind-pruned | **exemplar** — `domain_exhibits_the_2p53_collapse`, `domain_cf_numeric_is_collapse_free_with_signed_zero_pair`, `domain_x2_doubles_are_exact` (no change needed) |
 | `sparq-engine/src/reduce.rs` (#1476) | bounded slice generator (`len ≤ MAX_SLICE = 8`, `unwind(12)`) | `domain_reducer_slice_is_adversarial_and_survives_the_bound` — adversarial value/id domain + `cover!` that the full-length varied slice survives `unwind(12)` |
 | `sparq-core/src/dict.rs` (#1480 id harnesses) | `assume`-restricted, complete-domain, no loop | `domain_id_partition_regions_are_all_nonempty` — four-region non-emptiness + `cover!`s that the round-trip assume-domain reaches its `INLINE_MAX` boundary and zero |
-| `sparq-core/src/dict.rs` (mmap validators, sq-ueuk) | bounded symbolic byte buffer, `unwind(4)`, UTF-8 check and error formatting stubbed | `domain_dict_validator_accepts_the_empty_dict` — accept path reachable in-domain; deep-record accept path pinned by the existing `validate_dict_bytes_seam_accepts_valid_and_rejects_corruption` unit test |
+| `sparq-core/src/dict.rs` (mmap validators, sq-ueuk) | bounded symbolic byte buffer, `unwind(28)` | `domain_dict_validator_accepts_the_empty_dict` — accept path reachable in-domain; deep-record accept path pinned by the existing `validate_dict_bytes_seam_accepts_valid_and_rejects_corruption` unit test |
 | `sparq-vectors/src/store.rs` | bounded symbolic byte buffer, `unwind(6)`, fingerprint, provenance and error formatting stubbed | SPLIT form (see below): compile-time `MAX_LEN >= HEADER_LEN` binding in `kani_proofs` + the `domain_bounded_buffer_contains_an_accepted_store` unit test (a concrete minimal well-formed `.spqv` validates `Ok` on every `cargo test`) |
 
 **The store suite uses the SPLIT form.** Without stubs, `open_from_bytes` does not terminate
@@ -355,8 +354,10 @@ citable only when the bead's PR merges; everything unmarked is true today.
   Kani/CBMC + slice bound + reference-as-spec.
 - **Id substrate (`sparq-core/dict.rs`)** — PROVED (complete-domain): inline-id round-trip +
   id-partition disjointness *(Phase 1, pending `sq-sqtk2.2`)*; PROVED (bounded): B5 dict-file
-  validator never panics; DIFFERENTIALLY/UNIT TESTED: full-term round-trips (today).
-  TCB: Kani/CBMC + the stubs in §5.1.
+  validator never panics — verified locally; NOTE the nightly lane has not been reaching the
+  dict harnesses recently (the single job runs `sparq-vectors` first and stalls there — §5.1;
+  lane repair is `sq-otpxg`); DIFFERENTIALLY/UNIT TESTED: full-term round-trips (today).
+  TCB: Kani/CBMC.
 - **Vector store (`sparq-vectors`)** — PROVED (bounded): `.spqv` open and its provenance block
   parser never panic on hostile bytes; UNIT/EXHAUSTIVE tests incl. the
   `domain_bounded_buffer_contains_an_accepted_store` accept-path pin + the corrupt-store

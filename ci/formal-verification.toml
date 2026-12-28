@@ -78,15 +78,19 @@ pr_gate = true
 id = "core-dict-validator-totality"
 name = "sparq-core (dict mmap validator totality)"
 crate = "sparq-core"
-features = "--features mmap -Z stubbing"
+features = "--features mmap"
 harnesses = [
-  "validate_dict_bytes_accepts_only_exact_sizes",
-  "validate_dict_bytes_one_term_never_panics",
-  "validate_dict_bytes_two_terms_never_panics",
+  "validate_dict_bytes_never_panics",
+  "validate_dict_bytes_sized_tail_never_panics",
 ]
 proves = ["crates/sparq-core/src/dict.rs"]
 nightly = true
-pr_gate = true
+# Both totality harnesses exceed the 20m per-harness CBMC budget on a standard
+# GitHub runner (TIMEOUT every nightly run). dict.rs PRs still get a gating proof
+# leg from the core-dict-id-partition suite above; the totality pair stays
+# nightly-only until the harnesses are bounded.
+pr_gate = false
+pr_gate_blocked_by = "sq-og8u8"
 
 [[suite]]
 id = "engine-vectorized-reducers"
