@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 // Signed Booth digit. The high bit subtracts one radix here and adds one
 // to the next window. Read that overlap directly, with a zero below bit 0.
-fn digit(limbs: &[u64; 4], offset: usize, width: usize) -> i32 {
+pub(super) fn digit(limbs: &[u64; 4], offset: usize, width: usize) -> i32 {
     let raw = if offset == 0 {
         window(limbs, 0, width) << 1
     } else {
@@ -45,7 +45,7 @@ fn record(counter: &'static std::thread::LocalKey<std::cell::Cell<[usize; 2]>>) 
 
 // Two finite points removed from one bucket. The pending additions
 // are independent, including those destined for the same bucket.
-struct Pending<F> {
+pub(super) struct Pending<F> {
     index: usize,
     x: F,
     y: F,
@@ -55,7 +55,7 @@ struct Pending<F> {
     suffix: F,
 }
 
-fn pair<P: SWCurveConfig>(
+pub(super) fn pair<P: SWCurveConfig>(
     buckets: &mut [Affine<P>],
     index: usize,
     point: Affine<P>,
@@ -92,7 +92,7 @@ fn pair<P: SWCurveConfig>(
     })
 }
 
-fn reduce<P: SWCurveConfig>(
+pub(super) fn reduce<P: SWCurveConfig>(
     buckets: &mut [Affine<P>],
     jobs: &mut Vec<Pending<P::BaseField>>,
 ) -> crate::Result<()> {

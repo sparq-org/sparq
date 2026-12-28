@@ -135,18 +135,36 @@ impl Prover {
                 }
                 // Every original row must hold, also in release builds.
                 let rows = plan.rows.check(t, z)?;
-                let h = plan.transform.quotient(rows)?;
                 let scalars = Zeroizing::new(
                     z.par_iter()
                         .map(|&x| msm::Scalar::from_fr(x))
                         .collect::<Vec<_>>(),
                 );
-                let a = plan.a.run(&pk.a_query, &scalars)? + pk.vk.alpha_g1 + pk.delta_g1 * r;
-                let b1 = plan.b.run(&pk.b_g1_query, &scalars)? + pk.beta_g1;
-                let b2 =
-                    plan.b2.run(&pk.b_g2_query, &scalars)? + pk.vk.beta_g2 + pk.vk.delta_g2 * s;
-                let l = plan.l.run(&pk.l_query, &scalars[t.inputs..])?;
-                let high = plan.h.run(&pk.h_query, &h)?;
+                // The quotient feeds only H. Overlap it with the other sums,
+                // which are independent and leave cores idle on their own.
+                let (high, ((a, b1), (b2, l))) = rayon::join(
+                    || plan.h.run(&pk.h_query, &plan.transform.quotient(rows)?),
+                    || {
+                        rayon::join(
+                            || {
+                                rayon::join(
+                                    || plan.a.run(&pk.a_query, &scalars),
+                                    || plan.b.run(&pk.b_g1_query, &scalars),
+                                )
+                            },
+                            || {
+                                rayon::join(
+                                    || plan.b2.run(&pk.b_g2_query, &scalars),
+                                    || plan.l.run(&pk.l_query, &scalars[t.inputs..]),
+                                )
+                            },
+                        )
+                    },
+                );
+                let a = a? + pk.vk.alpha_g1 + pk.delta_g1 * r;
+                let b1 = b1? + pk.beta_g1;
+                let b2 = b2? + pk.vk.beta_g2 + pk.vk.delta_g2 * s;
+                let (l, high) = (l?, high?);
                 // s*A already includes r*s*delta. Using unblinded B1 here
                 // cancels the +r*s*delta and -r*s*delta of the stock formula.
                 let c = l + high + a * s + b1 * r;
