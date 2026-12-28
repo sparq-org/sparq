@@ -330,6 +330,56 @@ fn one_credential_does_not_count_twice() {
     }
 }
 
+/// The verifier's request goes to every holder and party as bytes. One
+/// presentation comes back, and the ordinary service code checks it.
+#[test]
+fn the_verifier_reads_an_ordinary_presentation() {
+    use crate::service::{AcceptOnce, StoredRequest};
+    struct Once(std::cell::Cell<bool>);
+    impl AcceptOnce for Once {
+        fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
+            match self.0.replace(true) {
+                false => Ok(()),
+                true => Err(Error::Replay),
+            }
+        }
+    }
+    let (r, key) = &*SUMS;
+    let stored = StoredRequest::create(r.clone(), &key.verifier, [8; 32]).unwrap();
+    let read = || StoredRequest::read(stored.bytes(), r.issuers.clone(), key).unwrap();
+    let wallet = wallet(&[1, 2, 4]);
+    let digests: Vec<_> = wallet.iter().map(Imported::digest).collect();
+    let pieces: Vec<_> = (0..3)
+        .map(|i| {
+            let own = read();
+            let session = key.joint(own.request(), &r.domain).unwrap();
+            session.contribute(&digests, i, &wallet[i]).unwrap()
+        })
+        .collect();
+    let own = read();
+    let session = key.joint(own.request(), &r.domain).unwrap();
+    let results = run(&session, &digests, &pieces, Local::trio()).map(Result::unwrap);
+    let bytes = results.map(|(e, _)| own.present_joint(&e).unwrap());
+    assert!(bytes.iter().all(|b| *b == bytes[0]));
+    let once = Once(false.into());
+    let check = |b: &[u8]| stored.verify(&key.verifier, b, &r.domain, &once);
+    let text = String::from_utf8(bytes[0].clone()).unwrap();
+    let changed = text.replacen("3810.5", "3811.5", 1);
+    assert_ne!(text, changed);
+    assert!(check(changed.as_bytes()).is_err());
+    let accepted = check(&bytes[0]).unwrap();
+    let rows = accepted.select.unwrap().rows;
+    assert!(rows[0][0].as_ref().unwrap().to_string().contains("3810.5"));
+    assert_eq!(check(&bytes[0]).err(), Some(Error::Replay));
+    // Pieces made for one request are of no use for another.
+    let mut r = r.clone();
+    r.challenge[0] ^= 1;
+    let other = key.joint(&r, &r.domain).unwrap();
+    for result in run(&other, &digests, &pieces, Local::trio()) {
+        assert!(result.is_err());
+    }
+}
+
 #[test]
 fn a_party_that_sends_wrong_messages_gets_no_false_evidence() {
     let (r, key) = &*SUMS;
