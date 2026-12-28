@@ -263,6 +263,7 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   the widths of all ranges in bits is at most 32768, otherwise `prove` and
   `verify` return `Error::Capacity`. Bounds on both sides of a value make a
   range narrow and the proof smaller and faster.
+  Decoding refuses points and scalars with uppercase hexadecimal digits.
 - The [profile](../../crates/sparq-zkrdf/README.md) lists operators and limits.
   Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into

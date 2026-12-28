@@ -52,6 +52,7 @@ use oxrdf::{BlankNode, Term, Variable};
 use query::{Claims, Plan, Row};
 pub use rdf::{issue, Credential, View};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -463,6 +464,9 @@ impl Presentation {
         if (compact && !presentation.ranges.is_empty())
             || (!compact && presentation.range_proof.is_some())
         {
+            return Err(Error::InvalidProof);
+        }
+        if compact && !has_lowercase_numbers(bytes) {
             return Err(Error::InvalidProof);
         }
         check_view_count(presentation.view.len())?;
@@ -1843,6 +1847,39 @@ fn assemble_compact(
         range_proof,
         challenge: c,
     })
+}
+
+// Whether a presentation writes each point and scalar in lowercase. The older
+// methods also accept uppercase digits, so the numbers themselves are read in
+// either case. The keys of the ranges contain names and are left out.
+fn has_lowercase_numbers(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Numbers {
+        signatures: Value,
+        challenge: Value,
+        range_proof: Option<RangeNumbers>,
+    }
+    #[derive(Deserialize)]
+    struct RangeNumbers {
+        ranges: Vec<(serde::de::IgnoredAny, Value)>,
+        #[serde(flatten)]
+        others: Value,
+    }
+    fn is_lowercase(value: &Value) -> bool {
+        match value {
+            Value::String(text) => !text.bytes().any(|c| c.is_ascii_uppercase()),
+            Value::Array(items) => items.iter().all(is_lowercase),
+            Value::Object(members) => members.values().all(is_lowercase),
+            _ => true,
+        }
+    }
+    let Ok(numbers) = serde_json::from_slice::<Numbers>(bytes) else {
+        return false;
+    };
+    let ranges = numbers.range_proof.iter();
+    let ranges = ranges.flat_map(|r| r.ranges.iter().map(|(_, v)| v).chain([&r.others]));
+    let mut all = ranges.chain([&numbers.signatures, &numbers.challenge]);
+    all.all(is_lowercase)
 }
 
 /// Check every credential against the verifier's key table and recompute the requested result.

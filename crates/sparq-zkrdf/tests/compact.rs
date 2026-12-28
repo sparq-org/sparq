@@ -314,6 +314,45 @@ fn a_proof_belongs_to_its_request_and_its_profile() {
 }
 
 #[test]
+fn numbers_have_one_spelling_and_names_keep_their_case() {
+    let keys = keys(1);
+    let bodies = [format!("<urn:a> <urn:n> {} .", literal("30", "integer"))];
+    let query = "SELECT ?s { ?s :n ?someNumber FILTER (?someNumber >= 18) }";
+    let places = [
+        "/challenge",
+        "/signatures/0/a",
+        "/signatures/0/hidden/0",
+        "/range_proof/tau",
+        "/range_proof/rounds/0/l",
+        "/range_proof/ends/1",
+        "/range_proof/ranges/0/1/commitment",
+    ];
+    for (profile, places) in [
+        (Profile::CompactMatches, &places[..]),
+        (Profile::TypedMatches, &places[..3]),
+    ] {
+        let req = request(profile, query, &keys);
+        let (_, _, p) = outcome(profile, query, &keys, &bodies, prove).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&p.encode().unwrap()).unwrap();
+        for place in places {
+            let mut altered = wire.clone();
+            let number = altered.pointer_mut(place).unwrap();
+            let upper = number.as_str().unwrap().to_ascii_uppercase();
+            assert_ne!(*number, upper);
+            *number = upper.into();
+            let decoded = Presentation::decode(&req, &serde_json::to_vec(&altered).unwrap());
+            if profile == Profile::CompactMatches {
+                assert_eq!(decoded.unwrap_err(), Error::InvalidProof, "{place}");
+            } else {
+                // The older methods accept both cases.
+                let valid = verify(&req, &decoded.unwrap());
+                assert_eq!(valid, Ok(ResultKind::AuthenticatedMatches), "{place}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_presentation_without_ranges_has_no_range_proof() {
     let keys = keys(1);
     let bodies = [format!("<urn:a> <urn:n> {} .", literal("30", "integer"))];
