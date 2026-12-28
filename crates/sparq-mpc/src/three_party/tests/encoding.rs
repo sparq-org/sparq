@@ -670,8 +670,45 @@ fn store_vector_for_an_independent_encoder() {
         fact: vec![vec![(vec![1], 0, 6), (vec![2], 0, 11)], vec![]],
         registers: vec![vec![vec![], vec![(1, 7), (5, 1), (9, 12)]]],
     };
-    let query = tables.query(&[Weight::Pairs { max_amount: 15 }], 1, Output::Total);
-    let plan = Plan::new(query, std::array::from_fn(|i| i as u8)).unwrap();
+    let run = std::array::from_fn(|i| i as u8);
+    let mut out = String::new();
+    store_example(&mut out, &tables, 3, run, &[1, 2]);
+    own_register_vector(&mut out, tables, run);
+
+    // Enough keys for buckets of eight and for a full first bucket.
+    let keys = 1..=80;
+    let tables = Tables {
+        fact: vec![keys.map(|k| (vec![k], 0, k)).collect(), vec![]],
+        registers: vec![vec![vec![], vec![(SECOND, 7), (81, 1), (82, 12)]]],
+    };
+    out += "\n# A second plan. Holder 0 has the 80 fact rows with key <https://example.org/0/k>,\n";
+    out += "# group 0 and value k, for k from 1 to 80. Two of them are shown at the end.\n";
+    let plan = store_example(&mut out, &tables, 60, run, &[SECOND, 2]);
+    let sizes = &plan.sizes[0];
+    let (u, _) = candidates(&plan, 0, SECOND)[1];
+    assert!(sizes.bucket == 8 && sizes.buckets() >= 5 && store::start(u, sizes.steps[0].1) > 0);
+    assert!(out.contains(&format!("chosen 1 bucket {u} ")));
+    assert_eq!(
+        out,
+        include_str!("../../../tests/data/three-party-store.txt")
+    );
+}
+
+/// A key that the second plan of the example puts in its second bucket.
+const SECOND: u64 = 26;
+
+// Holder 1 has the only register, of at most `limit` rows. `shown` are the fact keys whose lookups
+// are written.
+fn store_example(
+    out: &mut String,
+    tables: &Tables,
+    limit: usize,
+    run: [u8; 32],
+    shown: &[u64],
+) -> Plan {
+    let mut query = tables.query(&[Weight::Pairs { max_amount: 15 }], 1, Output::Total);
+    query.joins[0].register_rows[1] = limit;
+    let plan = Plan::new(query, run).unwrap();
     let (holder, join) = (1, 0);
     let sizes = &plan.sizes[join];
     let bins = sizes.bins;
@@ -693,8 +730,7 @@ fn store_vector_for_an_independent_encoder() {
     update(&mut stream_hash, &[holder as u64, join as u64]);
     let stream: [u8; 32] = stream_hash.finalize().into();
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let mut out = format!("plan\n{}end_plan\n", plan.to_text());
-    out += &suffix;
+    write!(out, "plan\n{}end_plan\n{suffix}", plan.to_text()).unwrap();
     writeln!(out, "digest {}", hex(&hash)).unwrap();
     writeln!(
         out,
@@ -707,7 +743,7 @@ fn store_vector_for_an_independent_encoder() {
         "B {bins}\nbucket {bucket}\nM {buckets}\nq {q}\nl {bits}"
     )
     .unwrap();
-    out +=
+    *out +=
         "# Hashes and stream key are hex bytes. Rows, stores and dot products are hex integers.\n";
     let describe = |out: &mut String, k: u64| {
         let key = key(join, k).store_rows(plan.run(), join, buckets);
@@ -724,7 +760,7 @@ fn store_vector_for_an_independent_encoder() {
     let mut keys = vec![];
     for &(k, amount) in register {
         writeln!(out, "\nregister amount {amount}").unwrap();
-        let mut row = describe(&mut out, k);
+        let mut row = describe(out, k);
         row.amount = amount;
         keys.push(row);
     }
@@ -736,21 +772,25 @@ fn store_vector_for_an_independent_encoder() {
     assert_eq!(matches, s);
     assert_eq!(amounts.unwrap(), t);
     assert_eq!(store::pack(&t, bits), packed);
+    let digits = bits.div_ceil(4);
     for (name, words) in [("S", &s), ("T", &t), ("T_packed", &packed)] {
         writeln!(out, "\n{name} {}", words.len()).unwrap();
         for line in words.chunks(if name == "T" { 16 } else { 4 }) {
-            let width = if name == "T" { 2 } else { 16 };
+            let width = if name == "T" { digits } else { 16 };
             let words: Vec<_> = line.iter().map(|x| format!("{x:0width$x}")).collect();
             writeln!(out, "{}", words.join(" ")).unwrap();
         }
     }
     let (mut sent, _) = Sent::of(&plan, 0, &rows[0]);
     sent.begin_table(1);
-    let places = check_rows(&mut sent, &plan, &tables);
+    let places = check_rows(&mut sent, &plan, tables);
     for (keys, group, value) in &tables.fact[0] {
         let k = keys[join];
+        if !shown.contains(&k) {
+            continue;
+        }
         writeln!(out, "\nfact holder 0 group {group} value {value}").unwrap();
-        describe(&mut out, k);
+        describe(out, k);
         let b = places[join][&k];
         let (i, (_, row)) = candidates(&plan, join, k)
             .into_iter()
@@ -764,8 +804,9 @@ fn store_vector_for_an_independent_encoder() {
         };
         let (test, amount) = (dot(&s), dot(&t));
         let weight = if test == 0 { amount } else { 0 };
-        assert_eq!(test == 0, k == 1);
-        assert_eq!(weight, if k == 1 { 7 } else { 0 });
+        let expected = register.iter().find(|&&(key, _)| key == k).map(|r| r.1);
+        assert_eq!(test == 0, expected.is_some());
+        assert_eq!(weight, expected.unwrap_or(0));
         writeln!(
             out,
             "chosen {i} bucket {} bin {b} row {row:032x}",
@@ -774,16 +815,12 @@ fn store_vector_for_an_independent_encoder() {
         .unwrap();
         writeln!(
             out,
-            "dot_S {test:016x} dot_T {amount:02x} match {} weight {weight}",
+            "dot_S {test:016x} dot_T {amount:0digits$x} match {} weight {weight}",
             u8::from(test == 0)
         )
         .unwrap();
     }
-    own_register_vector(&mut out, tables, plan.run);
-    assert_eq!(
-        out,
-        include_str!("../../../tests/data/three-party-store.txt")
-    );
+    plan
 }
 
 // Derive the extra rows from the source tables and the public hash inputs.

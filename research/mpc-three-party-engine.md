@@ -466,6 +466,23 @@ bucket or `ceil(9n/8)` for four. Round up to whole buckets. Check the bound
 at that size. If it fails, add `ceil(M/800)` buckets and check again until
 it passes. The table gives rounded values at these starting sizes, before any growth
 for the register stores. These are computed bounds, independent of observed failure rates.
+The planner compares every bound with `2^−(45+10^−6)`, which leaves room for rounding.
+
+The bound still holds when `M` grows. If it is below one then every `T_j` is below
+one, and each `C(M,j) T_j` falls from `M` to `M+1`. To see this let `x = j/M` and let
+`L = n/(lM)` be the load, so `x < L`.
+
+- `C(M,j)` grows by the factor `1/(1−j/(M+1)) < 1/(1−x)`.
+- `p` changes by the factor `(M−1)/(M+1) ≤ exp(−2/M)`. So `C(n,k) p^k` falls at least by
+  `exp(−2lx)`.
+- `n KL(a ‖ p)` has the derivative `−n(a−p)/(1−p)` with respect to `ln p`. With `a ≥ x/L` and
+  `p ≤ x²` it grows by at least `(2n/M)(x/L−x²)/(1−x²)`. This is at least both `2lx(1−Lx)` and
+  `2lLx/(1+x)`.
+
+It remains to compare these with `−ln(1−x)`, which is at most `−x ln(1−L)/L`. For `L ≤ 1/2`
+use `2lx(1−Lx) ≥ 3lx/2`. For larger `L` use `2lLx/(1+x) ≥ lLx`. Then
+`lL² + ln(1−L) ≥ 0` is enough. For `l = 8` it holds up to a load of 0.99 and for `l = 4` up to
+0.97. The starting sizes have smaller loads. For `n ≤ 2l` placement never fails.
 
 | Keys | Bins per key, 8 | Log bound, 8 | Bins per key, 4 | Log bound, 4 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -743,6 +760,8 @@ In the example file `bucket` names the bucket size and `l` names the amount widt
 The file `crates/sparq-mpc/tests/data/three-party-store.txt` gives a worked
 example with both stores and two fact lookups. It also shows a holder's
 local matches, both forms of the local amount column and the tested pairs.
+A second plan at the end has buckets of eight bins, windows with different
+starts and a key in its second bucket.
 
 *Fact table.* Check the row count before merging, and the values and groups, against their limits.
 
