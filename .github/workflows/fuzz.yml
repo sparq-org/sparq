@@ -10,8 +10,8 @@
 # required PR check is ci-fast (docs/branch-protection.md). To fuzz a branch before
 # merging: `gh workflow run fuzz.yml --ref <branch>`.
 #
-# A nightly crash auto-files a P1 bead + GitHub issue via the least-privilege
-# `file-demoted-fuzz-finding` job (scripts/ci-file-demoted-lane-failure.py).
+# A nightly crash reaches the lane's open issue through nightly-alerts.yml, which posts
+# the report scripts/ci_report_finding.py makes from the run log.
 #
 # The fuzz crate is OUTSIDE the cargo workspace (root `Cargo.toml` `exclude = [...,
 # "fuzz"]`) and needs NIGHTLY (libFuzzer codegen), so it never touches the stable
@@ -62,8 +62,7 @@ jobs:
     name: cargo-fuzz (parsers + mmap loader, bounded)
     runs-on: ubuntu-latest
     # LEAST-PRIVILEGE: this job compiles and executes the fuzz targets, so it holds no
-    # elevated scope (top-level `contents: read`). The issue/bead filer that needs write
-    # scopes is the separate `file-demoted-fuzz-finding` job below.
+    # elevated scope (top-level `contents: read`). Only nightly-alerts.yml writes issues.
     # Ceiling above the worst case (nightly: 13 targets × 240s ≈ 52 min + build) so a
     # hung target fails with a clear timeout rather than running away. Revisit
     # NIGHTLY_SECS when targets are added: `cargo fuzz list` picks them up automatically.
@@ -95,8 +94,7 @@ jobs:
           # Do NOT leave a credentialed remote in .git/config while building + running
           # fuzz targets. Nothing in this job fetches over
           # git — fuzz/ resolves against its own standalone fuzz/Cargo.lock, which carries
-          # no `git+` source — and the filer that pushes now lives in its own job, which
-          # supplies the token on the push URL explicitly.
+          # no `git+` source.
           persist-credentials: false
       # sq-czlh: reclaim ~20-30 GB of pre-installed SDKs/toolchains BEFORE the
       # cargo-fuzz build. Each libFuzzer/sancov-instrumented target links a sanitizer
@@ -184,10 +182,8 @@ jobs:
         env:
           SECS: ${{ steps.budget.outputs.secs }}
           MODE: ${{ steps.budget.outputs.mode }}
-          # Capture the combined per-target output so a randomized-run finding can hand
-          # the log to the demoted-lane auto-bead filer (uploaded as the `fuzz-run-log`
-          # artifact below and downloaded by the `file-demoted-fuzz-finding` job).
-          RUN_LOG: ${{ runner.temp }}/fuzz-run-log.txt
+          # One log per crashed target, for the failure report below.
+          RUN_LOGS: ${{ runner.temp }}/fuzz-logs
         run: |
           set -euo pipefail
           # `cargo fuzz list` enumerates the targets so adding a new fuzz_target file
@@ -209,7 +205,7 @@ jobs:
             libfuzzer_args=(-max_total_time="${SECS}" -rss_limit_mb=2048 -print_final_stats=1)
             echo "MODE=fuzz — randomized fuzzing at ${SECS}s/target."
           fi
-          : > "$RUN_LOG"
+          mkdir -p "$RUN_LOGS"
           status=0
           for t in $targets; do
             echo "::group::fuzz $t (mode=$MODE, args=${libfuzzer_args[*]})"
@@ -230,13 +226,14 @@ jobs:
             fi
             # A nonzero exit (a crash/leak/timeout) is a genuine finding: RECORD it in
             # `status` and keep going so the remaining targets still run, then fail the
-            # gate once at the end (`exit "$status"`). Tee to $RUN_LOG so the
-            # randomized-run failure path can auto-file the bead + issue.
+            # gate once at the end (`exit "$status"`), and keep its log for the report.
             if ! cargo +nightly-2026-06-11 fuzz run --target "$FUZZ_BUILD_TARGET" "$t" \
                   "corpus/$t" "seeds/$t" -- \
-                  "${libfuzzer_args[@]}" 2>&1 | tee -a "$RUN_LOG"; then
+                  "${libfuzzer_args[@]}" 2>&1 | tee "$RUN_LOGS/$t.txt"; then
               echo "::error::fuzz target '$t' reported a crash/leak/timeout — see the log + the saved reproducer artifact."
               status=1
+            else
+              rm "$RUN_LOGS/$t.txt"
             fi
             echo "::endgroup::"
           done
@@ -251,15 +248,13 @@ jobs:
         with:
           path: fuzz/corpus
           key: fuzz-corpus-v1-${{ github.run_id }}
-      # Hand the captured run log to the separate `file-demoted-fuzz-finding` job (it
-      # runs on its own runner). Uploaded only on the nightly failure path that files.
-      - name: Upload the fuzz run log (input to the demoted-lane filer job)
-        if: failure() && github.event_name == 'schedule'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-run-log
-          path: ${{ runner.temp }}/fuzz-run-log.txt
-          if-no-files-found: ignore
+      - name: Report each crashed target (nightly-alerts.yml puts it on the lane's issue)
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP"/fuzz-logs/*.txt; do
+            python3 scripts/ci_report_finding.py --log "$log" \
+              --title "cargo-fuzz $(basename "$log" .txt)"
+          done
       # On a crash, libFuzzer writes the reproducing input to fuzz/artifacts/<target>/.
       # Upload it so the failing case can be replayed locally with `cargo fuzz run
       # <target> <artifact>`.
@@ -270,78 +265,6 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
-
-  # Nightly crash => auto-file a standing P1 bead + GitHub issue naming the lane + run
-  # (deduped, append-only, fail-soft on the protected-main push; the issue is the
-  # reliable channel). Split out of `fuzz` so the job that compiles and runs fuzz targets
-  # keeps `contents: read`; this one runs only scripts/ci-file-demoted-lane-failure.py
-  # plus git. `always()` because a job-level `if:` defaults to success().
-  file-demoted-fuzz-finding:
-    name: file demoted randomized-fuzz finding (P1 bead + issue)
-    needs: fuzz
-    if: always() && needs.fuzz.result == 'failure' && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # The ONLY elevated scope in this workflow:
-    #   contents: write — append the bead line to .beads/issues.jsonl + best-effort push
-    #   issues:   write — file/comment the standing GitHub issue (the reliable channel)
-    permissions:
-      contents: write
-      issues: write
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          # The push below supplies the token on the remote URL explicitly, so no
-          # credential needs to be persisted into .git/config.
-          persist-credentials: false
-      # The log was captured on the `fuzz` job's runner; pull it across as an artifact.
-      # continue-on-error: a failure before the run step uploads nothing, and the filer
-      # renders a missing log as "(no log captured …)" rather than dying — the issue is
-      # still worth filing.
-      - name: Download the fuzz run log
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fuzz-run-log
-          path: ${{ runner.temp }}/fuzz-log
-      - name: Auto-file demoted randomized-fuzz finding (P1 bead + issue, deduped)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          python3 scripts/ci-file-demoted-lane-failure.py --self-test
-          python3 scripts/ci-file-demoted-lane-failure.py \
-            --lane fuzz-randomized \
-            --full-form "randomized cargo-fuzz (${{ github.event_name }})" \
-            --per-pr-form "none (nightly only)" \
-            --bead-prefix fz \
-            --log "${{ runner.temp }}/fuzz-log/fuzz-run-log.txt" \
-            --jsonl .beads/issues.jsonl \
-            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-      - name: Commit the demoted-lane bead back to main (best-effort; fail-soft)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if git diff --quiet -- .beads/issues.jsonl; then
-            echo "no bead appended (deduped or filing skipped) — nothing to commit."
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .beads/issues.jsonl
-          git commit -m "chore(beads): auto-file demoted fuzz-randomized P1 bead [skip ci]" \
-                     -m "Randomized-run finding on the nightly fuzz lane."
-          set +e
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
-          push_rc=$?
-          set -e
-          if [ "$push_rc" -ne 0 ]; then
-            echo "::warning title=demoted-lane bead push declined::Could not push the auto-filed bead to protected main (git push exit ${push_rc}; likely GH013 ruleset rejection). The GitHub issue filed in the previous step is the durable record."
-            exit 0
-          fi
-          echo "pushed the demoted-lane bead to main."
 
   # Differential smoke (bead sq-0iqzw): the sparq-bench differential fuzzer (in-process
   # Oxigraph 0.5 oracle, crates/sparq-bench/src/fuzz.rs) over FIXED regression windows:
