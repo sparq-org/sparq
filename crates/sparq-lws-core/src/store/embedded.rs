@@ -254,6 +254,8 @@ impl GraphActor {
         let (tx, rx) = mpsc::unbounded_channel::<Job>();
         let thread = std::thread::Builder::new()
             .name(ACTOR_THREAD_NAME.to_string())
+            // As on the other threads that evaluate requests: nested requests use much stack.
+            .stack_size(8 << 20)
             .spawn(move || actor_loop(graph, rx))
             .map_err(|e| {
                 SparqError::Backend(format!(
