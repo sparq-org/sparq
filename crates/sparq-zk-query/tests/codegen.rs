@@ -355,8 +355,9 @@ fn verifier_selects_opening_profile_and_one_index_binding_per_slot() {
         .with_opening_profile(OpeningProfile::LongObjects);
     assert_ne!(compact.hash(), long.hash());
     let p = generate(&long).unwrap();
-    assert!(p.files[&format!("{}/src/main.nr", p.name)]
-        .contains("open_slot_selected::<4,2,0,0,0,0>"));
+    assert!(
+        p.files[&format!("{}/src/main.nr", p.name)].contains("open_slot_selected::<4,2,0,0,0,0>")
+    );
     let wide = compact
         .clone()
         .with_opening_profile(OpeningProfile::Extended);

@@ -26,9 +26,8 @@ pub const SCALAR_CAPACITY: usize = LEXICAL_CAPACITY;
 /// Datatype and language backing of compact objects and credential metadata.
 pub const DATATYPE_CAPACITY: usize = 41;
 pub const LANGUAGE_CAPACITY: usize = 1;
-/// Creation and verification-method witness backing capacities.
+/// Creation time witness backing capacity.
 pub const CREATION_CAPACITY: usize = 32;
-pub const METHOD_CAPACITY: usize = 128;
 /// Reserved method-generated issuer assertion predicate.
 pub const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 /// Named graph reserved for method-derived issuer assertions.

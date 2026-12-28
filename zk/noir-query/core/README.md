@@ -105,9 +105,12 @@ To skip term bytes, call `suite::{open_digest_credential_hidden,
 open_digest_credential_revealed}` with `DigestQuadOpening` rows: subject, predicate
 and graph are `ResourceDigest { bound, kind, framed }`, where `framed` is the term's
 `TERM_DOMAIN` hash over its typed byte frame. The object is an `ObjectDigest`, which
-adds `key`, `key_class`, `dt` and `lang`. The signed root binds `P(kind, framed, key)`,
-so leaves, root and identities equal the byte opening. The key class, datatype and
-language of a literal are claims until a read opens the literal's bytes.
+adds `key`, `key_class`, `dt` and `lang`. Creation time and verification method
+enter the same way. Pass the creation time's text as `Some` when a check reads the
+instant; with `None` it is unknown and such a check refuses. The signed root binds
+`P(kind, framed, key)`, so leaves, root and identities equal the byte opening. The
+key class, datatype and language of a literal are claims until a read opens the
+literal's bytes.
 
 Use `open_status_index` for decimal string indices, `open_status_purpose` for
 literal purposes, and `open_multikey` for the private codec. Synthetic credential
@@ -144,7 +147,7 @@ the document hash. The dataset commitment still uses the ordered messages.
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries every term by digest: subjects and predicates as
 `ResourceDigestOpening`, the object as `ObjectDigestOpening` with its comparison key
-and literal metadata. Normalization derives bound flags and the default graph.
+and literal metadata. The proof metadata uses the same two forms. Normalization derives bound flags and the default graph.
 The signed leaf binds kind, framed digest and key. The key class, datatype and
 language of a literal cell remain claims until `ops_core_reads::check_profiled`
 or `ops_lexical::check_read` opens the literal's bytes, which every consumer
