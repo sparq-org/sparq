@@ -1,0 +1,119 @@
+{
+  "id": "replica/causal-gaps",
+  "families": ["context normalisation"],
+  "requirements": ["CRDT-CTX-1", "CRDT-JOURNAL-1"],
+  "why": "Envelopes 3 and 5 of A arrive first. Their dots and identities lie above the contiguous prefix, so they are in the cloud. The first envelope fills the prefix up to 1. Envelope 2 closes the gap to 3, and 4 the gap to 5, which empties the cloud. The clock and the cloud always denote the same set.",
+  "dataset": "https://ex.test/datasets/team",
+  "epoch": "3",
+  "replicas": {"X": "eA", "Y": "eQ"},
+  "envelopes": {
+    "a1": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "1",
+      "basis": {"clock": {}, "cloud": []},
+      "adds": [{"quad": "<http://e/n1> <http://e/p> \"1\" .", "dot": ["YQ", "1"]}],
+      "removes": []
+    },
+    "a2": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "2",
+      "basis": {"clock": {"YQ": "1"}, "cloud": []},
+      "adds": [{"quad": "<http://e/n2> <http://e/p> \"1\" .", "dot": ["YQ", "2"]}],
+      "removes": []
+    },
+    "a3": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "3",
+      "basis": {"clock": {"YQ": "2"}, "cloud": []},
+      "adds": [{"quad": "<http://e/n3> <http://e/p> \"1\" .", "dot": ["YQ", "3"]}],
+      "removes": []
+    },
+    "a4": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "4",
+      "basis": {"clock": {"YQ": "3"}, "cloud": []},
+      "adds": [{"quad": "<http://e/n4> <http://e/p> \"1\" .", "dot": ["YQ", "4"]}],
+      "removes": []
+    },
+    "a5": {
+      "format": "sparq-crdt-delta/1",
+      "dataset": "https://ex.test/datasets/team",
+      "epoch": "3",
+      "origin": "YQ",
+      "sequence": "5",
+      "basis": {"clock": {"YQ": "4"}, "cloud": []},
+      "adds": [{"quad": "<http://e/n5> <http://e/p> \"1\" .", "dot": ["YQ", "5"]}],
+      "removes": []
+    }
+  },
+  "steps": [
+    {"receive": {"at": "X", "envelope": "a3", "outcome": "applied"}},
+    {"receive": {"at": "X", "envelope": "a5", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/n3> <http://e/p> \"1\" .": [["YQ", "3"]],
+          "<http://e/n5> <http://e/p> \"1\" .": [["YQ", "5"]]
+        },
+        "context": {"clock": {}, "cloud": [["YQ", "3"], ["YQ", "5"]]},
+        "frontier": {"clock": {}, "cloud": [["YQ", "3"], ["YQ", "5"]]}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "a1", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/n1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/n3> <http://e/p> \"1\" .": [["YQ", "3"]],
+          "<http://e/n5> <http://e/p> \"1\" .": [["YQ", "5"]]
+        },
+        "context": {"clock": {"YQ": "1"}, "cloud": [["YQ", "3"], ["YQ", "5"]]},
+        "frontier": {"clock": {"YQ": "1"}, "cloud": [["YQ", "3"], ["YQ", "5"]]}
+      }
+    },
+    {"restart": "X"},
+    {"receive": {"at": "X", "envelope": "a2", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/n1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/n2> <http://e/p> \"1\" .": [["YQ", "2"]],
+          "<http://e/n3> <http://e/p> \"1\" .": [["YQ", "3"]],
+          "<http://e/n5> <http://e/p> \"1\" .": [["YQ", "5"]]
+        },
+        "context": {"clock": {"YQ": "3"}, "cloud": [["YQ", "5"]]},
+        "frontier": {"clock": {"YQ": "3"}, "cloud": [["YQ", "5"]]}
+      }
+    },
+    {"receive": {"at": "X", "envelope": "a4", "outcome": "applied"}},
+    {
+      "state": {
+        "at": ["X"],
+        "store": {
+          "<http://e/n1> <http://e/p> \"1\" .": [["YQ", "1"]],
+          "<http://e/n2> <http://e/p> \"1\" .": [["YQ", "2"]],
+          "<http://e/n3> <http://e/p> \"1\" .": [["YQ", "3"]],
+          "<http://e/n4> <http://e/p> \"1\" .": [["YQ", "4"]],
+          "<http://e/n5> <http://e/p> \"1\" .": [["YQ", "5"]]
+        },
+        "context": {"clock": {"YQ": "5"}, "cloud": []},
+        "frontier": {"clock": {"YQ": "5"}, "cloud": []}
+      }
+    }
+  ]
+}
