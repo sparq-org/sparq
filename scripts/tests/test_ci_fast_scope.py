@@ -242,6 +242,19 @@ class Plan(unittest.TestCase):
             with self.subTest(path):
                 self.assertFalse(ci_fast_scope.ci_only_inert(path, []))
 
+    def test_a_ci_path_the_evaluator_leg_reacts_to_is_never_inert(self):
+        """Those steps are keyed on the role, not the tier, so such a path still sets up
+        toolchains and builds — calling it inert would contradict `rust=false`."""
+        import ci_exact_evaluator_paths as ep
+        files = [p for p in sorted(set(ep.EXACT_FILES) | set(ep.PR_FILES))
+                 if ci_fast_scope._under_ci_only_root(p)]
+        prefixes = [p for p in sorted(set(ep.EXACT_PREFIXES) | set(ep.PR_PREFIXES))
+                    if ci_fast_scope._under_ci_only_root(p)]
+        self.assertTrue(files and prefixes)
+        for path in files + [f"{p}x.yml" for p in prefixes]:
+            with self.subTest(path):
+                self.assertFalse(ci_fast_scope.ci_only_inert(path, []))
+
     def test_a_ci_path_a_crate_reads_is_never_inert(self):
         """The audit forces the attribution; this is the half that honours it. Without
         it the reading crate's tests would be skipped by the one required check."""
@@ -451,11 +464,13 @@ class Wiring(unittest.TestCase):
         that starts running a new script makes this red until the list names the script
         (or the gate would treat a change to it as having no Rust effect)."""
         referenced: set[str] = set()
-        actions: set[str] = set()
         for step in self.gate["steps"]:
             uses = str(step.get("uses", ""))
             if uses.startswith("./"):
-                actions.add(uses[2:])
+                # The action's own definition, which the closure below then scans like a
+                # script, so a step the action runs is covered too.
+                referenced.update(f"{uses[2:]}/action.{suffix}" for suffix in ("yml", "yaml")
+                                  if (ci_fast_scope.ROOT / f"{uses[2:]}/action.{suffix}").is_file())
             run = str(step.get("run", ""))
             # `-m unittest discover -s scripts/tests -p 'x.py'` names one file, not a dir.
             for directory, pattern in re.findall(r"-s\s+(scripts/\S+)\s+-p\s+'([^']+)'", run):
@@ -492,7 +507,8 @@ class Wiring(unittest.TestCase):
         referenced = {p for p in referenced if (ci_fast_scope.ROOT / p).is_file()}
         self.assertIn("scripts/ci_fast_scope.py", referenced)  # the derivation found work
         self.assertIn("scripts/lib/fetch-retry.sh", referenced)  # ...transitively, too
-        for path in sorted(referenced) + [f"{a}/action.yml" for a in sorted(actions)]:
+        self.assertTrue(any(p.startswith(".github/actions/") for p in referenced))
+        for path in sorted(referenced):
             with self.subTest(path):
                 self.assertIsNotNone(
                     ci_fast_scope.full_tier_match(path),

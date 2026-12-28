@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_exact_evaluator_paths  # noqa: E402
 import ci_select  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,13 +182,28 @@ def _under_ci_only_root(path: str) -> bool:
                else path == root for root in _CI_ONLY_ROOTS)
 
 
+def _evaluator_input(path: str) -> bool:
+    """Does the evaluator-leg selector count `path` among its own inputs?
+
+    That leg's steps are keyed on `role`, not on the tier, so a path it reacts to still
+    sets up toolchains and builds — it is not inert here however little Rust it looks
+    like. Read from that selector rather than copied, so its list stays the one place.
+    """
+    ep = ci_exact_evaluator_paths
+    return (path.startswith(ep.EXACT_PREFIXES) or path in ep.EXACT_FILES
+            or path.startswith(ep.PR_PREFIXES) or path in ep.PR_FILES)
+
+
 def ci_only_inert(path: str, map_entries: list[dict]) -> bool:
     """Is `path` a CI-only path proven to leave every Rust build and test here alone?
 
-    Fail-closed in every direction: a path outside the roots, on the full-tier list,
-    attributed to a crate, or carrying an additional reader is NOT inert.
+    Fail-closed in every direction: a path outside the roots, on the full-tier list, an
+    input of the evaluator leg, attributed to a crate, or carrying an additional reader
+    is NOT inert.
     """
     if not _under_ci_only_root(path) or full_tier_match(path) is not None:
+        return False
+    if _evaluator_input(path):
         return False
     verdict = ci_select.apply_ownership_map(path, map_entries)
     if verdict is not None and verdict[0] != "safe":
