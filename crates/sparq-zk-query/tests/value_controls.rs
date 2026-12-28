@@ -1,5 +1,6 @@
-//! Live programs for numbers and instants outside a range. Each program
-//! accepts the honest witness and refuses the answer of a different reading.
+//! Live programs for comparisons, truth values, and numbers and instants
+//! outside a range. Each program accepts the honest witness and refuses the
+//! answer of a different reading.
 #[path = "support/authenticated.rs"]
 mod authenticated;
 #[path = "support/fixture.rs"]
@@ -115,6 +116,67 @@ impl Program {
         );
     }
 
+    /// The BIND of `?r` gives a boolean or, for an error, no value. Neither of
+    /// the two other results is accepted.
+    fn reads(&self, objects: &[&Term], expected: Option<bool>) {
+        let (credential, trace) = self.trace(objects);
+        let cell = |value: Option<bool>| {
+            let term = |v: bool| SuiteEncoder.encode(&Literal::from(v).into()).unwrap();
+            value.map_or(Cell::default(), term)
+        };
+        for result in [expected, None, Some(true), Some(false)] {
+            let mut trace = trace.clone();
+            let mut found = false;
+            let nodes = self.plan.nodes().iter().map(|n| &n.output.variables);
+            let names = self.plan.variable_names();
+            let tables = trace.tables.iter_mut().zip(nodes).map(|(t, v)| {
+                (
+                    &mut t.rows,
+                    v.iter().position(|&v| names[v as usize] == "r"),
+                )
+            });
+            let ResultValue::Select { variables, rows } = &mut trace.result else {
+                panic!("SELECT program")
+            };
+            let released = variables.iter().position(|v| v == "r");
+            for (rows, column) in tables.chain([(rows, released)]) {
+                let Some(column) = column else { continue };
+                for row in rows {
+                    assert_eq!(row[column], cell(expected), "{}", self.query);
+                    row[column] = cell(result);
+                    found = true;
+                }
+            }
+            assert!(found, "no result");
+            let input = self.input(&credential, &trace);
+            let run = self.prover.execute(&input, "result");
+            assert_eq!(
+                run.is_ok(),
+                result == expected,
+                "{} {objects:?} {result:?}: {:?}",
+                self.query,
+                run.err()
+            );
+        }
+    }
+
+    /// The honest witness is accepted. The rows that the query gives the other
+    /// objects are refused with the actual ones in their place.
+    fn separates(&self, actual: &[&Term], other: &[&Term]) {
+        let (credential, honest) = self.trace(actual);
+        self.prover
+            .execute(&self.input(&credential, &honest), "honest")
+            .unwrap_or_else(|e| panic!("{} {actual:?}: {e}", self.query));
+        let (_, mut trace) = self.trace(other);
+        for (from, to) in other.iter().zip(actual).filter(|(a, b)| a != b) {
+            let cell = |term| SuiteEncoder.encode(term).unwrap();
+            replace(&mut trace, cell(from), cell(to));
+        }
+        assert_ne!(trace.result, honest.result, "{}", self.query);
+        let altered = self.input(&credential, &trace);
+        assert_execution_refused(&self.prover, &altered, "altered", "");
+    }
+
     /// A witness cannot answer as if an unsupported value were malformed.
     fn refuses(&self, valid: &Term, malformed: &Term, other: &[&Term], diagnostic: &str) {
         let objects = |first| [&[first], other].concat();
@@ -124,7 +186,7 @@ impl Program {
         let cells = credential.cells(0).unwrap();
         assert!(matches!(
             evaluate(&self.plan, std::slice::from_ref(&cells), &SuiteEncoder),
-            Err(sparq_zk_query::Error::Capacity(_))
+            Err(sparq_zk_query::Error::Capacity(_) | sparq_zk_query::Error::Unsupported(_))
         ));
         let cell = |term| SuiteEncoder.encode(term).unwrap();
         let actual = cells
@@ -137,6 +199,105 @@ impl Program {
         let input = self.input(&credential, &trace);
         assert_execution_refused(&self.prover, &input, "forged", diagnostic);
     }
+}
+
+fn text(value: &str) -> Term {
+    Literal::new_simple_literal(value).into()
+}
+
+fn tagged(value: &str) -> Term {
+    Literal::new_language_tagged_literal_unchecked(value, "en").into()
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn different_kinds_of_values_differ() {
+    let Some(gate) = support::gate("different_kinds_of_values_differ", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new("SELECT ?x ?r { ?s <urn:p> ?x BIND(?x != \"abc\" AS ?r) }");
+    program.reads(&[&typed("1", "integer")], Some(true));
+    program.reads(&[&text("abc")], Some(false));
+    // A literal without a value differs only from itself.
+    program.reads(&[&typed("x", "integer")], None);
+    program.reads(&[&text("ab\u{fffe}")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn a_missing_timezone_is_utc() {
+    let Some(gate) = support::gate("a_missing_timezone_is_utc", &["nargo", "bb"]) else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?x ?r { ?s <urn:p> ?x BIND(?x >= \"2024-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> AS ?r) }",
+    );
+    program.reads(&[&typed("2024-01-01T00:00:00", "dateTime")], Some(true));
+    program.reads(&[&typed("2023-12-31T23:59:59", "dateTime")], Some(false));
+    program.reads(&[&typed("2024-01-01", "date")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn columns_compare_by_the_operator_table() {
+    let Some(gate) = support::gate("columns_compare_by_the_operator_table", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program =
+        Program::new("SELECT ?r { <urn:s0> <urn:p> ?x . <urn:s1> <urn:p> ?y BIND(?x < ?y AS ?r) }");
+    program.reads(
+        &[
+            &typed("2024-01-01T00:00:00", "dateTime"),
+            &typed("2024-01-01T00:00:00.0001Z", "dateTimeStamp"),
+        ],
+        Some(true),
+    );
+    program.reads(&[&text("b"), &text("a")], Some(false));
+    program.reads(&[&tagged("a"), &tagged("b")], None);
+    program.reads(&[&text("a"), &text("b\0")], None);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn an_optional_condition_compares_by_the_operator_table() {
+    let Some(gate) = support::gate(
+        "an_optional_condition_compares_by_the_operator_table",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program = Program::new(
+        "SELECT ?x ?y { <urn:s0> <urn:p> ?x OPTIONAL { <urn:s1> <urn:p> ?y FILTER(?x != \"b\") } }",
+    );
+    let y = text("y");
+    program.separates(&[&text("a\u{fffe}"), &y], &[&text("a"), &y]);
+    program.separates(&[&typed("1", "integer"), &y], &[&typed("x", "integer"), &y]);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn only_some_literals_have_a_truth_value() {
+    let Some(gate) = support::gate("only_some_literals_have_a_truth_value", &["nargo", "bb"])
+    else {
+        return;
+    };
+    let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(!(?x && true) AS ?r) }");
+    program.reads(&[&text("a")], Some(false));
+    program.reads(&[&tagged("a")], None);
+    program.reads(&[&typed("x", "boolean")], None);
+    program.reads(&[&text("\u{ffff}")], None);
+    program.refuses(
+        &typed("0.0000000000000000001", "decimal"),
+        &typed("0.000000000000000000x", "decimal"),
+        &[],
+        "effective Boolean value without a key",
+    );
+    support::complete(gate);
 }
 
 #[test]

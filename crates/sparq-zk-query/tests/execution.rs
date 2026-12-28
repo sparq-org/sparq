@@ -617,11 +617,11 @@ fn mixed_string_classes_execute_and_refuse_rebound_wrong_traces() {
     let cases = fixture_support::mixed_string_queries();
     let traces = cases
         .iter()
-        .map(|(query, expected)| {
+        .map(|(query, expected, engine)| {
             let plan = lower(query, bounds).unwrap();
             let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
             assert_eq!(trace.result, ResultValue::Ask(*expected), "{query}");
-            fixture_support::assert_engine(query, "", &trace.result);
+            fixture_support::assert_engine(query, "", &ResultValue::Ask(*engine));
             (plan, trace)
         })
         .collect::<Vec<_>>();

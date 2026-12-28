@@ -203,12 +203,11 @@ fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
         (DISJOINT, ""),
         (DISJOINT_OPTIONAL, ""),
         (
-            r#"SELECT ?s { ?s <urn:p> ?x FILTER (?x != 1 + 1) }"#,
+            DISJOINT_COLUMN,
             "<urn:a> <urn:p> \"abc\" .\n<urn:b> <urn:p> <urn:other> .",
         ),
         (
-            r#"SELECT ?x { VALUES ?x { "2000-01-01"^^xsd:date
-                "2000-01-01T00:00:00Z"^^xsd:dateTime } FILTER (?x != 1 + 1) }"#,
+            DISJOINT_TIMES,
             "",
         ),
         (
@@ -241,11 +240,31 @@ const DISJOINT: &str = r#"SELECT ?y { VALUES ?y { "abc" true } FILTER (1 + 1 != 
 const DISJOINT_OPTIONAL: &str = r#"SELECT ?y { OPTIONAL { VALUES ?y { "abc" "v"^^<urn:type> }
             FILTER (EXISTS {} && (?y != 1 + 1)) } }"#;
 
+const DISJOINT_COLUMN: &str = "SELECT ?s { ?s <urn:p> ?x FILTER (?x != 1 + 1) }";
+const DISJOINT_TIMES: &str = r#"SELECT ?x { VALUES ?x { "2000-01-01"^^xsd:date
+                "2000-01-01T00:00:00Z"^^xsd:dateTime } FILTER (?x != 1 + 1) }"#;
+const DISJOINT_ASK: &str = r#"ASK { ?s <urn:p> ?x FILTER(!(?x + 1 = "bad")) }"#;
+
+// A number differs from every other kind of value. The engine reports an error
+// instead, so it only gives the rows that pass.
+const DISJOINT_ROWS: [(&str, &str); 5] = [
+    (DISJOINT, r#"SELECT ?y { VALUES ?y { "abc" true } }"#),
+    (DISJOINT_OPTIONAL, r#"SELECT ?y { VALUES ?y { "abc" } }"#),
+    (DISJOINT_COLUMN, "SELECT ?s { ?s <urn:p> ?x }"),
+    (
+        DISJOINT_TIMES,
+        r#"SELECT ?x { VALUES ?x { "2000-01-01"^^xsd:date "2000-01-01T00:00:00Z"^^xsd:dateTime } }"#,
+    ),
+    (DISJOINT_ASK, "ASK { ?s <urn:p> ?x }"),
+];
+
 fn checked_trace(query: &str, rdf: &str) -> (Plan, Vec<CredentialCells>, Trace) {
     let plan = lower(query, B).unwrap();
     let (data, vocabulary) = fixtures::dataset(rdf);
     let trace = evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary).unwrap();
-    fixtures::assert_engine(query, rdf, &trace.result);
+    let rows = DISJOINT_ROWS.iter().find(|(q, _)| query.ends_with(q));
+    let oracle = rows.map_or(query.to_string(), |(_, rows)| format!("{PREFIX} {rows}"));
+    fixtures::assert_engine(&oracle, rdf, &trace.result);
     (plan, data, trace)
 }
 
@@ -458,12 +477,13 @@ fn exact_comparisons_on_signed_integers_can_disagree_with_promoted_values() {
         ("?x + 1 = ?x + 2", false),
         ("?x + 1 < 9223372036854775807 + 2", true),
         ("?x + 1 != <urn:iri>", true),
-        ("!(?x + 1 = \"bad\")", false),
     ] {
         let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
         let (_, _, trace) = checked_trace(&query, data);
         assert_eq!(trace.result, ResultValue::Ask(expected), "{expr}");
     }
+    let (_, _, trace) = checked_trace(DISJOINT_ASK, data);
+    assert_eq!(trace.result, ResultValue::Ask(true));
     // The engine promotes these integers to one double. They stay exact here.
     for expr in ["(?x + 1) / 1 = (?x + 2) / 1", "(?x + 1) IN (?x + 2)"] {
         let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
