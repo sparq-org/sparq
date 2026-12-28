@@ -6,7 +6,7 @@
 **Decision:** do not build the backend now. Two small steps are useful before it (§7, steps 0 and
 1). §8 gives the reasons and says what would change the decision.
 
-Line numbers refer to `crates/sparq-mpc/src/` at the commit that adds this file.
+File names refer to `crates/sparq-mpc/src/`.
 
 ## 1. Terms
 
@@ -16,12 +16,12 @@ Line numbers refer to `crates/sparq-mpc/src/` at the commit that adds this file.
   studies what it sees.
 - **Security with abort:** a cheat stops the run. Nobody is promised an answer. With a dishonest
   majority no protocol can promise one for every function (Cleve, STOC'86), and the types already
-  refuse the claim: `OutputGuarantee::fairness` and `guaranteed_output`, `backend.rs:266`, `:276`.
+  refuse the claim: `OutputGuarantee::fairness` and `guaranteed_output`, `backend.rs`.
 - **Triple:** shares of random `a`, `b` and of `c = a·b`. One triple pays for one multiplication.
 - **MAC:** a tag `α·x` on a shared value `x`, under a key `α` that no party knows.
 - **Offline phase (preprocessing):** makes triples before the inputs are known. The **online
   phase** uses them up.
-- `p = 2^61 − 1`, the field of the crate (`field.rs:34`). `F_p` is that field, and `F_{p²}` is its
+- `p = 2^61 − 1`, the field of the crate (`field.rs`). `F_p` is that field, and `F_{p²}` is its
   extension with `p²` elements.
 
 ## 2. Share type
@@ -40,12 +40,12 @@ struct MacKeyShare<const MACS: usize> {
 }
 ```
 
-`MpcBackend::Share` holds one secret for *all* parties (`ShareVec`, `shamir.rs:1718`), because one
+`MpcBackend::Share` holds one secret for *all* parties (`ShareVec`, `shamir.rs`), because one
 process plays every party. In the simulation the associated type is therefore
 `Vec<AdditiveAuthShare<MACS>>`. A networked party holds a single element of it.
 
 Differences from the authenticated Shamir share that exists (`AuthenticatedShare`,
-`authenticated.rs:288`):
+`authenticated.rs`):
 
 - There is no evaluation point `x` and no degree. All `n` shares are needed to open a value, so one
   silent party stops the run.
@@ -59,11 +59,11 @@ Differences from the authenticated Shamir share that exists (`AuthenticatedShare
 
 | `MpcBackend` item | Fit |
 |---|---|
-| `type Share` (`backend.rs:754`) | Fits, as in §2. |
-| `info`, `operator_security` (`:761`, `:770`) | Fit. The descriptor must be built directly: `shamir_degree_recon` falls back to semi-honest for `n ≤ 2t` (`:395`). |
-| `share_private_input`, `share_private_inputs` (`:782`, `:815`) | The signature fits. The body needs one random mask from the offline phase for each input, so the backend needs mutable state behind `&self`. |
-| `run_secure` (`:830`) | Fits. It is specified as a sum, which stays local. It has no multiplication, so it would never use a triple. |
-| `reconstruct_disclosed` (`:839`) | Fits. The MAC check runs inside, and a failed check is an error. |
+| `type Share` (`backend.rs`) | Fits, as in §2. |
+| `info`, `operator_security` | Fit. The descriptor must be built directly: `shamir_degree_recon` falls back to semi-honest for `n ≤ 2t`. |
+| `share_private_input`, `share_private_inputs` | The signature fits. The body needs one random mask from the offline phase for each input, so the backend needs mutable state behind `&self`. |
+| `run_secure` | Fits. It is specified as a sum, which stays local. It has no multiplication, so it would never use a triple. |
+| `reconstruct_disclosed` | Fits. The MAC check runs inside, and a failed check is an error. |
 
 The trait therefore covers only the aggregate. Callers of these five methods need no change for a new
 backend. The operators below do, because they take concrete Shamir types. (The module documentation
@@ -73,18 +73,18 @@ of `backend.rs` said that no caller is touched. It is corrected.)
 
 | Entry point | What it assumes |
 |---|---|
-| `mul_shares_raw`, `degree_reduce_through`, `open_product` (`shamir.rs:1662`, `:2083`, `:2051`) | Products double the degree, and `n ≥ 2t + 1`. Replaced by a triple and two openings. |
-| `reconstruct_degree`, `reconstruct_robust`, `reconstruct_strict` (`shamir.rs:1706`, `robust.rs:144`, `:269`) | Redundant shares. An additive sharing has none. No counterpart. |
-| `DistributedRandomness` (`randomness.rs:164`) | Returns `Vec<Share>` with points `x`. `threshold()` is a degree (`:177`). `shared_zero_2t` (`:257`) is an honest-majority zero sharing and is not needed here, because products are never opened. |
-| `PrssRandomness` (`prss.rs:1052`) | Seeds are held by all parties outside a set of size `t`. For `t = n − 1` each seed has one holder and is no longer replicated. |
-| `MacSession::auth_mul`, `authenticate_existing` (`shamir.rs:949`, `:1113`) | Two degree reductions for each product. Replaced by an authenticated triple. |
-| `MacSession::mac_check_and_open` (`shamir.rs:1210`) | Same purpose, other protocol; see below. |
-| `HiddenValueJoin::new` (`join.rs:458`), `secure_greater_than` and the rest of `compare` (`compare.rs:1206`, `:1270`, `:1331`, `:1509`) | A `ShamirBackend`, a `ShamirDealer` or `DistributedRandomness`. The arithmetic needs only add, multiply, open, random value and random bit, so it can be ported. |
+| `mul_shares_raw`, `degree_reduce_through`, `open_product` (`shamir.rs`) | Products double the degree, and `n ≥ 2t + 1`. Replaced by a triple and two openings. |
+| `reconstruct_degree`, `reconstruct_robust`, `reconstruct_strict` (`shamir.rs`, `robust.rs`) | Redundant shares. An additive sharing has none. No counterpart. |
+| `DistributedRandomness` (`randomness.rs`) | Returns `Vec<Share>` with points `x`. `threshold()` is a degree. `shared_zero_2t` is an honest-majority zero sharing and is not needed here, because products are never opened. |
+| `PrssRandomness` (`prss.rs`) | Seeds are held by all parties outside a set of size `t`. For `t = n − 1` each seed has one holder and is no longer replicated. |
+| `MacSession::auth_mul`, `authenticate_existing` (`shamir.rs`) | Two degree reductions for each product. Replaced by an authenticated triple. |
+| `MacSession::mac_check_and_open` (`shamir.rs`) | Same purpose, other protocol; see below. |
+| `HiddenValueJoin::new` (`join.rs`), `secure_greater_than` and the rest of `compare` (`compare.rs`) | A `ShamirBackend`, a `ShamirDealer` or `DistributedRandomness`. The arithmetic needs only add, multiply, open, random value and random bit, so it can be ported. |
 | `auth_compare`, `auth_join`, `auth_disclose` | The same, through `MacSession`. |
-| `oblivious::shuffle` (`oblivious.rs:821`) | A dealer that knows the permutation. Needs a new protocol. |
-| `run_federated` (`pipeline.rs:243`) | `&ShamirBackend`, not a generic backend. |
-| `Coordinator`, `run_party`, `Message` (`transport.rs:952`, `:725`, `:89`) | One coordinator deals all shares, and messages carry the point `x`. A dealer that sees everything removes the point of this trust model. Needs a mesh of parties. |
-| `CommCounter` (`metrics.rs:155`) | Deals, multiplications and opens can be reused. `record_authenticated_mults` (`:348`) and `record_mac_check` (`:368`) count degree reductions and cannot. |
+| `oblivious::shuffle` (`oblivious.rs`) | A dealer that knows the permutation. Needs a new protocol. |
+| `run_federated` (`pipeline.rs`) | `&ShamirBackend`, not a generic backend. |
+| `Coordinator`, `run_party`, `Message` (`transport.rs`) | One coordinator deals all shares, and messages carry the point `x`. A dealer that sees everything removes the point of this trust model. Needs a mesh of parties. |
+| `CommCounter` (`metrics.rs`) | Deals, multiplications and opens can be reused. `record_authenticated_mults` and `record_mac_check` count degree reductions and cannot. |
 
 Unaffected: `DisclosedKeyJoin`, holder-local evaluation, term encoding, input commitments and
 signatures (`signed_outcome`), and the digests in `federated_binding`.
@@ -101,7 +101,7 @@ check that covers everything they depend on, and are then checked themselves.
 **MAC error.** To pass with a wrong value a party must guess `α`, which succeeds with probability
 `1/p`. The batched check adds the chance `1/p` that random coefficients cancel the errors. The sum
 is `2/p`, about `2^-60` for each check. (This is our own calculation. The checked Shamir path states
-`3/p`, `shamir.rs:1165-1194`, because it has one more step.) The bound adds up over the checks of a
+`3/p`, `shamir.rs`, because it has one more step.) The bound adds up over the checks of a
 session. It is a chance per online attempt, not work that an attacker can do offline.
 
 This is above the 40 bits that MP-SPDZ uses by default [9], and below the 64 bits at which
@@ -148,7 +148,7 @@ of communication for a MASCOT triple, in a 128-bit field at 64-bit statistical s
 1 Gbit/s LAN (read from a search extract, not from the PDF).
 
 **A newer direction.** Three papers of 2026 try to avoid fully authenticated triples: Li and Song,
-2026/283; Boyle, Gilboa and Hamilis, 2026/257, who use plain triples from correlation generators and
+2026/283; Boyle and others, 2026/257, who use plain triples from correlation generators and
 authenticate the result; and Hasler, 2026/3136, who uses half-authenticated ones. Only abstracts and
 extracts were read. If the idea holds, `mac` in §2 and the item counts in §6 would change.
 
@@ -185,7 +185,7 @@ reported as one.
 ## 6. What `BackendInfo` still lacks
 
 The issue asked for a preprocessing cost. That has landed: `requires_preprocessing:
-PreprocessingCost` (`backend.rs:614`, `:695`), with a budget in the requirement (`:1012`). Missing:
+PreprocessingCost` (`backend.rs`), with a budget in the requirement. Missing:
 
 ```rust
 pub struct BackendInfo {
@@ -237,14 +237,14 @@ uses a mask.
 Two mismatches in the existing types matter more than the new fields:
 
 1. **The named request cannot be met by plain SPDZ.**
-   `SecurityRequirement::dishonest_majority_malicious()` (`backend.rs:1115`) asks for *identifiable*
+   `SecurityRequirement::dishonest_majority_malicious()` (`backend.rs`) asks for *identifiable*
    abort and for attribution of the cheater. SPDZ gives neither. A correct SPDZ backend would be
    refused. Add a second constructor, `dishonest_majority_malicious_with_abort()`, with the floor
    `Abort(Selective)`, and keep the stricter one. The floor stays because a caller may rely on
    attribution. The documentation of the constructor now says this, and shows how to state the weaker
    request field by field.
 2. **The old enum gives a wrong name.** `malicious_security()` maps every detecting backend without
-   correction to `HonestMajorityAbort` (`backend.rs:479-499`), also with a dishonest majority. Add
+   correction to `HonestMajorityAbort` (`backend.rs`), also with a dishonest majority. Add
    `DishonestMajorityAbort`. This breaks callers that match on every variant.
 
 ## 7. Plan
@@ -262,7 +262,7 @@ Each step can be merged on its own. No step may advertise more than its tests an
 | 6 | Shuffle and joins without a dealer; homomorphic offline phase. | As step 2, for each operator. |
 
 Until step 5 the registry keeps refusing the request, as it does now
-(`select_fails_closed_on_dishonest_majority_malicious_over_shipped_set`, `backend.rs:2037`).
+(`select_fails_closed_on_dishonest_majority_malicious_over_shipped_set`, `backend.rs`).
 
 ## 8. Verdict
 
@@ -303,7 +303,7 @@ text. Numbers without a bracket in the text are ePrint numbers.
 2. Keller, Orsini, Scholl, *MASCOT*, CCS 2016, ePrint 2016/505.
 3. Keller, Pastro, Rotaru, *Overdrive: Making SPDZ Great Again*, EUROCRYPT 2018, ePrint 2017/1230.
 4. Rotaru, Smart, Tanguy, Vercauteren, Wood, *Actively Secure Setup for SPDZ*, J. Cryptology 2022,
-   ePrint 2019/1300, with a correction published in 2026.
+   ePrint 2019/1300. Correction: J. Cryptology 2026, doi 10.1007/s00145-026-09574-9.
 5. Boyle, Couteau, Gilboa, Ishai, Kohl, Scholl, *Efficient Pseudorandom Correlation Generators:
    Silent OT Extension and More*, CRYPTO 2019, ePrint 2019/448.
 6. The same authors, *Efficient Pseudorandom Correlation Generators from Ring-LPN*, CRYPTO 2020,
