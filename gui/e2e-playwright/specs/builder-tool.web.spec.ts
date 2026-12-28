@@ -155,8 +155,12 @@ test("without a pointer: list view, forms and the keyboard do the whole job", as
   await panel.getByRole("checkbox", { name: "?person" }).focus();
   await page.keyboard.press("Space");
   await panel.getByRole("group", { name: "Sort by" }).getByRole("button", { name: "?name" }).click();
+  const toFront = panel.getByRole("button", { name: "Move ?name left" });
+  await press(toFront, "Enter");
+  await expect(toFront).toHaveAttribute("aria-disabled", "true");
+  await expect(toFront).toBeFocused();
   await press(panel.getByRole("button", { name: "Preview", exact: true }), "Enter");
-  await expect(rows(page)).toHaveText([`<${EX}acme>"Bob"`, `<${EX}acme>"Cyd"`]);
+  await expect(rows(page)).toHaveText([`"Bob"<${EX}acme>`, `"Cyd"<${EX}acme>`]);
 
   // The canvas is operable from the keyboard as well.
   await press(panel.locator('[data-builder-view="canvas"]'), "Enter");
@@ -267,9 +271,12 @@ test("typed text: the canvas follows it, says when it cannot, and never loses it
   await expect(page.locator("#repl-query")).toHaveValue(beyond);
   await openBuilder(page);
 
-  await panel.getByRole("button", { name: "Go back to the canvas query" }).click();
+  await panel.getByRole("button", { name: "Go back to the canvas query" }).focus();
+  await page.keyboard.press("Enter");
   await expect(panel.locator("[data-builder-unshown]")).toHaveCount(0);
   await expect(sparql(page)).toHaveValue(/\?p foaf:name \?n \./);
+  // That button removed itself; the focus stays where it was.
+  await expect(panel.getByRole("region", { name: "SPARQL" })).toBeFocused();
   await panel.getByRole("button", { name: "Undo" }).click();
   await expect(sparql(page)).toHaveValue(beyond);
 
@@ -325,6 +332,16 @@ test("the draft belongs to its workspace and is there after a reload", async ({ 
   await expect(sparql(page)).toHaveValue(query);
   await expect(panel.locator('[data-canvas-node="?name"]').locator("xpath=..")).toHaveAttribute("transform", place!);
   await expectRows(page, [`<${EX}ada> "Ada"`, `<${EX}bob> "Bob"`, `<${EX}cyd> "Cyd"`]);
+});
+
+test("Undo keeps the focus when there is nothing left to undo", async ({ page }) => {
+  await startWithPeople(page);
+  const undo = panelOf(page).getByRole("button", { name: "Undo" });
+  await undo.focus();
+  await page.keyboard.press("Enter");
+  await expect(panelOf(page).locator("[data-builder-empty]")).toBeVisible();
+  await expect(undo).toHaveAttribute("aria-disabled", "true");
+  await expect(undo).toBeFocused();
 });
 
 test("shapes in the store add declared predicates, marked, with their real counts", async ({ page }) => {

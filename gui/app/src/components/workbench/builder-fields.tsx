@@ -19,6 +19,14 @@ import { useStoreTask, type StoreReader, type TaskState } from "@/lib/store-read
 export const FIELD =
   "h-7 min-w-0 rounded-md border bg-background px-1.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive";
 
+/**
+ * Props for a button that may switch itself off, for example Undo at the first change. A button
+ * that becomes `disabled` drops the keyboard focus; this one keeps it and does nothing.
+ */
+export function offWhen(off: boolean, onClick: () => void) {
+  return { "aria-disabled": off, onClick: off ? undefined : onClick, className: off ? "cursor-default opacity-40" : undefined };
+}
+
 /** Where the pickers read from. `reader` is null while there is nothing to read. */
 export interface PickerSource {
   reader: StoreReader | null;
@@ -272,6 +280,7 @@ export function IriPicker({
   suggestions,
   state,
   truncated,
+  note,
   chosen,
   onPick,
   autoFocus,
@@ -283,6 +292,8 @@ export function IriPicker({
   suggestions: readonly Suggestion[];
   state: Pick<TaskState<unknown>, "pending" | "error">;
   truncated: boolean;
+  /** Anything else to know about the list. */
+  note?: string;
   chosen?: string | null;
   onPick: (iri: string) => void;
   /** For a picker the user has just asked for. */
@@ -368,6 +379,7 @@ export function IriPicker({
       {shown.length === 0 && other === null && !state.pending && state.error === null ? (
         <p className="px-1.5 text-xs text-muted-foreground">{suggestions.length === 0 ? "None in the store" : "No match"}</p>
       ) : null}
+      {note === undefined ? null : <p className="px-1.5 text-[10px] text-muted-foreground">{note}</p>}
       {truncated ? (
         <p className="px-1.5 text-[10px] text-muted-foreground">Only the {suggestions.length.toLocaleString()} most frequent are listed.</p>
       ) : null}

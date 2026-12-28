@@ -483,4 +483,3 @@ export function renameAlias(model: BuilderModel, id: string, alias: string): Bui
 export function classesOf(model: BuilderModel, node: string): string[] {
   return model.statements.flatMap((s) => (s.kind === "class" && s.node === node ? [s.iri] : []));
 }
-

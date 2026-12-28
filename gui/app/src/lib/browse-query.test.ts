@@ -45,10 +45,10 @@ test("every filter constrains the same resource, joined with AND", () => {
     query,
     `SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE {
   ?s ${TYPE} <http://e/Person> .
-  ?s <http://e/age> ?f1 .
+  { SELECT DISTINCT ?s WHERE { ?s <http://e/age> ?f1 . } }
   ?s <http://e/city> "York"@en .
-  ?s <http://e/address> ?f3 . FILTER(isBlank(?f3))
-  ?s <http://e/owns> ?f4 . ?f4 ${TYPE} <http://e/Dog> .
+  { SELECT DISTINCT ?s WHERE { ?s <http://e/address> ?f3 . FILTER(isBlank(?f3)) } }
+  { SELECT DISTINCT ?s WHERE { ?s <http://e/owns> ?f4 . ?f4 ${TYPE} <http://e/Dog> . } }
 }`,
   );
 });
@@ -127,4 +127,6 @@ test("blank nodes are found through what names them", () => {
   const nested = entityBlankNodesQuery({ kind: "default" }, "http://e/a", 2, 10);
   assert.ok(nested.includes("<http://e/a> ?q1 ?b1 . FILTER(isBlank(?b1))"));
   assert.ok(nested.includes("?b1 ?q2 ?s . FILTER(isBlank(?s))"));
+  // The result and both steps are distinct, so paths to the same node do not multiply.
+  assert.equal(nested.match(/SELECT DISTINCT/g)?.length, 3);
 });

@@ -14,8 +14,8 @@ import type { Scope } from "@/lib/explore-query";
 export type ToolHandoff =
   /** Put the query in the editor. It is not run. */
   | { tool: "query"; query: string }
-  /** Show the graph a CONSTRUCT query builds. */
-  | { tool: "graph-view"; query: string }
+  /** Show the graph a CONSTRUCT query builds, cut (and said to be) after `limit` statements. */
+  | { tool: "graph-view"; query: string; limit: number }
   /** Derive the form for this IRI. */
   | { tool: "forms"; iri: string }
   /** Show these resources, or one of them. */

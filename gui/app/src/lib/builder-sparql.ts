@@ -75,7 +75,7 @@ export function isQueryIri(iri: string): boolean {
 }
 
 /** Local names written after a prefix. A safe part of what SPARQL allows; the rest stays full. */
-const LOCAL_NAME = /^[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/;
+const LOCAL_NAME = /^[A-Za-z0-9_](?:-*[A-Za-z0-9_])*$/;
 
 class TermWriter {
   private readonly bindings: PrefixBinding[];

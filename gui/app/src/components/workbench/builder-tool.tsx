@@ -20,7 +20,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { BuilderCanvas, type Selection } from "@/components/workbench/builder-canvas";
-import { FIELD } from "@/components/workbench/builder-fields";
+import { FIELD, offWhen } from "@/components/workbench/builder-fields";
 import { BuilderInspector, type Edit } from "@/components/workbench/builder-inspector";
 import { BuilderList } from "@/components/workbench/builder-list";
 import { BuilderOptions } from "@/components/workbench/builder-options";
@@ -44,7 +44,8 @@ import { initialState, reduceBuilder } from "@/lib/builder-state";
 import { useEngine, type SelectOutcome } from "@/lib/engine-context";
 import { DEFAULT_SCOPE, type Scope } from "@/lib/explore-query";
 import { classifyQuery } from "@/lib/query-form";
-import { useOnScreen, useStoreReader, useStoreTask, type StoreTask } from "@/lib/store-reader";
+import { useOnScreen, useStoreReader, useStoreTask } from "@/lib/store-reader";
+import type { StoreTask } from "@/lib/store-task";
 import { cn } from "@/lib/utils";
 import { useWorkspace } from "@/lib/workspace-context";
 
@@ -113,7 +114,7 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
   const viewProps = { model, selection, unused, onSelect: choose, onRemove: remove };
 
   return (
-    <div ref={panel} className="flex h-full flex-col" data-tool-panel="builder">
+    <div ref={panel} tabIndex={-1} className="flex h-full flex-col outline-none" data-tool-panel="builder" data-focus-home>
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-card px-3 py-1.5">
         <Workflow className="size-3.5 text-muted-foreground" aria-hidden />
         <h2 className="text-xs font-medium">Query builder</h2>
@@ -124,14 +125,14 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
           <Button size="sm" variant="outline" onClick={() => addTerm({ kind: "iri", iri: "" })}>
             <Plus className="size-3.5" /> Value
           </Button>
-          <Button size="sm" variant="ghost" disabled={model.nodes.length === 0} onClick={() => edit(clearPattern)}>
+          <Button size="sm" variant="ghost" {...offWhen(model.nodes.length === 0, () => edit(clearPattern))}>
             <Trash2 className="size-3.5" /> Clear
           </Button>
         </div>
-        <Button size="sm" variant="ghost" disabled={state.past.length === 0} onClick={() => dispatch({ type: "undo" })}>
+        <Button size="sm" variant="ghost" {...offWhen(state.past.length === 0, () => dispatch({ type: "undo" }))}>
           <Undo2 className="size-3.5" /> Undo
         </Button>
-        <Button size="sm" variant="ghost" disabled={state.future.length === 0} onClick={() => dispatch({ type: "redo" })}>
+        <Button size="sm" variant="ghost" {...offWhen(state.future.length === 0, () => dispatch({ type: "redo" }))}>
           <Redo2 className="size-3.5" /> Redo
         </Button>
         <div className="ml-auto flex items-center gap-2">
@@ -225,7 +226,7 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
       </div>
 
       <div className="flex min-h-0 flex-[2]">
-        <section aria-label="SPARQL" className="flex min-w-0 flex-1 flex-col border-r">
+        <section aria-label="SPARQL" tabIndex={-1} className="flex min-w-0 flex-1 flex-col border-r outline-none" data-focus-home>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-card px-3 py-1">
             <h3 className="text-xs font-medium">SPARQL</h3>
             <RunLocationBadge query={text} />
@@ -295,7 +296,8 @@ const MAX_GRAPH_OPTIONS = 500;
 function GraphSelect({ model, edit, disabled }: { model: BuilderModel; edit: Edit; disabled: boolean }) {
   const { graphs } = useEngine();
   // A graph named by a blank node has no IRI to query by (its label holds no colon).
-  const named = graphs.flatMap((g) => (g.graph?.includes(":") ? [g.graph] : [])).slice(0, MAX_GRAPH_OPTIONS);
+  const all = graphs.flatMap((g) => (g.graph?.includes(":") ? [g.graph] : []));
+  const named = all.slice(0, MAX_GRAPH_OPTIONS);
   if (model.graph !== null && !named.includes(model.graph)) named.unshift(model.graph);
   if (named.length === 0) return null;
   return (
@@ -316,6 +318,7 @@ function GraphSelect({ model, edit, disabled }: { model: BuilderModel; edit: Edi
           <option key={g}>{g}</option>
         ))}
       </select>
+      {all.length > MAX_GRAPH_OPTIONS ? <span>first {MAX_GRAPH_OPTIONS} graphs listed</span> : null}
     </label>
   );
 }

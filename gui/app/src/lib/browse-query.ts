@@ -91,6 +91,9 @@ export function expandPrefixedName(text: string): string | null {
   return ns ? ns.iri + m[2] : null;
 }
 
+/** The different `?s` of a pattern: a resource with many matching values still counts once. */
+const subjects = (pattern: string) => `{ SELECT DISTINCT ?s WHERE { ${pattern} } }`;
+
 function textFilter(
   triple: TriplePattern,
   filter: Extract<BrowseFilter, { kind: "text" }>,
@@ -112,7 +115,7 @@ function textFilter(
     const values = matches.map(constantToken).filter((t): t is string => t !== null);
     byText = `{ VALUES ?textV { ${values.join(" ")} } ${triple("?s", "?textQ", "?textV")} }`;
   }
-  return `{ SELECT DISTINCT ?s WHERE { ${byIri} UNION ${byText} } }`;
+  return subjects(`${byIri} UNION ${byText}`);
 }
 
 /**
@@ -134,19 +137,23 @@ export function resourcePattern(
         case "class":
           return triple("?s", TYPE, iriToken(filter.iri));
         case "predicate":
-          return triple("?s", iriToken(filter.iri), `?f${i}`);
+          return subjects(triple("?s", iriToken(filter.iri), `?f${i}`));
         case "value": {
           const value = constantToken(filter.value);
           if (value === null) throw new Error("This value cannot be used as a filter.");
           return triple("?s", iriToken(filter.predicate), value);
         }
         case "blank-value":
-          return `${triple("?s", iriToken(filter.predicate), `?f${i}`)} FILTER(isBlank(?f${i}))`;
+          return subjects(
+            `${triple("?s", iriToken(filter.predicate), `?f${i}`)} FILTER(isBlank(?f${i}))`,
+          );
         case "links-to": {
           const predicate = filter.predicate === undefined ? `?p${i}` : iriToken(filter.predicate);
           // An instance is not "linked to" owl:Class just because its type is a class.
           const notType = filter.predicate === undefined ? ` FILTER(?p${i} != ${TYPE})` : "";
-          return `${triple("?s", predicate, `?f${i}`)}${notType} ${triple(`?f${i}`, TYPE, iriToken(filter.iri))}`;
+          return subjects(
+            `${triple("?s", predicate, `?f${i}`)}${notType} ${triple(`?f${i}`, TYPE, iriToken(filter.iri))}`,
+          );
         }
       }
     })
@@ -234,6 +241,13 @@ export function blankValueCountQuery(selection: Selection, predicate: string): s
   });
 }
 
+/** The first `limit` different statements a pattern over `?s ?p ?o` finds, as a graph. */
+function graphOf(pattern: string, limit: number): string {
+  return `CONSTRUCT { ?s ?p ?o } WHERE { SELECT DISTINCT ?s ?p ?o WHERE {
+  ${pattern}
+} LIMIT ${limit} }`;
+}
+
 /** Everything known about the resources on one page, for the Graph view. */
 export function neighbourhoodQuery(
   selection: Selection,
@@ -241,10 +255,11 @@ export function neighbourhoodQuery(
   offset: number,
   limit: number,
 ): string {
-  return `CONSTRUCT { ?s ?p ?o } WHERE {
-  { ${resourcePageQuery(selection, pageSize, offset)} }
-  ${triplePattern(selection.scope)("?s", "?p", "?o")}
-} LIMIT ${limit}`;
+  return graphOf(
+    `{ ${resourcePageQuery(selection, pageSize, offset)} }
+  ${triplePattern(selection.scope)("?s", "?p", "?o")}`,
+    limit,
+  );
 }
 
 // ── Entity page ─────────────────────────────────────────────────────────────────────────────
@@ -286,15 +301,14 @@ export function entityBlankNodesQuery(
   limit: number,
 ): string {
   const triple = triplePattern(scope);
-  const steps: string[] = [];
-  let from = iriToken(iri);
-  for (let i = 1; i <= depth; i++) {
-    const to = i === depth ? "?s" : `?b${i}`;
-    steps.push(`${triple(from, `?q${i}`, to)} FILTER(isBlank(${to}))`);
-    from = to;
-  }
+  // Each step keeps its nodes once, so the work follows the nodes reached, not the paths to them.
+  const reached = (at: number): string => {
+    const [from, before] = at === 1 ? [iriToken(iri), ""] : [`?b${at - 1}`, `${reached(at - 1)} `];
+    const to = at === depth ? "?s" : `?b${at}`;
+    return `{ SELECT DISTINCT ${to} WHERE { ${before}${triple(from, `?q${at}`, to)} FILTER(isBlank(${to})) } }`;
+  };
   return `SELECT DISTINCT ?s ?p ?o WHERE {
-  ${steps.join("\n  ")}
+  ${reached(depth)}
   ${triple("?s", "?p", "?o")}
 } ORDER BY ?s ?p ?o LIMIT ${limit}`;
 }
@@ -311,11 +325,12 @@ export function blankSourceParentsQuery(scope: Scope, iri: string, limit: number
 /** The entity and its direct neighbours, for the Graph view. */
 export function entityGraphQuery(scope: Scope, iri: string, limit: number): string {
   const node = iriToken(iri);
-  return `CONSTRUCT { ${node} ?p ?o . ?s ?q ${node} } WHERE {
-  { ${entityPattern(scope, iri, "out")} }
+  return graphOf(
+    `{ ${entityPattern(scope, iri, "out")} BIND(${node} AS ?s) }
   UNION
-  { ${triplePattern(scope)("?s", "?q", node)} }
-} LIMIT ${limit}`;
+  { ${entityPattern(scope, iri, "in")} BIND(${node} AS ?o) }`,
+    limit,
+  );
 }
 
 /** The entity's own statements, for the Query tool. */

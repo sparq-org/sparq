@@ -697,15 +697,18 @@ export function QueryWorkbench() {
 
   const handoff = useHandoff("query");
   const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const [handedQuery, setHandedQuery] = React.useState<string | null>(null);
   // Hydrate once per workspace id, preserving in-progress edits within the same workspace.
   if (workspace && loadedWorkspaceId !== workspace.id) {
     setLoadedWorkspaceId(workspace.id);
     setQuery(workspace.editor.query);
   } else if (handoff && handoff.seq !== appliedHandoff) {
     // A query opened from another tool replaces the editor text, which stays in Recent queries.
-    // It waits for the restore above, so the text it replaces is the saved one.
+    // It waits for the restore above, so the text it replaces is the saved one. A query another
+    // tool put here that nobody changed is not worth a place in that short list.
     setAppliedHandoff(handoff.seq);
-    setRecentQueries((prev) => pushRecentQuery(prev, query, handoff.at));
+    if (query !== handedQuery) setRecentQueries((prev) => pushRecentQuery(prev, query, handoff.at));
+    setHandedQuery(handoff.query);
     setQuery(handoff.query);
   }
 

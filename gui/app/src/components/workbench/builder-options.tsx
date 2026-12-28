@@ -6,9 +6,10 @@
 import * as React from "react";
 import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 
-import { CheckedField, FIELD } from "@/components/workbench/builder-fields";
+import { CheckedField, FIELD, offWhen } from "@/components/workbench/builder-fields";
 import type { Edit } from "@/components/workbench/builder-inspector";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import {
   addAggregate,
   addBranch,
@@ -80,11 +81,14 @@ export function BuilderOptions({ model, edit }: { model: BuilderModel; edit: Edi
   );
 }
 
-function SmallButton({ label, children, ...props }: { label: string } & React.ComponentProps<"button">) {
+function SmallButton({ label, children, className, ...props }: { label: string } & React.ComponentProps<"button">) {
   return (
     <button
       type="button"
-      className="rounded p-1 text-muted-foreground hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-30"
+      className={cn(
+        "rounded p-1 text-muted-foreground hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring",
+        className,
+      )}
       aria-label={label}
       title={label}
       {...props}
@@ -148,10 +152,10 @@ function Columns({ model, edit, variables }: { model: BuilderModel; edit: Edit; 
               </label>
               {shown ? (
                 <>
-                  <SmallButton label={`Move ?${name} left`} disabled={i === 0} onClick={() => set(swap(columns, i, i - 1))}>
+                  <SmallButton label={`Move ?${name} left`} {...offWhen(i === 0, () => set(swap(columns, i, i - 1)))}>
                     <ArrowUp className="size-3" aria-hidden />
                   </SmallButton>
-                  <SmallButton label={`Move ?${name} right`} disabled={i === columns.length - 1} onClick={() => set(swap(columns, i, i + 1))}>
+                  <SmallButton label={`Move ?${name} right`} {...offWhen(i === columns.length - 1, () => set(swap(columns, i, i + 1)))}>
                     <ArrowDown className="size-3" aria-hidden />
                   </SmallButton>
                 </>

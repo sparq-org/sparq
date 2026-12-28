@@ -71,7 +71,7 @@ import {
   type ValueType,
 } from "@/lib/builder-schema";
 import { shortIri, XSD } from "@/lib/builder-sparql";
-import { bounded } from "@/lib/explore-query";
+import { bounded, type Bounded } from "@/lib/explore-query";
 import { countedIris } from "@/lib/overview-model";
 
 export type Edit = (change: (model: BuilderModel) => BuilderModel, tag?: string) => void;
@@ -79,6 +79,11 @@ export type Edit = (change: (model: BuilderModel) => BuilderModel, tag?: string)
 const MAX_CHOICES = 200;
 const MAX_SHAPE_ROWS = 500;
 const NO_ROWS: SparqlBinding[] = [];
+/** Properties the SHACL shapes in the store declare for a class. */
+type Shapes = Bounded<ShapeProperty>;
+const NO_SHAPES: Shapes = { rows: [], truncated: false };
+const shapesNote = ({ truncated }: Shapes) =>
+  truncated ? `The shapes for this class say more than is read here (first ${MAX_SHAPE_ROWS} statements).` : undefined;
 
 interface EditorProps {
   model: BuilderModel;
@@ -102,11 +107,11 @@ export function BuilderInspector({ selection, ...props }: EditorProps & { select
 
 // ── Choices from the store ──────────────────────────────────────────────────────────────────
 
-function useClassChoices(source: PickerSource, context: NodeContext, shapes: readonly ShapeProperty[]) {
+function useClassChoices(source: PickerSource, context: NodeContext, shapes: Shapes) {
   const state = useRows(source, classChoicesQuery(source.scope, context, MAX_CHOICES + 1));
   return React.useMemo(() => {
     const observed = bounded(countedIris(state.data ?? NO_ROWS, "c"), MAX_CHOICES);
-    const declared = shapes.flatMap((s) =>
+    const declared = shapes.rows.flatMap((s) =>
       context.kind === "reached" && s.path === context.predicate && s.class !== undefined
         ? [{ iri: s.class, name: s.name }]
         : [],
@@ -115,19 +120,23 @@ function useClassChoices(source: PickerSource, context: NodeContext, shapes: rea
   }, [state, shapes, context]);
 }
 
-function usePredicateChoices(source: PickerSource, query: string, shapes: readonly ShapeProperty[]) {
+function usePredicateChoices(source: PickerSource, query: string, shapes: Shapes) {
   const state = useRows(source, query);
   return React.useMemo(() => {
     const observed = bounded(countedIris(state.data ?? NO_ROWS, "p"), MAX_CHOICES);
-    const declared = shapes.map((s) => ({ iri: s.path, name: s.name }));
+    const declared = shapes.rows.map((s) => ({ iri: s.path, name: s.name }));
     return { state, truncated: observed.truncated, suggestions: mergeSuggestions(observed, declared) };
   }, [state, shapes]);
 }
 
 /** What the SHACL shapes in the store say about a class (nothing without a class). */
-function useShapes(source: PickerSource, classIri: string | null): ShapeProperty[] {
-  const { data } = useRows(source, classIri === null ? null : shapePropertiesQuery(classIri, MAX_SHAPE_ROWS));
-  return React.useMemo(() => (classIri === null ? [] : readShapeProperties(data ?? NO_ROWS)), [classIri, data]);
+function useShapes(source: PickerSource, classIri: string | null): Shapes {
+  const { data } = useRows(source, classIri === null ? null : shapePropertiesQuery(classIri, MAX_SHAPE_ROWS + 1));
+  return React.useMemo(() => {
+    if (classIri === null) return NO_SHAPES;
+    const { rows, truncated } = bounded(data ?? NO_ROWS, MAX_SHAPE_ROWS);
+    return { rows: readShapeProperties(rows), truncated };
+  }, [classIri, data]);
 }
 
 /** A context that only changes when what it says does, so typing elsewhere re-reads nothing. */
@@ -150,7 +159,6 @@ function Section({ title, children, ...rest }: { title: string } & React.Compone
 }
 
 const ANYWHERE: NodeContext = { kind: "any" };
-const NO_SHAPES: ShapeProperty[] = [];
 
 /** Shown when nothing is selected: the ways to put something on the canvas. */
 function NewNode({ source, edit, select, model }: EditorProps) {
@@ -345,6 +353,7 @@ function ClassChoices({
       label="Class"
       context={describeContext(context)}
       suggestions={suggestions}
+      note={shapesNote(shapes)}
       state={state}
       truncated={truncated}
       onPick={onPick}
@@ -361,13 +370,13 @@ function AddLink({ node, model, source, edit }: Omit<EditorProps, "select"> & { 
   const caption = React.useMemo(() => modelCaptions(model), [model]);
   const own = useContextOf(model, node.id);
   const far = useContextOf(model, other === NEW ? "" : other);
-  const shapes = useShapes(source, direction === "out" ? classOfContext(own) : null);
+  const shapes = useShapes(source, direction === "out" && other === NEW ? classOfContext(own) : null);
   const [from, to] = direction === "out" ? [own, far] : [far, own];
   const query =
     other === NEW
       ? predicateChoicesQuery(source.scope, own, direction, MAX_CHOICES + 1)
       : betweenChoicesQuery(source.scope, from, to, MAX_CHOICES + 1);
-  const { state, truncated, suggestions } = usePredicateChoices(source, query, other === NEW ? shapes : NO_SHAPES);
+  const { state, truncated, suggestions } = usePredicateChoices(source, query, shapes);
 
   const link = (predicate: PredicateTerm) => {
     setOther(NEW);
@@ -411,6 +420,7 @@ function AddLink({ node, model, source, edit }: Omit<EditorProps, "select"> & { 
         label="Predicate"
         context={other === NEW ? describeContext(own) : "between these two, by statement"}
         suggestions={suggestions}
+        note={shapesNote(shapes)}
         state={state}
         truncated={truncated}
         onPick={(iri) => link({ kind: "iri", iri })}
@@ -533,6 +543,7 @@ function LinkEditor({ link, model, source, edit, select }: EditorProps & { link:
           label="Predicate"
           context="between these two, by statement"
           suggestions={suggestions}
+          note={shapesNote(shapes)}
           state={state}
           truncated={truncated}
           chosen={predicate?.kind === "iri" ? predicate.iri : null}
@@ -634,8 +645,11 @@ function Filters({
   const context = useContextOf(model, node?.id ?? "");
   // Only what a link reaches can be a literal; a node with a class is a resource.
   const reads = node !== null && context.kind === "reached";
-  const { data, pending } = useRows(source, reads ? valueTypesQuery(source.scope, context, MAX_VALUE_TYPES) : null);
-  const types = React.useMemo(() => (reads ? readValueTypes(data ?? NO_ROWS) : []), [reads, data]);
+  const { data, pending } = useRows(source, reads ? valueTypesQuery(source.scope, context, MAX_VALUE_TYPES + 1) : null);
+  const { rows: types, truncated } = React.useMemo(
+    () => bounded(reads ? readValueTypes(data ?? NO_ROWS) : [], MAX_VALUE_TYPES),
+    [reads, data],
+  );
   const filters = model.filters.filter((f) => f.variable === variable);
   const start: Condition = isOrdered(types[0]?.datatype ?? "")
     ? { kind: "compare", operator: ">=", value: firstValue(types) }
@@ -648,6 +662,7 @@ function Filters({
           {types
             .map((t) => `${t.language === undefined ? shortIri(t.datatype) : `text @${t.language}`} (${t.count.toLocaleString()})`)
             .join(", ")}
+          {truncated ? ", and more" : ""}
         </p>
       ) : null}
       {filters.map((f) => (

@@ -8,12 +8,7 @@ import * as React from "react";
 import type { SparqlBinding } from "@sparq/client";
 
 import { useEngine } from "@/lib/engine-context";
-
-/**
- * Above this many quads a tool asks before it reads the store. Each query runs on the tab's
- * main thread and cannot be interrupted, so a very large store can pause the interface.
- */
-export const AUTO_READ_MAX_QUADS = 250_000;
+import { mustAskToRead, startTask, type StoreTask, type TaskResult } from "@/lib/store-task";
 
 /** Reads the store as it was when the reader was made; a new store gives a new reader. */
 export interface StoreReader {
@@ -34,13 +29,12 @@ const nextTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export function useStoreReader(): StoreReaderState {
   const { run, status, storeEpoch, storeSize, inferenceMode, inferenceStatus } = useEngine();
-  const [approved, setApproved] = React.useState(false);
-  const approve = React.useCallback(() => setApproved(true), []);
+  const [agreedSize, setAgreedSize] = React.useState<number | null>(null);
 
   // With inference on, queries read the derived closure, so wait for that closure.
   const ready =
     status.kind === "ready" && (inferenceMode === "off" || inferenceStatus.kind !== "loading");
-  const isLarge = storeSize > AUTO_READ_MAX_QUADS && !approved;
+  const isLarge = mustAskToRead(storeSize, agreedSize);
 
   const reader = React.useMemo<StoreReader | null>(() => {
     if (!ready || isLarge) return null;
@@ -59,11 +53,12 @@ export function useStoreReader(): StoreReaderState {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [run, ready, isLarge, storeEpoch, inferenceStatus]);
 
-  return { reader, largeStore: ready && isLarge ? { size: storeSize, approve } : null };
+  return {
+    reader,
+    largeStore:
+      ready && isLarge ? { size: storeSize, approve: () => setAgreedSize(storeSize) } : null,
+  };
 }
-
-/** The store work behind one view. A new function means a new question. */
-export type StoreTask<T> = (signal: AbortSignal) => Promise<T>;
 
 export interface TaskState<T> {
   /** The last answer. While `pending`, it is the previous one: show it as out of date. */
@@ -77,26 +72,14 @@ export interface TaskState<T> {
  * late answer is dropped. A finished task is not run again when the tab is hidden and shown.
  */
 export function useStoreTask<T>(task: StoreTask<T> | null, active: boolean): TaskState<T> {
-  const [settled, setSettled] = React.useState<{
-    task: StoreTask<T>;
-    data: T | null;
-    error: string | null;
-  } | null>(null);
+  const [settled, setSettled] = React.useState<
+    (TaskResult<T> & { task: StoreTask<T> }) | null
+  >(null);
 
   const isSettled = task !== null && settled?.task === task;
   React.useEffect(() => {
     if (task === null || !active || isSettled) return;
-    const controller = new AbortController();
-    task(controller.signal).then(
-      (data) => {
-        if (!controller.signal.aborted) setSettled({ task, data, error: null });
-      },
-      (cause: unknown) => {
-        if (controller.signal.aborted) return;
-        setSettled({ task, data: null, error: cause instanceof Error ? cause.message : String(cause) });
-      },
-    );
-    return () => controller.abort();
+    return startTask(task, (result) => setSettled({ ...result, task }));
   }, [task, active, isSettled]);
 
   return {
