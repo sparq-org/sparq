@@ -320,3 +320,34 @@ fn the_mode_a_name_requires_depends_on_the_system() {
         }
     }
 }
+
+#[test]
+fn kept_views_are_bounded_in_number_and_in_size() {
+    let views = AcpViews::new(3, 300);
+    let keep = |subject: &str, bytes: usize| {
+        let documents = vec![(format!("{subject}.acr"), None)];
+        views.insert(subject.into(), documents, bytes, Arc::new(View::Withheld));
+    };
+    let kept = || {
+        let entries = views.entries.lock().unwrap();
+        let sum: usize = entries.by_subject.values().map(|e| e.bytes).sum();
+        assert_eq!(entries.bytes, sum);
+        let mut kept: Vec<_> = entries.by_subject.keys().cloned().collect();
+        kept.sort();
+        kept.concat()
+    };
+    for subject in ["a", "b", "c"] {
+        keep(subject, 1);
+    }
+    assert!(views.get("a").is_some());
+    keep("d", 1);
+    assert_eq!(kept(), "acd", "the longest unused one goes");
+    keep("e", 3 * BYTES_PER_VIEW - 1);
+    assert_eq!(kept(), "de", "as many go as the new one needs room for");
+    keep("f", 3 * BYTES_PER_VIEW + 1);
+    assert_eq!(kept(), "de", "one that never fits is not kept");
+    keep("e", 1);
+    assert_eq!(kept(), "de", "a view replaces the one it is newer than");
+    views.invalidate("d.acr");
+    assert_eq!(kept(), "e");
+}

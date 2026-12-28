@@ -73,5 +73,6 @@ Nothing is converted. Write the `.acr`s before switching a storage that has `.ac
 for resources that were created under names ending in `.acr` while WAC was in force: they are
 ordinary resources there, writable without Control, and become ACRs with the switch.
 
-`SOLID_SERVER_ACL_CACHE_CAPACITY` also bounds the evaluated ACRs kept in memory. Each is used only
-while the store reports the same version of every document behind it.
+`SOLID_SERVER_ACL_CACHE_CAPACITY` also bounds the evaluated ACRs kept in memory, in number and, in
+proportion, in total size. Each is used only while the store reports the same version of every
+document behind it.

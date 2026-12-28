@@ -73,6 +73,11 @@ pub(crate) fn add_support_links(headers: &mut HeaderMap) {
 /// grants nothing.
 pub const MAX_REFERENCED_DOCUMENTS: usize = 16;
 
+/// What one kept view may hold on average, in bytes of N-Quads: all of them together hold at most
+/// this times their capacity. An ACR's writer chooses its size, so a bound on the number alone would
+/// not bound the memory.
+const BYTES_PER_VIEW: usize = 4096;
+
 /// Whether `iri` names an access control document of either system.
 pub(super) fn is_control_document(iri: &str) -> bool {
     iri.ends_with(ACR_SUFFIX) || iri.ends_with(ACL_SUFFIX)
@@ -122,6 +127,7 @@ enum View {
 struct Entry {
     documents: Versions,
     view: Arc<View>,
+    bytes: usize,
     inserted_at: i64,
     last_access: u64,
 }
@@ -129,7 +135,17 @@ struct Entry {
 #[derive(Default)]
 struct Entries {
     by_subject: HashMap<String, Entry>,
+    /// The sum over `by_subject`.
+    bytes: usize,
     clock: u64,
+}
+
+impl Entries {
+    fn remove(&mut self, subject: &str) {
+        if let Some(entry) = self.by_subject.remove(subject) {
+            self.bytes -= entry.bytes;
+        }
+    }
 }
 
 /// The evaluated ACRs kept for reuse, and the bound on evaluating new ones.
@@ -169,37 +185,39 @@ impl AcpViews {
         let tick = entries.clock;
         let entry = entries.by_subject.get_mut(subject)?;
         if crate::clock::epoch_secs() >= entry.inserted_at.saturating_add(self.ttl_secs) {
-            entries.by_subject.remove(subject);
+            entries.remove(subject);
             return None;
         }
         entry.last_access = tick;
         Some((entry.documents.clone(), entry.view.clone()))
     }
 
-    fn insert(&self, subject: String, documents: Versions, view: Arc<View>) {
-        if self.capacity == 0 {
+    /// Keep `view`, which holds `bytes` of N-Quads, in place of the longest unused ones.
+    fn insert(&self, subject: String, documents: Versions, bytes: usize, view: Arc<View>) {
+        let most = self.capacity.saturating_mul(BYTES_PER_VIEW);
+        if self.capacity == 0 || bytes > most {
             return;
         }
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
+        entries.remove(&subject);
+        while entries.by_subject.len() >= self.capacity || entries.bytes > most - bytes {
+            let oldest = entries.by_subject.iter().min_by_key(|(_, e)| e.last_access);
+            let Some(oldest) = oldest.map(|(subject, _)| subject.clone()) else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
         entries.clock += 1;
+        entries.bytes += bytes;
         let entry = Entry {
             documents,
             view,
+            bytes,
             inserted_at: crate::clock::epoch_secs(),
             last_access: entries.clock,
         };
-        if !entries.by_subject.contains_key(&subject) && entries.by_subject.len() >= self.capacity {
-            let oldest = entries
-                .by_subject
-                .iter()
-                .min_by_key(|(_, e)| e.last_access)
-                .map(|(k, _)| k.clone());
-            if let Some(oldest) = oldest {
-                entries.by_subject.remove(&oldest);
-            }
-        }
         entries.by_subject.insert(subject, entry);
     }
 
@@ -207,9 +225,16 @@ impl AcpViews {
     /// already keeps such a view from being used.
     pub(crate) fn invalidate(&self, document: &str) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries
-                .by_subject
-                .retain(|_, e| e.documents.iter().all(|(iri, _)| iri != document));
+            let Entries {
+                by_subject, bytes, ..
+            } = &mut *entries;
+            by_subject.retain(|_, e| {
+                let keep = e.documents.iter().all(|(iri, _)| iri != document);
+                if !keep {
+                    *bytes -= e.bytes;
+                }
+                keep
+            });
         }
     }
 }
@@ -405,8 +430,10 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
             return Ok(Some(Standing { subject, view }));
         }
         let documents = loaded.versions.clone();
-        let view = Arc::new(evaluate(loaded, &subject, permit).await?);
-        self.views.insert(subject.clone(), documents, view.clone());
+        let (view, bytes) = evaluate(loaded, &subject, permit).await?;
+        let view = Arc::new(view);
+        self.views
+            .insert(subject.clone(), documents, bytes, view.clone());
         Ok(Some(Standing { subject, view }))
     }
 
@@ -661,15 +688,16 @@ async fn build<T: Send + 'static>(
     .map_err(|e| ServerError::AuthorizationUnavailable(e.to_string()))
 }
 
-/// Evaluate `loaded` for `subject`. What the documents themselves rule out is a view that grants
-/// nothing; running out of time is an error, since the same documents may do another time.
+/// Evaluate `loaded` for `subject`, and say how many bytes of N-Quads the view holds. What the
+/// documents themselves rule out is a view that grants nothing; running out of time is an error,
+/// since the same documents may do another time.
 async fn evaluate(
     mut loaded: Loaded,
     subject: &str,
     permit: OwnedSemaphorePermit,
-) -> Result<View, ServerError> {
+) -> Result<(View, usize), ServerError> {
     if loaded.withheld || loaded.uses_unsupported_matcher() {
-        return Ok(View::Withheld);
+        return Ok((View::Withheld, 0));
     }
     let names_mode = |t: &Triple, predicate: &str, mode: AccessMode| {
         t.predicate.as_str().strip_prefix(ACP) == Some(predicate)
@@ -696,6 +724,7 @@ async fn evaluate(
         }
         loaded.nquads() + &holds
     });
+    let bytes = dataset.len() + writers_append.as_ref().map_or(0, String::len);
     let built = build(permit, move || {
         let pod = |nquads: &str| {
             let mut pod = PodStore::new(Graph::load_dataset(nquads, "nquads")?);
@@ -709,9 +738,9 @@ async fn evaluate(
     })
     .await?;
     match built {
-        Ok(view) => Ok(view),
+        Ok(view) => Ok((view, bytes)),
         Err(e) if is_transient(&e) => Err(ServerError::AuthorizationUnavailable(e)),
-        Err(_) => Ok(View::Withheld),
+        Err(_) => Ok((View::Withheld, 0)),
     }
 }
 
