@@ -75,14 +75,20 @@ export function StatusBar() {
   const osReported = diskBytes !== null;
   const displayBytes = osReported ? diskBytes : storeBytes;
   return (
-    <footer className="sq-statusbar flex h-7 shrink-0 items-center gap-4 whitespace-nowrap border-t px-3 font-mono text-[11px] text-muted-foreground">
+    // Focusable by script: the stream chip hands its focus over when it goes. Items that may get
+    // long shrink, so that the figures at the right edge stay in view.
+    <footer
+      tabIndex={-1}
+      aria-label="Status bar"
+      className="sq-statusbar flex h-7 shrink-0 items-center gap-4 whitespace-nowrap border-t px-3 font-mono text-[11px] text-muted-foreground"
+    >
       <span
-        className="tabular text-primary"
+        className="tabular shrink-0 text-primary"
         title="Wall-clock latency of the last query (performance.now) — measured, not a benchmark"
       >
         {lastLatencyMs === null ? "— ms" : `${lastLatencyMs.toFixed(1)} ms`}
       </span>
-      <span className="tabular" title="Rows / triples returned by the last run">
+      <span className="tabular shrink-0" title="Rows / triples returned by the last run">
         {lastRowCount === null ? "— rows" : `${lastRowCount.toLocaleString()} rows`}
       </span>
       <span className="min-w-0 truncate" title="Where queries run">target: local · in-tab WASM</span>
@@ -102,7 +108,7 @@ export function StatusBar() {
           quota exhausted by a large snapshot. Without this the app keeps its in-memory state but
           the on-launch restore silently reloads an older snapshot. */}
       {saveError !== null && (
-        <span className="text-destructive" title={saveError} data-workspace-save-error>
+        <span className="min-w-0 truncate text-destructive" title={saveError} data-workspace-save-error>
           save failed — workspace not persisted
         </span>
       )}
@@ -112,7 +118,7 @@ export function StatusBar() {
 
       <StreamIndicator />
 
-      <span className="tabular" title="Quads in the live store (default + every named graph)">
+      <span className="tabular shrink-0" title="Quads in the live store (default + every named graph)">
         {storeSize.toLocaleString()} quads
       </span>
 
@@ -122,7 +128,7 @@ export function StatusBar() {
       {/* [OPUS-4.8] sq-vw3ax (#820) + sq-cno90 (#820 follow-up) — the disk gauge: the OS-reported
           on-disk footprint in the desktop shell, else the snapshot-bytes estimate (≈) on the web. */}
       <span
-        className="flex items-center gap-1.5"
+        className="flex shrink-0 items-center gap-1.5"
         title={
           osReported
             ? `Workspace store on disk: ${displayBytes.toLocaleString()} bytes — OS-reported size of the app-data workspaces/ dir`

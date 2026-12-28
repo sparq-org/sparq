@@ -1,4 +1,5 @@
-// Reading an imported file again from disk (File System Access API), in the browser persona.
+// Reading an imported source again, in the browser persona: a file from disk (File System Access
+// API), or a URL. And dropping files on the workbench, next to those picked in the drawer.
 //
 // The "disk" is the origin-private file system: its handles are the real thing, can be kept in
 // IndexedDB and survive a reload, and need no dialog. Only what would open a dialog is stubbed.
@@ -55,6 +56,7 @@ const rereadButton = (page: Page, name: string) =>
 async function reread(page: Page, name: string, outcome: "ok" | "error", message: string | RegExp) {
   await rereadButton(page, name).click();
   await expect(row(page, name).locator(`[data-source-outcome="${outcome}"]`)).toHaveText(message);
+  await expect(rereadButton(page, name)).toBeFocused();
 }
 
 /** The names of everything in the files' namespace. */
@@ -107,12 +109,10 @@ test("a picked file is read again after a reload, and only its own data is repla
   expect(Number(await storeSize(page))).toBe(Number(sample) + 1);
 });
 
-test("a compressed file dropped on the workbench is imported, listed and read again", async ({
-  page,
-}) => {
-  await write(page, "d.ttl.gz", `${PREFIX}ex:a ex:name "Ann" .`, { gzip: true });
-  await page.evaluate(async () => {
-    const handle = await (await navigator.storage.getDirectory()).getFileHandle("d.ttl.gz");
+/** Drop the file `name` on the workbench, outside the drawer. */
+const drop = (page: Page, name: string) =>
+  page.evaluate(async (name) => {
+    const handle = await (await navigator.storage.getDirectory()).getFileHandle(name);
     const transfer = new DataTransfer();
     transfer.items.add(await handle.getFile());
     // A drag made by a script has no file on disk behind it.
@@ -123,7 +123,13 @@ test("a compressed file dropped on the workbench is imported, listed and read ag
       target.dispatchEvent(event);
       if (!event.defaultPrevented) throw new Error(`${type} was left to the browser`);
     }
-  });
+  }, name);
+
+test("a compressed file dropped on the workbench is imported, listed and read again", async ({
+  page,
+}) => {
+  await write(page, "d.ttl.gz", `${PREFIX}ex:a ex:name "Ann" .`, { gzip: true });
+  await drop(page, "d.ttl.gz");
   const drawer = page.locator("[data-import-drawer]");
   await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();
   await expect(drawer.locator('[data-file-row="d.ttl.gz"]')).toContainText("1 quad imported");
@@ -186,6 +192,7 @@ test("access to a file ends with a click, or with its workspace", async ({ page 
 
   await page.getByRole("button", { name: "Forget the file a.ttl" }).click();
   await expect(rereadButton(page, "a.ttl")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Imports" })).toBeFocused();
   await expect(row(page, "a.ttl")).toBeVisible();
   await expect.poll(() => rememberedFiles(page)).toBe(1);
   await expectNames(page, ["Ann", "Bob"]);
@@ -234,4 +241,162 @@ test("unnamed nodes imported on two visits stay two nodes", async ({ page }) => 
     .fill("ASK { ?s <http://example.org/disk#name> 'Ann', 'Bob' }");
   await page.getByRole("button", { name: "Run query", exact: true }).click();
   await expect(page.locator('[data-result-kind="ask"]')).toContainText("false");
+});
+
+const pick = (page: Page, name: string, text: string) =>
+  page
+    .locator("[data-import-drawer] [data-web-file-input]")
+    .setInputFiles({ name, mimeType: "text/turtle", buffer: Buffer.from(text) });
+
+test("files waiting in the drawer survive a drop outside it, and are not imported by it", async ({
+  page,
+}) => {
+  const drawer = await openFileTab(page);
+  await pick(page, "picked.ttl", `${PREFIX}ex:a ex:name "Ann" .`);
+  await expect(drawer.locator('[data-file-row="picked.ttl"]')).toBeVisible();
+  await write(page, "dropped.ttl", `${PREFIX}ex:b ex:name "Bob" .`);
+  await drop(page, "dropped.ttl");
+  await expect(drawer.locator('[data-file-row="dropped.ttl"]')).toContainText("1 quad imported");
+  await expect(drawer.locator('[data-file-row="picked.ttl"]')).not.toContainText("imported");
+
+  await drawer.getByRole("button", { name: /^Import \(/ }).click();
+  await expect(drawer.locator('[data-file-row="picked.ttl"]')).toContainText("1 quad imported");
+  await expect(drawer.locator('[data-file-row="dropped.ttl"]')).toContainText("1 quad imported");
+  await expect(drawer.locator('[data-import-feedback="ok"]')).toContainText("Imported 1 file ");
+  await closeDrawer(page);
+  await expectNames(page, ["Ann", "Bob"]);
+});
+
+/** Hold every sliced parse from now on where it hands the thread back, until `releaseParses`. */
+const holdParses = (page: Page) =>
+  page.evaluate(() => {
+    const Original = window.MessageChannel;
+    const held: (() => void)[] = [];
+    window.MessageChannel = class {
+      port1 = { onmessage: () => {}, close: () => {} };
+      port2 = { postMessage: () => held.push(() => this.port1.onmessage()) };
+    } as unknown as typeof MessageChannel;
+    (window as unknown as { releaseParses: () => void }).releaseParses = () => {
+      window.MessageChannel = Original;
+      for (const resume of held) resume();
+    };
+  });
+const releaseParses = (page: Page) =>
+  page.evaluate(() => (window as unknown as { releaseParses: () => void }).releaseParses());
+
+test("a drop during an import joins the list and waits for its turn", async ({ page }) => {
+  const drawer = await openFileTab(page);
+  await pick(page, "first.nt", '<http://e/a> <http://example.org/disk#name> "Ann" .');
+  await holdParses(page);
+  await drawer.getByRole("button", { name: /^Import \(/ }).click();
+  await write(page, "second.ttl", `${PREFIX}ex:b ex:name "Bob" .`);
+  await drop(page, "second.ttl");
+  await expect(drawer.locator('[data-file-row="second.ttl"]')).toBeVisible();
+  await expect(drawer.locator('[data-file-row="first.nt"]')).toBeVisible();
+  await expect(drawer.getByRole("button", { name: "Importing…" })).toBeDisabled();
+
+  await releaseParses(page);
+  for (const name of ["first.nt", "second.ttl"]) {
+    await expect(drawer.locator(`[data-file-row="${name}"]`)).toContainText("1 quad imported");
+  }
+  await expect(drawer.getByRole("button", { name: /^Import \(/ })).toBeEnabled();
+});
+
+test("permission to read a file is asked for at once, not after a running import", async ({
+  page,
+}) => {
+  await write(page, "a.ttl", `${PREFIX}ex:a ex:name "Ann" .`);
+  await browse(page, ["a.ttl"]);
+  const drawer = await openFileTab(page);
+  await pick(page, "long.nt", '<http://e/b> <http://example.org/disk#name> "Bob" .');
+  await holdParses(page);
+  await drawer.getByRole("button", { name: /^Import \(/ }).click();
+  await closeDrawer(page);
+  await expect(page.locator("footer [data-ingest-meter]")).toBeVisible();
+
+  await page.evaluate(() => {
+    const prototype = FileSystemHandle.prototype as unknown as Record<string, unknown>;
+    prototype.queryPermission = async () => "prompt";
+    prototype.requestPermission = async () => {
+      document.title = "asked";
+      return "granted";
+    };
+  });
+  await rereadButton(page, "a.ttl").click();
+  await expect(page).toHaveTitle("asked");
+  await expect(page.locator("footer [data-ingest-meter]")).toBeVisible();
+  await releaseParses(page);
+  await expect(row(page, "a.ttl").locator('[data-source-outcome="ok"]')).toHaveText(
+    "Read again: no changes.",
+  );
+});
+
+test("an unchanged JSON-LD file with many unnamed nodes is recognised as unchanged", async ({
+  page,
+}) => {
+  // Enough nodes that some of their random labels come out shorter than the others.
+  const people = Array.from({ length: 200 }, (_, n) => ({ n, knows: { m: n } }));
+  await write(
+    page,
+    "a.jsonld",
+    JSON.stringify({ "@context": { "@vocab": "http://example.org/disk#" }, "@graph": people }),
+  );
+  await browse(page, ["a.jsonld"]);
+  await reread(page, "a.jsonld", "ok", "Read again: no changes.");
+});
+
+test("a re-read whose data could not be saved can be repeated on the next visit", async ({
+  page,
+}) => {
+  await write(page, "a.ttl", `${PREFIX}ex:a ex:name "Ann" .`);
+  await browse(page, ["a.ttl"]);
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new DOMException("full", "QuotaExceededError");
+    };
+  });
+  await write(page, "a.ttl", `${PREFIX}ex:a ex:name "Bea" .`);
+  await reread(page, "a.ttl", "ok", "Read again: 1 added, 1 removed.");
+  await expect(page.locator("[data-workspace-save-error]")).toBeVisible();
+
+  await reload(page);
+  await expectNames(page, ["Ann"]);
+  await reread(page, "a.ttl", "ok", "Read again: 1 added, 1 removed.");
+  await expectNames(page, ["Bea"]);
+});
+
+test("re-fetching an unchanged N-Quads dump adds nothing, whatever its labels look like", async ({
+  page,
+}) => {
+  const node = `_:${"ab12".repeat(8)}`;
+  await page.evaluate((body) => {
+    const fetchForReal = window.fetch;
+    window.fetch = (input, init) =>
+      String(input).endsWith("/dump.nq")
+        ? Promise.resolve(new Response(body, { headers: { "content-type": "application/n-quads" } }))
+        : fetchForReal(input, init);
+  }, `${node} <http://e/p> "x" .\n${node} <http://e/q> "y" .\n`);
+  await page.locator('[data-import-trigger="rail"]').click();
+  const drawer = page.locator("[data-import-drawer]");
+  await drawer.locator('[data-import-tab="url"]').click();
+  await drawer.locator('input[type="url"]').fill("http://localhost/dump.nq");
+  await drawer.getByRole("button", { name: /^Import/ }).click();
+  await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();
+  await closeDrawer(page);
+  const size = await storeSize(page);
+
+  // Nothing on the page tells that a re-fetch without changes has begun, so wait for its parse.
+  await page.evaluate(() => {
+    window.MessageChannel = class extends MessageChannel {
+      constructor() {
+        super();
+        document.title = "parsing";
+      }
+    };
+  });
+  const button = page.getByRole("button", { name: "Re-fetch dump.nq" });
+  await button.click();
+  await expect(page).toHaveTitle("parsing");
+  await expect(button).toBeEnabled();
+  expect(await storeSize(page)).toBe(size);
 });

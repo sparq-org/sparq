@@ -270,6 +270,8 @@ export class StreamSession {
       feedOn: false,
       feed: {
         ...feed,
+        // An update that was pushed in part has used its tick: the next one gets its own.
+        tick: feed.pending > 0 ? feed.tick + 1 : feed.tick,
         pending: 0,
         queued: 0,
         unsent: feed.unsent + feed.pending,

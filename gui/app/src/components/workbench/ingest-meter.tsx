@@ -42,7 +42,7 @@ export function IngestMeter({ className }: { className?: string }) {
   ].filter(Boolean);
   return (
     <span
-      className={cn("flex items-center gap-2 text-muted-foreground", className)}
+      className={cn("flex min-w-0 items-center gap-2 text-muted-foreground", className)}
       title={
         `Importing ${ingest.label}: ${elapsed} (measured). ` +
         (percent === null
@@ -51,9 +51,9 @@ export function IngestMeter({ className }: { className?: string }) {
       }
       data-ingest-meter
     >
-      <span className="max-w-[10rem] truncate">↧ {ingest.label}</span>
+      <span className="min-w-0 max-w-[10rem] truncate">↧ {ingest.label}</span>
       <span
-        className="sq-ingest-bar"
+        className="sq-ingest-bar shrink-0"
         role="progressbar"
         aria-label={`Importing ${ingest.label}`}
         aria-valuenow={percent ?? undefined}
@@ -65,7 +65,7 @@ export function IngestMeter({ className }: { className?: string }) {
           style={percent === null ? undefined : { width: `${percent}%` }}
         />
       </span>
-      <span className="tabular" data-ingest-step>
+      <span className="tabular min-w-0 truncate" data-ingest-step>
         {[...parts, elapsed].join(" · ")}
       </span>
     </span>

@@ -53,6 +53,8 @@ export interface Reread {
   result: ImportResult;
   added: number;
   removed: number;
+  /** Call when the store as it is now has been saved. */
+  onSaved: () => Promise<void>;
 }
 
 export class LocalFiles {
@@ -92,15 +94,28 @@ export class LocalFiles {
   }
 
   /**
-   * Read a file again and replace what belongs to it. Call it from a click: the browser may ask
-   * for permission. Rejects with a message for the user, and then nothing has changed.
+   * Make sure that a file may be read, asking the user if need be. Call it first thing in a click:
+   * browsers only ask for a few seconds after one. Rejects with a message for the user.
+   */
+  async requestAccess(workspaceId: string, id: string): Promise<void> {
+    const { handle } = this.find(await this.store.inWorkspace(workspaceId), id);
+    const mode = { mode: "read" } as const;
+    if (
+      (await handle.queryPermission?.(mode)) !== "granted" &&
+      // It rejects, with a technical message, if the click is too long ago.
+      (await handle.requestPermission?.(mode).catch(() => "denied")) !== "granted"
+    ) {
+      throw new Error("The browser was not given permission to read the file.");
+    }
+  }
+
+  /**
+   * Read a file again and replace what belongs to it, once {@link requestAccess} went through.
+   * Rejects with a message for the user, and then nothing has changed.
    */
   async reread(workspaceId: string, id: string, label: string): Promise<Reread> {
     const files = await this.store.inWorkspace(workspaceId);
-    const known = files.find((file) => file.id === id);
-    if (!known) {
-      throw new Error("This browser no longer has access to the file. Import it again.");
-    }
+    const known = this.find(files, id);
     const { result, update } = await this.host.trackIngest(label, async (report) => {
       const { text, effectiveName } = await maybeDecompressFile(await open(known.handle), report);
       const req: ImportRequest = {
@@ -114,8 +129,19 @@ export class LocalFiles {
       return this.bringIn(req, workspaceId, known, true);
     });
     const file = { ...known, owned: quadText(update.owned), scope: update.scope };
-    await this.remember(files, known, file, update, false);
-    return { result, added: update.added, removed: update.removed };
+    // Until the store is saved, the next visit may start from the one before the re-read. What the
+    // file owned in it has to stay removable.
+    const owned = quadText(new Set([...quadSet(known.owned), ...update.owned]));
+    await this.remember(files, known, { ...file, owned }, update, false);
+    return {
+      result,
+      added: update.added,
+      removed: update.removed,
+      onSaved: () =>
+        this.store.update({ put: [file] }).catch((err: unknown) => {
+          console.error("could not update the imported file", err);
+        }),
+    };
   }
 
   /** Forget files that no longer have a source, or a whole workspace with `sourceIds` empty. */
@@ -123,6 +149,12 @@ export class LocalFiles {
     const files = await this.store.inWorkspace(workspaceId);
     const remove = files.filter(({ id }) => !sourceIds.includes(id)).map(({ id }) => id);
     if (remove.length > 0) await this.store.update({ remove });
+  }
+
+  private find(files: LocalFile[], id: string): LocalFile {
+    const file = files.find((file) => file.id === id);
+    if (!file) throw new Error("This browser no longer has access to the file. Import it again.");
+    return file;
   }
 
   private async bringIn(
@@ -138,8 +170,8 @@ export class LocalFiles {
       }
       update =
         req.mode === "replace"
-          ? updateFromFile("", incoming, null, false)
-          : updateFromFile(current, incoming, known ?? null, reread);
+          ? updateFromFile("", incoming, null, false, req)
+          : updateFromFile(current, incoming, known ?? null, reread, req);
       return update.store;
     });
     if (!update) throw new Error("The engine did not take the document in.");
@@ -182,15 +214,7 @@ async function findFile(
   return undefined;
 }
 
-/** Read access to a remembered file, asking the user if need be. */
 async function open(handle: LocalFileHandle): Promise<File> {
-  const mode = { mode: "read" } as const;
-  if (
-    (await handle.queryPermission?.(mode)) !== "granted" &&
-    (await handle.requestPermission?.(mode)) !== "granted"
-  ) {
-    throw new Error("The browser was not given permission to read the file.");
-  }
   try {
     return await handle.getFile();
   } catch (err) {
@@ -217,14 +241,20 @@ function settled<T>(request: IDBRequest<T>): Promise<T> {
 export function browserFileStore(): LocalFileStore {
   let opened: Promise<IDBDatabase> | null = null;
   const database = () =>
-    (opened ??= (() => {
+    (opened ??= (async () => {
       const request = indexedDB.open(DATABASE, 1);
       request.onupgradeneeded = () =>
         request.result
           .createObjectStore(FILES, { keyPath: "id" })
           .createIndex(BY_WORKSPACE, BY_WORKSPACE);
-      return settled(request);
-    })());
+      const database = await settled(request);
+      // The browser closes it when it clears the site's data, for example.
+      database.onclose = () => (opened = null);
+      return database;
+    })().catch((err: unknown) => {
+      opened = null; // try again next time
+      throw err;
+    }));
   return {
     async inWorkspace(workspaceId) {
       const files = (await database()).transaction(FILES).objectStore(FILES);

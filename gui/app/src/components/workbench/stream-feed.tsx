@@ -81,25 +81,30 @@ export function StreamIndicator() {
   const workbench = useWorkbench();
   if (!session || !view?.feedOn) return null;
   return (
-    <span className="flex items-center gap-1" data-status-stream>
+    <span className="flex min-w-0 items-center gap-1" data-status-stream>
       <button
         type="button"
         onClick={() => workbench?.openTool("streaming")}
         title={`Streaming workspace updates into: ${view.applied.sparql}`}
-        className="flex items-center gap-1.5 hover:text-foreground"
+        className="flex min-w-0 items-center gap-1.5 hover:text-foreground"
       >
-        <Radio className="size-3 text-primary" aria-hidden />
-        <span>
+        <Radio className="size-3 shrink-0 text-primary" aria-hidden />
+        <span className="sr-only">Open the Streaming tool, </span>
+        <span className="truncate">
           stream: {feedSummary(view.feed)} · {view.windows.length.toLocaleString()} window
           {view.windows.length === 1 ? "" : "s"}
         </span>
       </button>
       <button
         type="button"
-        onClick={() => session.stopFeed()}
+        onClick={(event) => {
+          // This button is about to go: keep the keyboard focus where the user is.
+          event.currentTarget.closest("footer")?.focus();
+          session.stopFeed();
+        }}
         aria-label="Stop the workspace stream"
         title="Stop the workspace stream"
-        className="rounded p-0.5 hover:bg-accent hover:text-foreground"
+        className="shrink-0 rounded p-0.5 hover:bg-accent hover:text-foreground"
       >
         <X className="size-3" aria-hidden />
       </button>

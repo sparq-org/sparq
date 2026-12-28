@@ -80,9 +80,10 @@ export interface WorkspaceContextValue {
    * itself already succeeded in-memory).
    *
    * The source list is UPSERTED by {@link upsertSource}: a `url` source re-fetched from the rail
-   * updates its existing entry in place rather than appending a duplicate.
+   * updates its existing entry in place rather than appending a duplicate. Resolves to whether the
+   * workspace was saved.
    */
-  recordImport: (source: WorkspaceSourceMeta, snapshot: string | null) => Promise<void>;
+  recordImport: (source: WorkspaceSourceMeta, snapshot: string | null) => Promise<boolean>;
   /**
    * Import RDF into the live store. Every import of the UI goes through here, because it may
    * supply quads that so far belonged to a file that can be read again (lib/local-files.ts).
@@ -294,7 +295,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const recordImport = React.useCallback(
-    async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<void> => {
+    async (source: WorkspaceSourceMeta, snapshot: string | null): Promise<boolean> => {
       const base = workspaceRef.current ?? newWorkspace("default workspace", STARTER_QUERY);
       const next: Workspace = {
         ...base,
@@ -306,7 +307,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         updatedAt: Date.now(),
       };
       applyWorkspace(next);
-      await persist(next);
+      return persist(next);
     },
     [applyWorkspace, persist],
   );
@@ -354,21 +355,30 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const rereadFile = React.useCallback(
-    (source: WorkspaceSourceMeta) =>
-      enqueueImport(async () => {
-        const open = workspaceRef.current;
-        if (!open || !source.fileId) throw new Error("This source has no file to read again.");
-        const files = await localFiles();
-        const { result, added, removed } = await files.reread(open.id, source.fileId, source.label);
+    async (source: WorkspaceSourceMeta) => {
+      const open = workspaceRef.current;
+      const { fileId } = source;
+      if (!open || !fileId) throw new Error("This source has no file to read again.");
+      const files = await localFiles();
+      // Not in the queue: behind a long import, the click would have expired.
+      await files.requestAccess(open.id, fileId);
+      return enqueueImport(async () => {
+        const { result, added, removed, onSaved } = await files.reread(
+          open.id,
+          fileId,
+          source.label,
+        );
         if (workspaceRef.current?.id === open.id) {
           const { format, bytes } = result;
-          await recordImport(
+          const saved = await recordImport(
             { ...source, format, bytes, importedAt: Date.now() },
             engineRef.current.snapshotStore(),
           );
+          if (saved) await onSaved();
         }
         return { added, removed };
-      }),
+      });
+    },
     [enqueueImport, localFiles, recordImport],
   );
 

@@ -56,11 +56,14 @@ function DatasetsTree() {
 
   // The row whose action is running (one at a time), and what the last action came to.
   const [busyRow, setBusyRow] = React.useState<string | null>(null);
+  const acting = React.useRef(false);
   const [outcome, setOutcome] = React.useState<RowOutcome | null>(null);
 
   /** Run one source's action. Its outcome stays on its row until the next action. */
   const act = React.useCallback(
     async (source: WorkspaceSourceMeta, failure: string, work: () => Promise<string | null>) => {
+      if (acting.current) return;
+      acting.current = true;
       const key = rowKey(source);
       setBusyRow(key);
       setOutcome(null);
@@ -71,6 +74,7 @@ function DatasetsTree() {
         const reason = err instanceof Error ? err.message : String(err);
         setOutcome({ key, ok: false, message: `${failure}: ${reason}` });
       } finally {
+        acting.current = false;
         setBusyRow(null);
       }
     },
@@ -107,8 +111,10 @@ function DatasetsTree() {
         : `Read again: ${added.toLocaleString()} added, ${removed.toLocaleString()} removed.`;
     });
 
+  const heading = React.useRef<HTMLHeadingElement>(null);
   const onForget = (source: WorkspaceSourceMeta) =>
     act(source, "Could not forget the file", async () => {
+      heading.current?.focus(); // the button goes with the access
       await forgetFile(source);
       return null;
     });
@@ -145,7 +151,11 @@ function DatasetsTree() {
           carries the RE-FETCH action the design record (§A.2) specifies. */}
       {sources.length > 0 && (
         <div className="mt-2">
-          <h3 className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <h3
+            ref={heading}
+            tabIndex={-1}
+            className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
+          >
             Imports
           </h3>
           <ul className="space-y-0.5">
@@ -243,7 +253,8 @@ function SourceRow({
   ) : (
     <RefreshCw className="size-3" />
   );
-  const button = "shrink-0 text-muted-foreground hover:text-foreground disabled:opacity-40";
+  // `aria-disabled`, since `disabled` would take the keyboard focus from the button just pressed.
+  const button = "shrink-0 text-muted-foreground hover:text-foreground aria-disabled:opacity-40";
   return (
     <li
       data-import-source={url ?? source.label}
@@ -262,7 +273,7 @@ function SourceRow({
           <button
             data-refetch-source={url}
             onClick={() => onRefetch(source, url)}
-            disabled={disabled}
+            aria-disabled={disabled}
             aria-label={`Re-fetch ${source.label}`}
             className={button}
           >
@@ -273,7 +284,7 @@ function SourceRow({
           <>
             <button
               onClick={() => onReread(source)}
-              disabled={disabled}
+              aria-disabled={disabled}
               aria-label={`Re-read ${source.label} from disk`}
               title="Re-read from disk"
               className={button}
@@ -282,7 +293,7 @@ function SourceRow({
             </button>
             <button
               onClick={() => onForget(source)}
-              disabled={disabled}
+              aria-disabled={disabled}
               aria-label={`Forget the file ${source.label}`}
               title="Give up access to this file (the imported data stays)"
               className={button}

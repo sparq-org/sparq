@@ -180,6 +180,27 @@ test("stopping mid-push reports exactly what was not streamed", async () => {
   assert.equal(h.handles[0].frees, 0, "the open panel can still push by hand");
 });
 
+test("an update after a stop halfway gets a tick of its own", async () => {
+  const h = harness();
+  await h.settle();
+  h.session.attach();
+  h.session.startFeed(1);
+  h.setStore(readings(0, 1_000));
+  h.session.storeChanged(2);
+  await h.settle();
+  assert.ok(h.yielded, "the first update is pushed in part");
+  h.session.stopFeed();
+  h.session.startFeed(2);
+  h.setStore(`${readings(0, 1_000)}\n${reading("later")}`);
+  h.session.storeChanged(3);
+  await drain(h);
+  assert.deepEqual(h.log.at(-1), { subject: "<http://ex/later>", ts: 1 });
+
+  // Stopping between updates uses no tick up.
+  h.session.stopFeed();
+  assert.equal(h.session.getView().feed.tick, 2);
+});
+
 test("the feed clock continues after hand-typed events and across a stop", async () => {
   const h = harness();
   await h.settle();

@@ -1175,7 +1175,7 @@ export function EngineProvider({ children }: { children: React.ReactNode }) {
       Store: WasmStoreCtor,
       report: ReportProgress,
       combine: CombineQuads = (current, incoming) => {
-        const quads = scopeGeneratedNodes(incoming, newScope());
+        const quads = scopeGeneratedNodes(incoming, newScope(), req);
         return req.mode === "replace" || current === "" ? quads : `${current}\n${quads}`;
       },
     ): Promise<ImportResult> => {

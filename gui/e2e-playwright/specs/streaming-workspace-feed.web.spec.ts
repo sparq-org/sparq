@@ -160,7 +160,7 @@ test.describe("streaming-tool workspace feed", () => {
     await expect(chip).toContainText("tick 2 · 3 triples streamed");
 
     // The chip re-opens the tab on the same query, with the window that closed meanwhile.
-    await chip.getByRole("button", { name: /stream:/ }).click();
+    await chip.getByRole("button", { name: /^Open the Streaming tool, stream:/ }).click();
     await expect(page.locator("[data-rsp-config-sparql]")).toHaveValue(/COUNT/);
     await expect(page.locator("[data-rsp-window-item]")).toHaveCount(1);
     await expect(page.locator("[data-rsp-window-item] td")).toHaveText("2");
@@ -168,6 +168,7 @@ test.describe("streaming-tool workspace feed", () => {
     await closeStreamingTab(page);
     await chip.getByRole("button", { name: "Stop the workspace stream" }).click();
     await expect(chip).toHaveCount(0);
+    await expect(page.getByRole("contentinfo", { name: "Status bar" })).toBeFocused();
     // Stopped for good: the next visit starts from a fresh query.
     await page.locator('[data-tool="streaming"]').click();
     await expect(page.locator("[data-rsp-feed-toggle]")).toHaveAttribute("aria-pressed", "false");
@@ -198,6 +199,37 @@ test.describe("streaming-tool workspace feed", () => {
     await expect(page.locator("[data-rsp-feed-status]")).toHaveText("tick 2 · 12,001 triples streamed");
     // The window holds the whole import and nothing of the update that followed it.
     await expect(page.locator("[data-rsp-window-item] td")).toHaveText(String(readings));
+  });
+
+  test("the status bar keeps its figures in view next to a stream and an import", async ({
+    page,
+  }) => {
+    if (!(await registerCount(page))) return;
+    await page.evaluate(() => {
+      const fetchForReal = window.fetch;
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => controller.enqueue(new Uint8Array(400).fill(10)),
+      });
+      window.fetch = (input, init) =>
+        String(input).endsWith("/a-document-with-a-long-name.nt")
+          ? Promise.resolve(new Response(body, { headers: { "content-length": "1000" } }))
+          : fetchForReal(input, init);
+    });
+    await page.locator('[data-import-trigger="rail"]').click();
+    const drawer = page.locator("[data-import-drawer]");
+    await drawer.locator('[data-import-tab="url"]').click();
+    await drawer.locator('input[type="url"]').fill("http://localhost/a-document-with-a-long-name.nt");
+    await drawer.getByRole("button", { name: /^Import/ }).click();
+    const footer = page.locator("footer");
+    await expect(footer.locator("[data-ingest-step]")).toContainText(/40% · about .* left/);
+    await page.getByRole("button", { name: "Close import drawer" }).click();
+    for (const width of [1280, 1024]) {
+      await page.setViewportSize({ width, height: 720 });
+      await expect(footer.locator("[data-status-disk]")).toBeInViewport({ ratio: 1 });
+      await expect(footer.getByRole("button", { name: "Stop the workspace stream" })).toBeInViewport({
+        ratio: 1,
+      });
+    }
   });
 
   test("switching workspace ends the stream", async ({ page }) => {
