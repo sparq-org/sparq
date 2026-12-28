@@ -27,6 +27,9 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_VALUES: usize = 65_536;
 /// The most bytes of inline `@context` definitions [`check`] accepts.
 pub const MAX_INLINE_CONTEXT_BYTES: usize = 64 * 1024;
+/// The largest sum, over all objects, of the square of the number of members. Expansion
+/// compares every member name of an object with the others.
+pub const MAX_MEMBER_COMPARISONS: usize = 32 * 1024 * 1024;
 
 // Expansion maps an otherwise unmapped term into this vocabulary, which marks it.
 const UNMAPPED: &str = "urn:sparq:unmapped-term:";
@@ -34,9 +37,10 @@ const UNMAPPED: &str = "urn:sparq:unmapped-term:";
 /// Why [`check`] refused a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonLdRefusal {
-    /// The document exceeds one of the limits of this module.
+    /// The document exceeds one of the limits that this module's constants set.
     Limit(&'static str),
-    /// Expansion failed, for example because a remote context was not supplied.
+    /// Expansion failed, for example because a remote context was not supplied, or was
+    /// refused because the document and its contexts nest too deeply or expand too far.
     Expansion(String),
     /// Expansion to RDF would drop part of the document.
     Dropped(String),
@@ -103,7 +107,8 @@ impl DocumentLoader for Supplied<'_> {
 
 /// Check that JSON-LD expansion keeps every member of `document`, within this module's
 /// limits. `contexts` holds the `(url, document)` pairs of the remote contexts. Nothing
-/// is fetched, and a URL which is not held is refused by name.
+/// is fetched, and a URL which is not held is refused by name. Every context in `contexts`
+/// counts towards the limits, so supply only those that the document can name.
 ///
 /// The check follows the JSON-LD that credential contexts use and refuses the rest, even
 /// where expansion would keep it: the keywords `@included`, `@index`, `@list`,
@@ -200,6 +205,7 @@ fn parse(value: &Value) -> Result<Json, JsonLdRefusal> {
 fn check_limits(document: &Value) -> Result<(), JsonLdRefusal> {
     let mut values = 0;
     let mut context_bytes = 0;
+    let mut comparisons = 0;
     let mut pending = vec![(document, 0)];
     while let Some((value, depth)) = pending.pop() {
         values += 1;
@@ -216,6 +222,10 @@ fn check_limits(document: &Value) -> Result<(), JsonLdRefusal> {
                     if context_bytes > MAX_INLINE_CONTEXT_BYTES {
                         return Err(JsonLdRefusal::Limit("inline context size"));
                     }
+                }
+                comparisons += object.len() * object.len();
+                if comparisons > MAX_MEMBER_COMPARISONS {
+                    return Err(JsonLdRefusal::Limit("members in one object"));
                 }
                 pending.extend(object.values().map(|child| (child, depth + 1)));
             }
@@ -720,6 +730,9 @@ mod tests {
         };
         limit(nested(MAX_DEPTH + 1));
         limit(json!({"urn:p": vec![0; MAX_VALUES]}));
+        let members = |count| (0..count).map(|i| (format!("urn:{i}"), json!(1))).collect();
+        assert_eq!(check(&Value::Object(members(5_000)), &[]), Ok(()));
+        limit(Value::Object(members(6_000)));
         limit(json!({"@context": {"a": "x".repeat(MAX_INLINE_CONTEXT_BYTES)}}));
         let term = format!("urn:{}", "x".repeat(MAX_INLINE_CONTEXT_BYTES / 2));
         let uses = |count| json!({"@context": {"a": term}, "a": vec![json!({"a": 1}); count]});
