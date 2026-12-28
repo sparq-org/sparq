@@ -94,6 +94,17 @@ pub(crate) fn misread(dict: &Dict, onto: &Ontology) -> Option<String> {
         .map(|v| v.message)
 }
 
+/// The annotation properties that are built in or that `onto` declares.
+#[cfg(feature = "dispatch")]
+pub(crate) fn annotation_properties(dict: &mut Dict, onto: &Ontology) -> FxHashSet<Id> {
+    let declared = onto.axioms.iter().filter_map(|rec| match rec.axiom {
+        Axiom::Declaration(EntityKind::AnnotationProperty, id) => Some(id),
+        _ => None,
+    });
+    let builtin = Vocab::intern(dict).builtin_annotation_properties();
+    declared.chain(builtin).collect()
+}
+
 /// Whether the ontology in `premise` entails the one in `conclusion` under the Direct
 /// Semantics (both graphs over `dict`, which only gains fresh blank nodes and vocabulary).
 ///

@@ -1091,6 +1091,32 @@ fn an_undeclared_property_is_not_taken_for_an_annotation() {
     assert_ne!(v, EntailmentVerdict::Entailed);
 }
 
+/// Structural Specification 9.6 and 10.2: axioms about annotation properties say nothing.
+#[test]
+fn an_annotation_property_is_not_taken_for_a_role() {
+    for body in [
+        "rdfs:label rdfs:domain :A . :A rdfs:subClassOf owl:Nothing . :a rdfs:label \"x\" .",
+        ":n a owl:AnnotationProperty ; rdfs:domain :A . :A rdfs:subClassOf owl:Nothing . \
+         :a :n :b .",
+        ":n a owl:AnnotationProperty ; rdfs:range :A . :A rdfs:subClassOf owl:Nothing . \
+         :a :n :b .",
+    ] {
+        let (v, _) = check(body);
+        assert_eq!(v, ConsistencyVerdict::Consistent, "{body}");
+    }
+    for conclusion in [
+        ":n rdfs:domain :A .",
+        ":n rdfs:range :A .",
+        ":n rdfs:subPropertyOf rdfs:label .",
+        ":n rdfs:subPropertyOf :n2 .",
+        "rdfs:label rdfs:domain :A .",
+    ] {
+        let premise = ":n a owl:AnnotationProperty . :n2 a owl:AnnotationProperty . :a a :A .";
+        let (v, _) = entail(premise, conclusion);
+        assert_eq!(v, EntailmentVerdict::Entailed, "{conclusion}");
+    }
+}
+
 #[test]
 fn what_owl_2_dl_allows_is_still_decided_by_the_alch_layers() {
     for body in [

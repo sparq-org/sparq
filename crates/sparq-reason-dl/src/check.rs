@@ -352,7 +352,7 @@
 
 use crate::extract::{extract, extract_rewriting_bottom};
 use crate::model::{Axiom, ClassExpression, ObjectPropertyExpression, Ontology};
-use crate::owl2dl::entail::{declarations, incomplete, misread};
+use crate::owl2dl::entail::{annotation_properties, declarations, incomplete, misread};
 use crate::owl2dl::{self, entails, Consistency, Entailment, ExtractErrorKind, Reasoner};
 use crate::profile::profiles;
 // sq-pbz04.4.10: the L1 forward renderer is the Ontology→triples encoder the
@@ -943,6 +943,11 @@ fn read_with(dict: &mut Dict, triples: &[[Id; 3]], context: &[[Id; 3]]) -> Resul
             owl_dl_reading(dict, &graph)
         })
         .map_err(|why| format!("not read as an OWL 2 DL ontology: {why}"))?;
+    // An axiom about one says nothing, but the ALCH mapping knows them only as predicates.
+    let declared = annotation_properties(dict, &full);
+    if !declared.is_disjoint(&Names::of(&alch).properties) {
+        return Err("an axiom about an annotation property".to_string());
+    }
     Ok(Reading {
         alch,
         bottom_rewritten,
