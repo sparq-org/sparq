@@ -333,7 +333,7 @@ SWALLOW_RE = re.compile(
 )
 # In a `|| { … }` group: fails the step, leaves the loop's item to the next, or records it.
 GROUP_HANDLES_RE = re.compile(r"\b(?:exit|return)\s+[^0\s;})]|\b(?:false|continue)\b|[{(;]\s*\w+=")
-QUOTED_RE = re.compile(r"""\$\{\{.*?\}\}|"[^"]*"|'[^']*'""")
+QUOTED_RE = re.compile(r"""\$\{\{.*?\}\}|\\.|"(?:\\.|[^"\\])*"|'[^']*'""")
 LONE_VARIABLE_RE = re.compile(r'"\$\{?[\w?]+\}?"')
 SET_PLUS_E_RE = re.compile(r"set (?:-\w+ )*\+(?:\w*e\w*\b|o errexit)")
 # Commands whose failure loses nothing but output or cleanup, or is itself the answer.
@@ -939,6 +939,8 @@ def _swallow_cases() -> int:
         ("a quoted variable, then a later string",
          step('cargo test -p "$crate" || true; echo "done"'), 1),
         ("a shell -c string", step('bash -c "cargo test || true"'), 1),
+        ("an escaped quote before it", step(r"echo it\'s; cargo test || echo 'no'"), 1),
+        ("an escaped quote inside a string", step(r'cargo test --msg "a \" b" || echo "no"'), 1),
         ("group with an expression, then exit",
          step("cargo test || {", '  echo "::error::${{ github.ref }} failed"', "  exit 1", "}"), 0),
         ("group with braces in a message, then exit",
