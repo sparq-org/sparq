@@ -206,6 +206,13 @@ fn full_iris_and_fixed_affixes_round_trip() {
     let template = local(r.shape().unwrap());
     assert!(valid(&template, p.clone()));
     assert!(!valid(&template, repack(&p, changed(&p, literal("urn:y")))));
+    // Over several credentials the words of a cell name its kind instead.
+    let mut two = r.clone();
+    two.max_credentials = 2;
+    let p = evaluate(&two, &[&Imported::import(&doc).unwrap()]);
+    let template = local(two.shape().unwrap());
+    assert!(valid(&template, p.clone()));
+    assert!(!valid(&template, repack(&p, changed(&p, literal("urn:y")))));
     let prefix = "a".repeat(128);
     let r = projected(&format!("CONCAT('{prefix}',?x)"));
     let report = r.explain();
