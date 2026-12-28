@@ -818,10 +818,10 @@ fn the_operations_do_not_depend_on_the_number_of_duplicates() {
     }
 }
 
-/// The sort's own work budget: a width that the output stage accepts can still be too much
-/// for the sort, and is then refused before anything is drawn.
+/// The sort's own work and memory budgets: a width that the output stage accepts can still be
+/// too much for the sort, and is then refused before anything is drawn.
 #[test]
-fn a_sort_over_the_work_budget_is_refused_before_any_draw() {
+fn a_sort_over_a_budget_is_refused_before_any_draw() {
     use crate::randomness::test_sources::RecordingSource;
     // Two rows take one compare-exchange, and 2^32 = 1 * 2^30 * 4 * 1.
     assert!(check_sort_work(2, 1 << 30, 4, 0).is_ok());
@@ -829,16 +829,21 @@ fn a_sort_over_the_work_budget_is_refused_before_any_draw() {
     assert!(check_sort_work(2, usize::MAX, 3, 1).is_err());
 
     let backend = ShamirBackend::new_seeded(3, 0xD15F0).unwrap();
-    let pairs = vec![pair(1, 1, "a", "a"); 1024];
-    let mut source = RecordingSource::new(backend.dealer());
-    let widths = PayloadWidths::declare(2, 70_000).unwrap();
-    let err = distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, 1024)
-        .expect_err("over the budget");
-    assert!(
-        matches!(&err, MpcError::Protocol(m) if m.contains("sorting 1024 rows")),
-        "{err:?}"
-    );
-    assert!(source.log.is_empty(), "drew before refusing");
+    for (rows, term_bytes, reason) in [
+        (1024, 70_000, "sorting 1024 rows"),
+        (8, 1 << 24, "memory budget"),
+    ] {
+        let pairs = vec![pair(1, 1, "a", "a"); rows];
+        let mut source = RecordingSource::new(backend.dealer());
+        let widths = PayloadWidths::declare(2, term_bytes).unwrap();
+        let err = distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, rows)
+            .expect_err("over the budget");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains(reason)),
+            "{err:?}"
+        );
+        assert!(source.log.is_empty(), "drew before refusing");
+    }
 }
 
 /// The output stage refuses shared rows that do not fit its plan.

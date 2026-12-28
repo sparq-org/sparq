@@ -31,7 +31,8 @@
 //!   bound. Each reveals only that fact.
 //!
 //! The number of distinct endpoint pairs, the terms of unconnected ones and the number and
-//! length of the chains stay shared. As everywhere in this crate, one process simulates all
+//! length of the chains stay shared, except for what the result shows by itself: every edge of
+//! a `{1,1}` path is a connected pair, for example. As everywhere in this crate, one process simulates all
 //! parties: it reads the edges to share them and must be trusted with them. Security is
 //! honest-majority and semi-honest only (sq-qhy4), as in [`crate::shared_table`].
 //!
@@ -45,12 +46,13 @@
 use super::{chain_out_vars, check_form, HiddenBoundedPath, PredicatedEdge, PredicatedEdges};
 use crate::compare::KEY_BITS;
 use crate::field::Fp;
-use crate::oblivious_join::{pack_term, partial_result_from_slots, unpack_term, OutputSlot};
+use crate::oblivious_join::{
+    pack_term, packed_term_limbs, partial_result_from_slots, unpack_term, OutputSlot,
+};
 use crate::partial::{MpcError, PartialResult};
 use crate::shamir::{ShamirBackend, Share};
 use crate::shared_table::{
-    check_cells, check_rows, check_sort_work, constant, one_minus, Lane, SharedTable, Sharing,
-    TableCircuit,
+    check_rows, check_sort_work, constant, one_minus, Lane, SharedTable, Sharing, TableCircuit,
 };
 use oxrdf::Term;
 
@@ -64,6 +66,10 @@ const PAIR_BITS: usize = 2 * KEY_BITS;
 /// `bound` is the public number of output slots. It counts the pairs of the result except, for
 /// a form with `min == 0`, the reflexive ones, which are public. A result with more pairs is
 /// refused. See the [module docs](self) for what is disclosed.
+///
+/// Every key must stand for one term and every term must have one key, in all edges. Rows are
+/// grouped by key, so a term with two keys can appear twice in the result, and of two terms
+/// with one key only one appears.
 pub fn eval_bounded_path_fixed_schedule(
     backend: &ShamirBackend,
     edges: &PredicatedEdges,
@@ -81,8 +87,8 @@ pub fn eval_bounded_path_fixed_schedule(
     Ok(partial_result_from_slots(slots, chain_out_vars()))
 }
 
-/// The endpoint pairs of the result. Everything that can be refused without shares is refused
-/// before the first one.
+/// The endpoint pairs of the result. The public sizes are checked before a term is packed, and
+/// everything that can be refused without shares is refused before the first one.
 fn connected_pairs(
     circuit: &mut TableCircuit<'_>,
     edges: &PredicatedEdges,
@@ -116,6 +122,12 @@ fn connected_pairs(
         (0..e).flat_map(|i| (0..e).map(move |j| (i, j))).collect()
     };
     check_rows(pairs.len())?;
+    let limbs = packed_term_limbs(term_bytes)?;
+    let cells = 2 * limbs;
+    circuit.check_size(pairs.len().max(bound), cells)?;
+    let key = 1 + PAIR_BITS;
+    circuit.check_shares(pairs.len(), key + cells)?;
+    check_sort_work(pairs.len(), key + cells, circuit.n, circuit.t)?;
     let terms: Vec<[Vec<Fp>; 2]> = usable
         .iter()
         .map(|edge| {
@@ -125,10 +137,6 @@ fn connected_pairs(
             ])
         })
         .collect::<Result<_, MpcError>>()?;
-    let limbs = terms[0][0].len();
-    check_cells(2 * limbs)?;
-    let key = 1 + PAIR_BITS;
-    check_sort_work(pairs.len(), key + 2 * limbs, circuit.n, circuit.t)?;
 
     // `[object key bits | subject key bits | subject limbs | object limbs]`
     let mut nodes: Vec<Lane> = Vec::with_capacity(e);
@@ -218,7 +226,7 @@ fn connected_pairs(
         })
         .collect();
 
-    let table = SharedTable::new(rows, 2 * limbs, pairs.len(), circuit.t);
+    let table = SharedTable::new(rows, cells, pairs.len(), circuit.t);
     let compacted = circuit.compact(&table, bound)?;
     let output = circuit.accept(compacted)?;
     for cells in circuit.open_rows(&output)?.into_iter().flatten() {

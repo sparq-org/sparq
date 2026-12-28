@@ -353,7 +353,9 @@ fn distinct_through(
         backend.threshold(),
     )?;
 
-    let rows = sorted_distinct_rows(&mut TableCircuit::through(source)?, pairs, &plan)?;
+    let mut circuit = TableCircuit::through(source)?;
+    circuit.check_shares(pairs.len(), PAIR_KEY_BITS + plan.limb_capacity())?;
+    let rows = sorted_distinct_rows(&mut circuit, pairs, &plan)?;
     let output = oblivious_set_output_shared_through(source, backend, rows, &plan, bound)?;
     let cost = DistinctCost {
         rows: pairs.len(),

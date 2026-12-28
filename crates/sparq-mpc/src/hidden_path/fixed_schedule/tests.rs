@@ -161,6 +161,11 @@ fn the_operations_do_not_depend_on_the_graph() {
         for graph in &graphs[1..] {
             assert_eq!(trace(graph), first, "{{{min},{max}}} {graph:?}");
         }
+        // One shuffle, right before the slots are opened.
+        let shuffled = |s: &CircuitStep| matches!(s, CircuitStep::Shuffle { .. });
+        let steps = &first.0;
+        assert_eq!(steps.iter().filter(|s| shuffled(s)).count(), 1);
+        assert!(shuffled(&steps[steps.len() - 2]), "{steps:?}");
         assert!(
             results.len() > 1,
             "the graphs should differ in their results"
@@ -235,8 +240,18 @@ fn unsuitable_calls_are_refused_before_any_draw() {
         ),
         ("too much sorting", &many(side), range(1, 2), 400, 4),
     ];
+    let many_parties = ShamirBackend::new_seeded(61, 1).unwrap();
     let backend = ShamirBackend::new_seeded(9, 1).unwrap();
-    for (what, edges, form, term_bytes, bound) in &cases {
+    let cases = cases.iter().map(|case| (&backend, case));
+    let too_much_output = (
+        "output over the memory budget",
+        &edges,
+        range(1, 1),
+        20,
+        8192,
+    );
+    let cases = cases.chain([(&many_parties, &too_much_output)]);
+    for (backend, (what, edges, form, term_bytes, bound)) in cases {
         let mut source = RecordingSource::new(backend.dealer());
         let mut circuit = TableCircuit::through(&mut source).unwrap();
         let result = connected_pairs(&mut circuit, edges, form, *term_bytes, *bound);

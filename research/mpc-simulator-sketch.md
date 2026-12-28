@@ -200,8 +200,8 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   generally enough to cover the individual open, but the *composition* for that API — in particular
   the match-graph leakage its `F_join` must carry (§3.5) — is not done here.
   `HiddenValueJoin::join` was removed; see `HiddenValueJoin::batched_join`.
-- **`hidden_distinct.rs::row_key`** — two degree-`t` opens per sort row, inside the in-process
-  simulation.
+- **`hidden_path/fixed_schedule.rs`** — the degree-`t` opens of an overflow bit and of the shuffled
+  output rows.
 - **`batched.rs::BatchedShares::reconstruct`** — element-wise opening of a disclosed batched result.
 - **`oblivious_join.rs`** (tag and limb opens at degree `t`) and
   **`oblivious.rs`**'s robust compare-exchange opens.

@@ -1147,12 +1147,16 @@ impl<'a> TableCircuit<'a> {
     pub(crate) fn check_size(&self, rows: usize, cells: usize) -> Result<(), MpcError> {
         check_rows(rows)?;
         check_cells(cells)?;
-        // The two caps keep the product of the last two factors small.
-        let shares = self.n.saturating_mul(rows * (KEY_BITS + 2 + cells));
+        self.check_shares(rows, KEY_BITS + 2 + cells)
+    }
+
+    /// Refuse rows of `width` shared elements that together exceed the memory budget.
+    pub(crate) fn check_shares(&self, rows: usize, width: usize) -> Result<(), MpcError> {
+        let shares = self.n.saturating_mul(rows).saturating_mul(width);
         if shares > MAX_TABLE_SHARES {
             return Err(MpcError::Protocol(format!(
-                "shared table: {rows} rows of {cells} cells for {} parties exceed the memory \
-                 budget of {MAX_TABLE_SHARES} shares",
+                "shared table: {rows} rows of {width} shared elements for {} parties exceed the \
+                 memory budget of {MAX_TABLE_SHARES} shares",
                 self.n
             )));
         }

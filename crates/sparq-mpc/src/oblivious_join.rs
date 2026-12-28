@@ -2119,11 +2119,18 @@ impl<'a> SlotPlan<'a> {
 /// width is `term_bytes`. Refuses a term that does not fit.
 pub(crate) fn pack_term(term: &Term, term_bytes: usize) -> Result<Vec<Fp>, MpcError> {
     let row = [Some(term.clone())];
-    let widths =
-        PayloadWidths::declare(1, term_bytes)?.resolve_rows(std::iter::once(&row[..]))?;
+    PayloadWidths::declare(1, term_bytes)?.resolve_rows(std::iter::once(&row[..]))?;
     let mut limbs = bytes_to_limbs(&encode_payload_row(&row));
-    limbs.resize(widths.limb_capacity().unwrap_or(0), Fp::new(PAD_LIMB));
+    limbs.resize(packed_term_limbs(term_bytes)?, Fp::new(PAD_LIMB));
     Ok(limbs)
+}
+
+/// How many limbs [`pack_term`] gives for a declared width. Refuses a width over the caps.
+pub(crate) fn packed_term_limbs(term_bytes: usize) -> Result<usize, MpcError> {
+    let widths = PayloadWidths::declare(1, term_bytes)?.resolve_rows(std::iter::empty())?;
+    widths
+        .limb_capacity()
+        .ok_or_else(|| MpcError::Protocol("a declared term width overflows".into()))
 }
 
 /// The term packed by [`pack_term`]. The refusals carry no opened value.
