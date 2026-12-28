@@ -183,7 +183,7 @@ theorem graphScan_iff {pat : Pattern n T}
   rw [Network.compare_iff ready]
   exact closedScan_iff
 
-/-- Static input-width restrictions in ops_closed_group and ops_closed_join. -/
+/-- Static input-width restrictions of private groups and ops_closed_join. -/
 def Unary.capacity (u : Unary n T) (input : Witness n T) : Prop :=
   match u with
   | .group _ => input.cap ≤ 32

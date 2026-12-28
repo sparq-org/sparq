@@ -2,9 +2,8 @@
 //! blanks. The verifier fixes the only acceptable spelling by rerunning RDFC.
 use crate::{
     answer::Answer,
-    interp::{released_cell, row_key, Cell, EncodeTerm, ResultValue, Row, Trace},
-    plan::{ParameterId, Plan, ResultForm},
-    statement::number,
+    interp::{blank_label, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row, Trace},
+    plan::{CanonicalOrder, Operator, ParameterId, Plan, ResultForm},
     Error,
 };
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
@@ -43,6 +42,25 @@ impl Plan {
         check_pairs(self.result_schema().capacity, self.template.len())
     }
 
+    /// Rows and columns of the private blank-node labels. An ordered result
+    /// fixes its labels by itself, and a ground program releases no blank node.
+    pub(crate) fn label_shape(&self) -> Option<[usize; 2]> {
+        let schema = match (self.form, &self.nodes[self.result as usize].operator) {
+            (ResultForm::Construct, _) => return Some([self.graph_capacity(), 2]),
+            (ResultForm::Ask, _) => return None,
+            (_, Operator::Distinct(input)) if self.released_set() => {
+                &self.nodes[*input as usize].output
+            }
+            _ if self.result_schema().order == CanonicalOrder::Sequence
+                || crate::codegen::ground_scalar_plan(self) =>
+            {
+                return None
+            }
+            _ => self.result_schema(),
+        };
+        Some([schema.capacity as usize, schema.abi_width()])
+    }
+
     pub(crate) fn graph_capacity(&self) -> usize {
         self.result_schema().capacity as usize * self.template.len().max(1)
     }
@@ -63,24 +81,14 @@ pub(crate) fn wiring(plan: &Plan, term: impl Fn(ParameterId) -> String) -> Strin
     }))
 }
 
-fn blank(label: u32) -> Cell {
-    Cell {
-        bound: true,
-        kind: 2,
-        enc: number(label.into()),
-        ..Cell::default()
-    }
-}
-
 pub(crate) fn evaluate(
     plan: &Plan,
     rows: Vec<Row>,
     params: &[Option<Cell>],
-    labels: &mut Vec<[u32; 2]>,
+    labels: &mut [Vec<u32>],
 ) -> ResultValue {
     let mut ids = BTreeMap::new();
     let mut graph = BTreeMap::new();
-    labels.resize(plan.graph_capacity(), [0; 2]);
     for (r, row) in rows.iter().enumerate() {
         for (t, template) in plan.template.iter().enumerate() {
             let mut triple = template.map(|slot| match slot {
@@ -88,7 +96,7 @@ pub(crate) fn evaluate(
                 Slot::Constant(p) => released_cell(params[p as usize].expect("term parameter")),
                 Slot::Blank(i) => Cell {
                     scope: r as u32 + 1,
-                    ..blank(i)
+                    ..blank_label(i)
                 },
             });
             if !valid(&triple) {
@@ -101,7 +109,7 @@ pub(crate) fn evaluate(
                     let next = ids.len() as u32 + 1;
                     let label = *ids.entry(identity).or_insert(next);
                     labels[r * plan.template.len() + t][b] = label;
-                    triple[p] = blank(label);
+                    triple[p] = blank_label(label);
                 }
             }
             graph.insert(row_key(&triple), triple.to_vec());
@@ -144,7 +152,7 @@ fn canonical_label(name: &str) -> Result<u32, Error> {
 pub(crate) fn release(
     rows: &[Row],
     resolve: impl Fn(&Cell) -> Result<Option<Term>, Error>,
-    hints: Option<&mut [[u32; 2]]>,
+    hints: Option<&mut [Vec<u32>]>,
 ) -> Result<Answer, Error> {
     let mut quads = Vec::with_capacity(rows.len());
     for row in rows {
@@ -179,16 +187,26 @@ pub(crate) fn release(
 }
 
 impl Trace {
+    /// The table of a terminal set holds the released terms and labels.
+    pub(crate) fn place_released_set(&mut self, plan: &Plan) -> Result<(), Error> {
+        if plan.released_set() {
+            if let ResultValue::Select { rows, .. } = plan.circuit_result(&self.result)? {
+                self.tables[plan.result_node() as usize].rows = rows;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve the released terms before rendering a witness. This fixes the
-    /// result digest of the statement and, for CONSTRUCT, the private
-    /// blank-node correspondence.
+    /// result digest of the statement and the private correspondence of blank
+    /// nodes to released labels. The returned answer is the one to present.
     pub fn release(
         &mut self,
         plan: &Plan,
         vocabulary: &[Term],
         encoder: &impl EncodeTerm,
     ) -> Result<Answer, Error> {
-        let mut labels = self.graph_labels.clone();
+        let mut labels = self.labels.clone();
         // SUM and AVG can create RDF terms absent from both the request
         // and the graph. Recover their lexical forms before private keys
         // are discarded. Only identities present in the result are released.
@@ -219,10 +237,14 @@ impl Trace {
             encoder,
             Some(&mut labels),
         )?;
-        if matches!(answer, Answer::Construct { .. }) {
-            self.result = answer.encode(encoder)?;
-            self.graph_labels = labels;
+        self.labels = labels;
+        self.result = answer.encode(encoder)?;
+        if let ResultValue::Select { rows, .. } = &mut self.result {
+            if plan.result_schema().order == CanonicalOrder::TermEncoding {
+                rows.sort_by_key(|r| row_key(r));
+            }
         }
+        self.place_released_set(plan)?;
         self.result_digest = plan.commitment_hash().digest(&answer.canonical_result()?);
         Ok(answer)
     }
@@ -247,7 +269,7 @@ pub(crate) fn encode(ntriples: &str, encoder: &impl EncodeTerm) -> Result<Result
         return Err(Error::Invalid("noncanonical CONSTRUCT answer".into()));
     }
     let cell = |term: Term| match term {
-        Term::BlankNode(b) => Ok(blank(canonical_label(b.as_str())?)),
+        Term::BlankNode(b) => Ok(blank_label(canonical_label(b.as_str())?)),
         _ => encoder.encode(&term).map(released_cell),
     };
     let mut rows = Vec::with_capacity(quads.len());
@@ -296,15 +318,15 @@ mod tests {
         let plan = plan();
         let iri = Cell {
             kind: 1,
-            ..blank(1)
+            ..blank_label(1)
         };
-        let first = vec![iri, iri, blank(1)];
-        let second = vec![iri, iri, blank(2)];
+        let first = vec![iri, iri, blank_label(1)];
+        let second = vec![iri, iri, blank_label(2)];
         assert_eq!(check_rows(&plan, &[first.clone(), second.clone()]), Ok(()));
         for rows in [
             vec![first.clone(), first.clone()],
             vec![second, first],
-            vec![vec![iri, blank(1), iri]],
+            vec![vec![iri, blank_label(1), iri]],
         ] {
             assert_eq!(
                 check_rows(&plan, &rows),

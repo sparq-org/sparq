@@ -54,7 +54,9 @@ pub(crate) fn corpus() -> Value {
         for row in fragment["cases"].as_array().into_iter().flatten() {
             if let Some(fixture) = row.get("fixture") {
                 if let Some(existing) = cases.iter_mut().find(|c| c["id"] == row["id"]) {
-                    assert_eq!(existing["expected"]["kind"], "rejection");
+                    // The engine's rows then stand beside the specified ones.
+                    let named = &fixture["expected"]["result"]["Select"]["engine_rows"];
+                    assert!(existing["expected"]["kind"] == "rejection" || named.is_array());
                     assert_eq!(fixture["query"], Value::Null);
                     existing["expected"] = fixture["expected"].clone();
                 } else {

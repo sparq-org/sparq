@@ -201,14 +201,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             .unwrap();
         }
     }
-    if plan.form == ResultForm::Construct {
-        writeln!(
-            inputs,
-            "    graph_labels: [[u32; 2]; {}],",
-            plan.graph_capacity()
-        )
-        .unwrap();
-    }
+    let labels = if let Some([rows, width]) = plan.label_shape() {
+        writeln!(inputs, "    labels: [[u32; {width}]; {rows}],").unwrap();
+        "labels, "
+    } else {
+        ""
+    };
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
             inputs,
@@ -483,38 +481,30 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             } => {
                 let src = &plan.nodes[*input as usize].output;
                 let n = src.capacity;
-                let width = src.abi_width();
                 writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
-                writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {}]; {n}],", keys.len()).unwrap();
+                let opened = plan.ordered_columns(node);
+                let index_of = |column: Option<usize>| {
+                    let at = column.and_then(|c| opened.iter().position(|&o| o == c));
+                    at.unwrap_or(opened.len())
+                };
+                writeln!(wiring.inputs, "    ordered_{i}: [[core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {}]; {n}],", opened.len()).unwrap();
                 let specs =
                     array(keys.iter().map(|key| {
                         format!(
                     "core::ops_sequence::Key {{ column: {}, absolute: {}, descending: {} }}",
-                    key.column.unwrap_or(width), key.absolute, key.descending
+                    index_of(key.column), key.absolute, key.descending
                 )
                     }));
-                // ABS promotes a minimum decimal mantissa to binary64. Its
-                // magnitude depends solely on scale. The circuit rechecks
-                // the selected candidate against both rounding midpoints.
-                let minima = if keys.iter().any(|k| k.absolute) {
-                    // At scale 362 even 2^127 rounds to zero (Dec::f64).
-                    array((0..=read.min(362)).map(|scale| {
-                        sparq_substrate::numeric::Dec {
-                            mant: i128::MIN,
-                            scale: scale as u32,
-                        }
-                        .f64()
-                        .abs()
-                        .to_bits()
-                        .to_string()
-                    }))
-                } else {
-                    "[0]".to_owned()
-                };
+                let projected = array(
+                    schema
+                        .iter()
+                        .map(|v| index_of(src.variables.iter().position(|x| x == v)).to_string()),
+                );
+                let opened = array(opened.iter().map(usize::to_string));
                 let sequence = node.output.order == CanonicalOrder::Sequence;
                 let offset = index(*offset);
                 let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
-                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, keys_{i}, {specs}, {minima}, {}, {distinct}, {offset}, {limit}, {sequence}, t{i});", columns(*input)).unwrap();
+                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, ordered_{i}, {opened}, {specs}, {projected}, {distinct}, {offset}, {limit}, {sequence}, t{i});").unwrap();
             }
             Operator::Project(a) => writeln!(
                 source,
@@ -524,11 +514,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             .unwrap(),
             Operator::Distinct(a) => {
                 let gadget = if i == plan.result as usize && plan.released_set() {
-                    "released_set"
+                    format!("released_set(t{a}, {labels}t{i})")
                 } else {
-                    "distinct"
+                    format!("distinct(t{a}, t{i})")
                 };
-                writeln!(source, "    ops_core::{gadget}(t{a}, t{i});").unwrap()
+                writeln!(source, "    ops_core::{gadget};").unwrap()
             }
             Operator::Filter(a, expr) => {
                 let read_columns = read_columns(expr, &plan.nodes[*a as usize].output.variables);
@@ -641,7 +631,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             let template = crate::construct::wiring(plan, term);
             writeln!(
                 source,
-                "    core::ops_construct::construct(t{result}, {template}, graph_labels, result);"
+                "    core::ops_construct::construct(t{result}, {template}, labels, result);"
             )
             .unwrap();
         }
@@ -659,7 +649,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             "    ops_core_expr::select_ground(t{result}, result);"
         )
         .unwrap(),
-        ResultForm::Select => writeln!(source, "    ops_core::select(t{result}, result);").unwrap(),
+        ResultForm::Select => {
+            writeln!(source, "    ops_core::select(t{result}, {labels}result);").unwrap()
+        }
     }
     let binder = match plan.form {
         ResultForm::Ask => "bind_ask",
@@ -716,7 +708,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
 
 // Ground VALUES and deterministic scalar constructors cannot produce blank
 // nodes. Keep the full relabeling path whenever a source could supply one.
-fn ground_scalar_plan(plan: &Plan) -> bool {
+pub(crate) fn ground_scalar_plan(plan: &Plan) -> bool {
     use crate::plan_closed::ClosedOperator as C;
     plan.scalar_program
         && plan.nodes.iter().all(|node| {

@@ -1,38 +1,41 @@
-//! MIN and MAX use ORDER BY's total order over authenticated terms.
+//! MIN and MAX use ORDER BY's value order over authenticated terms.
 //! A group returns an input cell verbatim, including datatype and scope.
 use crate::ops_decimal::lexical_relation;
 use std::collections::bounded_vec::BoundedVec;
 use crate::ops_lexical::Opened;
 use crate::ops_sequence::{Scalar, scalar, compare, check_permutation};
+use crate::ops_term_order::split_lexical;
 use crate::suite_entry::BoundedTermOpening;
 use crate::table::{TermCell, unbound};
 
 pub struct Candidate {
     cell: TermCell,
     rank: u32,
+    beyond: bool,
 }
 
 // Check a private permutation of the source with ORDER BY's comparator.
 // Equal keys receive the same rank. Repeated joined occurrences can then
-// compare the ranks in their original order, including complete ties.
+// compare the ranks in their original order, including complete ties. Only
+// an occurrence that a group aggregates can refuse.
 pub fn read<let A: u32, let L: u32, let D: u32, let G: u32>(
     opened: [Opened<L, D, G>; A], order: [u32; A], len: u32,
 ) -> [Candidate; A] {
     check_permutation(len, order);
-    let mut result = [Candidate { cell: unbound(), rank: 0 }; A];
+    let mut result = [Candidate { cell: unbound(), rank: 0, beyond: false }; A];
     let mut previous: Scalar = std::mem::zeroed();
     let mut raw = opened[0].raw;
     let mut rank = 0_u32;
     for i in 0..A {
         let index = order[i];
         let entry = opened[index];
-        let current = scalar(entry.original, entry.raw, false, [0]);
+        let current = scalar(entry.original, entry.raw, false);
         if i > 0 {
-            let (before, tied) = compare(previous, current, raw, entry.raw);
+            let (before, tied) = compare(previous, current, raw, entry.raw, split_lexical(raw, entry.raw));
             assert((i >= len) | before | tied, "extremum inversion");
             rank = rank + before as u32;
         }
-        result[index] = Candidate { cell: entry.original, rank };
+        result[index] = Candidate { cell: entry.original, rank, beyond: current.beyond };
         previous = current;
         raw = entry.raw;
     }
@@ -49,24 +52,31 @@ pub fn joined<let A: u32, let R: u32, let W: u32, let L: u32, let D: u32, let G:
     crate::ops_lexical::gather(source, read(source, order, len), std::mem::zeroed(), table, column, pairs, side).1
 }
 
-// Visit each occurrence in canonical input order. On a complete tie
-// MIN retains the first occurrence and MAX takes the last one.
+// Visit each occurrence in canonical input order. On a complete tie MIN
+// retains the first occurrence and MAX takes the last one. MAX ignores an
+// unbound or failed operand, which leaves MIN without a value.
 pub fn extremum<let A: u32, let R: u32>(
     values: [Candidate; A], members: crate::ops_closed_group_plan::Members<A>,
     groups: [[bool; A]; R], maximum: bool,
 ) -> [TermCell; R] {
     let mut winners: [Candidate; R] = std::mem::zeroed();
+    let mut failed = [false; R];
     for i in 0..A {
         let slot = crate::ops_closed_group_plan::destination(groups, i);
         let current = winners[slot];
         let next = values[i];
         let before = next.rank < current.rank;
-        if members.selected[i] & next.cell.bound & (!current.cell.bound | (before != maximum)) {
-            winners[slot] = next;
+        if members.selected[i] {
+            assert(!next.beyond, "calendar range");
+            if !next.cell.bound {
+                failed[slot] = true;
+            } else if !current.cell.bound | (before != maximum) {
+                winners[slot] = next;
+            }
         }
     }
     let mut result = [unbound(); R];
-    for g in 0..R { result[g] = winners[g].cell; }
+    for g in 0..R { if maximum | !failed[g] { result[g] = winners[g].cell; } }
     result
 }
 
@@ -110,7 +120,7 @@ fn joined_extrema_preserve_occurrences_groups_and_ties() {
     let c = cell(two);
     assert(!crate::table::same_term(a, b));
     let input = crate::table::Table { rows: [[a], [b], [c]], len: 3 };
-    let source = crate::ops_lexical::open_ordered(input, 0, [one, padded, two]);
+    let source = crate::ops_lexical::open(input, 0, [one, padded, two]);
     // The same source row reaches two groups. The last occurrence of
     // the larger value is excluded, and the final slot is padding.
     let table = crate::table::Table {
@@ -139,6 +149,29 @@ fn extrema_reject_reversed_hint() {
     let first = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(a, 0));
     let second = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(b, 0));
     let table = crate::table::Table { rows: [[first], [second]], len: 2 };
-    let source = crate::ops_lexical::open_ordered(table, 0, [a, b]);
+    let source = crate::ops_lexical::open(table, 0, [a, b]);
     let _values = read(source, [1, 0], 2);
+}
+
+fn beside_a_far_date(selected: bool) -> [TermCell; 1] {
+    let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(crate::ops_core_reads::integer(1), 0));
+    let far = crate::ops_sequence::far_key(false);
+    let values = [
+        Candidate { cell, rank: 1, beyond: false },
+        Candidate { cell: far.cell, rank: 0, beyond: far.beyond },
+    ];
+    let members = crate::ops_closed_group_plan::Members { selected: [true, selected], errors: [false; 2] };
+    let result = extremum(values, members, [[true, selected]], true);
+    assert(crate::table::equal_cell(result[0], cell));
+    result
+}
+
+#[test]
+fn extrema_ignore_an_unselected_date_outside_the_timeline() {
+    let _result = beside_a_far_date(false);
+}
+
+#[test(should_fail_with="calendar range")]
+fn extrema_refuse_a_date_outside_the_timeline() {
+    let _result = beside_a_far_date(true);
 }

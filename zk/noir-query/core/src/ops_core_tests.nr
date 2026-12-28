@@ -140,19 +140,19 @@ fn slice_reordered() { ops_core::slice(two(),0,true,2,Table {rows:[[iri(2)],[iri
 fn slice_padding() { ops_core::slice(two(),0,true,2,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
 
 #[test]
-fn select_honest() { ops_core::select(two(),two()); }
+fn select_honest() { ops_core::select(two(),LABELS,two()); }
 
 #[test(should_fail_with = "operator length")]
-fn select_missing() { ops_core::select(two(),one()); }
+fn select_missing() { ops_core::select(two(),LABELS,one()); }
 
 #[test(should_fail_with = "operator length")]
-fn select_extra() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
+fn select_extra() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}); }
 
 #[test(should_fail_with = "table order")]
-fn select_reordered() { ops_core::select(two(),Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
+fn select_reordered() { ops_core::select(two(),LABELS,Table {rows:[[iri(2)],[iri(1)],[unbound()],[unbound()]],len:2}); }
 
 #[test(should_fail_with = "table padding")]
-fn select_padding() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
+fn select_padding() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:2}); }
 
 #[test(should_fail_with = "scan completeness or capacity")]
 fn scan_overflow() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(3),iri(9),iri(10)]],[true;3],[0,1,1],[unbound(),iri(9),iri(10)],empty::<2,1>(), [0;3], [0;2]); }
@@ -173,7 +173,7 @@ fn distinct_overflow() { ops_core::distinct(two(),empty::<1,1>()); }
 fn slice_overflow() { ops_core::slice(two(),0,false,0,empty::<1,1>()); }
 
 #[test(should_fail_with = "table capacity")]
-fn select_overflow() { ops_core::select(two(),Table {rows:[[iri(1)],[iri(2)],[unbound()],[unbound()]],len:5}); }
+fn select_overflow() { ops_core::select(two(),LABELS,Table {rows:[[iri(1)],[iri(2)],[unbound()],[unbound()]],len:5}); }
 
 #[test]
 fn ask_honest() { ops_core::ask(two(), true); ops_core::ask(empty::<4,1>(), false); }
@@ -203,13 +203,58 @@ fn values_unbound_join_compatibility_preserves_multiplicity() {
 fn select_blank_nodes_are_result_local() {
     let mut private = iri(42); private.kind = 2; private.scope = 1;
     let mut public = iri(1); public.kind = 2;
-    ops_core::select(Table{rows:[[private]],len:1},Table{rows:[[public]],len:1});
+    ops_core::select(Table{rows:[[private]],len:1},[[1]],Table{rows:[[public]],len:1});
 }
+
+fn blank(enc: Field) -> TermCell {
+    let mut cell = iri(enc);
+    cell.kind = 2;
+    cell
+}
+
+// Two blank nodes a < b in the rows (a, b) and (b, b).
+fn relabelled(labels: [[u32; 2]; 2], result: [[TermCell; 2]; 2]) {
+    let (mut a, mut b) = (blank(42), blank(43));
+    a.scope = 1;
+    b.scope = 1;
+    ops_core::select(Table { rows: [[a, b], [b, b]], len: 2 }, labels, Table { rows: result, len: 2 });
+}
+
+#[test]
+fn select_takes_the_labels_of_the_presented_order() {
+    let (one, two) = (blank(1), blank(2));
+    relabelled([[1, 2], [2, 2]], [[one, two], [two, two]]);
+    relabelled([[2, 1], [1, 1]], [[one, one], [two, one]]);
+}
+
+#[test(should_fail_with = "released blank label")]
+fn select_rejects_one_label_for_two_blank_nodes() {
+    relabelled([[1, 1], [1, 1]], [[blank(1); 2]; 2]);
+}
+
+#[test(should_fail_with = "released blank label")]
+fn select_rejects_two_labels_for_one_blank_node() {
+    relabelled([[1, 2], [2, 3]], [[blank(1), blank(2)], [blank(2), blank(3)]]);
+}
+
+fn sequenced(first: Field, second: Field) {
+    // The table is a proved sequence, so b precedes a here.
+    ops_core::select_sequence(
+        Table { rows: [[blank(43)], [blank(42)], [blank(43)]], len: 3 },
+        Table { rows: [[blank(first)], [blank(second)], [blank(first)]], len: 3 },
+    );
+}
+
+#[test]
+fn a_sequence_numbers_blank_nodes_in_its_own_order() { sequenced(1, 2); }
+
+#[test(should_fail_with = "canonical permutation")]
+fn a_sequence_rejects_other_labels() { sequenced(2, 1); }
 
 #[test(should_fail_with = "canonical permutation")]
 fn select_rejects_credential_scoped_result_cells() {
     let mut private = iri(42); private.kind = 2; private.scope = 1;
-    ops_core::select(Table{rows:[[private]],len:1},Table{rows:[[private]],len:1});
+    ops_core::select(Table{rows:[[private]],len:1},[[1]],Table{rows:[[private]],len:1});
 }
 
 #[test(should_fail_with = "operator length")]
@@ -821,12 +866,12 @@ fn expression_string_prefix_with_zero_payload_is_nonempty() {
 fn select_releases_literal_identity_without_value_metadata() {
     let mut source=iri(7);source.kind=3;source.dt=11;source.lang=13;source.key_class=1;source.key=17;
     let mut released=source;released.key_class=0;released.key=0;
-    ops_core::select(Table{rows:[[source]],len:1},Table{rows:[[released]],len:1});
+    ops_core::select(Table{rows:[[source]],len:1},[[0]],Table{rows:[[released]],len:1});
 }
 #[test(should_fail_with = "canonical payload")]
 fn select_rejects_unreleased_value_metadata() {
     let mut source=iri(7);source.kind=3;source.key_class=1;source.key=17;
-    ops_core::select(Table{rows:[[source]],len:1},Table{rows:[[source]],len:1});
+    ops_core::select(Table{rows:[[source]],len:1},[[0]],Table{rows:[[source]],len:1});
 }
 
 #[test]
@@ -1165,25 +1210,27 @@ fn rows_plain_string_range_class_still_compares_identity() {
     assert(result.value&!result.is_error);
 }
 
+global LABELS: [[u32; 1]; 4] = [[0]; 4];
+
 #[test]
 fn released_set_allows_repetitions_for_the_verifier_to_check() {
     let repeated = Table { rows: [[iri(1)], [iri(1)], [iri(2)]], len: 3 };
-    ops_core::released_set(repeated, two());
-    ops_core::released_set(two(), repeated);
+    ops_core::released_set(repeated, [[0]; 3], two());
+    ops_core::released_set(two(), LABELS, repeated);
 }
 
 #[test(should_fail_with = "released set missing binding")]
-fn released_set_missing_binding() { ops_core::released_set(two(), one()); }
+fn released_set_missing_binding() { ops_core::released_set(two(), LABELS, one()); }
 
 #[test(should_fail_with = "released set extra binding")]
-fn released_set_extra_binding() { ops_core::released_set(one(), two()); }
+fn released_set_extra_binding() { ops_core::released_set(one(), LABELS, two()); }
 
 #[test(should_fail_with = "released set extra binding")]
 fn released_set_padding_is_not_a_witness() {
-    ops_core::released_set(empty::<2, 1>(), Table { rows: [[unbound()]], len: 1 });
+    ops_core::released_set(empty::<2, 1>(), [[0]; 2], Table { rows: [[unbound()]], len: 1 });
 }
 
 #[test(should_fail_with = "released set missing binding")]
 fn released_set_padding_is_not_coverage() {
-    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, empty::<2, 1>());
+    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, [[0]], empty::<2, 1>());
 }

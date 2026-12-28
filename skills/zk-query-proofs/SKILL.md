@@ -76,11 +76,12 @@ The research-grade, externally unaudited [Noir query compiler contracts](referen
 cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
-ORDER BY compares integer, decimal, float and double keys by value. Numeric
-ties use exact values, including the rounded value of an IEEE literal.
-ORDER BY retains all fractional digits of dateTime and dateTimeStamp keys.
-It compares dates as a separate family at midnight. Equal instants place an
-absent timezone before an explicit zone in ascending order.
+ORDER BY, MIN and MAX share one total value order: unbound, blank nodes, IRIs,
+then literals. Literals rank as numbers by exact value, `xsd:string`, booleans,
+dateTimes, dates and language strings (text, then tag). NaN, dateTimeStamps,
+ill-formed literals and unknown datatypes come last, by canonical term order.
+Dates and dateTimes compare all fractional digits. A missing timezone reads as
+UTC, so equal instants tie with or without a zone.
 A GROUP_CONCAT string can feed another GROUP_CONCAT, a private ORDER BY
 or a relational FILTER or HAVING against a simple string constant.
 These consumers use the complete string even when it exceeds a single input slot.
@@ -135,10 +136,10 @@ the candidate `?y`. It can combine these tests with other supported filters.
 Subqueries under GRAPH keep the active graph. REDUCED removes
 every duplicate, as DISTINCT does. An ordered slice or a hidden ORDER BY column
 uses private key openings and a checked permutation before projection,
-DISTINCT and slicing. Complete ties use the projected row in canonical
-identity order (bound flag, encoding, kind and scope), then occurrence
-index for identical projections. MIN and MAX use the same term order,
-breaking equal keys by canonical input order. Equal numeric keys such as `1`,
+DISTINCT and slicing. Equal keys fall back to the canonical term order of the
+columns that the sorted SELECT projects, in schema order. Hidden keys take no
+part. MIN keeps the
+first of equal operands in canonical input order, MAX the last. Equal numeric keys such as `1`,
 `1.0` and `1E0` can occur in a different order in the engine. Add an
 explicit tie-breaking key before slicing when the distinction matters.
 GROUP_CONCAT sorts private members by the operand’s UTF-8 bytes. Direct
@@ -148,11 +149,12 @@ the same bag of members in a different order. Use
 literals. SUM and AVG add their members in canonical table order. This decides the
 result when a floating-point sum rounds or an integer sum overflows on the
 way. An absent grouping variable gives one unbound key on nonempty input.
-A blank GROUP_CONCAT member leaves that group’s result unbound.
-ORDER BY, MIN and MAX compare credential blank nodes by their raw labels. The released
-order can reveal how those labels compare even when the key stays private.
+GROUP_CONCAT joins `xsd:string` and language-tagged literals. Any other
+operand, an unbound one or a failed expression leaves that group's result unbound.
+All blank nodes tie in ORDER BY, MIN and MAX, whatever their labels.
 COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
-COUNT, MIN, MAX, SAMPLE and GROUP_CONCAT skip unbound and failed operands.
+COUNT, MAX and SAMPLE skip unbound and failed operands. MIN has no value when
+an operand is unbound or failed, because unbound sorts first.
 SUM and AVG treat an unbound operand as an error, as SPARQL 1.1 does, so
 one such row leaves the total unbound. A bound nonnumeric member does the
 same. SUM of no rows is zero, and so is AVG when no row has a value. The
@@ -164,7 +166,7 @@ Private groups open each lexical operand and follow the engine's numeric
 promotion for integer subtypes, decimals, floats and doubles. Exact totals
 [never round](references/noir-expressions.md#differences-from-the-engine).
 ORDER BY rejects synthetic credential graph names, including aliases.
-GROUP_CONCAT treats them like other blank members.
+GROUP_CONCAT over them has no value, as for blank nodes.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
 (including datatype IRIs) with up to 128 language-tag bytes. The same
 profile applies to active and padded openings for all issuer suites.
@@ -226,7 +228,9 @@ alone is insufficient.
 
 In EXISTS and NOT EXISTS, captured bindings constrain subquery inputs before
 projection and both sides of OPTIONAL before matching. Dependent nested
-tests also capture locally bound terms.
+tests also capture locally bound terms. Both operands of MINUS share the outer
+solution, so a compatible right row always removes the left row. Planning
+refuses MINUS there when the outer solution may bind no variable.
 The planner refuses unordered slices and SAMPLE/MIN/MAX that can choose a
 capture for FILTER, BIND or an OPTIONAL condition. A group key can feed
 a join and a capture while an unrelated MAX appears in the result. COUNT
@@ -290,8 +294,10 @@ for witness generation and `Compiler::verify` for acceptance. The Rust and
 Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
 order specified by the disclosure plan, and checks uniqueness when
 `Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
-released columns compares values within the canonical result's groups and breaks
-ties by canonical term order.
+released columns uses the value order and breaks ties by canonical term order.
+Released blank nodes are `b0`, `b1` and so on in order of first appearance in
+the presented rows. Verification refuses any other numbering. Call
+`trace.release` once and present the answer it returns.
 Rebuild requests when folding public arithmetic changes the plan. See the
 [disclosure rules](../../research/zk-minimal-disclosure.md).
 

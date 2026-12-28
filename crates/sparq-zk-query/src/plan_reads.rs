@@ -323,6 +323,10 @@ impl Plan {
                         read.include(column(*input, col));
                     }
                     read.orderable()?;
+                    // The schema settles ties. No order reads a graph name.
+                    for &v in &node.output.variables {
+                        read.include(get(*input, v));
+                    }
                 }
                 Operator::Concat {
                     input,

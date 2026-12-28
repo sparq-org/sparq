@@ -121,16 +121,18 @@ fn prover_toml_with_scan_dataset(
         indices.push("0".into());
     }
     writeln!(out, "indices = {}", array(indices)).unwrap();
+    if plan.label_shape().is_some() {
+        let labels = array(
+            trace
+                .labels
+                .iter()
+                .map(|row| array(row.iter().map(u32::to_string))),
+        );
+        writeln!(out, "labels = {labels}").unwrap();
+    }
     let result = match (plan.form(), &statement.result) {
         (ResultForm::Ask, ResultValue::Ask(v)) => v.to_string(),
         (ResultForm::Construct, ResultValue::Construct(rows)) => {
-            let labels = array(
-                trace
-                    .graph_labels
-                    .iter()
-                    .map(|pair| array(pair.map(|n| n.to_string()))),
-            );
-            writeln!(out, "graph_labels = {labels}").unwrap();
             padded_table(rows, plan.graph_capacity(), 3)
         }
         (ResultForm::Select, ResultValue::Select { rows, variables }) => {
@@ -233,14 +235,19 @@ fn prover_toml_with_scan_dataset(
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                lexical_read(c.concat_operand(), widths[i].widths, &trace.lexical)
+                let c = if c.string_literal() {
+                    c
+                } else {
+                    Cell::default()
+                };
+                lexical_read(c, widths[i].widths, &trace.lexical)
             }))?;
             writeln!(out, "members_{i} = {reads}").unwrap();
         }
         if let Operator::Ordered { input, keys, .. } = &node.operator {
             let rows = &trace.tables[*input as usize].rows;
             let n = plan.nodes()[*input as usize].output.capacity as usize;
-            let mut permutation = crate::answer::permutation(
+            let mut permutation = crate::value_order::permutation(
                 rows,
                 &plan.nodes()[*input as usize].output.variables,
                 &node.output.variables,
@@ -249,17 +256,18 @@ fn prover_toml_with_scan_dataset(
             )?;
             permutation.extend(rows.len()..n);
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
+            let columns = plan.ordered_columns(node);
             let reads = read_array(permutation.iter().map(|&index| {
-                read_array(keys.iter().map(|k| {
-                    let c = k
-                        .column
-                        .and_then(|col| rows.get(index)?.get(col))
+                read_array(columns.iter().map(|&column| {
+                    let row = rows.get(index);
+                    let c = row
+                        .and_then(|row| row.get(column))
                         .copied()
                         .unwrap_or_default();
-                    lexical_read(c, widths[i].widths, &trace.lexical)
+                    lexical_read(c.without_label(), widths[i].widths, &trace.lexical)
                 }))
             }))?;
-            writeln!(out, "keys_{i} = {reads}").unwrap();
+            writeln!(out, "ordered_{i} = {reads}").unwrap();
         }
         use crate::plan_closed::ClosedOperator as C;
         if let Operator::Closed(op @ (C::Compute { input, .. } | C::Group { input, .. })) =
@@ -278,25 +286,16 @@ fn prover_toml_with_scan_dataset(
                 if ordered {
                     // The circuit verifies this permutation and derives the
                     // ranks. Ties are settled in the original member order.
-                    let mut order = crate::answer::permutation(
-                        rows,
-                        &source_schema.variables,
-                        &[],
-                        &[crate::plan::SortKey {
-                            column: Some(col),
-                            absolute: false,
-                            descending: false,
-                        }],
-                        &trace.lexical,
-                    )?;
+                    let operands = rows.iter().map(|row| trace.lexical.term(row[col]));
+                    let operands = operands.collect::<Result<Vec<_>, _>>()?;
+                    let mut order =
+                        crate::value_order::ranking(operands.iter().map(|t| t.as_deref()));
                     order.extend(rows.len()..capacity);
                     writeln!(out, "ranks_{i}_{column} = {order:?}").unwrap();
                 }
                 let openings = read_array((0..capacity).map(|r| {
                     let cell = rows.get(r).map(|row| row[col]).unwrap_or_default();
-                    // Only order keys (including MIN/MAX) use private blank labels.
-                    let term = if ordered { cell } else { cell.concat_operand() };
-                    lexical_read(term, dimensions, &trace.lexical)
+                    lexical_read(cell.without_label(), dimensions, &trace.lexical)
                 }))?;
                 writeln!(out, "lexical_{i}_{column} = {openings}").unwrap();
             }

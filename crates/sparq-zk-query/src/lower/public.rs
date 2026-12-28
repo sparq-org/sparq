@@ -5,20 +5,15 @@
 //! that the holder's evaluator applies to a private term.
 use super::{scalar::comparison, Builder};
 use crate::{
+    interp_closed_group::{extremum, total},
     lexical,
-    numeric::{beyond, plain, result, Number},
     plan::{Compare, TermOp},
-    temporal::place,
     value::{self, logical},
     Error,
 };
 use oxrdf::{Literal, Term, Variable};
-use spargebra::algebra::{
-    AggregateExpression, AggregateFunction, Expression as E, Function as F, GraphPattern as G,
-};
+use spargebra::algebra::{AggregateExpression, AggregateFunction, Expression as E, Function as F};
 use spargebra::term::GroundTerm;
-use sparq_core::Graph;
-use sparq_substrate::numeric::ArithOp;
 
 /// The operation of a function on RDF terms.
 pub(super) fn function(function: &F) -> Option<TermOp> {
@@ -241,155 +236,75 @@ impl Builder {
         self.scalar_query.base_iri().map_or("", |iri| iri.as_str())
     }
 
-    /// The rows of a GROUP over a literal VALUES block. `names` lists its
-    /// grouping variables and then its aggregates.
+    /// The rows of a group over a literal VALUES block, one per group in
+    /// order of first occurrence: its keys and then its aggregates.
     pub(super) fn exact_group(
         &self,
-        graph: &Graph,
-        names: Vec<Variable>,
-        group: &G,
+        (columns, bindings): (&[Variable], &[Vec<Option<GroundTerm>>]),
+        keys: &[Variable],
+        aggregates: &[(Variable, AggregateExpression)],
     ) -> Result<Vec<Vec<Option<Term>>>, Error> {
-        let mut group = group.clone();
-        let G::Group {
-            inner,
-            variables,
-            aggregates,
-        } = &mut group
-        else {
-            unreachable!("aggregate pattern")
-        };
-        let G::Values {
-            variables: columns,
-            bindings,
-        } = &mut **inner
-        else {
-            unreachable!("literal VALUES bag")
-        };
-        // Compute the members of each aggregate first. A failed member is an
-        // error of SUM and AVG, which no longer see an expression.
-        let source = (columns.clone(), bindings.clone());
-        for (i, (_, aggregate)) in aggregates.iter_mut().enumerate() {
-            let AggregateExpression::FunctionCall { name, expr, .. } = aggregate else {
-                continue;
-            };
-            if matches!(expr, E::Variable(_)) {
-                continue;
-            }
-            let mut members = Vec::with_capacity(source.1.len());
-            for values in &source.1 {
-                let row = Row {
-                    variables: &source.0,
-                    values,
-                    base: self.base(),
-                };
-                members.push(row.value(expr)?);
-            }
-            let total = matches!(name, AggregateFunction::Sum | AggregateFunction::Avg);
-            let failed = total.then(|| Literal::new_simple_literal("").into());
-            let column = Variable::new_unchecked(format!("#member-{i}"));
-            columns.push(column.clone());
-            for (row, member) in bindings.iter_mut().zip(members) {
-                row.push(
-                    member
-                        .and_then(|t| GroundTerm::try_from(t).ok())
-                        .or_else(|| failed.clone()),
-                );
-            }
-            *expr = E::Variable(column);
+        use AggregateFunction::{Avg, Count, Max, Min, Sum};
+        let mut groups: Vec<(Vec<Option<Term>>, Vec<Row>)> = vec![];
+        if keys.is_empty() {
+            groups.push((vec![], vec![]));
         }
-        let (variables, aggregates) = (variables.clone(), aggregates.clone());
-        let (columns, bindings) = (columns.clone(), bindings.clone());
-        let mut rows = self.public_rows(graph, names, group)?;
-        for row in &mut rows {
-            for (i, (_, aggregate)) in aggregates.iter().enumerate() {
-                let AggregateExpression::FunctionCall {
-                    name:
-                        name @ (AggregateFunction::Sum
-                        | AggregateFunction::Avg
-                        | AggregateFunction::Min
-                        | AggregateFunction::Max),
-                    expr,
-                    distinct,
-                } = aggregate
-                else {
-                    continue;
-                };
-                let mut members = vec![];
-                for values in &bindings {
-                    let key = variables.iter().map(|v| {
-                        let i = columns.iter().position(|c| c == v)?;
-                        values[i].clone().map(Term::from)
-                    });
-                    if !key.eq(row[..variables.len()].iter().cloned()) {
+        for values in bindings {
+            let row = Row {
+                variables: columns,
+                values,
+                base: self.base(),
+            };
+            let key = keys.iter().map(|v| row.variable(v)).collect::<Vec<_>>();
+            match groups.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, members)) => members.push(row),
+                None => groups.push((key, vec![row])),
+            }
+        }
+        for (output, rows) in &mut groups {
+            for (_, aggregate) in aggregates {
+                let (name, expr, distinct) = match aggregate {
+                    AggregateExpression::CountSolutions { distinct } => {
+                        let mut values: Vec<_> = rows.iter().map(|r| r.values).collect();
+                        if *distinct {
+                            first_of_equal(&mut values);
+                        }
+                        output.push(Some(Literal::from(values.len() as i64).into()));
                         continue;
                     }
-                    let row = Row {
-                        variables: &columns,
-                        values,
-                        base: self.base(),
-                    };
-                    let value = row.value(expr)?;
-                    if value.is_some() && !(*distinct && members.contains(&value)) {
-                        members.push(value);
-                    }
+                    AggregateExpression::FunctionCall {
+                        name,
+                        expr,
+                        distinct,
+                    } => (name, expr, *distinct),
+                };
+                let mut values = rows
+                    .iter()
+                    .map(|row| row.value(expr))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if distinct {
+                    first_of_equal(&mut values);
                 }
-                if matches!(name, AggregateFunction::Min | AggregateFunction::Max) {
-                    for term in members.iter().flatten() {
-                        if let Term::Literal(l) = term {
-                            place(l.value(), l.datatype().as_str())?;
-                        }
-                    }
-                    continue;
-                }
-                let cell = &mut row[variables.len() + i];
-                let average = matches!(name, AggregateFunction::Avg);
-                if let Some(total) = total(members.iter().flatten(), average, cell.is_some())? {
-                    *cell = Some(total);
-                }
+                let members: Vec<_> = values.iter().map(Option::as_ref).collect();
+                output.push(match name {
+                    Count => Some(Literal::from(members.iter().flatten().count() as i64).into()),
+                    Sum | Avg => total(*name == Avg, &members)?,
+                    Min | Max => extremum(*name == Max, &members)?.and_then(|i| values[i].clone()),
+                    _ => unreachable!("folded aggregate"),
+                });
             }
         }
-        Ok(rows)
+        Ok(groups.into_iter().map(|(row, _)| row).collect())
     }
 }
 
-/// The exact aggregate in its canonical form. `defined`
-/// states whether the engine found a number for every member.
-fn total<'a>(
-    members: impl Iterator<Item = &'a Term> + Clone,
-    average: bool,
-    defined: bool,
-) -> Result<Option<Term>, Error> {
-    if !defined {
-        let mut outside = false;
-        for term in members {
-            let Term::Literal(l) = term else {
-                return Ok(None);
-            };
-            if Number::of(l).is_none() {
-                if !plain(l) {
-                    return Ok(None);
-                }
-                outside = true;
-            }
+/// DISTINCT keeps the first of equal terms.
+fn first_of_equal<T: PartialEq>(values: &mut Vec<T>) {
+    let mut kept: Vec<T> = Vec::with_capacity(values.len());
+    for value in values.drain(..) {
+        if !kept.contains(&value) {
+            kept.push(value);
         }
-        return if outside { Err(beyond()) } else { Ok(None) };
     }
-    let mut sum = Number::integer(0);
-    let mut count = 0;
-    for term in members {
-        let Term::Literal(l) = term else {
-            return Ok(None);
-        };
-        let Some(value) = Number::of(l) else {
-            return Ok(None);
-        };
-        sum = sum.binop(value, ArithOp::Add)?.expect("numeric sum");
-        count += 1;
-    }
-    if average && count != 0 {
-        sum = sum
-            .binop(Number::integer(count), ArithOp::Div)?
-            .expect("nonzero count");
-    }
-    Ok(Some(result(sum)))
+    *values = kept;
 }

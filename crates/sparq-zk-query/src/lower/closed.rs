@@ -110,7 +110,7 @@ impl Builder {
             return false;
         }
         let schema = self.schema(input);
-        let certain = self.certain(input);
+        let certain = self.certain(input, false);
         let shared: Vec<Var> = bound
             .iter()
             .filter_map(|name| self.plan.variable_names.iter().position(|v| v == name))
@@ -119,16 +119,17 @@ impl Builder {
             .collect();
         !shared.is_empty() && shared.iter().all(|v| certain.contains(v))
     }
-    /// Variables bound in every row of `id` (conservative: unknown forms bind none).
-    fn certain(&self, id: NodeId) -> Vec<Var> {
+    /// Variables bound in every row of `id` (conservative: unknown forms bind
+    /// none). The semijoin rule knows only the first forms, `every` more.
+    fn certain(&self, id: NodeId, every: bool) -> Vec<Var> {
         let node = &self.plan.nodes[id as usize];
         let mut vars = match &node.operator {
             Operator::Scan(_) | Operator::Closed(C::GraphScan { .. } | C::DatasetScan { .. }) => {
                 node.output.variables.clone()
             }
             Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
-                let mut v = self.certain(*a);
-                v.extend(self.certain(*b));
+                let mut v = self.certain(*a, every);
+                v.extend(self.certain(*b, every));
                 v
             }
             Operator::Filter(a, _)
@@ -143,7 +144,54 @@ impl Builder {
                 }
                 | C::Extend { input: a, .. }
                 | C::BindBoolean { input: a, .. },
-            ) => self.certain(*a),
+            ) => self.certain(*a, every),
+            _ if !every => vec![],
+            Operator::Values(rows) => {
+                let columns = node.output.variables.iter().enumerate();
+                let bound = columns.filter(|(i, _)| rows.iter().all(|row| row[*i].is_some()));
+                bound.map(|(_, &v)| v).collect()
+            }
+            Operator::Closed(C::Scan { .. } | C::PathMatch { .. } | C::PathNegated { .. }) => {
+                node.output.variables.clone()
+            }
+            Operator::Slice { input: a, .. }
+            | Operator::Ordered { input: a, .. }
+            | Operator::Concat { groups: a, .. }
+            | Operator::Closed(
+                C::LeftJoin { left: a, .. }
+                | C::Minus { left: a, .. }
+                | C::Compute { input: a, .. }
+                | C::Substitute { input: a, .. },
+            ) => self.certain(*a, true),
+            Operator::Closed(C::Union { left, right }) => {
+                let mut v = self.certain(*left, true);
+                let right = self.certain(*right, true);
+                v.retain(|v| right.contains(v));
+                v
+            }
+            Operator::Closed(C::Capture {
+                input,
+                parent: Some(parent),
+                ..
+            }) => {
+                let mut v = self.certain(*input, true);
+                v.extend(self.certain(*parent, true));
+                v
+            }
+            Operator::Closed(C::Graph {
+                input, selector, ..
+            }) => {
+                let mut v = self.certain(*input, true);
+                if let Slot::Variable(name) = selector {
+                    v.push(*name);
+                }
+                v
+            }
+            Operator::Closed(C::Group { input, keys, .. }) => {
+                let mut v = self.certain(*input, true);
+                v.retain(|v| keys.contains(v));
+                v
+            }
             _ => vec![],
         };
         vars.retain(|v| node.output.variables.contains(v));
@@ -424,6 +472,65 @@ impl Builder {
             })
     }
 
+    /// Every group beneath EXISTS starts from the outer solution. Its terms are
+    /// not columns of the operands, so the domains overlap wherever that
+    /// solution binds a variable. Likewise a GRAPH name that both operands bind.
+    /// Overlapping domains leave the rows without a compatible one.
+    fn minus(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        mut context: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        let schema = self.schema(left);
+        let other = self.schema(right);
+        let mut overlap = false;
+        let mut undecided = false;
+        while let Some(outer) = context {
+            let (shared, certain) = match &self.plan.nodes[outer as usize].operator {
+                Operator::Closed(C::GraphSeed {
+                    context: parent,
+                    selector,
+                    ..
+                }) => {
+                    context = Some(*parent);
+                    let Slot::Variable(name) = selector else {
+                        continue;
+                    };
+                    (
+                        schema.contains(name) && other.contains(name),
+                        self.certain(left, true).contains(name)
+                            && self.certain(right, true).contains(name),
+                    )
+                }
+                _ => {
+                    context = None;
+                    (
+                        !self.schema(outer).is_empty(),
+                        !self.certain(outer, true).is_empty(),
+                    )
+                }
+            };
+            overlap |= shared && certain;
+            undecided |= shared;
+        }
+        if overlap {
+            let predicate = Predicate::Not(Box::new(Predicate::SemiJoin(right)));
+            let filter = C::Filter {
+                input: left,
+                predicate,
+                context: None,
+            };
+            return self.closed_push(filter, schema);
+        }
+        if undecided {
+            return Err(Error::Unsupported(
+                "MINUS beside an outer solution that can be empty".into(),
+            ));
+        }
+        self.closed_push(C::Minus { left, right }, schema)
+    }
+
     fn union_branch(&mut self, previous: Option<NodeId>, right: NodeId) -> Result<NodeId, Error> {
         let Some(left) = previous else {
             return Ok(right);
@@ -615,14 +722,15 @@ impl Builder {
                     .transpose()?;
                 self.left_join(a, b, condition, context)
             }
-            G::Minus { left, right } | G::Union { left, right } => {
+            G::Minus { left, right } => {
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if matches!(pattern, G::Minus { .. }) {
-                    self.closed_push(C::Minus { left: a, right: b }, self.schema(a))
-                } else {
-                    self.union_branch(Some(a), b)
-                }
+                self.minus(a, b, context)
+            }
+            G::Union { left, right } => {
+                let a = self.closed_in(left, context, graph)?;
+                let b = self.closed_in(right, context, graph)?;
+                self.union_branch(Some(a), b)
             }
             G::Extend {
                 inner,

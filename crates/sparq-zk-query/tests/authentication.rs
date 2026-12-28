@@ -1103,7 +1103,15 @@ fn issuer_with_profile(
     } else {
         let (_, terms) = fixture_support::dataset(&data[0].credential.document);
         let answer = trace.release(&plan, &terms, &SuiteEncoder)?;
-        fixture_support::assert_engine_sequence_on_graph(query, &graph, &answer);
+        if query.contains("GROUP_CONCAT") {
+            // A graph name is no string literal. The engine joins its spelling.
+            let sparq_zk_query::answer::Answer::Select { rows, .. } = &answer else {
+                unreachable!()
+            };
+            assert_eq!(rows, &[vec![None]], "{query}");
+        } else {
+            fixture_support::assert_engine_sequence_on_graph(query, &graph, &answer);
+        }
     }
 
     let input = prover_toml_enveloped(
@@ -1173,7 +1181,10 @@ fn issuer_lexical_inputs() -> impl Iterator<Item = (sparq_zk_query::plan::Plan, 
                 assert_eq!(members.1[0]["bound"], false, "{query}");
                 assert_eq!(members.1[0]["lexical_len"], 0);
             } else {
-                let keys = parsed.iter().find(|(k, _)| k.starts_with("keys_")).unwrap();
+                let keys = parsed
+                    .iter()
+                    .find(|(k, _)| k.starts_with("ordered_"))
+                    .unwrap();
                 assert_eq!(keys.1[0][0]["lexical_len"], "urn:issuer".len());
             }
             (plan, input)
@@ -1182,7 +1193,7 @@ fn issuer_lexical_inputs() -> impl Iterator<Item = (sparq_zk_query::plan::Plan, 
 }
 
 #[test]
-fn issuer_lexical_inputs_follow_the_engine() {
+fn issuer_lexical_inputs_open_only_what_is_read() {
     assert_eq!(
         issuer_lexical_inputs().count(),
         issuer_lexical_queries().len()
@@ -1211,7 +1222,7 @@ fn signed_issuer_lexical_inputs_and_unused_blank_reads() {
             } else {
                 let keys = changed
                     .iter_mut()
-                    .find(|(k, _)| k.starts_with("keys_"))
+                    .find(|(k, _)| k.starts_with("ordered_"))
                     .unwrap();
                 keys.1[0][0]["lexical"][0] = json!(120);
                 "lexical opening differs from input cell"
@@ -3014,7 +3025,7 @@ fn wide_private_order_checks_signed_language_and_permutation() {
         "sequence duplicate index",
     );
     let mut altered = parse(&input);
-    altered[&format!("keys_{}", plan.result_node())][0][0]["lexical"][127] = json!(122);
+    altered[&format!("ordered_{}", plan.result_node())][0][0]["lexical"][127] = json!(122);
     fixture_support::assert_execution_refused(
         &driver,
         &render(&altered),
@@ -3031,7 +3042,7 @@ fn wide_private_order_checks_signed_language_and_permutation() {
     ));
     driver.execute(&other, "full_datatype").unwrap();
     let mut changed = parse(&other);
-    let opening = &mut changed[&format!("keys_{}", plan.result_node())][1][0];
+    let opening = &mut changed[&format!("ordered_{}", plan.result_node())][1][0];
     assert_eq!(opening["datatype_len"], json!(256));
     opening["datatype"][255] = json!(121);
     fixture_support::assert_execution_refused(
@@ -3433,6 +3444,8 @@ const MIXED_FILTER: &str = r#"SELECT ?v WHERE {
 const EXTREMA: &str = "SELECT (MIN(?v) AS ?m) (MAX(?v) AS ?n) { ?s <urn:p> ?v }";
 const BLANK_ORDER: &str = "SELECT ?s { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2";
 const BLANK_KEYS: &str = "<urn:later> <urn:p> _:z .\n<urn:earlier> <urn:p> _:a .\n";
+const BLANK_SELECT: &str = "SELECT ?s ?v { ?s <urn:p> ?v }";
+const BLANK_SET: &str = "SELECT DISTINCT ?v { ?s <urn:p> ?v }";
 const SMALL_GROUP: Bounds = Bounds {
     credentials: 1,
     quads_per_credential: 2,
@@ -3456,18 +3469,22 @@ fn mixed_pairs() -> Vec<String> {
     .into()
 }
 
-fn engine_group(
-    query: &str,
-    rdf: &str,
-) -> (
+type Evaluated = (
     sparq_zk_query::plan::Plan,
     Vec<CredentialCells>,
     sparq_zk_query::interp::Trace,
-) {
+);
+
+fn group(query: &str, rdf: &str) -> Evaluated {
     let plan = lower(query, SMALL_GROUP).unwrap_or_else(|e| panic!("{query}: {e}"));
-    let (data, terms) = fixture_support::dataset(rdf);
-    let mut trace =
-        evaluate(&plan, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+    let (data, _) = fixture_support::dataset(rdf);
+    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+    (plan, data, trace)
+}
+
+fn engine_group(query: &str, rdf: &str) -> Evaluated {
+    let (plan, data, mut trace) = group(query, rdf);
+    let (_, terms) = fixture_support::dataset(rdf);
     fixture_support::assert_engine(query, rdf, &trace.result);
     let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
     fixture_support::assert_engine_sequence(query, rdf, &answer);
@@ -3525,9 +3542,19 @@ fn mixed_extrema_return_the_original_terms_in_engine_order() {
 }
 
 #[test]
-fn private_blank_keys_order_distinct_labels_like_the_engine() {
-    engine_group(BLANK_ORDER, BLANK_KEYS);
-    engine_group(&BLANK_ORDER.replace("BY ?v", "BY DESC(?v)"), BLANK_KEYS);
+fn private_blank_keys_tie_whatever_their_labels() {
+    // The engine orders blank nodes by label. Here the subjects settle the tie.
+    for query in [BLANK_ORDER, &BLANK_ORDER.replace("BY ?v", "BY DESC(?v)")] {
+        let (plan, data, mut trace) = group(query, BLANK_KEYS);
+        let (_, terms) = fixture_support::dataset(BLANK_KEYS);
+        let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        let subject = |name: &str| vec![Some(oxrdf::NamedNode::new_unchecked(name).into())];
+        let sparq_zk_query::answer::Answer::Select { rows, .. } = &answer else {
+            unreachable!()
+        };
+        assert_eq!(rows, &[subject("urn:earlier"), subject("urn:later")]);
+        prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    }
 }
 
 #[test]
@@ -3598,6 +3625,8 @@ fn mixed_group_and_private_order_witness_controls() {
     for (query, inputs) in [
         (MIXED_FILTER, vec![String::new()]),
         (BLANK_ORDER, vec![BLANK_KEYS.into()]),
+        (BLANK_SELECT, vec![BLANK_KEYS.into()]),
+        (BLANK_SET, vec![BLANK_KEYS.into()]),
         (EXTREMA, mixed_pairs()),
     ] {
         let plan = lower(query, SMALL_GROUP).unwrap();
@@ -3605,8 +3634,10 @@ fn mixed_group_and_private_order_witness_controls() {
         let workspace = fixture_support::Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         for (i, rdf) in inputs.into_iter().enumerate() {
-            let (actual, data, trace) = engine_group(query, &rdf);
+            let (actual, data, mut trace) = group(query, &rdf);
             assert_eq!(actual.hash(), plan.hash());
+            let (_, terms) = fixture_support::dataset(&rdf);
+            trace.release(&plan, &terms, &SuiteEncoder).unwrap();
             let render = |t: &sparq_zk_query::interp::Trace| {
                 prover_toml(&plan, &data, &SuiteEncoder, t, [7; 32], [3; 32]).unwrap()
             };
@@ -3614,6 +3645,17 @@ fn mixed_group_and_private_order_witness_controls() {
                 .execute(&render(&trace), &format!("case_{i}"))
                 .unwrap();
             fixture_support::assert_result_refused(&driver, &trace, render);
+            // Two blank nodes cannot share a released label.
+            let input = render(&trace);
+            let labels = input.lines().find(|line| line.starts_with("labels = "));
+            if let Some(line) = labels.filter(|line| line.contains('2')) {
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &input.replacen(line, &line.replace('2', "1"), 1),
+                    "merged_labels",
+                    "released blank label",
+                );
+            }
         }
     }
     support::complete(gate);

@@ -286,10 +286,6 @@ fn pure(e: &E) -> bool {
     }
 }
 
-fn public_graph() -> Result<sparq_core::Graph, Error> {
-    sparq_core::Graph::load_str("", "ntriples").map_err(|e| Error::Invalid(e.to_string()))
-}
-
 pub(super) enum AggregateEvaluation {
     Keys,
     Lexical,
@@ -1547,57 +1543,10 @@ impl Builder {
         }) {
             return Ok(Lexical);
         }
-        let empty = public_graph()?;
-        let mut names = variables.clone();
-        names.extend(aggregates.iter().map(|(v, _)| v.clone()));
-        let mut group = group.clone();
-        let G::Group { aggregates, .. } = &mut group else {
-            unreachable!()
-        };
-        // The engine skips an unbound variable of SUM and AVG. Here it is an
-        // error like any other operand that is not a number. A count of the
-        // values of each AVG finds the groups without any.
-        let mut counts = vec![];
-        for (at, (_, agg)) in aggregates.iter_mut().enumerate() {
-            if let FunctionCall {
-                name: name @ (Sum | Avg),
-                expr,
-                ..
-            } = agg
-            {
-                if *name == Avg {
-                    counts.push((variables.len() + at, expr.clone()));
-                }
-                *expr = E::If(
-                    Box::new(E::FunctionCall(F::IsNumeric, vec![expr.clone()])),
-                    Box::new(expr.clone()),
-                    Box::new(E::Literal("".into())),
-                );
-            }
-        }
-        let mut selected = names.clone();
-        for (at, expr) in &counts {
-            let count = Variable::new_unchecked(format!("#count-{at}"));
-            selected.push(count.clone());
-            let count_values = FunctionCall {
-                name: Count,
-                expr: expr.clone(),
-                distinct: false,
-            };
-            aggregates.push((count, count_values));
-        }
-        let mut rows = self.exact_group(&empty, selected, &group)?;
-        let zero = oxrdf::Term::from(oxrdf::Literal::from(0_i64));
-        for row in &mut rows {
-            for (i, (at, _)) in counts.iter().enumerate() {
-                if row[names.len() + i].as_ref() == Some(&zero) {
-                    row[*at] = Some(zero.clone());
-                }
-            }
-            row.truncate(names.len());
-        }
+        let rows = self.exact_group((columns, bindings), variables, aggregates)?;
+        let names = variables.iter().chain(aggregates.iter().map(|(v, _)| v));
         self.plan.scalar_program = true;
-        let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
+        let columns = names.map(|v| self.variable(v.as_str())).collect();
         let values = rows
             .into_iter()
             .map(|row| row.into_iter().map(|t| t.map(|t| self.folded(t))).collect())
@@ -1609,31 +1558,6 @@ impl Builder {
         let id = self.parameter(Parameter::Term(term));
         self.plan.folded_terms.push(id);
         id
-    }
-
-    pub(super) fn public_rows(
-        &self,
-        empty: &sparq_core::Graph,
-        variables: Vec<Variable>,
-        inner: G,
-    ) -> Result<Vec<Vec<Option<oxrdf::Term>>>, Error> {
-        // Re-parsing Display can lose parentheses, lexical identity and BASE.
-        let mut query = self.scalar_query.clone();
-        let spargebra::Query::Select { pattern, .. } = &mut query else {
-            unreachable!()
-        };
-        let width = variables.len();
-        *pattern = G::Project {
-            variables,
-            inner: Box::new(inner),
-        };
-        let query = sparq_engine::PreparedQuery::from_query_with_versions(query, vec![])
-            .map_err(Error::Unsupported)?;
-        let answer = sparq_engine::query_prepared(empty, &query).map_err(Error::Unsupported)?;
-        if answer.rows.iter().any(|r| r.len() != width) {
-            return Err(Error::Invalid("public expression shape".into()));
-        }
-        Ok(answer.rows)
     }
 
     fn public_scalar(

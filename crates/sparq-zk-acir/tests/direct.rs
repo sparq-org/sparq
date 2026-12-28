@@ -381,6 +381,26 @@ fn numeric_extrema_refuse_both_signs_at_the_first_integer_over_capacity() {
     }
 }
 
+#[test]
+fn extrema_settle_ties_and_unbound_operands_as_the_method() {
+    for (operation, values, bound) in [
+        ("MIN", "2 UNDEF 1", false),
+        ("MAX", "2 UNDEF 1", true),
+        ("MIN", "UNDEF UNDEF", false),
+        ("MAX", "UNDEF UNDEF", false),
+        ("MIN", "1 1.0 01 2", true),
+        ("MAX", "1 1.0 01 0", true),
+    ] {
+        let query = format!("SELECT ({operation}(?n) AS ?v) WHERE {{ VALUES ?n {{ {values} }} }}");
+        let f = with_object(&query, "<urn:o>");
+        let ResultValue::Select { rows, .. } = &f.trace.result else {
+            panic!("SELECT")
+        };
+        assert_eq!(rows[0][0].bound, bound, "{query}");
+        emit(&f.plan, Some(f.input())).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+}
+
 fn graph_case(form: &str) -> Fixture {
     with_object(
         &format!("{form} {{ GRAPH ?g {{ ?s <urn:p> ?x }} }}"),

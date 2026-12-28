@@ -628,12 +628,14 @@ fn absolute_order_is_exact_or_refused() {
             ("-9223372036854775808", "9223372036854775807"),
             ("9223372036854775807", "-9223372036854775808"),
             ("-9223372036854775809", "9223372036854775808"),
-            (MIN, MAX),
-            (MAX, MIN),
-            (MIN, "a^string"),
+            ("-170141183460469231731687303715884105727", MAX),
+            (MAX, "a^string"),
         ] {
             check(Engine, &query, &rdf(x, y)).unwrap();
         }
+        // The absolute value of the least integer is out of range.
+        check(Refused, &query, &rdf(MIN, MAX)).unwrap();
+        check(Refused, &query, &rdf("a^string", MIN)).unwrap();
         check(Refused, &query, &rdf(OVER, "1")).unwrap();
         check(Refused, &query, &rdf("a^string", OVER)).unwrap();
     }

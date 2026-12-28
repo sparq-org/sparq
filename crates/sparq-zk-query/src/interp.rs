@@ -11,7 +11,10 @@ mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
@@ -139,14 +142,21 @@ impl Cell {
         }
     }
 
-    // Blank members cause an aggregate error. Their raw labels, including
-    // synthetic graph identities, never participate in the lexical proof.
-    pub(crate) fn concat_operand(self) -> Self {
+    // Raw blank labels, including synthetic graph identities, never
+    // participate in a lexical proof.
+    pub(crate) fn without_label(self) -> Self {
         if self.kind == 2 {
             Self::default()
         } else {
             self
         }
+    }
+
+    /// The operands with which GROUP_CONCAT has a value.
+    pub(crate) fn string_literal(&self) -> bool {
+        self.bound
+            && self.kind == 3
+            && (self.dt == *STRING_DATATYPE || self.dt == *LANGUAGE_STRING_DATATYPE)
     }
 
     pub(crate) fn literal_operand(self) -> Self {
@@ -236,7 +246,9 @@ pub enum ResultValue {
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
-    pub(crate) graph_labels: Vec<[u32; 2]>,
+    /// Private label of each blank node: per released table cell, or per
+    /// subject and object of a CONSTRUCT triple. Zero marks another cell.
+    pub(crate) labels: Vec<Vec<u32>>,
     pub(crate) lexical: crate::lexical::Terms,
     /// Digest of the released canonical result for the authenticated statement.
     /// `Trace::release` sets it. It is zero before that.
@@ -476,7 +488,7 @@ pub fn evaluate_dataset(
                     Parameter::Index(n) => n as usize,
                     _ => unreachable!("index parameter"),
                 };
-                let order = crate::answer::permutation(
+                let order = crate::value_order::permutation(
                     input(*a),
                     schema(*a),
                     &node.output.variables,
@@ -540,17 +552,12 @@ pub fn evaluate_dataset(
                     for &i in &order {
                         let row = &members[i];
                         let cell = &row[*column];
-                        if cell.bound
-                            && keys
-                                .iter()
-                                .enumerate()
-                                .all(|(i, &k)| row[k].same_term(group[i]))
-                            && (!distinct || seen.insert((cell.enc, cell.kind, cell.scope)))
+                        let mut key = keys.iter().zip(group);
+                        if key.all(|(&k, g)| row[k].same_term(*g))
+                            && (!distinct || seen.insert(cell.identity()))
                         {
-                            if cell.kind == 2 {
-                                invalid = true;
-                                break;
-                            }
+                            // An unbound value or another term is an error.
+                            invalid |= !cell.string_literal();
                             strings.push(cell.lexical(&lexical));
                         }
                     }
@@ -579,11 +586,11 @@ pub fn evaluate_dataset(
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
-    let mut graph_labels = Vec::new();
+    let mut labels = plan
+        .label_shape()
+        .map_or(vec![], |[rows, width]| vec![vec![0; width]; rows]);
     let result = match plan.form {
-        ResultForm::Construct => {
-            crate::construct::evaluate(plan, output, &params, &mut graph_labels)
-        }
+        ResultForm::Construct => crate::construct::evaluate(plan, output, &params, &mut labels),
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
@@ -591,23 +598,47 @@ pub fn evaluate_dataset(
                 .iter()
                 .map(|&v| plan.variable_names[v as usize].clone())
                 .collect(),
-            rows: release_rows(output, plan, &params, &lexical)?,
+            rows: {
+                let source = match &plan.nodes[plan.result as usize].operator {
+                    Operator::Distinct(input) if plan.released_set() => {
+                        &tables[*input as usize].rows
+                    }
+                    _ => &output,
+                };
+                let identities = number_blanks(source, &mut labels);
+                release_rows(output, &identities, plan, &params, &lexical)?
+            },
         },
     };
-    if plan.released_set() {
-        // The terminal set witness is already in result-local blank-node
-        // scope and carries no private value keys.
-        if let ResultValue::Select { rows, .. } = plan.circuit_result(&result)? {
-            tables[plan.result as usize].rows = rows;
-        }
-    }
-    Ok(Trace {
+    let mut trace = Trace {
         tables,
         result,
-        graph_labels,
+        labels,
         lexical,
         result_digest: [0; 32],
-    })
+    };
+    trace.place_released_set(plan)?;
+    Ok(trace)
+}
+
+/// Number the blank nodes by first appearance and fill the label witness.
+fn number_blanks(rows: &[Row], labels: &mut [Vec<u32>]) -> BTreeMap<(Word, u32), u32> {
+    let mut identities = BTreeMap::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (v, c) in row
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.bound && c.kind == 2)
+        {
+            let next = identities.len() as u32 + 1;
+            let label = *identities.entry((c.enc, c.scope)).or_insert(next);
+            // A sequence and a ground program have no label witness.
+            if let Some(hint) = labels.get_mut(r) {
+                hint[v] = label;
+            }
+        }
+    }
+    identities
 }
 
 fn values(rows: &[Vec<Option<ParameterId>>], params: &[Option<Cell>]) -> Vec<Row> {
@@ -640,10 +671,10 @@ pub(crate) fn concat_members<'a>(
     } else {
         order.sort_by_key(|&i| {
             let cell = &rows[i][column];
-            if cell.kind == 2 {
-                ""
-            } else {
+            if cell.string_literal() {
                 cell.lexical(derived)
+            } else {
+                ""
             }
         });
         (rows.into(), order)
@@ -730,25 +761,14 @@ fn scan_rows(
 // credential-local identities used by joins in private operator tables.
 fn release_rows(
     mut rows: Vec<Row>,
+    labels: &BTreeMap<(Word, u32), u32>,
     plan: &Plan,
     params: &[Option<Cell>],
     terms: &crate::lexical::Terms,
 ) -> Result<Vec<Row>, Error> {
-    let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
-        for c in row.iter_mut() {
-            if c.bound && c.kind == 2 {
-                let next = labels.len() as u32 + 1;
-                let label = *labels.entry((c.enc, c.scope)).or_insert(next);
-                let mut enc = [0; 32];
-                enc[28..].copy_from_slice(&label.to_be_bytes());
-                *c = Cell {
-                    bound: true,
-                    kind: 2,
-                    enc,
-                    ..Cell::default()
-                };
-            }
+        for c in row.iter_mut().filter(|c| c.bound && c.kind == 2) {
+            *c = blank_label(labels[&(c.enc, c.scope)]);
         }
         if !plan.disclosure.bindings.is_empty() {
             *row = plan.expand_row(row, params, terms)?;
@@ -761,6 +781,16 @@ fn release_rows(
         rows.sort_by_key(|r| row_key(r));
     }
     Ok(rows)
+}
+
+/// CIRC-13 numbers the released label b<j> as j + 1.
+pub(crate) fn blank_label(label: u32) -> Cell {
+    Cell {
+        bound: true,
+        kind: 2,
+        enc: crate::statement::number(label.into()),
+        ..Cell::default()
+    }
 }
 
 // A released RDF term carries identity and RDF metadata, with no value-key claim.
@@ -841,6 +871,8 @@ fn datatype_id(iri: &[u8]) -> Word {
     ))
 }
 static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
+static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
+    LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
 fn xsd_datatype(name: &str) -> Word {
     datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
 }

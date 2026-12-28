@@ -209,7 +209,7 @@ fn construct_releases_the_signed_literal_and_renders_its_blank_label() {
     assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
     let input =
         witness::render_ecdsa(&plan, &data, &trace, [7; 32], [3; 32], &envelope, None).unwrap();
-    assert!(input.contains("graph_labels = [[1, 0], [0, 0]]"));
+    assert!(input.contains("labels = [[1, 0], [0, 0]]"));
 }
 
 #[test]

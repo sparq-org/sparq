@@ -10,7 +10,7 @@ use std::collections::bounded_vec::BoundedVec;
 pub struct Opened<let L: u32, let D: u32, let G: u32> {
     constructed: [u8; 0],
     pub(crate) identity_only: bool,
-    // Blank nodes carry identity and scope. Only order keys need their spelling.
+    // Blank nodes carry identity and scope, never a spelling.
     pub(crate) original: TermCell,
     pub(crate) raw: BoundedTermOpening<L, D, G>,
     cell: TermCell,
@@ -72,26 +72,12 @@ pub(crate) fn gather<T, let A: u32, let R: u32, let W: u32, let L: u32, let D: u
 pub fn open<let R: u32, let V: u32, let L: u32, let D: u32, let G: u32>(
     table: Table<R, V>, column: u32, raw: [BoundedTermOpening<L, D, G>; R],
 ) -> [Opened<L, D, G>; R] {
-    open_column(table, column, raw, false)
-}
-
-// MIN and MAX compare the same private blank labels as ORDER BY.
-pub fn open_ordered<let R: u32, let V: u32, let L: u32, let D: u32, let G: u32>(
-    table: Table<R, V>, column: u32, raw: [BoundedTermOpening<L, D, G>; R],
-) -> [Opened<L, D, G>; R] {
-    open_column(table, column, raw, true)
-}
-
-fn open_column<let R: u32, let V: u32, let L: u32, let D: u32, let G: u32>(
-    table: Table<R, V>, column: u32, raw: [BoundedTermOpening<L, D, G>; R], ordered: bool,
-) -> [Opened<L, D, G>; R] {
     assert((column < V) & (table.len <= R), "lexical column");
     let mut out = [Opened { constructed: [], identity_only: false, original: unbound(), raw: raw[0], cell: unbound() }; R];
     for i in 0..R {
         let c = table.rows[i][column];
-        let expected = if (i < table.len) & (ordered | (c.kind != KIND_BLANK_NODE)) { c } else { unbound() };
-        check_read(expected, raw[i]);
-        let cell = expected;
+        let cell = if (i < table.len) & (c.kind != KIND_BLANK_NODE) { c } else { unbound() };
+        check_read(cell, raw[i]);
         let identity_only = crate::expr_compare::identity_only(c.kind, c.dt == DT_LANGSTRING);
         let original = if (i < table.len) & (c.kind == KIND_BLANK_NODE) { c } else { cell };
         out[i] = Opened { constructed: [], identity_only, original, raw: raw[i], cell };

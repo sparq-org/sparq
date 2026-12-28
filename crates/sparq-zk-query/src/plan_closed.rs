@@ -34,7 +34,7 @@ pub struct GroupAggregate {
     /// Open RDF terms for totals and extrema beyond the comparison key.
     pub lexical: bool,
     pub distinct: bool,
-    /// The operand is a computed column. Its absence is a failed evaluation.
+    /// The operand is a computed column, not a variable of the query.
     pub evaluated: bool,
 }
 
@@ -42,12 +42,6 @@ impl GroupAggregate {
     pub(crate) fn total(&self) -> bool {
         use crate::interp_closed_group::AggregateKind as K;
         matches!(self.kind, K::Sum | K::Avg)
-    }
-
-    /// SUM and AVG have no value for a group with an unbound operand. COUNT,
-    /// MIN, MAX and SAMPLE skip an unbound variable.
-    pub(crate) fn fails_unbound(&self) -> bool {
-        self.evaluated || self.total()
     }
 }
 

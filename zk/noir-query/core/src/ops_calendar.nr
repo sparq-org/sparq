@@ -31,10 +31,6 @@ pub(crate) fn instant(c: Calendar) -> (i64, bool) {
     (local - if utc_ok { offset } else { 0 }, valid & local_ok & utc_ok)
 }
 
-pub(crate) fn is_stamp<let D: u32>(dt: BoundedVec<u8, D>) -> bool {
-    crate::term_key::equals(dt, "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes())
-}
-
 // A biased UTC second and a slice of fractional digits. Unzoned
 // values retain their local second until the comparison selects a rule.
 pub(crate) struct Moment {

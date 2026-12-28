@@ -6,6 +6,7 @@ use closed_native::Workspace;
 use fixtures::FixtureEncoder;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
+    answer::Answer,
     capacity::Bounds,
     codegen::generate_operator_fixture as generate,
     interp::{Cell, CredentialCells, ResultValue},
@@ -32,7 +33,7 @@ const QUERIES: &[&str] = &[
     "SELECT ?s WHERE {?s <urn:p> ?x MINUS {VALUES ?z {1}}}",
     "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {FILTER(?x = 1)}}",
     "SELECT ?s WHERE {?s <urn:p> ?x FILTER NOT EXISTS {?s <urn:p> ?y FILTER(?y > 1)}}",
-    "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {?s <urn:p> ?m MINUS {?s <urn:p> ?z}}}",
+    "SELECT ?s WHERE {?s <urn:p> ?x FILTER EXISTS {?s <urn:p> ?m MINUS {?s <urn:q> ?m}}}",
     "SELECT ?s WHERE {{SELECT DISTINCT ?s WHERE {?s <urn:p> ?x}} ?s <urn:p> ?y}",
     "SELECT ?x ?y WHERE {{VALUES ?x {1 UNDEF}} UNION {VALUES ?x {2}} BIND(?x AS ?y)}",
     "SELECT ?x WHERE {VALUES ?x {1 2} FILTER(EXISTS {FILTER(?x = 1)} || ?x = 2)}",
@@ -951,7 +952,6 @@ fn closed_positive_corpus_executes_with_expected_engine_result_and_controls() {
         "not-exists-correlated",
         "not-exists-fixed-pattern-removes-all",
         "exists-filter-only-outer-variable",
-        "exists-minus-disjoint-domain-after-substitution",
         "subquery-project-scope",
     ];
     let bounds = Bounds {
@@ -1221,4 +1221,70 @@ fn graph_evaluation_refuses_a_lost_credential_boundary() {
     let error =
         sparq_zk_query::interp::evaluate(&p, &fixtures::fixture(), &FixtureEncoder).unwrap_err();
     assert!(error.to_string().contains("complete credential graph view"));
+}
+
+/// In SPARQL 1.2 every group beneath EXISTS starts from the outer solution, so
+/// both operands of MINUS bind its variables. The engine substitutes them away
+/// and compares the remaining domains.
+#[test]
+fn minus_beneath_exists_shares_the_outer_solution() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n\
+               <urn:a> <urn:q> <urn:y> .\n<urn:b> <urn:q> <urn:y> .\n\
+               <urn:b> <urn:r> <urn:z> .\n<urn:x> <urn:q> <urn:x> .\n";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 8,
+    };
+    let subjects = |query: &str| {
+        let (data, vocabulary) = fixtures::dataset(rdf);
+        let plan = lower(query, bounds).map_err(|e| format!("{e:?}"))?;
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        let answer = Answer::release(&trace.result, &plan, &vocabulary, &FixtureEncoder).unwrap();
+        let Answer::Select { rows, .. } = answer else {
+            unreachable!()
+        };
+        let terms = rows.into_iter().map(|row| row[0].clone().unwrap());
+        Ok::<_, String>(terms.map(|t| t.to_string()).collect::<Vec<_>>())
+    };
+    let (a, b) = ("<urn:a>", "<urn:b>");
+    for (body, expected) in [
+        // The outer subject is a term of both patterns.
+        ("?s <urn:q> ?y MINUS { ?s <urn:r> ?z }", vec![a]),
+        // It also belongs to a group that does not name it.
+        ("?s <urn:q> ?y MINUS { ?t <urn:r> ?z }", vec![]),
+        ("?s <urn:q> ?y MINUS { ?t <urn:r> ?y }", vec![a, b]),
+        ("?s <urn:q> ?y MINUS { VALUES ?s { <urn:b> } }", vec![a]),
+        (
+            "{ SELECT ?y { ?s <urn:q> ?y MINUS { ?s <urn:r> ?z } } }",
+            vec![a],
+        ),
+        (
+            "GRAPH ?g { ?s <urn:q> ?y MINUS { ?s <urn:r> ?z } }",
+            vec![a],
+        ),
+    ] {
+        let query = format!("SELECT ?s {{ ?s <urn:p> ?x FILTER EXISTS {{ {body} }} }}");
+        assert_eq!(subjects(&query).unwrap(), expected, "{query}");
+        let query = query.replace("FILTER EXISTS", "FILTER NOT EXISTS");
+        let rest: Vec<_> = [a, b]
+            .into_iter()
+            .filter(|s| !expected.contains(s))
+            .collect();
+        assert_eq!(subjects(&query).unwrap(), rest, "{query}");
+    }
+    // An outer solution without variables leaves the ordinary domains.
+    assert_eq!(
+        subjects("SELECT ?s { ?s <urn:q> ?y MINUS { ?t <urn:r> ?z } }")
+            .unwrap()
+            .len(),
+        3
+    );
+    // A GRAPH name is no outer binding, unless both operands use it.
+    let graph = "SELECT ?s { GRAPH ?g { ?s <urn:p> ?y MINUS { ?t <urn:r> ?z } } }";
+    assert_eq!(subjects(graph).unwrap(), [a, b]);
+    // Whether the domains overlap would depend on the hidden outer row.
+    let query = "SELECT ?u { OPTIONAL { ?u <urn:absent> ?v } \
+                 FILTER EXISTS { ?s <urn:q> ?y MINUS { ?t <urn:r> ?z } } }";
+    assert!(subjects(query).unwrap_err().contains("MINUS"));
 }

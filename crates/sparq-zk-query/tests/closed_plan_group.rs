@@ -273,46 +273,41 @@ fn numeric_promotion_and_decimal_sum_bind_execute() {
     support::complete(gate);
 }
 
-/// The engine total order settles cross-kind MIN and MAX. SAMPLE can
-/// return either member under SPARQL.
+/// The value order puts numbers before strings and strings before booleans,
+/// where the engine puts booleans first. SAMPLE takes a member.
 #[test]
-fn min_max_sample_over_unordered_values_match_the_engine() {
+fn min_max_sample_follow_the_value_order_across_kinds() {
     let xsd = "http://www.w3.org/2001/XMLSchema#";
     let values = [
+        format!("\"2.5\"^^<{xsd}decimal>"),
         format!("\"5\"^^<{xsd}integer>"),
         "\"abc\"".to_owned(),
         format!("\"true\"^^<{xsd}boolean>"),
-        format!("\"2.5\"^^<{xsd}decimal>"),
+        format!("\"2000-01-01T00:00:00Z\"^^<{xsd}dateTime>"),
+        format!("\"1999-01-01\"^^<{xsd}date>"),
+        "\"a\"@en".to_owned(),
+        format!("\"NaN\"^^<{xsd}double>"),
     ];
-    let mut compared = 0;
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
-            let rdf = format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n");
-            let (data, vocabulary) = fixture_support::dataset(&rdf);
-            for aggregate in ["MIN", "MAX", "SAMPLE"] {
-                let query = format!("SELECT ({aggregate}(?v) AS ?m) WHERE {{ ?s <urn:p> ?v }}");
-                let p = lower(&query, B).unwrap();
-                let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary.clone())
-                    .unwrap_or_else(|e| panic!("{query} over {a}, {b}: {e}"));
-                if aggregate == "SAMPLE" {
-                    // SPARQL allows any member; the circuit's choice must be one.
-                    let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result
-                    else {
-                        panic!("SELECT result")
-                    };
-                    let members = [a, b].map(|t| {
-                        let (_, terms) =
-                            fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
-                        Some(SuiteEncoder.encode(&terms[2]).unwrap().enc)
-                    });
-                    assert!(members.contains(&Some(rows[0][0].enc)), "{query}");
-                } else {
-                    fixture_support::assert_engine(&query, &rdf, &trace.result);
-                    compared += 1;
-                }
+            for [first, second] in [[a, b], [b, a]] {
+                let rdf = format!("<urn:a> <urn:p> {first} .\n<urn:b> <urn:p> {second} .\n");
+                let (data, vocabulary) = fixture_support::dataset(&rdf);
+                let query = "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) (SAMPLE(?v) AS ?m) \
+                             WHERE { ?s <urn:p> ?v }";
+                let p = lower(query, B).unwrap();
+                let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary)
+                    .unwrap_or_else(|e| panic!("{a}, {b}: {e}"));
+                let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result else {
+                    panic!("SELECT result")
+                };
+                let members = [a, b].map(|t| {
+                    let (_, terms) = fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
+                    SuiteEncoder.encode(&terms[2]).unwrap().enc
+                });
+                assert_eq!([rows[0][0].enc, rows[0][1].enc], members, "{a}, {b}");
+                assert!(members.contains(&rows[0][2].enc), "{a}, {b}");
             }
         }
     }
-    // Compare both extrema for every unordered pair, including unlike kinds.
-    assert_eq!(compared, values.len() * (values.len() - 1));
 }

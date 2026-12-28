@@ -2,45 +2,10 @@
 use crate::ops_closed_arith::{integer,add,subtract,multiply,compare};
 use crate::table::{TermCell,Table,unbound,empty,append};
 use crate::ops_closed_numeric::{encode,OFFSET,PREFIX};
-use crate::ops_closed_group::Aggregate;
 fn int(n:u64)->TermCell {
     let mut c=encode(OFFSET+n as Field*1000000000000000000,false);c.key=c.key+PREFIX;
     c.lang=crate::suite_constants::LANG_EMPTY;c
 }
-fn input()->Table<4,1>{crate::table::canonicalize(append(append(empty(),[int(1)],true),[int(2)],true))}
-fn sum(out:Table<4,1>){crate::ops_closed_group_plan::group(input(),out,[],[Aggregate{kind:2,column:0,distinct:false}]);}
-#[test] fn group_bridge_honest(){sum(append(empty(),[int(3)],true));}
-#[test(should_fail_with="operator length")] fn group_bridge_missing(){sum(empty());}
-#[test(should_fail_with="operator length")] fn group_bridge_extra(){sum(append(append(empty(),[int(3)],true),[int(3)],true));}
-#[test(should_fail_with="table order")] fn group_bridge_reordered(){
-    let a=input();let mut out=crate::table::canonicalize(a);let t=out.rows[0];out.rows[0]=out.rows[1];out.rows[1]=t;
-    crate::ops_closed_group_plan::group(a,out,[0],[]);
-}
-#[test(should_fail_with="table padding")] fn group_bridge_padding(){let mut out=append(empty(),[int(3)],true);out.rows[3]=[int(9)];sum(out);}
-#[test(should_fail_with="operator capacity")] fn group_bridge_overflow(){crate::ops_closed_group_plan::group(input(),empty::<0,1>(),[],[Aggregate{kind:2,column:0,distinct:false}]);}
-#[test(should_fail_with="operator rows")] fn group_bridge_hidden_sum_operand(){sum(append(empty(),[int(1)],true));}
-#[test(should_fail_with="operator rows")] fn group_bridge_wrong_encoding(){let mut c=int(3);c.enc=c.enc+1;sum(append(empty(),[c],true));}
-#[test(should_fail_with="numeric language")] fn group_bridge_wrong_language(){let mut c=int(3);c.lang=0;sum(append(empty(),[c],true));}
-#[test(should_fail_with = "aggregate integer key is fractional")]
-fn group_bridge_rejects_fractional_integer_result() {
-    let _invalid = encode(OFFSET + 1, false);
-}
-
-#[test(should_fail_with = "suite numeric key prefix")]
-fn group_bridge_missing_numeric_prefix() {
-    let mut c = int(3);
-    c.key = c.key - PREFIX;
-    let _invalid = crate::ops_closed_group_plan::normalize(c);
-}
-
-#[test(should_fail_with = "suite numeric key prefix")]
-fn group_bridge_extra_numeric_prefix() {
-    let mut c = int(3);
-    c.key = c.key + PREFIX;
-    let _invalid = crate::ops_closed_group_plan::normalize(c);
-}
-
-#[test] fn group_bridge_empty_sum_is_zero(){crate::ops_closed_group_plan::group(empty::<4,1>(),append(empty::<4,1>(),[int(0)],true),[],[Aggregate{kind:2,column:0,distinct:false}]);}
 fn iri(n:Field)->TermCell{TermCell{bound:true,kind:1,enc:n,key_class:0,key:0,dt:0,lang:0,scope:0}}
 fn dataset()->crate::ops_core::Dataset<4>{crate::ops_core::Dataset{rows:[[iri(1),iri(2),iri(3)],[unbound();3],[iri(1),iri(2),iri(3)],[unbound();3]],active:[true,false,true,false],graphs:[unbound();4]}}
 fn graph_out()->Table<4,2>{crate::table::canonicalize(append(append(empty(),[iri(3),crate::ops_closed_dataset::graph_name(0)],true),[iri(3),crate::ops_closed_dataset::graph_name(1)],true))}
@@ -190,8 +155,6 @@ fn graph_name_domain_is_pinned(){assert(crate::ops_closed_dataset::graph_name(0)
 
 #[test(should_fail)]
 fn integer_multiplication_rejects_modular_wrap(){let a=crate::ops_closed_numeric::read(OFFSET+761693500506309222409094138289133375*1000000000000000000,false);let b=crate::ops_closed_numeric::read(OFFSET+958703690306430087654759117285840627*1000000000000000000,false);let value=crate::ops_closed_arith::multiply(a,b);assert(!value.0.capacity,"numeric capacity");}
-#[test(should_fail_with="operator rows")]
-fn group_bridge_empty_group_cannot_claim_a_nonzero_sum(){crate::ops_closed_group_plan::group(empty::<4,1>(),append(empty::<4,1>(),[int(1)],true),[],[Aggregate{kind:2,column:0,distinct:false}]);}
 
 #[test(should_fail_with="named scan requires bound graph")]
 fn graph_scan_bound_requires_prepared_graph_names(){
@@ -222,9 +185,9 @@ fn closed_row_bound_preserves_rounded_request_limits(){crate::ops_closed_common:
 #[test]
 fn order_profile_group_by_and_reduced() {
     let input = Table { len: 64, rows: [[iri(1)]; 64] };
-    let out = Table { len: 1, rows: [[iri(1), int(64)]] };
-    crate::ops_closed_group_plan::group(input, out, [0], [Aggregate { kind: 0, column: 1, distinct: false }]);
-    crate::ops_core::select(input, input);
+    let out = Table { len: 1, rows: [[iri(1)]] };
+    let _groups = crate::ops_closed_group_plan::partitions(input, out, [0]);
+    crate::ops_core::select(input, [[0]; 64], input);
 }
 
 #[test]
@@ -238,17 +201,3 @@ fn order_profile_dataset() {
     let data = crate::ops_core::open_dataset::<4,256,1024>(credentials, [256; 4], 4, [4, 256, 64]);
     assert(data.active[1023] & (data.rows[1023][0].enc == 1024));
 }
-
-fn evaluated_sums(first: TermCell) {
-    let rows: Table<2, 2> = append(empty(), [unbound(), unbound()], true);
-    let out: Table<1, 2> = append(empty(), [first, int(0)], true);
-    let args = [Aggregate { kind: 2, column: 0, distinct: false },
-                Aggregate { kind: 2, column: 1, distinct: false }];
-    crate::ops_closed_group_plan::expressions(rows, out, [], args, [true, false]);
-}
-
-#[test]
-fn group_bridge_skips_missing_variables_only() { evaluated_sums(unbound()); }
-
-#[test(should_fail_with = "operator rows")]
-fn group_bridge_rejects_zero_for_a_failed_expression() { evaluated_sums(int(0)); }

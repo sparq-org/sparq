@@ -183,7 +183,7 @@ mod tests {
             quads_per_credential: 2,
             rows_per_table: 4,
         };
-        for (query, [ordinary, ordered, numbers], constants, closed_sites) in [
+        for (query, [ordinary, extrema, numbers], constants, closed_sites) in [
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 [1, 0, 1],
@@ -207,13 +207,13 @@ mod tests {
             ),
             (
                 "SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
-                [0, 1, 1],
+                [1, 1, 1],
                 0,
                 0,
             ),
             (
                 "SELECT (MAX(?n) AS ?hi) (MIN(?n) AS ?lo) WHERE { ?s <urn:p> ?n }",
-                [0, 1, 0],
+                [1, 1, 0],
                 0,
                 0,
             ),
@@ -256,16 +256,9 @@ mod tests {
                     ordinary,
                     "{query}"
                 );
-                // A column shared by a total and an extremum has one
-                // opening. Only extrema need the private blank label.
-                assert_eq!(
-                    source.matches("ops_lexical::open_ordered(").count(),
-                    ordered,
-                    "{query}"
-                );
                 assert_eq!(
                     source.matches("ops_extrema::read(").count(),
-                    ordered,
+                    extrema,
                     "{query}"
                 );
                 assert_eq!(

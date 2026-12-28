@@ -27,7 +27,7 @@ when every occurrence fits.
 | `ops_core::join`, `ops_closed_join::join` | [Join](Sparql/Join.lean) consumes the first unused occurrence or checks compatible pair count, padded inverse indices and strict order within equal runs. `eligible_iff` relates row-major indices to both live inputs. |
 | `ops_core::{filter,project,distinct,ask}` | [Operators](Sparql/Operators.lean) checks stable selection, error rejection, ordered key comparisons, leading or ordinal projection, adjacent duplicate removal and non-emptiness. |
 | `ops_closed_negation`, `ops_closed_union` | OPTIONAL with a condition and left fallback, bag UNION, stable MINUS with shared domain, EXISTS flags and negated semi-join. |
-| `ops_closed_group{,_plan}` | [Group](Sparql/Group.lean) checks group count, unique keys and recomputation from all members, including the empty global group. [Aggregate](Sparql/Aggregate.lean) models COUNT, COUNT(*), SUM, AVG, MIN, MAX, SAMPLE and DISTINCT. HAVING uses a subsequent filter. |
+| `ops_closed_group_plan`, `ops_extrema` | [Group](Sparql/Group.lean) checks group count, unique keys and recomputation from all members, including the empty global group. [Aggregate](Sparql/Aggregate.lean) models COUNT, COUNT(*), SUM, AVG, MIN, MAX, SAMPLE and DISTINCT. HAVING uses a subsequent filter. |
 
 [Plan](Sparql/Plan.lean) proves operator equivalences and `composition` by
 induction over the dependency tree. Each check uses its children's actual

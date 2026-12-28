@@ -78,7 +78,7 @@ fn order_fields(c: TermCell) -> OrderFields {
     OrderFields { bound: c.bound, enc: c.enc, tie: c.kind as Field * 0x100000000 + c.scope as Field }
 }
 
-fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
+pub(crate) fn check_storage<let R:u32,let V:u32>(table:Table<R,V>) {
     assert(table.len<=R,"table capacity");
     for i in 0..R {for v in 0..V {
         check_cell(table.rows[i][v]);

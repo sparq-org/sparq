@@ -120,18 +120,6 @@ fn binding(out: &mut String, term: &Term) -> Result<(), Error> {
     Ok(())
 }
 
-/// Position of a term in canonical term order, with unbound first. Blank nodes
-/// compare equal because their labels are empty here.
-pub(crate) fn term_key(term: Option<&Term>) -> (u8, String) {
-    match term {
-        None => (0, String::new()),
-        Some(Term::BlankNode(_)) => (1, String::new()),
-        Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
-        Some(t @ Term::Literal(_)) => (3, t.to_string()),
-        Some(t @ Term::Triple(_)) => (4, t.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,24 +206,5 @@ mod tests {
         let poseidon = CommitmentHash::Poseidon2.digest(b"abc");
         assert_ne!(poseidon, CommitmentHash::Sha256.digest(b"abc"));
         assert_ne!(poseidon, CommitmentHash::Poseidon2.digest(b"abd"));
-    }
-
-    #[test]
-    fn rows_without_conditions_follow_canonical_term_order() {
-        let iri = |s: &str| Some(Term::from(NamedNode::new(s).unwrap()));
-        let terms = [
-            None,
-            Some(BlankNode::new("b7").unwrap().into()),
-            iri("urn:a"),
-            iri("urn:b"),
-            Some(Literal::new_simple_literal("1").into()),
-            Some(Literal::from(1).into()),
-            Some(Literal::from(10).into()),
-        ];
-        assert!(terms
-            .windows(2)
-            .all(|t| term_key(t[0].as_ref()) < term_key(t[1].as_ref())));
-        let blank = |s: &str| Term::from(BlankNode::new(s).unwrap());
-        assert_eq!(term_key(Some(&blank("b0"))), term_key(Some(&blank("b1"))));
     }
 }

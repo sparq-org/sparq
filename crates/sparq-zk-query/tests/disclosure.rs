@@ -355,7 +355,7 @@ fn hidden_columns_do_not_break_ties_or_order_concat_members() {
 }
 
 #[test]
-fn a_window_or_a_hidden_sort_keeps_the_released_suffix() {
+fn a_window_or_a_sort_keeps_the_computed_columns_in_the_circuit() {
     let rdf = [("a", 19), ("b", 17), ("c", 19), ("d", 3)]
         .map(|(s, n)| {
             format!("<urn:{s}> <urn:p> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
@@ -400,23 +400,15 @@ fn a_window_or_a_hidden_sort_keeps_the_released_suffix() {
         let expected = query.replace("REDUCED", "DISTINCT");
         let (plan, mut answer) = release(&query, &rdf);
         assert_eq!(plan.released_distinct(), distinct, "{query}");
-        // Only the operand stays in the circuit.
-        assert_eq!(plan.result_schema().variables.len(), 1, "{query}");
-        assert!(!plan.nodes().iter().any(|n| matches!(
+        assert_eq!(plan.result_schema().variables.len(), 3, "{query}");
+        assert!(plan.nodes().iter().any(|n| matches!(
             n.operator,
-            Operator::Closed(ClosedOperator::BindBoolean { .. } | ClosedOperator::Extend { .. })
+            Operator::Closed(ClosedOperator::BindBoolean { .. })
         )));
         if sequence {
             fixture::assert_engine_sequence(&expected, &rdf, &answer);
         }
         generate(&plan).unwrap();
-        let mut altered = answer.clone();
-        rows(&mut altered)[0][0] = None;
-        assert_eq!(
-            altered.encode_for_plan(&plan),
-            Err(Error::Invalid("released expression".into())),
-            "{query}"
-        );
         let table = rows(&mut answer);
         table[1] = table[0].clone();
         assert_eq!(
@@ -718,8 +710,24 @@ fn disclosed_temporal_order_rechecks_offsets_and_complete_fractions() {
             "1999-12-31T24:00:00Z"^^xsd:dateTime
         } } ORDER BY ?v"#;
     let (plan, mut answer) = release(query, "");
-    fixture::assert_engine_sequence(query, "", &answer);
-    // Swaps distinguish midnight, presence of a zone and the final nonzero digit.
+    // The engine compares a dateTimeStamp by its instant. Here it follows the
+    // dateTimes, and a dateTime without a zone is read in UTC.
+    let order: Vec<_> = rows(&mut answer)
+        .iter()
+        .map(|row| match &row[0] {
+            Some(Term::Literal(l)) => l.value().to_owned(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "1999-12-31T24:00:00Z",
+            "2000-01-01T00:00:00.001",
+            "2000-01-01T00:00:00.0010000000000000001Z",
+            "1999-12-31T20:30:00.001-03:30",
+        ]
+    );
     for i in 0..3 {
         rows(&mut answer).swap(i, i + 1);
         assert_eq!(
@@ -727,5 +735,79 @@ fn disclosed_temporal_order_rechecks_offsets_and_complete_fractions() {
             Err(Error::Invalid("result order".into()))
         );
         rows(&mut answer).swap(i, i + 1);
+    }
+}
+
+/// The labels are b0, b1, ... by first appearance in the presented rows,
+/// whatever order the private table has.
+#[test]
+fn released_blank_nodes_are_numbered_as_presented() {
+    let rdf = "<urn:d> <urn:p> _:n .\n<urn:c> <urn:p> _:m .\n<urn:b> <urn:p> _:n .\n\
+               <urn:a> <urn:p> _:k .\n_:k <urn:q> _:m .\n";
+    let label = |term: &Option<Term>| match term {
+        Some(Term::BlankNode(b)) => b.as_str().to_owned(),
+        other => panic!("{other:?}"),
+    };
+    for (query, column, expected) in [
+        (
+            "SELECT ?s ?o { ?s <urn:p> ?o }",
+            1,
+            vec!["b0", "b1", "b2", "b1"],
+        ),
+        (
+            "SELECT ?s ?o { ?s <urn:p> ?o } ORDER BY DESC(?s)",
+            1,
+            vec!["b0", "b1", "b0", "b2"],
+        ),
+        (
+            "SELECT DISTINCT ?o { ?s <urn:p> ?o }",
+            0,
+            vec!["b0", "b1", "b2"],
+        ),
+        (
+            "SELECT ?o ?s { ?s <urn:p> ?o } ORDER BY ?s LIMIT 2",
+            0,
+            vec!["b0", "b1"],
+        ),
+        (
+            "SELECT ?s ?o (isBlank(?o) AS ?b) { ?s <urn:p> ?o }",
+            1,
+            vec!["b0", "b1", "b2", "b1"],
+        ),
+    ] {
+        let plan = lower(query, B).unwrap();
+        let (data, terms) = fixture::dataset(rdf);
+        let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let mut answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        fixture::assert_engine(query, rdf, &trace.result);
+        assert_eq!(
+            trace.witness_result(&plan),
+            answer.encode_for_plan(&plan),
+            "{query}"
+        );
+        let labels: Vec<_> = rows(&mut answer)
+            .iter()
+            .map(|row| label(&row[column]))
+            .collect();
+        assert_eq!(labels, expected, "{query}");
+        // Any other numbering of the same rows is refused.
+        for rename in [["b1", "b0"], ["b0", "b3"]] {
+            let mut altered = answer.clone();
+            for term in rows(&mut altered).iter_mut().flatten() {
+                if let Some(Term::BlankNode(b)) = term {
+                    let name = match b.as_str() {
+                        "b0" => rename[0],
+                        "b1" => rename[1],
+                        other => other,
+                    };
+                    *b = oxrdf::BlankNode::new_unchecked(name);
+                }
+            }
+            assert_eq!(
+                altered.encode_for_plan(&plan),
+                Err(Error::Invalid("result blank-node label".into())),
+                "{query}"
+            );
+        }
     }
 }
