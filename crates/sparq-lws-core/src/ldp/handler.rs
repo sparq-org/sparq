@@ -155,6 +155,8 @@ pub struct LdpState<S: Store> {
     /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]
     pub(crate) sparql_limits: crate::SparqlLimits,
+    #[cfg(feature = "sparql-endpoint")]
+    pub(crate) sparql_slots: crate::sparql_view::CpuSlots,
     /// The server's public base URL. PRIVATE on purpose: [`discovery_link_values`] is a cache derived
     /// from it at construction, so a post-construction mutation of `base_url` would desync the two
     /// (the cached discovery `Link` headers would advertise the OLD storage-description URL while
@@ -239,6 +241,8 @@ impl<S: Store> LdpState<S> {
                 writes: WriteGate::default(),
                 #[cfg(feature = "sparql-endpoint")]
                 sparql_limits: Default::default(),
+                #[cfg(feature = "sparql-endpoint")]
+                sparql_slots: Default::default(),
                 base_url,
                 www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),
                 acl_cache: AclCache::new(crate::acl_cache::DEFAULT_ACL_CACHE_CAPACITY),
@@ -262,6 +266,8 @@ impl<S: Store> LdpState<S> {
             writes: WriteGate::default(),
             #[cfg(feature = "sparql-endpoint")]
             sparql_limits: Default::default(),
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_slots: Default::default(),
             base_url,
             notifications,
             www_authenticate: DEFAULT_WWW_AUTHENTICATE.to_string(),

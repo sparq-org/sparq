@@ -48,7 +48,11 @@ triples are added. Blank node identifiers
 are scoped separately for each document, including nested triple terms.
 
 In both modes an answer never leaves out what could not be read. A failed listing,
-authorization check or body read fails the query with `500` and no storage detail. A
+authorization check or body read fails the query with `500` and no storage detail.
+The server logs a warning with the IRI of the resource it could not read: a failure that lasts,
+such as an ACL whose encryption key is gone, fails every query whose view needs it until that
+resource, or the ACL that governs it, is repaired or removed. Stored LWS metadata that does not
+parse denies access to its resource instead, as in every access check. A
 version replaced while it was read is read and authorized again; when that keeps
 happening, and in LWS while a failed change is still being put back, the query gets
 `503` with `Retry-After`. A resource the caller may not read is no graph and is not
@@ -78,10 +82,11 @@ their existing concurrency; queries acquire no per-resource locks. The snapshot,
 including its barrier, is released after validating the collected graph names
 and owned RDF bodies. Parse outside the assembly barrier: RDF parsing, dataset
 construction, named-graph restriction and evaluation run together in a single
-blocking task after release. Blank node scoping follows the collected document
+blocking task after release. One server runs as many of these tasks at a time as there are
+processors; further queries wait for one to end, within their deadline. Blank node scoping follows the collected document
 order. Concurrent changes do not invalidate that collected view.
-Memory retained for listed names and document bodies stays within the working limit, which counts
-both as they are read.
+Memory retained for document bodies and for each copy of a listed name stays within the working
+limit, which counts both as they are read. A single listing is read whole before it is counted.
 
 `SparqlLimits::barrier_budget` bounds waiting for in-flight changes to drain
 and enumeration, authorization and reads under the barrier together. It defaults
@@ -114,7 +119,7 @@ resolves its private record before publication and contributes no data graph.
 |---|---|---|---|---|
 | `max_resources` | `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | 10000 | none | `507` |
 | `max_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | 64 MiB | none | `413` |
-| `max_working_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | 16 GiB | 16 GiB | `413` |
+| `max_working_bytes` | `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | 16 GiB, for the view only | 16 GiB, for the view only | `413` |
 | `barrier_budget` | `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | 500 ms | none | `503` |
 | `timeout` | `SOLID_SERVER_REQUEST_TIMEOUT_SECS` | 30 s | 30 s | `504` |
 
@@ -127,21 +132,35 @@ Only admitted resources and admitted RDF bytes count against `max_resources` and
 malformed RDF bytes included. A Solid view holds readable RDF documents only, a container's
 stored RDF body among them, so other resources count in LWS mode alone.
 
-`max_working_bytes` applies to each stage of a query separately: the names listed and the
-documents collected; the N-Quads made of them; the rows and computed terms that one step of the
-evaluation holds; and a SELECT response. Rows count at their size in memory. In a 32-bit address
-space, such as the WebAssembly build, the default is 2 GiB, the largest single allocation there.
-The default is a ceiling for queries that could not complete anyway, not a fit for the host:
-allocator overhead, the indexed dataset and concurrent queries come on top, so set it well below
-the memory the server can spare.
+`max_working_bytes` applies to each stage of a query separately. By default it bounds the first
+two only, the collection of the view:
+
+1. the names listed and the documents collected;
+2. the N-Quads made of them;
+3. the rows and computed terms that one step of the evaluation holds, when the limit is set;
+4. a SELECT response, when the limit is set.
+
+By default an evaluation has no memory limit. It ends at the deadline or when the request does,
+and a query with a very large intermediate result may need more memory than the host has before
+then. Set the limit to refuse such a query. That has a cost: under any limit, however high, the
+engine declines the plans that cannot count what they hold, so some queries, among them `OPTIONAL`
+and `NOT EXISTS` over several patterns, can run very much slower.
+
+A row counts as 32 bytes, or as the size of its term identifiers where that is more. A row of more
+than four columns takes more memory than it counts for. In a 32-bit address space, such as the
+WebAssembly build, the default for the view is 2 GiB, the largest single allocation there.
+The limit is a ceiling, not a fit for the host: allocator overhead, the indexed dataset and
+concurrent queries come on top, so set it well below the memory the server can spare.
 
 `SparqlLimits::timeout` defaults to the server request timeout. Embedders may set an optional duration directly. The deadline covers snapshot
 waiting, assembly, and evaluation and is also passed to the engine's cooperative
 query budget. RDF parsing, dataset construction and query evaluation run in one
 blocking task after snapshot release, so the asynchronous deadline can end the
 response while CPU work finishes against owned data. When the request ends early, its
-evaluation is cancelled at the engine's next budget check. Expiry returns `504`.
+work is cancelled at the next document parsed, before the dataset is built, or at the engine's
+next budget check. Until it stops, it keeps its processor and its share of the server's
+admission limit. Expiry returns `504`.
 
 The server binary applies the environment in both modes; the `SOLID_SERVER_LWS_` names are
 shared. The WebAssembly build has neither a clock nor an environment: its `/sparql` keeps the
-default working limit and runs without a deadline.
+default bound on collecting the view, and its evaluation has no limit.

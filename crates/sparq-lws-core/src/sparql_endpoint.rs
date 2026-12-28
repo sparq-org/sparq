@@ -21,18 +21,21 @@ use crate::error::ServerResult;
 use crate::ldp::content::{classify, RdfFormat};
 use crate::ldp::handler::LdpState;
 use crate::sparql_protocol::{self as protocol, ProtocolRequest};
-use crate::sparql_view::{self, Deadline, QueryRefusal, Surface, View, ViewSource};
+use crate::sparql_view::{
+    self, Admission, CpuStage, Deadline, QueryRefusal, Surface, View, ViewSource,
+};
 use crate::store::Store;
 
 /// `GET /sparql?query=...` (SPARQL 1.1 Protocol query operation).
 pub(crate) async fn get_handler<S: Store>(
     State(state): State<Arc<LdpState<S>>>,
     Extension(token): Extension<VerifiedToken>,
+    admission: Option<Extension<Admission>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, QueryRefusal> {
     let request = protocol::parse_parameters(raw.as_deref().unwrap_or_default().as_bytes())?;
-    execute(state, token, &headers, request).await
+    execute(state, token, admission, &headers, request).await
 }
 
 /// `POST /sparql`, accepting either a direct `application/sparql-query` body or
@@ -40,17 +43,19 @@ pub(crate) async fn get_handler<S: Store>(
 pub(crate) async fn post_handler<S: Store>(
     State(state): State<Arc<LdpState<S>>>,
     Extension(token): Extension<VerifiedToken>,
+    admission: Option<Extension<Admission>>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, QueryRefusal> {
     let request = protocol::parse_post(raw.as_deref(), &headers, &body)?;
-    execute(state, token, &headers, request).await
+    execute(state, token, admission, &headers, request).await
 }
 
 async fn execute<S: Store>(
     state: Arc<LdpState<S>>,
     token: VerifiedToken,
+    admission: Option<Extension<Admission>>,
     headers: &HeaderMap,
     request: ProtocolRequest,
 ) -> Result<Response, QueryRefusal> {
@@ -73,8 +78,12 @@ async fn execute<S: Store>(
         headers,
         &state.sparql_limits,
         deadline,
-        #[cfg(test)]
-        Default::default(),
+        CpuStage {
+            slots: &state.sparql_slots,
+            admission: admission.map(|Extension(slot)| slot),
+            #[cfg(test)]
+            gates: Default::default(),
+        },
     )
     .await
 }
@@ -123,7 +132,8 @@ async fn assemble<S: Store>(
             continue;
         }
         if resource.ends_with('/') {
-            let children = sparql_view::read(|| state.store.list_children(&resource)).await?;
+            let children =
+                sparql_view::read(&resource, || state.store.list_children(&resource)).await?;
             for child in children.into_iter().flatten() {
                 let child = child.as_str();
                 // A record of the LWS surface is no member, and is never read here.
@@ -131,7 +141,8 @@ async fn assemble<S: Store>(
                     && !crate::ldp::target::names_linkset_record(child)
                     && !crate::ldp::target::names_lws_service_record(child, &root)
                 {
-                    view.hold(child.len())?;
+                    // Kept in `contained`, and in `candidates` with and without its `.acl`.
+                    view.hold_name(child, 3)?;
                     queue.push(child.to_owned());
                 }
             }
@@ -154,8 +165,9 @@ async fn assemble<S: Store>(
         }
         // Each attempt plans and authorizes afresh: a version that replaced the planned one may
         // be governed by a different ACL.
-        let document =
-            sparql_view::read(|| authorized_document(state, &wac, token, origin, &resource));
+        let document = sparql_view::read(&resource, || {
+            authorized_document(state, &wac, token, origin, &resource)
+        });
         let Some(document) = document.await?.flatten() else {
             continue;
         };

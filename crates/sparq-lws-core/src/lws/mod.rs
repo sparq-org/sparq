@@ -688,6 +688,8 @@ pub struct Inner<S: Store> {
     /// How many failed releases were not kept for the sweeper, the wait list being full (see
     /// [`LwsState::release_later`]).
     dropped_releases: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "sparql-endpoint")]
+    sparql_slots: crate::sparql_view::CpuSlots,
     #[cfg(all(test, feature = "sparql-endpoint"))]
     sparql_gates: std::sync::Mutex<crate::sparql_view::CpuGates>,
 }
@@ -823,6 +825,8 @@ impl<S: Store + 'static> LwsState<S> {
                 settlements: Default::default(),
                 unreleased: Default::default(),
                 dropped_releases: Default::default(),
+                #[cfg(feature = "sparql-endpoint")]
+                sparql_slots: Default::default(),
                 #[cfg(all(test, feature = "sparql-endpoint"))]
                 sparql_gates: Default::default(),
             }),
@@ -1236,8 +1240,8 @@ pub struct LwsRequest {
     pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
-    /// The request's share of its admission permit, when the server runs admission control. A
-    /// write detached from the request holds it until the write ends.
+    /// The request's share of its admission permit, when the server runs admission control. Work
+    /// detached from the request, a write or a query's evaluation, holds it until it ends.
     pub admission: Option<crate::overload::AdmissionSlot>,
 }
 

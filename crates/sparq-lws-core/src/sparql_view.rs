@@ -20,13 +20,23 @@ use crate::store::READ_RACE_RETRIES;
 /// How often a query collects its view beside concurrent changes before it makes them wait.
 const OPTIMISTIC_ATTEMPTS: usize = 2;
 
-/// The least a materialized row occupies in the engine, whatever its width. The engine's own byte
-/// estimate prices the ids alone, which are a fraction of a narrow row.
+/// The least a materialized row occupies in the engine, whatever its width: a row of more than four
+/// ids takes a heap block as well. The engine's own byte estimate prices the ids alone, which are a
+/// fraction of a narrow row.
 const ROW_BYTES: usize = if usize::BITS == 64 { 32 } else { 24 };
+
+/// What collecting a view may hold unless the operator sets the limit: 16 GiB, or the largest
+/// allocation where addresses are 32 bits wide (2 GiB).
+const DEFAULT_VIEW_BYTES: usize = if usize::BITS == 64 {
+    16 << 30
+} else {
+    isize::MAX as usize
+};
 
 /// What one query may use. `Default` holds the defaults of the Solid mode, [`lws`](Self::lws)
 /// those of the LWS mode.
 #[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(Default))]
 pub struct SparqlLimits {
     /// Maximum readable resources assembled by one query (507 past it). `None`, the Solid default,
     /// does not count them; the LWS default is 10000.
@@ -36,10 +46,16 @@ pub struct SparqlLimits {
     pub max_bytes: Option<usize>,
     /// Maximum bytes each stage of a query may hold (413 past it): the names and RDF documents
     /// collected, the N-Quads made of them, the rows and computed terms of one step of the
-    /// evaluation, and a SELECT response. The default is 16 GiB, or the largest allocation where
-    /// addresses are 32 bits wide (2 GiB). Allocator overhead and the indexed dataset come on top,
-    /// so set it well below what the host can spare.
-    pub max_working_bytes: usize,
+    /// evaluation, and a SELECT response. Rows count at 32 bytes or at the size of their ids, and
+    /// a row of more than four columns takes more than either. Allocator overhead and the indexed
+    /// dataset come on top, so set it well below what the host can spare.
+    ///
+    /// `None`, the default, bounds collecting the view alone: its names and documents, and the
+    /// N-Quads, at 16 GiB each (2 GiB where addresses are 32 bits wide). Evaluation then ends at
+    /// `timeout` or when the request does, and its memory is not bounded. Any value set here, however
+    /// high, disables the engine's plans that cannot count what they hold, so some queries run
+    /// much slower.
+    pub max_working_bytes: Option<usize>,
     /// Query assembly and evaluation deadline (default: server request timeout).
     /// `None` disables it; embedders may supply a shorter duration.
     #[cfg(not(target_arch = "wasm32"))]
@@ -52,17 +68,16 @@ pub struct SparqlLimits {
     pub barrier_budget: Option<std::time::Duration>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for SparqlLimits {
     fn default() -> Self {
         Self {
             max_resources: None,
             max_bytes: None,
-            max_working_bytes: (16_u64 << 30).min(isize::MAX as u64) as usize,
-            #[cfg(not(target_arch = "wasm32"))]
+            max_working_bytes: None,
             timeout: Some(std::time::Duration::from_secs(
                 crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
             )),
-            #[cfg(not(target_arch = "wasm32"))]
             barrier_budget: None,
         }
     }
@@ -108,7 +123,7 @@ impl SparqlLimits {
                 .or(self.max_resources),
             max_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_BYTES")?.or(self.max_bytes),
             max_working_bytes: positive("SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES")?
-                .unwrap_or(self.max_working_bytes),
+                .or(self.max_working_bytes),
             timeout: crate::overload::parse_request_timeout(var(
                 crate::overload::ENV_REQUEST_TIMEOUT_SECS,
             )),
@@ -132,6 +147,16 @@ impl SparqlLimits {
             );
         }
         Ok(())
+    }
+
+    /// What the engine may use. Any row or byte cap makes it decline plans, so there is none
+    /// unless the operator set the working limit. The cancellation flag alone keeps it from
+    /// allocating the whole output of a cross product up front.
+    fn budget(&self, deadline: Deadline, cancelled: &Arc<AtomicBool>) -> sparq_engine::QueryBudget {
+        let mut budget = deadline.budget().with_cancel(Arc::clone(cancelled));
+        budget.max_bytes = self.max_working_bytes;
+        budget.max_rows = self.max_working_bytes.map(|bytes| bytes / ROW_BYTES);
+        budget
     }
 }
 
@@ -241,7 +266,7 @@ impl View {
         Self {
             max_resources: limits.max_resources.unwrap_or(usize::MAX),
             max_bytes: limits.max_bytes.unwrap_or(usize::MAX),
-            max_working_bytes: limits.max_working_bytes,
+            max_working_bytes: limits.max_working_bytes.unwrap_or(DEFAULT_VIEW_BYTES),
             rdf_bytes: 0,
             held_bytes: 0,
             graph_names: Vec::new(),
@@ -256,6 +281,11 @@ impl View {
             return Err(QueryRefusal::TooMuchWork);
         }
         Ok(())
+    }
+
+    /// Count `copies` of `name` that collecting the view keeps in memory.
+    pub(crate) fn hold_name(&mut self, name: &str, copies: usize) -> Result<(), QueryRefusal> {
+        self.hold((name.len() + std::mem::size_of::<String>()) * copies)
     }
 
     /// Admit a resource the caller may read as the named graph `name`, with its RDF document when
@@ -273,6 +303,7 @@ impl View {
             return Err(QueryRefusal::TooManyResources);
         }
         self.hold(bytes)?;
+        self.hold_name(name.as_str(), 1 + usize::from(document.is_some()))?;
         self.rdf_bytes += bytes;
         let scope = self.graph_names.len();
         self.graph_names.push(name.as_str().to_owned());
@@ -316,6 +347,10 @@ impl View {
                 }
             }
         }
+        // Building the dataset takes most of the time of a simple query, and cannot be stopped.
+        if stopped() {
+            return Err(QueryRefusal::Timeout);
+        }
         if surface == Surface::Solid {
             self.graph_names.retain(|name| !malformed.contains(name));
         }
@@ -348,10 +383,12 @@ pub(crate) trait ViewSource: Sync {
     ) -> Option<Result<View, QueryRefusal>>;
 }
 
-/// One read of the storage for a view: `None` when nothing is there. A version replaced while it
+/// One read of `resource` for a view: `None` when nothing is there. A version replaced while it
 /// was read is read again, a bounded number of times. Any other failure refuses the query, which
-/// would otherwise be answered without what could not be read.
+/// would otherwise be answered without what could not be read. The refusal does not name the
+/// resource; the server's log does, as the failure may last until an operator repairs it.
 pub(crate) async fn read<T, F: Future<Output = ServerResult<T>>>(
+    resource: &str,
     mut attempt: impl FnMut() -> F,
 ) -> Result<Option<T>, QueryRefusal> {
     let mut restarts = 0;
@@ -359,9 +396,24 @@ pub(crate) async fn read<T, F: Future<Output = ServerResult<T>>>(
         match attempt().await {
             Err(ServerError::ResourceChanged) if restarts < READ_RACE_RETRIES => restarts += 1,
             Err(ServerError::NotFound) => return Ok(None),
-            read => return Ok(Some(read?)),
+            Err(error) => {
+                if !matches!(error, ServerError::ResourceChanged) {
+                    eprintln!("  WARN: a query could not read {resource}: {error}");
+                }
+                return Err(error.into());
+            }
+            Ok(read) => return Ok(Some(read)),
         }
     }
+}
+
+/// What the CPU work of one query runs on.
+pub(crate) struct CpuStage<'a> {
+    pub(crate) slots: &'a CpuSlots,
+    /// The request's share of its admission permit, when the server runs admission control.
+    pub(crate) admission: Option<Admission>,
+    #[cfg(test)]
+    pub(crate) gates: CpuGates,
 }
 
 /// Answer `query` over the view `source` collects.
@@ -371,7 +423,7 @@ pub(crate) async fn answer<V: ViewSource>(
     headers: &HeaderMap,
     limits: &SparqlLimits,
     deadline: Deadline,
-    #[cfg(test)] gates: CpuGates,
+    cpu: CpuStage<'_>,
 ) -> Result<Response, QueryRefusal> {
     let answered = deadline.bound(async {
         let view = collect(source, limits, deadline).await?;
@@ -379,11 +431,10 @@ pub(crate) async fn answer<V: ViewSource>(
         // The CPU work of an abandoned request ends at its next check.
         let abandoned = CancelOnDrop::default();
         let cancelled = Arc::clone(&abandoned.0);
-        let mut budget = deadline.budget();
-        budget.cancel = Some(Arc::clone(&cancelled));
-        budget.max_bytes = Some(limits.max_working_bytes);
-        budget.max_rows = Some(limits.max_working_bytes / ROW_BYTES);
-        let answer = platform::blocking(move || {
+        let budget = limits.budget(deadline, &cancelled);
+        #[cfg(test)]
+        let gates = cpu.gates;
+        let work = move || {
             #[cfg(test)]
             CpuGate::wait(gates.parsing);
             let dataset = view.parse(V::SURFACE, || cancelled.load(Ordering::Relaxed))?;
@@ -394,8 +445,8 @@ pub(crate) async fn answer<V: ViewSource>(
                 query.restrict_named(&dataset.graph_names);
             }
             protocol::evaluate(query, &dataset, &headers, &budget, lws)
-        })
-        .await;
+        };
+        let answer = cpu.slots.run(cpu.admission, work).await;
         if deadline.passed() {
             return Err(QueryRefusal::Timeout);
         }
@@ -440,13 +491,17 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub(crate) use platform::Deadline;
+pub(crate) use platform::{Admission, CpuSlots, Deadline};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
     use super::SparqlLimits;
     use std::future::Future;
+    use std::sync::Arc;
     use std::time::Instant;
+    use tokio::sync::Semaphore;
+
+    pub(crate) use crate::overload::AdmissionSlot as Admission;
 
     /// When a query must have been answered.
     #[derive(Clone, Copy)]
@@ -490,22 +545,48 @@ mod platform {
         }
     }
 
-    /// Run CPU work off the request's worker thread; `None` when it panicked.
-    pub(super) async fn blocking<T: Send + 'static>(
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        tokio::task::spawn_blocking(work).await.ok()
+    /// How many queries of one server may parse and evaluate at a time: one per processor.
+    pub(crate) struct CpuSlots(pub(crate) Arc<Semaphore>);
+
+    impl Default for CpuSlots {
+        fn default() -> Self {
+            let processors = std::thread::available_parallelism().map_or(1, usize::from);
+            Self(Arc::new(Semaphore::new(processors)))
+        }
+    }
+
+    impl CpuSlots {
+        /// Run `work` off the request's worker thread once a slot is free; `None` when it
+        /// panicked. It keeps the slot and `admission` until it ends, also after the request has.
+        pub(super) async fn run<T: Send + 'static>(
+            &self,
+            admission: Option<Admission>,
+            work: impl FnOnce() -> T + Send + 'static,
+        ) -> Option<T> {
+            let slot = Arc::clone(&self.0).acquire_owned().await.ok()?;
+            let held = (slot, admission);
+            tokio::task::spawn_blocking(move || {
+                let _held = held;
+                work()
+            })
+            .await
+            .ok()
+        }
     }
 
     pub(super) use tokio::task::yield_now;
 }
 
-/// The portable profile has no clock to wait on and one thread: a query is bounded by its working
-/// limit only, and its CPU work runs in place.
+/// The portable profile has no clock to wait on and one thread: only a working limit that was set
+/// bounds an evaluation, and its CPU work runs in place, one query at a time.
 #[cfg(target_arch = "wasm32")]
 mod platform {
     use super::SparqlLimits;
     use std::future::Future;
+
+    /// Never made: this profile has no admission control.
+    #[derive(Clone)]
+    pub(crate) enum Admission {}
 
     #[derive(Clone, Copy)]
     pub(crate) struct Deadline;
@@ -535,8 +616,17 @@ mod platform {
         Some(work.await)
     }
 
-    pub(super) async fn blocking<T>(work: impl FnOnce() -> T) -> Option<T> {
-        Some(work())
+    #[derive(Default)]
+    pub(crate) struct CpuSlots;
+
+    impl CpuSlots {
+        pub(super) async fn run<T>(
+            &self,
+            _: Option<Admission>,
+            work: impl FnOnce() -> T,
+        ) -> Option<T> {
+            Some(work())
+        }
     }
 
     pub(super) async fn yield_now() {}
@@ -584,7 +674,7 @@ mod tests {
         const TIMEOUT: &str = "SOLID_SERVER_REQUEST_TIMEOUT_SECS";
         assert_eq!(read(RESOURCES, " 7 ").unwrap().max_resources, Some(7));
         assert_eq!(read(BYTES, "8").unwrap().max_bytes, Some(8));
-        assert_eq!(read(WORKING, "9").unwrap().max_working_bytes, 9);
+        assert_eq!(read(WORKING, "9").unwrap().max_working_bytes, Some(9));
         assert_eq!(
             read(TIMEOUT, "9").unwrap().timeout,
             Some(Duration::from_secs(9))
@@ -605,11 +695,11 @@ mod tests {
         }
     }
 
-    /// The Solid defaults: the deadline and the working limit alone bound a query.
+    /// The Solid defaults: the deadline alone bounds an evaluation.
     fn assert_defaults(limits: SparqlLimits) {
         assert_eq!(limits.max_resources, None);
         assert_eq!(limits.max_bytes, None);
-        assert_eq!(limits.max_working_bytes, 16 << 30);
+        assert_eq!(limits.max_working_bytes, None);
         assert_eq!(limits.timeout, Some(Duration::from_secs(30)));
         assert_eq!(limits.barrier_budget, None);
     }
@@ -620,26 +710,44 @@ mod tests {
         let lws = SparqlLimits::lws().with_vars(&|_| None).unwrap();
         assert_eq!(lws.max_resources, Some(10_000));
         assert_eq!(lws.max_bytes, Some(64 << 20));
-        assert_eq!(lws.max_working_bytes, 16 << 30);
+        assert_eq!(lws.max_working_bytes, None);
         assert_eq!(lws.barrier_budget, Some(Duration::from_millis(500)));
+    }
+
+    /// The engine declines plans under any row or byte cap, however high.
+    #[test]
+    fn only_a_working_limit_that_was_set_caps_the_evaluation() {
+        let cancelled = Arc::default();
+        for mut limits in [SparqlLimits::default(), SparqlLimits::lws()] {
+            assert_eq!(View::new(&limits).max_working_bytes, 16 << 30);
+            let budget = limits.budget(Deadline::new(&limits), &cancelled);
+            assert_eq!((budget.max_rows, budget.max_bytes), (None, None));
+            assert!(budget.deadline.is_some() && budget.cancel.is_some());
+            limits.max_working_bytes = Some(16 << 30);
+            let budget = limits.budget(Deadline::new(&limits), &cancelled);
+            assert_eq!(budget.max_bytes, Some(16 << 30));
+            assert_eq!(budget.max_rows, Some(1 << 29));
+        }
     }
 
     #[test]
     fn what_a_view_holds_counts_against_the_working_limit() {
         let limits = SparqlLimits {
-            max_working_bytes: 100,
+            max_working_bytes: Some(200),
             ..Default::default()
         };
         let name = || NamedNode::new_unchecked("urn:g");
         let document = |body: String| Some((RdfFormat::Turtle, Bytes::from(body)));
         let mut view = View::new(&limits);
-        view.hold(60).unwrap();
+        // The name is kept as the graph's and as the base of its document.
+        let names = 2 * ("urn:g".len() + std::mem::size_of::<String>());
+        view.hold(200 - names - 40).unwrap();
         view.admit(name(), document(" ".repeat(40))).unwrap();
         assert!(matches!(view.hold(1), Err(QueryRefusal::TooMuchWork)));
 
         // Few bytes to read, many once each abbreviated IRI is written out.
         let mut view = View::new(&limits);
-        let expanding = format!("@prefix p: <urn:{}> . p:s p:p p:o .", "x".repeat(40));
+        let expanding = format!("@prefix p: <urn:{}> . p:s p:p p:o .", "x".repeat(70));
         view.admit(name(), document(expanding)).unwrap();
         assert!(matches!(
             view.parse(Surface::Solid, || false),
@@ -648,11 +756,9 @@ mod tests {
     }
 
     #[test]
-    fn an_abandoned_query_cancels_its_evaluation() {
-        let request = CancelOnDrop::default();
-        let evaluation = Arc::clone(&request.0);
-        assert!(!evaluation.load(Ordering::Relaxed));
-        drop(request);
-        assert!(evaluation.load(Ordering::Relaxed));
+    fn an_abandoned_query_builds_no_dataset() {
+        let view = View::new(&SparqlLimits::default());
+        let parsed = view.parse(Surface::Solid, || true);
+        assert!(matches!(parsed, Err(QueryRefusal::Timeout)));
     }
 }

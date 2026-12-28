@@ -1,10 +1,10 @@
 //! Access-controlled LWS query view; the protocol implementation is shared with Solid.
 
 use super::{access::Action, method_not_allowed, problem, Agent, LwsRequest, LwsState};
-use crate::error::ServerResult;
+use crate::error::{ServerError, ServerResult};
 use crate::ldp::content::{classify, RdfFormat};
 use crate::sparql_protocol as protocol;
-use crate::sparql_view::{self, Deadline, QueryRefusal, Surface, View, ViewSource};
+use crate::sparql_view::{self, CpuStage, Deadline, QueryRefusal, Surface, View, ViewSource};
 use crate::store::Store;
 use axum::http::{header, Method};
 use axum::response::Response;
@@ -62,16 +62,19 @@ async fn respond<S: Store + 'static>(
         return Ok(method_not_allowed("GET, POST"));
     }
     let query = protocol::prepare(request)?;
-    #[cfg(test)]
-    let gates = std::mem::take(&mut *state.sparql_gates.lock().unwrap());
+    let cpu = CpuStage {
+        slots: &state.sparql_slots,
+        admission: req.admission.clone(),
+        #[cfg(test)]
+        gates: std::mem::take(&mut *state.sparql_gates.lock().unwrap()),
+    };
     sparql_view::answer(
         &AgentView { state, agent },
         query,
         &req.headers,
         &state.cfg.sparql,
         deadline,
-        #[cfg(test)]
-        gates,
+        cpu,
     )
     .await
 }
@@ -127,13 +130,14 @@ async fn assemble<S: Store + 'static>(
         // Traverse containment regardless of permission on the container; membership itself
         // is never emitted, and a child may have its own independent grant.
         if uri.ends_with('/') {
-            let children = sparql_view::read(|| state.store.list_children(&uri)).await?;
+            let children = sparql_view::read(&uri, || state.store.list_children(&uri)).await?;
             for child in children.into_iter().flatten() {
-                view.hold(child.as_str().len())?;
+                // Kept in `queue`, then in `seen`.
+                view.hold_name(child.as_str(), 1)?;
                 queue.push(child.as_str().to_string());
             }
         }
-        let resource = sparql_view::read(|| authorized_resource(state, agent, &uri)).await?;
+        let resource = sparql_view::read(&uri, || authorized_resource(state, agent, &uri)).await?;
         let Some(document) = resource.flatten() else {
             continue;
         };
@@ -146,14 +150,17 @@ async fn assemble<S: Store + 'static>(
 }
 
 /// The resource at `uri` with its RDF document if it has one, or `None` when `agent` may not
-/// read it or nothing is there. A failed read or decision is an error, never `None`.
+/// read it or nothing is there. A failed read or decision is an error, never `None`. Metadata that
+/// was read but does not parse denies, as in every access check.
 async fn authorized_resource<S: Store + 'static>(
     state: &LwsState<S>,
     agent: &Agent,
     uri: &str,
 ) -> ServerResult<Option<Option<(RdfFormat, Bytes)>>> {
-    if !state.check(Action::Read, uri, agent).await? {
-        return Ok(None);
+    match state.check(Action::Read, uri, agent).await {
+        Ok(true) => {}
+        Ok(false) | Err(ServerError::InvalidMetadata(_)) => return Ok(None),
+        Err(error) => return Err(error),
     }
     let Some(meta) = state.store.meta(uri).await? else {
         return Ok(None);
@@ -172,6 +179,7 @@ mod tests {
         access, records, test_store::FlakyStore, tokens, LwsConfig, ResourceMeta, LWS_JSON,
     };
     use super::*;
+    use crate::app::{with_overload_layers, OverloadConfig};
     use crate::sparql_view::{CpuGate, CpuGates};
     use crate::SparqlLimits;
     use axum::{
@@ -385,6 +393,35 @@ mod tests {
         assert_generation(query(&state, app).await).await;
     }
 
+    /// Access checks deny on metadata that does not parse; a retry would never help.
+    #[tokio::test]
+    async fn malformed_metadata_denies_its_resource_and_fails_no_query() {
+        const STRANGER: &str = "https://id.example/stranger";
+        const GRAPHS: &str = "SELECT ?g { GRAPH ?g { ?s ?p ?o } }";
+        let (state, app) = fixture(Duration::from_secs(4)).await;
+        let record = super::super::meta_key(&format!("{BASE}/b"));
+        let malformed = Bytes::from_static(b"{not json");
+        state
+            .store
+            .write(&record, malformed, LWS_JSON)
+            .await
+            .unwrap();
+        for (who, graphs) in [
+            (READER, BTreeSet::from([format!("{BASE}/a")])),
+            (STRANGER, BTreeSet::new()),
+        ] {
+            let response = call(&state, app.clone(), who, "POST", PATH, GRAPHS).await;
+            assert_eq!(response.status(), StatusCode::OK, "{who}");
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let data: Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = data["results"]["bindings"].as_array().unwrap();
+            let seen = rows
+                .iter()
+                .map(|r| r["g"]["value"].as_str().unwrap().to_owned());
+            assert_eq!(seen.collect::<BTreeSet<_>>(), graphs, "{who}");
+        }
+    }
+
     #[tokio::test]
     async fn writes_complete_when_barrier_assembly_spends_its_budget() {
         let budget = Duration::from_millis(100);
@@ -540,6 +577,62 @@ mod tests {
         assert!(!state.store.barrier_pending());
         release.send(()).unwrap();
         assert_generation(query(&state, app).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_query_waits_for_a_processor_within_its_deadline() {
+        let (state, app) = fixture(Duration::from_millis(500)).await;
+        let slots = state.sparql_slots.0.clone();
+        let all = u32::try_from(slots.available_permits()).unwrap();
+        let busy = slots.acquire_many(all).await.unwrap();
+        let response = query(&state, app.clone()).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        drop(busy);
+        assert_generation(query(&state, app).await).await;
+    }
+
+    /// Work left behind by its request counts against both limits until it ends, and ends at the
+    /// engine's next check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_work_keeps_its_permits_and_stops() {
+        let (state, app) = fixture(Duration::from_secs(20)).await;
+        let many: String = (0..1000)
+            .map(|n| format!("<urn:s{n}> <urn:p> <urn:o{n}> .\n"))
+            .collect();
+        let written = call(&state, app.clone(), WRITER, "PUT", "/a", &many).await;
+        assert!(written.status().is_success());
+        let slots = state.sparql_slots.0.clone();
+        let processors = slots.available_permits();
+        let app = with_overload_layers(app, OverloadConfig::new(1, None));
+        let entered = Arc::new(Semaphore::new(0));
+        let (release, receiver) = std::sync::mpsc::channel();
+        state.sparql_gates.lock().unwrap().evaluation = Some(CpuGate {
+            entered: entered.clone(),
+            release: receiver,
+        });
+        let request = {
+            let (state, app) = (state.clone(), app.clone());
+            // Left alone, it runs into the deadline.
+            let long = "SELECT (COUNT(*) AS ?n) { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d \
+                 FILTER(SHA512(SHA512(SHA512(SHA512(CONCAT(STR(?a), STR(?d)))))) = STR(?b)) } }";
+            tokio::spawn(async move { call(&state, app, READER, "POST", PATH, long).await })
+        };
+        entered.acquire().await.unwrap().forget();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(slots.available_permits(), processors - 1);
+        let shed = query(&state, app.clone()).await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.available_permits() < processors {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the engine must stop when the request has gone");
+        assert_eq!(query(&state, app).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

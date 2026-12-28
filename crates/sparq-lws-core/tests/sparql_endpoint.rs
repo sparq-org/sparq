@@ -14,9 +14,10 @@ use serde_json::Value;
 use solid_oidc_verifier::config::VerifierConfig;
 use solid_oidc_verifier::replay::InMemoryReplayStore;
 use solid_oidc_verifier::verifier::Verifier;
-use sparq_lws_core::app::{build_router, AppState};
+use sparq_lws_core::app::{build_router, build_router_with_overload, AppState, OverloadConfig};
 use sparq_lws_core::auth::AuthContext;
 use sparq_lws_core::ldp::handler::LdpState;
+use sparq_lws_core::overload::AdmissionControl;
 use sparq_lws_core::store::{
     BlobEntry, BlobError, BlobStore, BodyCache, CompositeStore, DeleteOutcome, InMemoryBlobStore,
     InMemorySparqClient, InMemoryStoreLimits, ResourceMeta, SparqClient, SparqError, Store,
@@ -32,8 +33,12 @@ const UNION: &str = "http://www.w3.org/ns/solid/sparql#union-default-graph";
 
 type MemoryStore = CompositeStore<InMemorySparqClient, InMemoryBlobStore>;
 
+/// The requests a harness admits at a time.
+const ADMITTED: usize = 64;
+
 struct Harness {
     app: axum::Router,
+    admission: AdmissionControl,
     issuer_key: KeyKit,
     client_key: KeyKit,
 }
@@ -135,8 +140,10 @@ impl Harness {
         let auth = AuthContext::new(verifier, BASE_URL);
         let mut ldp = LdpState::new(store, BASE_URL);
         ldp.set_sparql_limits(limits).expect("valid query limits");
+        let overload = OverloadConfig::new(ADMITTED, None);
         Self {
-            app: build_router(AppState::new(auth, ldp)),
+            admission: overload.admission.clone(),
+            app: build_router_with_overload(AppState::new(auth, ldp), overload),
             issuer_key,
             client_key,
         }
@@ -1014,12 +1021,30 @@ async fn writes_proceed_while_a_query_evaluates() {
     harness.write_generation("first", 1).await;
     assert!(!query.is_finished(), "the write overtook the evaluation");
     assert_eq!(query.await.unwrap().status(), StatusCode::GATEWAY_TIMEOUT);
+    // The engine has yet to reach its next check. Until then the request counts as admitted.
+    let free = std::iter::from_fn(|| harness.admission.try_admit_for_test());
+    assert_eq!(free.collect::<Vec<_>>().len(), ADMITTED - 1);
+}
+
+/// With no working limit set, only its deadline ends an evaluation. The engine then grows the
+/// output of a cross product step by step instead of reserving all of it.
+#[tokio::test]
+async fn a_default_query_past_memory_ends_at_its_deadline() {
+    let limits = SparqlLimits {
+        timeout: Some(Duration::from_secs(3)),
+        ..Default::default()
+    };
+    let harness = Harness::with_limits(Harness::seeded().await, limits);
+    write_many(&harness).await;
+    let cross = "SELECT ?a WHERE { GRAPH ?g { ?a <urn:p> ?b . ?c <urn:p> ?d . ?e <urn:p> ?f } }";
+    let response = harness.direct_query(cross).await;
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
 }
 
 #[tokio::test]
 async fn an_evaluation_or_response_past_the_working_limit_is_refused() {
     let limits = SparqlLimits {
-        max_working_bytes: 400_000,
+        max_working_bytes: Some(400_000),
         ..Default::default()
     };
     let harness = Harness::with_limits(Harness::seeded().await, limits);
@@ -1048,7 +1073,7 @@ async fn narrow_rows_count_against_the_working_limit_at_their_size_in_memory() {
         (64 << 20, StatusCode::OK),
     ] {
         let limits = SparqlLimits {
-            max_working_bytes,
+            max_working_bytes: Some(max_working_bytes),
             ..Default::default()
         };
         let harness = Harness::with_limits(Harness::seeded().await, limits);
@@ -1068,7 +1093,7 @@ async fn collecting_a_view_counts_the_listed_names_against_the_working_limit() {
             .await
             .unwrap();
         let limits = SparqlLimits {
-            max_working_bytes: 2000,
+            max_working_bytes: Some(4000),
             ..Default::default()
         };
         let harness = Harness::with_limits(store, limits);
