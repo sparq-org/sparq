@@ -46,6 +46,8 @@
 //! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
+#[cfg(feature = "topology_index")]
+use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
 use crate::{geof, vocab};
 use geo::{BoundingRect, Intersects};
@@ -631,7 +633,8 @@ impl GeoIndex {
     /// `sfIntersects`, evaluated in long/lat degree space). The argument must
     /// be in a geographic CRS, matching the indexed geometries; its
     /// coordinates are taken as written (no antimeridian wrapping — the
-    /// refinement itself is planar in degree space).
+    /// refinement itself is planar in degree space). It has no limit on the work, which
+    /// can grow with the product of the vertex counts.
     pub fn intersects(&self, geometry: &GeoGeometry) -> Vec<&Term> {
         let rect = match geometry.geometry.bounding_rect() {
             Some(r) => r,
@@ -736,6 +739,10 @@ impl GeoIndex {
         // sq-jrdds: prepare the CONSTANT side once per scan. Each
         // candidate still contributes its own geometry graph, but never rebuilds
         // the region's topology graph.
+        // A relation that is an error is not `within`.
+        let Ok(operand) = check_prepared(&region.geometry) else {
+            return Vec::new();
+        };
         let prepared_region = PreparedGeometry::from(region.geometry.clone());
         let window = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
         let out = self
@@ -743,12 +750,10 @@ impl GeoIndex {
             .locate_in_envelope_intersecting(window)
             .filter_map(|item| {
                 let entry = self.slots[item.idx as usize].as_ref().expect("live slot");
-                entry
-                    .geometry
-                    .geometry
-                    .relate(&prepared_region)
-                    .is_within()
-                    .then(|| entry.literal.clone())
+                let geometry = &entry.geometry.geometry;
+                (check_relation_of((geometry, None), (&region.geometry, Some(&operand))).is_ok()
+                    && geometry.relate(&prepared_region).is_within())
+                .then(|| entry.literal.clone())
             })
             .collect();
         dedupe(out)
