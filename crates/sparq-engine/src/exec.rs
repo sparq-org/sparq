@@ -195,14 +195,14 @@ use self::sip_rewrite::*;
 // never install one, so their behaviour and hot-path cost are exactly the
 // pre-registry ones (the `F::Custom` arm gains one thread-local `Option` check,
 // on a path that previously always errored). Like the budget, evaluation is
-// synchronous on the installing thread; the three rayon-parallel branches that
-// evaluate expressions off-thread (FILTER, BIND, aggregates) snapshot the
-// registry and re-install it around each worker item via [`worker_install`].
+// synchronous on the installing thread; every rayon-parallel
+// branch that evaluates expressions off-thread takes the registry along in a
+// [`worker::WorkerState`], with the budget and the other query-local state.
 pub(crate) mod functions;
 
 // ---- Local rows-returning SERVICE handlers (sq-lsp7k.2.2) ----------------------
 //
-// Mirrors `functions` (install guard + rayon-worker snapshot/re-install) so a
+// Mirrors `functions` (install guard, and carried to workers by `WorkerState`) so a
 // `SERVICE <iri> { … }` nested under a `FILTER EXISTS` — which re-enters pattern
 // evaluation on a rayon worker — still sees the registry. Propagation is load-bearing,
 // not a nicety: a worker that MISSED the registry would fall through to the HTTP path
@@ -215,7 +215,7 @@ pub(crate) mod local_services;
 
 // ---- Custom aggregate registry (sq-5qz9) ----------------------------------------
 //
-// Mirrors `functions` exactly (install guard + rayon-worker snapshot/re-install)
+// Mirrors `functions` exactly (install guard, and carried to workers by `WorkerState`)
 // so a custom `AggregateFunction::Custom` IRI in a `GROUP BY` is visible to the
 // off-thread group-evaluation path. The overwhelmingly common case is NO registry
 // installed, which makes the snapshot path free. NON-DEFAULT `window-functions`
@@ -257,10 +257,9 @@ pub(crate) mod multiplicity;
 // safe: the NEXT execution on this thread re-samples instead of inheriting a stale
 // instant (a plain set-once thread-local would return the first query's time
 // forever). The rayon-parallel FILTER / BIND / aggregate branches evaluate
-// expressions on worker threads whose slot is empty; they snapshot the instant (a
-// `Copy`) and re-install it around each item exactly like the `functions` / `view`
-// / `spatial` registries above, restoring the previous value on drop (rayon runs
-// some items on the installing thread itself).
+// expressions on worker threads whose slot is empty; `WorkerState` carries the instant to
+// them like the `functions` / `view` / `spatial` registries, and restores the previous
+// value on drop (rayon runs some items on the installing thread itself).
 #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(crate) mod query_now;
 
@@ -269,7 +268,7 @@ pub(crate) mod query_now;
 // The thread-local [`SpatialProvider`] installed by `with_spatial_index`. The
 // planner consults it (`spatial::active`) to push a recognised `geof:` spatial
 // FILTER into a candidate window/range scan. Mirrors `functions` exactly: install
-// guard, plus a rayon-worker snapshot/re-install so the off-thread FILTER/BIND
+// guard, and carried to workers by `WorkerState` so the off-thread FILTER/BIND
 // branches see the same index. The overwhelmingly common case is NO index
 // installed, which makes the snapshot path free.
 pub(crate) mod spatial;
@@ -286,7 +285,7 @@ pub(crate) mod spatial;
 // property. Like the budget/functions guards, evaluation is synchronous on the
 // installing thread; the rayon-parallel expression branches (FILTER / BIND /
 // aggregates — the only off-thread paths that can re-enter pattern evaluation,
-// via EXISTS) snapshot the view and re-install it around each worker item.
+// via EXISTS) carry the view along in a `WorkerState`.
 pub(crate) mod view;
 
 /// One solution row: the ids bound to each of a [`Bindings`]' variables. Inlined
@@ -663,6 +662,11 @@ mod exists_join;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
 
+#[cfg(feature = "parallel")]
+mod worker;
+#[cfg(feature = "parallel")]
+use self::worker::WorkerState;
+
 mod aggregation;
 pub(crate) use self::aggregation::*;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
@@ -682,6 +686,8 @@ use self::modifiers::*;
 /// kinds. A wrong rank, or a fall-through that reordered a within-kind tie, goes red here.
 #[cfg(test)]
 mod sort_collation_key_differential;
+#[cfg(test)]
+mod total_order_laws;
 /// sq-7d3dj.30.21 — DIFFERENTIAL test for the LAZY plain-string-literal sort cell
 /// (`topk-lazy-strkey`). It pins the load-bearing invariant of the feature: a `SortCell::StrId`
 /// (an interned plain `xsd:string` literal carried as a dict id, compared via the ZERO-COPY
@@ -928,8 +934,8 @@ mod idfast_unit;
 
 // ── order_bindings parallel worker reinstall regression (sq-6aefu) ─────────────────────────────
 //
-// Both PAR_THRESHOLD key-build sites (top-k index-carry AND full stable sort) must snapshot +
-// re-install functions / view / spatial on rayon workers, mirroring the FILTER/BIND/aggregates
+// Both PAR_THRESHOLD key-build sites (top-k index-carry AND full stable sort) must carry
+// functions / view / spatial to rayon workers, mirroring the FILTER/BIND/aggregates
 // pattern that sq-98w7z.1 established for query_now.  Without the reinstall:
 //   (1) EXISTS in ORDER BY re-enters pattern evaluation on workers with NO DatasetView →
 //       named-graph visibility leaks into sort keys (security-adjacent, silent wrong order).

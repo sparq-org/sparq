@@ -545,26 +545,7 @@ fn pair(
         }
         Ok(found)
     };
-    #[cfg(feature = "parallel")]
-    let found = if outer.rows.len() >= PAR_THRESHOLD {
-        use rayon::prelude::*;
-        // The conditions are builtins, of which only IRI() reads the thread.
-        let base = query_base_snapshot();
-        outer
-            .rows
-            .par_chunks(1024)
-            .map(|rows| {
-                let _base = query_base_worker_install(&base);
-                test(rows)
-            })
-            .collect::<Result<Vec<_>, Stop>>()
-            .map(|chunks| chunks.concat())
-    } else {
-        test(&outer.rows)
-    };
-    #[cfg(not(feature = "parallel"))]
-    let found = test(&outer.rows);
-    found.map(Some).map_err(|(_cause, message)| {
+    let own = |(_cause, message): Stop| {
         #[cfg(feature = "parallel")]
         if let Some(cause) = _cause {
             budget::record_worker_failure(cause);
@@ -572,5 +553,26 @@ fn pair(
         #[cfg(not(feature = "parallel"))]
         budget::exhausted(0);
         message
-    })
+    };
+    #[cfg(feature = "parallel")]
+    let found = if outer.rows.len() >= PAR_THRESHOLD {
+        use rayon::prelude::*;
+        let state = WorkerState::capture();
+        let found = outer
+            .rows
+            .par_chunks(1024)
+            .map(|rows| {
+                let _state = state.enter();
+                test(rows)
+            })
+            .collect::<Result<Vec<_>, Stop>>()
+            .map(|chunks| chunks.concat())
+            .map_err(own);
+        state.finish(found)?
+    } else {
+        test(&outer.rows).map_err(own)?
+    };
+    #[cfg(not(feature = "parallel"))]
+    let found = test(&outer.rows).map_err(own)?;
+    Ok(Some(found))
 }

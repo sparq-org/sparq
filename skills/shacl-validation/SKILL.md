@@ -187,7 +187,8 @@ direction of the W3C SCS (`sparq_shacl::scs::…`, re-exported at the crate root
 
 ```rust
 // Parse SCS text -> SHACL shapes triples (relative IRIs + the owl:Ontology subject
-// resolve against `base`; pass DEFAULT_BASE for the no-`BASE` convention).
+// resolve against `base`; pass DEFAULT_BASE for the no-`BASE` convention;
+// it must hold only characters allowed in an IRIREF). More than 64 nested brackets is an error.
 pub fn parse_scs(text: &str, base: &str) -> Result<Vec<oxrdf::Triple>, ScsError>;
 
 // Same, then build a queryable Graph ready to feed `validate`.
@@ -307,10 +308,14 @@ and a `sh:uniqueMembers` violation lists one sub-result per duplicated member
 affects `sh:conforms` and the W3C suite compares only top-level result fields —
 so it is empty for every other component. `to_turtle` nests each detail as a
 `sh:ValidationResult` blank node under `sh:detail`; `to_text` indents them.
+`sh:memberShape` details nest up to 64 levels; a deeper result has none.
 
 `Path` (`sparq_shacl::Path`) — `Predicate | Inverse | Sequence | Alternative |
 ZeroOrMore | OneOrMore | ZeroOrOne`; `path.to_turtle()` gives the Turtle path
-expression used in `sh:resultPath`.
+expression used in `sh:resultPath`. A path or node expression may nest 64 levels.
+A deeper one is an ill-formed construct, and so is one that refers to the same
+blank nodes so often that its parsed form is far larger than the shapes graph.
+References between shapes have no such limit.
 
 ## Common recipes
 
