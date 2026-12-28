@@ -47,6 +47,33 @@ async fn clean_restart_lws() {
     bounded(clean_restart(Mode::Lws)).await;
 }
 
+/// A client that never finishes its request must not keep the server from compacting and
+/// exiting. The request timeout is far longer than the wait here, so it cannot end the request.
+#[tokio::test]
+async fn an_unfinished_request_does_not_hold_up_shutdown() {
+    bounded(async {
+        let f = Fixture::new(Mode::Solid).await;
+        let server = f.boot().await;
+        f.put("/kept.bin", payload(1, 64), BINARY).await;
+        let address = f.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let header = format!("PUT /unfinished.bin HTTP/1.1\r\nHost: {address}\r\nContent-Type: {BINARY}\r\nContent-Length: 64\r\nExpect: 100-continue\r\n\r\n");
+        stream.write_all(header.as_bytes()).await.unwrap();
+        // The interim response proves that the handler is waiting for the body.
+        let mut interim = [0; 25];
+        stream.read_exact(&mut interim).await.unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        // Exit code 0 also means that the index was compacted.
+        server.stop_with_timeout(Duration::from_secs(40));
+        drop(stream);
+        let server = f.boot().await;
+        assert_eq!(f.snapshot("/kept.bin").await.body, payload(1, 64));
+        assert_eq!(f.snapshot("/unfinished.bin").await.status, 404);
+        server.stop();
+    })
+    .await;
+}
+
 #[derive(Clone, Debug)]
 struct Write {
     path: String,
