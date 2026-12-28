@@ -66,11 +66,13 @@
 //! `experimental_tamper_evident_*` rather than offered as the malicious tier.
 
 use crate::authenticated::{auth_add_constant, auth_scale, auth_sub, AuthenticatedShare, MacKey};
+use crate::coin_toss::CoinTossRandomness;
 use crate::field::Fp;
 use crate::join::{candidate_pairs, BatchedHiddenInput, HiddenValueJoin};
+use crate::joint_mac::MacSource;
 use crate::oblivious_join::{
-    classify_tag, decode_opened_limbs, partial_result_from_slots, OutputSlot, PayloadRow,
-    PayloadWidths, SlotPlan,
+    check_slot_work_budget, classify_tag, decode_opened_limbs, partial_result_from_slots,
+    OutputSlot, PayloadRow, PayloadWidths, SlotPlan,
 };
 use crate::partial::{MpcError, PartialResult};
 use crate::shamir::{MacSession, ShamirBackend};
@@ -80,7 +82,7 @@ use oxrdf::Term;
 /// joins test this after every multiplication of the output stage and of the zero tests, and
 /// after every secret match bit, so the number waiting exceeds it by at most one match bit's
 /// operands.
-const MAX_PENDING_OPERANDS: usize = 1 << 14;
+pub(crate) const MAX_PENDING_OPERANDS: usize = 1 << 14;
 
 /// **Tamper-evident equality of two secret values.** Returns whether `a == b` and opens
 /// nothing else about them; see the module docs for the model.
@@ -99,9 +101,13 @@ pub fn experimental_tamper_evident_equal(
     equal_in_session(&mut session, a, b)
 }
 
-fn equal_in_session(session: &mut MacSession, a: Fp, b: Fp) -> Result<bool, MpcError> {
-    let a = session.authenticated_share(a);
-    let b = session.authenticated_share(b);
+pub(crate) fn equal_in_session<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    a: Fp,
+    b: Fp,
+) -> Result<bool, MpcError> {
+    let a = session.share_inputs(None, &[a])?.remove(0);
+    let b = session.share_inputs(None, &[b])?.remove(0);
     let verdicts = open_equalities(session, &[auth_sub(&a, &b)?])?;
     Ok(verdicts[0])
 }
@@ -135,7 +141,7 @@ pub fn experimental_tamper_evident_fully_oblivious_batched_join(
 
 /// Whether a join opens its match bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MatchBits {
+pub(crate) enum MatchBits {
     Opened,
     Secret,
 }
@@ -188,14 +194,33 @@ fn join_in_session(
     let plan = SlotPlan::decide(rows, widths, bound, backend.parties(), backend.threshold())?;
 
     // One sharing per key, however many candidates it is in.
-    let left_keys = share_keys(session, left);
-    let right_keys = share_keys(session, right);
+    let left_keys = share_keys(session, left)?;
+    let right_keys = share_keys(session, right)?;
+    let selectors = match_pairs(session, &pairs, &left_keys, &right_keys, match_bits)?;
+    // A row is shared when its slot is built. A pair that is known not to match has none.
+    let slots = SlotContents {
+        dummy: &plan.dummy_block,
+        limbs: &mut |session: &mut MacSession, i| {
+            session.share_inputs(None, &plan.padded_slot_limbs(i)?)
+        },
+        decode: &|is_real, limbs| decode_opened_limbs(is_real, limbs, &plan.dummy_block, arity),
+    };
+    output_stage(session, slots, &selectors, bound)
+}
+
+/// The match decision for each of `pairs`.
+fn match_pairs<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    pairs: &[(usize, usize)],
+    left_keys: &[AuthenticatedShare],
+    right_keys: &[AuthenticatedShare],
+    match_bits: MatchBits,
+) -> Result<Vec<Selector>, MpcError> {
     let differences = pairs
         .iter()
         .map(|&(i, j)| auth_sub(&left_keys[i], &right_keys[j]))
         .collect::<Result<Vec<_>, _>>()?;
-
-    let selectors: Vec<Selector> = match match_bits {
+    Ok(match match_bits {
         MatchBits::Opened => open_equalities(session, &differences)?
             .into_iter()
             .map(Selector::Public)
@@ -211,16 +236,15 @@ fn join_in_session(
                 })
                 .collect::<Result<_, MpcError>>()?
         }
-    };
-    output_stage(session, &plan, &selectors, arity, bound)
+    })
 }
 
-fn share_keys(session: &mut MacSession, input: &BatchedHiddenInput) -> Vec<AuthenticatedShare> {
-    input
-        .rows
-        .iter()
-        .map(|(key, _)| session.authenticated_share(*key))
-        .collect()
+fn share_keys<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    input: &BatchedHiddenInput,
+) -> Result<Vec<AuthenticatedShare>, MpcError> {
+    let keys: Vec<Fp> = input.rows.iter().map(|(key, _)| *key).collect();
+    session.share_inputs(None, &keys)
 }
 
 /// How many batched checks [`open_equalities`] runs for `k` differences. Each multiplication
@@ -235,13 +259,13 @@ pub(crate) fn checks_to_open_equalities(k: u64) -> u64 {
 
 /// Which of `differences` are zero. All are opened behind one check, and each gets its own
 /// mask.
-pub(crate) fn open_equalities(
-    session: &mut MacSession,
+pub(crate) fn open_equalities<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     differences: &[AuthenticatedShare],
 ) -> Result<Vec<bool>, MpcError> {
     let mut masked = Vec::with_capacity(differences.len());
     for d in differences {
-        let r = session.authenticated_nonzero_mask();
+        let r = session.authenticated_masks(1)?.remove(0);
         masked.push(session.auth_mul(d, &r)?);
         session.mac_check_when_pending_exceeds(MAX_PENDING_OPERANDS)?;
     }
@@ -252,8 +276,8 @@ pub(crate) fn open_equalities(
 /// `[[1{d = 0}]] = [[1 − d^(p−1)]]`, by the addition chain
 /// `1, 2, 3, 6, 12, 15, 30, 60` on the number of trailing ones of the exponent:
 /// `p − 1 = 2·(2^60 − 1)`.
-fn is_zero_bit(
-    session: &mut MacSession,
+fn is_zero_bit<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     d: &AuthenticatedShare,
     key: &MacKey,
 ) -> Result<AuthenticatedShare, MpcError> {
@@ -270,8 +294,8 @@ fn is_zero_bit(
 }
 
 /// `high^(2^k) · low`.
-fn append_ones(
-    session: &mut MacSession,
+fn append_ones<S: MacSource>(
+    session: &mut MacSession<'_, S>,
     high: &AuthenticatedShare,
     k: usize,
     low: &AuthenticatedShare,
@@ -283,42 +307,50 @@ fn append_ones(
     session.auth_mul(&power, low)
 }
 
+/// What the slots of a join hold.
+struct SlotContents<'c, S: MacSource> {
+    /// The public limbs of a slot without a row.
+    dummy: &'c [Fp],
+    /// Shares of the limbs of candidate `i`'s row, as many as `dummy` has.
+    limbs: &'c mut RowLimbs<'c, S>,
+    /// Reads the opened limbs of a slot. The flag says whether its tag is that of a row.
+    decode: &'c DecodeLimbs<'c>,
+}
+
+type DecodeLimbs<'c> = dyn Fn(bool, &[Fp]) -> Result<PayloadRow, MpcError> + 'c;
+
+type RowLimbs<'c, S> =
+    dyn FnMut(&mut MacSession<'_, S>, usize) -> Result<Vec<AuthenticatedShare>, MpcError> + 'c;
+
 /// Build the `bound` slots, shuffle them, and open them behind two checks: all tags, then the
 /// limbs of all slots. A slot past the last selector is padding.
-fn output_stage(
-    session: &mut MacSession,
-    plan: &SlotPlan<'_>,
+fn output_stage<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    contents: SlotContents<'_, S>,
     selectors: &[Selector],
-    arity: usize,
     bound: usize,
 ) -> Result<Vec<OutputSlot>, MpcError> {
     let key = session.mac_key();
+    let dummy = contents.dummy;
     let mut slots = Vec::with_capacity(bound);
     for i in 0..bound {
         let selector = selectors.get(i).unwrap_or(&Selector::Public(false));
-        let mut limbs = plan.slot_limbs(i)?;
-        // The encoder's own padding, which is what the dummy block ends with too.
-        limbs.extend(plan.dummy_block.iter().skip(limbs.len()));
-        let mut slot = Vec::with_capacity(1 + limbs.len());
+        let mut slot = Vec::with_capacity(1 + dummy.len());
         match selector {
             Selector::Public(true) => {
                 slot.push(session.auth_const_sharing(Fp::one()));
-                slot.extend(limbs.iter().map(|&x| session.authenticated_share(x)));
+                slot.extend((contents.limbs)(session, i)?);
             }
             Selector::Public(false) => {
                 slot.push(session.auth_const_sharing(Fp::zero()));
-                slot.extend(
-                    plan.dummy_block
-                        .iter()
-                        .map(|&pad| session.auth_const_sharing(pad)),
-                );
+                slot.extend(dummy.iter().map(|&pad| session.auth_const_sharing(pad)));
             }
             Selector::Secret(bit) => {
                 slot.push(bit.clone());
-                for (&x, &pad) in limbs.iter().zip(&plan.dummy_block) {
+                let limbs = (contents.limbs)(session, i)?;
+                for (x, &pad) in limbs.iter().zip(dummy) {
                     // pad + bit·(x − pad)
-                    let x = session.authenticated_share(x);
-                    let shifted = auth_add_constant(&x, pad.neg(), &key)?;
+                    let shifted = auth_add_constant(x, pad.neg(), &key)?;
                     let selected = session.auth_mul(bit, &shifted)?;
                     slot.push(auth_add_constant(&selected, pad, &key)?);
                     session.mac_check_when_pending_exceeds(MAX_PENDING_OPERANDS)?;
@@ -341,12 +373,11 @@ fn output_stage(
     // Every slot, the dummies too: see "The output stage" in the module docs.
     let opened = session.mac_check_and_open(&limbs.concat())?;
 
-    let width = plan.dummy_block.len();
+    let width = dummy.len();
     real.into_iter()
         .enumerate()
         .map(|(i, is_real)| {
-            let values = &opened[i * width..(i + 1) * width];
-            let row = decode_opened_limbs(is_real, values, &plan.dummy_block, arity)?;
+            let row = (contents.decode)(is_real, &opened[i * width..(i + 1) * width])?;
             Ok(if is_real {
                 OutputSlot::Row(row)
             } else {
@@ -354,6 +385,189 @@ fn output_stage(
             })
         })
         .collect()
+}
+
+/// [`experimental_tamper_evident_equal`] without a trusted dealer: the parties of `source` make
+/// the key, the mask and the re-sharings together, and the owner of each value shares it.
+///
+/// Two different values look equal with probability `1/p`, when the joint mask is zero. No
+/// party can bring that about. See [`crate::joint_mac`] for the argument, the model and the
+/// limits.
+pub fn experimental_tamper_evident_equal_through(
+    source: &mut CoinTossRandomness,
+    a: Fp,
+    b: Fp,
+) -> Result<bool, MpcError> {
+    equal_in_session(&mut source.new_mac_session()?, a, b)
+}
+
+/// [`experimental_tamper_evident_batched_join`] without a trusted dealer.
+///
+/// The result, the candidates and the bound rules are the same, and the parties learn which
+/// candidate pairs match. Three things differ:
+///
+/// - Each holder shares its keys and all its payload rows before any match is opened, so that it
+///   cannot choose a payload to fit the matches. The rows that match nothing are never opened.
+/// - Each holder packs its own columns. The parties learn the packed width of the longest row of
+///   each holder, where the twin shows that of the longest joined row.
+/// - Each pair looks like a match with probability `1/p` when it is none. See
+///   [`crate::joint_mac`] for this, the model and the limits.
+///
+/// A holder that shares a payload which does not decode stops the run after the slots were
+/// opened.
+pub fn experimental_tamper_evident_batched_join_through(
+    source: &mut CoinTossRandomness,
+    left: &BatchedHiddenInput,
+    right: &BatchedHiddenInput,
+    bound: usize,
+) -> Result<PartialResult, MpcError> {
+    joint_join(source, left, right, bound, MatchBits::Opened)
+}
+
+/// [`experimental_tamper_evident_fully_oblivious_batched_join`] without a trusted dealer: no
+/// match bit is opened. The differences are those of
+/// [`experimental_tamper_evident_batched_join_through`], except the last: a match bit is exact.
+pub fn experimental_tamper_evident_fully_oblivious_batched_join_through(
+    source: &mut CoinTossRandomness,
+    left: &BatchedHiddenInput,
+    right: &BatchedHiddenInput,
+    bound: usize,
+) -> Result<PartialResult, MpcError> {
+    joint_join(source, left, right, bound, MatchBits::Secret)
+}
+
+fn joint_join(
+    source: &mut CoinTossRandomness,
+    left: &BatchedHiddenInput,
+    right: &BatchedHiddenInput,
+    bound: usize,
+    match_bits: MatchBits,
+) -> Result<PartialResult, MpcError> {
+    let plan = JointPlan::decide(source.party_set(), left, right, bound)?;
+    let slots = joint_join_in_session(&mut source.new_mac_session()?, &plan, match_bits)?;
+    let mut out_vars = left.payload_vars.clone();
+    out_vars.extend(right.payload_vars.iter().cloned());
+    Ok(partial_result_from_slots(slots, out_vars))
+}
+
+/// The public shape of a join in which each holder packs its own payload.
+pub(crate) struct JointPlan<'p> {
+    pairs: Vec<(usize, usize)>,
+    bound: usize,
+    sides: [SidePlan<'p>; 2],
+}
+
+/// One holder's rows, and how it packs them.
+struct SidePlan<'p> {
+    input: &'p BatchedHiddenInput,
+    packing: SlotPlan<'p>,
+}
+
+impl<'p> JointPlan<'p> {
+    /// Every refusal of the inputs comes from here, before any of them is shared.
+    pub(crate) fn decide(
+        (n, t): (usize, usize),
+        left: &'p BatchedHiddenInput,
+        right: &'p BatchedHiddenInput,
+        bound: usize,
+    ) -> Result<Self, MpcError> {
+        let arity = left
+            .payload_vars
+            .len()
+            .saturating_add(right.payload_vars.len());
+        let join = HiddenValueJoin::new(ShamirBackend::new(n)?);
+        join.preflight_output_shape(arity, bound)?;
+        join.preflight_candidate_bound(left, right, bound)?;
+        let pairs = candidate_pairs(&left.binding, &right.binding, left.len(), right.len())?;
+        let side = |input: &'p BatchedHiddenInput| -> Result<SidePlan<'p>, MpcError> {
+            let rows: Vec<&[Option<Term>]> = input.rows.iter().map(|r| r.1.as_slice()).collect();
+            let widths = PayloadWidths::derived(input.payload_vars.len())
+                .resolve_rows(rows.iter().copied())?;
+            let packing = SlotPlan::decide(rows, widths, bound, n, t)?;
+            Ok(SidePlan { input, packing })
+        };
+        let sides = [side(left)?, side(right)?];
+        // Each side is within the budget; so must the slots be that hold both.
+        let width = sides.iter().map(|s| s.packing.limb_capacity()).sum();
+        check_slot_work_budget(bound, width, n, t)?;
+        Ok(JointPlan {
+            pairs,
+            bound,
+            sides,
+        })
+    }
+}
+
+/// One holder's shared rows: a key and the packed payload for each.
+struct SharedSide {
+    keys: Vec<AuthenticatedShare>,
+    payload: Vec<AuthenticatedShare>,
+}
+
+/// The holder of one side shares its keys and its packed rows.
+fn share_side<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    side: &SidePlan<'_>,
+) -> Result<SharedSide, MpcError> {
+    let mut limbs = Vec::new();
+    for i in 0..side.input.len() {
+        limbs.extend(side.packing.padded_slot_limbs(i)?);
+    }
+    Ok(SharedSide {
+        keys: share_keys(session, side.input)?,
+        payload: session.share_inputs(None, &limbs)?,
+    })
+}
+
+pub(crate) fn joint_join_in_session<S: MacSource>(
+    session: &mut MacSession<'_, S>,
+    plan: &JointPlan<'_>,
+    match_bits: MatchBits,
+) -> Result<Vec<OutputSlot>, MpcError> {
+    let [left, right] = &plan.sides;
+    // Everything the holders supply is shared before anything that depends on it is opened.
+    let shared = [share_side(session, left)?, share_side(session, right)?];
+    let selectors = match_pairs(
+        session,
+        &plan.pairs,
+        &shared[0].keys,
+        &shared[1].keys,
+        match_bits,
+    )?;
+    let widths = [left.packing.limb_capacity(), right.packing.limb_capacity()];
+    let dummy = [
+        &left.packing.dummy_block[..],
+        &right.packing.dummy_block[..],
+    ]
+    .concat();
+    let contents = SlotContents {
+        dummy: &dummy,
+        limbs: &mut |_: &mut MacSession<'_, S>, slot: usize| {
+            let (i, j) = plan.pairs[slot];
+            let row = |side: usize, i: usize| {
+                &shared[side].payload[i * widths[side]..(i + 1) * widths[side]]
+            };
+            Ok([row(0, i), row(1, j)].concat())
+        },
+        decode: &|is_real, limbs| {
+            let mut row = Vec::new();
+            for (side, limbs) in plan
+                .sides
+                .iter()
+                .zip([&limbs[..widths[0]], &limbs[widths[0]..]])
+            {
+                let arity = side.input.payload_vars.len();
+                row.extend(decode_opened_limbs(
+                    is_real,
+                    limbs,
+                    &side.packing.dummy_block,
+                    arity,
+                )?);
+            }
+            Ok(row)
+        },
+    };
+    output_stage(session, contents, &selectors, plan.bound)
 }
 
 #[cfg(test)]
@@ -588,7 +802,7 @@ mod tests {
             session.fault = Some(MASK);
             let a = session.authenticated_share(Fp::new(1));
             let b = session.authenticated_share(Fp::new(2));
-            let r = session.authenticated_nonzero_mask();
+            let r = session.authenticated_masks(1).unwrap().remove(0);
             let m = session.auth_mul(&auth_sub(&a, &b).unwrap(), &r).unwrap();
             assert_eq!(backend.reconstruct(m.value_shares()).unwrap(), Fp::zero());
             drop(session);

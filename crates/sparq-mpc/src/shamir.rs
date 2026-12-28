@@ -82,6 +82,7 @@ use crate::backend::{
 };
 use crate::field::{Fp, P};
 use crate::holder::Holder;
+use crate::joint_mac::MacSource;
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
     checked_shared_zero_2t, checked_vss_own_input, require_source_matches, DistributedRandomness,
@@ -460,6 +461,11 @@ impl ShamirDealer {
         self.share_with_degree(secret, self.t)
     }
 
+    /// `x` and its MAC `α·x`, each on its own fresh degree-`t` polynomial.
+    fn authenticated_pair(&mut self, alpha: Fp, x: Fp) -> (ShareVec, ShareVec) {
+        (self.share(x), self.share(alpha.mul(x)))
+    }
+
     /// [`Self::share`] with a random polynomial of the given degree.
     pub(crate) fn share_with_degree(&mut self, secret: Fp, degree: usize) -> Vec<Share> {
         #[cfg(test)]
@@ -678,32 +684,7 @@ impl ShamirDealer {
     /// `new_mac_session` once per protocol run so two sessions never reuse a key.
     /// `[OPUS-4.8]`
     pub fn new_mac_session(&mut self) -> MacSession<'_> {
-        // Draw the session-global MAC key α from the (CS)PRNG and share it. The
-        // value `alpha` is held only inside the MacSession (no opening accessor);
-        // `[α]` is wrapped in the un-openable MacKey.
-        let alpha = self.rng.next_fp();
-        let alpha_shares = self.share(alpha);
-        let key = crate::authenticated::MacKey::from_shares(alpha_shares, self.t);
-        MacSession {
-            dealer: self,
-            alpha,
-            key,
-            pending: Vec::new(),
-            checks: 0,
-            aborted: false,
-            #[cfg(test)]
-            transcript: Vec::new(),
-            #[cfg(test)]
-            lie: None,
-            #[cfg(test)]
-            fault: None,
-            #[cfg(test)]
-            shared: 0,
-            #[cfg(test)]
-            multiplied: 0,
-            #[cfg(test)]
-            most_pending: 0,
-        }
+        MacSession::begin(self).expect("a dealer's own sharing of the key cannot fail")
     }
 }
 
@@ -739,13 +720,21 @@ pub(crate) enum MacCarry {
 /// caller can reach is the [`crate::authenticated::MacKey`] from [`Self::mac_key`],
 /// which itself exposes no opening path (bead sq-km34.1 acceptance (2)).
 /// `[OPUS-4.8]`
-pub struct MacSession<'a> {
-    /// The borrowed dealer: source of the fresh masking randomness for every
-    /// value and MAC sharing produced in this session.
-    dealer: &'a mut ShamirDealer,
-    /// The session-global MAC key `α` in the clear — PRIVATE. Used only to compute
-    /// `α·x` before sharing; never returned by any public method (acceptance (2)).
-    alpha: Fp,
+///
+/// ## Without a dealer
+///
+/// `S` is where the key, the masks, the input sharings and the re-sharings come from. The
+/// default is the trusted [`ShamirDealer`]. [`crate::coin_toss::CoinTossRandomness`] is the
+/// other one: the parties make all of them together, and nobody ever holds `α`
+/// ([`crate::joint_mac`]). The gates, the check and the opens are the same code for both.
+#[allow(private_bounds)] // Only this crate can supply a source, because the checks rest on it.
+pub struct MacSession<'a, S: MacSource = ShamirDealer> {
+    /// Source of the fresh randomness for every value and MAC sharing of this session.
+    source: &'a mut S,
+    /// What the source knows of the session-global MAC key `α` — PRIVATE. For a dealer it is
+    /// `α`, used only to compute `α·x` before sharing and never returned by any public method
+    /// (acceptance (2)). For joint randomness it is nothing.
+    alpha: S::KnownKey,
     /// The secret-shared, un-openable `[α]` handed to callers via [`Self::mac_key`]
     /// and consumed by the §2.3 add-constant MAC term.
     key: crate::authenticated::MacKey,
@@ -831,11 +820,12 @@ pub(crate) struct CheckTranscript {
     pub(crate) opened: usize,
 }
 
-impl std::fmt::Debug for MacSession<'_> {
+#[allow(private_bounds)]
+impl<S: MacSource + std::fmt::Debug> std::fmt::Debug for MacSession<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the cleartext session MAC key α.
         f.debug_struct("MacSession")
-            .field("dealer", &self.dealer)
+            .field("source", &self.source)
             .field("alpha", &"<secret session MAC key α>")
             .field("key", &self.key)
             .field("pending_operands", &self.pending.len())
@@ -852,14 +842,41 @@ impl std::fmt::Debug for MacSession<'_> {
 // secret-shared `[α]` inside `key` (a `MacKey`) is scrubbed by `MacKey`'s own
 // `Drop`. This is HYGIENE: it runs only at end-of-life, after every `α·x` MAC has
 // already been minted, so it changes no protocol behaviour.
-impl Drop for MacSession<'_> {
+impl<S: MacSource> Drop for MacSession<'_, S> {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.alpha.zeroize();
     }
 }
 
-impl MacSession<'_> {
+#[allow(private_bounds)]
+impl<'a, S: MacSource> MacSession<'a, S> {
+    /// Start a session: the source shares a fresh key.
+    pub(crate) fn begin(source: &'a mut S) -> Result<Self, MpcError> {
+        let (alpha, alpha_shares) = source.share_mac_key()?;
+        let (_, t) = source.party_set();
+        Ok(MacSession {
+            source,
+            alpha,
+            key: crate::authenticated::MacKey::from_shares(alpha_shares, t),
+            pending: Vec::new(),
+            checks: 0,
+            aborted: false,
+            #[cfg(test)]
+            transcript: Vec::new(),
+            #[cfg(test)]
+            lie: None,
+            #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
+            shared: 0,
+            #[cfg(test)]
+            multiplied: 0,
+            #[cfg(test)]
+            most_pending: 0,
+        })
+    }
+
     /// The session's MAC key sharing `[α]` (un-openable). Clones the wrapper, which
     /// carries only the per-party shares of `α` — no cleartext key — so a caller
     /// can use it for the §2.3 add-constant MAC term
@@ -868,44 +885,53 @@ impl MacSession<'_> {
         self.key.clone()
     }
 
-    /// Produce an **authenticated sharing** `[[x]] = ([x], [α·x])` of `x` under
-    /// this session's key (design §2.2). Draws TWO fresh degree-`t` masking
-    /// polynomials (one for `[x]`, one for `[α·x]`) from the session RNG, so any
-    /// `≤ t` parties' views of EITHER sharing are independent of the secret.
-    /// `[OPUS-4.8]`
-    pub fn authenticated_share(&mut self, x: Fp) -> crate::authenticated::AuthenticatedShare {
-        let value = self.dealer.share(x);
-        // The MAC is α·x, shared on a FRESH independent degree-t polynomial.
-        let mac = self.dealer.share(self.alpha.mul(x));
-        #[cfg(test)]
-        let value = self.fault_share(x, value);
-        // value and mac are both n-party canonical sharings (x = 1..=n), so the
-        // point-alignment invariant in `AuthenticatedShare::new` always holds.
-        crate::authenticated::AuthenticatedShare::new(value, mac)
-            .expect("share() emits matched canonical party points for value and MAC")
+    /// Share `values` with MACs. Their owner is party `owner`, or somebody who is not one of
+    /// the parties (`None`). Index `i` of the result is the sharing of `values[i]`.
+    ///
+    /// What makes the sharings consistent, and what a corrupted owner can do, depends on the
+    /// source: a dealer shares on the owner's behalf, and without one the owner shares and the
+    /// parties check ([`crate::joint_mac`]). Neither says anything about the values.
+    ///
+    /// # Errors
+    ///
+    /// An error ends the session.
+    pub fn share_inputs(
+        &mut self,
+        owner: Option<u64>,
+        values: &[Fp],
+    ) -> Result<Vec<crate::authenticated::AuthenticatedShare>, MpcError> {
+        let pairs = self.step(|session| {
+            session
+                .source
+                .share_inputs(&session.alpha, &session.key, owner, values)
+        })?;
+        pairs
+            .into_iter()
+            .map(|(value, mac)| self.admit(value, mac))
+            .collect()
     }
 
-    /// [OPUS-4.8] sq-dwb5 — **batched / vector AUTHENTICATED sharing.** Produce one
-    /// [`crate::authenticated::AuthenticatedShare`] `[[values[i]]] = ([values[i]],
-    /// [α·values[i]])` per element, ALL under THIS session's single MAC key `α`.
-    /// The returned vector is *positionally* row-bound: index `i` is the
-    /// authenticated sharing of `values[i]` (see
-    /// [`crate::batched::BatchedAuthShares`]).
-    ///
-    /// Every element draws TWO fresh independent degree-`t` masking polynomials
-    /// (value + MAC), so any `≤ t` parties' views of the whole batch are jointly
-    /// independent of all the values AND of `α`. Sharing the WHOLE batch under one
-    /// `α` is exactly what makes the later batched MAC-check (sq-km34.4) able to
-    /// authenticate a vector with a single random linear combination — the
-    /// vectorised analogue of the single-scalar MAC. `α` is never reconstructed.
-    pub fn authenticated_share_batch(
+    /// Take a freshly made sharing and its MAC into the session.
+    fn admit(
         &mut self,
-        values: &[Fp],
-    ) -> Vec<crate::authenticated::AuthenticatedShare> {
-        values
-            .iter()
-            .map(|&v| self.authenticated_share(v))
-            .collect()
+        value: ShareVec,
+        mac: ShareVec,
+    ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
+        #[cfg(test)]
+        let value = self.fault_share(value);
+        crate::authenticated::AuthenticatedShare::new(value, mac)
+    }
+
+    /// Run a step in which the parties exchange messages. If it fails, the session is dead.
+    fn step<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, MpcError>,
+    ) -> Result<T, MpcError> {
+        self.refuse_if_aborted()?;
+        self.aborted = true;
+        let out = run(self)?;
+        self.aborted = false;
+        Ok(out)
     }
 
     /// **MAC-carrying secret×secret multiplication** (sq-km34.3, design §2.4 route (a)).
@@ -953,10 +979,9 @@ impl MacSession<'_> {
     ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
         self.refuse_if_aborted()?;
         let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
-        let z = self.dealer.degree_reduce(&z_2t)?;
         // From the INPUT MAC [α·x], never from the just-reduced [z] times [α].
         let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
-        let mac = self.dealer.degree_reduce(&mac_2t)?;
+        let [z, mac] = self.step(|session| session.source.reduce([z_2t, mac_2t]))?;
         self.pending.push(x.clone());
         // A square has one operand; recording it twice would only cost a coefficient.
         if !std::ptr::eq(x, y) {
@@ -971,110 +996,6 @@ impl MacSession<'_> {
         crate::authenticated::AuthenticatedShare::new(z, mac)
     }
 
-    /// [OPUS-4.8] sq-81gd — **test-only `auth_mul` whose VALUE degree-reduce is
-    /// tampered INSIDE the re-sharing step (the genuine Hole-2 deviation), with a
-    /// SOUND-vs-UNSOUND toggle for how the MAC is carried.** This is the harness the
-    /// production tamper helpers cannot express: it lets the regression test inject
-    /// `δ` into the BGW re-sharing of the VALUE product
-    /// ([`ShamirDealer::degree_reduce_tamper_inside_reshare_for_test`], so `[z]` is a
-    /// *perfectly consistent* degree-`t` sharing of `z + λ·δ`, undetectable by RS),
-    /// then compute the output MAC by one of two routes:
-    ///
-    /// - **`MacCarry::SoundIndependentReduce`** — the PRODUCTION route: `[α·z] =
-    ///   reduce([α·x]·[y])`, an INDEPENDENT reduce over the input MAC `[α·x]` that
-    ///   never saw `δ`. The MAC therefore holds the TRUE `α·z`, so `σ = α·z −
-    ///   (z+λδ)·α = −λδ·α ≠ 0` and [`Self::mac_check`] ABORTS.
-    /// - **`MacCarry::UnsoundFromValueTimesAlpha`** — the REJECTED route the design
-    ///   doc warns against: `[α·z] = reduce([z]·[α])` from the JUST-REDUCED (tampered)
-    ///   value times `[α]`. The MAC then tracks the tampered `z + λδ`, so `σ = 0` and
-    ///   [`Self::mac_check`] PASSES — a SILENT WRONG result.
-    ///
-    /// The two routes diverging on the SAME in-reduce tamper is exactly what the
-    /// current harness cannot show (a post-hoc value tamper happens AFTER the unsound
-    /// `[z]·[α]` recompute too, so even the unsound design would catch it). `[OPUS-4.8]`
-    #[cfg(test)]
-    pub(crate) fn auth_mul_with_value_reduce_tamper_for_test(
-        &mut self,
-        x: &crate::authenticated::AuthenticatedShare,
-        y: &crate::authenticated::AuthenticatedShare,
-        reshare_party: usize,
-        delta: Fp,
-        mac_carry: MacCarry,
-    ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
-        // 1. VALUE product reduced with a δ injected INSIDE the re-sharing: [z] is a
-        //    consistent degree-t sharing of (true z) + λ_{reshare_party}·δ.
-        let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
-        let mut secret_shift = Fp::zero();
-        let z = self.dealer.degree_reduce_tamper_inside_reshare_for_test(
-            &z_2t,
-            reshare_party,
-            delta,
-            &mut secret_shift,
-        )?;
-
-        let mac = match mac_carry {
-            // SOUND: independent reduce of [α·x]·[y]; never saw δ → holds true α·z.
-            MacCarry::SoundIndependentReduce => {
-                let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
-                self.dealer.degree_reduce(&mac_2t)?
-            }
-            // UNSOUND: [α·z] = reduce([z]·[α]) — tracks whatever (tampered) z carried.
-            MacCarry::UnsoundFromValueTimesAlpha => {
-                let mac_2t = mul_shares_raw(&z, self.key.alpha_shares())?;
-                self.dealer.degree_reduce(&mac_2t)?
-            }
-        };
-        crate::authenticated::AuthenticatedShare::new(z, mac)
-    }
-
-    /// [SONNET-4.6] **test-only `auth_mul` that injects an in-re-sharing deviation into
-    /// BOTH degree-reduces at once** — the COORDINATED Hole-2 attack the design's
-    /// adversary model allows (up to `t` corrupted parties may deviate in both reduces
-    /// of the same multiplication, choosing the two deviations jointly).
-    ///
-    /// [`Self::auth_mul_with_value_reduce_tamper_for_test`] only deviates in the VALUE
-    /// reduce, so on its own it does not exercise the design's claim that the MAC reduce
-    /// is covered too, nor the joint case. This helper takes an independent `δ` for each
-    /// reduce (either may be zero) and otherwise runs the PRODUCTION sound carry
-    /// (`[α·z] = reduce([α·x]·[y])` over the input MAC).
-    ///
-    /// With net secret shifts `δ_v` (value) and `δ_m` (MAC), the pair the adversary lands
-    /// on is `(z + δ_v, α·z + δ_m)`, so the §2.5 check computes
-    /// `σ = δ_m − α·δ_v`, which is zero only if `δ_m = α·δ_v` — i.e. only by guessing the
-    /// secret `α` (probability `1/p`). `#[cfg(test)]`; NOT on any production path. It does
-    /// not record its operands, so a check after it sees only what a later
-    /// [`Self::auth_mul`] or the caller hands over.
-    #[cfg(test)]
-    pub(crate) fn auth_mul_with_both_reduces_tampered_for_test(
-        &mut self,
-        x: &crate::authenticated::AuthenticatedShare,
-        y: &crate::authenticated::AuthenticatedShare,
-        reshare_party: usize,
-        value_delta: Fp,
-        mac_delta: Fp,
-    ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
-        let mut scratch = Fp::zero();
-        // VALUE: [z] = reduce([x]·[y]) with δ_v injected inside the re-sharing.
-        let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
-        let z = self.dealer.degree_reduce_tamper_inside_reshare_for_test(
-            &z_2t,
-            reshare_party,
-            value_delta,
-            &mut scratch,
-        )?;
-        // MAC: the PRODUCTION independent carry [α·z] = reduce([α·x]·[y]), with δ_m
-        // injected inside ITS re-sharing. Different input shares from the value reduce —
-        // that independence is the property under test.
-        let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
-        let mac = self.dealer.degree_reduce_tamper_inside_reshare_for_test(
-            &mac_2t,
-            reshare_party,
-            mac_delta,
-            &mut scratch,
-        )?;
-        crate::authenticated::AuthenticatedShare::new(z, mac)
-    }
-
     /// sq-ka8m — a degree-`t` AUTHENTICATED sharing of a PUBLIC constant
     /// `c`: value sharing `[c]` (the trivial constant sharing on `x = 1..=n`) paired
     /// with the MAC `[α·c]` (= `c·[α]` via `crate::authenticated::MacKey::scaled_constant_mac`).
@@ -1084,7 +1005,7 @@ impl MacSession<'_> {
     /// (no secret leaks); the constant sharing is degree-`0 ⊆ t`, consistent with the
     /// degree-`t` MAC. `[OPUS-4.8]`
     pub fn auth_const_sharing(&self, c: Fp) -> crate::authenticated::AuthenticatedShare {
-        let value: Vec<Share> = (1..=self.dealer.parties() as u64)
+        let value: Vec<Share> = (1..=self.source.party_set().0 as u64)
             .map(|x| Share { x, y: c })
             .collect();
         let mac = self.key.scaled_constant_mac(c);
@@ -1118,17 +1039,8 @@ impl MacSession<'_> {
         // MAC key and the value, then BGW-reduce back to degree t. No reconstruction
         // of v, no opening of α — and the next batched check covers the reduction.
         let mac_2t = mul_shares_raw(self.key.alpha_shares(), value_shares)?;
-        let mac = self.dealer.degree_reduce(&mac_2t)?;
+        let [mac] = self.step(|session| session.source.reduce([mac_2t]))?;
         crate::authenticated::AuthenticatedShare::new(value_shares.to_vec(), mac)
-    }
-
-    /// [OPUS-4.8] sq-6fv7 — draw a fresh nonzero `F_p` from the session's masking
-    /// RNG (the SAME CSPRNG stream the value/MAC sharings are dealt from). The
-    /// authenticated square protocol ([`crate::auth_disclose`]) uses it for the
-    /// jointly-random `[[a]]` whose `a²` is opened (no party knows `a`). `pub(crate)`
-    /// — an internal protocol accessor, not part of the IT-MAC public API.
-    pub(crate) fn draw_nonzero_fp(&mut self) -> Fp {
-        self.dealer.draw_nonzero_fp()
     }
 
     // [OPUS-4.8] sq-m4zi/sq-e7ma — `dealer_mut()` (sq-6fv7) was removed: the malicious
@@ -1239,64 +1151,55 @@ impl MacSession<'_> {
         Ok(())
     }
 
-    /// An authenticated sharing of a fresh uniform nonzero value, for masking a zero test.
-    pub(crate) fn authenticated_nonzero_mask(
+    /// `count` authenticated sharings of fresh random values that no party knows, for masking
+    /// zero tests and for making random bits.
+    ///
+    /// A dealer never deals zero. Joint randomness is uniform over the whole field, so each
+    /// mask is zero with probability `1/p`, whatever the corrupted parties do
+    /// ([`crate::joint_mac`]).
+    pub(crate) fn authenticated_masks(
         &mut self,
-    ) -> crate::authenticated::AuthenticatedShare {
-        let r = self.dealer.draw_nonzero_fp();
-        self.authenticated_share(r)
+        count: usize,
+    ) -> Result<Vec<crate::authenticated::AuthenticatedShare>, MpcError> {
+        let pairs = self.step(|session| {
+            session
+                .source
+                .share_masks(&session.alpha, &session.key, count)
+        })?;
+        pairs
+            .into_iter()
+            .map(|(value, mac)| self.admit(value, mac))
+            .collect()
     }
 
     /// Permute `rows` by a secret uniform permutation and refresh every sharing in them, the
-    /// MAC sharings included.
+    /// MAC sharings included. All rows have the same length.
     ///
-    /// Each value moves together with its MAC, so a share changed during or after the
-    /// shuffle is caught by the next check that covers the row. **The MACs do not show that
-    /// the output is a permutation of the input**: a shuffler that repeats one row and drops
-    /// another returns rows whose MACs all hold. Here the trusted dealer shuffles, so that
-    /// is part of what the dealer is trusted for; a protocol without the dealer needs a
-    /// verified shuffle.
+    /// A share changed during or after the shuffle is caught by the next check that covers the
+    /// row, because each value has its MAC. Whether the output is a permutation of the input
+    /// is another matter. With a dealer it is the dealer who permutes, and the MACs do not
+    /// show that it did. Without one the shuffle is a sequence of gates, and a check that
+    /// covers the gates covers it ([`crate::joint_mac`]).
     pub(crate) fn shuffle_rows(
         &mut self,
         rows: Vec<Vec<crate::authenticated::AuthenticatedShare>>,
     ) -> Result<Vec<Vec<crate::authenticated::AuthenticatedShare>>, MpcError> {
         self.refuse_if_aborted()?;
-        let n = self.dealer.parties();
-        let column = rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .flat_map(|x| x.value_shares().iter().chain(x.mac_shares()).cloned())
-                    .collect()
-            })
-            .collect();
-        // The shuffle refuses a row whose shares are inconsistent. That is an abort too.
-        self.aborted = true;
-        let (shuffled, _cost) =
-            crate::randomness::checked_oblivious_shuffle(&mut *self.dealer, column)?;
-        self.aborted = false;
-        shuffled
-            .iter()
-            .map(|entry| {
-                entry
-                    .chunks(2 * n)
-                    .map(|pair| {
-                        let (value, mac) = pair.split_at(n);
-                        crate::authenticated::AuthenticatedShare::new(value.to_vec(), mac.to_vec())
-                    })
-                    .collect()
-            })
-            .collect()
+        S::shuffle_rows(self, rows)
     }
 
-    /// **Test-only.** Apply [`Self::fault`] to a freshly dealt value sharing of `x`.
+    /// **Test-only.** Apply [`Self::fault`] to a freshly made value sharing.
     #[cfg(test)]
-    fn fault_share(&mut self, x: Fp, mut value: Vec<Share>) -> Vec<Share> {
+    fn fault_share(&mut self, mut value: Vec<Share>) -> Vec<Share> {
         let index = self.shared;
         self.shared += 1;
         match self.fault {
             Some(Fault::ShiftShare(at, delta)) if at == index => add_constant(&value, delta),
-            Some(Fault::ZeroShare(at)) if at == index => add_constant(&value, x.neg()),
+            Some(Fault::ZeroShare(at)) if at == index => {
+                let x = crate::robust::reconstruct_strict(&value, self.source.party_set().1)
+                    .expect("a fresh sharing is consistent");
+                add_constant(&value, x.neg())
+            }
             Some(Fault::InconsistentShare(at)) if at == index => {
                 value[0].y = value[0].y.add(Fp::one());
                 value
@@ -1346,12 +1249,12 @@ impl MacSession<'_> {
         operands: &[crate::authenticated::AuthenticatedShare],
         values: &[crate::authenticated::AuthenticatedShare],
     ) -> Result<(), MpcError> {
-        let t = self.dealer.threshold();
-        let n = self.dealer.parties();
+        let (n, t) = self.source.party_set();
 
-        // 1. The one-time mask for W.
-        let rho = self.dealer.draw_fp();
-        let auth_rho = self.authenticated_share(rho);
+        // 1. The one-time mask for W. Its MAC has to be fixed before the coin is tossed: an
+        //    error put into it later could be chosen to cancel the errors in the batch.
+        let (rho, rho_mac) = self.source.share_check_mask(&self.alpha, &self.key)?;
+        let auth_rho = self.admit(rho, rho_mac)?;
 
         // 2. The public coin, tossed only now that every share under check is fixed.
         let context = crate::coin::CoinContext {
@@ -1361,7 +1264,7 @@ impl MacSession<'_> {
             batch_len: operands.len() + values.len(),
         };
         self.checks += 1;
-        let chis = crate::coin::toss(context, self.dealer.rng.as_mut())?.coefficients();
+        let chis = self.source.toss_coin(context)?.coefficients();
 
         // 3. W = Σ χ_j·v_j + ρ, and the matching combination of MACs.
         let mut masked = auth_rho.value_shares().to_vec();
@@ -1376,11 +1279,8 @@ impl MacSession<'_> {
         let sigma = sub_shares(&macs, &scale(self.key.alpha_shares(), w))?;
 
         // 5. Open s·σ, never σ itself.
-        let s = self.dealer.draw_nonzero_fp();
-        let s_shares = self.dealer.share(s);
-        let masked_sigma = self
-            .dealer
-            .degree_reduce(&mul_shares_raw(&s_shares, &sigma)?)?;
+        let s_shares = self.source.share_sigma_mask()?;
+        let [masked_sigma] = self.source.reduce([mul_shares_raw(&s_shares, &sigma)?])?;
         let masked_sigma = self.open_strict(OpenSite::MaskedSigma, &masked_sigma)?;
         #[cfg(test)]
         self.transcript.push(CheckTranscript {
@@ -1419,14 +1319,24 @@ impl MacSession<'_> {
         let shares = &lied[..];
         #[cfg(not(test))]
         let _ = site;
-        crate::robust::reconstruct_strict(shares, self.dealer.threshold())
+        crate::robust::reconstruct_strict(shares, self.source.party_set().1)
+    }
+
+    /// The session's source.
+    pub(crate) fn source(&mut self) -> &mut S {
+        self.source
+    }
+
+    /// End the session: a caller found a deviation in a value that was opened.
+    pub(crate) fn abort(&mut self) {
+        self.aborted = true;
     }
 
     /// An aborted session does nothing more.
     fn refuse_if_aborted(&self) -> Result<(), MpcError> {
         if self.aborted {
             return Err(MpcError::Protocol(
-                "this MAC session aborted on an earlier check; start a new session with a \
+                "this MAC session aborted on an earlier step; start a new session with a \
                  fresh key and fresh sharings"
                     .to_string(),
             ));
@@ -1460,6 +1370,161 @@ impl MacSession<'_> {
         self.transcript.last().expect("a batched check has run")
     }
 
+    /// **Test-only.** The raw `[α]` shares, so the independence test (acceptance
+    /// (3)) can exhibit a second key `α'` consistent with any `t` of them. NOT in
+    /// the public API (the production [`crate::authenticated::MacKey`] never
+    /// surfaces its shares for reconstruction).
+    #[cfg(test)]
+    pub(crate) fn alpha_shares_for_test(&self) -> Vec<Share> {
+        self.key.shares_for_test()
+    }
+}
+
+/// What only a session with a trusted dealer offers.
+impl MacSession<'_> {
+    /// Produce an **authenticated sharing** `[[x]] = ([x], [α·x])` of `x` under
+    /// this session's key (design §2.2). Draws TWO fresh degree-`t` masking
+    /// polynomials (one for `[x]`, one for `[α·x]`) from the dealer's RNG, so any
+    /// `≤ t` parties' views of EITHER sharing are independent of the secret.
+    /// `[OPUS-4.8]`
+    ///
+    /// Only a session with a dealer has this method, because only there it cannot fail. See
+    /// [`Self::share_inputs`] for the general one.
+    pub fn authenticated_share(&mut self, x: Fp) -> crate::authenticated::AuthenticatedShare {
+        let (value, mac) = self.source.authenticated_pair(self.alpha, x);
+        // value and mac are both n-party canonical sharings (x = 1..=n), so the
+        // point-alignment invariant in `AuthenticatedShare::new` always holds.
+        self.admit(value, mac)
+            .expect("share() emits matched canonical party points for value and MAC")
+    }
+
+    /// [OPUS-4.8] sq-dwb5 — **batched / vector AUTHENTICATED sharing.** Produce one
+    /// [`crate::authenticated::AuthenticatedShare`] `[[values[i]]] = ([values[i]],
+    /// [α·values[i]])` per element, ALL under THIS session's single MAC key `α`.
+    /// The returned vector is *positionally* row-bound: index `i` is the
+    /// authenticated sharing of `values[i]` (see
+    /// [`crate::batched::BatchedAuthShares`]).
+    ///
+    /// Every element draws TWO fresh independent degree-`t` masking polynomials
+    /// (value + MAC), so any `≤ t` parties' views of the whole batch are jointly
+    /// independent of all the values AND of `α`. Sharing the WHOLE batch under one
+    /// `α` is exactly what makes the later batched MAC-check (sq-km34.4) able to
+    /// authenticate a vector with a single random linear combination — the
+    /// vectorised analogue of the single-scalar MAC. `α` is never reconstructed.
+    pub fn authenticated_share_batch(
+        &mut self,
+        values: &[Fp],
+    ) -> Vec<crate::authenticated::AuthenticatedShare> {
+        values
+            .iter()
+            .map(|&v| self.authenticated_share(v))
+            .collect()
+    }
+
+    /// [OPUS-4.8] sq-81gd — **test-only `auth_mul` whose VALUE degree-reduce is
+    /// tampered INSIDE the re-sharing step (the genuine Hole-2 deviation), with a
+    /// SOUND-vs-UNSOUND toggle for how the MAC is carried.** This is the harness the
+    /// production tamper helpers cannot express: it lets the regression test inject
+    /// `δ` into the BGW re-sharing of the VALUE product
+    /// ([`ShamirDealer::degree_reduce_tamper_inside_reshare_for_test`], so `[z]` is a
+    /// *perfectly consistent* degree-`t` sharing of `z + λ·δ`, undetectable by RS),
+    /// then compute the output MAC by one of two routes:
+    ///
+    /// - **`MacCarry::SoundIndependentReduce`** — the PRODUCTION route: `[α·z] =
+    ///   reduce([α·x]·[y])`, an INDEPENDENT reduce over the input MAC `[α·x]` that
+    ///   never saw `δ`. The MAC therefore holds the TRUE `α·z`, so `σ = α·z −
+    ///   (z+λδ)·α = −λδ·α ≠ 0` and [`Self::mac_check`] ABORTS.
+    /// - **`MacCarry::UnsoundFromValueTimesAlpha`** — the REJECTED route the design
+    ///   doc warns against: `[α·z] = reduce([z]·[α])` from the JUST-REDUCED (tampered)
+    ///   value times `[α]`. The MAC then tracks the tampered `z + λδ`, so `σ = 0` and
+    ///   [`Self::mac_check`] PASSES — a SILENT WRONG result.
+    ///
+    /// The two routes diverging on the SAME in-reduce tamper is exactly what the
+    /// current harness cannot show (a post-hoc value tamper happens AFTER the unsound
+    /// `[z]·[α]` recompute too, so even the unsound design would catch it). `[OPUS-4.8]`
+    #[cfg(test)]
+    pub(crate) fn auth_mul_with_value_reduce_tamper_for_test(
+        &mut self,
+        x: &crate::authenticated::AuthenticatedShare,
+        y: &crate::authenticated::AuthenticatedShare,
+        reshare_party: usize,
+        delta: Fp,
+        mac_carry: MacCarry,
+    ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
+        // 1. VALUE product reduced with a δ injected INSIDE the re-sharing: [z] is a
+        //    consistent degree-t sharing of (true z) + λ_{reshare_party}·δ.
+        let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
+        let mut secret_shift = Fp::zero();
+        let z = self.source.degree_reduce_tamper_inside_reshare_for_test(
+            &z_2t,
+            reshare_party,
+            delta,
+            &mut secret_shift,
+        )?;
+
+        let mac = match mac_carry {
+            // SOUND: independent reduce of [α·x]·[y]; never saw δ → holds true α·z.
+            MacCarry::SoundIndependentReduce => {
+                let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
+                self.source.degree_reduce(&mac_2t)?
+            }
+            // UNSOUND: [α·z] = reduce([z]·[α]) — tracks whatever (tampered) z carried.
+            MacCarry::UnsoundFromValueTimesAlpha => {
+                let mac_2t = mul_shares_raw(&z, self.key.alpha_shares())?;
+                self.source.degree_reduce(&mac_2t)?
+            }
+        };
+        crate::authenticated::AuthenticatedShare::new(z, mac)
+    }
+
+    /// [SONNET-4.6] **test-only `auth_mul` that injects an in-re-sharing deviation into
+    /// BOTH degree-reduces at once** — the COORDINATED Hole-2 attack the design's
+    /// adversary model allows (up to `t` corrupted parties may deviate in both reduces
+    /// of the same multiplication, choosing the two deviations jointly).
+    ///
+    /// [`Self::auth_mul_with_value_reduce_tamper_for_test`] only deviates in the VALUE
+    /// reduce, so on its own it does not exercise the design's claim that the MAC reduce
+    /// is covered too, nor the joint case. This helper takes an independent `δ` for each
+    /// reduce (either may be zero) and otherwise runs the PRODUCTION sound carry
+    /// (`[α·z] = reduce([α·x]·[y])` over the input MAC).
+    ///
+    /// With net secret shifts `δ_v` (value) and `δ_m` (MAC), the pair the adversary lands
+    /// on is `(z + δ_v, α·z + δ_m)`, so the §2.5 check computes
+    /// `σ = δ_m − α·δ_v`, which is zero only if `δ_m = α·δ_v` — i.e. only by guessing the
+    /// secret `α` (probability `1/p`). `#[cfg(test)]`; NOT on any production path. It does
+    /// not record its operands, so a check after it sees only what a later
+    /// [`Self::auth_mul`] or the caller hands over.
+    #[cfg(test)]
+    pub(crate) fn auth_mul_with_both_reduces_tampered_for_test(
+        &mut self,
+        x: &crate::authenticated::AuthenticatedShare,
+        y: &crate::authenticated::AuthenticatedShare,
+        reshare_party: usize,
+        value_delta: Fp,
+        mac_delta: Fp,
+    ) -> Result<crate::authenticated::AuthenticatedShare, MpcError> {
+        let mut scratch = Fp::zero();
+        // VALUE: [z] = reduce([x]·[y]) with δ_v injected inside the re-sharing.
+        let z_2t = mul_shares_raw(x.value_shares(), y.value_shares())?;
+        let z = self.source.degree_reduce_tamper_inside_reshare_for_test(
+            &z_2t,
+            reshare_party,
+            value_delta,
+            &mut scratch,
+        )?;
+        // MAC: the PRODUCTION independent carry [α·z] = reduce([α·x]·[y]), with δ_m
+        // injected inside ITS re-sharing. Different input shares from the value reduce —
+        // that independence is the property under test.
+        let mac_2t = mul_shares_raw(x.mac_shares(), y.value_shares())?;
+        let mac = self.source.degree_reduce_tamper_inside_reshare_for_test(
+            &mac_2t,
+            reshare_party,
+            mac_delta,
+            &mut scratch,
+        )?;
+        crate::authenticated::AuthenticatedShare::new(z, mac)
+    }
+
     /// **Test-only.** The cleartext session MAC key `α`, so tests can verify the
     /// MAC relation `reconstruct([α·x]) == α·x`. NOT part of the public API — the
     /// `cfg` gate guarantees production code physically cannot read `α` (acceptance
@@ -1468,14 +1533,111 @@ impl MacSession<'_> {
     pub(crate) fn alpha_for_test(&self) -> Fp {
         self.alpha
     }
+}
 
-    /// **Test-only.** The raw `[α]` shares, so the independence test (acceptance
-    /// (3)) can exhibit a second key `α'` consistent with any `t` of them. NOT in
-    /// the public API (the production [`crate::authenticated::MacKey`] never
-    /// surfaces its shares for reconstruction).
-    #[cfg(test)]
-    pub(crate) fn alpha_shares_for_test(&self) -> Vec<Share> {
-        self.key.shares_for_test()
+/// The trusted dealer as a source: it draws everything itself, knows `α`, and shares on behalf
+/// of every owner.
+impl MacSource for ShamirDealer {
+    type KnownKey = Fp;
+    const OWNERS_ARE_TRUSTED: bool = true;
+
+    fn party_set(&self) -> (usize, usize) {
+        (self.n, self.t)
+    }
+
+    fn share_mac_key(&mut self) -> Result<(Fp, ShareVec), MpcError> {
+        let alpha = self.rng.next_fp();
+        Ok((alpha, self.share(alpha)))
+    }
+
+    fn share_inputs(
+        &mut self,
+        alpha: &Fp,
+        _key: &crate::authenticated::MacKey,
+        _owner: Option<u64>,
+        values: &[Fp],
+    ) -> Result<Vec<(ShareVec, ShareVec)>, MpcError> {
+        Ok(values
+            .iter()
+            .map(|&x| self.authenticated_pair(*alpha, x))
+            .collect())
+    }
+
+    fn share_masks(
+        &mut self,
+        alpha: &Fp,
+        _key: &crate::authenticated::MacKey,
+        count: usize,
+    ) -> Result<Vec<(ShareVec, ShareVec)>, MpcError> {
+        Ok((0..count)
+            .map(|_| {
+                let r = self.draw_nonzero_fp();
+                self.authenticated_pair(*alpha, r)
+            })
+            .collect())
+    }
+
+    fn share_check_mask(
+        &mut self,
+        alpha: &Fp,
+        _key: &crate::authenticated::MacKey,
+    ) -> Result<(ShareVec, ShareVec), MpcError> {
+        let rho = self.draw_fp();
+        Ok(self.authenticated_pair(*alpha, rho))
+    }
+
+    fn share_sigma_mask(&mut self) -> Result<ShareVec, MpcError> {
+        let s = self.draw_nonzero_fp();
+        Ok(self.share(s))
+    }
+
+    fn reduce<const K: usize>(
+        &mut self,
+        products: [ShareVec; K],
+    ) -> Result<[ShareVec; K], MpcError> {
+        let mut reduced = products;
+        for product in &mut reduced {
+            *product = self.degree_reduce(product)?;
+        }
+        Ok(reduced)
+    }
+
+    fn toss_coin(
+        &mut self,
+        context: crate::coin::CoinContext,
+    ) -> Result<crate::coin::Challenge, MpcError> {
+        crate::coin::toss(context, self.rng.as_mut())
+    }
+
+    fn shuffle_rows(
+        session: &mut MacSession<'_, Self>,
+        rows: Vec<Vec<crate::authenticated::AuthenticatedShare>>,
+    ) -> Result<Vec<Vec<crate::authenticated::AuthenticatedShare>>, MpcError> {
+        let n = session.source.parties();
+        let column = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .flat_map(|x| x.value_shares().iter().chain(x.mac_shares()).cloned())
+                    .collect()
+            })
+            .collect();
+        // The shuffle refuses a row whose shares are inconsistent. That is an abort too.
+        let (shuffled, _cost) = session.step(|session| {
+            crate::randomness::checked_oblivious_shuffle(&mut *session.source, column)
+        })?;
+        shuffled
+            .iter()
+            .map(|entry| {
+                entry
+                    .chunks(2 * n)
+                    .map(|pair| {
+                        let (value, mac) = pair.split_at(n);
+                        crate::authenticated::AuthenticatedShare::new(value.to_vec(), mac.to_vec())
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -3220,8 +3382,7 @@ mod tests {
                 let auth_l = session.authenticated_share(Fp::new(l));
                 let auth_r = session.authenticated_share(Fp::new(r));
                 let diff = crate::authenticated::auth_sub(&auth_l, &auth_r).unwrap();
-                let mask_value = session.draw_nonzero_fp();
-                let auth_mask = session.authenticated_share(mask_value);
+                let auth_mask = session.authenticated_masks(1).unwrap().remove(0);
                 products.push(session.auth_mul(&diff, &auth_mask).unwrap());
                 expected_match.push(l == r);
             }
