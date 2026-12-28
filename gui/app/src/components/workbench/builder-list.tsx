@@ -13,7 +13,7 @@ import {
   termCaption,
   type Selection,
 } from "@/components/workbench/builder-canvas";
-import { classesOf, groupLabel, REQUIRED, type BuilderModel } from "@/lib/builder-model";
+import { detailText, groupLabel, nodeDetails, REQUIRED, type BuilderModel } from "@/lib/builder-model";
 import { cn } from "@/lib/utils";
 
 export function BuilderList({
@@ -68,12 +68,9 @@ export function BuilderList({
       <section aria-label="Nodes">
         <h3 className="px-2 pb-1 text-[11px] text-muted-foreground">Nodes</h3>
         <ul>
-          {model.nodes.map((n) => {
-            const classes = classesOf(model, n.id).map(caption).join(", ");
-            const filters = model.filters.filter((f) => n.term.kind === "variable" && f.variable === n.term.name).length;
-            const detail = [classes, filters > 0 ? `${filters} ${filters === 1 ? "filter" : "filters"}` : ""];
-            return row("node", n.id, termCaption(n.term, caption), detail.filter(Boolean).join(" · "));
-          })}
+          {model.nodes.map((n) =>
+            row("node", n.id, termCaption(n.term, caption), nodeDetails(model, n, caption).map(detailText).join(" · ")),
+          )}
         </ul>
       </section>
       <section aria-label="Links">

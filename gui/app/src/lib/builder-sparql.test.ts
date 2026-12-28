@@ -171,6 +171,8 @@ test("whatever cannot be written is left out and named, once", () => {
   const half = addGroup(model, "union");
   const filled = addClass(half.model, person, `${EX}A`, half.id);
   assert.deepEqual(messages(filled), ["Either/or 1 is not used: every branch needs at least one statement."]);
+  // What drops out with it is marked too.
+  assert.deepEqual(generateQuery(filled).omitted[0].items, [half.model.groups[0].id, filled.statements.at(-1)!.id]);
 
   assert.deepEqual(messages(setOptions(model, { columns: [] })), ["No column is chosen, so every variable is shown."]);
   assert.deepEqual(messages({ ...model, limit: -1 }), ["The limit is not used: it is not a whole number."]);

@@ -5,14 +5,13 @@
 
 import * as React from "react";
 import { Check } from "lucide-react";
-import type { SparqlBinding } from "@sparq/client";
+import type { PrefixBinding, SparqlBinding } from "@sparq/client";
 
 import { cn } from "@/lib/utils";
-import { expandPrefixedName } from "@/lib/browse-query";
 import type { BuilderModel, FilterValue, LiteralValue } from "@/lib/builder-model";
 import { groupChoices } from "@/lib/builder-model";
-import type { Suggestion } from "@/lib/builder-schema";
-import { isQueryIri, XSD } from "@/lib/builder-sparql";
+import { pickerEntries, type Suggestion } from "@/lib/builder-schema";
+import { iriFromText, isQueryIri, XSD } from "@/lib/builder-sparql";
 import { captionIris, type Scope } from "@/lib/explore-query";
 import { useStoreTask, type StoreReader, type TaskState } from "@/lib/store-reader";
 
@@ -102,23 +101,21 @@ export function CheckedField({
   );
 }
 
-/** Typed or pasted text as an IRI: `<…>` and well-known prefixed names are accepted. */
-export function iriFromText(text: string): string {
-  const trimmed = text.trim().replace(/^<(.*)>$/, "$1");
-  return expandPrefixedName(trimmed) ?? trimmed;
-}
+/** The prefixes the query declares, by which every IRI field reads what is typed. */
+export const QueryPrefixes = React.createContext<readonly PrefixBinding[]>([]);
 
 /** An IRI field. An unfinished IRI is committed as it is: the query reports it as left out. */
 export function IriField({
   commit,
   ...props
 }: Omit<React.ComponentProps<typeof CheckedField>, "commit"> & { commit: (iri: string) => void }) {
+  const prefixes = React.useContext(QueryPrefixes);
   return (
     <CheckedField
       placeholder="https://… or ex:name"
       {...props}
       commit={(text) => {
-        const iri = iriFromText(text);
+        const iri = iriFromText(text, prefixes);
         commit(iri);
         return { value: iri };
       }}
@@ -301,15 +298,8 @@ export function IriPicker({
 } & Pick<React.ComponentProps<"div">, "className">) {
   const [filter, setFilter] = React.useState("");
   const caption = React.useMemo(() => captionIris(suggestions.map((s) => s.iri)), [suggestions]);
-  const wanted = filter.trim().toLowerCase();
-  const shown =
-    wanted === ""
-      ? suggestions
-      : suggestions.filter((s) =>
-          [caption(s.iri), s.iri, s.shape ?? ""].some((text) => text.toLowerCase().includes(wanted)),
-        );
-  const typed = iriFromText(filter);
-  const other = isQueryIri(typed) && !suggestions.some((s) => s.iri === typed) ? typed : null;
+  const prefixes = React.useContext(QueryPrefixes);
+  const entries = pickerEntries(suggestions, filter, prefixes, caption);
   const pick = (iri: string) => {
     setFilter("");
     onPick(iri);
@@ -327,8 +317,7 @@ export function IriPicker({
         onKeyDown={(e) => {
           if (e.key !== "Enter") return;
           e.preventDefault();
-          const first = shown.at(0)?.iri ?? other;
-          if (wanted !== "" && first !== null) pick(first);
+          if (filter.trim() !== "" && entries.length > 0) pick(entries[0].iri);
         }}
       />
       <p className="px-0.5 pt-0.5 text-[10px] text-muted-foreground" data-picker-context>
@@ -340,48 +329,50 @@ export function IriPicker({
         </p>
       )}
       <ul className={cn("max-h-40 overflow-y-auto", state.pending && "opacity-50")} aria-busy={state.pending}>
-        {shown.map((s) => (
-          <li key={s.iri}>
-            <button
-              type="button"
-              className="flex w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring"
-              aria-pressed={chosen === undefined ? undefined : chosen === s.iri}
-              title={s.iri}
-              onClick={() => pick(s.iri)}
-              data-pick={s.iri}
-            >
-              {chosen === s.iri ? <Check className="size-3 shrink-0 text-primary" aria-hidden /> : null}
-              <span className="min-w-0 truncate">{caption(s.iri)}</span>
-              {s.shape === undefined ? null : (
-                <span className="shrink-0 truncate rounded bg-primary/10 px-1 text-[10px] text-primary" title="Declared by a SHACL shape">
-                  shape{s.shape === "" ? "" : `: ${s.shape}`}
+        {entries.map(({ iri, suggestion: s }) => (
+          <li key={iri}>
+            {s === null ? (
+              <button
+                type="button"
+                className="w-full truncate rounded px-1.5 py-0.5 text-left text-xs hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring"
+                onClick={() => pick(iri)}
+                data-pick-other
+              >
+                Use &lt;{iri}&gt;
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="flex w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring"
+                aria-pressed={chosen === undefined ? undefined : chosen === s.iri}
+                title={s.iri}
+                onClick={() => pick(s.iri)}
+                data-pick={s.iri}
+              >
+                {chosen === s.iri ? <Check className="size-3 shrink-0 text-primary" aria-hidden /> : null}
+                <span className="min-w-0 truncate">{caption(s.iri)}</span>
+                {s.shape === undefined ? null : (
+                  <span className="shrink-0 truncate rounded bg-primary/10 px-1 text-[10px] text-primary" title="Declared by a SHACL shape">
+                    shape{s.shape === "" ? "" : `: ${s.shape}`}
+                  </span>
+                )}
+                <span className="ml-auto shrink-0 pl-1 tabular-nums text-muted-foreground" data-pick-count>
+                  {s.count === null ? "?" : s.count.toLocaleString()}
                 </span>
-              )}
-              <span className="ml-auto shrink-0 pl-1 tabular-nums text-muted-foreground" data-pick-count>
-                {s.count === null ? "?" : s.count.toLocaleString()}
-              </span>
-            </button>
+              </button>
+            )}
           </li>
         ))}
-        {other === null ? null : (
-          <li>
-            <button
-              type="button"
-              className="w-full truncate rounded px-1.5 py-0.5 text-left text-xs hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-ring"
-              onClick={() => pick(other)}
-              data-pick-other
-            >
-              Use &lt;{other}&gt;
-            </button>
-          </li>
-        )}
       </ul>
-      {shown.length === 0 && other === null && !state.pending && state.error === null ? (
+      {entries.length === 0 && !state.pending && state.error === null ? (
         <p className="px-1.5 text-xs text-muted-foreground">{suggestions.length === 0 ? "None in the store" : "No match"}</p>
       ) : null}
       {note === undefined ? null : <p className="px-1.5 text-[10px] text-muted-foreground">{note}</p>}
       {truncated ? (
-        <p className="px-1.5 text-[10px] text-muted-foreground">Only the {suggestions.length.toLocaleString()} most frequent are listed.</p>
+        <p className="px-1.5 text-[10px] text-muted-foreground">
+          {/* Without a count: declared by a shape, and not among the most frequent. */}
+          Only the {suggestions.filter((s) => s.count !== null).length.toLocaleString()} most frequent are listed.
+        </p>
       ) : null}
     </div>
   );

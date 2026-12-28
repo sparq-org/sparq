@@ -218,6 +218,30 @@ export function groupLabel(model: BuilderModel, id: string): string {
   return groupChoices(model).find((g) => g.id === id)?.label ?? "Required";
 }
 
+/** What a node is besides its name: its classes and how many filters it has. */
+export interface NodeDetail {
+  text: string;
+  /** The part of the query it belongs to, when that is not the required one. */
+  part?: string;
+}
+
+/** The required classes together, then each class of another part, then the filters. */
+export function nodeDetails(model: BuilderModel, node: BuilderNode, caption: (iri: string) => string): NodeDetail[] {
+  const classes = model.statements.flatMap((s) => (s.kind === "class" && s.node === node.id ? [s] : []));
+  const required = classes.filter((s) => s.group === REQUIRED).map((s) => caption(s.iri));
+  const { term } = node;
+  const filters = term.kind === "variable" ? model.filters.filter((f) => f.variable === term.name).length : 0;
+  return [
+    ...(required.length > 0 ? [{ text: required.join(", ") }] : []),
+    ...classes
+      .filter((s) => s.group !== REQUIRED)
+      .map((s) => ({ text: caption(s.iri), part: groupLabel(model, s.group) })),
+    ...(filters > 0 ? [{ text: `${filters} ${filters === 1 ? "filter" : "filters"}` }] : []),
+  ];
+}
+
+export const detailText = ({ text, part }: NodeDetail) => (part === undefined ? text : `${text} (${part})`);
+
 export function isSummary(model: BuilderModel): boolean {
   return model.groupBy.length > 0 || model.aggregates.length > 0;
 }

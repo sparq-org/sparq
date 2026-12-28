@@ -105,8 +105,8 @@ export interface WorkspaceContextValue {
    */
   setEditorQuery: (query: string) => Promise<void>;
   /**
-   * (#2700) Persist the query builder's draft (undefined clears it) in the workspace `id`. A no-op
-   * when that workspace is no longer the active one, so a late save cannot reach another.
+   * (#2700) Persist the query builder's draft (undefined clears it) in the workspace `id`, also
+   * when another one has become active since the draft was edited.
    */
   setBuilderDraft: (id: string, draft: string | undefined) => Promise<void>;
   /**
@@ -421,9 +421,21 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const setBuilderDraft = React.useCallback(
     async (id: string, draft: string | undefined): Promise<void> => {
+      const withDraft = (base: Workspace): Workspace => ({ ...base, builderDraft: draft, updatedAt: Date.now() });
+      if (workspaceRef.current?.id !== id) {
+        try {
+          const left = await storeRef.current?.load(id);
+          // Null: deleted meanwhile, and a late draft must not bring it back.
+          if (!left) return;
+          // Opened again while it loaded: the branch below knows its newest state.
+          if (workspaceRef.current?.id !== id) return await saverRef.current?.save(withDraft(left));
+        } catch {
+          return; // best-effort, like every save of a workspace that is not open
+        }
+      }
       const base = workspaceRef.current;
-      if (!base || base.id !== id || base.builderDraft === draft) return;
-      const next: Workspace = { ...base, builderDraft: draft, updatedAt: Date.now() };
+      if (!base || base.builderDraft === draft) return;
+      const next = withDraft(base);
       applyWorkspace(next);
       await persist(next);
     },

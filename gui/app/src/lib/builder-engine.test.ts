@@ -230,7 +230,7 @@ test("the query says what the canvas says, except for what is reported as left o
     const { text, omitted } = generateQuery(model);
     const read = parseQuery(text);
     assert.ok(read.ok);
-    const skipped = new Set(omitted.flatMap((o) => o.item ?? []));
+    const skipped = new Set(omitted.flatMap((o) => o.items ?? []));
     assert.deepEqual(meaning(read.model), meaning(model, skipped), `seed ${seed}\n${text}`);
     compared += read.model.statements.length;
     whole += model.statements.length > 1 && skipped.size === 0 ? 1 : 0;

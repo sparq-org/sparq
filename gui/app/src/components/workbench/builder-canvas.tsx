@@ -10,10 +10,13 @@ import { abbreviateIri } from "@/lib/iri-label";
 import { captionIris } from "@/lib/explore-query";
 import {
   classesOf,
+  detailText,
   groupLabel,
+  nodeDetails,
   REQUIRED,
   type BuilderModel,
   type BuilderNode,
+  type NodeDetail,
   type NodeTerm,
   type Statement,
 } from "@/lib/builder-model";
@@ -52,6 +55,19 @@ const shorten = (text: string, max: number) => {
   const chars = [...text];
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
 };
+
+/**
+ * What fits under a node's name: one line, or two when a class is in an optional or either/or
+ * part, so that it does not look required.
+ */
+function detailLines(details: readonly NodeDetail[]): string[] {
+  const line = ({ text, part }: NodeDetail) => detailText({ text: shorten(text, part ? 24 - part.length : 26), part });
+  if (details.some((d) => d.part !== undefined)) {
+    return details.length <= 2 ? details.map(line) : [line(details[0]), `and ${details.length - 1} more`];
+  }
+  const [kind, filters] = details;
+  return [filters ? `${shorten(kind.text, 16)} · ${filters.text}` : line(kind)];
+}
 
 const center = (p: Point): Point => ({ x: p.x + W / 2, y: p.y + H / 2 });
 
@@ -295,14 +311,11 @@ export function BuilderCanvas({
         {model.nodes.map((node) => {
           const { x, y } = placeOf(node);
           const selected = isSelected("node", node.id);
-          const classes = classesOf(model, node.id).map(caption);
-          const filters =
-            node.term.kind === "variable"
-              ? model.filters.filter((f) => node.term.kind === "variable" && f.variable === node.term.name).length
-              : 0;
-          const kind =
-            node.term.kind === "literal" ? "value" : classes.length > 0 ? classes.join(", ") : node.term.kind === "iri" ? "resource" : "any class";
-          const detail = filters > 0 ? `${shorten(kind, 16)} · ${filters} ${filters === 1 ? "filter" : "filters"}` : shorten(kind, 26);
+          const details = nodeDetails(model, node, caption);
+          if (classesOf(model, node.id).length === 0) {
+            details.unshift({ text: { literal: "value", iri: "resource", variable: "any class" }[node.term.kind] });
+          }
+          const lines = detailLines(details);
           const title = termCaption(node.term, caption);
           return (
             <g key={node.id} transform={`translate(${x} ${y})`}>
@@ -310,7 +323,7 @@ export function BuilderCanvas({
                 role="button"
                 tabIndex={0}
                 aria-pressed={selected}
-                aria-label={`${title}, ${detail}${unused.has(node.id) ? ", not in the query" : ""}`}
+                aria-label={`${[title, ...details.map(detailText)].join(", ")}${unused.has(node.id) ? ", not in the query" : ""}`}
                 className="group cursor-grab touch-none outline-none"
                 onPointerDown={(e) => {
                   if (e.button !== 0) return;
@@ -337,12 +350,14 @@ export function BuilderCanvas({
                     selected ? "stroke-primary" : "stroke-muted-foreground/60",
                   )}
                 />
-                <text x={W / 2} y={22} textAnchor="middle" className="fill-foreground font-mono text-xs font-medium">
+                <text x={W / 2} y={lines.length === 1 ? 22 : 18} textAnchor="middle" className="fill-foreground font-mono text-xs font-medium">
                   {shorten(title, 20)}
                 </text>
-                <text x={W / 2} y={38} textAnchor="middle" className="fill-muted-foreground text-[10px]">
-                  {detail}
-                </text>
+                {lines.map((line, i) => (
+                  <text key={i} x={W / 2} y={(lines.length === 1 ? 38 : 31) + i * 12} textAnchor="middle" className="fill-muted-foreground text-[10px]">
+                    {line}
+                  </text>
+                ))}
               </g>
               {node.term.kind === "literal" ? null : (
                 // Pointer only: the form's "Add a link" is the way to do this without one.

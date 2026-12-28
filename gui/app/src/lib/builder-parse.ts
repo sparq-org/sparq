@@ -41,6 +41,9 @@ class Refusal extends Error {}
  * again at every key press.
  */
 const MAX_TOKENS = 1000;
+/** Checked before any token is read: matching a string of millions of characters overflows the stack. */
+const MAX_LENGTH = 100_000;
+const TOO_LONG = "The query is too long to show on the canvas.";
 
 // ── Tokens ──────────────────────────────────────────────────────────────────────────────────
 
@@ -62,6 +65,7 @@ function unescapeString(body: string, line: number): string {
 }
 
 function tokenize(text: string): { tokens: Token[]; comments: boolean } {
+  if (text.length > MAX_LENGTH) throw new Refusal(TOO_LONG);
   const tokens: Token[] = [];
   let comments = false;
   let line = 1;
@@ -82,7 +86,7 @@ function tokenize(text: string): { tokens: Token[]; comments: boolean } {
   // Where the run of name characters around `i` ends. Kept, so that a long run is read once.
   let runEnd = 0;
   while (i < text.length) {
-    if (tokens.length > MAX_TOKENS) throw new Refusal("The query is too long to show on the canvas.");
+    if (tokens.length > MAX_TOKENS) throw new Refusal(TOO_LONG);
     const start = i;
     const at = { line };
     const space = match(/[ \t\r\n]+/y);
@@ -206,6 +210,7 @@ class Parser {
     }
     this.model.prefixes = [...this.prefixes].map(([prefix, iri]) => ({ prefix, iri }));
     const form = this.next();
+    if (isWord(form, "BASE")) throw this.refuse(form);
     if (!isWord(form, "SELECT")) throw this.refuse(form, "Only SELECT queries can be shown on the canvas.");
     const selected = this.selectClause();
     this.word("WHERE");
@@ -379,10 +384,7 @@ class Parser {
     const subject = this.nodeTerm();
     if (subject.kind === "literal") throw this.refuse(first);
     const from = this.nodeFor(subject);
-    do {
-      // `;` may be repeated, and may end the list.
-      while (this.punctuation(";")) continue;
-      if (isPunctuation(this.peek(), ".") || isPunctuation(this.peek(), "}")) break;
+    for (;;) {
       const predicate = this.predicate();
       do {
         const object = this.nodeTerm();
@@ -394,7 +396,11 @@ class Parser {
           : { id, kind: "link", from, to, predicate, group };
         this.model = { ...this.model, statements: [...this.model.statements, statement] };
       } while (this.punctuation(","));
-    } while (isPunctuation(this.peek(), ";"));
+      if (!isPunctuation(this.peek(), ";")) break;
+      // `;` may be repeated, and may end the list.
+      while (this.punctuation(";")) continue;
+      if (isPunctuation(this.peek(), ".") || isPunctuation(this.peek(), "}")) break;
+    }
     if (!this.punctuation(".") && !isPunctuation(this.peek(), "}") && !this.startsPart(this.peek())) {
       throw this.refuse(this.peek());
     }

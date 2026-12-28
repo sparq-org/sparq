@@ -1,10 +1,10 @@
 // (#2700) What the query builder's pickers offer: classes, predicates and value types that
 // really occur where a node stands, with counts, and what SHACL shapes in the store declare.
 
-import type { SparqlBinding } from "@sparq/client";
+import type { PrefixBinding, SparqlBinding } from "@sparq/client";
 
 import { classesOf, nodeById, type BuilderModel } from "./builder-model.js";
-import { isQueryIri, literalProblem, shortIri, termLabel, XSD } from "./builder-sparql.js";
+import { iriFromText, isQueryIri, literalProblem, shortIri, termLabel, XSD } from "./builder-sparql.js";
 import {
   constantToken,
   countOf,
@@ -237,4 +237,27 @@ export function mergeSuggestions(
     merged.push({ iri, count: observed.truncated ? null : 0, shape });
   }
   return merged;
+}
+
+/**
+ * What a picker lists for the typed text, in order: Enter takes the first. A name typed in full
+ * comes first, also when it is not in the store (then `suggestion` is null); a bare `ex:` does not
+ * name anything yet.
+ */
+export function pickerEntries(
+  suggestions: readonly Suggestion[],
+  text: string,
+  prefixes: readonly PrefixBinding[],
+  caption: (iri: string) => string,
+): { iri: string; suggestion: Suggestion | null }[] {
+  const entry = (suggestion: Suggestion) => ({ iri: suggestion.iri, suggestion });
+  const wanted = text.trim().toLowerCase();
+  if (wanted === "") return suggestions.map(entry);
+  const typed = iriFromText(text, prefixes);
+  const matches = suggestions
+    .filter((s) => s.iri !== typed && [caption(s.iri), s.iri, s.shape ?? ""].some((t) => t.toLowerCase().includes(wanted)))
+    .map(entry);
+  if (!isQueryIri(typed)) return matches;
+  const exact = { iri: typed, suggestion: suggestions.find((s) => s.iri === typed) ?? null };
+  return wanted.endsWith(":") ? [...matches, exact] : [exact, ...matches];
 }

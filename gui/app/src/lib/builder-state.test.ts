@@ -20,8 +20,8 @@ import {
   type BuilderModel,
 } from "./builder-model.js";
 import { parseQuery } from "./builder-parse.js";
-import { generateQuery } from "./builder-sparql.js";
-import { mergeSuggestions } from "./builder-schema.js";
+import { generateQuery, iriFromText } from "./builder-sparql.js";
+import { mergeSuggestions, pickerEntries } from "./builder-schema.js";
 import { initialState, reduceBuilder, type BuilderAction, type BuilderState } from "./builder-state.js";
 
 const EX = "http://example.org/";
@@ -73,7 +73,10 @@ test("a query the canvas cannot hold is refused with the reason, never shown in 
     ["SELECT ?s ?x { ?s ?p ?o }", /\?x/],
     ["SELECT ?s ?s { ?s ?p ?o }", /\?s/],
     ["SELECT * { ?s foo:bar ?o }", /“foo:” is not declared/],
-    ["BASE <http://e/> SELECT * { ?s <a> ?o }", /Only SELECT/],
+    ["BASE <http://e/> SELECT * { ?s <a> ?o }", /“BASE” on line 1/],
+    ["PREFIX ex: <http://e/>\nBASE <http://e/> SELECT * { ?s <a> ?o }", /“BASE” on line 2/],
+    ["SELECT * { ?s a <http://e/C> . ?s }", /“}” on line 1/],
+    ["SELECT * { ?s ?p ?o . ?s ; . }", /“;” on line 1/],
     ["SELECT * { ?s <a> ?o }", /not a full IRI/],
     ["SELECT * FROM <http://e/g> { ?s ?p ?o }", /“FROM”/],
     ["SELECT * { GRAPH ?g { ?s ?p ?o } }", /named graph/],
@@ -95,6 +98,15 @@ test("text of any length is answered quickly", () => {
     const read = parseQuery(text);
     assert.match(read.ok ? "" : read.reason, /too long/);
     assert.ok(performance.now() - start < 2000);
+  }
+});
+
+test("one enormous value does not break the builder, and the text is kept", () => {
+  for (const value of ["a".repeat(20_000_000), "\\u0041".repeat(2_000_000)]) {
+    const text = `INSERT DATA { <http://e/a> <http://e/b> "${value}" }`;
+    const state = reduceBuilder(initialState(), { type: "text", text });
+    assert.match(state.unshown ?? "", /too long/);
+    assert.ok(state.text === text);
   }
 });
 
@@ -247,4 +259,22 @@ test("mergeSuggestions: shape entries join the observed ones, unseen ones come l
   ]);
   // In a list that was cut, an entry that is not there may still occur.
   assert.equal(mergeSuggestions({ ...observed, truncated: true }, shapes)[2].count, null);
+});
+
+test("a typed name is read with the query's prefixes first, and Enter takes it when it is complete", () => {
+  const own = [{ prefix: "ex", iri: "http://corp.test/" }, { prefix: "", iri: "http://none.test/" }];
+  assert.equal(iriFromText("ex:a", own), "http://corp.test/a");
+  assert.equal(iriFromText(":a", own), "http://none.test/a");
+  assert.equal(iriFromText("ex:a", []), `${EX}a`);
+  assert.equal(iriFromText(" <ex:a> ", own), "ex:a");
+  assert.equal(iriFromText("http://e/a", [{ prefix: "http", iri: "http://x/" }]), "http://e/a");
+
+  const store = [`${EX}nameOf`, `${EX}name`].map((iri, i) => ({ iri, count: 2 - i }));
+  const order = (text: string) => pickerEntries(store, text, [], (iri) => iri.slice(EX.length)).map((e) => e.iri.slice(EX.length));
+  assert.deepEqual(order(""), ["nameOf", "name"]);
+  assert.deepEqual(order("nam"), ["nameOf", "name"]);
+  assert.deepEqual(order("ex:name"), ["name"]);
+  assert.deepEqual(order(`${EX}name`), ["name", "nameOf"]);
+  assert.deepEqual(order(`${EX}na`), ["na", "nameOf", "name"]);
+  assert.deepEqual(order("ex:"), [""]);
 });

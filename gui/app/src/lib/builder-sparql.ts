@@ -35,8 +35,8 @@ export const XSD = "http://www.w3.org/2001/XMLSchema#";
 
 export interface BuilderNote {
   message: string;
-  /** The node, statement, filter, group or aggregate it is about. */
-  item?: string;
+  /** The nodes, statements, filters, groups or aggregates it is about. */
+  items?: string[];
 }
 
 export interface GeneratedQuery {
@@ -256,7 +256,7 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
     const problem = termProblem(node.term);
     if (problem === null) continue;
     nodeProblems.set(node.id, problem);
-    omitted.push({ item: node.id, message: `${termLabel(node.term)}: ${problem}.` });
+    omitted.push({ items: [node.id], message: `${termLabel(node.term)}: ${problem}.` });
   }
 
   const known = new Set([
@@ -272,7 +272,7 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
     // A node that cannot be written is already reported once, whatever is attached to it.
     if (ends.some((n) => n === undefined || nodeProblems.has(n.id))) return false;
     const problem = statementProblem(s, ends[0]!.term, ends.at(-1)!.term);
-    if (problem !== null) omitted.push({ item: s.id, message: problem });
+    if (problem !== null) omitted.push({ items: [s.id], message: problem });
     return problem === null;
   });
 
@@ -312,11 +312,11 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
       const problem = conditionProblem(f.condition);
       const about = `The filter on ?${f.variable}`;
       if (problem !== null) {
-        omitted.push({ item: f.id, message: `${about} is not used: ${problem}.` });
+        omitted.push({ items: [f.id], message: `${about} is not used: ${problem}.` });
         return [];
       }
       if (!isVariableName(f.variable) || !scope.has(f.variable)) {
-        omitted.push({ item: f.id, message: `${about} is not used: that part of the query does not mention ?${f.variable}.` });
+        omitted.push({ items: [f.id], message: `${about} is not used: that part of the query does not mention ?${f.variable}.` });
         return [];
       }
       return [`FILTER(${conditionToken(writer, f.variable, f.condition)})`];
@@ -329,7 +329,8 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
     if (group.kind !== "union") continue;
     unions++;
     if (group.branches.length < 2 || group.branches.some((id) => inGroup(statements, id).length === 0)) {
-      omitted.push({ item: group.id, message: `Either/or ${unions} is not used: every branch needs at least one statement.` });
+      const dropped = group.branches.flatMap((id) => inGroup(statements, id).map((s) => s.id));
+      omitted.push({ items: [group.id, ...dropped], message: `Either/or ${unions} is not used: every branch needs at least one statement.` });
       continue;
     }
     const branches = group.branches.map((id) => ({ id, ...writeGroup(id) }));
@@ -348,7 +349,7 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
     if (group.kind !== "optional") continue;
     optionals++;
     if (inGroup(statements, group.id).length === 0) {
-      omitted.push({ item: group.id, message: `Optional ${optionals} is not used: it has no statement.` });
+      omitted.push({ items: [group.id], message: `Optional ${optionals} is not used: it has no statement.` });
       continue;
     }
     const { lines, variables } = writeGroup(group.id);
@@ -361,7 +362,7 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
   body.push(...writeFilters(outer, inScope));
   for (const f of outer) {
     if (sometimes.has(f.variable) && f.condition.kind !== "bound" && conditionProblem(f.condition) === null) {
-      notes.push({ item: f.id, message: `The filter on ?${f.variable} also drops results where ?${f.variable} is missing.` });
+      notes.push({ items: [f.id], message: `The filter on ?${f.variable} also drops results where ?${f.variable} is missing.` });
     }
   }
 
@@ -371,7 +372,7 @@ export function generateQuery(model: BuilderModel): GeneratedQuery {
       s.kind === "class" ? s.node === node.id : s.from === node.id || s.to === node.id,
     );
     if (!used) {
-      omitted.push({ item: node.id, message: `${termLabel(node.term)} is not used yet: give it a class or link it.` });
+      omitted.push({ items: [node.id], message: `${termLabel(node.term)} is not used yet: give it a class or link it.` });
     }
   }
   if (connected.parts() > 1) {
@@ -426,7 +427,7 @@ function writeHead(
             ? `the query does not mention ?${a.variable}`
             : null;
     if (why !== null) {
-      omitted.push({ item: a.id, message: `The ${a.fn} column is not used: ${why}.` });
+      omitted.push({ items: [a.id], message: `The ${a.fn} column is not used: ${why}.` });
       continue;
     }
     aliases.add(a.alias);
@@ -482,6 +483,21 @@ export function termLabel(term: NodeTerm): string {
     case "literal":
       return `“${term.value}”${term.language ? ` @${term.language}` : ""}`;
   }
+}
+
+/**
+ * Typed or pasted text as an IRI: `<…>`, or a name with one of the query's `own` prefixes or a
+ * common one. The own ones win, as they do in the query.
+ */
+export function iriFromText(text: string, own: readonly PrefixBinding[]): string {
+  const trimmed = text.trim();
+  const full = /^<(.*)>$/.exec(trimmed);
+  if (full) return full[1];
+  const colon = trimmed.indexOf(":");
+  const local = trimmed.slice(colon + 1);
+  if (colon < 0 || local.startsWith("//")) return trimmed;
+  const known = [...own, ...COMMON_PREFIXES].find((p) => p.prefix === trimmed.slice(0, colon));
+  return known ? known.iri + local : trimmed;
 }
 
 /** An IRI as the query writes it: shortened only when the prefixed name is exact. */

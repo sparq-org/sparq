@@ -20,7 +20,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { BuilderCanvas, type Selection } from "@/components/workbench/builder-canvas";
-import { FIELD, offWhen } from "@/components/workbench/builder-fields";
+import { FIELD, offWhen, QueryPrefixes } from "@/components/workbench/builder-fields";
 import { BuilderInspector, type Edit } from "@/components/workbench/builder-inspector";
 import { BuilderList } from "@/components/workbench/builder-list";
 import { BuilderOptions } from "@/components/workbench/builder-options";
@@ -108,7 +108,7 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
   const preview = usePreview(text, active);
   const runnable = engine.status.kind === "ready" && (state.text !== null || generated.hasPattern);
   const unused = React.useMemo(
-    () => new Set(generated.omitted.flatMap((o) => (o.item === undefined ? [] : [o.item]))),
+    () => new Set(generated.omitted.flatMap((o) => o.items ?? [])),
     [generated],
   );
   const viewProps = { model, selection, unused, onSelect: choose, onRemove: remove };
@@ -216,7 +216,9 @@ function Builder({ workspaceId, draft, savedQuery }: { workspaceId: string; draf
           data-focus-home
         >
           <div className="p-3">
-            <BuilderInspector selection={selection} model={model} source={source} edit={edit} select={select} />
+            <QueryPrefixes value={model.prefixes}>
+              <BuilderInspector selection={selection} model={model} source={source} edit={edit} select={select} />
+            </QueryPrefixes>
           </div>
           <div className="p-3">
             <h3 className="pb-2 text-xs font-medium">Results</h3>
@@ -457,7 +459,7 @@ function PreviewResult({ preview: { asked, result, pending, error, stale } }: { 
 
 // ── Effects ─────────────────────────────────────────────────────────────────────────────────
 
-/** Saves the draft shortly after each change, and at once when the tool closes. */
+/** Saves the draft shortly after each change, and at once when the tool or the page closes. */
 function useSavedDraft(
   changed: boolean,
   content: Parameters<typeof serializeDraft>[0],
@@ -479,7 +481,15 @@ function useSavedDraft(
     const timer = setTimeout(flush, SAVE_DELAY_MS);
     return () => clearTimeout(timer);
   }, [changed, model, text]);
-  React.useEffect(() => () => pending.current?.(), []);
+  React.useEffect(() => {
+    const flush = () => pending.current?.();
+    // Capture: before the workspace's own last save, which then holds this draft.
+    window.addEventListener("beforeunload", flush, { capture: true });
+    return () => {
+      window.removeEventListener("beforeunload", flush, { capture: true });
+      flush();
+    };
+  }, []);
 }
 
 /**

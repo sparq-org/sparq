@@ -344,6 +344,73 @@ test("Undo keeps the focus when there is nothing left to undo", async ({ page })
   await expect(undo).toBeFocused();
 });
 
+test("names typed in a form are read with the query's own prefixes", async ({ page }) => {
+  const panel = panelOf(page);
+  await sparql(page).fill("PREFIX ex: <http://corp.test/> PREFIX my: <http://my.test/> SELECT * { ?x ex:worksFor ?y }");
+  await panel.locator("[data-canvas-link]").click();
+  const filterList = panel.locator("[data-builder-link]").getByLabel(/^Predicate: filter the list/);
+  await filterList.fill("ex:manages");
+  await filterList.press("Enter");
+  await expect(sparql(page)).toHaveValue(/PREFIX ex: <http:\/\/corp\.test\/>[^]*\?x ex:manages \?y \./);
+  await filterList.fill("my:thing");
+  await filterList.press("Enter");
+  await expect(sparql(page)).toHaveValue(/PREFIX my: <http:\/\/my\.test\/>[^]*\?x my:thing \?y \./);
+});
+
+test("Enter in a picker takes the exact name typed, not a more frequent longer one", async ({ page }) => {
+  await replaceStore(page, PREFIXES, `ex:a a ex:T ; ex:nameOf 1 ; ex:name 1 . ex:b a ex:T ; ex:nameOf 2 .`);
+  await openBuilder(page);
+  const panel = panelOf(page);
+  await pick(panel, "Class", `${EX}T`).click();
+  const filterList = panel.getByLabel(/^Predicate: filter the list/);
+  await expect(pick(panel, "Predicate", `${EX}name`)).toBeVisible();
+  await filterList.fill("ex:name");
+  await filterList.press("Enter");
+  await expect(sparql(page)).toHaveValue(/\?t ex:name \?name \./);
+  // A partial word still takes the most frequent match.
+  await filterList.fill("nam");
+  await filterList.press("Enter");
+  await expect(sparql(page)).toHaveValue(/\?t ex:nameOf \?nameOf \./);
+});
+
+test("a class that is not required says which part it is in", async ({ page }) => {
+  const panel = panelOf(page);
+  const node = panel.locator('[data-canvas-node="?x"]');
+  await sparql(page).fill(`PREFIX ex: <${EX}> SELECT * { { ?x a ex:A } UNION { ?x a ex:B } }`);
+  await expect(node).toHaveAttribute("aria-label", "?x, ex:A (Either/or 1, A), ex:B (Either/or 1, B)");
+  await expect(node.locator("text")).toHaveText(["?x", "ex:A (Either/or 1, A)", "ex:B (Either/or 1, B)"]);
+  await sparql(page).fill(`PREFIX ex: <${EX}> SELECT * { ?x a ex:A OPTIONAL { ?x a ex:B } }`);
+  await expect(node).toHaveAttribute("aria-label", "?x, ex:A, ex:B (Optional 1)");
+  await panel.locator('[data-builder-view="list"]').click();
+  await expect(panel.locator('[data-list-item="node"]')).toHaveText("?xex:A · ex:B (Optional 1)");
+});
+
+test("every list that is cut says so", async ({ page }) => {
+  const many = (n: number, one: (i: number) => string) => Array.from({ length: n }, (_, i) => one(i)).join("\n");
+  await replaceStore(
+    page,
+    PREFIXES,
+    `ex:a a ex:C0 ; ex:value ${Array.from({ length: 13 }, (_, i) => `"v"^^ex:t${i}`).join(", ")} .
+     ex:b a ex:C0 ; ex:value "v" .
+     ${many(200, (i) => `ex:a a ex:C${i + 1} ; ex:p${i} ex:a .`)}
+     ex:Shape a sh:NodeShape ; sh:targetClass ex:C0 .
+     ${many(501, (i) => `ex:Shape sh:property ex:s${i} . ex:s${i} sh:path ex:q${i} .`)}
+     ${many(501, (i) => `GRAPH ex:g${i} { ex:a ex:p ex:a }`)}`,
+  );
+  await openBuilder(page);
+  const panel = panelOf(page);
+  const cut = "Only the 200 most frequent are listed.";
+  await expect(panel.locator('[data-picker="Class"]')).toContainText(cut);
+  await expect(panel.getByText("first 500 graphs listed")).toBeVisible();
+  await pick(panel, "Class", `${EX}C0`).click();
+  const predicates = panel.locator('[data-picker="Predicate"]');
+  await expect(predicates).toContainText(cut);
+  await expect(predicates).toContainText("(first 500 statements)");
+  await pick(panel, "Predicate", `${EX}value`).click();
+  await panel.locator('[data-canvas-node="?value"]').click();
+  await expect(panel.locator("[data-value-types]")).toContainText(", and more");
+});
+
 test("shapes in the store add declared predicates, marked, with their real counts", async ({ page }) => {
   const panel = panelOf(page);
   await startWithPeople(page);
@@ -352,6 +419,34 @@ test("shapes in the store add declared predicates, marked, with their real count
   await expect(mail.locator("[data-pick-count]")).toHaveText("0");
   await expect(pick(panel, "Predicate", `${FOAF}age`)).toContainText("shape: Age in years");
   await expect(pick(panel, "Predicate", `${FOAF}age`).locator("[data-pick-count]")).toHaveText("3");
+});
+
+test("an edit right before a switch or a reload is saved", async ({ page }) => {
+  const query = `SELECT ?p { ?p a <${FOAF}Person> }`;
+  await page.locator("[data-workspace-trigger]").click();
+  const popover = page.locator("[data-workspace-popover]");
+  await popover.locator("[data-workspace-new]").click();
+  await popover.locator("[data-workspace-create-input]").fill("Second");
+  await popover.locator("[data-workspace-create-confirm]").click();
+  await expect(page.locator("[data-workspace-active-name]")).toHaveText("Second");
+  await page.locator("[data-workspace-trigger]").click();
+  // Typing and switching in one go, before the delayed save can run.
+  await popover.getByText("default workspace").evaluate((target, text) => {
+    const box = document.querySelector<HTMLTextAreaElement>("#builder-query")!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, text);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    (target as HTMLElement).click();
+  }, query);
+  await expect(page.locator("[data-workspace-active-name]")).toHaveText("default workspace");
+  await page.locator("[data-workspace-trigger]").click();
+  await popover.getByText("Second").click();
+  await expect(sparql(page)).toHaveValue(query);
+
+  await sparql(page).fill(`${query} LIMIT 1`);
+  await page.reload();
+  await waitForEngineReady(page);
+  await openBuilder(page);
+  await expect(sparql(page)).toHaveValue(`${query} LIMIT 1`);
 });
 
 test("a named graph is its own place to look", async ({ page }) => {
