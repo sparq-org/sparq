@@ -945,7 +945,10 @@ the same capture and keeps an unmatched left row when the right has no
 compatible solution satisfying its condition. Unbound outer cells leave their
 variables free to match. Dependent nested tests inherit the captures on both
 sides of MINUS, including terms first bound by a local match after an outer
-`UNDEF` or unmatched OPTIONAL.
+`UNDEF` or unmatched OPTIONAL. Both operands share the outer solution, so a
+compatible right row removes the left row even without a common local variable.
+The engine keeps such a row. When the outer solution may bind no variable, planning
+refuses `MINUS beside an outer solution that can be empty`.
 
 The planner rejects `SAMPLE/MIN/MAX with observable bindings in EXISTS` when
 these aggregates can supply a capture, including through aliases. SAMPLE can

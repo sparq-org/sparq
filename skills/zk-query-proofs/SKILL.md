@@ -224,7 +224,9 @@ alone is insufficient.
 
 In EXISTS and NOT EXISTS, captured bindings constrain subquery inputs before
 projection and both sides of OPTIONAL before matching. Dependent nested
-tests also capture locally bound terms.
+tests also capture locally bound terms. Both operands of MINUS share the outer
+solution, so a compatible right row always removes the left row. Planning
+refuses MINUS there when the outer solution may bind no variable.
 The planner refuses unordered slices and SAMPLE/MIN/MAX that can choose a
 capture for FILTER, BIND or an OPTIONAL condition. A group key can feed
 a join and a capture while an unrelated MAX appears in the result. COUNT

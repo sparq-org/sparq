@@ -3300,6 +3300,72 @@
         },
         "engine_query": "SELECT (COUNT(?v) AS ?members) (COUNT(?v + 1 > 2) AS ?n) (SUM(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\")) AS ?s) (IF(COUNT(?v + 1 > 2) = 0, 0, AVG(IF(isNumeric(?v + 1 > 2), ?v + 1 > 2, \"\"))) AS ?a) (MIN(?v + 1 > 2) AS ?lo) (MAX(?v + 1 > 2) AS ?hi) (SUM(IF(isNumeric(?missing), ?missing, \"\")) AS ?zero) WHERE { VALUES ?v { \"invalid\" } }"
       }
+    },
+    {
+      "id": "struct-exists-minus",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "exists_minus_domains"
+        ],
+        "query": "SELECT ?s { ?s <urn:p> ?x FILTER EXISTS { ?s <urn:q> ?y MINUS { ?s <urn:r> ?z } } }",
+        "dataset": "<urn:a> <urn:p> <urn:x> .\n<urn:a> <urn:q> <urn:y> .\n<urn:b> <urn:p> <urn:x> .\n<urn:b> <urn:q> <urn:y> .\n<urn:b> <urn:r> <urn:z> .\n",
+        "rows": 2,
+        "quads": 8,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ]
+              ],
+              "engine_rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "exists-minus-disjoint-domain-after-substitution",
+      "status": "passing",
+      "fixture": {
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Bag",
+              "rows": [],
+              "engine_rows": [
+                [
+                  "<http://example.org/a>"
+                ],
+                [
+                  "<http://example.org/b>"
+                ],
+                [
+                  "<http://example.org/c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
     }
   ],
   "features": [
