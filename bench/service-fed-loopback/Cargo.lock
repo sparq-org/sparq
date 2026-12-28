@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "oxrdf",
  "oxrdfxml",
@@ -1322,11 +1322,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-conformance-floors"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fs4",
  "hashbrown",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "oxrdf",
  "quick-xml 0.41.0",
@@ -1391,11 +1391,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-serve"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "arc-swap",
  "oxrdf",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-server"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "flate2",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown",
  "oxrdf",

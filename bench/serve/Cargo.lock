@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "fs4",
  "hashbrown 0.17.1",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -1198,11 +1198,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-serve"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "arc-swap",
  "oxrdf",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-server"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "axum",
  "flate2",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf",
