@@ -116,9 +116,11 @@ fn zstd_v04_file() -> Vec<u8> {
 #[test]
 fn zstd_formats_from_before_v08_are_left_to_the_decoder() {
     assert_eq!(decode(&zstd_v04_file()), (Some(Codec::Zstd), TEXT.to_vec()));
-    for version in [0x1e, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27] {
-        let r = Reader::new(Cursor::new([version, 0xb5, 0x2f, 0xfd, 0, 0]));
-        assert_eq!(r.unwrap().codec(), Some(Codec::Zstd), "{version:#x}");
+    let v01 = [0xfd, 0x2f, 0xb5, 0x1e];
+    let later = (0x22..=0x27).map(|version| [version, 0xb5, 0x2f, 0xfd]);
+    for magic in later.chain([v01]) {
+        let r = Reader::new(Cursor::new(magic));
+        assert_eq!(r.unwrap().codec(), Some(Codec::Zstd), "{magic:x?}");
     }
 }
 

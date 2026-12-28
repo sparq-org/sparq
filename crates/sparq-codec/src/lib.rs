@@ -44,11 +44,11 @@ impl Codec {
         match head {
             [0x1f, 0x8b, ..] => Some(Codec::Gzip),
             // A data frame, or a skippable frame, which pzstd writes first. The formats before
-            // v0.8 start with 0x1e (v0.1) or 0x22 to 0x27 (v0.2 to v0.7): the decoder reads
-            // v0.4 and later, and says that it does not support the ones before.
-            [0x1e | 0x22..=0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
-                Some(Codec::Zstd)
-            }
+            // v0.8 start with 0x22 to 0x27 (v0.2 to v0.7), and v0.1 is in the other byte order:
+            // the decoder reads v0.4 and later, and says that it does not support the ones before.
+            [0x22..=0x28, 0xb5, 0x2f, 0xfd, ..]
+            | [0xfd, 0x2f, 0xb5, 0x1e, ..]
+            | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => Some(Codec::Zstd),
             [b'B', b'Z', b'h', b'1'..=b'9', marker @ ..]
                 if *marker == BZIP2_BLOCK || *marker == BZIP2_END =>
             {
