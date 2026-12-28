@@ -40,7 +40,6 @@ fn run(
     })
 }
 
-
 type Pieces = [Zeroizing<Vec<u8>>; 3];
 
 fn split(session: &Session<'_>, wallet: &[Imported]) -> (Vec<Digest>, Vec<Pieces>) {
@@ -159,7 +158,10 @@ fn a_count_of_subjects_that_two_holders_share() {
     let q = "SELECT (COUNT(DISTINCT ?s) AS ?n) { GRAPH ?g { ?s :amount ?v } }";
     let key = approve(q, 2);
     let e = agree(&key, &wallet(&[3, 6]));
-    assert_eq!(cell(&e), r#""3"^^<http://www.w3.org/2001/XMLSchema#integer>"#);
+    assert_eq!(
+        cell(&e),
+        r#""3"^^<http://www.w3.org/2001/XMLSchema#integer>"#
+    );
 }
 
 #[test]
@@ -171,8 +173,15 @@ fn unsupported_requests_are_refused_before_any_contribution() {
         Some(Error::Refused)
     );
     let mut other = r.clone();
-    other.input_commitment = Some(encode(&ark_ed_on_bn254::EdwardsAffine::generator()).try_into().unwrap());
-    assert_eq!(key.joint(&other, &r.domain).err(), Some(Error::UnsupportedChecks));
+    other.input_commitment = Some(
+        encode(&ark_ed_on_bn254::EdwardsAffine::generator())
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(
+        key.joint(&other, &r.domain).err(),
+        Some(Error::UnsupportedChecks)
+    );
     for (q, slots) in [
         // Which row is live, or a term that only its holder knows.
         ("SELECT ?v { ?s :amount ?v }", 2),
@@ -204,10 +213,7 @@ fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
     assert_eq!(err(&[[255; 32]], 0, &all[0]), Some(Error::Encoding));
     // Signed by a key that the request does not accept.
     let stranger = Imported::import(&payments(9, 1)).unwrap();
-    assert_eq!(
-        err(&[stranger.digest()], 0, &stranger),
-        Some(Error::Issuer)
-    );
+    assert_eq!(err(&[stranger.digest()], 0, &stranger), Some(Error::Issuer));
     // Rows changed after signing.
     let mut changed = all[0].clone();
     changed.alter(|t| {
@@ -217,10 +223,7 @@ fn a_holder_cannot_contribute_a_credential_that_does_not_fit() {
             }
         }
     });
-    assert_eq!(
-        err(&digests, 0, &changed),
-        Some(Error::Credential)
-    );
+    assert_eq!(err(&digests, 0, &changed), Some(Error::Credential));
 }
 
 /// A link that counts messages and may change one of them.
@@ -334,8 +337,7 @@ fn a_party_that_sends_wrong_messages_gets_no_false_evidence() {
     let all = wallet(&[1, 2, 4]);
     let (digests, pieces) = split(&session, &all);
     let mut good = Tap::trio(None);
-    let [(honest, _), ..] =
-        run(&session, &digests, &pieces, good.each_mut()).map(Result::unwrap);
+    let [(honest, _), ..] = run(&session, &digests, &pieces, good.each_mut()).map(Result::unwrap);
     let mut stopped = 0;
     let total: usize = good.iter().map(|t| t.sent.len()).sum();
     println!("{total} messages");

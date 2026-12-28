@@ -252,10 +252,7 @@ impl Slot {
             .issuers
             .iter()
             .position(|k| {
-                k.schema == o.schema
-                    && k.iri == o.issuer
-                    && k.method == c.method
-                    && k.key == c.key
+                k.schema == o.schema && k.iri == o.issuer && k.method == c.method && k.key == c.key
             })
             .ok_or(Error::Issuer)?;
         self.subject_date = o.subject_date;

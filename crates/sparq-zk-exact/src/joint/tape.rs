@@ -124,9 +124,7 @@ fn columns(cs: &Cs, wire: &Wire) -> Row {
             }
         }
         // A form refers only to earlier ones.
-        next = forms
-            .pop_last()
-            .map(|(i, k)| (Variable::symbolic_lc(i), k));
+        next = forms.pop_last().map(|(i, k)| (Variable::symbolic_lc(i), k));
     }
     out.into_iter()
         .filter(|(_, k)| !k.is_zero())
@@ -141,7 +139,11 @@ pub(crate) enum Rule {
     /// `out = a * b + c`.
     Product { out: usize, a: Row, b: Row, c: Row },
     /// The low bits of a value below `2^bits`.
-    Bits { first: usize, bits: usize, value: Row },
+    Bits {
+        first: usize,
+        bits: usize,
+        value: Row,
+    },
     /// `out` is one if the value is not zero. The next wire is its inverse,
     /// or one.
     Nonzero { out: usize, value: Row },
@@ -180,10 +182,7 @@ fn unit(row: &[(Fr, usize)]) -> Option<Fr> {
     }
 }
 fn coefficient(row: &[(Fr, usize)], j: usize) -> Fr {
-    row.iter()
-        .filter(|(_, k)| *k == j)
-        .map(|(c, _)| *c)
-        .sum()
+    row.iter().filter(|(_, k)| *k == j).map(|(c, _)| *c).sum()
 }
 
 impl Tape {

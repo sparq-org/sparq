@@ -135,7 +135,11 @@ fn holder(dir: &Path, i: usize) {
     let digests = digests(dir);
     let start = Instant::now();
     let pieces = session.contribute(&digests, i, &c).expect("contribute");
-    println!("holder {i}: contributed in {:?}", start.elapsed());
+    println!(
+        "holder {i}: contributed {} bytes in {:?}",
+        pieces.iter().map(|p| p.len()).sum::<usize>(),
+        start.elapsed()
+    );
     for (party, piece) in pieces.iter().enumerate() {
         put(dir.join(format!("piece-{i}-for-{party}")), piece);
     }

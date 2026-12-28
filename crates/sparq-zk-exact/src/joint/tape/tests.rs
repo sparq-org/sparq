@@ -58,7 +58,11 @@ fn survey() {
                     *kinds.entry(name).or_default() += 1;
                 }
             }
-            println!("  rows {} answer {}", marks.outcome.rows, marks.outcome.answer.len());
+            println!(
+                "  rows {} answer {}",
+                marks.outcome.rows,
+                marks.outcome.answer.len()
+            );
             println!(
                 "{slots} slots, {} rows, domain {}\n  {q}\n  {n:?}\n  {kinds:?}",
                 t.matrices[0].len(),

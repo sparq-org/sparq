@@ -38,11 +38,15 @@ impl Stream {
         xof.update(seed);
         Self(xof.finalize_xof())
     }
-    /// Uniform up to a distance below 2^-250.
+    /// Uniform, by rejection. Every holder of the seed rejects alike.
     pub fn field<F: PrimeField>(&mut self) -> F {
-        let mut wide = Zeroizing::new([0u8; 64]);
-        self.0.read(&mut *wide);
-        F::from_le_bytes_mod_order(&*wide)
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        loop {
+            self.0.read(&mut *bytes);
+            if let Some(v) = F::from_random_bytes(&*bytes) {
+                return v;
+            }
+        }
     }
     fn words(&mut self) -> [u64; 4] {
         std::array::from_fn(|_| {
@@ -89,7 +93,9 @@ impl<'a> Party<'a> {
     pub fn join(id: usize, link: &'a mut dyn Link, tag: &[u8; 32]) -> Result<(Self, [u8; 32])> {
         use rand::{rngs::OsRng, RngCore};
         let mut fresh = Zeroizing::new([0u8; 64]);
-        OsRng.try_fill_bytes(&mut *fresh).map_err(|_| Error::Proof)?;
+        OsRng
+            .try_fill_bytes(&mut *fresh)
+            .map_err(|_| Error::Proof)?;
         let (seed, coin) = fresh.split_at(32);
         let (next, prev) = ((id + 1) % 3, (id + 2) % 3);
         link.send(next, [tag.as_slice(), coin].concat())?;
@@ -376,7 +382,11 @@ impl<'a> Party<'a> {
             .iter()
             .zip(&half)
             .map(|(u, &v)| {
-                let v = if self.id == 0 { [0; 4] } else { (-v).into_bigint().0 };
+                let v = if self.id == 0 {
+                    [0; 4]
+                } else {
+                    (-v).into_bigint().0
+                };
                 add(u, &self.second(v.map(|w| !w)))
             })
             .collect();

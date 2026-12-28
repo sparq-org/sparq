@@ -212,14 +212,14 @@ impl Prepared {
                 rayon::join(
                     || {
                         rayon::join(
-                            || self.a.run(&pk.a_query, &scalars),
-                            || self.b.run(&pk.b_g1_query, &scalars),
+                            || self.a.dense(&pk.a_query, &scalars),
+                            || self.b.dense(&pk.b_g1_query, &scalars),
                         )
                     },
                     || {
                         rayon::join(
-                            || self.b2.run(&pk.b_g2_query, &scalars),
-                            || self.l.run(&pk.l_query, &scalars[t.inputs..]),
+                            || self.b2.dense(&pk.b_g2_query, &scalars),
+                            || self.l.dense(&pk.l_query, &scalars[t.inputs..]),
                         )
                     },
                 )

@@ -127,9 +127,7 @@ fn bits_of_every_size() {
             .map(|(i, x)| (x, [254, 126, 65, 1][i % 4]))
             .collect();
         let bits = p.decompose(&sized).unwrap();
-        bits.iter()
-            .map(|b| p.open(b).unwrap())
-            .collect::<Vec<_>>()
+        bits.iter().map(|b| p.open(b).unwrap()).collect::<Vec<_>>()
     }) {
         for (x, bits) in v.iter().zip(opened) {
             for (i, b) in bits.iter().enumerate() {

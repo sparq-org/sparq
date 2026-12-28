@@ -96,9 +96,7 @@ impl Approved {
         let tape = Tape::new(t, &marks.parts, &columns).ok_or(Error::UnsupportedQuery)?;
         let out = &marks.outcome;
         // Which of several rows is live would tell who contributed it.
-        if (!plan_is_ask(&plan) && out.rows != 1)
-            || out.reads().any(|j| tape.late[j])
-        {
+        if (!plan_is_ask(&plan) && out.rows != 1) || out.reads().any(|j| tape.late[j]) {
             return Err(Error::UnsupportedQuery);
         }
         Ok(Session {
@@ -326,8 +324,7 @@ impl Session<'_> {
                 return Err(Error::Plan);
             }
             if part != Part::Program {
-                z[t.inputs + a..t.inputs + b]
-                    .copy_from_slice(&native[t.inputs + c..t.inputs + d]);
+                z[t.inputs + a..t.inputs + b].copy_from_slice(&native[t.inputs + c..t.inputs + d]);
             }
         }
         for e in &self.tape.entries {
@@ -442,7 +439,10 @@ impl Session<'_> {
         // The common coins are drawn after all contributions are fixed.
         let (mut party, coins) = Party::join(id, link, &tag)?;
         let blinder = Stream::new(&coins, b"blinder").field();
-        let Known { z: known, statement } = self.known(&messages, None, blinder)?;
+        let Known {
+            z: known,
+            statement,
+        } = self.known(&messages, None, blinder)?;
         let mut put = |party: &Party<'_>, j: usize, v: Fr| z[j] = party.public(v);
         for j in (0..t.inputs).filter(|&j| !self.tape.late[j]) {
             put(&party, j, known[j]);
@@ -728,7 +728,8 @@ impl<'a> Rows<'a> {
         }
     }
 
-    /// Check at once every constraint whose wires are all ready. The parties learn one bit, whether all of them hold.
+    /// Check at once every constraint not checked before whose wires are all
+    /// ready. The parties learn one bit, whether all of them hold.
     fn check(
         &mut self,
         party: &mut Party<'_>,
@@ -737,29 +738,28 @@ impl<'a> Rows<'a> {
         ready: impl Fn(usize) -> bool + Sync,
     ) -> Result<()> {
         let m = &self.key.template.matrices;
-        self.values
-            .par_iter_mut()
-            .zip(&mut self.done)
-            .enumerate()
+        let new: Vec<(usize, [Share; 3])> = (0..self.values.len())
+            .into_par_iter()
             .with_min_len(256)
-            .for_each(|(i, (out, done))| {
+            .filter(|&i| !self.done[i])
+            .filter_map(|i| {
                 let forms = [&m[0][i], &m[1][i], &m[2][i]];
-                if forms.iter().copied().flatten().any(|x| !ready(x.1)) {
-                    return;
-                }
-                *out = forms.map(|row| linear(row, z));
-                *done = true;
-            });
-        let mut sum = Fr::ZERO;
-        for (row, done) in self.values.iter().zip(&self.done) {
+                let mut wires = forms.iter().copied().flatten();
+                let all = wires.all(|x| ready(x.1));
+                all.then(|| (i, forms.map(|row| linear(row, z))))
+            })
+            .collect();
+        let new = Zeroizing::new(new);
+        let mut total = Fr::ZERO;
+        for (i, row) in new.iter() {
             let k: Fr = coefficients.field();
-            if *done {
-                sum += k * (Party::cross(&row[0], &row[1]) - row[2][0]);
-            }
+            total += k * (Party::cross(&row[0], &row[1]) - row[2][0]);
+            self.values[*i] = *row;
+            self.done[*i] = true;
         }
         // A random factor hides the sum if it is not zero.
         let factor = party.random();
-        let sum = party.reshare(vec![sum])?;
+        let sum = party.reshare(vec![total])?;
         let opened = party.open_sums(vec![Party::cross(&sum[0], &factor)])?;
         if opened[0].is_zero() {
             Ok(())
