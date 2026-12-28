@@ -409,26 +409,25 @@ fn workers_read_dates_under_the_limits_of_their_query() {
                 assert!(budget::failure().is_none());
             });
         });
-        scope.spawn(|_| {
-            // End the other task even if a check here fails.
-            struct Done<'a>(&'a AtomicBool);
-            impl Drop for Done<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Memory::SeqCst);
-                }
+        // Not a task of its own, or the waiting worker could take all of it.
+        // End the other task even if a check here fails.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Memory::SeqCst);
             }
-            let _done = Done(&done);
-            while !waiting.load(Memory::SeqCst) {
-                std::hint::spin_loop();
-            }
-            for order in &orders {
-                let mut want = Bindings::unsorted(vars.clone(), rows.clone());
-                order_general(&graph, &local, &mut want, order, None).unwrap();
-                let mut got = Bindings::unsorted(vars.clone(), rows.clone());
-                assert!(try_order_ids(&graph, &local, &mut got, order, None).unwrap());
-                assert!(got.rows == want.rows);
-            }
-        });
+        }
+        let _done = Done(&done);
+        while !waiting.load(Memory::SeqCst) {
+            std::hint::spin_loop();
+        }
+        for order in &orders {
+            let mut want = Bindings::unsorted(vars.clone(), rows.clone());
+            order_general(&graph, &local, &mut want, order, None).unwrap();
+            let mut got = Bindings::unsorted(vars.clone(), rows.clone());
+            assert!(try_order_ids(&graph, &local, &mut got, order, None).unwrap());
+            assert!(got.rows == want.rows);
+        }
     });
     assert!(helped.into_inner() > 0);
 }

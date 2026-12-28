@@ -501,10 +501,8 @@ fn for_runs(
         return slices
             .collect::<Vec<_>>()
             .into_par_iter()
-            .try_fold(Default::default, |done, run| {
-                let _limits = budget::worker_install(limits, 0);
-                polled(done, run)
-            })
+            .map_init(|| budget::worker_install(limits, 0), |_, run| run)
+            .try_fold(Default::default, polled)
             .map(|done| done.map(|(ties, _)| ties))
             .try_reduce(Vec::new, |mut a, mut b| {
                 a.append(&mut b);
