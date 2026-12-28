@@ -307,8 +307,8 @@ limit at holder `h`. Let `N_f` be fact holder `f`'s row limit. Count only holder
 with positive limits. The planner requires `Σ_J F B_J R_J ≤ MAX_TESTS = 2^31`,
 even when the parties test a product. Outside the span events, the chance of
 any wrong match in a run is at most `2^31 · 2^−63 = 2^−32`. A wrong match can
-give a wrong answer without an error. The limit also keeps the memory of a computing party
-in bounds, since it holds words for each of these tests.
+give a wrong answer without an error. The limit is not a memory limit:
+a plan below it can still need more memory than one machine has.
 
 For rows within the limits, a placement stop has probability at most `2^−45`
 per fact holder and join. A store stop has probability at most `2^−45` per

@@ -357,7 +357,7 @@ fact row once across those holders. `Weight::Pairs` adds their matching amounts.
 
 Pass identical query bytes to `SumQuery::parse`, including white space. Keep the same order of `group` terms in every limits file. `query.source(&limits)` hashes the text and those terms.
 Fix each holder's `query.rows(&graph, &limits)?` before agreeing on the run identifier. Then call `query.plan(&limits, run)?`. `share_rows` checks `HolderRows::source` before sharing.
-Interpret an opened answer with `query.solutions(&plan, &answer, &limits)?`, which checks the source again.
+Interpret an opened answer with `query.solutions(&plan, &answer, &limits)?`, which checks the source again. An answer does not name its plan, so first compare `Outcome::plan` with `Plan::digest()`.
 
 `Plan::to_text()` writes the optional last line `source <64 hex digits>` after `run`. `Plan::from_text` accepts it once anywhere. The digest covers it.
 `Plan::new` starts without a source. Use `plan.with_source(hash)` to set one and `plan.source()` to read it.
@@ -406,7 +406,7 @@ $B sparql-holder 0 plan.txt query.rq limits.txt data0.nq 127.0.0.1:7100 127.0.0.
 $B sparql-holder 1 plan.txt query.rq limits.txt data1.nq 127.0.0.1:7100 127.0.0.1:7101 127.0.0.1:7102
 ```
 
-Each party prints one JSON line with the answer, its time, traffic, rounds and peak memory. `party ID PLAN LISTEN NEXT` takes its own address and that of the next party. The comments at the top of the example describe the limits file and the plan format.
+Each party prints one JSON line with the plan digest, the answer, its time, traffic, rounds and peak memory. `party ID PLAN LISTEN NEXT` takes its own address and that of the next party. The comments at the top of the example describe the limits file and the plan format.
 
 ### 6. Reproducible tests/benches (predictable masks — never production)
 ```toml

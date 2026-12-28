@@ -14,7 +14,7 @@ pub const FAILURE_BITS: u32 = 45;
 
 /// Maximum number of bin and register holder comparisons across all joins.
 /// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
-/// It also keeps the memory of a computing party in bounds.
+/// This is not a memory limit. A plan below it can need more memory than one machine has.
 pub const MAX_TESTS: u64 = 1 << 31;
 
 /// Largest step of a store, in sixteenths of a column per bin.

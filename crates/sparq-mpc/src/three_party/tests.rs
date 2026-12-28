@@ -128,6 +128,7 @@ fn check(tables: &Tables, weights: &[Weight], groups: usize, run: u8) -> [Outcom
     let expected = tables.totals(&query);
     let plan = Plan::new(query.clone(), [run; 32]).unwrap();
     let outcomes = run_in_process(&plan, &tables.rows()).unwrap();
+    assert!(outcomes.iter().all(|o| o.plan == plan.digest()));
     assert_eq!(
         outcomes[0].answer,
         Answer::Totals(expected.clone()),

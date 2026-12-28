@@ -381,7 +381,8 @@ impl SumQuery {
     }
 
     /// The solutions of the query that an opened answer stands for.
-    /// Refuses a plan without the source of this query and group list.
+    /// Refuses a plan without the source of this query and group list. `answer` does not say which
+    /// plan it came from, so compare [`super::Outcome::plan`] with [`Plan::digest`] first.
     pub fn solutions(
         &self,
         plan: &Plan,

@@ -144,8 +144,9 @@ fn json(id: usize, outcome: &Outcome, seconds: f64) -> String {
         .collect();
     let phases = phases.join(",");
     let peak = peak_memory().map_or("null".into(), |bytes| bytes.to_string());
+    let plan: String = outcome.plan.iter().map(|w| format!("{w:016x}")).collect();
     format!(
-        "{{\"party\":{id},\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
+        "{{\"party\":{id},\"plan\":\"{plan}\",\"answer\":{answer},\"seconds\":{seconds:.6},\"peak_memory_bytes\":{peak},\"phases\":[{phases}]}}"
     )
 }
 

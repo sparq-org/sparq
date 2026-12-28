@@ -65,6 +65,8 @@ struct Fact {
 /// The result of a run at one party.
 #[derive(Debug, Clone)]
 pub struct Outcome {
+    /// The digest of the plan that was run, see [`Plan::digest`].
+    pub plan: [u64; 4],
     /// What was opened. All three parties get the same.
     pub answer: Answer,
     /// The commitments of each holder, as [`super::share_rows`] returns them. The party has checked
@@ -117,6 +119,7 @@ pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outco
     let answer = open(party, plan, totals)?;
     done("open", party);
     Ok(Outcome {
+        plan: plan.digest(),
         answer,
         commitments,
         phases,
