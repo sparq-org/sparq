@@ -86,7 +86,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 #   * an ADDITIVE **JSON-LD VC envelope** entry point (`vc_bridge_json`) layered on
 #     top of the RDF-native `verify_source_proof` -> `serde_json` (envelope split),
 #     `oxjsonld` (JSON-LD -> RDF expansion, the same parser sparq-core's `jsonld`
-#     feature uses), `bs58` (the `z` multibase `proofValue`/key decode, the same
+#     feature uses) after `sparq-vc/jsonld` refused members that expansion drops, `bs58` (the `z` multibase `proofValue`/key decode, the same
 #     crate `sparq-vc` uses).
 # The RDF-native core is UNCHANGED by the envelope layer: it still takes triples +
 # raw key/signature bytes, so a caller that already has the credential's RDF never
@@ -99,6 +99,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 # matching verifier configured, ingest returns `SelectiveDisclosureUnavailable`.
 vc-bridge = [
     "dep:sparq-vc",
+    "sparq-vc/jsonld",
     "dep:ed25519-dalek",
     "dep:p256",
     "dep:p384",
