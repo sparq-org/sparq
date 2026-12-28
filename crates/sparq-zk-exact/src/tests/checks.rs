@@ -67,6 +67,7 @@ pub(super) fn snapshot() -> Snapshot {
 pub(super) fn policy(s: &Snapshot) -> Request {
     let mut r = request([1; 32]);
     r.checks = Checks {
+        signed_status: None,
         validity_time: Some(INSTANT),
         earliest_created: Some(INSTANT - 1),
         holder_binding: Some(vec![issuer(1).iri]),
@@ -995,3 +996,5 @@ fn holder_scope_names_listed_issuers() {
         );
     }
 }
+
+mod signed;

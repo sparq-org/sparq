@@ -19,7 +19,10 @@ pub use plan::{
     Width, WidthEncoding,
 };
 pub use prover::PROVER;
-pub use status::Snapshot;
+pub use status::{
+    signed::{SignedSnapshot, SignedStatus, StatusList},
+    Snapshot,
+};
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v2";

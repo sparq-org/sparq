@@ -297,7 +297,9 @@ impl Relation {
                     signed.push(pk);
                 }
             }
-            if let Some(policy) = &req.checks.status {
+            if let Some(policy) = &req.checks.signed_status {
+                policy.open(slot, &o.entries, inputs.snapshots)?;
+            } else if let Some(policy) = &req.checks.status {
                 for (i, e) in o.entries.iter().enumerate() {
                     slot.entries[i] = Some(*e);
                     slot.paths[i] = inputs

@@ -408,6 +408,15 @@ Construct a `StatusPolicy` with the digests of independently validated
 use `Agreement::create` on the ordered imported entries and send only the
 commitment to the requester. Reuse of that commitment is linkable.
 
+For [issuer-signed status](references/exact-status.md), set
+`checks.signed_status = Some(SignedStatus { max_age_seconds, lists })`.
+Supply revocation for every issuer and both summaries for issuers signing both purposes.
+Keep `checks.status` and `input_commitment` absent. Use hidden keys.
+Show all named lists to the holder. Everyone learns that each selected credential belongs to a named list with a clear entry at its signed instant.
+The proof keeps the index and the choice among lists and issuers private. Naming a single list can identify it.
+Supply whole lists to all holders alike through `Inputs.snapshots`, without per-index retrieval.
+Later revocation counts from the next summary.
+
 Generate `Setup::generate_for(&request)?`, retain its owner key and validate
 the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
 For an incoming artifact use `slot.receive(incoming, fetch, &wallet.columns, &inputs, select)`.

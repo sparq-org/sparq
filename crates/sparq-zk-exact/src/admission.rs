@@ -142,6 +142,8 @@ pub struct Checks {
     /// Any other entry must name an issuer in the request.
     pub holder_binding: Option<Vec<String>>,
     pub status: Option<StatusPolicy>,
+    /// Require issuer-signed lists in place of independently pinned digests.
+    pub signed_status: Option<crate::SignedStatus>,
 }
 impl Checks {
     pub(crate) fn binds(&self, issuer: &str) -> bool {
@@ -180,7 +182,11 @@ pub(crate) struct Shape {
     pub subject: bool,
     pub linkable: bool,
     pub holder: bool,
+    // Full entry check. With signed status off, this is the original digest policy.
     pub status: bool,
+    pub signed: bool,
+    // The light relation partitions its selector by public subtree counts.
+    pub root_counts: crate::status::signed::Counts,
 }
 impl Shape {
     pub fn message_domain(&self) -> u64 {
@@ -206,17 +212,28 @@ impl Shape {
         program: None,
         holder: false,
         status: false,
+        signed: false,
+        root_counts: [0; crate::status::signed::LIGHT_LISTS],
     };
     pub fn check(self) -> Result<Self> {
-        if (1..=MAX_SLOTS as u8).contains(&self.slots)
+        let partition_ok = if self.signed && !self.status {
+            crate::status::signed::valid_counts(&self.root_counts)
+        } else {
+            self.root_counts == crate::status::signed::Counts::default()
+        };
+        if partition_ok
+            && (1..=MAX_SLOTS as u8).contains(&self.slots)
             && columns::capacity(self.schema).is_some()
-            && !(self.schema != columns::SCHEMA && self.linkable)
+            && !((self.signed || self.schema != columns::SCHEMA) && self.linkable)
             && self
                 .program
                 .as_ref()
                 .is_none_or(|p| p.profile == self.schema)
             && (!self.subject
-                || (self.program.is_none() && self.holder && self.status && self.slots == 1))
+                || (self.program.is_none()
+                    && self.holder
+                    && (self.status || self.signed)
+                    && self.slots == 1))
         {
             Ok(self)
         } else {
@@ -607,7 +624,19 @@ impl Request {
             schema: self.schema(),
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
-            status: self.checks.status.is_some(),
+            status: self.checks.status.is_some()
+                || self
+                    .checks
+                    .signed_status
+                    .as_ref()
+                    .is_some_and(crate::SignedStatus::requires_full_paths),
+            signed: self.checks.signed_status.is_some(),
+            root_counts: self
+                .checks
+                .signed_status
+                .as_ref()
+                .map(crate::SignedStatus::counts)
+                .unwrap_or_default(),
         }
     }
     /// Analyse the entire request, including the carried presentation budget.
@@ -673,6 +702,9 @@ impl Request {
                 return Err(Error::UnsupportedChecks);
             }
         }
+        if let Some(policy) = &self.checks.signed_status {
+            policy.check(self)?;
+        }
         if let Some(status) = &self.checks.status {
             if !(1..=MAX_KEYS).contains(&status.accepted.len()) {
                 return Err(Error::UnsupportedChecks);
@@ -692,6 +724,9 @@ impl Request {
     // generation. It does not need a second blank synthesis for a preview.
     pub(crate) fn shape_for_generation(&self) -> Result<Shape> {
         check_issuer_width(&self.issuers)?;
+        if let Some(policy) = &self.checks.signed_status {
+            policy.check(self)?;
+        }
         self.compile_plan(&mut ResourceReport::default())
             .map(|(_, shape)| shape)
     }
@@ -743,7 +778,8 @@ impl Request {
             && (self.min_credentials != 1
                 || self.max_credentials != 1
                 || self.checks.validity_time.is_none()
-                || self.checks.status.as_ref().is_none_or(|s| s.allow_missing)
+                || (self.checks.signed_status.is_none()
+                    && self.checks.status.as_ref().is_none_or(|s| s.allow_missing))
                 || self.checks.holder_binding.as_deref() != Some(&[]))
         {
             return Err(Error::UnsupportedChecks);

@@ -85,7 +85,8 @@ pub const MAX_INPUTS: usize = 256;
 /// 5. `cutoff`: the date bound, only without a compiled program.
 /// 6. `issuer_only`: only for the date column scan.
 /// 7. `allow_missing`, then `MAX_KEYS` accepted snapshot digests padded with
-///    zero, only with status checks.
+///    zero, only for digest pins. Signed status instead supplies the
+///    issuer-specific list inputs derived from the authenticated summaries.
 /// 8. `issuers`: `MAX_KEYS` authorization digests padded with zero.
 /// 9. `revealed`: one signed digest per slot, only for linkable suites.
 /// 10. `release`: query constants, then the decoded result padded with zero.
@@ -240,6 +241,7 @@ pub struct Statement {
     pub issuer_only: bool,
     pub allow_missing: bool,
     pub snapshots: [Option<Fr>; MAX_KEYS],
+    pub signed_lists: Vec<Fr>,
     pub answer: bool,
     pub commitment: Point,
 }
@@ -250,6 +252,7 @@ impl Statement {
                 .program
                 .as_ref()
                 .map_or_else(Default::default, |p| p.blank()),
+            signed_lists: crate::status::signed::blank(&shape),
             shape,
             context: Default::default(),
             digest: Default::default(),
@@ -366,8 +369,18 @@ impl Statement {
             ]
         });
         let status = req.checks.status.as_ref();
+        let signed_lists = if let Some(policy) = &req.checks.signed_status {
+            // Include the complete policy even for local proof calls with
+            // a caller-supplied request digest.
+            h.update(b"EXACTSL1");
+            frame(&mut h, &crate::compact_json(&policy.json()));
+            policy.inputs()
+        } else {
+            vec![]
+        };
         Self {
             shape: req.shape_for(plan),
+            signed_lists,
             release,
             context: limbs(&h.finalize().into()),
             digest: limbs(&req.digest),
@@ -431,7 +444,9 @@ impl Statement {
             self.cutoff.into(),
             self.issuer_only.into(),
         ]);
-        if self.shape.status {
+        if self.shape.signed {
+            words.extend(&self.signed_lists);
+        } else if self.shape.status {
             words.push(self.allow_missing.into());
             for d in self.snapshots {
                 words.extend([d.unwrap_or_default(), d.is_some().into()]);
@@ -458,8 +473,10 @@ impl Statement {
             minimum: self.minimum.into(),
             cutoff: scan.then(|| self.cutoff.into()),
             issuer_only: (scan && !shape.subject).then(|| self.issuer_only.into()),
-            allow_missing: shape.status.then(|| self.allow_missing.into()),
-            snapshots: if shape.status {
+            allow_missing: (shape.status && !shape.signed).then(|| self.allow_missing.into()),
+            snapshots: if shape.signed {
+                self.signed_lists.clone()
+            } else if shape.status {
                 self.snapshots.map(Option::unwrap_or_default).to_vec()
             } else {
                 vec![]

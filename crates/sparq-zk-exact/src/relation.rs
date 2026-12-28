@@ -93,6 +93,7 @@ pub struct Slot {
     pub binding: Signature,
     pub entries: [Option<Entry>; MAX_ENTRIES],
     pub status_digest: Fr,
+    pub status_root: usize,
     pub paths: [Path; MAX_ENTRIES],
 }
 
@@ -119,6 +120,7 @@ impl Slot {
             binding: Default::default(),
             entries: [None; MAX_ENTRIES],
             status_digest: Default::default(),
+            status_root: 0,
             paths: Default::default(),
         }
     }
@@ -308,8 +310,12 @@ impl ConstraintSynthesizer<Fr> for Relation {
             // Exactly one real tuple per live slot. No selection for padding.
             let mut chosen = constant(0);
             let mut choices = constant(0);
+            let mut issuer_position = constant(0);
             for (i, row) in public.issuers.iter().enumerate() {
                 let weight = Wire::from(boolean(slot.selected && slot.index == i)?);
+                if x.shape.signed {
+                    issuer_position += &weight * Fr::from((i + 1) as u64);
+                }
                 choices += &weight;
                 chosen += weight * row;
             }
@@ -410,7 +416,16 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 w.conditional_enforce_equal(&zero, &off)?;
             }
             check_times(&stamps, &public.times, &live)?;
-            let status = if x.shape.status {
+            let status = if x.shape.signed {
+                status::signed::check(
+                    &cs,
+                    slot,
+                    &live,
+                    &issuer_position,
+                    &public.snapshots,
+                    &x.shape,
+                )?
+            } else if x.shape.status {
                 status::check(
                     cs.clone(),
                     &slot.entries,
@@ -418,6 +433,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                     &live,
                     &allow,
                     &public.snapshots,
+                    None,
                 )?
             } else {
                 let d = alloc(slot.status_digest)?;

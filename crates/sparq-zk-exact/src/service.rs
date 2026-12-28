@@ -21,7 +21,7 @@ const VC: &str = "https://www.w3.org/2018/credentials#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub(crate) const MAX_PRESENTATION: usize = 1 << 20;
-const MAX_REQUEST: usize = 65536;
+pub(crate) const MAX_REQUEST: usize = 65536;
 
 fn mb(b: &[u8]) -> String {
     format!("u{}", URL_SAFE_NO_PAD.encode(b))
@@ -62,7 +62,10 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    let mut params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    if let Some(policy) = &r.checks.signed_status {
+        params["signedStatus"] = policy.json();
+    }
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -530,7 +533,8 @@ impl StoredRequest {
         } else {
             None
         };
-        let checks = Checks {
+        let mut checks = Checks {
+            signed_status: None,
             validity_time: stamp("validityTime")?,
             earliest_created: stamp("earliestCreated")?,
             holder_binding,
@@ -556,6 +560,10 @@ impl StoredRequest {
                 .ok_or(Error::Encoding)
         };
         let params = &doc["proofMethod"][0]["parameters"];
+        checks.signed_status = params
+            .get("signedStatus")
+            .map(|v| crate::SignedStatus::parse(v, &issuers))
+            .transpose()?;
         let count = |k: &str| {
             params[k]
                 .as_u64()
