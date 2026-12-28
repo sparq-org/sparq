@@ -35,6 +35,10 @@
 //!   missing child, and a block set whose size disagrees with `chunk_count`
 //!   (§8.3 "implementations reject … duplicate `(object, chunk)` positions").
 //!
+//! [`open_object`] opens a block set held in memory. [`open_object_to`] walks the
+//! same tree against a [`BlockStore`], fetching blocks on demand and writing the
+//! plaintext to a sink.
+//!
 //! ## Honesty / audit boundary
 //!
 //! As with the rest of this crate, these properties are **designed/intended,
@@ -71,7 +75,9 @@ use crate::error::{Error, Result};
 use crate::ids::{BlockId, CommitId, ObjectId, Secret32};
 use crate::suite::AEAD_NONCE_LEN;
 use rand_core::{OsRng, RngCore};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
 /// The chunk index reserved for an object's Merkle **root** node block. No other
 /// block of the object may occupy it, so a leaf can never be presented as a root.
@@ -478,11 +484,35 @@ pub fn seal_object_deterministic(
 // Open
 // ===========================================================================
 
+/// Where [`open_object_to`] fetches blocks from: an in-memory map, a local
+/// database, or a client asking a broker.
+///
+/// The store is **untrusted**. It may be missing blocks or return wrong ones;
+/// every returned envelope is checked against the block id, position and digest
+/// its encrypted parent recorded before it is decrypted. What the opener cannot
+/// bound is the envelope a store hands it, so an implementation that receives
+/// bytes from a peer must decode them under [`Limits`]
+/// ([`BlockEnvelope::decode`]).
+pub trait BlockStore {
+    /// Fetch the block with this id: `Ok(None)` if the store does not hold it,
+    /// [`Error::Store`] if it could not find out. One open asks for each id at
+    /// most once.
+    fn get(&mut self, id: &BlockId) -> Result<Option<BlockEnvelope>>;
+}
+
+/// An in-memory store, over owned or borrowed envelopes.
+impl<B: Borrow<BlockEnvelope>> BlockStore for BTreeMap<BlockId, B> {
+    fn get(&mut self, id: &BlockId) -> Result<Option<BlockEnvelope>> {
+        Ok(BTreeMap::get(self, id).map(|b| b.borrow().clone()))
+    }
+}
+
 /// Verify a Merkle-linked block set and reassemble the object plaintext.
 ///
 /// `blocks` is **exactly** the object's block set, in any order, including
-/// `root`; a caller holding a larger store filters it by `object_id` first. Any
-/// extra, duplicate, or missing block is rejected rather than ignored.
+/// `root`; a caller holding a larger store filters it by `object_id` first, or
+/// uses [`open_object_to`], which fetches from it. Any extra, duplicate, or
+/// missing block is rejected rather than ignored.
 ///
 /// Every child is checked against the digest, block id, chunk index, object id,
 /// and chunk count its **encrypted parent** recorded, so a substituted,
@@ -495,16 +525,7 @@ pub fn open_object(
     blocks: &[BlockEnvelope],
     limits: ObjectLimits,
 ) -> Result<Vec<u8>> {
-    if root.chunk_index != ROOT_CHUNK_INDEX {
-        return Err(Error::Schema("object root is not chunk 0"));
-    }
-    if root.chunk_count < 2 {
-        return Err(Error::Schema("object chunk count must include a root and a leaf"));
-    }
-    if root.chunk_count > limits.max_blocks {
-        return Err(Error::LimitExceeded("object block count exceeds limit"));
-    }
-
+    check_root(root, &limits)?;
     if blocks.len() as u64 != root.chunk_count {
         return Err(Error::Schema("object block set size does not match chunk count"));
     }
@@ -530,50 +551,177 @@ pub fn open_object(
         return Err(Error::Schema("object root differs from the block set entry with its id"));
     }
 
+    open_object_to(k_read, ctx, root, &mut index, Vec::new(), limits)
+}
+
+/// Open an object by walking its Merkle tree from `root`, fetching each block
+/// from `store` only when the walk reaches it and writing leaf plaintext to
+/// `sink` in object order. Returns the (flushed) sink once the whole object has
+/// checked out.
+///
+/// The checks are those of [`open_object`], except that a store may hold blocks
+/// of other objects: what must be exact is the set *reachable from the root*,
+/// `chunk_count` blocks, each referenced once.
+///
+/// `root` itself has no parent to vouch for it: opening it shows only that a
+/// holder of `k_read` sealed it in this context. A caller that got it from an
+/// untrusted store and knows which object it wants compares
+/// [`BlockEnvelope::commit_id`] with the expected value first.
+///
+/// # Bytes already written when this fails
+///
+/// Each leaf is authenticated before it is written, but whether the object is
+/// complete and well-formed is only known at the end. **Output is not to be
+/// trusted, or acted on, until this returns `Ok`**: after an error the sink may
+/// hold a truncated object. That is why the sink is taken by value and given
+/// back only on success; on error it is dropped. Pass one that discards its
+/// content on drop, such as a `Vec` or a self-deleting temporary file. Dropping
+/// is not enough for a named file, whose content stays, and dropping a
+/// [`BufWriter`](std::io::BufWriter) *writes its buffer out*: the caller must
+/// then delete the file on `Err`. A caller that passes `&mut sink` likewise
+/// does the discarding itself.
+///
+/// # Memory
+///
+/// Working copies of one block, the child lists of one root-to-leaf path (at
+/// most `limits.max_level` lists of `limits.cbor.max_array_len` entries), and a
+/// fixed-size record per block, of which there are at most `limits.max_blocks`.
+/// Neither the block set nor the plaintext is held, so raising
+/// `limits.max_plaintext_len` for a large object costs no memory here.
+///
+/// ```
+/// use sparq_e2ee_ng::envelope::{BlockContext, BlockEnvelope, ObjectKind};
+/// use sparq_e2ee_ng::ids::{BlockId, BranchId, Epoch, ObjectId, RepoId, Secret32};
+/// use sparq_e2ee_ng::object::{open_object_to, seal_object, ObjectLimits};
+/// use std::collections::BTreeMap;
+///
+/// let k_read = Secret32::random();
+/// let ctx = BlockContext {
+///     repo: RepoId::random(),
+///     branch: BranchId::random(),
+///     epoch: Epoch(0),
+///     kind: ObjectKind::Snapshot,
+/// };
+/// let sealed = seal_object(&k_read, &ctx, &ObjectId::random(), &[7u8; 200_000])?;
+/// let root = sealed.root()?.clone();
+/// // Any `BlockStore`; a map is one.
+/// let mut store: BTreeMap<BlockId, BlockEnvelope> =
+///     sealed.blocks.into_iter().map(|b| (b.block_id, b)).collect();
+///
+/// let out = open_object_to(
+///     &k_read, &ctx, &root, &mut store, Vec::new(), ObjectLimits::default(),
+/// )?;
+/// assert_eq!(out, [7u8; 200_000]);
+/// # Ok::<(), sparq_e2ee_ng::Error>(())
+/// ```
+pub fn open_object_to<S: BlockStore + ?Sized, W: Write>(
+    k_read: &Secret32,
+    ctx: &BlockContext,
+    root: &BlockEnvelope,
+    store: &mut S,
+    sink: W,
+    limits: ObjectLimits,
+) -> Result<W> {
+    check_root(root, &limits)?;
     let mut opener = Opener {
         k_read,
         ctx,
         object: root.object_id,
         chunk_count: root.chunk_count,
-        index,
-        visited: BTreeSet::new(),
-        positions: BTreeSet::new(),
+        store,
+        visited: BTreeSet::from([root.block_id]),
+        positions: BTreeSet::from([root.chunk_index]),
         limits,
-        out: Vec::new(),
+        sink,
+        written: 0,
     };
-    opener.visited.insert(indexed_root.block_id);
-    opener.positions.insert(indexed_root.chunk_index);
-    opener.visit(indexed_root, None)?;
+    let node = opener.open_node(root)?;
+    opener.visit(node, None)?;
 
     // Completeness: exactly the declared number of blocks was reachable.
     if opener.visited.len() as u64 != root.chunk_count {
         return Err(Error::Schema("object block count does not match chunk count"));
     }
-    Ok(opener.out)
+    opener.sink.flush().map_err(|e| Error::Sink(e.kind()))?;
+    Ok(opener.sink)
 }
 
-struct Opener<'a> {
+/// What can be rejected from the root's clear fields alone, before any work.
+fn check_root(root: &BlockEnvelope, limits: &ObjectLimits) -> Result<()> {
+    if root.chunk_index != ROOT_CHUNK_INDEX {
+        return Err(Error::Schema("object root is not chunk 0"));
+    }
+    if root.chunk_count < 2 {
+        return Err(Error::Schema("object chunk count must include a root and a leaf"));
+    }
+    if root.chunk_count > limits.max_blocks {
+        return Err(Error::LimitExceeded("object block count exceeds limit"));
+    }
+    Ok(())
+}
+
+struct Opener<'a, S: ?Sized, W> {
     k_read: &'a Secret32,
     ctx: &'a BlockContext,
     object: ObjectId,
     chunk_count: u64,
-    index: BTreeMap<BlockId, &'a BlockEnvelope>,
+    store: &'a mut S,
     visited: BTreeSet<BlockId>,
     positions: BTreeSet<u64>,
     limits: ObjectLimits,
-    out: Vec<u8>,
+    sink: W,
+    written: usize,
 }
 
-impl Opener<'_> {
-    /// Open one Merkle node and everything under it, appending leaf plaintext to
-    /// `out` in object order. Returns the subtree's plaintext length.
+impl<S: BlockStore + ?Sized, W: Write> Opener<'_, S, W> {
+    fn open_node(&self, env: &BlockEnvelope) -> Result<Node> {
+        Node::decode(&open_block(self.k_read, self.ctx, env)?, self.limits.cbor)
+    }
+
+    /// Fetch the block a link names and check it against that link. Repeats are
+    /// rejected before the store is asked, so a hostile tree cannot make one open
+    /// fetch more than `chunk_count` blocks.
+    fn fetch(&mut self, link: &ChildLink) -> Result<BlockEnvelope> {
+        if link.chunk_index == ROOT_CHUNK_INDEX {
+            return Err(Error::Schema("only the root may occupy chunk 0"));
+        }
+        if link.chunk_index >= self.chunk_count {
+            return Err(Error::Schema("chunk index is not below the chunk count"));
+        }
+        if !self.visited.insert(link.block) {
+            return Err(Error::Schema("object block referenced more than once"));
+        }
+        if self.visited.len() as u64 > self.chunk_count {
+            return Err(Error::Schema("object has more blocks than its chunk count"));
+        }
+        if !self.positions.insert(link.chunk_index) {
+            return Err(Error::Schema("duplicate (object, chunk) position"));
+        }
+        let child =
+            self.store.get(&link.block)?.ok_or(Error::Schema("object child block is missing"))?;
+        // The digest covers the whole canonical child envelope, so it alone
+        // is binding; the field checks make a mismatch diagnosable.
+        if child.block_id != link.block
+            || child.object_id != self.object
+            || child.chunk_count != self.chunk_count
+            || child.chunk_index != link.chunk_index
+        {
+            return Err(Error::Integrity("child block does not match its merkle link"));
+        }
+        if child.digest() != link.digest {
+            return Err(Error::Integrity("merkle child digest mismatch"));
+        }
+        Ok(child)
+    }
+
+    /// Walk everything under one opened Merkle node, writing leaf plaintext to
+    /// the sink in object order. Returns the subtree's plaintext length.
     ///
     /// `expected_level` is `None` only for the root (whose level is read from
     /// its own authenticated plaintext and bounded by `limits.max_level`).
     /// Because every recursive step decreases the level by exactly one and a
     /// level of `0` is not a node, recursion depth is bounded by `max_level`.
-    fn visit(&mut self, env: &BlockEnvelope, expected_level: Option<u64>) -> Result<u64> {
-        let node = Node::decode(&open_block(self.k_read, self.ctx, env)?, self.limits.cbor)?;
+    fn visit(&mut self, node: Node, expected_level: Option<u64>) -> Result<u64> {
         let level = match expected_level {
             Some(expected) => {
                 if node.level != expected {
@@ -600,43 +748,20 @@ impl Opener<'_> {
 
         let mut subtree_len: u64 = 0;
         for link in &node.children {
-            if link.chunk_index == ROOT_CHUNK_INDEX {
-                return Err(Error::Schema("only the root may occupy chunk 0"));
-            }
-            let child = *self
-                .index
-                .get(&link.block)
-                .ok_or(Error::Schema("object child block is missing"))?;
-            if !self.visited.insert(link.block) {
-                return Err(Error::Schema("object block referenced more than once"));
-            }
-            if self.visited.len() as u64 > self.chunk_count {
-                return Err(Error::Schema("object has more blocks than its chunk count"));
-            }
-            if !self.positions.insert(link.chunk_index) {
-                return Err(Error::Schema("duplicate (object, chunk) position"));
-            }
-            // The digest covers the whole canonical child envelope, so it alone
-            // is binding; the field checks make a mismatch diagnosable.
-            if child.object_id != self.object
-                || child.chunk_count != self.chunk_count
-                || child.chunk_index != link.chunk_index
-            {
-                return Err(Error::Integrity("child block does not match its merkle link"));
-            }
-            if child.digest() != link.digest {
-                return Err(Error::Integrity("merkle child digest mismatch"));
-            }
-
+            let child = self.fetch(link)?;
             let len = if level == 1 {
-                let data = open_block(self.k_read, self.ctx, child)?;
-                if self.out.len().saturating_add(data.len()) > self.limits.max_plaintext_len {
+                let data = open_block(self.k_read, self.ctx, &child)?;
+                self.written = self.written.saturating_add(data.len());
+                if self.written > self.limits.max_plaintext_len {
                     return Err(Error::LimitExceeded("object plaintext exceeds limit"));
                 }
-                self.out.extend_from_slice(&data);
+                self.sink.write_all(&data).map_err(|e| Error::Sink(e.kind()))?;
                 data.len() as u64
             } else {
-                self.visit(child, Some(level - 1))?
+                let child_node = self.open_node(&child)?;
+                // Not held while its subtree is walked.
+                drop(child);
+                self.visit(child_node, Some(level - 1))?
             };
             subtree_len = subtree_len
                 .checked_add(len)

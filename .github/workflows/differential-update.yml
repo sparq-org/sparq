@@ -36,12 +36,8 @@
 # ON FAILURE, each shard uploads the log (which contains `MISMATCH seed=N` lines +
 # the `FIRST FAILING CASE:` block — a complete deterministic repro incl. the exact
 # `update-fuzz --seed-start N --seed-count 1` replay command and the full update
-# sequence) and auto-files the finding via scripts/ci-file-differential-failure.py
-# (GitHub issue + best-effort P1 bug bead), exactly like differential.yml. NOTE:
-# that script's auto-generated `Replay:` one-liner assumes the query fuzzer's
-# `fuzz <start> <count> <category>` CLI; the CORRECT replay command for this lane is
-# embedded verbatim in the FIRST FAILING CASE block it inlines, so the filed issue
-# is still self-sufficient.
+# sequence) and reports the finding (scripts/ci_report_finding.py), exactly like
+# differential.yml. nightly-alerts.yml posts that report on the lane's one open issue.
 #
 # ADJUDICATED DIVERGENCES: the comparator consults bench/differential-divergences.json
 # for classes whose id starts with `update-`. One is adjudicated today —
@@ -80,7 +76,7 @@ on:
 permissions:
   contents: read
 
-# One nightly sweep at a time; never cancel a shard mid bug-filing.
+# One nightly sweep at a time; let a running sweep finish.
 concurrency:
   group: differential-update-${{ github.ref }}
   cancel-in-progress: false
@@ -100,9 +96,6 @@ jobs:
     name: nightly UPDATE differential (sparq vs Oxigraph, ${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write # best-effort .beads bug-bead commit-back (fail-soft on GH013)
-      issues: write # auto-file the finding as a GitHub issue with the repro inline
     strategy:
       # Run both shards even if one finds a bug.
       fail-fast: false
@@ -182,62 +175,22 @@ jobs:
           # command and the whole update sequence). pipefail keeps the exit code.
           ./target/release-fast/sparq-bench update-fuzz --seed-start "$START" --seed-count "$COUNT" 2>&1 \
             | tee "$RUNNER_TEMP/update-fuzz-log.txt"
-      # ── failure path: preserve the repro + auto-file the finding ────────────────
-      - name: Auto-file the finding (GitHub issue + P1 bug bead, deduped)
+      # ── failure path: report + preserve the repro ───────────────────────────────
+      - name: Report the finding (nightly-alerts.yml puts it on the lane's issue)
         if: failure()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          SHARD: update-${{ matrix.name }}
+          SHARD: ${{ matrix.name }}
           START: ${{ steps.window.outputs.start }}
           COUNT: ${{ steps.window.outputs.count }}
         run: |
-          set -euo pipefail
-          python3 scripts/ci-file-differential-failure.py --self-test
-          python3 scripts/ci-file-differential-failure.py \
-            --log "$RUNNER_TEMP/update-fuzz-log.txt" \
-            --shard "$SHARD" \
-            --category update \
-            --mode baseline \
-            --seed-start "${START:-unknown}" \
-            --count "${COUNT:-unknown}" \
-            --out-dir "$RUNNER_TEMP/differential-update-repro" \
-            --jsonl .beads/issues.jsonl \
-            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-      - name: Commit the new bug bead back to main (best-effort; fail-soft on ruleset-blocked push)
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHARD: update-${{ matrix.name }}
-        run: |
-          set -euo pipefail
-          if git diff --quiet -- .beads/issues.jsonl; then
-            echo "no bead appended (deduped or filing skipped) — nothing to commit."
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add .beads/issues.jsonl
-          git commit -m "chore(beads): auto-file update-differential P1 bug bead (${SHARD}) [skip ci]" \
-                     -m "Nightly UPDATE differential lane finding (sq-3dyje.4)."
-          # Best-effort push, exactly the differential.yml fail-soft pattern: the
-          # protected-main ruleset (GH013) rejects direct pushes until a bypass
-          # exists (sq-roe3); the GitHub issue filed above is the reliable channel.
-          set +e
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
-          push_rc=$?
-          set -e
-          if [ "$push_rc" -ne 0 ]; then
-            echo "::warning title=update-differential bead push declined::Could not push the auto-filed bug bead to protected main (git push exit ${push_rc}; likely GH013 ruleset rejection). The GitHub issue filed in the previous step is the durable record; the orchestrator beads it on the next issue sweep."
-            exit 0
-          fi
-          echo "pushed the auto-filed bug bead to main."
+          python3 scripts/ci_report_finding.py --log "$RUNNER_TEMP/update-fuzz-log.txt" \
+            --title "UPDATE, sparq vs Oxigraph, shard $SHARD" \
+            --replay "cargo run -p sparq-bench --release -- update-fuzz --seed-start {seed} --seed-count {count}" \
+            --seed-start "$START" --count "$COUNT"
       - name: Upload the repro artifact (log + parsed seed/sequence)
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: differential-update-repro-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/update-fuzz-log.txt
-            ${{ runner.temp }}/differential-update-repro/
+          path: ${{ runner.temp }}/update-fuzz-log.txt
           if-no-files-found: warn
