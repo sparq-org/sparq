@@ -207,7 +207,7 @@ jobs:
       # Issue #1740 regression guard: gui/e2e/run-e2e.mjs must NOT hard-code a browserName
       # capability (WebKitGTK >= 2.48 hard-rejects a mismatching one, 0-byte driver log).
       # The script's version-logging half is a no-op here; `tauri-e2e` runs it for that.
-      - name: Drift tripwire — browserName regression guard (issue #1740)
+      - name: "Drift tripwire — browserName regression guard (issue #1740)"
         run: bash scripts/ci/tauri-driver-drift-tripwire.sh
 
       # Determinism gates: no arbitrary time-based waits in the tauri-driver harness, and no

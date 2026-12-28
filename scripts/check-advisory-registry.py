@@ -10,7 +10,7 @@
 # (`\b(advisory|informational)\b`), which silently neutralised four real gates (#3773).
 # This checker is the registry's integrity gate.
 #
-# Checks FOUR directions across .github/workflows/*.yml:
+# Checks SIX directions across .github/workflows/*.yml:
 #
 #  C2: every job whose NAME matches \b(advisory|informational)\b must have an entry
 #      in .github/advisory-registry.json with {owner_bead, promotion_criteria,
@@ -37,6 +37,17 @@
 #      catches STALE entries whose job was deleted or renamed away, an entry with NO
 #      identity pair at all, and a key with no literal anchor outside its
 #      `${{ … }}` expressions.
+#
+#  C5: a job that is NOT in the registry gates, so nothing in it may discard a failure
+#      without a `swallow-ok: <reason>` comment on the same line or directly above:
+#      `continue-on-error:` with any value but `false`; in a `run:` body, a command
+#      followed by `|| true`, `|| :`, `|| echo …` or `|| exit 0`, unless every command
+#      it covers only prints or cleans up (QUIET_COMMANDS); and `set +e` with no later
+#      read of `$?` or `PIPESTATUS`. Command substitutions are not covered: their
+#      output, not their status, is what the script goes on to use.
+#
+#  C6: an unquoted `name:` must not contain ` #`. YAML ends the scalar there, so GitHub
+#      shows, and every by-name check sees, a truncated name.
 #
 # #3774 review (gpt-5.6-sol) — the two C4 holes that reached this file:
 #   (a) C4 used to `continue` past an identity-less entry "already reported by C2".
@@ -207,7 +218,7 @@ def _strip_shell_comments(line: str) -> str:
     return re.split(r"\s#", line, maxsplit=1)[0].rstrip()
 
 
-def extract_run_commands(block_text: str) -> list[str]:
+def extract_run_commands(block_text: str, keep_comments: bool = False) -> list[str]:
     """Return the shell text of every `run:` step in a job block.
 
     #3773 — classification must read what the job RUNS, not its prose. The
@@ -217,6 +228,7 @@ def extract_run_commands(block_text: str) -> list[str]:
     likewise not invocations. Handles inline `run: cmd` and block scalars
     (`run: |` / `run: >`), whose body is every following more-indented line.
     """
+    strip = str if keep_comments else _strip_shell_comments
     commands: list[str] = []
     lines = block_text.splitlines()
     i = 0
@@ -229,14 +241,14 @@ def extract_run_commands(block_text: str) -> list[str]:
         indent, inline = match.group(1), match.group(2).strip()
         i += 1
         if inline and inline not in ("|", ">", "|-", ">-", "|+", ">+"):
-            commands.append(_strip_shell_comments(inline))
+            commands.append(strip(inline))
             continue
         body: list[str] = []
         while i < len(lines):
             line = lines[i]
             if line.strip() and (len(line) - len(line.lstrip())) <= len(indent):
                 break
-            body.append(_strip_shell_comments(line))
+            body.append(strip(line))
             i += 1
         commands.append("\n".join(body))
     return commands
@@ -306,6 +318,66 @@ def find_gate_scripts_in_block(block_text: str,
 
 
 # ---------------------------------------------------------------------------
+# C5 / C6 — discarded failures and truncated names
+# ---------------------------------------------------------------------------
+
+SWALLOW_OK_RE = re.compile(r"#.*\bswallow-ok: *\S")
+CONTINUE_ON_ERROR_RE = re.compile(r"^\s*(?:- )?continue-on-error:\s*(?!false\b)\S")
+SWALLOW_RE = re.compile(r"\|\|\s*(?:true\b|:(?=\s|$)|echo\b|exit 0\b|\{[^}]*\bexit 0\b)")
+# Commands whose failure loses nothing but output or cleanup.
+QUIET_COMMANDS = frozenset(
+    "[ cat done echo find grep head kill ls pkill printf read sed tail tr".split()
+)
+QUIET_GIT = ("git show", "git rebase --abort")
+TRUNCATED_NAME_RE = re.compile(r"^\s*(?:- )?name:\s+(?![\"'|>])\S.*?\s#")
+
+
+def _is_quiet(command: str) -> bool:
+    """Is every command in this `a | b && c || d` list a print or a cleanup?"""
+    parts = [p.strip(" {(\"") for p in re.split(r"\|\|?|&&|;", command)]
+    return all(
+        p.split()[0] in QUIET_COMMANDS or p.startswith(QUIET_GIT) for p in parts if p
+    )
+
+
+def find_swallows(block_text: str) -> list[str]:
+    """Every construct in a job block that discards a failure and carries no waiver."""
+    hits: list[str] = []
+    waived = False  # by the comment lines directly above
+    for line in block_text.splitlines():
+        if CONTINUE_ON_ERROR_RE.match(line) and not (waived or SWALLOW_OK_RE.search(line)):
+            hits.append(line.strip())
+        waived = line.lstrip().startswith("#") and (waived or bool(SWALLOW_OK_RE.search(line)))
+    for body in extract_run_commands(block_text, keep_comments=True):
+        # One logical line per command: join `\\` continuations and a leading `||`.
+        lines = re.sub(r"\\\n\s*|\n\s*(?=\|\|)", " ", body).splitlines()
+        waived = False
+        for i, raw in enumerate(lines):
+            line = _strip_shell_comments(raw).strip()
+            waived = waived or bool(SWALLOW_OK_RE.search(raw))
+            if not line:
+                waived = waived and raw.lstrip().startswith("#")
+                continue
+            swallow = SWALLOW_RE.search(line)
+            discards = (
+                swallow
+                and not re.match(r"\w+=\"?\$\(", line)
+                and not _is_quiet(line[: swallow.start()])
+            )
+            blind = re.match(r"set \+e\b", line) and not re.search(
+                r"\$\?|PIPESTATUS", "\n".join(lines[i + 1 :])
+            )
+            if (discards or blind) and not waived:
+                hits.append(line)
+            waived = False
+    return hits
+
+
+def find_truncated_names(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if TRUNCATED_NAME_RE.match(line)]
+
+
+# ---------------------------------------------------------------------------
 # Registry loading
 # ---------------------------------------------------------------------------
 
@@ -333,7 +405,7 @@ def check_workflows(root: Path) -> list[str]:
     """Scan all workflow files under root/.github/workflows.
 
     Returns a list of human-readable offence descriptions (empty = clean).
-    Each entry is prefixed with C2, C3 or C4 to identify the violated direction.
+    Each entry is prefixed with C2 to C6 to identify the violated direction.
     """
     registry = load_registry(root)
     wf_dir = root / ".github" / "workflows"
@@ -342,6 +414,7 @@ def check_workflows(root: Path) -> list[str]:
 
     npm_scripts = load_npm_scripts(root)
     offences: list[str] = []
+    declared = {(e.get("workflow"), e.get("job_id")) for e in registry.values()}
     # (workflow file, job_id) -> job name, for the C4 identity binding below.
     live_jobs: dict[tuple[str, str], str] = {}
 
@@ -353,9 +426,15 @@ def check_workflows(root: Path) -> list[str]:
         except OSError:
             continue
 
+        offences += [f"C6: {path.name}: {n!r} is cut at ` #`" for n in find_truncated_names(text)]
         for job in parse_jobs(text):
             job_name = job["name"]
             live_jobs[(path.name, job["id"])] = job_name
+            if (path.name, job["id"]) not in declared:
+                offences += [
+                    f"C5: {path.name}: gating job {job['id']!r} discards a failure: {hit[:120]!r}"
+                    for hit in find_swallows(job["block_text"])
+                ]
             if not ADVISORY_RE.search(job_name):
                 continue  # Not an advisory/informational job.
 
@@ -778,6 +857,51 @@ def _run_command_extraction_cases() -> int:
     return failures
 
 
+def _swallow_cases() -> int:
+    """C5 / C6: what counts as a discarded failure, and what waives it."""
+    def step(*body: str) -> str:
+        return "      - run: |\n" + "".join(f"          {line}\n" for line in body)
+
+    cases = [
+        ("step continue-on-error", "        continue-on-error: true\n", 1),
+        ("job continue-on-error expression", "    continue-on-error: ${{ matrix.soft }}\n", 1),
+        ("continue-on-error: false", "        continue-on-error: false\n", 0),
+        ("waived on the line", "    continue-on-error: true # swallow-ok: why\n", 0),
+        ("waived above", "    # swallow-ok: why,\n    # at length\n    continue-on-error: true\n", 0),
+        ("waiver without a reason", "    continue-on-error: true # swallow-ok:\n", 1),
+        ("waiver does not reach past a key",
+         "    # swallow-ok: why\n    timeout-minutes: 3\n    continue-on-error: true\n", 1),
+        ("|| true", step("cargo test || true"), 1),
+        ("|| echo", step("./scripts/fetch.sh   || echo 'WARN'"), 1),
+        ("|| { ...; exit 0; }", step("python3 x.py || { echo no; exit 0; }"), 1),
+        ("|| true on the next line", step("cargo test \\", "  --lib \\", "  || true"), 1),
+        ("inline run", "      - run: npm test || :\n", 1),
+        ("a quiet command hides a loud one", step("cargo test | tail -3 || true"), 1),
+        ("|| rc=$? keeps the status", step("cargo test || rc=$?"), 0),
+        ("quiet commands", step("grep x log | tail -3 || true", "pkill -9 cbmc || true"), 0),
+        ("substitution", step('n="$(cargo tree | grep -c x || true)"'), 0),
+        ("commented out", step("# cargo test || true"), 0),
+        ("run waived above", step("# swallow-ok: why", "cargo test || true"), 0),
+        ("waiver covers one command", step("# swallow-ok: why", "a || true", "b || true"), 1),
+        ("set +e, status never read", step("set +e", "cargo test", "echo done"), 1),
+        ("set +e, status read", step("set +e", "cargo test", "rc=$?"), 0),
+    ]
+    results = [(f"C5 {n}", len(find_swallows(text)), want) for n, text, want in cases]
+    results += [
+        (f"C6 {name}", len(find_truncated_names(name)), want)
+        for name, want in (
+            ("      - name: a gate (sq-x, #12)", 1),
+            ('      - name: "a gate (sq-x, #12)"', 0),
+            ("      - name: a gate (#12)", 0),
+        )
+    ]
+    failures = 0
+    for label, got, want in results:
+        print(f"  [{'PASS' if got == want else 'FAIL'}] {label}: {got} (want {want})")
+        failures += got != want
+    return failures
+
+
 def self_test() -> int:
     """Hermetic self-test exercising both violation classes and their negatives.
 
@@ -893,6 +1017,7 @@ def self_test() -> int:
 
     failures += _c4_cases()
     failures += _run_command_extraction_cases()
+    failures += _swallow_cases()
 
     if failures:
         print(f"\nself-test: {failures} case(s) FAILED")
@@ -929,7 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
 
     offences = check_workflows(args.root)
     if not offences:
-        print("check-advisory-registry: all clear (C2 + C3 + C4)")
+        print("check-advisory-registry: all clear (C2 to C6)")
         return 0
 
     print(f"check-advisory-registry: {len(offences)} offence(s):\n")
@@ -953,6 +1078,11 @@ def main(argv: list[str] | None = None) -> int:
         "outside any ${{ … }} expression. Re-key the entry after a rename, delete a "
         "stale entry, add the missing workflow/job_id, or frame the expression."
     )
+    print(
+        "  C5: let the command fail the step, or state why its failure must not with a "
+        "`# swallow-ok: <reason>` comment on the line or directly above it."
+    )
+    print("  C6: put the whole name in double quotes.")
     return 1
 
 

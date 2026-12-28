@@ -110,7 +110,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.v.outputs.version }}
         run: python3 scripts/check-release-source.py --tag "$RELEASE_TAG"
-      - name: Publish-cadence guard (fail-closed minimum release interval, #2552)
+      - name: "Publish-cadence guard (fail-closed minimum release interval, #2552)"
         env:
           # Via env, never string-interpolated into the shell: a tag name is attacker-
           # controlled text and `run:` interpolation would splice it into the command.
@@ -468,6 +468,7 @@ jobs:
     # still ships every working bundle + its SLSA attestation. `release` names the installers that
     # are present and the ones that are missing in the release notes (#3772). Flip a row's `soft`
     # to `false` to make it block.
+    # swallow-ok: the rows are soft on purpose, as described above.
     continue-on-error: ${{ matrix.soft }}
     # SLSA build-provenance attestation over the produced bundles needs the OIDC token +
     # attestation write; read-only on the repo otherwise (uploads a workflow artifact, the

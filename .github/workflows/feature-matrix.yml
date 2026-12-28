@@ -214,10 +214,9 @@ jobs:
         # scans crates/ (checked out above). At ZERO annotations this is a no-op green.
         run: python3 scripts/feature-matrix-tiers.py --enforce
       - name: Structural guard C1 — feature-gated test execution (sq-qcnn.31)
-        # sq-qcnn.31: Fail-closed guard — every feature-gated test module or
-        # target (tests/ files with #![cfg(feature = "F")] inner attributes, OR [[test]]/
-        # [[bench]] Cargo.toml entries with required-features) MUST map to a CI executor
-        # (a feature-matrix leg, a coverage.sh case arm) or an explicit entry in
+        # sq-qcnn.31: Fail-closed guard — every feature-gated test MUST map to a CI executor
+        # (a feature-matrix leg, a coverage.sh case arm, a workflow `cargo test` line) or an
+        # explicit entry in
         # scripts/check-feature-test-execution.allowlist.json. A gated test with no
         # executor and no allowlist entry fails this gating job immediately — silently-
         # never-running tests are structurally impossible from the first commit they are
@@ -572,6 +571,11 @@ jobs:
         run: cargo build -p sparq-lws-core --no-default-features
       - name: Test core tier — route absence plus LDP CRUD and WAC
         run: cargo test -p sparq-lws-core --no-default-features
+      - name: Test storage selection with the embedded store but no blob backend
+        # The tests under cfg(all(embedded-sparq, not(blob-fs))): both are default-on.
+        run: >-
+          cargo test -p sparq-lws-core --no-default-features --features embedded-sparq
+          --bins --test storage_boot
       - name: Assert endpoint-only dependencies are absent from the core tier
         run: |
           set -euo pipefail
@@ -633,6 +637,12 @@ jobs:
         run: cargo build -p sparq-server --no-default-features
       - name: Test (-p sparq-server --no-default-features) — the still-compiled pure-serialiser suites
         run: cargo test -p sparq-server --no-default-features
+      - name: Test the server without its other default features
+        # The tests under cfg(not(jsonld)), cfg(not(explain-json)) and cfg(not(service)).
+        run: >-
+          cargo test -p sparq-server --no-default-features
+          --features server,federation-descriptors --test jsonld_content_negotiation
+          --test explain_metrics --test federation_descriptors
       - name: Rustdoc (-p sparq-server --no-default-features, -D warnings)
         # sq-d661l: the repo-wide rustdoc gate (ci.yml) runs --all-features, where
         # an intra-doc link from an ALWAYS-compiled doc-comment to a `server`-gated item
@@ -702,6 +712,8 @@ jobs:
         run: cargo test -p sparq-geo --no-default-features
       - name: Doctests (-p sparq-geo --no-default-features --doc) — sq-wo5jw regression lane
         run: cargo test -p sparq-geo --no-default-features --doc
+      - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
+        run: cargo test -p sparq-text --no-default-features
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from
         # an always-compiled doc-comment to an `engine`-gated item RESOLVES — the break
