@@ -139,7 +139,10 @@ fn seeded(graph: &Graph, patterns: &[TriplePattern], outer: &Bindings) -> Result
     };
     #[allow(unused_mut)]
     let mut accept = cost * SEED_MARGIN < cold;
-    let mut work = scan.max((cost * SEED_MARGIN) as usize);
+    // The estimate without the keys follows one greedy order, and another plan
+    // can be far cheaper. Every plan reads the smallest scan, so the lookups
+    // may not cost much more than that either.
+    let mut work = scan.max((cost * SEED_MARGIN) as usize).min(scan * BIND_PROBE_COST);
     #[cfg(test)]
     {
         accept |= ALWAYS.get() || OPTIMISTIC.get();

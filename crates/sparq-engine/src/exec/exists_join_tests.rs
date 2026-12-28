@@ -1,4 +1,4 @@
-use super::exists_join::{BATCHED, DISABLED, PAIRS};
+use super::exists_join::{BATCHED, CANCEL_AT, DISABLED, HASHED, PAIRS, POLLED};
 use super::*;
 
 const PREFIX: &str = "PREFIX : <http://ex/> ";
@@ -218,6 +218,26 @@ fn keys_with_many_matches_do_not_drive_the_inner_pattern() {
     assert_eq!(seeds(&g, q), (0, 1));
 }
 
+/// The greedy order starts at the smallest pattern and expands every city, but
+/// another plan starts at the award and reads little. The estimate for the
+/// keys looks good only against the first of them.
+#[test]
+fn lookups_stop_soon_if_a_cheaper_plan_may_exist() {
+    let mut nt = String::new();
+    for i in 0..20000 {
+        nt.push_str(&format!("<http://ex/m{i}> <http://ex/livesIn> <http://ex/c{}> .\n", i % 4));
+    }
+    for i in 0..400 {
+        nt.push_str(&format!("<http://ex/m{}> <http://ex/award> <http://ex/w{}> .\n", i * 47, i % 4));
+    }
+    for i in 0..100 {
+        nt.push_str(&format!("<http://ex/a{i}> <http://ex/locatedIn> <http://ex/c{}> .\n", i % 4));
+    }
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    let q = "SELECT ?a { VALUES ?a { :a1 :a2 } FILTER EXISTS { ?a :locatedIn ?c . ?z :livesIn ?c . ?z :award :w3 } }";
+    assert_eq!(seeds(&g, q), (0, 1));
+}
+
 /// Under a row or byte limit the same queries fail as with one evaluation
 /// per solution.
 #[test]
@@ -253,6 +273,7 @@ fn an_equality_condition_narrows_the_candidates() {
         ("?x :q ?y FILTER(?y = ?a)", 300),
         ("?x :q ?y FILTER(sameTerm(?a, ?y))", 300),
         ("?x :r ?y FILTER(sameTerm(?y, ?v))", 300),
+        ("?a :p ?y . ?x :r ?y FILTER(?y = ?v)", 300),
         // Literals can be equal without being the same term.
         ("?x :r ?y FILTER(?y = ?v)", 0),
         // `?none` is unbound, which is an error in a comparison.
@@ -260,8 +281,83 @@ fn an_equality_condition_narrows_the_candidates() {
         ("?x :r ?y FILTER(sameTerm(?y, ?none))", 0),
     ] {
         PAIRS.set(0);
-        check(&g, &format!("SELECT * {{ ?a :p ?v OPTIONAL {{ ?a :absent ?none }} FILTER NOT EXISTS {{ {inner} }} }}"));
+        let q = format!("SELECT * {{ ?a :p ?v OPTIONAL {{ ?a :absent ?none }} FILTER NOT EXISTS {{ {inner} }} }}");
+        // Literals alone show before the evaluation that it would be useless.
+        assert_eq!(check(&g, &q), usize::from(most > 0 || inner.contains("?none")), "{q}");
         assert!(PAIRS.get() <= most, "{} pairs for {inner}", PAIRS.get());
+    }
+}
+
+/// Terms computed inside the group are not in the vocabulary of the outer
+/// solutions, so the group is evaluated for each of those.
+#[test]
+fn terms_computed_inside_the_group_are_not_join_keys() {
+    let g = Graph::load_dataset(
+        "<http://ex/a> <http://ex/p> <http://ex/b> .\n<http://ex/a2> <http://ex/p> <http://ex/b2> .\n\
+         <http://ex/x> <http://ex/q> <http://ex/b> <http://ex/g1> .\n<http://ex/x> <http://ex/q> <http://ex/only> <http://ex/g1> .\n",
+        "nquads",
+    )
+    .unwrap();
+    for (inner, expected) in [
+        ("VALUES ?y { :b :absent } FILTER(?y = ?b)", 1),
+        ("VALUES ?y { :b :absent } FILTER(sameTerm(?b, ?y))", 1),
+        ("VALUES ?y { :b :absent } FILTER(?y != ?b)", 2),
+        ("VALUES (?b ?y) { (:b :absent) }", 1),
+        ("GRAPH ?g { ?x :q ?y } FILTER(?y = ?b)", 1),
+        ("GRAPH :g1 { ?x :q ?y } FILTER(?y = ?b)", 1),
+        (":absent :q* ?y FILTER(?y = ?b)", 0),
+        (":absent :q* ?y FILTER(?y != ?b)", 2),
+    ] {
+        let q = format!("SELECT * {{ ?a :p ?b FILTER EXISTS {{ {inner} }} }}");
+        check(&g, &q);
+        assert_eq!(rows(&g, &q).len(), expected, "{q}");
+    }
+}
+
+/// A few solutions keep only the inner ones that they can join.
+#[test]
+fn few_solutions_do_not_hash_a_large_inner_result() {
+    let mut nt = String::new();
+    for i in 0..3000 {
+        nt.push_str(&format!("<http://ex/m{i}> <http://ex/p> <http://ex/c{}> .\n", i % 4));
+    }
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    for (inner, expected) in [("?m (:p|:absent) ?x", 2), ("?m (:p|:absent) ?x FILTER(?x != ?m && ?x != ?c)", 1)] {
+        HASHED.set(0);
+        let q = format!("SELECT * {{ VALUES (?m ?c) {{ (:m1 :c1) (:m2 :c1) (:none :c1) }} FILTER EXISTS {{ {inner} }} }}");
+        assert_eq!(check(&g, &q), 1);
+        assert_eq!(rows(&g, &q).len(), expected);
+        assert!(HASHED.get() <= 4, "{} hashed for {inner}", HASHED.get());
+    }
+}
+
+/// Both loops over candidates see a cancel request soon and report its cause,
+/// also if no candidate is compatible.
+#[test]
+fn loops_over_candidates_can_be_cancelled() {
+    let mut nt = String::new();
+    for i in 0..5000 {
+        nt.push_str(&format!("<http://ex/m{i}> <http://ex/p> <http://ex/c> .\n"));
+    }
+    nt.push_str("<http://ex/s1> <http://ex/r> <http://ex/c> .\n<http://ex/s2> <http://ex/r> <http://ex/c> .\n");
+    let g = Graph::load_str(&nt, "ntriples").unwrap();
+    for q in [
+        // `?h` is unbound, and no `?z` is an object of `:p`.
+        "?z :r ?w OPTIONAL { ?z :nop ?h } FILTER NOT EXISTS { ?q (:p|:nop) ?h . ?q :p ?z }",
+        "?z :r ?w FILTER NOT EXISTS { ?q :p ?w FILTER(?q = ?z || ?q = ?w) }",
+    ] {
+        let q = format!("{PREFIX}SELECT * {{ {q} }}");
+        POLLED.set(0);
+        crate::query(&g, &q).unwrap();
+        assert_eq!(POLLED.get(), 10000, "{q}");
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        CANCEL_AT.set(Some((100, flag.clone())));
+        POLLED.set(0);
+        let prepared = crate::PreparedQuery::parse(&q).unwrap();
+        let result = crate::query_prepared_with_budget_detailed(&g, &prepared, &crate::QueryBudget::cancelled_by(flag));
+        CANCEL_AT.set(None);
+        assert_eq!(result.unwrap_err(), crate::QueryFailure::Budget(crate::BudgetExceeded::Cancelled), "{q}");
+        assert!(POLLED.get() <= 1200, "{} {q}", POLLED.get());
     }
 }
 
@@ -270,7 +366,8 @@ fn an_equality_condition_narrows_the_candidates() {
 fn guards_keep_the_answers_of_one_evaluation_per_solution() {
     let mut ttl = String::from(
         "PREFIX : <http://ex/> :n1 :p :n2 . :n2 :p :n3 . :self :self :self . :self :p :n1 . :n1 :says <<( :n1 :p :n2 )>> .\n\
-         :n2 :t <<( :n2 :p :n3 )>> .\n",
+         :n2 :t <<( :n2 :p :n3 )>> .\n\
+         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> :x :num \"2.50\"^^xsd:decimal ; :at \"2026-01-01T00:00:00Z\"^^xsd:dateTime .\n",
     );
     for i in 0..40 {
         ttl.push_str(&format!("PREFIX : <http://ex/> :n1 :r :k{i} . :k{i} :q :n1 . :k{i} :t <<( :n{i} :p :n2 )>> .\n"));
@@ -285,11 +382,15 @@ fn guards_keep_the_answers_of_one_evaluation_per_solution() {
         ("VALUES ?b { \"aa\" \"bb\" } FILTER EXISTS { VALUES ?y { \"bb\" \"cc\" } FILTER(?y <= ?b) }", 1),
         ("VALUES ?b { :new1 :new2 } FILTER EXISTS { VALUES ?b { :new2 :new3 } }", 1),
         ("VALUES ?a { :n1 :n2 } FILTER EXISTS { ?a :r ?k . ?k :t <<( ?z :p ?w )>> }", 1),
+        // Equal values that are not the same term.
+        ("VALUES ?b { \"2.5\"^^xsd:decimal \"7.5\"^^xsd:decimal } FILTER EXISTS { ?x :num ?y FILTER(?y = ?b) }", 1),
+        ("VALUES ?b { \"2026-01-01T01:00:00+01:00\"^^xsd:dateTime \"2026-01-01T01:00:00Z\"^^xsd:dateTime }
+          FILTER EXISTS { ?x :at ?y FILTER(?y = ?b) }", 1),
     ];
     for always in [false, true] {
         restrict::ALWAYS.set(always);
         for (q, expected) in queries {
-            let q = format!("SELECT * {{ {q} }}");
+            let q = format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT * {{ {q} }}");
             check(&g, &q);
             assert_eq!(rows(&g, &q).len(), expected, "{q}");
         }

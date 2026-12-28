@@ -15,6 +15,12 @@ thread_local! {
     pub(super) static BATCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Candidate pairs whose conditions this thread evaluated.
     pub(super) static PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Inner solutions in the hash table.
+    pub(super) static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Polls of the pair loop so far, and a flag to raise at a given one.
+    pub(super) static POLLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CANCEL_AT: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Strip negations from a conjunct that is only an EXISTS test.
@@ -204,6 +210,9 @@ fn matches(
     let Some(plan) = Plan::new(outer, pattern) else {
         return Ok(None);
     };
+    if compares_literals_only(graph, local, outer, &plan) {
+        return Ok(None);
+    }
     #[cfg(test)]
     BATCHED.set(BATCHED.get() + 1);
     if plan.conditions.is_empty() {
@@ -323,6 +332,34 @@ fn is_name(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
     matches!(graph.dict().term_parts(id), TermParts::Iri { .. } | TermParts::Blank(_))
 }
 
+/// Is an equality with a literal the only link to the outer solutions? Then
+/// [`pair`] would decline, so do not evaluate the inner pattern for it.
+fn compares_literals_only(graph: &Graph, local: &LocalVocab, outer: &Bindings, plan: &Plan) -> bool {
+    if correlated(outer, &plan.core) {
+        return false;
+    }
+    let mut found = false;
+    for condition in &plan.conditions {
+        match condition {
+            Expression::SameTerm(..) => return false,
+            Expression::Equal(a, b) => {
+                let (Expression::Variable(a), Expression::Variable(b)) = (a.as_ref(), b.as_ref()) else {
+                    continue;
+                };
+                let ((Some(col), None) | (None, Some(col))) = (outer.col(a), outer.col(b)) else {
+                    continue;
+                };
+                if outer.rows.iter().any(|row| row[col] == NO_ID || is_name(graph, local, row[col])) {
+                    return false;
+                }
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The outer and inner columns that a condition requires to hold the same
 /// term, or `Err` if it compares an outer variable by value.
 fn equality(
@@ -362,6 +399,11 @@ fn pair(
     inner: &Bindings,
     conditions: &[&Expression],
 ) -> Result<Option<Vec<bool>>, String> {
+    // A term computed inside the group has an ID of the group's own
+    // vocabulary, which must not be read or compared here.
+    if inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id))) {
+        return Ok(None);
+    }
     let (vars, shared, extra) = join_layout(outer, inner);
     let (mut outer_cols, mut inner_cols): (Vec<usize>, Vec<usize>) = shared.iter().copied().unzip();
     // An equality narrows the candidates like a shared column, except that
@@ -382,11 +424,8 @@ fn pair(
     if by_value && outer_cols.is_empty() {
         return Ok(None);
     }
-    // Each evaluation has its own vocabulary for computed terms, and an
-    // unbound inner cell is compatible with every key.
-    if inner.rows.iter().any(|row| row.iter().any(|&id| is_local(id)))
-        || any_unbound(&inner.rows, &inner_cols)
-    {
+    // An unbound inner cell is compatible with every key.
+    if any_unbound(&inner.rows, &inner_cols) {
         return Ok(None);
     }
     let layout = Bindings::unsorted(vars, Vec::new());
@@ -394,17 +433,32 @@ fn pair(
         .iter()
         .map(|e| compile_expr(e, &layout, local))
         .collect();
+    let outer_key =
+        |row: &Row| -> Option<Key> { outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect() };
     let mut groups: FxHashMap<Key, SmallVec<[u32; 4]>> = FxHashMap::default();
+    // A few outer solutions need only a small part of a large inner result.
+    let few = outer.rows.len() < inner.rows.len();
+    if few {
+        groups.extend(outer.rows.iter().filter_map(outer_key).map(|key| (key, SmallVec::new())));
+    }
     for (i, row) in inner.rows.iter().enumerate() {
-        let group = groups
-            .entry(inner_cols.iter().map(|&c| row[c]).collect())
-            .or_default();
+        let key: Key = inner_cols.iter().map(|&c| row[c]).collect();
+        let group = if few {
+            let Some(group) = groups.get_mut(&key) else {
+                continue;
+            };
+            group
+        } else {
+            groups.entry(key).or_default()
+        };
         // Without a condition the first match settles the test.
         if !conditions.is_empty() || group.is_empty() {
             let Ok(i) = u32::try_from(i) else {
                 return Ok(None);
             };
             group.push(i);
+            #[cfg(test)]
+            HASHED.set(HASHED.get() + 1);
         }
     }
 
@@ -412,12 +466,21 @@ fn pair(
     type Stop = (Option<crate::BudgetExceeded>, String);
     let limits = budget::snapshot();
     let test = |rows: &[Row]| -> Result<Vec<bool>, Stop> {
-        let mut pairs = 0usize;
-        let mut poll = || match pairs.is_multiple_of(1024).then(|| limits.why(0)).flatten() {
-            Some(why) => Err((Some(why), format!("query budget exceeded ({why})"))),
-            None => {
-                pairs += 1;
-                Ok(())
+        let pairs = std::cell::Cell::new(0usize);
+        let poll = || -> Result<(), Stop> {
+            #[cfg(test)]
+            {
+                POLLED.set(POLLED.get() + 1);
+                CANCEL_AT.with_borrow(|cancel| {
+                    if let Some((at, flag)) = cancel {
+                        flag.fetch_or(*at == POLLED.get(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+            let done = pairs.replace(pairs.get() + 1);
+            match done.is_multiple_of(1024).then(|| limits.why(0)).flatten() {
+                Some(why) => Err((Some(why), format!("query budget exceeded ({why})"))),
+                None => Ok(()),
             }
         };
         let mut merged = Row::new();
@@ -451,14 +514,14 @@ fn pair(
                     return Err((Some(why), format!("query budget exceeded ({why})")));
                 }
             }
-            let key: Option<Key> = outer_cols.iter().map(|&c| stored(graph, local, row[c])).collect();
             let mut hit = false;
-            match key {
+            match outer_key(row) {
                 None => {}
                 Some(key) if key[shared.len()..].contains(&NO_ID) => {}
                 Some(key) if key.contains(&NO_ID) => {
                     // An unbound outer cell was never substituted.
                     for candidate in &inner.rows {
+                        poll()?;
                         let compatible = key
                             .iter()
                             .zip(&inner_cols)
