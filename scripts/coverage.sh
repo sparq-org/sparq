@@ -612,6 +612,9 @@ measure() {
     # and the number is non-representative. (Mirrors the sparq-prov `reason` quirk above.)
     sparq-policy)
       cargo_args+=(--features count-enforcement); features+=("count-enforcement") ;;
+    # `origin-update` turns on SPARQL Update at the origin (OriginEvaluator).
+    sparq-crdt)
+      cargo_args+=(--features origin-update); features+=("origin-update") ;;
     # sq-qcnn.3 (epic sq-qcnn): the shared eval SUBSTRATE's whole surface is
     # DEFAULT-OFF — measure it with the four features that turn the correctness core ON
     # (`numeric` = XSD value tower, `join` = the four id-tuple join kernels, `compare` =
