@@ -354,9 +354,8 @@ citable only when the bead's PR merges; everything unmarked is true today.
   Kani/CBMC + slice bound + reference-as-spec.
 - **Id substrate (`sparq-core/dict.rs`)** — PROVED (complete-domain): inline-id round-trip +
   id-partition disjointness *(Phase 1, pending `sq-sqtk2.2`)*; PROVED (bounded): B5 dict-file
-  validator never panics — verified locally; NOTE the nightly lane has not been reaching the
-  dict harnesses recently (the single job runs `sparq-vectors` first and stalls there — §5.1;
-  lane repair is `sq-otpxg`); DIFFERENTIALLY/UNIT TESTED: full-term round-trips (today).
+  validator never panics — verified locally; NOTE these harnesses still
+  time out in the nightly lane (repair is `sq-otpxg`); DIFFERENTIALLY/UNIT TESTED: full-term round-trips (today).
   TCB: Kani/CBMC.
 - **Vector store (`sparq-vectors`)** — PROVED (bounded): `.spqv` open and its provenance and
   fingerprint parsers never panic on hostile bytes; UNIT/EXHAUSTIVE tests incl. the
