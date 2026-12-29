@@ -47,6 +47,8 @@ jobs:
   js:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    env:
+      WASM_BUNDLE_TOOLS: ready # .github/actions/wasm-bundle: this job installs the tools itself
     defaults:
       run:
         working-directory: js
@@ -125,6 +127,31 @@ jobs:
         with:
           version: v0.15.0
 
+      # Every bundle the packages below ship, from the exact content cache or built here. A push that
+      # changes nothing a bundle is made of does not compile it again.
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: web
+      # sq-jpki — @sparq/client re-exports the wasm-pack GENERATED `Store` surface from the TRACKED
+      # copy `packages/sparq-client/src/generated/sparq_wasm.d.ts`. Assert that copy is
+      # BYTE-IDENTICAL to the bundle's, so a binding change that was not re-synced
+      # (`npm run sync:wasm-types`) fails here instead of drifting from the engine.
+      - name: "@sparq/client tracked wasm d.ts byte-identical to the built one"
+        working-directory: packages/sparq-client
+        run: npm run check:wasm-types
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: node
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: dl
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: eye
+      - uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: lws
+
       # sq-fvz8: install the FULL workspace from the repo ROOT, not just the
       # `js/` member. The cross-language Solid differential oracle (test/solid-differential
       # .test.mjs, PR #922) imports n3 / @solid/acl-check / @solidlab/policy-engine / rdflib,
@@ -137,8 +164,8 @@ jobs:
       # the `js`-member build) both resolve them. js/package.json is untouched, so the
       # published-client SBOM stays clean (runtime tree = {fzstd} only).
       #
-      # This install is also the build: `prepare` of js/ and packages/eyereasoner-compat runs
-      # their `npm run build` when dist/ + wasm/ are absent, as on a git-pinned install.
+      # This install is also the build of dist/: `prepare` of js/ and packages/eyereasoner-compat
+      # runs what a git-pinned install does, minus the bundles already in place.
       - name: Install npm dependencies (full workspace, from repo root) and build
         working-directory: .
         run: |
@@ -192,18 +219,16 @@ jobs:
           npm run check:package
 
       # sq-6xasp.11 (epic sq-6xasp): the @sparq-org/solid-server package — a local-dev
-      # Solid/LDP pod backed by the sparq-lws wasm handler. Build the wasm bundle
-      # (crates/sparq-lws-wasm, matched by the `crates/sparq-*-wasm/**` paths filter above) with
-      # the same wasm-pack installed earlier in this job, then run the package's node:test suite
+      # Solid/LDP pod backed by the sparq-lws wasm handler, whose bundle
+      # (crates/sparq-lws-wasm) is among those provided above. Run the package's node:test suite
       # (http/auth/server/oidc, including the npx spin-up round-trip in server.test.mjs). The wasm
-      # build MUST precede `npm test`: src/index.js statically imports ../wasm/sparq_lws_wasm.js,
+      # bundle MUST precede `npm test`: src/index.js statically imports ../wasm/sparq_lws_wasm.js,
       # so server.test.mjs / oidc.test.mjs (which `import { startSolidServer } from '../src/index.js'`)
       # fail module resolution without the built wasm/ tree. sq-hcy7c also checks the
       # exact dry-run tarball file list so neither the allowlist nor the artifact can regress.
-      - name: solid-server package (build wasm + node:test + package guardrail)
+      - name: solid-server package (node:test + package guardrail)
         working-directory: packages/solid-server
         run: |
-          npm run build:lws-wasm
           cargo build --locked -p sparq-lws-core --features authn-saml
           SPARQ_NATIVE_TEST_BINARY="$GITHUB_WORKSPACE/target/debug/sparq-lws-core" npm test
           npm run check:package
@@ -212,6 +237,8 @@ jobs:
       # `files` allowlist intact, and the packed tarball actually ships dist/ + wasm/
       # + the `--target nodejs` CommonJS engine in wasm-node/ (sq-2hk).
       - name: Package guardrail check
+        env:
+          SPARQ_PACK_BUILT: "1" # dist/ and the bundles are this commit's: do not build them again
         run: npm run check:package
 
       # Both targets are built from the same crate + feature set (the glue differs,
@@ -242,7 +269,7 @@ jobs:
       - name: Build host bindings and fetch pinned CRS
         run: node js/zk-result/scripts/build.mjs
       - name: Exercise the bundled package without network access
-        run: python3 js/zk-result/scripts/offline.py node --test --test-concurrency=1 js/zk-result/test/*.test.js js/zk-result/scripts/build-circuits.test.mjs
+        run: python3 js/zk-result/scripts/offline.py node --test --test-concurrency=4 js/zk-result/test/*.test.js js/zk-result/scripts/build-circuits.test.mjs
 
   zk-query:
     name: authenticated-query Node package

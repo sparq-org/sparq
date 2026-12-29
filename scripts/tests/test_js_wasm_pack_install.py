@@ -44,7 +44,7 @@
 #      is right; bumping is fine, bumping one lane only is not.
 #
 #   6. NO SOURCE COMPILE REPO-WIDE. #5776 converted every x86_64 lane to the prebuilt
-#      action and #6199 converted release.yml's `gui-bundle`, whose matrix also has arm64,
+#      action (most now reach it through .github/actions/wasm-bundle) and #6199 converted release.yml's `gui-bundle`, whose matrix also has arm64,
 #      macOS and Windows rows, to install-action. Two directions are pinned, because they
 #      fail differently: putting a lane BACK on `cargo install` reds
 #      test_no_source_compile, while DELETING an install step outright leaves no
@@ -93,6 +93,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 JS_YML = WORKFLOWS / "js.yml"
 
+
+def _sources() -> dict[str, str]:
+    """Every workflow by file name, and every composite action by `<directory>/action.yml`."""
+    paths = {path.name: path for path in WORKFLOWS.glob("*.y*ml")}
+    actions = REPO_ROOT / ".github" / "actions"
+    paths |= {str(path.relative_to(actions)): path for path in actions.glob("*/action.yml")}
+    return {name: path.read_text(encoding="utf-8") for name, path in paths.items()}
+
+
 WASM_PACK_ACTION = "jetli/wasm-pack-action"
 INSTALL_ACTION = "taiki-e/install-action"
 # The repo's action-pin policy: a 40-char lowercase hex commit SHA, never a tag.
@@ -107,13 +116,11 @@ CARGO_INSTALL = "cargo install wasm-pack"
 # lane's install step (or reverting it to `cargo install`) is caught by name instead of
 # silently shrinking the sample the version-unification assertion compares.
 CONVERTED_LANES = (
-    "gui.yml",
     "nightly-full-sweep.yml",
-    "pages.yml",
     "publish.yml",
     "release.yml",
-    "site-e2e-hero.yml",
-    "site-visual.yml",
+    "site-preview.yml",
+    "wasm-bundle/action.yml",
 )
 
 
@@ -416,12 +423,7 @@ class WasmPackVersionUnified(unittest.TestCase):
 
     @classmethod
     def _pins(cls) -> dict[str, list[str]]:
-        return cls._pins_from(
-            {
-                path.name: path.read_text(encoding="utf-8")
-                for path in sorted(WORKFLOWS.glob("*.y*ml"))
-            }
-        )
+        return cls._pins_from(_sources())
 
     def test_both_wasm_lanes_use_the_action(self):
         """Anti-vacuity: the two lanes #5771 unified must still be in the sample."""
@@ -612,9 +614,7 @@ class NoSourceCompile(unittest.TestCase):
 
     def test_no_source_compile(self):
         self.assertEqual(
-            self._offenders_from(
-                {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.y*ml")}
-            ),
+            self._offenders_from(_sources()),
             [],
             f"these run `{CARGO_INSTALL}`, which rebuilds wasm-pack and its whole "
             "chrono/wasm-bindgen source tree from crates.io on every run — a transient "
@@ -914,7 +914,13 @@ class PrepareHooks(unittest.TestCase):
     # {package directory: the crate its hook builds}
     PACKAGES = {"js": "sparq-wasm", "packages/eyereasoner-compat": "sparq-reason-wasm"}
 
-    def _install(self, package: str, *flags: str) -> int:
+    # {package directory: (the bundles its hook looks for, the script that builds the rest)}
+    BUNDLES = {
+        "js": (("wasm/sparq_wasm", "wasm-node/sparq_wasm", "wasm-dl/sparq_dl_wasm"), "build:ts"),
+        "packages/eyereasoner-compat": (("wasm/sparq_reason_wasm",), "build:js"),
+    }
+
+    def _install(self, package: str, *flags: str, bundles=(), scripts=None) -> int:
         """`npm install` in a workspace of just that package, with no wasm-pack on PATH."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -930,8 +936,12 @@ class PrepareHooks(unittest.TestCase):
             manifest = json.loads((REPO_ROOT / package / "package.json").read_text())
             (root / package / "package.json").write_text(json.dumps({
                 "name": "fixture", "version": "1.0.0",
-                "scripts": {"prepare": manifest["scripts"]["prepare"]},
+                "scripts": {"prepare": manifest["scripts"]["prepare"], **(scripts or {})},
             }))
+            for bundle in bundles:
+                built = root / package / f"{bundle}_bg.wasm"
+                built.parent.mkdir()
+                built.touch()
             return subprocess.run(
                 [root / "bin" / "npm", "install", "--offline", "--no-audit", *flags],
                 cwd=root, capture_output=True, timeout=120,
@@ -944,6 +954,17 @@ class PrepareHooks(unittest.TestCase):
                 self.assertEqual(self._install(package, "--ignore-scripts"), 0)
                 # The same install without the flag does reach the hook, which wants wasm-pack.
                 self.assertNotEqual(self._install(package), 0)
+
+    def test_bundles_in_place_leave_only_dist_to_build(self):
+        for package, (bundles, script) in self.BUNDLES.items():
+            manifest = json.loads((REPO_ROOT / package / "package.json").read_text())
+            self.assertIn(script, manifest["scripts"])
+            with self.subTest(package=package):
+                ok, bad = {script: "exit 0"}, {script: "exit 1"}
+                self.assertEqual(self._install(package, bundles=bundles, scripts=ok), 0)
+                self.assertNotEqual(self._install(package, bundles=bundles, scripts=bad), 0)
+                # One bundle short, the hook builds them all, which wants wasm-pack.
+                self.assertNotEqual(self._install(package, bundles=bundles[1:], scripts=ok), 0)
 
 
 if __name__ == "__main__":

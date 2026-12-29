@@ -45,7 +45,7 @@ ratcheted, and none of them is declared in the registry):
 | Check | Workflow · job | Why it gates |
 |---|---|---|
 | Site determinism grep-gate (zero `page.waitForTimeout` under `site/e2e/`) | `site-e2e.yml` · `site-e2e` (first step) | pure grep, no npm install and no browser |
-| Site chromium suite, including the foundation smoke (determinism harness + hermetic network) | `site-e2e.yml` · `site-e2e` | wasm-free and deterministic; it already ran here, so the separate advisory copy was removed |
+| Site chromium suite, including the foundation smoke (determinism harness + hermetic network) | `site-e2e.yml` · `site-e2e` | deterministic; it runs on the static export with the wasm bundle, except the home hero-runner journeys, which stay in their own lane above |
 | Axe WCAG 2.1 AA scan + `bench/a11y-baseline.json` ratchet | `site-e2e.yml` · `site-e2e` | ratchet over axe's own rule output; non-vacuous by construction (the suite's last test injects an unlabelled icon-button and asserts axe catches it) |
 | #1740 `browserName` regression guard + gui/e2e `no-sleep-gate` | `gui.yml` · `gui-app` (first steps) | find/grep over checked-in source; no webview, no driver, no toolchain |
 

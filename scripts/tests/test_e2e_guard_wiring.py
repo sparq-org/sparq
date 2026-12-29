@@ -36,13 +36,25 @@ GUARDS = (
 # What the guards of each workflow scan or drive: a change there must start the workflow.
 # Both lanes are post-merge now, so the leg that must list the tree is `push` to main, and the
 # jobs carry NO event condition at all — every event that starts the workflow must run them.
-TREES = {"site-e2e.yml": "site/**", "gui.yml": "gui/**"}
+TREES = {
+    "site-e2e.yml": ("site/**", "crates/sparq-wasm/npm.toml"),
+    "gui.yml": (
+        "gui/**",
+        "crates/sparq-forms/tests/fixtures/*.golden.json",
+        "crates/sparq-wasm/npm.toml",
+        "Cargo.toml",
+        "rust-toolchain.toml",
+        ".cargo/config.toml",
+    ),
+}
 
 # Every line that selects specs in the configuration the main-push run uses.
 SELECTION = {
     "site": [
         'testDir: "./e2e",',
         r"testIgnore: [/e2e[\\/]visual[\\/]/, /e2e[\\/]nightly[\\/]/],",
+        # The second project of the export run: these specs once more, on development React.
+        "testMatch: CONSOLE_SPECS,",
     ],
     "gui/e2e-playwright": [
         'testDir: "./specs",',
@@ -88,14 +100,60 @@ class TestGuardWiring(unittest.TestCase):
 
 
     def test_a_change_to_the_guarded_tree_starts_the_workflow(self) -> None:
-        for workflow, tree in TREES.items():
+        for workflow, trees in TREES.items():
             with self.subTest(workflow=workflow):
                 # PyYAML reads the key `on` as True.
                 event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
                 self.assertNotIn("pull_request", event)
                 self.assertEqual(event["push"]["branches"], ["main"])
-                self.assertIn(tree, event["push"]["paths"])
+                self.assertLessEqual(set(trees), set(event["push"]["paths"]))
                 self.assertFalse([p for p in event["push"]["paths"] if p.startswith("!")])
+
+    def test_no_path_filter_names_a_missing_file(self) -> None:
+        for workflow in TREES:
+            event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
+            for path in event["push"]["paths"]:
+                with self.subTest(workflow=workflow, path=path):
+                    self.assertTrue(any(REPO_ROOT.glob(path)), f"{path} matches nothing")
+
+    def test_the_desktop_app_is_built_daily(self) -> None:
+        """No engine crate starts gui.yml, so the schedule is what finds a break from one."""
+        gui = yaml.safe_load((WORKFLOWS / "gui.yml").read_text(encoding="utf-8"))
+        self.assertEqual(len(gui[True]["schedule"]), 1)
+        jobs = gui["jobs"]
+        for job_id in ("gui-app", "tauri-build"):
+            self.assertNotIn("if", jobs[job_id])
+        self.assertNotIn("github.event", jobs["tauri-e2e"]["if"])
+        self.assertEqual(jobs["tauri-e2e-probe"]["if"], "github.event_name == 'workflow_dispatch'")
+
+    def test_the_flake_probe_takes_only_a_positive_whole_number(self) -> None:
+        text = (WORKFLOWS / "gui.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r".*\binputs\.probe_runs.*", text),
+                         ["      PROBE_RUNS: ${{ inputs.probe_runs }}"])
+        check = yaml.safe_load(text)["jobs"]["tauri-e2e-probe"]["steps"][0]["run"]
+        for value, accepted in {
+            "1": True, "20": True, "": False, "0": False, "-1": False, "1.5": False, "07": False,
+            "ten": False, "2 3": False, "2\n3": False, "$(id)": False,
+        }.items():
+            with self.subTest(value=value):
+                run = subprocess.run(["bash", "-e", "-c", check], capture_output=True,
+                                     env={"PROBE_RUNS": value})
+                self.assertEqual(run.returncode == 0, accepted)
+
+    def test_every_spec_that_reads_the_console_also_runs_on_development_react(self) -> None:
+        """Production React drops the warnings those specs exist to catch."""
+        config = (REPO_ROOT / "site/playwright.config.ts").read_text(encoding="utf-8")
+        listed = re.search(r"CONSOLE_SPECS =\s*/\((.*)\)\\\.spec\\\.ts\$/;", config)
+        e2e = REPO_ROOT / "site/e2e"
+        listening = {
+            str(spec.relative_to(e2e)).removesuffix(".spec.ts")
+            for spec in e2e.rglob("*.spec.ts")
+            # These two trees have configurations of their own, on `next dev`.
+            if spec.relative_to(e2e).parts[0] not in ("nightly", "visual")
+            and re.search(r"""\.on(?:ce)?\(\s*["'`]console["'`]|waitForEvent\(\s*["'`]console["'`]""",
+                          spec.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(set(listed.group(1).split("|")), listening)
 
     def test_playwright_selects_the_guard_specs(self) -> None:
         """`npm run test:e2e` proves nothing if the configuration leaves the ratchet out."""

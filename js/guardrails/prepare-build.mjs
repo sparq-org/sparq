@@ -40,12 +40,22 @@ const distEntry = resolve(pkgDir, 'dist', 'index.js');
 const sourceCrate = resolve(pkgDir, '..', 'crates', 'sparq-wasm', 'Cargo.toml');
 
 // Already built (or shipping a built tree) — nothing to do.
-if (existsSync(wasmArtifact) && existsSync(wasmNodeArtifact) && existsSync(wasmDlArtifact) && existsSync(distEntry)) {
+const wasmBuilt =
+  existsSync(wasmArtifact) && existsSync(wasmNodeArtifact) && existsSync(wasmDlArtifact);
+if (wasmBuilt && existsSync(distEntry)) {
   process.exit(0);
 }
 
 // No source crate to build from — not a git/source checkout; leave it be.
 if (!existsSync(sourceCrate)) {
+  process.exit(0);
+}
+
+// CI puts the bundles in place before the install (.github/actions/wasm-bundle); a git-pinned
+// install never has them, so it builds everything.
+if (wasmBuilt) {
+  console.error('prepare: wasm bundles present; building dist/ only...');
+  execFileSync('npm', ['run', 'build:ts'], { cwd: pkgDir, stdio: 'inherit', shell: true });
   process.exit(0);
 }
 

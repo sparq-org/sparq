@@ -32,7 +32,7 @@
 // seeded random, hermetic network, web-first waiters — inherited from the shared `test`).
 //
 // WASM PREREQ. One state needs the in-tab engine (home RESULTS): it SKIPS when the lean wasm
-// bundle is absent (the light site-e2e CI lane builds no Rust toolchain). The wasm-FREE states
+// bundle is absent. The wasm-FREE states
 // (home idle, /download release+no-release) run on every lane. Run the full set after
 // `npm run sync-wasm`.
 import { existsSync } from "node:fs";
