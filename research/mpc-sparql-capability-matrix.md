@@ -87,6 +87,7 @@ ground truth. Verified by reading the files:
 | **Oblivious sort** network (Batcher) | "ABSENT" | **substrate BUILT** (network + access-pattern obliviousness real); **secure key-comparison NOT built** — `sort_with_keys` uses *disclosed* keys; the secret comparator (`SimulatedSecretComparator`) is INSECURE and cfg-gated test-only | `oblivious.rs:761,927,955`; gated on **sq-rrz4** |
 | Result-size protection / match-bit aggregation | gap (L1/L2) | **BUILT** — bead **sq-jnkm CLOSED** (oblivious result-size protection, output L1/L2) + **sq-xhaw CLOSED** (secret-shared match bit `secure_equal_to_bit`, never opened per-pair → decision-time L2 closed; `fully_oblivious_batched_join` / `oblivious_set_output_hidden_keys`) | beads sq-jnkm, sq-xhaw |
 | CSPRNG masking | gap | **BUILT** (ChaCha20; insecure PRNG cfg-gated) | `rng.rs`; **sq-1vt CLOSED** |
+| Hidden-key join and `SUM`/`COUNT` without a dealer, as separate programs | gap | **BUILT** for one query class (sum or count over a fact table and registers; three computing parties, semi-honest, one corruption) | `three_party/`; `research/mpc-three-party-engine.md` |
 
 **Single most important correction:** the parent record names *"the entire oblivious
 shuffle+sort foundation is ABSENT"* as the highest-leverage gap. **The shuffle is now BUILT
@@ -160,7 +161,9 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   malicious hardening of the reshare (IT-MACs / verifiable resharing) is future work behind the
   same backend (`sq-km34.*`), not claimed by the semi-honest `degree_reduce` itself.
 - **The hidden equi-join is still all-pairs** `O(|L|·|R|)` `secure_equal` (`join.rs:411,
-  443`). ORQ-style O(n log n) sort-merge is **OPEN** (bead **sq-ujz8**).
+  443`). A sort-merge join on shared tables is **BUILT** for unique-key (inner and outer),
+  semi, anti and COUNT/SUM joins (`sort_merge_join.rs`); many-to-many row output is **OPEN**
+  (bead **sq-ujz8**).
 - **No collaborative ZK proof; no in-circuit signature.** `proof.rs` is honest
   `NotYetImplemented` stubs.
 - **Single-dealer randomness simulation.** A real federation needs PRSS / dealer-less VSS;
@@ -168,8 +171,10 @@ cells on the loopback tier; the shaped LAN/WAN multiplier awaits the privileged/
   `research/mpc-distributed-randomness-design.md` + the `randomness` module —
   `DistributedRandomness` / `RandomnessModel`, current dealer reports
   `TrustedDealerSim`, `deployable() == false`). The PRSS generator has landed behind the seam
-  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`); mask generation
-  by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are still OPEN.
+  (`prss.rs`, semi-honest, simulated seed setup, also `deployable() == false`), and so has a source
+  for any `n` without a setup (`coin_toss.rs`): checked sharing of a holder's own input with abort,
+  joint masks, and an unauthenticated distributed `r ≠ 0` test. It runs in one process and is also
+  `deployable() == false`. An authenticated `r ≠ 0` test is still OPEN.
 
 ### 1.3 The two-regime split (load-bearing; from architecture convention #4)
 
@@ -200,7 +205,7 @@ classes, cheapest → most expensive in the secret-sharing model:
 | **P3 Oblivious shuffle** | re-randomise + permute by hidden permutation | O(n log n) swaps, O(log n) rounds (deployed) | **BUILT & sound** (`oblivious.rs`) |
 | **P4 Mult chaining** | degree reduction after each product (BGW/DN/ATLAS) | +1 round / mult depth | **BUILT** (`degree_reduce`, `sq-dvuc` CLOSED) — semi-honest; malicious hardening `sq-km34.*` |
 | **P5 Secure comparison** (`<`,`≤`,`>`) | bit-decomposition / edaBits / Rabbit / DGK — mult-depth >1 | O(log p) bit-ops or O(1)-round constant-round | **BUILT** (`compare.rs` `secure_greater_than`/`secure_threshold`, opens only the verdict bit; `sq-rrz4` CLOSED) |
-| **P6 Oblivious sort** (secret key) | sort network + P5 comparator | O(n log²n) gates, O(log²n) rounds | network BUILT; **secure comparator now BUILT** (P5/`sq-rrz4`) — the wired secret-key sort path is the remaining integration step |
+| **P6 Oblivious sort** (secret key) | sort network + P5 comparator | O(n log²n) gates, O(log²n) rounds | network BUILT; **secure comparator BUILT** (P5/`sq-rrz4`), and the secret-key sort is `shared_table::TableCircuit::sort` |
 | **P7 Oblivious data-dependent access** | DORAM (Duoram/Floram/3PDORAM) | O((κ+D) log N)/access | **OPEN** (not needed until data > RAM-in-MPC) |
 
 Now, per SPARQL 1.1 algebra node, the **minimum primitive class** it requires in the hidden
@@ -311,11 +316,11 @@ leaks the boolean) or needs P5 to keep the sum itself secret (OPEN — see §4.2
 
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
-| SH, HM, any N | **BUILT (naive)** | sparq runs **all-pairs** `O(\|L\|·\|R\|)` `secure_equal`. **SOTA is O(n log n)** ORQ sort-merge join-aggregation OR ~linear **circuit-PSI** (cuckoo+simple hashing; VOLE-PSI eprint 2021/266) | `HiddenValueJoin` all-pairs (`join.rs:443`); SOTA = bead **sq-ujz8 OPEN** |
+| SH, HM, any N | **BUILT (naive)** | sparq runs **all-pairs** `O(\|L\|·\|R\|)` `secure_equal`. **SOTA is O(n log n)** ORQ sort-merge join-aggregation OR ~linear **circuit-PSI** (cuckoo+simple hashing; VOLE-PSI eprint 2021/266) | `HiddenValueJoin` all-pairs (`join.rs:443`); sort-merge for unique-key (inner and outer), semi, anti and COUNT/SUM (`sort_merge_join.rs`); the rest of bead **sq-ujz8 OPEN** |
 | SH, HM, **disclosed global-IRI key** | **BUILT, crypto-free** | hash-join `O(\|L\|+\|R\|)` in cleartext — sparq's genuine lead (global IRIs as cross-holder join keys) | `DisclosedKeyJoin` (`join.rs:119`) |
 | Mal, HM, N=3 | KNOWN | **ORQ 4-party Fantastic Four** sort-merge; relational SOTA | not built |
 | Mal, DM | KNOWN | malicious circuit-PSI (VOLE-PSI, malicious, single equi-join only — does NOT compose into multi-pattern BGP) | no backend |
-| any, multi-pattern BGP | **primitives BUILT; awaits sort-merge join** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the remaining dependency is the SOTA sort-merge join (`sq-ujz8`, OPEN) |
+| any, multi-pattern BGP | **primitives BUILT; not wired to BGPs** | sort-merge composed per pattern (P6) needs the secure comparator + mult-chaining | **[RECONCILED 2026-06-16]** the secure comparator (`sq-rrz4`) + mult-chaining (`sq-dvuc`) are CLOSED; the sort-merge join is BUILT for unique-key joins and its output can be joined again (`sort_merge_join.rs`); what remains is wiring it into a BGP plan |
 
 **Cost note (N, network):** all-pairs join is the **cost center** at every config (the parent
 record's ORQ anchor: even SOTA O(n log n) joins are minutes-to-tens-of-minutes on LAN, ×1.2–6.9
@@ -358,7 +363,9 @@ now BUILT** — the £100k verdict's `>` can keep the sum secret (open only the 
 comparator is available for every range FILTER, MIN/MAX, GROUP BY's is-new-group bit, top-k.
 **The trade-off** carried forward: bit-decomposition is O(log p) rounds (bad on WAN), Rabbit/DGK
 are ~constant-round (WAN-friendly) but heavier per-round; the landed path is bit-decomposition
-(LAN-first). A constant-round/edaBits WAN variant remains future work (`sq-38zk`).
+(LAN-first). A log-depth and a constant-round variant are in `low_round.rs`, and `wan.rs` picks by
+network profile (`sq-38zk`); both take their masks from the trusted dealer, and the default route is
+unchanged.
 
 **[OPUS-4.8] `sq-mnv5` — deployment-grade in-MPC bit-decomposition (random-bit slice landed).**
 `disclose_threshold_verdict`'s masked-open decomposition no longer relies on the in-process
@@ -400,7 +407,7 @@ in the trusted-dealer model and without external review
 |---|---|---|---|
 | disclosed | **BUILT (verifier)** | recompute over disclosed multiset (no-proof-of-revealed-properties) | convention #4 — the fast default |
 | ORDER BY, **disclosed key, secret payload** | **BUILT** | Batcher sort network over secret-shared rows keyed by a **disclosed** sort key — already wired | `sort_with_keys` (`oblivious.rs:927`) |
-| ORDER BY / DISTINCT, **hidden key** | **primitives BUILT; operator integration remaining** | oblivious sort with a **secure** comparator (Batcher / bitonic O(n log²n), or Waksman O(n log n) + key); DISTINCT = sort + adjacent-equality (P2) scan + oblivious compaction | **[RECONCILED 2026-06-16]** sort network BUILT and the secure comparator (`sq-rrz4`) now CLOSED; wiring the secret-key sort/DISTINCT path is the remaining integration step |
+| ORDER BY / DISTINCT, **hidden key** | **primitives BUILT; operator integration remaining** | oblivious sort with a **secure** comparator (Batcher / bitonic O(n log²n), or Waksman O(n log n) + key); DISTINCT = sort + adjacent-equality (P2) scan + oblivious compaction | **[RECONCILED 2026-06-16]** sort network BUILT and the secure comparator (`sq-rrz4`) now CLOSED; the secret-key sort is `shared_table::TableCircuit::sort`; wiring it into the ORDER BY and DISTINCT operators is the remaining step |
 | LIMIT/top-k, hidden | **primitives BUILT; operator integration remaining** | oblivious **selection** (partial sort) or sort + reveal padded prefix | **[RECONCILED 2026-06-16]** P5/P6 primitives BUILT (`sq-rrz4` CLOSED); operator integration remaining |
 
 #### OPTIONAL (left-join) / MINUS (anti-join)
@@ -408,7 +415,7 @@ in the trusted-dealer model and without external review
 | Config | Tier | Most performant | sparq |
 |---|---|---|---|
 | disclosed | BUILT (verifier) | recompute | convention #4 |
-| hidden | **P4 BUILT; awaits sort-merge join** | **ORQ** outer/anti: same sort-merge, different gating bits + a per-left-row "had-any-match" OR-fold (P4) to drive NULL padding (OPTIONAL) / row retention (MINUS) | **[RECONCILED 2026-06-16]** P4 (`sq-dvuc`) CLOSED; the OR-fold primitive exists. The remaining dependency is the SOTA sort-merge join (`sq-ujz8`, OPEN) it composes over |
+| hidden | **cores BUILT; not wired to SPARQL** | **ORQ** outer/anti: same sort-merge, different gating bits + a per-left-row "had-any-match" OR-fold (P4) to drive NULL padding (OPTIONAL) / row retention (MINUS) | **[RECONCILED 2026-06-16]** P4 (`sq-dvuc`) CLOSED; the OR-fold primitive exists. `TableCircuit::anti_join` and `outer_join_on_unique_key` work on one shared key (`sort_merge_join.rs`); the outer join needs unique keys on the optional side. SPARQL compatibility over several or unbound variables is not covered (`sq-ujz8`, OPEN) |
 
 #### BIND / expression eval / arithmetic
 
@@ -418,7 +425,8 @@ in the trusted-dealer model and without external review
 | `× var` (single) | **BUILT** | one product | `mul_shares_raw` |
 | `× var` (chained), comparisons | **[RECONCILED 2026-06-16] BUILT** | degree reduction (P4) for products; comparisons P5 | `degree_reduce` (`sq-dvuc` CLOSED) + `compare.rs` (`sq-rrz4` CLOSED) |
 | `/` (secure division) | **OPEN** | secure division via Newton/Goldschmidt over shares (composes the BUILT P4 mult-chain) | composable over the landed `degree_reduce`; the division operator itself not yet wired |
-| string ops, hashing, regex | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
+| `STRSTARTS` / equality of a secret text, public pattern | **BUILT** (semi-honest, dealer masks) | packed differences, one equality test in two rounds | `text_match.rs` |
+| other string ops, hashing, regex | **OPEN/KNOWN** | Boolean circuit via **GMW** (round-per-AND-depth) or **garbled/BMR** (constant-round, WAN winner) — the worst case for Shamir SS | wrong family for sparq's Shamir core; would need a Boolean backend |
 
 #### AVG
 
@@ -622,8 +630,9 @@ wiring is the remaining engineering — was "ASPIRATIONAL, all behind sq-dvuc"):
   secure division, multi-pattern BGP, top-k — the degree reduction (P4, `sq-dvuc`) and secure
   comparator (P5, `sq-rrz4`) they need are **CLOSED**; what remains is wiring each operator's
   secret-key path over the landed primitives. **None is research-novel.**
-- OPTIONAL/MINUS (hidden) and the SOTA O(n log n) sort-merge join (replace all-pairs) — KNOWN
-  (ORQ), bead `sq-ujz8` (the remaining structural dependency for these two).
+- Many-to-many row output of the sort-merge join, and wiring OPTIONAL/MINUS to it — KNOWN
+  (ORQ), bead `sq-ujz8`. The unique-key (inner and outer), semi, anti and COUNT/SUM forms are
+  built (`sort_merge_join.rs`).
 - DP result-size protection — KNOWN (ShrinkWrap), bead `sq-shk5`.
 
 **RESEARCH-NOVEL / OPEN (budget as risk, never "seconds"):**
@@ -656,13 +665,12 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
 2. **Secure comparison (edaBits / Rabbit) opening only the verdict bit.** The £100k `>` with a
    secret sum, every range FILTER, the secure sort comparator. **[RECONCILED 2026-06-16]
    ✅ DONE — bead `sq-rrz4` CLOSED** (`compare.rs::secure_greater_than`/`secure_threshold`,
-   bit-decomposition; the WAN constant-round/edaBits variant is the carried-forward follow-on
-   `sq-38zk`). Bounded property paths (`bounded_path.rs`, **`sq-py8h` CLOSED**) and the
+   bit-decomposition; `low_round.rs` has the variants with few rounds for a WAN, `sq-38zk`). Bounded property paths (`bounded_path.rs`, **`sq-py8h` CLOSED**) and the
    end-to-end federated pipeline driver (`pipeline.rs`, **`sq-6y92` CLOSED**) also landed in this
    wave.
 3. **ORQ-style O(n log n) sort-merge join-aggregation** (replace all-pairs `HiddenValueJoin`;
    consume the BUILT shuffle; emit shuffled padded prefix → reduces the COST of the join path).
-   Bead **sq-ujz8 (OPEN)** ✅ tracked — this is now a **performance** follow-up, NOT a privacy
+   Bead **sq-ujz8 (OPEN; unique-key, outer, semi, anti and COUNT/SUM built in `sort_merge_join.rs`)** ✅ tracked — this is now a **performance** follow-up, NOT a privacy
    one: the sq-jnkm result-size/match-bit path is wired into the join operator via
    `batched_join` (sq-khf9) and the fully-oblivious `fully_oblivious_batched_join` (**sq-xhaw
    CLOSED** — secret-shared match bit, no per-pair open), so L1/L2 are closed on the all-pairs
@@ -683,8 +691,10 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    `research/mpc-distributed-randomness-design.md` + the `randomness` module seam —
    PRSS-vs-coin-toss decision, dealer-less VSS, the `r = 0` threat; current dealer labelled
    `RandomnessModel::TrustedDealerSim`). The PRSS generator is built behind the
-   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup). Mask generation
-   by coin toss, dealer-less VSS and the distributed `r ≠ 0` test are OPEN.
+   `DistributedRandomness` trait (`prss.rs`, semi-honest, simulated seed setup), and so are mask
+   generation by coin toss, dealer-less VSS with abort and an unauthenticated `r ≠ 0` test
+   (`coin_toss.rs`, in one process). The authenticated `r ≠ 0` test, a wire format and a
+   deployment gate are OPEN.
 7. **Network transport + round/byte instrumentation (tier-1 modelled, tier-2/3 real).** Make
    the round-count/comm cost — the dominant real-world cost — observable; prerequisite for ANY
    per-config performance verdict. **DONE (CLOSED):** tier-1 modelled counters
@@ -703,7 +713,8 @@ LANDED on `main`** — see the per-item ✅ DONE notes.
    bounded-over-secret-edges BGP-chain variant is the integration follow-on).
 9. **WAN-tier protocol selection (constant-round comparison; BMR for Boolean/regex).** The
    round-per-depth family is wrong for WAN; needs a constant-round comparison and a Boolean
-   backend for string ops. **Not beaded** (parent open-Q 2). → **FILED below.**
+   backend for string ops. The comparison and the selection are in `low_round.rs` and `wan.rs`, with
+   prefix and equality tests for secret texts in `text_match.rs`. A Boolean backend is still open.
 10. **Composition / UC design record** (the equality mid-pipeline open; coZK 2025/1026 witness
     validation). **Not beaded.** → **FILED below.**
 11. **`BackendInfo.requires_preprocessing` cost field** so federations can budget the
