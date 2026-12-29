@@ -35,10 +35,21 @@ use sparq_core::Graph;
 use sparq_solid::{default_auth_budget, is_auth_allowance_refusal, PodStore};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 /// Held by each test while it measures, so the measurements never overlap.
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Takes `SERIAL` with rayon's thread pool running. Where a feature of another crate in the
+/// build turns on `sparq-core`'s parallel loading, the pool starts with the first graph that
+/// is large enough. Its buffers stay for the life of the process, grow with the number of
+/// cores, and are no part of what a materialization holds.
+fn measuring() -> MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let lines: String = (0..1024).map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> .\n")).collect();
+    Graph::load_str(&lines, "ntriples").unwrap();
+    guard
+}
 
 /// Bytes this process currently holds through the global allocator.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -101,7 +112,7 @@ const HELD_CEILING: usize = 8 << 20;
 
 #[test]
 fn a_deep_resource_iri_is_refused_without_building_its_chain() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     let resource = format!("https://pod.ex/{}doc", "a/".repeat(DEPTH));
     assert!(
         resource.len() > 4 * default_auth_budget().max_resource_iri_bytes,
@@ -137,7 +148,7 @@ fn a_deep_resource_iri_is_refused_without_building_its_chain() {
 
 #[test]
 fn a_deep_added_name_is_refused_without_replaying_its_chain() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     let mut store = PodStore::new(Graph::default());
     store.materialize_wac().expect("an empty pod materializes");
     let before = store.stored_graphs();
@@ -221,7 +232,7 @@ fn document_store(document: Graph, group: bool) -> PodStore {
 }
 
 fn stored_literal_case(group: bool) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     use oxrdf::{Literal, NamedNode};
     {
         let mut dict = sparq_core::dict::Dict::new();
@@ -243,7 +254,7 @@ fn stored_literal_case(group: bool) {
 }
 
 fn document_row_case(group: bool) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     use oxrdf::NamedNode;
     use sparq_core::dict::{inline_id_of_int, Dict};
     {
@@ -269,7 +280,7 @@ fn document_row_case(group: bool) {
 
 #[test]
 fn skolem_expansion_is_charged_before_its_strings_are_allocated() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     use oxrdf::{BlankNode, Literal, NamedNode};
     let doc = format!("https://pod.ex/{}.acl", "a".repeat(2 << 10));
     let mut dict = sparq_core::dict::Dict::new();
@@ -320,7 +331,7 @@ fn row_cap_precedes_group_document_reservation() {
 
 #[test]
 fn acp_dependency_admission_bounds_large_control_documents_before_reconstruction() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     use oxrdf::{Literal, NamedNode};
     use sparq_core::dict::Dict;
     let budget = default_auth_budget();
@@ -376,7 +387,7 @@ fn acp_dependency_admission_bounds_large_control_documents_before_reconstruction
 
 #[test]
 fn put_validation_borrows_the_admitted_content_without_a_second_triple_buffer() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     use std::fmt::Write;
     let rows = 1024;
     let mut body = String::new();
@@ -411,7 +422,7 @@ fn put_validation_borrows_the_admitted_content_without_a_second_triple_buffer() 
 
 #[test]
 fn empty_acr_descriptors_share_the_dependency_input_byte_allowance() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = measuring();
     let mut graph = Graph::new();
     for i in 0..20_000 {
         graph
