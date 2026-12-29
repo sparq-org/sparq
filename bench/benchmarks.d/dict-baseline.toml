@@ -5,7 +5,7 @@
 id          = "dict-baseline"
 name        = "Term-index (dictionary) BASELINE harness"
 category    = "ingest"
-measures    = "dict bytes/term (arena + blob/browser mode) vs naive whole-string; per-class composition (IRI/literal/lang/blank/triple); A1 prefix/suffix split + distinct namespaces; A3 datatype-IRI + lang bytes; dict-build throughput (triples/s, terms/s, MB/s, median of 3)"
+measures    = "dict bytes/term vs naive whole-string; per-class composition (IRI/literal/lang/blank/triple); A1 prefix/suffix split + distinct namespaces; A3 datatype-IRI + lang bytes; dict-build throughput (triples/s, terms/s, MB/s, median of 3)"
 invoke      = "cd bench/dict && cargo build --release && ./target/release/dict-baseline gen 200000 data && ./target/release/dict-baseline bench data/wikidata.nt   # also bench data/uniprot.nt; selftest for CI invariants"
 source      = "bench/dict/{README.md,Cargo.toml}, dict-baseline bin; Dict::heap_bytes()/len()/iter() in crates/sparq-core/src/dict.rs"
 dataset     = "data/ (gitignored): deterministic fixed-seed Wikidata-shaped (wd/wdt IRIs + lang/numeric/date literals) and Uniprot-shaped (long purl.uniprot.org IRIs) vocab; gen <entities> <out-dir>"
