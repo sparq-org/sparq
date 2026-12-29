@@ -964,6 +964,11 @@ class Rerun(unittest.TestCase):
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(ci_fast_scope.ROOT / rel, target)
+        # The planner refuses a tree without a crate.
+        crate = self.origin / "crates/one/Cargo.toml"
+        crate.parent.mkdir(parents=True)
+        crate.write_text('[package]\nname = "one"\n')
+        (self.origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
         self.commit("old", "old main")
         self.git("checkout", "-qb", "topic")
         self.head = self.commit("note.md", "reviewed")
