@@ -49,7 +49,7 @@ ALLOWED_ON_PULL_REQUEST = {
     "ci-fast.yml": "the one required check; docs/branch-protection.md",
     "docs-quality.yml": "markdown + checker gates, seconds of grep",
     "actionlint.yml": "lints the workflow files a pull request edits",
-    "pr-title.yml": "reads the title only",
+    "pr-title.yml": "checks the title and which issues the PR would close",
     "site-preview.yml": "publishes the preview a reviewer opens",
     "bench.yml": "no-ops unless the pull request carries the `bench` label",
     "zk-toolchain.yml": "the forge suite: a wrongly ACCEPTED proof must not merge",
@@ -141,6 +141,34 @@ def documents() -> dict[str, dict]:
 
 
 class PullRequestQueue(unittest.TestCase):
+    def test_title_and_issue_links_share_one_read_only_job(self):
+        docs = documents()
+        workflow = docs["pr-title.yml"]
+        self.assertEqual(triggers(workflow), {
+            "pull_request": {"types": ["opened", "edited", "reopened", "synchronize"]}})
+        self.assertEqual(workflow["permissions"], {
+            "contents": "read", "issues": "read", "pull-requests": "read"})
+        self.assertEqual(list(workflow["jobs"]), ["validate"])
+        job = workflow["jobs"]["validate"]
+        self.assertEqual(set(job), {"name", "runs-on", "steps"})
+        self.assertEqual(job["name"], "conventional-commits (advisory)")
+        self.assertEqual(len(job["steps"]), 3)
+        checkout, title, links = job["steps"]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"], {"sparse-checkout": "scripts", "persist-credentials": False})
+        self.assertNotIn("if", checkout)
+        self.assertRegex(title["uses"], r"^amannn/action-semantic-pull-request@[0-9a-f]{40}$")
+        self.assertNotIn("if", title)
+        self.assertEqual(links.get("if"), "always()")
+        self.assertEqual(links.get("env"), {"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                                            "PR": "${{ github.event.pull_request.number }}"})
+        self.assertEqual(links.get("run"), 'python3 scripts/check-issue-links.py "$PR"')
+        self.assertNotIn("continue-on-error", links)
+        steps = docs["docs-quality.yml"]["jobs"]["quick-gates"]["steps"]
+        tests = [s for s in steps if s.get("run") == "python3 scripts/tests/test_check_issue_links.py"]
+        self.assertEqual(len(tests), 1)
+        self.assertEqual(set(tests[0]), {"name", "run"})
+
     def test_only_the_allowed_workflows_start_on_a_pull_request(self):
         on_pr = {name for name, doc in documents().items()
                  if {"pull_request", "pull_request_target"} & set(triggers(doc))}
