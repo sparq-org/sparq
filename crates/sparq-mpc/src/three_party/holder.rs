@@ -171,13 +171,14 @@ pub type TableCommitment = [Commitment; 3];
 /// Everything that the commitments of one table hide. Whoever has it can read the holder's rows, so
 /// it stays with the holder, who needs it to prove something about its input.
 pub struct Opening {
-    /// The number of the join, or the number of joins for the fact table.
+    /// The number of the join. For a fact table, the number of joins plus its number among the
+    /// tables of this holder.
     pub table: usize,
     /// The salt of each part.
     pub salts: [[u64; 4]; 3],
     /// The words of each part: its columns and reorderings in their order.
     pub parts: [Vec<u64>; 3],
-    /// Private to the holder. For the fact table, the distinct keys in
+    /// Private to the holder. For a fact table, its distinct keys in
     /// increasing order and their bins, per join. Empty for register tables.
     pub placement: Vec<Vec<(JoinKey, usize)>>,
 }
@@ -186,8 +187,8 @@ pub struct Opening {
 pub(crate) struct Commit(Sha256);
 
 impl Commit {
-    /// `table` is the number of the join, or the number of joins for the fact table. The salt is
-    /// the first draw for this table from the seed of the part.
+    /// `table` is numbered as in [`Opening::table`]. The salt is the first draw for this table from
+    /// the seed of the part.
     pub(crate) fn new(
         plan: &[u64; 4],
         holder: usize,
@@ -228,12 +229,11 @@ fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
 ///
 /// Refuses a different source or rows that break the plan's limits on counts, groups,
 /// values or amounts. Placement or store encoding can also fail for valid rows, with
-/// probability at most `2^-45` for each register table, and for each join of a fact table, see
+/// probability at most `2^-45` for each register table, and for each join of each fact table, see
 /// [`super::store_bound`] and [`super::placement_bound`]. Nothing is sent before all checks are done.
 ///
-/// Returns one commitment triple for each register store the holder sends, then one for the
-/// fact table if it has a part of that. The parties check them and put them in the record of the
-/// run.
+/// Returns one commitment triple for each register store the holder sends, then one for each of
+/// its fact tables. The parties check them and put them in the record of the run.
 pub fn share_rows(
     plan: &Plan,
     holder: usize,
@@ -267,12 +267,7 @@ fn share(
         return refuse("the plan does not have this holder");
     }
     let mut placement = vec![];
-    let tables = prepare(
-        plan,
-        holder,
-        rows,
-        openings.is_some().then_some(&mut placement),
-    )?;
+    let tables = prepare(plan, holder, rows, &mut placement)?;
     let seeds = [random_seed()?, random_seed()?, random_seed()?];
     let digest = plan.digest();
     let mut streams = seeds.map(|seed| Stream::new(seed, &digest));
@@ -298,10 +293,9 @@ fn share(
             table,
             salts,
             parts: Default::default(),
-            placement: if table == plan.query.joins.len() {
-                std::mem::take(&mut placement)
-            } else {
-                vec![]
+            placement: match table.checked_sub(plan.query.joins.len()) {
+                Some(part) => std::mem::take(&mut placement[part]),
+                None => vec![],
             },
         });
         for item in items {
@@ -414,13 +408,13 @@ pub(crate) fn unpack(words: &[u64], len: usize) -> Vec<u32> {
         .collect()
 }
 
-/// The columns and reorderings of each table that the holder has a part of. The fact table comes
-/// last and has the number of joins as its number.
+/// The columns and reorderings of each table that the holder shares, with its number. The fact
+/// tables come last. `placement` gets the keys and bins of each of them.
 fn prepare(
     plan: &Plan,
     holder: usize,
     rows: &HolderRows,
-    placement: Option<&mut Vec<Vec<(JoinKey, usize)>>>,
+    placement: &mut Vec<Placement>,
 ) -> Result<Vec<(usize, Vec<Item>)>, MpcError> {
     plan.check_source(rows.source.as_ref())?;
     let query = plan.query();
@@ -447,8 +441,8 @@ fn prepare(
         .collect::<Result<_, _>>()?;
 
     // Both sides read the same merged registers. Keep the stores in join
-    // order and put the fact table last, regardless of which finishes first.
-    let (stores, fact) = rayon::join(
+    // order and put the fact tables last, regardless of which finishes first.
+    let (stores, facts) = rayon::join(
         || {
             plan.sizes
                 .par_iter()
@@ -465,13 +459,24 @@ fn prepare(
                 .collect::<Result<Vec<_>, _>>()
         },
         || {
-            let f = plan.fact_holders.binary_search(&holder).ok()?;
-            Some(prepare_fact(plan, f, &rows.fact, &registers, placement))
+            let merged = merge_facts(plan, &rows.fact)?;
+            plan.facts_of(holder)
+                .into_par_iter()
+                .enumerate()
+                .map(|(part, f)| {
+                    let start = (part * plan.rows).min(merged.len());
+                    let end = (start + plan.rows).min(merged.len());
+                    prepare_fact(plan, f, &merged[start..end], &registers)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
         },
     );
     let mut tables = stores?;
-    if let Some(items) = fact {
-        tables.push((query.joins.len(), items?));
+    for (part, (items, placed)) in facts?.into_iter().enumerate() {
+        tables.push((query.joins.len() + part, items));
+        placement.push(placed);
     }
     Ok(tables)
 }
@@ -533,13 +538,8 @@ fn prepare_register(
     Ok(items)
 }
 
-fn prepare_fact(
-    plan: &Plan,
-    f: usize,
-    rows: &[FactRow],
-    registers: &[Vec<(JoinKey, u64)>],
-    mut placement: Option<&mut Vec<Vec<(JoinKey, usize)>>>,
-) -> Result<Vec<Item>, MpcError> {
+/// Checks the rows and adds up those with the same keys and group. Sorted by keys and group.
+fn merge_facts<'a>(plan: &Plan, rows: &'a [FactRow]) -> Result<Vec<Fact<'a>>, MpcError> {
     let query = plan.query();
     for row in rows {
         if row.keys.len() != query.joins.len() {
@@ -573,13 +573,28 @@ fn prepare_fact(
         first.value += later.value;
         true
     });
+    Ok(rows)
+}
 
+/// The distinct keys of one fact table in increasing order and their bins, for each join.
+type Placement = Vec<Vec<(JoinKey, usize)>>;
+
+/// What the holder shares for fact table `f` with these merged rows.
+fn prepare_fact(
+    plan: &Plan,
+    f: usize,
+    rows: &[Fact],
+    registers: &[Vec<(JoinKey, u64)>],
+) -> Result<(Vec<Item>, Placement), MpcError> {
+    let query = plan.query();
+    let holder = plan.fact_holders[f % plan.fact_holders.len()];
+    let mut placement = vec![];
     // For each join: the different keys, the bin of each, and which one each row has.
     let mut items = vec![];
     let mut placed = vec![];
     let mut own = vec![];
     for (join, sizes) in plan.sizes.iter().enumerate() {
-        let (keys, key_of_row) = number_keys(&rows, join);
+        let (keys, key_of_row) = number_keys(rows, join);
         let hashed: Vec<StoreKey> = keys
             .par_iter()
             .map(|key| key.store_rows(&plan.run, join, sizes.buckets()))
@@ -590,10 +605,7 @@ fn prepare_fact(
                 "the keys do not fit in the bins, so the holder cannot take part in this run",
             );
         };
-        if let Some(all) = &mut placement {
-            all.push(keys.iter().copied().zip(bins.iter().copied()).collect());
-        }
-        let holder = plan.fact_holders[f];
+        placement.push(keys.iter().copied().zip(bins.iter().copied()).collect());
         let mut local: &[(JoinKey, u64)] = if plan.tests[join].local(holder) {
             &registers[join]
         } else {
@@ -652,10 +664,10 @@ fn prepare_fact(
         if let Some(totals) = totals {
             items.push(Item::Column(totals));
         }
-        return Ok(items);
+        return Ok((items, placement));
     }
-    reorder_rows(plan, f, &rows, &placed, own, &mut items);
-    Ok(items)
+    reorder_rows(plan, f, rows, &placed, own, &mut items);
+    Ok((items, placement))
 }
 
 /// A row after merging: no two have the same keys and group.
@@ -926,7 +938,8 @@ mod tests {
             let plan = Plan::new(
                 Query {
                     layout: Layout::Cheapest,
-                    fact_rows: vec![8, 0],
+                    // The first of three tables has room for all rows.
+                    fact_rows: vec![24, 0],
                     joins: vec![
                         Join {
                             register_rows: vec![5, 1],
@@ -947,14 +960,14 @@ mod tests {
             for row in &mut rows.fact {
                 row.group %= groups;
             }
-            let tables = prepare(&plan, 0, &rows, None).unwrap();
+            let tables = prepare(&plan, 0, &rows, &mut vec![]).unwrap();
             rows.fact.reverse();
             for register in &mut rows.registers {
                 register.reverse();
             }
-            assert!(tables == prepare(&plan, 0, &rows, None).unwrap());
-            let [(2, items)] = &tables[..] else {
-                panic!("expected only the fact table")
+            assert!(tables == prepare(&plan, 0, &rows, &mut vec![]).unwrap());
+            let [(2, items), (3, _), (4, _)] = &tables[..] else {
+                panic!("expected only the fact tables")
             };
             let [Item::Xor(_), Item::Xor(_), Item::Column(values), Item::Column(own), ..] =
                 &items[..]

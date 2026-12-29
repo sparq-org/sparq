@@ -19,7 +19,8 @@ struct Sent {
     messages: [VecDeque<Vec<u64>>; 3],
     plan: [u64; 4],
     holder: u64,
-    placement: Vec<Vec<(JoinKey, usize)>>,
+    /// For each fact table and join.
+    placement: Vec<Vec<Vec<(JoinKey, usize)>>>,
     /// The hash of each part of the table that is being read.
     hashes: Vec<Sha256>,
 }
@@ -40,9 +41,10 @@ impl Sent {
             share_rows_with_openings(plan, holder, rows, &mut links).unwrap();
         let mut placement = vec![];
         for opening in openings {
-            if opening.table == plan.sizes.len() {
+            if opening.table >= plan.sizes.len() {
+                assert_eq!(opening.table, plan.sizes.len() + placement.len());
                 assert_eq!(opening.placement.len(), plan.sizes.len());
-                placement = opening.placement;
+                placement.push(opening.placement);
             } else {
                 assert!(opening.placement.is_empty());
             }
@@ -314,7 +316,31 @@ fn assigned(plan: &Plan, join: usize, mut keys: Vec<u64>) -> HashMap<u64, usize>
     owner.into_iter().map(|(b, k)| (k, b)).collect()
 }
 
-fn check_rows(sent: &mut Sent, plan: &Plan, tables: &Tables) -> Vec<HashMap<u64, usize>> {
+/// The rows of one part of a holder's fact table: a third, after merging and sorting by the
+/// hashes of the keys and by the group.
+fn part_of(plan: &Plan, tables: &Tables, h: usize, part: usize) -> Tables {
+    let mut merged = std::collections::BTreeMap::new();
+    for (keys, group, value) in &tables.fact[h] {
+        let hashes: Vec<_> = keys.iter().enumerate().map(|(j, &k)| key(j, k)).collect();
+        merged.entry((hashes, *group)).or_insert((keys, 0)).1 += value;
+    }
+    let most = *plan.query.fact_rows.iter().max().unwrap();
+    let rows = merged
+        .into_iter()
+        .map(|((_, group), (keys, value))| (keys.clone(), group, value))
+        .skip(part * most.div_ceil(plan.parts))
+        .take(most.div_ceil(plan.parts));
+    let mut tables = tables.clone();
+    tables.fact[h] = rows.collect();
+    tables
+}
+
+fn check_rows(
+    sent: &mut Sent,
+    plan: &Plan,
+    tables: &Tables,
+    part: usize,
+) -> Vec<HashMap<u64, usize>> {
     let h = sent.holder as usize;
     let mut places = vec![];
     for (j, size) in plan.sizes.iter().enumerate() {
@@ -322,7 +348,7 @@ fn check_rows(sent: &mut Sent, plan: &Plan, tables: &Tables) -> Vec<HashMap<u64,
         let placed = assigned(plan, j, tables.fact[h].iter().map(|r| r.0[j]).collect());
         let mut expected_places: Vec<_> = placed.iter().map(|(&k, &b)| (key(j, k), b)).collect();
         expected_places.sort_unstable();
-        assert!(sent.placement[j] == expected_places);
+        assert!(sent.placement[part][j] == expected_places);
         let spec = &plan.query.joins[j];
         let multiple = spec.register_rows.iter().filter(|&&n| n > 0).count() > 1;
         let mut expected = vec![0; size.bins];
@@ -344,10 +370,21 @@ fn check_rows(sent: &mut Sent, plan: &Plan, tables: &Tables) -> Vec<HashMap<u64,
     places
 }
 
-fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables) {
+/// Checks all fact tables of a holder that shares nothing else.
+fn check_facts(sent: &mut Sent, plan: &Plan, tables: &Tables, commitments: &[TableCommitment]) {
+    assert_eq!(commitments.len(), plan.parts);
+    for (part, commitment) in commitments.iter().enumerate() {
+        sent.begin_table((plan.sizes.len() + part) as u64);
+        check_fact(sent, plan, tables, part);
+        sent.end_table(commitment);
+    }
+}
+
+fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables, part: usize) {
     let h = sent.holder as usize;
+    let tables = &part_of(plan, tables, h, part);
     let rows = &tables.fact[h];
-    let places = check_rows(sent, plan, tables);
+    let places = check_rows(sent, plan, tables, part);
     let own = |j: usize| {
         let spec = &plan.query.joins[j];
         if spec.weight == Weight::Once
@@ -388,7 +425,8 @@ fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables) {
         return;
     }
 
-    let limit = *plan.query.fact_rows.iter().max().unwrap();
+    let most = *plan.query.fact_rows.iter().max().unwrap();
+    let limit = most.div_ceil(plan.parts);
     let wide = limit + if groups > 1 { groups } else { 0 };
     let mut v = sent.column(if shows { 2 * wide } else { wide }, false);
     let exists = v.split_off(wide);
@@ -407,7 +445,11 @@ fn check_fact(sent: &mut Sent, plan: &Plan, tables: &Tables) {
         .iter()
         .position(|&h| h == sent.holder as usize)
         .unwrap();
-    let t = 3 * f / holders.len();
+    let t = if plan.parts == 3 {
+        part
+    } else {
+        3 * f / holders.len()
+    };
     let distinct: std::collections::HashSet<_> =
         rows.iter().map(|(keys, g, _)| (keys, g)).collect();
     let mut from = vec![];
@@ -505,16 +547,15 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
                     [21; 32],
                 )
                 .unwrap();
-                let mut text = format!("sparq-mpc/three-party-plan/5\0{}", plan.to_text());
+                let mut text = format!("sparq-mpc/three-party-plan/6\0{}", plan.to_text());
                 for sizes in &plan.sizes {
                     let steps = sizes.steps.iter().map(|(h, step)| format!(" {h}:{step}"));
                     let (steps, bins) = (steps.collect::<String>(), sizes.bins);
                     text += &format!("sizes {bins} {}{steps}\n", sizes.bucket);
                 }
-                text += if plan.needs_rows() {
-                    "layout rows\n"
-                } else {
-                    "layout columns\n"
+                text += &match (plan.needs_rows(), plan.parts) {
+                    (true, parts) => format!("layout rows {parts}\n"),
+                    (false, _) => "layout columns\n".to_string(),
                 };
                 assert_eq!(plan.digest(), plan::words(&Sha256::digest(text)));
                 for (holder, rows) in tables.rows().iter().enumerate() {
@@ -529,9 +570,11 @@ fn what_a_holder_sends_is_what_the_design_record_says() {
                             sent.end_table(commitment.next().unwrap());
                         }
                     }
-                    sent.begin_table(weights.len() as u64);
-                    check_fact(&mut sent, &plan, &tables);
-                    sent.end_table(commitment.next().unwrap());
+                    for part in 0..plan.parts {
+                        sent.begin_table((weights.len() + part) as u64);
+                        check_fact(&mut sent, &plan, &tables, part);
+                        sent.end_table(commitment.next().unwrap());
+                    }
                     assert!(commitment.next().is_none());
                     let list: Vec<u64> = commitments.concat().concat();
                     for messages in &mut sent.messages {
@@ -621,7 +664,7 @@ fn empty_bins_match_but_have_zero_values_indicators_and_amounts() {
             let by_row = Plan::new(query, [71; 32]).unwrap();
             let (mut fact, _) = Sent::of(&by_row, 0, &rows[0]);
             fact.begin_table(1);
-            check_fact(&mut fact, &by_row, &tables);
+            check_fact(&mut fact, &by_row, &tables, 0);
             assert_eq!(
                 run_in_process(&by_row, &rows).unwrap()[0].answer,
                 outcomes[0].answer
@@ -657,7 +700,7 @@ fn a_chain_carries_weights_only_from_occupied_bins() {
         let (mut sent, _) = Sent::of(&plan, 0, &rows[0]);
         sent.begin_table(2);
         // Give each bin a distinct nonzero weight and trace it to the final rows.
-        check_fact(&mut sent, &plan, &tables);
+        check_fact(&mut sent, &plan, &tables, 0);
         let expected = tables.totals(&plan.query);
         let outcomes = run_in_process(&plan, &rows).unwrap();
         assert_eq!(outcomes[0].answer, Answer::Totals(expected));
@@ -719,7 +762,7 @@ fn store_example(
     let buckets = bins / bucket;
     let suffix = format!("sizes {bins} {bucket} {holder}:{q}\nlayout columns\n");
     let hash = Sha256::digest(format!(
-        "sparq-mpc/three-party-plan/5\0{}{suffix}",
+        "sparq-mpc/three-party-plan/6\0{}{suffix}",
         plan.to_text()
     ));
     let digest = plan::words(&hash);
@@ -783,7 +826,7 @@ fn store_example(
     }
     let (mut sent, _) = Sent::of(&plan, 0, &rows[0]);
     sent.begin_table(1);
-    let places = check_rows(&mut sent, &plan, tables);
+    let places = check_rows(&mut sent, &plan, tables, 0);
     for (keys, group, value) in &tables.fact[0] {
         let k = keys[join];
         if !shown.contains(&k) {
@@ -857,10 +900,7 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
         assert_eq!(plan.tested(0), tested);
         assert!(!plan.shares_register(0, 0) && plan.shares_register(0, 1));
         let (mut sent, commitments) = Sent::of(&plan, 0, &rows[0]);
-        assert_eq!(commitments.len(), 1);
-        sent.begin_table(1);
-        check_fact(&mut sent, &plan, &tables);
-        sent.end_table(&commitments[0]);
+        check_facts(&mut sent, &plan, &tables, &commitments);
         plan
     };
 
@@ -871,6 +911,10 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
             "\n{mode} holder 0 groups 2 output total\nlayout columns"
         )
         .unwrap();
+        let own_amount = |k: u64| -> u64 {
+            let own = registers[0].iter().filter(|&&(key, _)| key == k);
+            own.map(|&(_, a)| a).sum()
+        };
         let mut own = [0; 8];
         let mut sums = [0; 4];
         let facts = &tables.fact[0];
@@ -894,11 +938,7 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
                 .find(|(_, (u, _))| *u == b / plan.sizes[0].bucket)
                 .unwrap();
             if weight == pairs {
-                *amount = registers[0]
-                    .iter()
-                    .filter(|&&(key, _)| key == k)
-                    .map(|&(_, a)| a)
-                    .sum();
+                *amount = own_amount(k);
                 sums[*g] += *amount * v;
                 sums[2 + g] += *amount;
             } else if member(0) {
@@ -921,13 +961,28 @@ fn own_register_vector(out: &mut String, mut tables: Tables, run: [u8; 32]) {
             )
             .unwrap();
 
-            check_plan(pairs, 33);
-            *out += "# With 33 groups the same bins supply the amounts for individual rows.\n";
-            *out += "pairs:15 holder 0 groups 33 output total\nlayout rows\nown_bins";
-            for a in own {
-                write!(out, " {a}").unwrap();
+            let plan = check_plan(pairs, 33);
+            assert_eq!(plan.parts, 3);
+            *out += "# With 33 groups the holder shares three fact tables. Its rows are sorted by the\n";
+            *out += "# hash of the key. Each table takes the next rows, up to a third of the limit\n";
+            *out += "# (rounded up), and has its own bins, here of the size above.\n";
+            *out += "pairs:15 holder 0 groups 33 output total\nlayout rows 3\n";
+            for part in 0..3 {
+                let part_rows = part_of(&plan, &tables, 0, part);
+                let facts = &part_rows.fact[0];
+                let places = assigned(&plan, 0, facts.iter().map(|r| r.0[0]).collect());
+                for (keys, g, v) in facts {
+                    let bin = places[&keys[0]];
+                    let amount = own_amount(keys[0]);
+                    let term = term(keys[0]);
+                    writeln!(
+                        out,
+                        "part {part} table {} key {term} group {g} value {v} bin {bin} own {amount}",
+                        1 + part
+                    )
+                    .unwrap();
+                }
             }
-            out.push('\n');
         }
     }
 }
@@ -951,10 +1006,7 @@ fn local_columns_are_shared_and_committed_without_a_register_store() {
                 )
                 .unwrap();
                 let (mut sent, commitments) = Sent::of(&plan, 0, &rows[0]);
-                assert_eq!(commitments.len(), 1);
-                sent.begin_table(1);
-                check_fact(&mut sent, &plan, &tables);
-                sent.end_table(&commitments[0]);
+                check_facts(&mut sent, &plan, &tables, &commitments);
                 for messages in sent.messages {
                     assert_eq!(messages.len(), 1);
                 }

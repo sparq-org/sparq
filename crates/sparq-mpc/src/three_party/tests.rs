@@ -1576,9 +1576,14 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
     } else {
         0
     };
-    let facts: Vec<_> = (0..plan.holders())
+    let fact_holders: Vec<_> = (0..plan.holders())
         .filter(|&h| plan.query.fact_rows[h] > 0)
         .collect();
+    // The holder of each fact table: part 0 of every holder, then part 1, then part 2.
+    assert!(plan.parts == 1 || rows && plan.parts == 3);
+    let facts = fact_holders.repeat(plan.parts);
+    let largest = *plan.query.fact_rows.iter().max().unwrap();
+    assert_eq!(plan.rows, largest.div_ceil(plan.parts));
     let mut products = vec![];
     let mut tests = [[[0; 3]; 3]; 3];
     let mut inputs = vec![[15; 3]; plan.holders()]; // header and two lengths
@@ -1609,7 +1614,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
             .collect();
         let local = |h| registers.len() > 1 && registers.contains(&h);
         let mut tested = vec![];
-        for &f in &facts {
+        for &f in &fact_holders {
             for &h in &registers {
                 if f != h || registers.len() == 1 {
                     tested.push((f, h));
@@ -1789,6 +1794,42 @@ fn row_plans_match_every_link() {
     }
 }
 
+#[test]
+fn three_tables_per_holder_give_every_party_the_same_load() {
+    let mut rng = Stream::for_test(91);
+    for facts in [1, 2, 4] {
+        for (joins, groups) in [(1, 3), (2, 1), (3, 3)] {
+            let register = vec![6; facts];
+            let tables = random_tables(
+                &mut rng,
+                &vec![9; facts],
+                &vec![register.as_slice(); joins],
+                5,
+                groups,
+            );
+            let mut query = tables.query(
+                &[PAIRS, Weight::Once, PAIRS][..joins],
+                groups,
+                Output::Above(20),
+            );
+            query.layout = Layout::Rows;
+            // Large enough for the planner to choose three tables.
+            query.fact_rows.fill(600);
+            let plan = Plan::new(query, [82; 32]).unwrap();
+            assert_eq!((plan.parts, plan.rows), (3, 200));
+            check_layout(&tables, &plan);
+            let (rounds, _) = expected_links(&plan);
+            // The threshold takes the last three rounds.
+            for round in &rounds[..rounds.len() - 3] {
+                let sent = round.map(|links| links.iter().sum::<usize>());
+                let received = [0, 1, 2].map(|p| round.iter().map(|links| links[p]).sum::<usize>());
+                assert!(sent[0] > 0);
+                assert_eq!((sent, received), ([sent[0]; 3], [sent[0]; 3]));
+            }
+        }
+    }
+}
+
 fn check_links(tables: &Tables, query: Query) {
     let auto = Plan::new(query.clone(), [82; 32]).unwrap();
     if query.joins.len() == 1 && query.groups > 1 {
@@ -1871,7 +1912,7 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
         .flatten()
         .map(|n| n - 1)
         .sum::<usize>();
-    let f = plan.fact_holders.len();
+    let f = plan.fact_holders.len() * plan.parts;
     let size = &plan.sizes[0];
     let headers = 3 * (13 * facts + 12 * (f + size.steps.len()));
     let opened = rounds[rounds.len() - 3..]
@@ -1895,8 +1936,13 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
         0
     };
     let extra_rounds = if rows { 4 } else { usize::from(!together) };
+    if rows {
+        assert_eq!(words as u128, variable + fixed as u128);
+        // The party that deals for the most tables sets the time.
+        return words * 3 * f.div_ceil(3) / f + extra_rounds * plan::ROUND;
+    }
     let price = words + extra_rounds * plan::ROUND;
-    assert_eq!(price as u128, variable + fixed as u128);
+    assert_eq!(price as u128, variable);
     price
 }
 

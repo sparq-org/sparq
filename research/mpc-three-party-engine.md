@@ -78,20 +78,31 @@ queue in bin order. Move the keys along the path back from the free bin.
 This finds a placement whenever one exists. Every bin holds at most one key.
 An empty bin has a zero row.
 
-**Tested pairs.** Count only positive limits. Let `F` be the number of fact holders
-and `R_J` the set of register holders for join `J`. Each fact holder already knows
-which of its keys occur in its own register. When `|R_J| ≥ 2`, the parties test
-each fact holder against every register holder except itself. With a sole register
-holder they test every pair, including that holder against itself. Every fact
-holder thus has at least one factor and a weight in every join.
+**Fact tables.** With the column layout of the next sections each fact holder shares one table.
+With individual rows it shares `s = 1` or `s = 3` tables. The plan fixes `s` for all holders.
+Let `N` be the largest fact row limit. Each table has room for `N' = ceil(N/s)` rows.
+Table `i` takes the merged rows from `iN'` up to `(i+1)N'`, in the order above, and may be
+short or empty. Rows with the same key can end up in two tables. Every table has its own
+placement, bins and maps, all of the same size, so the split shows nothing.
 
-Let `L_J` count the skipped pairs. For register holder `h`, let `F_Jh` count the
-fact holders tested against it. This is `F−1` if its own pair is skipped and `F` otherwise.
-The number of tested pairs is `P_J = Σ_h F_Jh = F |R_J| − L_J`. Write `H_J` for
+With `n` fact holders there are `F = sn` fact tables. Number the holders with positive limits
+from zero in plan order. Table `i` of holder number `e` has the number `f = i·n + e`.
+Thus the first tables of all holders come first. With three tables per holder, each computing
+party deals for one table of each holder.
+
+**Tested pairs.** Count only positive limits. Let `R_J` be the set of register
+holders for join `J`. Each fact holder already knows which of its keys occur in its own register. When `|R_J| ≥ 2`, the parties test
+the tables of each fact holder against every register holder except itself. With a sole register
+holder they test every pair, including that holder against itself. Every fact
+table thus has at least one factor and a weight in every join.
+
+Let `L_J` count the skipped pairs of a fact table and a register. For register holder `h`, let
+`F_Jh` count the fact tables tested against it. This is `F−s` if its own tables are skipped and `F`
+otherwise. The number of tested pairs is `P_J = Σ_h F_Jh = F |R_J| − L_J`. Write `H_J` for
 the register holders with `F_Jh > 0`. A holder outside `H_J` still checks its
 limits and uses its own rows locally where required. It sends no register table
 or commitment for this join. Its row limit stays in the plan text and digest.
-`Plan::tested` lists pairs in fact holder order, then register holder order.
+`Plan::tested` lists pairs of holders in fact holder order, then register holder order.
 `Plan::shares_register` says whether a holder sends a store for a join.
 
 Each holder in `H_J` builds a binary store `S` with 63 bits per column. For step `q`,
@@ -148,14 +159,14 @@ of the `s_i` for each nonempty subset. First and second expand `∏(s_i ⊕ t_i)
 from these shares and the complementary products of `t_i`. First includes the term
 with no `s_i`. The dealer contributes zero. Singleton groups pass through unchanged.
 
-Group fact holders by their number of factors, smaller count first. For each class,
-concatenate the bins in fact holder order. Factor `i` of each holder is its `i`-th
+Group fact tables by their number of factors, smaller count first. For each class,
+concatenate the bins in fact table order. Factor `i` of each table is its `i`-th
 tested register in plan order. Classes and joins share rounds. A class that finishes
-early waits. Put the products back in full fact holder order and run one zero test
+early waits. Put the products back in full fact table order and run one zero test
 over the whole join.
 
 **Pair counting.** Keep every chosen candidate row. For each `h` in `H_J` run one
-test with amounts over the bins of its `F_Jh` fact holders in order. Each weight
+test with amounts over the bins of its `F_Jh` fact tables in order. Each weight
 is the match bit times the evaluated amount. Add weights at their original bin
 positions. For a skipped pair let `a(b)` be the sum of the holder's own amounts
 for the key of bin `b`, zero for a missing key or an empty bin.
@@ -182,7 +193,7 @@ values and indicators are zero, so they contribute nothing.
 ## Three-round tests
 
 Use thirds for the three ranges except for match tests and amounts that feed
-individual rows. Those ranges follow the fact holders as described below.
+individual rows. Those ranges follow the fact tables as described below.
 In range `o`, party `o` is the dealer, party `o+1` is first
 and party `o+2` is second. Every exchange of input summands uses fresh cancelling masks.
 The dealer shares a number by giving second a random share from their seed and sending
@@ -275,9 +286,9 @@ in the sum of the two outputs, leaving `y[j]`. C lacks both `ρ` and `z`,
 so it sees a uniform sum and a uniform split of that sum. A lacks `m`.
 B receives nothing. Even the holder does not know the seeds between parties.
 
-**One key, several rows.** Write `N` for the largest fact row limit.
-Without groups `wide = N`. With groups `wide = N+G`, including one marker
-per group. For a join with `B` bins put `spread = max(B+N, wide)`.
+**One key, several rows.** All sizes here are for one fact table with room for `N'` rows.
+Without groups `wide = N'`. With groups `wide = N'+G`, including one marker
+per group. For a join with `B` bins put `spread = max(B+N', wide)`.
 Form differences in bin order, starting with `d[0] = w[0]` and continuing
 with `d[b] = w[b] − w[b−1]`. Append zeros to length `spread`.
 
@@ -290,12 +301,12 @@ of length `wide` for all joins. Each unused row takes its own spare place.
 Its weight has no effect because its value and indicator are zero.
 Both maps apply to every join, including the first without groups.
 
-**Roles.** Number fact holders with positive limits from zero in plan order.
-For holder `f` of `F` let `t = floor(3f/F)` be its block and `c = (t+J) mod 3`
-its dealer in join `J`, starting at zero. Block `t` starts at holder
-`ceil(tF/3)` and ends before `ceil((t+1)F/3)`. Omit the skipped holder
-from its block for a pair test. Keep each remaining holder's original
-block and dealer. A dealer can have an empty range. The same ranges
+**Roles.** For fact table `f` of `F` let `t = floor(3f/F)` be its block and `c = (t+J) mod 3`
+its dealer in join `J`, starting at zero. Block `t` starts at table
+`ceil(tF/3)` and ends before `ceil((t+1)F/3)`. Omit the tables of the skipped
+holder from their blocks for a pair test. Keep each remaining table's original
+block and dealer. With `s = 3` block `t` is table `t` of every holder, so an
+omission also leaves the blocks equal. A dealer can have an empty range. The same ranges
 apply to the amounts. The dealer contributes zero to each weight.
 The other two already have a split, so no resharing round is needed.
 
@@ -330,12 +341,12 @@ evenly filled groups per level. Intermediate products stay per row.
 The final level includes the value or indicator. Without groups, only
 the term containing all masks has constant coefficient one in every
 row of the final sum. For that term the dealer shares one sum over
-all rows of all holders in its block. An empty block sends nothing.
+all rows of all tables in its block. An empty block sends nothing.
 
 With groups the parties take local running sums of each product column.
 The marker map selects the `G` group ends from `wide` places with roles
 `(t+1,t+2,t)`. Each column uses new masks. Neighbour differences give
-the group sums. Each party adds its summands over holders. The opening
+the group sums. Each party adds its summands over tables. The opening
 step masks the resulting three summands as usual.
 
 **Message and draw order.** Each nonempty directed link carries one
@@ -343,7 +354,7 @@ message per computing round. The first such round also carries the
 commitment comparison at the front of every link. For each purpose
 process joins in plan order. Use the smaller product class first for
 counting once. For pair counts take tested registers in plan order.
-Within a batch take fact holders in order and bins in order. For maps
+Within a batch take fact tables in order and bins in order. For maps
 and row products finish one column, factor or set before the next, and
 take its rows in order. Both parties use each seed in the same order.
 Each test covers contiguous ranges of its batch. When summing by bin
@@ -384,7 +395,7 @@ group draw one vector per factor, weights first and then the value and
 any indicator. Use increasing subset numbers for the product shares,
 with bit zero for the first factor. Skip singleton sets and sets with
 both final columns. In the ungrouped final level draw the single share
-of the full product sum at the last holder in the block. Process marker
+of the full product sum at the last table in the block. Process marker
 columns in value then indicator order.
 
 ## From SPARQL to a run
@@ -512,7 +523,7 @@ when including a fixed extra row. For `0 < θ ≤ ln 2` the probability is at mo
 For `K` register keys set `λ = 2K/M`. Each key samples two buckets without replacement.
 Thus `E exp(θN) ≤ exp(λ n (exp(θ)−1))`. Take `g = cθ−λ(exp(θ)−1) > 0`. Sum over at
 most `M` starting buckets and over `n ≥ 1`. For store `h` of join `J` the extra row has
-at most `F_Jh l n` possible locations, one placed key per bin and tested fact holder.
+at most `F_Jh l n` possible locations, one placed key per bin and tested fact table.
 A zero row deliberately used for a local match needs no nonmember test.
 The resulting two geometric sums are
 
@@ -536,16 +547,16 @@ false match, about `2^−63` outside the failure events above. Over `t` tries th
 chance of such a match is at most `t·2^−63`, plus the failure terms for those
 tries. The engine relies on the holders following this order.
 
-Let `B_J = l_J M_J` be the bins per fact holder for `M_J` buckets of size `l_J`.
+Let `B_J = l_J M_J` be the bins per fact table for `M_J` buckets of size `l_J`.
 Write `K_Jh` for the key limit of register holder `h`
-and `N_f` for the row limit for fact holder `f`. The planner requires
+and `N'` for the row limit of a fact table. The planner requires
 `Σ_J B_J P_J ≤ MAX_TESTS = 2^31`, including each tested factor of a product.
 Outside the span events the chance of any wrong match in a run is at most
 `2^31 · 2^−63 = 2^−32`. A wrong match can give a wrong answer without an error.
 A plan within the limit can still need more memory than one machine has.
 
 For rows within the limits, a placement stop has probability at most `2^−45`
-per fact holder and join. A store stop has probability at most `2^−45` per
+per fact table and join. A store stop has probability at most `2^−45` per
 store. The latter bound also covers a nonmember in the span, which can match
 without a stop. The chance of any such stop or span event is at most
 `Σ_J (F + |H_J|) · 2^−45` in the same model.
@@ -553,13 +564,13 @@ without a stop. The chance of any such stop or span event is at most
 With distinct key hashes, uniform candidates and independent random rows and
 streams, one bound on failure or a wrong answer for the whole query is
 
-`Σ_J ( Σ_f 2^placement_bound(N_f,B_J,l_J) + Σ_{h∈H_J} 2^store_bound(K_Jh,M_J,l_J,q_Jh,F_Jh) + B_J P_J 2^−63 )`.
+`Σ_J ( Σ_f 2^placement_bound(N',B_J,l_J) + Σ_{h∈H_J} 2^store_bound(K_Jh,M_J,l_J,q_Jh,F_Jh) + B_J P_J 2^−63 )`.
 
-Here `f` ranges over fact holders. No independence between tests is needed.
+Here `f` ranges over fact tables. No independence between tests is needed.
 This model idealises the hashes and stream. For uniform 64-bit words the actual bucket
 mapping rounds probabilities. Each draw has probability at most `1+M_J/2^64` times
 its ideal probability. A conservative correction multiplies each join's bound by
-`(1+M_J/2^64)^(2(Σ_f N_f + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
+`(1+M_J/2^64)^(2(F N' + Σ_{h∈H_J} K_Jh))`. For `U` distinct input keys add
 `U(U−1)/2^257` for a collision of their random 256-bit hashes.
 
 **Overflow.** The plan refuses a query unless every possible total and intermediate
@@ -569,14 +580,14 @@ weight is below `p`.
 
 Count 64-bit words over all links. Each shared column costs two copies. Write `D`
 for the store length `start(M−1)+128` and `r = floor(64/a_bits)`. Each holder in `H_J` sends
-`2D` words and, for pairs, `2 ceil(D/r)` more. A fact holder sends `4B` words per join.
+`2D` words and, for pairs, `2 ceil(D/r)` more. Each fact table costs `4B` words per join.
 With the column layout it sends another `2BC`, with `C` value columns including
 any group indicators. For pairs add `2L_J C` words for the local sums over
-all holders. With individual rows add `2L_J B` for local amounts instead.
+all fact tables. With individual rows add `2L_J B` for local amounts instead.
 The map and value costs for individual rows are below.
 
 In the next table `U` counts bins in one batch. For a binary product use
-`B` times the number of fact holders in its class. For the zero test and
+`B` times the number of fact tables in its class. For the zero test and
 sums when counting once, and for resharing weights, use `U = FB`.
 For pairs count a zero test, amounts and any sums during tests for each
 `h` in `H_J` with `U = F_Jh B`. Let `P(k)` be twice the sum of
@@ -623,7 +634,7 @@ In the final product count the shared weight subsets once. Without groups
 subtract `FW` and add `min(F,3)` for the full mask product sums. Each map
 uses three messages of its input length before batching. Each product has
 two directions between P and Q for factors and one from the dealer to Q
-for mask products. All joins and holders share the rounds. After any
+for mask products. All joins and tables share the rounds. After any
 binary products, the tests take three rounds, the two maps take two, and
 up to three joins take one product round. Groups add one marker round.
 Opening one total takes one round. Opening totals with group presence or opening
@@ -632,17 +643,28 @@ Commitment comparison shares the first computing round.
 
 **Choosing the layout.** Several joins require rows. A single join without
 groups requires columns. A plan that requests an incompatible layout is refused.
-For one join with groups, the default is to find the best sizes for each layout
-and choose the lower cost, with columns winning a tie. Each extra round costs
+For one join with groups, the default is to find the best sizes for columns, for rows
+with `s = 1` and for rows with `s = 3`. Leave out a choice above `MAX_TESTS` and take the
+lowest cost, with the earlier one in this list winning a tie. Several joins, or a request
+for rows, compare only the last two. Each extra round costs
 `ROUND = 2^17` words in this comparison. Columns include any resharing round.
-For rows the variable cost already includes local amounts, the spread map and
-the traffic of both map rounds. Add the following terms for a single grouped join.
+
+A round lasts as long as its busiest party. With columns the ranges are thirds
+of all bins. With rows a party deals for whole tables, up to `ceil(F/3)` of them. So the
+planner multiplies the words for rows by `3 ceil(F/3) / F`, rounded down, before it adds the
+rounds. The factor is one with `s = 3`, or if `n` is a multiple of three.
+
+For rows the variable cost already includes local amounts, the spread maps and
+the traffic of both map rounds. Add the following terms. Here `k` is the number of joins
+and `w = k`, or `w = ceil(k/4)` if there are more than three. This leaves out the products on
+earlier levels, which hardly depend on `s`.
 
 | Remaining cost | Words |
 | --- | --- |
-| Values, last map and marker map | `F(2HW + 2 ceil(W/2) + 2 ceil(G/2))` |
-| Products | `FW(2(1+H) + H)` |
-| Marker selection | `3FHW` |
+| Values and a last map for each join | `F(2HW + 2k ceil(W/2))` |
+| Products | `FW(2(w+H) + 2^w−1−w + H(2^w−1))` |
+| Without groups, sum of the full product | `−FW` |
+| With groups, marker map and selection | `F(2 ceil(G/2) + 3HW)` |
 | Two maps, products and marker selection | `4 ROUND` |
 
 For openings let `G` be the group count and use the same packing function `P`
@@ -667,11 +689,12 @@ the SPARQL source is
 Use UTF-8. The word `m` counts the supplied terms, in order, before any padding.
 It is zero without groups. The source is independent of the run identifier.
 
-**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/5`,
+**Plan digest.** Compute `D` with `H` over the tag `sparq-mpc/three-party-plan/6`,
 the bytes of `Plan::to_text()`, then one line `sizes B l h:q ...` per join with
-the register holders in `H_J` in order. Append `layout columns` or `layout rows`
-for the chosen layout. The plan text itself includes this line just after `groups`
-only when the layout is forced. The sizes are decimal. Each line ends
+the register holders in `H_J` in order. Append `layout columns`,
+`layout rows 1` or `layout rows 3` for the chosen layout and the number of tables per fact
+holder. If the layout is forced, the plan text itself has a line `layout columns` or
+`layout rows` just after `groups`, without a number. The sizes are decimal. Each line ends
 with a newline. If present, `source` followed by a space and 64 lowercase hex
 digits is the last line of the plan text, after `run`. A plan made with
 `Plan::new` omits this line unless given a hash with `Plan::with_source`.
@@ -689,8 +712,8 @@ where `r` is the next word, or the first one after it, that is below `m − (m m
 It uses the nonce of chunk 0 for all its words.
 
 **Tables.** The holder sends its plan digest, holder number and the two seeds to
-each party. It processes its register tables in join order, then its fact table if
-present. A register holder outside `H_J` skips that table, its seed draws and
+each party. It processes its register tables in join order, then its fact tables, if
+any, in order. A register holder outside `H_J` skips that table, its seed draws and
 its commitment. For each table sent it takes a salt of four words as the next
 draw of each seed.
 
@@ -720,7 +743,7 @@ half set to zero.
 **Commitments.** The commitment to part `j` of table `T` is
 `c_j = H("sparq-mpc/three-party-commitment/1" ‖ D ‖ holder ‖ T ‖ j ‖ salt_j ‖ words)`, with the words of
 part `j` of all columns and reorderings of the table in their order. Holders and tables count from 0,
-and the fact table has the number of joins as `T`. The commitment to the table is `(c_0, c_1, c_2)`. The
+and fact table `i` of a holder has the number of joins plus `i` as `T`. The commitment to the table is `(c_0, c_1, c_2)`. The
 holder sends all of them to all parties at the end. Each party checks the two that it can compute, and
 the parties compare a hash of all commitments of all holders. This check finishes before
 any answer opens. The salt of a part is known to the two parties that hold it, so the third cannot test a guess against `c_j`.
@@ -760,12 +783,15 @@ In the example file `bucket` names the bucket size and `l` names the amount widt
 The file `crates/sparq-mpc/tests/data/three-party-store.txt` gives a worked
 example with both stores and two fact lookups. It also shows a holder's
 local matches, both forms of the local amount column and the tested pairs.
+It repeats the fact lookups for a holder that shares three tables.
 A second plan at the end has buckets of eight bins, windows with different
 starts and a key in its second bucket.
 
-*Fact table.* Check the row count before merging, and the values and groups, against their limits.
+*Fact tables.* Check the row count before merging, and the values and groups, against their limits.
+Sort and merge all rows as above, then cut them into `s` tables of at most `N'` rows. No table
+may be left short while a later one has rows. The rest applies to each table with its own rows.
 
-The fact opening contains `placement`, one list of distinct keys and their bins
+Its opening contains `placement`, one list of distinct keys and their bins
 per join, sorted by key. A register opening has no such lists. They stay private
 to the holder and provide a witness for the proof. A zero row alone cannot
 identify the key. No placement list is sent or added to the commitment.
@@ -786,8 +812,8 @@ identify the key. No placement list is sent or added to the commitment.
   rows, `G · B` more elements say with 1 or 0 whether there is such a row.
   In every group the zero row of an empty bin forces both its value in `v`
   and its row indicator to be zero. A local match keeps both entries.
-- *Rows.* Merge rows with the same keys and group. Keep the merged rows
-  in key order, breaking ties by group. With groups, put the groups in order,
+- *Rows.* Take the merged rows of this table in key order, with ties
+  broken by group. With groups, put the groups in order,
   keep key order within each group and append a marker after each group,
   even an empty one. Pad at the end to `wide`.
   Column `v` contains values in that order. When presence is needed,
@@ -822,7 +848,7 @@ costs no message because both the store and the rows are shared bit by bit.
 The three-round zero test looks up a masked index in a one-time truth table, a technique of Ishai et
 al. [10]. Couteau shrinks an equality test step by step in a related way [11]. That the third party
 deals the correlated randomness follows SecureNN [12]. Here the parties rotate the dealer
-over thirds or blocks of whole fact holders.
+over thirds or blocks of whole fact tables.
 
 Chase, Ghosh and Poburinnaya [13] use one-time correlations for a
 permutation known to one side. Laur, Willemson and Zhang [5] and Asharov

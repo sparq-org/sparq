@@ -1302,20 +1302,21 @@ impl Amounts {
         batch: Batch,
         bins: usize,
     ) {
-        let gap = batch.skip.map_or(weights.len(), |f| f * bins);
-        for (side, s) in tests.sides.iter().enumerate() {
-            let cut = gap.clamp(s.range.start, s.range.end);
-            for (range, offset) in [(s.range.start..cut, 0), (cut..s.range.end, bins)] {
-                if range.is_empty() {
-                    continue;
-                }
-                let first = range.start - s.range.start;
-                weights[range.start + offset..range.end + offset]
+        for (table, weights) in weights.chunks_exact_mut(bins).enumerate() {
+            let Some(at) = batch.index(table) else {
+                continue;
+            };
+            for (side, s) in tests.sides.iter().enumerate() {
+                // The rows of this side in this table.
+                let start = s.range.start.clamp(at * bins, (at + 1) * bins);
+                let end = s.range.end.clamp(start, (at + 1) * bins);
+                weights[start - at * bins..end - at * bins]
                     .par_iter_mut()
                     .with_min_len(CHUNK)
                     .enumerate()
                     .for_each(|(i, w)| {
-                        *w = add(*w, self.chosen(tests, side, first + i, 0, (0, 0)))
+                        let row = start - s.range.start + i;
+                        *w = add(*w, self.chosen(tests, side, row, 0, (0, 0)))
                     });
             }
         }

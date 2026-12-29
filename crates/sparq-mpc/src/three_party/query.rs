@@ -48,7 +48,7 @@ pub(super) struct Register {
     amounts: Option<(usize, Field)>,
 }
 
-/// The shares of one fact holder.
+/// The shares of one fact table.
 pub(super) struct Fact {
     /// For each join, two XOR words per bin.
     rows: Vec<Field>,
@@ -271,13 +271,15 @@ pub(super) fn receive_inputs(
         receive_holder(id, plan, digest, holder, link)
     })?;
     let mut registers: Vec<Vec<Register>> = plan.query().joins.iter().map(|_| vec![]).collect();
-    let mut facts = vec![];
+    let mut facts: Vec<_> = (0..plan.facts()).map(|_| None).collect();
     let mut commitments = vec![];
     for input in inputs {
         for (join, register) in input.registers {
             registers[join].push(register);
         }
-        facts.extend(input.fact);
+        for (f, fact) in input.facts {
+            facts[f] = Some(fact);
+        }
         commitments.push(input.commitments);
         party.input_bytes += input.bytes;
     }
@@ -289,14 +291,18 @@ pub(super) fn receive_inputs(
     // The first messages that depend on the shares look random whatever the shares are, so the
     // comparison can go with them. Nothing is opened before it.
     party.compare_next(&all, "the holders gave the parties different commitments");
-    Ok((registers, facts, commitments))
+    let facts = facts
+        .into_iter()
+        .map(|f| f.expect("each table has a holder"));
+    Ok((registers, facts.collect(), commitments))
 }
 
 /// What one holder shares with this party.
 struct HolderInput {
     /// Its parts of the registers, with the join of each.
     registers: Vec<(usize, Register)>,
-    fact: Option<Fact>,
+    /// Its fact tables, with the number of each.
+    facts: Vec<(usize, Fact)>,
     commitments: Vec<TableCommitment>,
     bytes: u64,
 }
@@ -354,13 +360,11 @@ fn receive_holder(
         };
         registers.push((join, Register { matches, amounts }));
     }
-    let fact = match plan.fact_holders.binary_search(&holder) {
-        Ok(f) => {
-            begin(&mut from, Some(query.joins.len()));
-            Some(receive_fact(plan, f, &mut from)?)
-        }
-        Err(_) => None,
-    };
+    let mut facts = vec![];
+    for (part, f) in plan.facts_of(holder).into_iter().enumerate() {
+        begin(&mut from, Some(query.joins.len() + part));
+        facts.push((f, receive_fact(plan, holder, f, &mut from)?));
+    }
     begin(&mut from, None);
     let list = link.receive(12 * mine.len())?;
     let commitments: Vec<TableCommitment> = list
@@ -378,13 +382,18 @@ fn receive_holder(
     }
     Ok(HolderInput {
         registers,
-        fact,
+        facts,
         commitments,
         bytes: link.received_bytes() - before,
     })
 }
 
-fn receive_fact(plan: &Plan, f: usize, from: &mut Receiver) -> Result<Fact, MpcError> {
+fn receive_fact(
+    plan: &Plan,
+    holder: usize,
+    f: usize,
+    from: &mut Receiver,
+) -> Result<Fact, MpcError> {
     let mut keys = vec![];
     for sizes in &plan.sizes {
         keys.push(from.column(2 * sizes.bins, true)?);
@@ -399,7 +408,7 @@ fn receive_fact(plan: &Plan, f: usize, from: &mut Receiver) -> Result<Fact, MpcE
     let values = from.column(len, false)?;
     let mut own = vec![];
     for (join, size) in plan.sizes.iter().enumerate() {
-        if plan.own_amounts(plan.fact_holders[f], join) {
+        if plan.own_amounts(holder, join) {
             let len = if plan.needs_rows() {
                 size.bins
             } else {
