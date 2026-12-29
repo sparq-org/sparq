@@ -1066,13 +1066,14 @@ fn validate_dict_bytes(
 // id space; CBMC models each type as a bit-vector and explores the full symbolic domain, so
 // "complete-domain" is a machine-verified claim (not just a bound). Unlike the mmap validator
 // harnesses below, these do NOT require the `mmap` feature and run under both
-// `cargo kani -p sparq-core` and `cargo kani -p sparq-core --features mmap`.
+// `cargo kani -p sparq-core` and `cargo kani -p sparq-core --features mmap -Z stubbing`.
 //
 // TESTED in-worktree during sq-sqtk2.2 (see PR body for run log + mutation spot-check).
 // The `kani` cfg is registered in crates/sparq-core/Cargo.toml [lints.rust] so `-D warnings`
 // (unexpected_cfgs) is happy on the normal build.
 #[cfg(kani)]
 mod kani_proofs {
+    extern crate alloc; // names `alloc::fmt::format`, what `format!` calls, for the stubs
     use super::*;
 
     // ---- sq-sqtk2.2 — inline-id round-trip + id-partition disjointness ----
@@ -1195,79 +1196,120 @@ mod kani_proofs {
     //
     // These harnesses require the `mmap` feature (they call `validate_dict_bytes`, which
     // is `#[cfg(feature = "mmap")]`). They run only when both `kani` AND `mmap` are active,
-    // i.e. under `cargo kani -p sparq-core --features mmap`.
+    // i.e. under `cargo kani -p sparq-core --features mmap -Z stubbing`.
 
-    /// Symbolic buffer ceiling. The four byte regions are independently symbolic but length-
-    /// coupled to `len` by the early size checks, so a small `len` plus a small blob exercises
-    /// every branch — the size-arithmetic rejections, the record parse + table-index range
-    /// checks, the triple-term component/kind checks, and the hashid range loop — while
-    /// keeping the bounded exploration tractable.
+    // The claim is split by term count, because walking records with a symbolic term count and
+    // symbolic region lengths exhausts memory: one harness covers every wrong size, the others
+    // cover all contents of one and two terms at the right sizes.
+
     #[cfg(feature = "mmap")]
     const MAX_LEN: usize = 2; // up to 2 terms
     #[cfg(feature = "mmap")]
     const MAX_BLOB: usize = 24; // a couple of small records / one triple term (1+12) + slack
 
-    /// Fills a `Vec<u8>` of a symbolic length `<= cap` with symbolic bytes.
+    /// The two standard-library callees below are stubbed because unrolling them exceeds the
+    /// lane's budget before the validator itself is reached. `format!` returns an empty message
+    /// (error text formatting is outside the claim).
     #[cfg(feature = "mmap")]
-    fn symbolic_bytes(cap: usize) -> Vec<u8> {
+    fn no_format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    /// Either verdict of the standard library's UTF-8 check, whose own totality is not at issue;
+    /// the validator never inspects record text, so accepted text can be empty. `from_utf8_mut`
+    /// supplies the error because it does not go through the stubbed function.
+    #[cfg(feature = "mmap")]
+    fn any_utf8(_: &[u8]) -> Result<&str, std::str::Utf8Error> {
+        if kani::any() {
+            Ok("")
+        } else {
+            Err(std::str::from_utf8_mut(&mut [0xff]).unwrap_err())
+        }
+    }
+
+    /// A symbolic length `<= CAP`, for slicing a symbolic `[u8; CAP]`.
+    #[cfg(feature = "mmap")]
+    fn symbolic_len<const CAP: usize>() -> usize {
         let n: usize = kani::any();
-        kani::assume(n <= cap);
-        let mut v = vec![0u8; n];
-        for b in v.iter_mut() {
-            *b = kani::any();
-        }
-        v
+        kani::assume(n <= CAP);
+        n
     }
 
-    /// PROPERTY: `validate_dict_bytes` never panics / OOB / UB for ANY four byte regions and
-    /// term count up to the bounds, with empty prefix/datatype tables. Empty tables make every
-    /// non-zero IRI-prefix / literal-datatype index out of range (so that rejection branch is
-    /// exercised) and keep the symbolic surface minimal.
+    #[cfg(feature = "mmap")]
+    fn unreachable_record(_: &[u8]) -> Option<StoredRef<'_>> {
+        unreachable!("a record was read before the region sizes were checked")
+    }
+
+    /// PROPERTY: for EVERY term count, every blob up to `MAX_BLOB` bytes and every length of the
+    /// other three regions up to `MAX_LEN` terms, the validator rejects any region length that does
+    /// not match the term count, and it does so before it reads a record.
     #[cfg(feature = "mmap")]
     #[kani::proof]
-    #[kani::unwind(28)] // > MAX_BLOB so every bounded record/slice loop fully unrolls.
-    fn validate_dict_bytes_never_panics() {
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(parse_stored_ref_checked, unreachable_record)]
+    // Every loop runs once per term, per triple component or per hashid. Kani checks the bound,
+    // so one that is too small fails the proof instead of shrinking the domain.
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_rejects_wrong_sizes() {
         let len: usize = kani::any();
-        kani::assume(len <= MAX_LEN);
-        let blob = symbolic_bytes(MAX_BLOB);
-        let offsets = symbolic_bytes(MAX_LEN * 8);
-        let hashes = symbolic_bytes(MAX_LEN * 8);
-        let hashids = symbolic_bytes(MAX_LEN * 4);
-        // The property is simply: this call returns (must not panic / OOB / UB). Both `Ok`
-        // and `Err` are correct outcomes; the harness proves the validator is TOTAL over the
-        // bounded input domain.
-        let _ = validate_dict_bytes(&blob, &offsets, &hashes, &hashids, len, &[], &[]);
+        let blob: [u8; MAX_BLOB] = kani::any();
+        let (offsets, hashes): ([u8; MAX_LEN * 8], [u8; MAX_LEN * 8]) = kani::any();
+        let hashids: [u8; MAX_LEN * 4] = kani::any();
+        let blob = &blob[..symbolic_len::<MAX_BLOB>()];
+        let offsets = &offsets[..symbolic_len::<{ MAX_LEN * 8 }>()];
+        let hashes = &hashes[..symbolic_len::<{ MAX_LEN * 8 }>()];
+        let hashids = &hashids[..symbolic_len::<{ MAX_LEN * 4 }>()];
+        let sizes_match = len <= MAX_LEN
+            && offsets.len() == len * 8
+            && hashes.len() == len * 8
+            && hashids.len() == len * 4;
+        kani::assume(!sizes_match);
+        assert!(validate_dict_bytes(blob, offsets, hashes, hashids, len, &[], &[]).is_err());
     }
 
-    /// PROPERTY (focused): with the array LENGTHS already correct for `len`, the record-parse,
-    /// component-id, kind, and hashid-range tail still never panics. Pinning the lengths past
-    /// the size checks spends Kani's budget on the loop/arithmetic logic the corpus is least
-    /// likely to have exhausted, with one prefix + one datatype so the in-range index branch
-    /// is also taken.
+    /// Runs the validator on `LEN` symbolic terms whose region lengths are already correct, with
+    /// one prefix + one datatype so both the in-range and the out-of-range index branch are
+    /// taken. Both `Ok` and `Err` are correct outcomes: the claim is that the call returns.
+    #[cfg(feature = "mmap")]
+    fn validate_symbolic_terms<const LEN: usize>() {
+        let blob: [u8; MAX_BLOB] = kani::any();
+        let offsets: [[u8; 8]; LEN] = kani::any();
+        let hashes: [[u8; 8]; LEN] = kani::any();
+        let hashids: [[u8; 4]; LEN] = kani::any();
+        let _ = validate_dict_bytes(
+            &blob[..symbolic_len::<MAX_BLOB>()],
+            offsets.as_flattened(),
+            hashes.as_flattened(),
+            hashids.as_flattened(),
+            LEN,
+            &[Box::from("p")],
+            &[NamedNode::new_unchecked("http://example.org/dt")],
+        );
+    }
+
+    /// PROPERTY: the record-parse, component-id, kind, and hashid-range tail never panics / OOB /
+    /// UB for ANY single term.
     #[cfg(feature = "mmap")]
     #[kani::proof]
-    #[kani::unwind(28)]
-    fn validate_dict_bytes_sized_tail_never_panics() {
-        const LEN: usize = 1;
-        let blob = symbolic_bytes(MAX_BLOB);
-        let mut offsets = vec![0u8; LEN * 8];
-        for b in offsets.iter_mut() {
-            *b = kani::any();
-        }
-        let mut hashes = vec![0u8; LEN * 8];
-        for b in hashes.iter_mut() {
-            *b = kani::any();
-        }
-        let mut hashids = vec![0u8; LEN * 4];
-        for b in hashids.iter_mut() {
-            *b = kani::any();
-        }
-        let prefixes: [Box<str>; 1] = [Box::from("p")];
-        let datatypes = [NamedNode::new_unchecked("http://example.org/dt")];
-        let _ = validate_dict_bytes(&blob, &offsets, &hashes, &hashids, LEN, &prefixes, &datatypes);
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(core::str::from_utf8, any_utf8)]
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_one_term_never_panics() {
+        validate_symbolic_terms::<1>();
     }
 
-    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern) for the two mmap
+    /// PROPERTY: the same for ANY two terms, where a triple term can also refer to the term
+    /// before it and so reach the kind check of a stored record.
+    #[cfg(feature = "mmap")]
+    #[kani::proof]
+    #[kani::stub(alloc::fmt::format, no_format)]
+    #[kani::stub(core::str::from_utf8, any_utf8)]
+    #[kani::unwind(4)]
+    fn validate_dict_bytes_two_terms_never_panics() {
+        validate_symbolic_terms::<MAX_LEN>();
+    }
+
+    /// DOMAIN-COVERAGE SELF-CHECK (the sq-og8u8 anti-vacuity pattern) for the mmap
     /// validator totality harnesses above. `..._never_panics` proves `validate_dict_bytes`
     /// is TOTAL (returns `Ok`/`Err`, never panics/OOB/UB) over the bounded symbolic domain —
     /// but that is worthless if the ACCEPT path is never reachable within the bounds and every
@@ -1678,6 +1720,14 @@ impl Dict {
         // base of a forked dict, then the table, which covers the blob base and any
         // APPENDED terms (delta-overlay growth).
         self.find_term(hash, term).unwrap_or(NO_ID)
+    }
+
+    /// Returns the id of an IRI, else `NO_ID`: `lookup` without a `Term`.
+    #[inline]
+    pub fn lookup_iri(&self, iri: &str) -> Id {
+        let (prefix, suffix) = split_iri(iri);
+        let hash = hash_iri_parts(prefix, suffix);
+        self.find_iri_parts(hash, prefix, suffix).unwrap_or(NO_ID)
     }
 
     /// Returns the id for a literal given its components, else `NO_ID` — `lookup`
@@ -3478,6 +3528,8 @@ mod tests {
                 assert_eq!(base.intern_iri(&iri), id);
                 assert_eq!(base.term(id), term);
                 assert_eq!(base.lookup(&term), id);
+                assert_eq!(base.lookup_iri(&iri), id);
+                assert_eq!(base.lookup_iri(&format!("{iri}x")), NO_ID);
                 assert_eq!(base.len(), 1);
             }
         }

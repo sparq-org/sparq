@@ -65,6 +65,25 @@ fn fractional_uncertainty_boundaries_are_exact_and_total_order_is_transitive() {
 }
 
 #[test]
+fn whole_micros_round_towards_the_past_and_follow_the_total_order() {
+    let values = [
+        ("1969-12-31T23:59:58.999Z", -1_001_000),
+        ("1969-12-31T23:59:59Z", -1_000_000),
+        ("1969-12-31T23:59:59.5Z", -500_000),
+        ("1970-01-01T00:00:00", 0),
+        ("1970-01-01T00:00:00.0000019Z", 1),
+        ("1970-01-01T02:00:00.25+02:00", 250_000),
+        ("1970-01-01T00:00:01Z", 1_000_000),
+    ];
+    for (lexical, micros) in values {
+        assert_eq!(time(lexical).whole_micros(), micros, "{lexical}");
+    }
+    for pair in values.windows(2) {
+        assert_eq!(time(pair[0].0).compare_total(time(pair[1].0)), Less);
+    }
+}
+
+#[test]
 fn datatype_family_and_stamp_timezone_are_checked() {
     let date =
         ExactTemporal::of_lit("2024-01-01Z", "http://www.w3.org/2001/XMLSchema#date").unwrap();

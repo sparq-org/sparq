@@ -336,12 +336,12 @@ scoreboard above is the proof: unchanged at 1637/0/17).
 |---|---|---|---|
 | RDFS (T18) | `MaterializedGraph` | all ABox rules (one-step counting against the closed TBox) | TBox mutations (subClassOf/subPropertyOf/domain/range) |
 | OWL 2 RL | `MaterializedOwlGraph` | monotone assertional rules (prp-spo1, cax-sco, prp-dom/rng, prp-inv1/2, prp-symp, prp-eqp1/2, cax-eqc1/2) via the px property-orientation closure; prp-trp via an exact transitive layer (per-property effective-edge multisets, closure diffing) | TBox mutations (incl. scm-*: they can only fire on TBox facts); sameAs / Functional / InverseFunctional / chains / restrictions / cardinality / hasKey / oneOf / intersection / union (recursive-equality features → `OwlMode::Fallback`); occurrence-guarded vocab deltas (owl:Thing/Nothing, XSD tower) |
-| N3 | `MaterializedN3Graph` | rule sets ANALYSIS proves monotone with input-stratified negation: ground IRI predicates, builtin-parity whitelist (log:uri, log:equalTo/notEqualTo, string:concatenation/scrape/encodeForUri), `?UNSCOPED log:notIncludes` only over underived predicates, recursion via recursive-SCC layers | disqualified rule sets (any other builtin, formula containment, backward rules, conclusion existentials, variable conclusion predicates); guard-predicate deltas; implies-as-data; out-of-whitelist data (sticky) — all re-run the batch engine, always correct |
+| N3 | `MaterializedN3Graph` | rule sets ANALYSIS proves stratified: ground IRI predicates, builtin-parity whitelist (log:uri, log:equalTo/notEqualTo, string:concatenation/scrape/encodeForUri), `?UNSCOPED log:notIncludes` over predicates that do not depend on the negating rule, recursion via delete-and-rederive per recursive SCC | disqualified rule sets (any other builtin, formula containment, backward rules, conclusion existentials, variable predicates); implies-as-data; out-of-whitelist data (sticky) — all re-run the batch engine, always correct |
 
 Correctness: differential property tests (tests/incremental_prop.rs,
 incremental_owl_prop.rs, incremental_n3_prop.rs) hold each maintained closure equal to its
 from-scratch batch run after EVERY randomized edit batch, including fallback-mode profiles
-and guard/TBox rebuild paths. Deletion is exact (counting, no DRed overdelete/rederive) and
+and TBox rebuild paths. Deletion is exact (counting; DRed for recursive N3 rules) and
 costs the same order as insertion.
 
 Numbers (bench/inference/incremental-bench.md; olympics 1.78 M triples + a 1k-doc WAC pod):

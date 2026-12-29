@@ -379,3 +379,29 @@ fn max_keeps_the_float_over_a_smaller_later_double() {
     let m = q("MIN", &format!("0.1 {f} 0.0999999999e0"));
     assert!(m.contains("double"), "MIN must be the smaller double, got {m}");
 }
+
+/// A cast to `xsd:float` rounds the source once, writes the shortest digits of that float, and
+/// overflows to the XSD infinities.
+#[test]
+fn numeric_cast_to_float_rounds_once() {
+    let g = graph();
+    let pfx = format!("PREFIX xsd: <{XSD}>");
+    let cast = |target: &str, lexical: &str, source: &str| {
+        let q = format!("{pfx} SELECT (xsd:{target}(\"{lexical}\"^^xsd:{source}) AS ?v) {{}}");
+        query(&g, &q).unwrap().rows[0][0].clone().map(|t| t.to_string())
+    };
+    let lit = |lexical: &str, dt: &str| Some(format!("\"{lexical}\"^^<{XSD}{dt}>"));
+    // Halfway between -1 and the next float: ties to even. The shortest text of the double lies
+    // just past the midpoint and would round away from -1.
+    let half = "-1.000000059604644775390625";
+    assert_eq!(cast("float", half, "double"), lit("-1.0", "float"));
+    assert!(ask(&g, &format!("{pfx} ASK {{ FILTER(xsd:float(\"{half}\"^^xsd:double) = -1) }}")));
+    assert_eq!(cast("float", "0.1", "double"), lit("0.1", "float"));
+    assert_eq!(cast("float", "0.1", "float"), lit("0.1", "float"));
+    assert_eq!(cast("float", "1.23456789012", "double"), lit("1.2345679", "float"));
+    assert_eq!(cast("float", "1e300", "double"), lit("INF", "float"));
+    assert_eq!(cast("float", "-INF", "double"), lit("-INF", "float"));
+    assert_eq!(cast("double", "INF", "float"), lit("INF", "double"));
+    assert_eq!(cast("double", "NaN", "float"), lit("NaN", "double"));
+    assert_eq!(cast("double", "0.1", "double"), lit("0.1", "double"));
+}
