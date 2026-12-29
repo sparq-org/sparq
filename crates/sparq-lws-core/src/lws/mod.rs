@@ -99,6 +99,9 @@ pub struct LwsConfig {
     pub base_url: String,
     /// Browser origin policy shared with the outer overload response layer.
     pub cors: crate::ldp::cors::CorsPolicy,
+    /// The process lifecycle, when served behind [`crate::drain::Drain::wrap`]: background store
+    /// maintenance stops once a drain or shutdown begins, before the final checkpoint.
+    pub drain: Option<crate::drain::Drain>,
     /// The agent (WebID or DID) that owns the storage and may do anything in it.
     pub owner: Option<String>,
     /// Development mode: no authentication, every request may do everything.
@@ -270,6 +273,7 @@ impl LwsConfig {
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             base_url: base_url.trim_end_matches('/').to_string(),
             cors: crate::ldp::cors::CorsPolicy::default(),
+            drain: None,
             owner: None,
             open: false,
             page_size: 100,

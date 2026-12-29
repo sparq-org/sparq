@@ -39,7 +39,7 @@ with `crypt`, for the key-maintenance routes over encrypted storage.
 Reject `/admin/*` at the load balancer or ingress and call those routes on loopback or a
 private management path with TLS.
 
-- A route with its own operator token, such as `/admin/snapshot`, exists only while that
+- `/admin/snapshot` and `/admin/drain` have an operator token each and exist only while that
   token is set. Leave the token unset to remove the route. Inject each token from a secret
   manager and never reuse one for another purpose.
 - Key-maintenance routes below `/admin/crypt/`, in builds that serve them, have no operator

@@ -625,7 +625,11 @@ mod embedded {
             assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), before);
             Ok(())
         };
-        shutdown.run(serving, None).await.unwrap();
+        let drain = Drain::new(None).unwrap();
+        shutdown
+            .run(&drain, serving, std::future::pending())
+            .await
+            .unwrap();
         assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), 0);
     }
 
@@ -667,6 +671,7 @@ mod embedded {
         tokio::time::pause();
         shutdown
             .run(
+                &Drain::new(None).unwrap(),
                 async {
                     tokio::task::yield_now().await;
                     tokio::time::advance(Duration::from_secs(61)).await;
@@ -690,7 +695,7 @@ mod embedded {
                     assert!(index_bytes(&index, true, 1).unwrap() > 0);
                     Ok(())
                 },
-                None,
+                std::future::pending(),
             )
             .await
             .unwrap();
@@ -940,7 +945,7 @@ mod embedded {
         let mut shutdown = StorageShutdown::default();
         shutdown.retain(&dir.config(), &client);
         drop(client);
-        shutdown.run(async { Ok(()) }, None).await.unwrap();
+        shutdown.compact().await.unwrap();
         let after = logs(&dir.0.join("index"));
         assert!(!after.is_empty());
         assert!(after
@@ -979,7 +984,7 @@ mod embedded {
         shutdown.retain(&dir.config(), &client);
         drop(client);
         let failure = shutdown
-            .run(async { Ok(()) }, None)
+            .compact()
             .await
             .expect_err("foreign staging must refuse shutdown compaction");
         let message = failure.to_string();
@@ -1246,7 +1251,11 @@ mod embedded {
             assert_eq!(request.await.unwrap().status(), StatusCode::NO_CONTENT);
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(shutdown.run(serving, None), traffic)
+            let drain = Drain::new(None).unwrap();
+            tokio::join!(
+                shutdown.run(&drain, serving, std::future::pending()),
+                traffic
+            )
         })
         .await
         .unwrap();

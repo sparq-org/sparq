@@ -247,9 +247,10 @@ An outer `CountingBlobStore` counts each such read as a blob get, including
 verification of an already current envelope.
 The exclusive index implements `SparqClient::blob_records` and the atomic
 snapshot replacement in `fold_appends`. The HTTP job guard is per lifecycle.
-`Lifecycle::wait_for_crypt` waits for the background job. After draining requests,
-`Lifecycle::stop_crypt` ends it before its next body or blob cleanup, and a later pass
-does the rest.
+`Lifecycle::wait_for_crypt` waits for the background job. Once
+[`Drain::draining`](native-storage.md#drain-and-handover) resolves, call
+`Lifecycle::stop_crypt`. It ends the job before its next body, blob cleanup or key, and a
+later one does the rest.
 
 ## Protection boundary
 
