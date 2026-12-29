@@ -36,7 +36,7 @@ fn executor() -> ExternalProver {
     );
     let r0vm = PathBuf::from(
         std::env::var_os("RISC0_SERVER_PATH")
-            .expect("RISC0_SERVER_PATH must name the installed real r0vm 3.0.6"),
+            .expect("RISC0_SERVER_PATH must name the installed real r0vm 3.2.0"),
     );
     assert!(r0vm.is_absolute() && r0vm.is_file(), "r0vm must be an absolute file");
     ExternalProver::new("actual-authrdf-guest", r0vm)

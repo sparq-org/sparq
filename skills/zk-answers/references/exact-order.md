@@ -1,13 +1,13 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v13` request profile.
-They affect unsliced orders and DISTINCT as well as pages. Upgrade holders and
-verifiers together, regenerate setup and pins for the ordered constraint factors
-and recreate all stored requests. Include in-circuit dateTime comparisons, graph
-paths, direct compact birth-date sorts, repeated path endpoints and aggregates.
-Even a closed IRI expression on a `LICWIDE3` credential depends on the resolver.
-A profile mismatch fails before wallet selection. The endpoint upgrade alone
-requires no credential reissuance. See the separate [IRIPATH2 migration](#relative-iris).
+Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v14`.
+Regenerate every setup, pin and stored request. Method IDs and signed columns
+are unchanged. Mixed profiles fail before selection. See [IRIPATH2 migration](#relative-iris).
+
+Set `max_results` before setup. The shape reserves `min(live_bound, max_results)`
+rows up to 256. The circuit counts every live occurrence. Overflow gives the
+holder `Error::TooManyRows` before consent. Keep it local. The scheduled
+service reveals only a decline.
 
 ## Ordering and aggregates
 
@@ -197,20 +197,17 @@ The relation breaks ties by this encounter order in both sort directions,
 and on pages as on full results. The plain engine may keep other members of a
 tie on a descending page, which SPARQL allows. Compare against its full result.
 
-The planner checks every ordered result and every observable page
-before setup. A primary tie must imply the same output tuple or have
-a complete encounter order. When the released object resolves the tie,
-the verifier compares that column at its projected position. This also
-works for a long IRI whose signed identity is a hash. A page that
-discards objects cannot use those objects as public evidence.
-With `PREFIX : <urn:payments:>` and `NUMERIC4`, the full release
-`SELECT ?s (?v AS ?x) { ?s :account ?v } ORDER BY ?s` uses the
-visible account IRI to order ties within a subject. Adding `LIMIT 1`
-refuses because this page has no signed object rank. For quantities,
-a full release of the object and direct copies uses that object once.
-A cut through tied copies needs only the signed object rank.
-Recreate setup, verifier pins and stored requests for affected ordered
-releases, DISTINCT projections and page counts before using them.
+Every live row reaches one released position through shared switches.
+Private ranks travel with their rows. On the live prefix, step 1 permits
+a tie and step 2 requires an increase when the public tie order descends.
+The remaining rank difference fits 14 bits. Admission charges switches
+times words moved plus public cells. Setup and comparison limits still apply.
+
+Before setup, ties must imply identical output or have a complete encounter
+order. With `PREFIX : <urn:payments:>` and `NUMERIC4`, the verifier orders
+visible accounts within each subject for
+`SELECT ?s (?v AS ?x) { ?s :account ?v } ORDER BY ?s`.
+Adding `LIMIT 1` refuses because the account page lacks signed object order.
 
 Numeric value equality alone cannot distinguish `01` from `1`. For
 example, `SELECT ?x { ?s :p ?x } GROUP BY ?x ORDER BY ?x` over
@@ -254,6 +251,26 @@ range is an expression error, which COALESCE can recover from.
 
 ## Final projections
 
+With `public_tail`, both endpoints derive a SELECT suffix from the query.
+The verifier projects the presented answer back to the proven core bag,
+runs the suffix with `sparq_engine` and compares the entire result. The
+statement binds query and answer. Native expression budgets apply.
+
+Final BIND and projection expressions may read only projected, blank-free
+columns, including inside BOUND. Exclude RAND, NOW, UUID, STRUUID, BNODE,
+EXISTS and dataset reads. Project `?v` alongside `(UCASE(?v) AS ?out)`
+or `(STRLEN(?v) AS ?n)` to qualify.
+
+Unsliced ORDER BY requires blank-free keys determining the full row.
+Use plain variable keys for every potentially bound core column. Other
+outputs may depend on those keys. DISTINCT, GROUP BY, HAVING, LIMIT and
+OFFSET stay in the circuit.
+
+For example, `SELECT ?s ?a { ?s :account ?a } ORDER BY ?s ?a`
+can sort two long IRIs on `NUMERIC4`. Dropping a key may leave ties.
+If the suffix cannot be verified publicly, the planner tries the original
+circuit rules, including private comparison widths.
+
 For a wide SELECT over a single required default-graph triple pattern,
 project one expression of its bound variable. Filters may precede the projection.
 The byte preview includes actual JSON framing and worst-case escaping for this
@@ -278,22 +295,13 @@ grouping and hidden ordering keys still use the ordinary expression bounds.
 
 ## Closed SELECT preview
 
-Use this separate structural check before considering native evaluation.
-It never evaluates a query, selects a wallet or switches proof methods.
-Success gives no evidence of credential possession or of a fact about a
-credential. It does not guarantee admission, bounded expression work,
-deterministic output or a supported proof.
-
-The exact planner checks the original query before using the age shortcut,
-rebuilding a setup or choosing a layout. On every form and schema omit
-VERSION or use only `1.2`, the semantics the method applies. ADJUST calls refuse even in a skipped arm of a
-data-reading query. The exact planner passes the original bytes to the
-production parser. Use `\u` and `\U` codepoint escapes in strings and
-IRI references only. They refuse outside those tokens, including in
-comments. An escaped backslash inside a literal remains literal data.
-Both source nesting and algebra depth, including expressions and paths,
-are limited to 96, and LIMIT, OFFSET, MIN and MAX to 16 nested levels in total.
-A data read goes to ordinary lowering.
+This structural check neither evaluates queries nor establishes credential
+facts, admissibility or resource bounds. The exact planner checks the original
+bytes before selecting a layout or rebuilding setup. Omit VERSION or use
+`1.2`. ADJUST refuses even in skipped arms. Use Unicode codepoint escapes only
+in strings or IRI references. Nesting and algebra depth including expressions
+and paths are limited to 96, with 16 nested LIMIT, OFFSET, MIN and MAX levels
+combined. Reads use ordinary lowering.
 
 The structural preview has its own narrower grammar. For example, the
 exact planner can use bounded table operations over VALUES, including

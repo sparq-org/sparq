@@ -1,23 +1,25 @@
 // [GPT-5.6] sq-3eukz — runtime-selected adapters for deriving the Forms tool from the live
 // workspace. Desktop uses the Tauri `derive_form` command; hosted web uses the optional
-// sparq-wasm `Store.deriveForm` method. The adapter never reconstructs FormDescription content.
+// forms workspace bundle. The adapter never reconstructs FormDescription content.
 
-import { nativeDeriveForm, hasNativeForms } from "./tauri-ipc.js";
+import { nativeDeriveForm, nativeReviewForm, hasNativeForms } from "./tauri-ipc.js";
+import { parseFormReview, type FormReview } from "./form-draft.js";
 import {
   parseFormDescription,
+  type ChangeSet,
   type FormDescription,
   type FormMode,
   type TermRef,
 } from "./form-description.js";
 
-/** The positional sparq-wasm `Store.deriveForm` contract, when that optional method exists. */
+/** Derive from a snapshot, loading the web workspace on demand. */
 export type WasmDeriveForm = (
   data: string,
   shapes: string,
   focus: string,
   format: string,
   optionsJson: string,
-) => string | null;
+) => string | null | Promise<string>;
 
 /** Everything a host needs to derive one whole FormDescription. */
 export interface DeriveFormRequest {
@@ -69,12 +71,17 @@ function nodeString(term: TermRef): string {
   return term.kind === "bnode" ? `_:${term.value}` : term.value;
 }
 
-/** The exact snake_case options JSON consumed by sparq-wasm `deriveForm`. */
-export function formOptionsJson(req: DeriveFormRequest): string {
-  return JSON.stringify({
+/**
+ * The exact snake_case options both hosts read. `source` blank-node labels let an edited
+ * description, a focus or a shape choice go back to the host.
+ */
+export function formOptions(req: Pick<DeriveFormRequest, "mode" | "shape">) {
+  return {
     mode: req.mode,
     ...(req.shape ? { shape: nodeString(req.shape) } : {}),
-  });
+    validate: true,
+    blank_nodes: "source",
+  };
 }
 
 /**
@@ -94,15 +101,14 @@ export async function deriveFormWith(
       shapes: req.shapes,
       format,
       focus,
-      mode: req.mode,
-      shape: req.shape ? nodeString(req.shape) : undefined,
+      options: formOptions(req),
     });
     if (json === null) throw new FormsBridgeUnavailableError();
     return { description: parseFormDescription(json), source: "desktop" };
   }
 
-  const json = await Promise.resolve(
-    adapters.webDerive(req.data, req.shapes, focus, format, formOptionsJson(req)),
+  const json = await adapters.webDerive(
+    req.data, req.shapes, focus, format, JSON.stringify(formOptions(req)),
   );
   if (json === null) throw new FormsBridgeUnavailableError();
   return { description: parseFormDescription(json), source: "web" };
@@ -117,5 +123,66 @@ export async function deriveForm(
     desktopAvailable: hasNativeForms(),
     desktopDerive: nativeDeriveForm,
     webDerive,
+  });
+}
+
+/** Review against the snapshot used for derivation. */
+export type WasmReviewForm = (requestJson: string, data: string) => string | null | Promise<string>;
+
+export interface ReviewFormRequest {
+  /** The workspace as N-Quads. Only sent to the desktop host; the web host checks it against its cache. */
+  data: string;
+  focus: TermRef;
+  shape?: TermRef;
+  /** The stored form the edit started from; lets the host notice that the data changed. */
+  before?: FormDescription;
+  /** The edited form. Absent, the stored one. */
+  edited?: FormDescription;
+  /** Changes on top of `edited` that no field carries. */
+  patch?: ChangeSet;
+  options?: {
+    guard?: boolean;
+    rederive?: boolean;
+    rebase?: boolean;
+    working_copy?: string;
+    load_working_copy?: boolean;
+  };
+}
+
+export interface ReviewHostAdapters {
+  desktopAvailable: boolean;
+  desktopReview: typeof nativeReviewForm;
+  webReview: WasmReviewForm;
+}
+
+/** Reviews an edited form on exactly one host, under the same rules as {@link deriveFormWith}. */
+export async function reviewFormWith(
+  req: ReviewFormRequest,
+  adapters: ReviewHostAdapters,
+): Promise<FormReview> {
+  const request = {
+    focus: nodeString(req.focus),
+    form: formOptions({ mode: "edit", shape: req.shape }),
+    edit: { before: req.before, edited: req.edited, patch: req.patch },
+    options: req.options,
+  };
+  const json = adapters.desktopAvailable
+    ? await adapters.desktopReview(
+        JSON.stringify({ ...request, data: req.data, format: "nquads" }),
+      )
+    : await adapters.webReview(JSON.stringify(request), req.data);
+  if (json === null) throw new FormsBridgeUnavailableError();
+  return parseFormReview(json);
+}
+
+/** Select the runtime host and review the edit there. */
+export async function reviewForm(
+  req: ReviewFormRequest,
+  webReview: WasmReviewForm,
+): Promise<FormReview> {
+  return reviewFormWith(req, {
+    desktopAvailable: hasNativeForms(),
+    desktopReview: nativeReviewForm,
+    webReview,
   });
 }

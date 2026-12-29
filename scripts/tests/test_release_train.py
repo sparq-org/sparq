@@ -252,7 +252,6 @@ class Actions(unittest.TestCase):
         )
         for name, result in (
             ("pull", pull_json()),
-            ("variables", {}),
             ("reviews", (REVIEW,)),
             ("ci_fast", True),
             ("ref", MAIN),
@@ -265,6 +264,7 @@ class Actions(unittest.TestCase):
             setattr(
                 self, name, self.stack.enter_context(mock.patch.object(github, name, return_value=result))
             )
+        self.enabled = self.stack.enter_context(mock.patch.object(train, "enabled", return_value=True))
         self.tag = self.stack.enter_context(
             mock.patch.object(train, "tag_exists", side_effect=lambda _repo, version: version == "0.4.8")
         )
@@ -287,28 +287,28 @@ class Actions(unittest.TestCase):
         self.act(replace(DUE, pr=replace(PR, requested=True, labelled=True)))
         self.landing.assert_called_once_with(28, False)
         self.reviews.return_value = (REVIEW,)
-        self.act(replace(READY, pr=replace(READY.pr, current=False)))
+        with mock.patch.object(train, "workspace_version", return_value="0.4.8"):
+            self.act(replace(READY, pr=replace(READY.pr, current=False)))
         self.landing.assert_called_with(28, True)
         self.merge.assert_not_called()
 
     def test_pause_between_approval_and_merge_and_failures_stop_the_write(self):
-        self.variables.side_effect = [{}, {"RELEASE_TRAIN": "paused"}]
+        self.enabled.side_effect = [True, False]
         with self.assertRaisesRegex(ValueError, "release settings changed"):
             self.act()
         self.merge.assert_not_called()
-        self.variables.side_effect = OSError("unreadable")
+        self.enabled.side_effect = OSError("unreadable")
         with self.assertRaises(OSError):
             self.act()
         self.merge.assert_not_called()
 
     def test_freshness_races_stop_writes(self):
         for runner, answer in (
-            (self.ref, TAG),
             (self.reviews, ()),
             (self.ci_fast, False),
             (self.pull, pull_json() | {"mergeable": False}),
             (self.pull, pull_json() | {"title": "foreign"}),
-            (self.variables, {"RELEASE_APPROVAL": "auto"}),
+            (self.enabled, False),
         ):
             with self.subTest(runner=runner):
                 old = runner.return_value
@@ -345,6 +345,170 @@ class Actions(unittest.TestCase):
         self.tag.return_value = False
         self.act(pending)
         self.retry_tag.assert_called_once()
+
+    def test_queue_moves_until_label_then_refresh_and_land_inside_hold(self):
+        """Five-minute merges, three lost observations and a half-hour guest build."""
+        env = {
+            "GITHUB_REPOSITORY": "sparq-org/sparq",
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": OLD,
+            "OVERRIDE": "",
+            "IMMEDIATE": "false",
+            "DRY_RUN": "false",
+            "GITHUB_STEP_SUMMARY": os.devnull,
+        }
+        checkout = main = MAIN
+        state = replace(READY, pr=replace(READY.pr, current=False))
+        time = NOW
+        outputs = {}
+
+        def advance(minutes=5):
+            nonlocal main, time
+            time += timedelta(minutes=minutes)
+            if not state.pr.labelled:
+                main = f"{int(main, 16) + minutes // 5:040x}"
+
+        def snapshot(*_, **kwargs):
+            advance()
+            return state, state.pr.head
+
+        def restart(repo, attempt):
+            nonlocal checkout
+            self.assertLessEqual(attempt, 3)
+            advance()
+            checkout = main
+            train.run("decide", env | {"DECISION_ATTEMPT": str(attempt)}, repo)
+
+        def step():
+            nonlocal checkout
+            advance()
+            checkout = main
+            train.run("decide", env, Path("."))
+            advance()
+            if outputs["act"] == "true":
+                train.run(
+                    "merge",
+                    env
+                    | {
+                        "EXPECTED": outputs["action"],
+                        "BASE": outputs["base"],
+                        "VERSION": outputs["version"],
+                        "PREVIOUS": outputs["previous"],
+                    },
+                    Path("."),
+                )
+            return outputs["action"]
+
+        def label(number, enable):
+            nonlocal state
+            self.assertEqual((number, enable), (28, True))
+            state = replace(state, pr=replace(state.pr, labelled=True))
+
+        self.ref.side_effect = lambda _: main
+        self.landing.side_effect = label
+        with (
+            mock.patch.object(prepare, "git", side_effect=lambda *_: checkout),
+            mock.patch.object(train, "output", side_effect=outputs.update),
+            mock.patch.object(train, "observe", side_effect=snapshot),
+            mock.patch.object(train, "read_commit"),
+            mock.patch.object(train, "workspace_version", return_value="0.4.8"),
+            mock.patch.object(train, "restart", side_effect=restart) as retries,
+            mock.patch.object(branch, "ancestor", return_value=True),
+            mock.patch.object(github, "check_app"),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(step(), "WAIT")
+            self.assertEqual(retries.call_count, 2)
+            self.assertNotEqual(outputs["base"], main)
+            self.landing.assert_called_once_with(28, True)
+            self.merge.assert_not_called()
+            start = time
+            advance(60)
+            self.assertEqual(step(), "REFRESH")
+            self.assertEqual(outputs["base"], main)
+            advance(30)
+            self.assertEqual(outputs["base"], main)
+            # Same-version refresh whose verified chain still reaches the review.
+            state = replace(
+                state, pr=replace(state.pr, current=True, head=TAG, history=((TAG, "0.4.9"), (HEAD, "0.4.9")))
+            )
+            advance(30)
+            self.assertEqual(step(), "MERGE")
+            self.merge.assert_called_once_with(state.pr)
+            self.assertLess(time - start, 3 * HOUR)
+
+    def test_live_drift_halts_review_merge_label_issue_and_retry(self):
+        for state in (
+            DUE,
+            READY,
+            replace(READY, pr=replace(READY.pr, labelled=True)),
+            replace(DUE, pr=None, pending_at=NOW - 25 * HOUR),
+            replace(DUE, pr=None, pending_at=NOW - HOUR),
+        ):
+            self.reviews.return_value = state.pr.reviews if state.pr else ()
+            self.ref.return_value = OLD
+            self.tag.side_effect = lambda _, v, pr=state.pr: pr is not None and v == "0.4.8"
+            with self.assertRaises(train.Advanced):
+                self.act(state)
+        for write in (self.ask, self.merge, self.landing, self.report, self.retry_tag):
+            write.assert_not_called()
+
+    def test_queue_hold_cannot_authorize_another_action_or_cross_a_pause(self):
+        for state in (
+            DUE,
+            replace(READY, settings=Settings("paused")),
+            replace(READY, pr=replace(READY.pr, labelled=True)),
+            replace(READY, pr=None, pending_at=NOW - 25 * HOUR),
+        ):
+            train.act(Path("."), MAIN, state, decide(state), label_only=True)
+        with (
+            mock.patch.object(train, "workspace_version", return_value="0.4.9"),
+            self.assertRaises(train.Advanced),
+        ):
+            train.act(Path("."), MAIN, READY, decide(READY), label_only=True)
+        self.landing.assert_not_called()
+        with mock.patch.object(train, "workspace_version", return_value="0.4.8"):
+            train.act(Path("."), MAIN, READY, decide(READY), label_only=True)
+        self.landing.assert_called_once_with(28, True)
+        for write in (self.ask, self.merge, self.report, self.retry_tag):
+            write.assert_not_called()
+
+    def test_merge_rechecks_main_and_settings_when_the_runner_starts_and_before_writing(self):
+        env = {
+            "GITHUB_REPOSITORY": "sparq-org/sparq",
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_REF": "refs/heads/main",
+            "OVERRIDE": "",
+            "IMMEDIATE": "false",
+            "DRY_RUN": "false",
+            "BASE": MAIN,
+            "EXPECTED": "MERGE",
+            "VERSION": "0.4.9",
+            "PREVIOUS": HEAD,
+        }
+        with (
+            mock.patch.object(prepare, "git", return_value=MAIN),
+            mock.patch.object(github, "check_app"),
+            mock.patch.object(train, "observe", return_value=(READY, HEAD)) as observe,
+            mock.patch.object(train, "live_main", return_value=TAG) as live,
+            mock.patch.object(train, "workspace_version", side_effect=["0.4.9", "0.4.8"]),
+            redirect_stdout(io.StringIO()) as log,
+        ):
+            train.run("merge", env, Path("."))
+            observe.assert_not_called()
+            self.assertIn("main advanced, the next run continues", log.getvalue())
+            live.return_value = MAIN
+            self.enabled.side_effect = [True, False, False]
+            train.run("merge", env, Path("."))
+            self.assertIn("PAUSED", log.getvalue())
+            self.enabled.side_effect = None
+            self.ref.return_value = TAG
+            observe.return_value = (DUE, HEAD)
+            train.run("merge", env, Path("."))
+            self.assertEqual(log.getvalue().count("main advanced, the next run continues"), 2)
+        for write in (self.ask, self.landing, self.merge):
+            write.assert_not_called()
 
     def test_never_use_the_workflow_token_as_fallback(self):
         for value in ("", "read-only"):
@@ -419,26 +583,18 @@ class GitHubBoundary(unittest.TestCase):
             self.assertFalse(github.ci_fast(28, HEAD))
 
     def test_listing_preserves_pagination_and_refuses_incomplete_data(self):
-        pages = [
-            {"total_count": 2, "variables": [{"name": "RELEASE_TRAIN", "value": "paused"}]},
-            {"total_count": 2, "variables": [{"name": "RELEASE_APPROVAL", "value": "auto"}]},
-        ]
+        pages = [{"total_count": 2, "jobs": [{"id": n}]} for n in (1, 2)]
         with mock.patch.object(github.bot_issues, "gh", return_value=json.dumps(pages)) as gh:
-            self.assertEqual(github.variables(), {"RELEASE_TRAIN": "paused", "RELEASE_APPROVAL": "auto"})
+            self.assertEqual(github.listing("actions/runs/123/jobs", "jobs"), [{"id": 1}, {"id": 2}])
             gh.assert_called_once_with(
-                "api", "--paginate", "--slurp", "repos/sparq-org/sparq/actions/variables?per_page=100"
+                "api", "--paginate", "--slurp", "repos/sparq-org/sparq/actions/runs/123/jobs?per_page=100"
             )
-        for invalid in ([pages[1]], [], {}, [pages[0], pages[0]], [{"total_count": 0, "variables": None}]):
+        for invalid in ([pages[1]], [], {}, [{"total_count": 0, "jobs": None}], "not json"):
             with (
                 mock.patch.object(github.bot_issues, "gh", return_value=json.dumps(invalid)),
                 self.assertRaises(ValueError),
             ):
-                github.variables()
-        with (
-            mock.patch.object(github.bot_issues, "gh", return_value="not json"),
-            self.assertRaises(ValueError),
-        ):
-            github.variables()
+                github.listing("actions/runs/123/jobs", "jobs")
         self.assertEqual(os.environ["GH_TOKEN"], "workflow")
 
     def test_ordinary_or_unidentified_tokens_cannot_create_pr(self):
@@ -641,6 +797,82 @@ class GitHubBoundary(unittest.TestCase):
                 github.health(HEAD)
 
 
+class Compatibility(unittest.TestCase):
+    """Independently vary one input of the older-base proof at a time."""
+
+    def setUp(self):
+        self.repo = Path(".")
+        self.plan = prepare.Plan(OLD, "v0.4.8", "0.4.8", "0.4.9", NOW.date(), [], {}, {"cli": "a"})
+        self.latest = replace(self.plan, base=MAIN)
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.ancestor = self.stack.enter_context(mock.patch.object(branch, "ancestor", return_value=True))
+        self.git = self.stack.enter_context(mock.patch.object(branch, "git", return_value=""))
+        self.verify = self.stack.enter_context(mock.patch.object(branch, "verify_tree"))
+        self.merge = self.stack.enter_context(
+            mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=TAG + "\n")
+            )
+        )
+
+    def current(self):
+        return branch.current(self.repo, HEAD, self.plan, MAIN, self.latest)
+
+    def test_requires_ancestry_all_fingerprints_and_changelog(self):
+        self.ancestor.return_value = False
+        self.assertFalse(self.current())
+        self.ancestor.assert_called_once_with(self.repo, OLD, MAIN)
+        self.ancestor.return_value = True
+        for changes in (
+            {"fingerprints": {"cli": "b"}},
+            {"changes": ["extra"]},
+            {"current": "0.4.7"},
+            {"tag": "v0.4.7"},
+        ):
+            self.latest = replace(self.plan, base=MAIN, **changes)
+            self.assertFalse(self.current(), changes)
+        for unknown in ({}, {"cli": None}):
+            self.plan = replace(self.plan, fingerprints=unknown)
+            self.latest = replace(self.plan, base=MAIN)
+            self.assertFalse(self.current())
+        self.merge.assert_not_called()
+
+    def test_merge_prediction_checks_conflict_delta_and_pin(self):
+        self.assertTrue(self.current())
+        self.merge.assert_called_once_with(
+            ["git", "-C", ".", "merge-tree", "--write-tree", MAIN, HEAD],
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.verify.assert_called_once_with(self.repo, self.latest, TAG)
+        self.git.side_effect = ["docs/change.md\0", "pin1", "pin2"]
+        self.assertFalse(self.current())
+        self.git.side_effect = None
+        self.verify.side_effect = branch.Foreign("bad delta")
+        self.assertFalse(self.current())
+        self.verify.side_effect = None
+        self.merge.return_value = subprocess.CompletedProcess([], 1, stdout=TAG)
+        self.assertFalse(self.current())
+        self.merge.return_value = subprocess.CompletedProcess([], 128, stdout=TAG)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.current()
+        self.merge.return_value = subprocess.CompletedProcess([], 0, stdout="")
+        with self.assertRaisesRegex(ValueError, "merge tree"):
+            self.current()
+
+    def test_regenerate_at_original_date_and_version(self):
+        with mock.patch.object(branch, "prepare") as regen:
+            for edit in ({"version": "0.5.0"}, {"day": NOW.date() + timedelta(days=1)}):
+                self.latest = replace(self.plan, base=MAIN, **edit)
+                regen.return_value = replace(self.plan, base=MAIN)
+                self.assertTrue(self.current())
+                regen.assert_called_once_with(self.repo, MAIN, "0.4.9", NOW.date())
+                regen.reset_mock()
+            regen.side_effect = prepare.NoChanges
+            self.assertFalse(self.current())
+
+
 class GitBoundary(Repository):
     """Exercise both sides of the unprivileged patch with real, local Git objects."""
 
@@ -658,12 +890,16 @@ class GitBoundary(Repository):
                 },
             )
         )
-        self.main = self.commit("fix(core): new source (#45)", **{"crates/engine/src/lib.rs": "new"})
+        self.main = self.commit(
+            "fix(core): new source (#45)",
+            **{"crates/engine/src/lib.rs": "new", "ci/release-train.toml": 'state = "on"\n'},
+        )
         self.patch = self.repo / "release.patch"
         self.info = branch.Generation(self.main, "0.4.9", int(NOW.timestamp()), 145, 2)
         self.env = {
             "GITHUB_REF": "refs/heads/main",
-            "GITHUB_SHA": self.main,
+            "GITHUB_SHA": self.base,
+            "BASE": self.main,
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_REPOSITORY": "sparq-org/sparq",
             "GITHUB_RUN_ID": "145",
@@ -689,7 +925,8 @@ class GitBoundary(Repository):
         self.runs[info.run] = (info, name)
         return plan, tree, name
 
-    def evidence(self, info, tree):
+    def evidence(self, repo, info, tree):
+        self.assertEqual(repo, self.repo)
         if self.runs.get(info.run) != (info, info.artifact(tree)):
             raise branch.Foreign("unattested tree")
 
@@ -716,7 +953,6 @@ class GitBoundary(Repository):
             build_evidence=None,
             ci_fast=True,
             health=("passed", ""),
-            variables={},
             check_app=None,
             landing=None,
             merge=None,
@@ -757,9 +993,8 @@ class GitBoundary(Repository):
             for difference in ({"PREVIOUS": OLD}, {"VERSION": "0.5.0"}, {"EXPECTED": "ASK"}):
                 with self.assertRaisesRegex(ValueError, "decision changed"):
                     train.run("merge", env | difference, self.repo)
-            calls["variables"].return_value = {"RELEASE_TRAIN": "paused"}
             with self.assertRaisesRegex(ValueError, "decision changed"):
-                train.run("merge", env, self.repo)
+                train.run("merge", env | {"RELEASE_TRAIN": "paused"}, self.repo)
             calls["merge"].assert_not_called()
 
     def test_stale_shipments_cannot_hide_behind_an_unchanged_merged_list(self):
@@ -785,6 +1020,8 @@ class GitBoundary(Repository):
         self.assertFalse(state.pr.current)
         self.assertEqual(decide(state).action, "REFRESH")
         calls["merge"].assert_not_called()
+        calls["health"].assert_not_called()
+        calls["ci_fast"].assert_not_called()
 
     def test_foreign_proposal_and_orphan_branch_stop_the_train(self):
         _, head, calls = self.train_pr()
@@ -815,7 +1052,7 @@ class GitBoundary(Repository):
             train.run("patch", env, self.repo)
         self.assertEqual(output.read_text(), f"artifact={artifact}\nattempt=2\n")
         self.git("restore", "--", *plan.files, PIN)
-        calls = self.mocks(ref="", proposal=None, variables={}, check_app=None, propose=None)
+        calls = self.mocks(ref="", proposal=None, check_app=None, propose=None)
         calls["ref"].side_effect = lambda n: self.main if n == "heads/main" else train.local_ref(self.repo, n)
         with mock.patch.object(branch, "push") as push:
             train.run("propose", env | {"ARTIFACT": artifact}, self.repo)
@@ -840,7 +1077,7 @@ class GitBoundary(Repository):
         self.assertEqual(decide(state).action, "NOTHING")
         calls["proposal"].assert_not_called()
         self.main = self.commit("manual release", **self.edit("Cargo.toml", "0.4.8", "0.4.9"))
-        env = self.env | {"GITHUB_SHA": self.main, "EXPECTED": "WAIT_PENDING", "VERSION": ""}
+        env = self.env | {"BASE": self.main, "EXPECTED": "WAIT_PENDING", "VERSION": ""}
         with redirect_stdout(io.StringIO()):
             train.run("merge", env, self.repo)
         calls["health"].assert_called_once_with(self.main)
@@ -976,6 +1213,22 @@ class GitBoundary(Repository):
             with self.assertRaisesRegex(branch.Foreign, "unattested"):
                 train.verified(self.repo, head, next_base, old)
 
+    def test_bad_history_is_distinct_from_unreadable_git(self):
+        self.assertFalse(branch.ancestor(self.repo, "not-a-sha", self.main))
+        with (
+            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 128)),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            branch.ancestor(self.repo, self.base, self.main)
+        with mock.patch.object(
+            subprocess, "run", side_effect=[subprocess.CompletedProcess([], 1), None]
+        ) as call:
+            train.read_commit(self.repo, OLD)
+            self.assertEqual(
+                call.call_args.args[0][-5:], ["fetch", "--no-tags", "--no-write-fetch-head", "origin", OLD]
+            )
+            self.assertTrue(call.call_args.kwargs["check"])
+
     def test_main_build_evidence_binds_pin_predecessor_and_workflow(self):
         info = self.info
         row = {
@@ -983,14 +1236,14 @@ class GitBoundary(Repository):
             "event": "schedule",
             "head_repository": {"full_name": "sparq-org/sparq"},
             "head_branch": "main",
-            "head_sha": self.main,
+            "head_sha": self.base,  # event SHA before the runner checked out main
         }
         artifact = {"name": info.artifact(TAG), "expired": False}
         with (
             mock.patch.object(github, "read", return_value=row) as read,
             mock.patch.object(github, "listing", return_value=[artifact]) as listing,
         ):
-            github.build_evidence(info, TAG)
+            github.build_evidence(self.repo, info, TAG)
             listing.assert_called_once_with(
                 "actions/runs/145/artifacts?name=" + artifact["name"], "artifacts"
             )
@@ -998,28 +1251,32 @@ class GitBoundary(Repository):
                 {"event": "pull_request"},
                 {"head_branch": "release-plz-main"},
                 {"path": ".github/workflows/other.yml"},
-                {"head_sha": HEAD},
+                {"head_sha": self.commit("later", **{"docs/later.md": "later"})},
                 {"head_repository": {"full_name": "elsewhere/fork"}},
             ):
                 read.return_value = row | edit
                 with self.assertRaises(branch.Foreign):
-                    github.build_evidence(info, TAG)
+                    github.build_evidence(self.repo, info, TAG)
             read.return_value = row
-            for other_info, other_tree in ((replace(info, previous=OLD), TAG), (info, HEAD)):
+            for other_info, other_tree in (
+                (replace(info, previous=OLD), TAG),
+                (replace(info, base=self.base), TAG),
+                (info, HEAD),
+            ):
                 with self.assertRaises(branch.Foreign):
-                    github.build_evidence(other_info, other_tree)
+                    github.build_evidence(self.repo, other_info, other_tree)
             for invalid in ([], [artifact, artifact], [artifact | {"expired": True}]):
                 listing.return_value = invalid
                 with self.assertRaises(branch.Foreign):
-                    github.build_evidence(info, TAG)
+                    github.build_evidence(self.repo, info, TAG)
 
     def test_propose_rechecks_the_actual_branch_before_writing(self):
         plan, tree, name = self.stage()
         self.git("restore", "--", *plan.files, PIN)
-        calls = self.mocks(check_app=None, variables={}, ref="", proposal=None, propose=None, report=None)
+        calls = self.mocks(check_app=None, ref="", proposal=None, propose=None, report=None)
         with (
-            mock.patch.object(train, "fresh"),
-            mock.patch.object(train, "tag_exists", return_value=False),
+            mock.patch.object(train, "tip", return_value=self.main),
+            mock.patch.object(train, "tag_exists", side_effect=lambda _, v: v == "0.4.8"),
             mock.patch.object(branch, "push") as push,
         ):
             train.propose(self.repo, self.info, self.patch, name)
@@ -1073,10 +1330,131 @@ class GitBoundary(Repository):
             self.assertTrue(decide(state).retry_tag)
         remote["ref"].side_effect = None
         remote["ref"].return_value = OLD
-        with self.assertRaisesRegex(ValueError, "main advanced"):
-            train.observe(self.repo, later, Settings())
         with self.assertRaisesRegex(ValueError, "changed since checkout"):
             train.tag_exists(self.repo, "0.4.8")
+
+    def test_file_switch_is_exact_and_both_controls_apply(self):
+        path = "ci/release-train.toml"
+        self.assertTrue(train.enabled(self.repo, self.main))
+        self.assertFalse(train.enabled(self.repo, self.base))  # absent, even though present in checkout
+        for value in (
+            'state = "paused"',
+            'state = "ON"',
+            "state = true",
+            'state = "on"\napproval = "auto"',
+            "bad",
+            b"\xff",
+        ):
+            sha = self.commit("settings", **{path: value})
+            config = train.settings_at(self.repo, sha, {"RELEASE_TRAIN": "on", "RELEASE_APPROVAL": "auto"})
+            self.assertEqual(decide(replace(READY, settings=config)).action, "PAUSED")
+            self.assertEqual(decide(replace(DUE, settings=config, pr=None)).action, "REFRESH")
+        with mock.patch.object(prepare, "git", side_effect=OSError):
+            self.assertFalse(train.enabled(self.repo, self.main))
+        self.assertEqual(train.settings_at(self.repo, self.main, {"RELEASE_TRAIN": "paused"}).train, "paused")
+        self.assertEqual(
+            train.settings_at(
+                self.repo, self.main, {"RELEASE_APPROVAL": "auto", "RELEASE_MAINTAINER": "alice"}
+            ),
+            Settings("", "auto", "alice"),
+        )
+
+    def test_decide_restarts_with_new_code_and_base_then_stops_after_three_attempts(self):
+        # Fetch only from the fixture's local main. Re-enter the job instead of
+        # replacing the test process. A stale decision must emit no outputs.
+        self.git("remote", "add", "origin", str(self.repo))
+        second = self.commit("docs: change", **{"docs/new.md": "A"})
+        third = self.commit("docs: another change", **{"docs/new.md": "B"})
+        self.git("checkout", "--quiet", "--detach", self.main)
+        output = self.repo / "outputs"
+        summary = self.repo / "summary"
+        env = self.env | {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+        seen = []
+
+        def reenter(executable, command, values):
+            self.assertEqual(command, [sys.executable, str(self.repo / "scripts/release_train.py"), "decide"])
+            self.assertFalse(output.exists())
+            seen.append(values["DECISION_ATTEMPT"])
+            self.assertLessEqual(len(seen), 2)
+            train.run("decide", values, self.repo)
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(train.os, "execve", side_effect=reenter),
+            mock.patch.object(train, "observe", return_value=(DUE, HEAD)) as observe,
+            mock.patch.object(train, "tip", side_effect=[second, third]),
+        ):
+            train.run("decide", env, self.repo)
+            self.assertEqual([c.kwargs["main"] for c in observe.call_args_list], [self.main, third])
+            self.assertEqual(seen, ["2"])
+            self.assertEqual(output.read_text().splitlines()[0], "action=ASK")
+            self.assertIn("base=" + third, output.read_text())
+        output.unlink()
+        seen.clear()
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(train.os, "execve", side_effect=reenter),
+            mock.patch.object(train, "observe", return_value=(DUE, HEAD)),
+            mock.patch.object(train, "tip", return_value=OLD),
+        ):
+            train.run("decide", env, self.repo)
+            self.assertEqual(seen, ["2", "3"])
+            self.assertEqual(output.read_text().splitlines()[0], "action=WAIT")
+            self.assertIn("act=false", output.read_text())
+            self.assertIn("main advanced", summary.read_text())
+
+    def test_newer_main_merge_preserves_unrelated_prose_and_checks_exact_head(self):
+        plan, head, calls = self.train_pr()
+        self.main = self.commit(
+            "docs: edit prose",
+            **{
+                **self.edit("README.md", "Keep 0.4.8", "Unrelated prose"),
+                "docs/other.md": "More prose",
+                "crates/sparq-core/README.md": "Documentation",
+            },
+        )
+        self.git("checkout", "--quiet", "--detach", plan.base)
+        env = self.env | {"EXPECTED": "MERGE", "PREVIOUS": head}
+        with mock.patch.object(train, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(timezone.utc) + 25 * HOUR
+            train.run("merge", env, self.repo)
+            calls["merge"].assert_called_once()
+            self.assertEqual(calls["merge"].call_args.args[0].head, head)
+            calls["merge"].reset_mock()
+            calls["landing"].reset_mock()
+            self.git("checkout", "--quiet", "main")
+            self.main = self.commit("hold", **{"ci/release-train.toml": 'state = "paused"'})
+            self.git("checkout", "--quiet", "--detach", plan.base)
+            train.run("merge", env | {"RELEASE_APPROVAL": "auto"}, self.repo)
+            calls["merge"].assert_not_called()
+            calls["landing"].assert_not_called()
+            calls["health"].assert_called_once()
+
+    def test_older_proposal_uses_same_current_check_and_waits_before_write(self):
+        plan, tree, artifact = self.stage()
+        self.git("restore", "--", *plan.files, PIN)
+        newer = self.commit("docs: unrelated", **{"docs/other.md": "A"})
+        changed = self.commit("chore: change shipped content", **{"js/src/index.ts": "B"})
+        self.git("checkout", "--quiet", "--detach", plan.base)
+        calls = self.mocks(ref="", proposal=None, check_app=None, propose=None)
+        calls["ref"].side_effect = lambda name: train.local_ref(self.repo, name)
+        env = self.env | {"ARTIFACT": artifact}
+        with mock.patch.object(branch, "push") as push:
+            with mock.patch.object(train, "tip", return_value=newer):
+                train.run("propose", env, self.repo)
+                push.assert_called_once_with(self.repo, branch.create_commit(self.repo, self.info, tree), "")
+                calls["propose"].assert_called_once_with(None, "0.4.9")
+            push.reset_mock()
+            calls["propose"].reset_mock()
+            for tips in ([changed, changed], [self.base, self.base], [self.main, newer]):
+                with mock.patch.object(train, "tip", side_effect=tips), redirect_stdout(io.StringIO()) as log:
+                    train.run("propose", env, self.repo)
+                    push.assert_not_called()
+                    calls["propose"].assert_not_called()
+                    self.assertIn("main advanced, the next run continues", log.getvalue())
+        for job in ("patch", "propose", "merge"):
+            with self.assertRaisesRegex(ValueError, "decision commit"):
+                train.run(job, env | {"BASE": newer}, self.repo)
 
     def test_entry_point_summary_dry_run_and_wrong_ref(self):
         env = self.env | {
@@ -1087,6 +1465,7 @@ class GitBoundary(Repository):
         with (
             mock.patch.dict(os.environ, env),
             mock.patch.object(train, "ROOT", self.repo),
+            mock.patch.object(train, "tip", return_value=self.main),
             mock.patch.object(train, "observe", return_value=(READY, HEAD)),
             mock.patch.object(train, "act") as write,
             redirect_stdout(io.StringIO()),
@@ -1101,7 +1480,8 @@ class GitBoundary(Repository):
                 self.assertEqual(train.main(["decide"]), 1)
             with mock.patch.dict(os.environ, GITHUB_REF="refs/heads/not-main"):
                 self.assertEqual(train.main(["decide"]), 1)
-            with mock.patch.dict(os.environ, GITHUB_SHA=OLD):
+            with mock.patch.dict(os.environ, GITHUB_SHA=self.commit("later", **{"docs/later.md": "later"})):
+                self.git("checkout", "--quiet", "--detach", self.main)
                 self.assertEqual(train.main(["decide"]), 1)
             write.assert_not_called()
 
