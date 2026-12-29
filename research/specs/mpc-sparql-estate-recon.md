@@ -130,8 +130,9 @@ entirely on internal single-model (Opus 4.8) self-audits.
   disclosure and the checked hidden joins are built.
   Design `research/mpc-malicious-security-design.md`.
 
-- **ORQ-style O(n log n) oblivious sort-merge / linear circuit-PSI join** to replace the
-  all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1).
+- **Many-to-many oblivious sort-merge / linear circuit-PSI join** to replace the
+  rest of the all-pairs hidden join — beads sq-ujz8/sq-t21/sq-h99 OPEN (navigator §3.1). The
+  unique-key (inner and outer), semi, anti and COUNT/SUM forms are built (`sort_merge_join.rs`).
 
 - **In-circuit distributed signature** over secret-shared witness (source-unlinkable
   single-proof attestation, the thesis novelty) — sq-bjl DEFERRED spike, no published

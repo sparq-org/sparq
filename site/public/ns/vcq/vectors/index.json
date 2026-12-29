@@ -477,6 +477,28 @@
       "files": [],
       "status": "not yet published",
       "note": "The appendix states its vectors inline; no JSON file yet."
+    },
+    {
+      "set": "A",
+      "document": "zksparql-exact-pq-method",
+      "section": "sec-pqx-vectors",
+      "requirements": [
+        "VCQ-MTH-7",
+        "PQX-3",
+        "PQX-4",
+        "PQX-5",
+        "PQX-7",
+        "PQX-9",
+        "PQX-13",
+        "PQX-16",
+        "PQX-17",
+        "PQX-22",
+        "PQX-25",
+        "PQX-26"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "The appendix states its vectors inline; no JSON file yet."
     }
   ]
 }

@@ -227,6 +227,19 @@
         "visibility": "public"
       },
       {
+        "name": "result_digest",
+        "type": {
+          "kind": "array",
+          "length": 32,
+          "type": {
+            "kind": "integer",
+            "sign": "unsigned",
+            "width": 8
+          }
+        },
+        "visibility": "public"
+      },
+      {
         "name": "issuer_root",
         "type": {
           "kind": "field"
@@ -373,6 +386,28 @@
       },
       {
         "name": "revealed_keys",
+        "type": {
+          "kind": "array",
+          "length": 1,
+          "type": {
+            "kind": "field"
+          }
+        },
+        "visibility": "public"
+      },
+      {
+        "name": "revealed_methods",
+        "type": {
+          "kind": "array",
+          "length": 1,
+          "type": {
+            "kind": "field"
+          }
+        },
+        "visibility": "public"
+      },
+      {
+        "name": "revealed_issuers",
         "type": {
           "kind": "array",
           "length": 1,
@@ -1463,6 +1498,10 @@
         "error_kind": "string",
         "string": "reserved issuer predicate"
       },
+      "4777387287445364041": {
+        "error_kind": "string",
+        "string": "revealed credential method"
+      },
       "4949284470474153701": {
         "error_kind": "string",
         "string": "encoded byte length"
@@ -1778,6 +1817,10 @@
       "17367058671652236164": {
         "error_kind": "string",
         "string": "required property absent"
+      },
+      "17374833555809624410": {
+        "error_kind": "string",
+        "string": "revealed credential issuer"
       },
       "17558050003890529665": {
         "error_kind": "string",
