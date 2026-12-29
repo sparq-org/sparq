@@ -56,7 +56,7 @@ SCHEDULED = {
 }
 # Only a job with continue-on-error can fail inside a passing run.
 ADVISORY = {
-    "ci.yml", "docs-quality.yml", "gui.yml", "mutants.yml", "nightly-full-sweep.yml",
+    "ci.yml", "gui.yml", "mutants.yml", "nightly-full-sweep.yml",
     "site-e2e-hero.yml", "site-visual.yml",
 }
 # Give the immediate failure alert a head start. Other results have no competing writer.
