@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Start the suites of ci/post-merge.toml that are due on main's newest commit.
+
+Run by .github/workflows/post-merge.yml after each merge and once an hour. For each suite the
+script takes the newest run on main that gave a verdict, or that is still queued or running and
+will give one. That run's commit is the base. The suite is due when a file that changed between
+the base and main's newest commit matches the table's paths, and either the table's hours have
+passed since that run started or that run failed. No such change, no run: not when the hours are
+long past, and not when the suite is red.
+
+What cannot be known counts as a change, so that a suite runs too often rather than silently
+never: no run with a verdict, a base that is not in main's history, a failed git call. A suite
+whose runs cannot be listed is due at once.
+
+Two things look past the hours and the paths:
+  * a release: while the workspace version has no tag and main's newest commit is the version
+    commit, every suite of the release gate (main_health.SUITES) needs a run on that commit;
+  * `--all`, for a person.
+
+A suite is not started twice on one commit. If its run there was cancelled, a person has to
+start it again (or use --all): a suite that hangs would otherwise be started every hour.
+
+GitHub starts a suite on a branch, not on a commit, so a merge that lands between this script's
+checkout and its call is part of the run.
+
+    GITHUB_REPOSITORY=owner/repo scripts/post_merge_batch.py [--all] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import functools
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import main_health  # noqa: E402
+from lib import post_merge, release_tags  # noqa: E402
+from lib.bot_issues import gh  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+# The hourly run does not start on the minute. Without this, a suite that is a few seconds short
+# of its hours would wait another hour and lose the others it shares a commit with.
+SLACK = timedelta(minutes=10)
+
+
+def git(*argv: str) -> str:
+    return subprocess.run(["git", "-C", str(ROOT), *argv], check=True,
+                          stdout=subprocess.PIPE, text=True).stdout
+
+
+def unfinished(run: dict) -> bool:
+    return run.get("status") != "completed"
+
+
+def failed(run: dict) -> bool:
+    return not unfinished(run) and run.get("conclusion") in main_health.RED_CONCLUSIONS
+
+
+def answers(run: dict) -> bool:
+    """Has this run given a verdict, or will it? A cancelled or skipped run has not."""
+    return unfinished(run) or failed(run) or run.get("conclusion") == "success"
+
+
+@functools.lru_cache(maxsize=None)
+def changed_files(base: str, head: str) -> tuple[str, ...] | None:
+    """The files that differ between the two commits, or None when that cannot be known."""
+    try:
+        git("merge-base", "--is-ancestor", base, head)
+        out = git("diff", "--name-only", "--no-renames", "-z", base, head, "--")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return tuple(name for name in out.split("\0") if name)
+
+
+def release_commit() -> str | None:
+    """The commit a pending release needs every suite to pass on, as release-plz.yml finds it."""
+    try:
+        version = release_tags.workspace_version(ROOT)
+        if release_tags.release_tag_exists(main_health.repository(), version):
+            return None
+    except (release_tags.Unreadable, main_health.Unreadable) as error:
+        print(f"::warning::Cannot tell whether the version is tagged ({error}); "
+              "treating the release as pending.")
+    try:
+        return git("log", "-1", "--format=%H", '-G^version = "', "--", "Cargo.toml").strip() or None
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"::warning::Cannot find the version commit ({error}).")
+        return None
+
+
+def decide(entries: list[post_merge.Entry], runs: list[dict] | None, head: str, now: datetime,
+           release: str | None = None, everything: bool = False) -> tuple[bool, str]:
+    """(is this suite due on `head`?, why). `runs` are its runs on main, newest first."""
+    if runs is None:
+        return True, "its runs could not be read"
+    here = [run for run in runs if run["head_sha"] == head]
+    if everything:
+        here = [run for run in here if answers(run)]
+    if here:
+        return False, ("it ran on this commit" if any(map(answers, here)) else
+                       "its run on this commit was cancelled: start it by hand")
+    if everything:
+        return True, "every suite was asked for"
+    if release:
+        if release == head:
+            return True, "a release needs it on this commit"
+        if any(unfinished(run) and run["head_sha"] == release for run in runs):
+            return False, "its run on the version commit is not finished, and a release needs it"
+    last = next(filter(answers, runs), None)
+    if last is None:
+        return True, "no run on main has a verdict"
+    files, since = changed_files(last["head_sha"], head), last["head_sha"][:12]
+    due_at = []
+    for entry in entries:
+        if files is None:
+            why = f"cannot tell what changed since {since}"
+        else:
+            name = post_merge.matches(entry.paths, files)
+            if name is None:
+                continue
+            why = f"{name!r} changed since {since}"
+        if failed(last):
+            return True, f"{why}, where it failed"
+        started = datetime.fromisoformat(last["created_at"])
+        due_at.append((started + timedelta(hours=entry.hours), why))
+    if not due_at:
+        return False, f"nothing it reads changed since {since}"
+    when, why = min(due_at)
+    return when - SLACK <= now, f"{why}; due from {when:%Y-%m-%d %H:%M} UTC"
+
+
+def runs_of(workflow: str) -> list[dict] | None:
+    for last_try in (False, True):
+        try:
+            return main_health.suite_runs(workflow)
+        except (main_health.Unreadable, KeyError, TypeError) as error:
+            if last_try:
+                print(f"::warning::{workflow}: {error}")
+    return None
+
+
+def switched_off() -> set[str]:
+    """The workflows somebody disabled: GitHub refuses to start one."""
+    try:
+        listed = main_health.rest_pages("actions/workflows", "workflows", 1000)
+        return {w["path"].rsplit("/", 1)[-1] for w in listed if w["state"] != "active"}
+    except (main_health.Unreadable, KeyError, TypeError) as error:
+        print(f"::warning::Cannot tell which workflows are disabled: {error}")
+        return set()
+
+
+def start(workflow: str) -> None:
+    gh("api", "-X", "POST",
+       f"repos/{main_health.repository()}/actions/workflows/{workflow}/dispatches",
+       "-f", "ref=main")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--all", action="store_true",
+                        help="start every suite without a verdict on main's newest commit")
+    parser.add_argument("--dry-run", action="store_true", help="start nothing")
+    args = parser.parse_args(argv)
+    table, problems = post_merge.read_entries(post_merge.TABLE.read_text(encoding="utf-8"))
+    for problem in problems:
+        print(f"::warning file=ci/post-merge.toml::{problem}")
+    head, now = git("rev-parse", "HEAD").strip(), datetime.now(timezone.utc)
+    print(f"main is at {head[:12]}.")
+    release = release_commit()
+    if release and release != head:
+        print(f"::notice::A release is pending, but its commit {release[:12]} is no longer main's "
+              "newest, so no suite started here can count for it. See what is missing there: "
+              f"scripts/main_health.py --commit {release}")
+    off, refused = switched_off(), []
+    # Every read is a separate request and the suites are independent. `map` keeps the order.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        listings = dict(zip(table, pool.map(runs_of, table)))
+    for workflow, entries in table.items():
+        if workflow in off:
+            print(f"  -     {workflow}: disabled in the repository settings")
+            continue
+        due, why = decide(entries, listings[workflow], head, now,
+                          release if workflow in main_health.SUITES else None, args.all)
+        print(f"  {'START' if due else 'wait '} {workflow}: {why}")
+        if due and not args.dry_run:
+            try:
+                start(workflow)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"::error::{workflow} could not be started: {error}")
+                refused.append(workflow)
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

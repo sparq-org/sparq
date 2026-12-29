@@ -16,21 +16,11 @@
 # enters the merge queue. Promotion is the one-line flip in §4 of that policy. On failure it
 # uploads the readable *-actual/*-expected/*-diff artifacts.
 #
-# SCOPE: path-scoped to site/** + the root workspace lock inputs (same reasoning as
-# site-e2e.yml — `npm ci` resolves from the root lockfile) + this workflow. A Rust-/docs-only
-# PR never triggers this lane.
+# SCOPE: main, after merges that touch the site or the root workspace lock (`npm ci` resolves
+# from it); see ci/post-merge.toml.
 name: site-visual
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - "package.json"
-      - "package-lock.json"
-      - "scripts/wasm_bundle.py"
-      - ".github/actions/wasm-bundle/**"
-      - ".github/workflows/site-visual.yml"
   workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
@@ -47,7 +37,7 @@ jobs:
     name: visual key layouts (container-pinned, advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-site-visual', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-site-visual', github.run_id) }}
       queue: max
     # On the job, not on a step: a step-level one records the job as passed, and
     # nightly-alerts reads job conclusions, so a failure would never open an issue.

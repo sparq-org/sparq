@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import main_health  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from lib import post_merge  # noqa: E402
 from lib.run_outcomes import NO_RUNNER, STOPPED, TIMED_OUT  # noqa: E402
 
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -729,15 +730,13 @@ class Wiring(unittest.TestCase):
         document = self.yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))
         return document
 
-    def test_every_suite_exists_and_runs_on_a_push_to_main(self):
+    def test_every_suite_exists_and_runs_on_main_after_merges(self):
         self.assertGreater(len(main_health.SUITES), 10)
         self.assertEqual(len(set(main_health.SUITES)), len(main_health.SUITES))
         for workflow in main_health.SUITES:
             with self.subTest(workflow=workflow):
                 self.assertTrue((WORKFLOWS / workflow).is_file(), workflow)
-                document = self.doc(workflow)
-                on = document.get("on", document.get(True))
-                self.assertEqual(on["push"]["branches"], ["main"], workflow)
+                self.assertIn(workflow, post_merge.suites())
 
     def test_every_suite_accepts_a_dispatch(self):
         # Without this a commit with no run could never be made releasable, and the blunt
@@ -748,16 +747,16 @@ class Wiring(unittest.TestCase):
                 on = document.get("on", document.get(True))
                 self.assertIn("workflow_dispatch", on, workflow)
 
-    def test_a_dispatch_runs_at_least_what_a_push_to_main_runs(self):
-        # The release rule treats a dispatch's pass exactly as a push's pass, so a
-        # dispatch that quietly skipped a job would launder a gap into a green tag.
+    def test_a_dispatch_runs_every_job_that_no_event_or_input_reserves(self):
+        # The release rule believes a dispatch's pass, so a dispatch that quietly skipped a job
+        # that any other event on main runs would launder a gap into a green tag.
         for workflow in main_health.SUITES:
             document = self.doc(workflow)
             for job_id, job in (document.get("jobs") or {}).items():
                 with self.subTest(workflow=workflow, job=job_id):
                     if event_condition(job.get("if"), "push"):
                         self.assertTrue(event_condition(job.get("if"), "workflow_dispatch"),
-                                        f"{workflow}:{job_id} runs on a push but not on a "
+                                        f"{workflow}:{job_id} would run on a push but not on a "
                                         f"dispatch: {job.get('if')!r}")
 
     def test_a_dispatch_on_a_branch_does_not_queue_behind_mains_runs(self):

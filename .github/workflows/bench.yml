@@ -1,17 +1,16 @@
 name: Benchmarks
 
-# Cross-commit performance tracking. On every push to main, run the engine over a synthetic
+# Cross-commit performance tracking. On main after merges, run the engine over a synthetic
 # dataset, emit per-subsystem latencies, and store them with github-action-benchmark so the
 # trend is graphed across commits and a large regression raises an alert/comment. Runs on free
 # GitHub-hosted runners. Heavy/long benches that need real hardware are in the separate,
 # manual-dispatch bench-ec2.yml.
 #
 # WHEN:
-#   * push to main     — full suite; publishes the point to the benchmark-data history branch,
-#                        runs the median-of-history hard zone, and keeps the regression
-#                        alert/comment.
-#   * nightly schedule — full suite as a verification run; publishes nothing.
-#   * workflow_dispatch— full suite (publishes only when dispatched on main).
+#   * workflow_dispatch— full suite. post-merge.yml starts it on main after merges
+#                        (ci/post-merge.toml). On main it publishes the point to the
+#                        benchmark-data history branch, runs the median-of-history hard zone,
+#                        and keeps the regression alert/comment; elsewhere it publishes nothing.
 #   * pull_request     — ONLY when the PR carries the `bench` label: the full suite runs and
 #                        github-action-benchmark comments the comparison against main's
 #                        published series. PR runs never write the history branch.
@@ -24,38 +23,27 @@ name: Benchmarks
 #   https://sparq.jeswr.org/dev/bench (the action writes index.html + data.js under dev/bench
 #   on the benchmark-data branch — see gh-pages-branch + benchmark-data-dir-path below).
 on:
-  push:
-    branches: [main]
-    # ANTI-LOOP: the auto-ratchet step below commits bench/perf-baseline.json back to main.
-    # paths-ignore stops that floor-only commit from re-triggering this workflow (the [skip ci]
-    # in the commit message is the second guard).
-    paths-ignore:
-      - 'bench/perf-baseline.json'
   # Opt-in per PR: add the `bench` label. `labeled` starts the run; `synchronize` re-runs it
   # on each push while the label stays on. The job `if:`s below skip every other PR.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
-  # 05:29 UTC — offset from the other nightly lanes so they do not contend for runners.
-  schedule:
-    - cron: "29 5 * * *"
 
 # Least-privilege default: read-only at the top; the writes the benchmark job needs (push to
 # benchmark-data, deployment status, PR comment, bench-flake issue) are scoped to `bench`.
 permissions:
   contents: read
 
-# One run per ref; a newer run cancels an older one. A pull_request event that will NOT run
-# the bench (PR without the `bench` label, or a different label being added) gets a unique
+# One run per ref; off main a newer run cancels an older one. A pull_request event that will
+# NOT run the bench (PR without the `bench` label, or a different label being added) gets a unique
 # group, so it can never cancel an in-flight labelled bench run.
-# The event is in the key so a scheduled run and a push to main never cancel each other.
 concurrency:
   group: >-
     bench-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'pull_request'
     && !(contains(github.event.pull_request.labels.*.name, 'bench')
     && (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     && format('-noop-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Fast, dependency-light gate for the dashboard's readable labels (no rust/wasm build):
@@ -69,7 +57,7 @@ jobs:
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-dashboard-labels', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +83,7 @@ jobs:
        (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-bench', github.run_id) }}
       queue: max
     # Job-scoped writes (least privilege; the rest of the workflow stays read-only):
     #   contents: write     — auto-ratchet commits bench/perf-baseline.json back to main and
@@ -221,7 +209,7 @@ jobs:
           python3 scripts/perf-gate.py bench-results.json bench/perf-baseline.json \
             --remeasure-cmd 'bash scripts/ci-bench.sh --parse-only /tmp/perf-remeasure.json >/dev/null 2>&1 && cat /tmp/perf-remeasure.json' \
             --remeasure-k 4
-      # AUTO-RATCHET-DOWN (sq-52e): on push to main, AFTER the gate passes, lower any floor a
+      # AUTO-RATCHET-DOWN (sq-52e): on main, AFTER the gate passes, lower any floor a
       # genuine improvement beat (auto metrics: current < floor; noise metric: only on a SUSTAINED
       # improvement — the median of recent published points below the floor, never a one-off noise-low),
       # and re-floor any PERF_GATE_ALLOW metric to its new value. If bench/perf-baseline.json changed,
@@ -259,9 +247,8 @@ jobs:
       # The fail-soft is the immediate fix (stops the red runs); the floor-landing is deferred to that
       # decision.
       - name: Auto-ratchet the perf floor (commit improvements back to main)
-        # sq-mel85: push-to-main ONLY (excludes the nightly `schedule`
-        # backstop) so a scheduled full-run verifies the gate WITHOUT committing a new
-        # floor — the source-of-record ratchet cadence stays tied to code-landing pushes.
+        # sq-mel85: on main ONLY, and never from a `schedule`, so the ratchet stays tied to
+        # merges.
         if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
         env:
           PERF_GATE_ALLOW: ${{ vars.PERF_GATE_ALLOW }}
@@ -318,8 +305,7 @@ jobs:
       - name: Ensure benchmark-data history branch exists
         # main only: PRs (esp. from forks) get a read-only GITHUB_TOKEN and must never write the
         # history branch — they only compare against it.
-        # sq-mel85: push-to-main ONLY (the nightly `schedule` backstop is a pure
-        # verification run — it never writes the history branch, so it needs no bootstrap).
+        # sq-mel85: nor may a `schedule`, which would only measure an old commit again.
         if: github.event_name != 'schedule' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -365,7 +351,7 @@ jobs:
       # is the only visible evidence of what tripped.
       #
       # Guarded to the SAME main-push condition as auto-push: PR runs are gated by perf-gate.py
-      # above and commented by the Store step, and the nightly `schedule` run verifies only.
+      # above and commented by the Store step.
       # The script self-tests first (repo convention: hermetic --self-test over inline fixtures).
       #
       # --report-out (round-2 review): floor-exempt (sub-noise-floor us/milli) metrics
@@ -466,14 +452,16 @@ jobs:
           tool: customSmallerIsBetter
           output-file-path: bench-results.json
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          # A dispatched run carries no commit in its event, and the action would then record the
+          # newest commit of main, which may not be the one measured here.
+          ref: ${{ github.sha }}
           # auto-push ONLY on main: pushes the new point to the benchmark-data history
           # branch (which feeds the public Pages chart). On a PR this is false, so the run COMPUTES
           # + COMPARES against the published series and COMMENTS, but does NOT write benchmark-data —
           # contributors get pre-merge feedback with zero pollution of the public trend.
-          # sq-mel85: ALSO false on the nightly `schedule` backstop — a scheduled run
-          # shares the last main commit's SHA, so pushing would append a DUPLICATE per-commit point
-          # and pollute the "one entry per commit" trend. The backstop verifies the gate only; the
-          # history + ratchet stay on the push-to-main path (design §6.1 continuity).
+          # sq-mel85: ALSO false on a `schedule`: it would share the last main commit's SHA, so
+          # pushing would append a DUPLICATE per-commit point and pollute the "one entry per
+          # commit" trend (design §6.1 continuity).
           auto-push: ${{ github.event_name != 'schedule' && github.ref == 'refs/heads/main' }}
           # The history branch doubles as the Pages source: the action writes index.html + data.js
           # under dev/bench here, so once the owner points Settings → Pages at branch benchmark-data

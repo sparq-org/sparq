@@ -11,12 +11,6 @@
 name: lws-conformance
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-lws-authn*/**"
-      - ".github/workflows/lws-conformance.yml"
   workflow_dispatch:
     inputs:
       blob_object:
@@ -122,7 +116,7 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
       queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -188,7 +182,7 @@ jobs:
     name: lws lws-net
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
       queue: max
     timeout-minutes: 45
     steps:

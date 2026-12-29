@@ -13,6 +13,7 @@ import io
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,10 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from lib import post_merge  # noqa: E402
+from lib.post_merge import suite_paths  # noqa: E402
+
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
 # (workflow, job id, working directory, command)
@@ -34,7 +39,7 @@ GUARDS = (
 )
 
 # What the guards of each workflow scan or drive: a change there must start the workflow.
-# Both lanes are post-merge now, so the leg that must list the tree is `push` to main, and the
+# Both lanes are post-merge now, so ci/post-merge.toml must list the tree, and the
 # jobs carry NO event condition at all — every event that starts the workflow must run them.
 TREES = {
     "site-e2e.yml": ("site/**", "crates/sparq-wasm/npm.toml"),
@@ -105,31 +110,34 @@ class TestGuardWiring(unittest.TestCase):
                 # PyYAML reads the key `on` as True.
                 event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
                 self.assertNotIn("pull_request", event)
-                self.assertEqual(event["push"]["branches"], ["main"])
-                self.assertLessEqual(set(trees), set(event["push"]["paths"]))
-                self.assertFalse([p for p in event["push"]["paths"] if p.startswith("!")])
+                paths = suite_paths(workflow)
+                self.assertLessEqual(set(trees), set(paths))
+                self.assertFalse([p for p in paths if p.startswith("!")])
 
     def test_no_path_filter_names_a_missing_file(self) -> None:
         for workflow in TREES:
-            event = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))[True]
-            for path in event["push"]["paths"]:
+            for path in suite_paths(workflow):
                 with self.subTest(workflow=workflow, path=path):
                     self.assertTrue(any(REPO_ROOT.glob(path)), f"{path} matches nothing")
 
     def test_the_desktop_app_is_built_daily(self) -> None:
-        """No engine crate starts gui.yml, so the schedule is what finds a break from one."""
+        """A change to an engine crate starts gui.yml too, but once a day at most."""
         gui = yaml.safe_load((WORKFLOWS / "gui.yml").read_text(encoding="utf-8"))
-        self.assertEqual(len(gui[True]["schedule"]), 1)
+        self.assertEqual([entry.hours for entry in post_merge.suites()["gui.yml"]
+                          if post_merge.matches(entry.paths, ["crates/sparq-engine/src/lib.rs"])],
+                         [24])
         jobs = gui["jobs"]
         for job_id in ("gui-app", "tauri-build"):
             self.assertNotIn("if", jobs[job_id])
         self.assertNotIn("github.event", jobs["tauri-e2e"]["if"])
-        self.assertEqual(jobs["tauri-e2e-probe"]["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(jobs["tauri-e2e-probe"]["if"],
+                         "github.event_name == 'workflow_dispatch' && inputs.probe_runs")
 
     def test_the_flake_probe_takes_only_a_positive_whole_number(self) -> None:
         text = (WORKFLOWS / "gui.yml").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r".*\binputs\.probe_runs.*", text),
-                         ["      PROBE_RUNS: ${{ inputs.probe_runs }}"])
+                         ["    if: github.event_name == 'workflow_dispatch' && inputs.probe_runs",
+                          "      PROBE_RUNS: ${{ inputs.probe_runs }}"])
         check = yaml.safe_load(text)["jobs"]["tauri-e2e-probe"]["steps"][0]["run"]
         for value, accepted in {
             "1": True, "20": True, "": False, "0": False, "-1": False, "1.5": False, "07": False,

@@ -7,17 +7,12 @@
 name: deploy-lint
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "deploy/**"
-      - ".github/workflows/deploy-lint.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per PR or branch and event; a newer push cancels the superseded run.
+# One run at a time per ref; a newer one replaces a waiting one.
 concurrency:
   group: deploy-lint-${{ github.ref }}
   cancel-in-progress: false
@@ -27,7 +22,7 @@ jobs:
     name: Helm lint, render, and schema validation (advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
       queue: max
     steps:
       - name: Checkout

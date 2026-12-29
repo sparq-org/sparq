@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Is `main` green, and may this commit be released? Read-only, `gh api` REST only.
 
-Only `ci-fast` gates a merge. Every other suite runs AFTER the merge, on the push to main,
-so a regression those suites catch reaches main before anyone sees it. Two callers need an
-answer from here, and they are asking different questions:
+Only `ci-fast` gates a merge. Every other suite runs AFTER the merge, once for several merges
+(scripts/post_merge_batch.py), so a regression those suites catch reaches main before anyone
+sees it. Two callers need an answer from here, and they are asking different questions:
 
   * the merge script, before it merges the next pull request — `scripts/main_health.py`
     reports, per suite, the newest run on `main` itself, whatever its status, and when that

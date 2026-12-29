@@ -163,7 +163,7 @@ npm run check:wasm-types              # FAILS if src/generated/sparq_wasm.d.ts h
 ```
 
 `check:wasm-types` is wired into the `js.yml` `js` job (which has the
-bundle and runs on every push to main); where no fresh bundle is present it SKIPs cleanly (exit 0), so a checkout
+bundle and runs after merges to main); where no fresh bundle is present it SKIPs cleanly (exit 0), so a checkout
 without one is unaffected. After a binding change, re-sync the tracked copy and commit
 it:
 

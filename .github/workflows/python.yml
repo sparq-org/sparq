@@ -10,18 +10,13 @@ name: Python bindings
 # `advisory`/`informational` token and no registry entry, though none is a required check.
 #
 # POST-MERGE ONLY. The maturin wheel build is a large runner claim and only `ci-fast` gates
-# a merge, so this lane runs on the unfiltered `push: branches:[main]` (every main push, no
-# paths filter that could let a change through unexamined) and on `workflow_dispatch` for a
-# branch. The feature-matrix `opt-in sparq-py (arrow …)` leg already covers the cargo
-# build+clippy of the `arrow` feature; this lane adds the FUNCTIONAL pytest cover a cargo leg
+# a merge, so this lane runs on main after merges, whatever they change
+# (ci/post-merge.toml), and on `workflow_dispatch` for a branch. The feature-matrix
+# `opt-in sparq-py (arrow …)` leg already covers the cargo build+clippy of the `arrow`
+# feature; this lane adds the FUNCTIONAL pytest cover a cargo leg
 # cannot reproduce (a maturin-built wheel + pyarrow). A red main run opens this lane's issue
 # through .github/workflows/nightly-alerts.yml and `scripts/main_health.py` reports it.
 on:
-  # Unfiltered: every input the jobs read (the crate, the workspace manifests/lock the
-  # maturin build resolves from, sparq-arrow, the hash-pinned requirement sets) is covered
-  # because no paths filter can let a main push through unexamined.
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -40,7 +35,7 @@ jobs:
     name: maturin build + pytest
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-test', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-test', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,7 +86,7 @@ jobs:
     name: maturin build (arrow) + pytest
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-arrow', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-arrow', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,7 +130,7 @@ jobs:
     name: sdist build + install
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-sdist', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-sdist', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

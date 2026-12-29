@@ -518,7 +518,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(preamble, """    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
       queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:

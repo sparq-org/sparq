@@ -18,7 +18,7 @@ on `main` ([`docs/branch-protection.md`](docs/branch-protection.md)): `clippy -D
 nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The heavy
 suites — the full workspace build + tests, every conformance / coverage / unsafe-count
 ratchet, the opt-in feature matrix, fuzzing and formal verification — run **nightly and on
-demand** against `main`; supply-chain also runs on every push to `main`. (**CodeQL is
+demand** against `main`; supply-chain also runs after merges to `main`. (**CodeQL is
 disabled** since 2026-07-18; see §11.) So:
 
 1. Open any merged PR and look at its **checks list** — green `ci-fast` means the fast core
