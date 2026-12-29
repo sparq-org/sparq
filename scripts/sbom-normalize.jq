@@ -125,8 +125,9 @@ def canon_purl:
 #       -> a GIT dependency pinned to the maintainer's own repository (today only
 #          solid-oidc-verifier, sq-gg0qq.2). Supplier = the repository owner (the same
 #          identity as the VEX top-level supplier), url = the repository.
-#   * git+https://github.com/risc0/zkcrypto-bls12_381?rev=<sha>#<name>@<version>
-#       -> the authenticated guest's pairing-precompile fork of a crates.io crate.
+#   * git+https://github.com/risc0/<allowed repo>?rev=<sha>#<name>@<version>
+#       -> a guest's zkVM fork of a crates.io crate, from one of the repositories that
+#          deny.toml's allow-git names.
 #          Supplier = the organization that owns the pinned repository, url = the repository.
 #   * anything else (none today)
 #       -> supplier NOT determinable -> OMITTED (no supplier emitted). Honest per NTIA.
@@ -194,11 +195,12 @@ def derive_supplier($author):
       # the VEX top-level supplier, honestly determinable from the pinned source URL.
       # A git dep from any host/owner not named here falls through to null (omitted honestly).
       {name: "Jesse Wright", url: [($ref | sub("^git\\+"; "") | sub("\\?.*$"; ""))]}
-    elif ($ref | test("^git\\+https://github\\.com/risc0/zkcrypto-bls12_381\\?")) then
-      # The authenticated guest's pairing-precompile fork, pinned to a revision of the
-      # RISC Zero organization's repository, the only non-maintainer source that
-      # deny.toml's allow-git lists. That repository supplied the bytes, not crates.io.
-      {name: "RISC Zero", url: ["https://github.com/risc0/zkcrypto-bls12_381"]}
+    elif ($ref | test("^git\\+https://github\\.com/risc0/(zkcrypto-bls12_381|curve25519-dalek|RustCrypto-crypto-bigint|RustCrypto-hashes)\\?")) then
+      # The guests' forks of crates.io crates that use the zkVM's instructions, each pinned
+      # to a revision of the RISC Zero organization's repository. That repository supplied
+      # the bytes, not crates.io. The names are those in deny.toml's allow-git, and
+      # test_sbom_supplier.py fails when that list has an entry without a supplier here.
+      {name: "RISC Zero", url: [($ref | sub("^git\\+"; "") | sub("\\?.*$"; ""))]}
     else
       null    # not determinable -> omitted honestly
     end;

@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -275,6 +276,17 @@ class TestDetachedSuppliers(unittest.TestCase):
         )
         self.assertEqual(output, twice)
 
+    @staticmethod
+    def _git_suppliers(urls):
+        """The supplier that the normalizer gives a component from each git repository."""
+        raw = {"components": [{"name": "dep", "bom-ref": f"git+{url}?rev=0a#dep@0.8.0"}
+                              for url in urls]}
+        normalized = json.loads(subprocess.check_output(
+            ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")],
+            input=json.dumps(raw).encode(),
+        ))
+        return [component.get("supplier") for component in normalized["components"]]
+
     def test_git_sources_are_attributed_to_the_pinned_repository_owner(self):
         if not shutil.which("jq"):
             self.skipTest("jq not available")
@@ -287,14 +299,19 @@ class TestDetachedSuppliers(unittest.TestCase):
             ("https://github.com/risc0/other", None),
             ("https://github.com/example/zkcrypto-bls12_381", None),
         ]
-        raw = {"components": [{"name": "bls12_381", "bom-ref": f"git+{url}?rev=0a#bls12_381@0.8.0"}
-                               for url, _ in pairs]}
-        normalized = json.loads(subprocess.check_output(
-            ["jq", "-f", str(REPO_ROOT / "scripts/sbom-normalize.jq")],
-            input=json.dumps(raw).encode(),
-        ))
-        for component, (url, supplier) in zip(normalized["components"], pairs):
-            self.assertEqual(component.get("supplier"), supplier, url)
+        for supplier, (url, expected) in zip(self._git_suppliers(u for u, _ in pairs), pairs):
+            self.assertEqual(supplier, expected, url)
+
+    def test_every_allowed_git_source_has_a_supplier(self):
+        # deny.toml decides which git repositories a lock may use. A repository added there
+        # and not to sbom-normalize.jq fails here, before an SBOM is generated from it.
+        if not shutil.which("jq"):
+            self.skipTest("jq not available")
+        allowed = tomllib.loads((REPO_ROOT / "deny.toml").read_text())["sources"]["allow-git"]
+        self.assertTrue(allowed)
+        for url, supplier in zip(allowed, self._git_suppliers(allowed)):
+            self.assertIsNotNone(supplier, f"no supplier for {url}")
+            self.assertEqual(supplier["url"], [url])
 
 
 if __name__ == "__main__":
