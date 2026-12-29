@@ -302,11 +302,10 @@ fn non_adjacent_duplicates_collapse() {
 
 // ---- sq-yyro / issue #6117: the sort-and-scan stage draws through the seam ----
 
-/// Every key sharing (`a_key` then `b_key`, row by row — the first `2N` own-input
-/// draws) is shape-checked where it is consumed. Each case corrupts exactly ONE
-/// key sharing and must be refused by the shape check itself.
+/// Every sharing of a key bit or a term limb is shape-checked where it is drawn. Each case
+/// corrupts exactly ONE of them and must be refused by the shape check itself.
 #[test]
-fn malformed_key_sharings_are_refused() {
+fn malformed_input_sharings_are_refused() {
     use crate::randomness::test_sources::{
         MalformedSource, SeamMethod, ALL_MALFORMATIONS, SHAPE_REFUSAL,
     };
@@ -316,7 +315,8 @@ fn malformed_key_sharings_are_refused() {
         pair(1, 2, "a", "b"),
         pair(5, 6, "e", "f"),
     ];
-    for skip in 0..2 * pairs.len() {
+    // Six limbs hold the two terms of a row.
+    for skip in 0..pairs.len() * (PAIR_KEY_BITS + 6) {
         for how in ALL_MALFORMATIONS {
             let mut src =
                 MalformedSource::new(backend.dealer(), SeamMethod::VssOwnInput, skip, how);
@@ -330,12 +330,12 @@ fn malformed_key_sharings_are_refused() {
                 Err(MpcError::Protocol(m)) => {
                     assert!(
                         m.contains(SHAPE_REFUSAL),
-                        "key sharing {skip}, {how:?}: {m}"
+                        "input sharing {skip}, {how:?}: {m}"
                     )
                 }
-                other => panic!("key sharing {skip}, {how:?}: must fail closed, got {other:?}"),
+                other => panic!("input sharing {skip}, {how:?}: must fail closed, got {other:?}"),
             }
-            assert!(src.fired(), "key sharing {skip} was never drawn");
+            assert!(src.fired(), "input sharing {skip} was never drawn");
         }
     }
 }
@@ -345,9 +345,8 @@ fn malformed_key_sharings_are_refused() {
 /// stage draws anything.
 ///
 /// The shape matters: three pairs (one a duplicate) at `B = 4` is a shape whose
-/// OWN stage draws — each row's two keys are shared as the holder's own input
-/// before any comparison, the sites `malformed_key_sharings_are_refused` aims
-/// at. With the up-front check deleted, the output stage's own
+/// OWN stage draws — each row is shared as the holder's own input before any
+/// comparison, the sites `malformed_input_sharings_are_refused` aims at. With the up-front check deleted, the output stage's own
 /// `require_source_matches` would still raise the same error, so the assertions
 /// below are on the draw count and not only on the error.
 #[test]
@@ -464,6 +463,22 @@ fn slot_strings(slots: &[OutputSlot]) -> Vec<String> {
         .collect()
 }
 
+/// The packing plan `distinct_through` makes for these pairs at the derived width.
+fn with_plan<T>(
+    backend: &ShamirBackend,
+    pairs: &[SecretEndpointPair],
+    f: impl FnOnce(&SlotPlan<'_>) -> T,
+) -> T {
+    let terms: Vec<[Option<Term>; 2]> = pairs
+        .iter()
+        .map(|p| [Some(p.a_term.clone()), Some(p.b_term.clone())])
+        .collect();
+    let rows = || terms.iter().map(|row| &row[..]);
+    let widths = PayloadWidths::derived(2).resolve_rows(rows()).unwrap();
+    let (n, t) = (backend.parties(), backend.threshold());
+    f(&SlotPlan::decide(rows().collect(), widths, pairs.len(), n, t).unwrap())
+}
+
 /// Pin the seeded shares, the next dealer draw, and the output slot order.
 #[test]
 fn seeded_distinct_stage_shares_and_slots_are_pinned() {
@@ -474,50 +489,38 @@ fn seeded_distinct_stage_shares_and_slots_are_pinned() {
         pair(5, 6, "e", "f"),
     ];
     let mut dealer = backend.dealer();
-    let (candidates, ce, adj) = build_distinct_candidates(&backend, &mut dealer, &pairs).unwrap();
-    assert_eq!((ce, adj), (3, 2));
-    let keeps: Vec<(Vec<String>, Vec<u64>)> = candidates
-        .iter()
-        .map(|c| {
-            let MatchBit::SecretShared(bit) = &c.matched else {
-                panic!("keep-bit must be secret-shared");
-            };
-            (
-                c.payload
-                    .iter()
-                    .map(|t| t.as_ref().unwrap().to_string())
-                    .collect(),
-                bit.iter().map(|s| s.y.value()).collect(),
-            )
-        })
-        .collect();
-    let ab = vec!["<http://ex/a>".to_string(), "<http://ex/b>".to_string()];
-    let ef = vec!["<http://ex/e>".to_string(), "<http://ex/f>".to_string()];
-    assert_eq!(
-        keeps,
-        [
-            (ab, vec![1, 1, 1]),
-            (
-                ef.clone(),
-                vec![
-                    2211069411504672247,
-                    2116295813795650542,
-                    2021522216086628837
-                ]
-            ),
-            (
-                ef,
-                vec![1661013542374371471, 1016184075535048991, 371354608695726511]
-            ),
-        ]
-    );
-    assert_eq!(dealer.draw_fp().value(), 1125462992897240073);
+    with_plan(&backend, &pairs, |plan| {
+        let mut circuit = TableCircuit::through(&mut dealer).unwrap();
+        let rows = sorted_distinct_rows(&mut circuit, &pairs, plan).unwrap();
+        // The sorted order is (1, 2), (5, 6), (5, 6), and each row brings its own terms.
+        for (row, input) in rows.iter().zip([1, 0, 2]) {
+            let limbs: Vec<Fp> = row
+                .limbs
+                .iter()
+                .map(|l| backend.reconstruct(l).unwrap())
+                .collect();
+            assert_eq!(limbs, plan.padded_slot_limbs(input).unwrap());
+        }
+        let keeps: Vec<Vec<u64>> = rows
+            .iter()
+            .map(|row| row.keep.iter().map(|s| s.y.value()).collect())
+            .collect();
+        assert_eq!(
+            keeps,
+            [
+                vec![1, 1, 1],
+                vec![1456354366845031095, 606865724476368238, 2063220091321399332],
+                vec![1227051952050927013, 148260894888160075, 1375312846939087088]
+            ]
+        );
+    });
+    assert_eq!(dealer.draw_fp().value(), 576591046002423000);
 
     // Pin the seeded shuffle order and disclosed multiset separately.
     let expected_slots = [
         "<http://ex/e> <http://ex/f>",
-        "dummy",
         "<http://ex/a> <http://ex/b>",
+        "dummy",
         "dummy",
     ];
     let canonical = [
@@ -536,8 +539,7 @@ fn seeded_distinct_stage_shares_and_slots_are_pinned() {
         (3, 2)
     );
     // `distinct_hidden_pairs_oblivious` draws both stages from ONE dealer too, so
-    // it reveals exactly the same slots in the same order, and its output-stage
-    // `ObliviousOutputCost` is unchanged from the pre-routing capture.
+    // it reveals exactly the same slots in the same order.
     let (slots, out_cost) = distinct_hidden_pairs_oblivious(&backend, &pairs, 4).unwrap();
     assert_eq!(slot_strings(&slots), expected_slots);
     assert_eq!(
@@ -560,23 +562,17 @@ fn seeded_distinct_stage_shares_and_slots_are_pinned() {
     assert_eq!(out_cost.degree_reductions, 28);
 }
 
-/// The COMPLETE draw sequence, not just its length: every seam call the stage
-/// makes, in order, with every `y` it returned, folded into an order-sensitive
-/// fingerprint. A reordering, a swapped method or a changed value fails here even
-/// when the witness draw count and the keep bits happen to agree.
+/// The COMPLETE draw sequence, not just its length: every seam call the operator makes, in
+/// order, with every `y` it returned, folded into an order-sensitive fingerprint. A
+/// reordering, a swapped method or a changed value fails here even when the draw count
+/// happens to agree.
 ///
-/// **This is the #6117-step-6 guard.** The transcript now ends in the output
-/// stage's 113 `vss_own_input` draws and its `oblivious_shuffle`: if
-/// `distinct_hidden_pairs_slots_through` went back to minting its own dealer for
-/// the output stage the log would stop at 8558 entries and both the length and the
-/// suffix assertion would fail.
-///
-/// The prefix captures the full-width key comparisons before the output stage.
+/// **This is also the #6117-step-6 guard.** The transcript ends in the output stage's draws
+/// and its `oblivious_shuffle`: with a second dealer for the output stage the log would stop
+/// after the sort.
 #[test]
 fn seeded_distinct_stage_transcript_is_pinned() {
-    use crate::randomness::test_sources::{
-        fingerprint, prefix_before_first_shuffle, RecordingSource,
-    };
+    use crate::randomness::test_sources::{fingerprint, RecordingSource};
     let backend = ShamirBackend::new_seeded(3, 0xD15C7).unwrap();
     let pairs = vec![
         pair(5, 6, "e", "f"),
@@ -586,17 +582,24 @@ fn seeded_distinct_stage_transcript_is_pinned() {
     let mut rec = RecordingSource::new(backend.dealer());
     distinct_hidden_pairs_slots_through(&mut rec, &backend, &pairs, PayloadWidths::derived(2), 4)
         .unwrap();
-    assert_eq!(rec.log.len(), 8672);
-    assert_eq!(fingerprint(&rec.log[..8558]), 0x1c32_8192_f17e_9083);
-    assert_eq!(
-        fingerprint(prefix_before_first_shuffle(&rec.log)),
-        0x415b_d88f_5cf5_c767
-    );
-    assert_eq!(fingerprint(&rec.log), 0x45aa_e758_3375_6e5f);
-    let suffix: Vec<&str> = rec.log[8558..].iter().map(|(m, _)| *m).collect();
+
+    // The draws, counted by hand. Every multiplication re-shares 2t + 1 = 3 products.
+    let row = PAIR_KEY_BITS + 6;
+    // Comparing k bits: k products, then a tree that merges k - 1 times with two products
+    // each, less one on every level for the lowest block.
+    let comparison = PAIR_KEY_BITS + 2 * (PAIR_KEY_BITS - 1) - 7;
+    let equality = 2 * PAIR_KEY_BITS - 1;
+    let sorted = 3 * row + 3 * (3 * (comparison + row) + 2 * equality);
+    // A tag for each slot, a selector and six limbs for the one padding slot, and a select
+    // of the tag and six limbs for each slot.
+    let output = 4 + (1 + 6) + 3 * 4 * (1 + 6);
+    assert_eq!(rec.log.len(), sorted + output + 1);
+    assert_eq!(fingerprint(&rec.log[..sorted]), 0x0b49_3ec3_1b6f_1e48);
+    assert_eq!(fingerprint(&rec.log), 0xe2f9_f514_0060_b58c);
+    let suffix: Vec<&str> = rec.log[sorted..].iter().map(|(m, _)| *m).collect();
     assert_eq!(
         suffix,
-        [["vss_own_input"; 113].as_slice(), &["oblivious_shuffle"]].concat()
+        [vec!["vss_own_input"; output], vec!["oblivious_shuffle"]].concat()
     );
 }
 
@@ -642,50 +645,33 @@ fn an_over_cap_bound_is_refused_before_any_draw() {
     assert!(distinct_hidden_pairs(&backend, &pairs, 4).is_ok());
 }
 
-/// Each DISTINCT entry must apply `check_output_entry_caps` before its own draws.
-/// One pair still draws its two key sharings, so omitting either preflight is
-/// observable even though the output stage repeats the public-cap check.
+/// The operator behind every entry applies `check_output_entry_caps` before its own draws.
+/// One pair still draws its input sharings, so omitting the check is observable even though
+/// the output stage repeats it.
 #[test]
-fn both_distinct_entries_refuse_the_output_bound_cap_before_any_draw() {
+fn distinct_refuses_the_output_bound_cap_before_any_draw() {
     use crate::oblivious_join::MAX_OUTPUT_BOUND;
     use crate::randomness::test_sources::RecordingSource;
 
     let backend = ShamirBackend::new_seeded(5, 0x9D11).unwrap();
     let pairs = vec![pair(1, 2, "a", "b")];
-    for oblivious in [false, true] {
-        let mut source = RecordingSource::new(backend.dealer());
-        let result = if oblivious {
-            distinct_hidden_pairs_oblivious_through(
-                &mut source,
-                &backend,
-                &pairs,
-                PayloadWidths::derived(2),
-                MAX_OUTPUT_BOUND + 1,
-            )
-            .map(|_| ())
-        } else {
-            distinct_hidden_pairs_slots_through(
-                &mut source,
-                &backend,
-                &pairs,
-                PayloadWidths::derived(2),
-                MAX_OUTPUT_BOUND + 1,
-            )
-            .map(|_| ())
-        };
-        let err = result.expect_err("an output bound past the cap must be refused");
-        assert!(
-            matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
-            "{err:?}"
-        );
-        assert!(
-            source.log.is_empty(),
-            "entry oblivious={oblivious} drew before refusing"
-        );
-    }
+    let mut source = RecordingSource::new(backend.dealer());
+    let err = distinct_hidden_pairs_slots_through(
+        &mut source,
+        &backend,
+        &pairs,
+        PayloadWidths::derived(2),
+        MAX_OUTPUT_BOUND + 1,
+    )
+    .expect_err("an output bound past the cap must be refused");
+    assert!(
+        matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+        "{err:?}"
+    );
+    assert!(source.log.is_empty(), "drew before refusing");
 }
 
-/// Both entries check the public payload width before drawing any shares.
+/// The public payload width is checked before drawing any shares.
 #[test]
 fn distinct_checks_payload_arity_before_draws() {
     use crate::oblivious_join::MAX_PAYLOAD_ARITY;
@@ -693,19 +679,11 @@ fn distinct_checks_payload_arity_before_draws() {
 
     let backend = ShamirBackend::new_seeded(5, 0x9D13).unwrap();
     let pairs = vec![pair(1 << 60, 2, "a", "b")];
-    for oblivious in [false, true] {
-        let mut source = RecordingSource::new(backend.dealer());
-        let widths = PayloadWidths::derived(MAX_PAYLOAD_ARITY + 1);
-        let result = if oblivious {
-            distinct_hidden_pairs_oblivious_through(&mut source, &backend, &pairs, widths, 1)
-                .map(|_| ())
-        } else {
-            distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, 1)
-                .map(|_| ())
-        };
-        assert!(matches!(result, Err(MpcError::Protocol(m)) if m.contains("MAX_PAYLOAD_ARITY")));
-        assert!(source.log.is_empty());
-    }
+    let mut source = RecordingSource::new(backend.dealer());
+    let widths = PayloadWidths::derived(MAX_PAYLOAD_ARITY + 1);
+    let result = distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, 1);
+    assert!(matches!(result, Err(MpcError::Protocol(m)) if m.contains("MAX_PAYLOAD_ARITY")));
+    assert!(source.log.is_empty());
 }
 
 /// The DECLARED-width entry is reachable and really declares: the padded per-slot
@@ -748,4 +726,158 @@ fn the_declared_width_entry_pays_a_width_that_does_not_follow_the_data() {
         "{:?}",
         err
     );
+}
+
+/// Random inputs against a plaintext DISTINCT. Keys come from a small set that mixes ties in
+/// one limb with values near both ends of the field, and terms have different lengths, so a
+/// row that lost its own terms on the way through the sort would show.
+#[test]
+fn random_inputs_match_a_plaintext_distinct() {
+    let limb = [0, 1, 2, (1 << 60) - 1, 1 << 60, (1 << 61) - 2];
+    let mut state = 0x5EED_u64;
+    let mut next = |m: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % m
+    };
+    for round in 0..24u64 {
+        let n = [3, 5][round as usize % 2];
+        let backend = ShamirBackend::new_seeded(n, 0xD15D0 + round).unwrap();
+        let (rows, spread) = (next(9), 1 + next(limb.len()));
+        let pairs: Vec<SecretEndpointPair> = (0..rows)
+            .map(|_| {
+                let (a, b) = (next(spread), next(spread));
+                pair(
+                    limb[a],
+                    limb[b],
+                    &"a".repeat(1 + 5 * a),
+                    &"b".repeat(1 + 3 * b),
+                )
+            })
+            .collect();
+        let bound = rows + next(3);
+        let out = distinct_hidden_pairs(&backend, &pairs, bound).unwrap();
+        let expected: HashSet<_> = pairs
+            .iter()
+            .map(|p| vec![Some(p.a_term.clone()), Some(p.b_term.clone())])
+            .collect();
+        assert_eq!(out.rows.len(), expected.len(), "round {round}");
+        assert_eq!(out.rows.into_iter().collect::<HashSet<_>>(), expected);
+    }
+}
+
+/// Inputs with the same public sizes and different numbers of duplicates run the same
+/// operations: the same circuit steps, the same calls to the randomness source and the same
+/// number of openings. Nothing is opened before the output stage.
+#[test]
+fn the_operations_do_not_depend_on_the_number_of_duplicates() {
+    use crate::oblivious_join::{limb_opens, tag_opens};
+    use crate::randomness::test_sources::RecordingSource;
+    let inputs = [
+        [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], // no duplicate
+        [(5, 5), (4, 4), (3, 3), (2, 2), (1, 1)], // the same, reversed
+        [(1, 1), (2, 2), (1, 1), (3, 3), (4, 4)], // one
+        [(1, 1), (1, 2), (1, 1), (1, 2), (2, 1)], // two, and ties in one limb
+        [(7, 7), (7, 7), (7, 7), (7, 7), (7, 7)], // all but one
+    ];
+    for n in [3, 5] {
+        let trace = |keys: &[(u64, u64); 5]| {
+            let backend = ShamirBackend::new_seeded(n, 0xD15E0).unwrap();
+            let pairs: Vec<SecretEndpointPair> = keys
+                .iter()
+                .map(|&(a, b)| pair(a, b, &format!("a{a}"), &format!("b{b}")))
+                .collect();
+            let steps = with_plan(&backend, &pairs, |plan| {
+                let mut dealer = backend.dealer();
+                let mut circuit = TableCircuit::through(&mut dealer).unwrap();
+                sorted_distinct_rows(&mut circuit, &pairs, plan).unwrap();
+                assert!(circuit.opened.is_empty());
+                circuit.steps().to_vec()
+            });
+            let mut source = RecordingSource::new(backend.dealer());
+            tag_opens::reset();
+            limb_opens::reset();
+            let ((slots, output), cost) =
+                distinct_through(&mut source, &backend, &pairs, PayloadWidths::derived(2), 7)
+                    .unwrap();
+            let real = slots.iter().filter(|s| **s != OutputSlot::Dummy).count();
+            assert_eq!(real, clear_distinct(&pairs).len());
+            let calls: Vec<(&str, usize)> = source.log.iter().map(|(m, v)| (*m, v.len())).collect();
+            let opens = (tag_opens::count(), limb_opens::count());
+            (steps, calls, output, cost, opens)
+        };
+        let first = trace(&inputs[0]);
+        assert!(!first
+            .0
+            .iter()
+            .any(|step| matches!(step, crate::shared_table::CircuitStep::Open(_))));
+        for keys in &inputs[1..] {
+            assert_eq!(trace(keys), first, "n={n} {keys:?}");
+        }
+    }
+}
+
+/// The sort's own work and memory budgets: a width that the output stage accepts can still be
+/// too much for the sort, and is then refused before anything is drawn.
+#[test]
+fn a_sort_over_a_budget_is_refused_before_any_draw() {
+    use crate::randomness::test_sources::RecordingSource;
+    // Two rows take one compare-exchange, and 2^32 = 1 * 2^30 * 4 * 1.
+    assert!(check_sort_work(2, 1 << 30, 4, 0).is_ok());
+    assert!(check_sort_work(2, (1 << 30) + 1, 4, 0).is_err());
+    assert!(check_sort_work(2, usize::MAX, 3, 1).is_err());
+
+    let backend = ShamirBackend::new_seeded(3, 0xD15F0).unwrap();
+    for (rows, term_bytes, reason) in [
+        (1024, 70_000, "sorting 1024 rows"),
+        (8, 5_000_000, "memory budget"),
+    ] {
+        let pairs = vec![pair(1, 1, "a", "a"); rows];
+        let mut source = RecordingSource::new(backend.dealer());
+        let widths = PayloadWidths::declare(2, term_bytes).unwrap();
+        let err = distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, rows)
+            .expect_err("over the budget");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains(reason)),
+            "{err:?}"
+        );
+        assert!(source.log.is_empty(), "drew before refusing");
+    }
+}
+
+/// The output stage refuses shared rows that do not fit its plan.
+#[test]
+fn the_output_stage_refuses_misshapen_shared_rows() {
+    let backend = ShamirBackend::new_seeded(3, 0xD15F1).unwrap();
+    let pairs = vec![pair(1, 2, "a", "b"), pair(3, 4, "c", "d")];
+    with_plan(&backend, &pairs, |plan| {
+        let run = |spoil: &dyn Fn(&mut Vec<SharedRow>), bound: usize| {
+            let mut dealer = backend.dealer();
+            let mut circuit = TableCircuit::through(&mut dealer).unwrap();
+            let mut rows = sorted_distinct_rows(&mut circuit, &pairs, plan).unwrap();
+            spoil(&mut rows);
+            oblivious_set_output_shared_through(&mut dealer, &backend, rows, plan, bound)
+                .map(|_| ())
+        };
+        assert!(run(&|_| {}, 2).is_ok());
+        for (what, result) in [
+            ("a missing limb", run(&|r| r[1].limbs.truncate(1), 2)),
+            (
+                "a limb without all shares",
+                run(&|r| r[1].limbs[0].truncate(1), 2),
+            ),
+            (
+                "a limb with swapped shares",
+                run(&|r| r[1].limbs[0].swap(0, 1), 2),
+            ),
+            (
+                "a keep-bit without all shares",
+                run(&|r| r[1].keep.truncate(1), 2),
+            ),
+            ("a bound below the rows", run(&|_| {}, 1)),
+        ] {
+            assert!(matches!(result, Err(MpcError::Protocol(_))), "{what}");
+        }
+    });
 }

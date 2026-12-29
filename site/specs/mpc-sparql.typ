@@ -371,13 +371,16 @@ relying parties — is testable-now and binds every conformance class.
   their authenticity is assumed; this draft specifies no PKI, key-discovery, or
   revocation-distribution mechanism (revocation binding exists single-prover only, §9.4).
   The design has no trusted dealer: each holder deals Shamir shares of its own inputs (§4.1),
-  and the parties generate masks and MAC keys jointly. The reference implementation is not
-  there yet. By default one #emph[trusted dealer] in the simulation deals every input, mask
+  and the parties generate masks and MAC keys jointly. The Shamir-based
+  reference implementation is not there yet. By default one #emph[trusted dealer] in the simulation deals every input, mask
   and MAC key and performs the shuffles, and the guarantees assume that dealer. Without
   MACs, the threshold verdict, the hidden-key joins and an unsigned federated run can instead
   use a source in which each holder shares its own inputs and the parties generate masks and
   shuffles jointly, still inside one process. The other paths, the MAC keys and the transport
-  still need the dealer (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
+  still need the dealer (tracked as sq-yyro). A separate engine for sums, counts and thresholds
+  over joins runs three computing parties as separate programs without a dealer. It is
+  semi-honest and allows one corrupt computing party. This draft does not specify its
+  protocol. The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
   #emph[input] to the run, not a protocol output.
 - #strong[What the verifier is trusted for.] The verifier is honest-but-curious (§3.1): it
   is trusted to supply a fresh single-use nonce and to actually run the §9 checks it
@@ -709,9 +712,10 @@ Two join forms are defined:
   field equality, never revealing the keys.
 
 #impl-status("implemented")[Both join forms are implemented and tested. The hidden join's
-current form compares candidate pairs exhaustively. The reference estate also has sort-merge
+current form compares candidate pairs exhaustively. The reference implementation also has sort-merge
 joins of secret-shared tables (unique keys on one side, semi, anti, COUNT and SUM), which are
-not yet connected to query evaluation. Neither they nor a circuit-PSI join are part of this
+not yet connected to query evaluation, and a three-party engine that evaluates one class of
+join and aggregate queries without comparing all pairs. None of these is part of this
 draft's normative surface.]
 
 == Secure comparison
@@ -1144,7 +1148,7 @@ draft's proposals for capabilities.
    [Verifier-side authenticated-input attestation gate (v1)],
   [Robust Reed–Solomon reconstruction; IT-MAC authenticated sharing with a MAC-checked
    comparison, threshold verdict, equality test and hidden-value joins, in the trusted-dealer
-   model (tamper-evident; not yet malicious-secure)], [MAC keys, authenticated sharings and transport without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
+   model (tamper-evident; not yet malicious-secure)], [For the Shamir implementation, MAC keys, authenticated sharings and transport without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
    dishonest-majority backend; constant-round WAN family],
   [Domain-separated term→field join-key encoder with fail-closed collision detection],
    [In-circuit encoding-correctness proof for hidden join keys],

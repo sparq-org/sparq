@@ -62,6 +62,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use crate::context::Direction;
 use crate::error::{JsonLdError, JsonLdErrorCode};
 use crate::json::Json;
 use crate::options::{JsonLdOptions, ProcessingMode, RdfDirection};
@@ -89,7 +90,7 @@ const DEFAULT_GRAPH: &str = "@default";
 /// record §3.1), so it models the RDF term algebra itself rather than borrowing a
 /// store's types; callers convert from their own quad model (the conformance lane
 /// converts from `oxrdf`, the engine cutover bead `sq-oy1f.41` from `sparq-core`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RdfTerm {
     /// An IRI (absolute; resolution is the caller's concern).
     Iri(String),
@@ -159,7 +160,7 @@ impl RdfTerm {
 
 /// One RDF quad over [`RdfTerm`]s. `graph: None` places the triple in the default
 /// graph; `Some(Iri(_) | BlankNode(_))` in that named graph.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RdfQuad {
     /// The subject (IRI or blank node; a literal subject is ignored by [`from_rdf`]).
     pub subject: RdfTerm,
@@ -500,9 +501,9 @@ pub fn from_rdf(dataset: &[RdfQuad], options: &FromRdfOptions) -> Result<Json, J
             let Some(cl_node) = graphs.get(graph_key).and_then(|g| g.get(cl)) else {
                 continue;
             };
-            // @value ← the first rdf:value item's @value; without one the node is
-            // left as-is (the suite pins no behaviour for a value-less compound).
-            let Some(value_json) = first_item_value(cl_node, RDF_VALUE) else {
+            // Without an rdf:value string, or with anything a value object cannot hold, the
+            // node is left as-is so no triple is lost (the suite pins no behaviour here).
+            let Some(value_json) = compound_value(cl_node) else {
                 continue;
             };
             let mut members = vec![("@value".to_string(), value_json.clone())];
@@ -813,7 +814,10 @@ fn rdf_to_object(term: &RdfTerm, options: &FromRdfOptions) -> Result<Json, JsonL
     }
     // rdfDirection: i18n-datatype — decode https://www.w3.org/ns/i18n#<lang>_<dir>.
     if options.rdf_direction == RdfDirection::I18nDatatype && dt.starts_with(I18N_NS) {
-        if let Some((lang, dir)) = dt[I18N_NS.len()..].split_once('_') {
+        // Any other suffix stays a typed literal: a value object could not hold it.
+        if let Some((lang, dir)) = dt[I18N_NS.len()..].split_once('_').filter(|(lang, dir)| {
+            Direction::parse(dir).is_some() && (lang.is_empty() || well_formed_language(lang))
+        }) {
             let mut members = vec![("@value".to_string(), Json::Str(lexical.clone()))];
             if !lang.is_empty() {
                 members.push(("@language".to_string(), Json::Str(lang.to_string())));
@@ -959,6 +963,24 @@ pub(crate) fn well_formed_language(tag: &str) -> bool {
         _ => return false,
     }
     parts.all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// The `rdf:value` of a compound literal that converts to a value object without loss: one
+/// plain string, one `ltr` / `rtl` direction, at most one language, and nothing else.
+fn compound_value(node: &Node) -> Option<&Json> {
+    // The property's only value, if that is a string without a language or datatype.
+    let plain = |property| match node.values(property)? {
+        [Json::Obj(members)] if members.len() == 1 => {
+            first_item_value(node, property).filter(|v| v.as_str().is_some())
+        }
+        _ => None,
+    };
+    Direction::parse(plain(RDF_DIRECTION)?.as_str()?)?;
+    let expected = 2 + usize::from(plain(RDF_LANGUAGE).is_some());
+    if !node.types.is_empty() || node.props.len() != expected {
+        return None;
+    }
+    plain(RDF_VALUE)
 }
 
 /// The first item's `@value` under `property`, if any.

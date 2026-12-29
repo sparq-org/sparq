@@ -84,7 +84,7 @@ builds the authorizer itself out of its own store and ACL cache:
 
 `WacAuthorizer` is `pub struct WacAuthorizer<'a, S: Store>` — a borrow-carrying,
 `Store`-generic struct, not an object-safe trait. Additionally `is_acl_resource` /
-`is_acl_auxiliary_suffix` (from `authz::mode`) are consulted at **twelve** points in the
+`is_acl_auxiliary_suffix` (from `authz::mode`; now `sparq-control-name`) are consulted at **twelve** points in the
 handler for `.acl`-resource special-casing, and `acl_cache.rs` and
 `ldp/public_read_skip.rs` — both core-retained under the handover — exist *only* to serve
 the WAC path.

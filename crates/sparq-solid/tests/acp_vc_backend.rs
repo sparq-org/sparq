@@ -9,10 +9,10 @@
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_solid::{
-    AccessProvenance, Mode, PodStore, Session, VcRequirement, VerifiedCredentials,
+    AccessProvenance, Mode, PodStore, Session, VcAdmitError, VcRequirement, VerifiedCredentials,
 };
 use sparq_vc::did::DidKeyResolver;
-use sparq_vc::{sign, ProofConfig, SigningKey};
+use sparq_vc::{sign, ProofConfig, SigningKey, ValidityError};
 
 const ACP: &str = "http://www.w3.org/ns/solid/acp#";
 const ACL: &str = "http://www.w3.org/ns/auth/acl#";
@@ -33,7 +33,7 @@ fn triple(s: &str, p: &str, o: Term) -> Triple {
     Triple::new(NamedOrBlankNode::NamedNode(iri(s)), iri(p), o)
 }
 
-/// A credential asserting that `subject` is an `AgeCredential` subject in the `18+` band.
+/// A credential without a `VerifiableCredential` node, asserting that `subject` is an `AgeCredential` subject in the `18+` band.
 fn credential(subject: &str) -> Vec<Triple> {
     vec![
         triple("https://issuer.ex/creds/1", CREDENTIAL_SUBJECT, Term::NamedNode(iri(subject))),
@@ -79,7 +79,13 @@ fn a_verified_credential_grants_its_subject() {
         .with_claim(AGE_BAND, Term::Literal(Literal::new_simple_literal("18+")));
     let mut creds = VerifiedCredentials::new();
     let recorded = creds
-        .admit_data_integrity(&cred, &proof, &DidKeyResolver, std::slice::from_ref(&req))
+        .admit_data_integrity(
+            &cred,
+            &proof,
+            &DidKeyResolver,
+            NOW,
+            std::slice::from_ref(&req),
+        )
         .expect("the proof verifies");
     assert_eq!(recorded, vec![OVER_18.to_owned()]);
 
@@ -106,7 +112,7 @@ fn a_tampered_credential_is_refused_and_grants_nothing() {
     let req = VcRequirement::new(OVER_18, &did, AGE_CREDENTIAL);
     let mut creds = VerifiedCredentials::new();
     let err = creds
-        .admit_data_integrity(&tampered, &proof, &DidKeyResolver, &[req])
+        .admit_data_integrity(&tampered, &proof, &DidKeyResolver, NOW, &[req])
         .expect_err("a modified credential must not verify");
     assert!(format!("{}", err).contains("proof did not verify"), "got: {}", err);
     assert!(creds.is_empty(), "a refused credential must record no holding");
@@ -130,7 +136,7 @@ fn a_credential_from_an_unaccepted_issuer_satisfies_nothing() {
     let req = VcRequirement::new(OVER_18, other, AGE_CREDENTIAL);
     let mut creds = VerifiedCredentials::new();
     let recorded = creds
-        .admit_data_integrity(&cred, &proof, &DidKeyResolver, &[req])
+        .admit_data_integrity(&cred, &proof, &DidKeyResolver, NOW, &[req])
         .expect("the proof itself is valid");
     assert!(recorded.is_empty(), "a different issuer must not satisfy the requirement");
     assert!(creds.is_empty());
@@ -149,14 +155,14 @@ fn an_unmet_claim_or_type_satisfies_nothing() {
     let wrong_value = VcRequirement::new(OVER_18, &did, AGE_CREDENTIAL)
         .with_claim(AGE_BAND, Term::Literal(Literal::new_simple_literal("21+")));
     assert!(creds
-        .admit_data_integrity(&cred, &proof, &DidKeyResolver, &[wrong_value])
+        .admit_data_integrity(&cred, &proof, &DidKeyResolver, NOW, &[wrong_value])
         .expect("valid proof")
         .is_empty());
 
     // wrong credential TYPE
     let wrong_type = VcRequirement::new(OVER_18, &did, "https://issuer.ex/vocab#OtherCredential");
     assert!(creds
-        .admit_data_integrity(&cred, &proof, &DidKeyResolver, &[wrong_type])
+        .admit_data_integrity(&cred, &proof, &DidKeyResolver, NOW, &[wrong_type])
         .expect("valid proof")
         .is_empty());
 
@@ -164,7 +170,9 @@ fn an_unmet_claim_or_type_satisfies_nothing() {
     let ok = VcRequirement::new(OVER_18, &did, AGE_CREDENTIAL)
         .with_claim(AGE_BAND, Term::Literal(Literal::new_simple_literal("18+")));
     assert_eq!(
-        creds.admit_data_integrity(&cred, &proof, &DidKeyResolver, &[ok]).expect("valid proof"),
+        creds
+            .admit_data_integrity(&cred, &proof, &DidKeyResolver, NOW, &[ok])
+            .expect("valid proof"),
         vec![OVER_18.to_owned()]
     );
 }
@@ -195,7 +203,7 @@ fn a_two_subject_credential_is_refused_in_either_order() {
             .with_claim(AGE_BAND, Term::Literal(Literal::new_simple_literal("18+")));
         let mut creds = VerifiedCredentials::new();
         let err = creds
-            .admit_data_integrity(&order, &proof, &DidKeyResolver, &[req])
+            .admit_data_integrity(&order, &proof, &DidKeyResolver, NOW, &[req])
             .expect_err("two subjects must be refused, not resolved by slice order");
         assert!(format!("{}", err).contains("ambiguous"), "got: {}", err);
         assert!(creds.is_empty(), "an ambiguous credential must record no holding");
@@ -219,8 +227,171 @@ fn a_reserved_space_subject_is_refused() {
     let req = VcRequirement::new(OVER_18, &did, AGE_CREDENTIAL);
     let mut creds = VerifiedCredentials::new();
     let err = creds
-        .admit_data_integrity(&cred, &proof, &DidKeyResolver, &[req])
+        .admit_data_integrity(&cred, &proof, &DidKeyResolver, NOW, &[req])
         .expect_err("a reserved-space subject must be refused");
     assert!(format!("{}", err).contains("reserved"), "got: {}", err);
     assert!(creds.is_empty());
+}
+
+/// The clock of these tests.
+const NOW: &str = "2026-06-01T12:00:00Z";
+const VC: &str = "https://www.w3.org/2018/credentials#";
+
+/// The standard shape: `urn:vc` is the `VerifiableCredential`, names `issuer` and carries
+/// the credential type itself.
+fn standard(issuer: &str) -> Vec<Triple> {
+    let vc = "https://issuer.ex/creds/1";
+    let node = |s: &str| Term::NamedNode(iri(s));
+    vec![
+        triple(vc, RDF_TYPE, node(&format!("{VC}VerifiableCredential"))),
+        triple(vc, RDF_TYPE, node(AGE_CREDENTIAL)),
+        triple(vc, &format!("{VC}issuer"), node(issuer)),
+        triple(vc, CREDENTIAL_SUBJECT, node(ALICE)),
+        triple(
+            ALICE,
+            AGE_BAND,
+            Term::Literal(Literal::new_simple_literal("18+")),
+        ),
+    ]
+}
+
+/// Sign `cred` with `options` applied to the issuer's method and admit it at [`NOW`].
+fn admit(
+    cred: &[Triple],
+    options: impl FnOnce(ProofConfig) -> ProofConfig,
+) -> Result<Vec<String>, VcAdmitError> {
+    let (key, did, vm) = issuer_key();
+    let proof = sign(cred, &key, &options(ProofConfig::new(vm))).expect("signs");
+    let req = VcRequirement::new(OVER_18, did, AGE_CREDENTIAL)
+        .with_claim(AGE_BAND, Term::Literal(Literal::new_simple_literal("18+")));
+    let mut creds = VerifiedCredentials::new();
+    let result = creds.admit_data_integrity(cred, &proof, &DidKeyResolver, NOW, &[req]);
+    let held = matches!(&result, Ok(recorded) if !recorded.is_empty());
+    assert_eq!(creds.holds(ALICE, OVER_18), held);
+    result
+}
+
+#[test]
+fn the_type_is_read_from_the_credential_node() {
+    let (_, did, _) = issuer_key();
+    assert_eq!(admit(&standard(&did), |c| c).unwrap(), [OVER_18]);
+    // On a VerifiableCredential the type of the subject does not stand in for its own.
+    let mut moved = standard(&did);
+    moved[1] = triple(ALICE, RDF_TYPE, Term::NamedNode(iri(AGE_CREDENTIAL)));
+    assert!(admit(&moved, |c| c).unwrap().is_empty());
+}
+
+#[test]
+fn the_issuer_must_be_the_signer() {
+    let (_, did, _) = issuer_key();
+    let other = standard("did:web:other.ex");
+    let mut absent = standard(&did);
+    absent.remove(2);
+    let mut two = standard(&did);
+    two.push(other[2].clone());
+    // The shape without a VerifiableCredential node may omit the issuer, not contradict it.
+    let mut bare = credential(ALICE);
+    bare.push(other[2].clone());
+    for cred in [other, absent, two, bare] {
+        let result = admit(&cred, |c| c);
+        assert!(
+            matches!(result, Err(VcAdmitError::IssuerMismatch)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn the_graph_must_describe_one_credential() {
+    let (_, did, _) = issuer_key();
+    let mut embedded = standard(&did);
+    embedded.push(triple(
+        "urn:embedded",
+        RDF_TYPE,
+        Term::NamedNode(iri(&format!("{VC}VerifiableCredential"))),
+    ));
+    let mut elsewhere = standard(&did);
+    elsewhere[3] = triple("urn:other", CREDENTIAL_SUBJECT, Term::NamedNode(iri(ALICE)));
+    let mut both = standard(&did);
+    both.push(elsewhere[3].clone());
+    for cred in [embedded, elsewhere, both] {
+        let result = admit(&cred, |c| c);
+        assert!(
+            matches!(result, Err(VcAdmitError::AmbiguousCredential)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn the_proof_purpose_must_be_assertion() {
+    let (_, did, _) = issuer_key();
+    let cred = standard(&did);
+    let with = |purpose: &str| {
+        admit(&cred, |c| ProofConfig {
+            proof_purpose: purpose.into(),
+            ..c
+        })
+    };
+    assert!(with("https://w3id.org/security#assertionMethod").is_ok());
+    for purpose in ["authentication", "capabilityInvocation", "urn:purpose"] {
+        assert!(matches!(with(purpose), Err(VcAdmitError::Purpose(p)) if p == purpose));
+    }
+}
+
+#[test]
+fn the_clock_must_be_within_the_proof_and_credential_periods() {
+    let (_, did, _) = issuer_key();
+    let (past, future) = ("2026-06-01T13:59:59+02:00", "2026-06-01T12:00:01Z");
+    let cred = standard(&did);
+    assert!(admit(&cred, |c| c.with_created(NOW).with_expires(future)).is_ok());
+    let refused = |result: Result<Vec<String>, VcAdmitError>, expected| {
+        assert!(
+            matches!(&result, Err(VcAdmitError::Validity(e)) if *e == expected),
+            "{result:?}"
+        );
+    };
+    refused(
+        admit(&cred, |c| c.with_created(future)),
+        ValidityError::NotYetValid,
+    );
+    refused(
+        admit(&cred, |c| c.with_expires(past)),
+        ValidityError::Expired,
+    );
+    refused(
+        admit(&cred, |c| c.with_expires(NOW)),
+        ValidityError::Expired,
+    );
+
+    for base in [standard(&did), credential(ALICE)] {
+        let dated = |name: &str, time: &str| {
+            let mut cred = base.clone();
+            cred.push(triple(
+                "https://issuer.ex/creds/1",
+                &format!("{VC}{name}"),
+                Term::Literal(Literal::new_typed_literal(
+                    time,
+                    oxrdf::vocab::xsd::DATE_TIME,
+                )),
+            ));
+            admit(&cred, |c| c)
+        };
+        for name in ["validFrom", "issuanceDate"] {
+            assert!(dated(name, past).is_ok());
+            refused(dated(name, future), ValidityError::NotYetValid);
+            refused(
+                dated(name, "2020-01-01T00:00:00"),
+                ValidityError::InvalidTime,
+            );
+        }
+        for name in ["validUntil", "expirationDate"] {
+            assert!(dated(name, future).is_ok());
+            refused(dated(name, past), ValidityError::Expired);
+            refused(
+                dated(name, "2030-01-01T00:00:00"),
+                ValidityError::InvalidTime,
+            );
+        }
+    }
 }
