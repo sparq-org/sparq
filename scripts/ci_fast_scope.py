@@ -73,6 +73,11 @@ NO_DOCTESTS = {
     "sparq-cli",
     "sparq-py",
 }
+#: The LWS server is linted and tested WITH its opt-in SAML suite: the released binary has
+#: it, it only adds code, and one build then runs every test of the crate, a new SAML test
+#: included. Every command line that names the crate takes the feature, or it would build
+#: the crate again. ci-main.yml runs the whole suite both with and without it.
+_TEST_FEATURES = {"sparq-lws-core": "sparq-lws-core/authn-saml"}
 #: The guard suites this job runs itself, and what they read. Python only and no
 #: cargo, so they can run on a tier that promises no toolchain — and they must, because
 #: they are what stands between a mistake in the tables here and a check that narrows
@@ -542,6 +547,12 @@ def _filterset(crates: list[str]) -> str:
     return " + ".join(f"package(={crate})" for crate in crates)
 
 
+def _features(crates: list[str]) -> str:
+    """The `--features` a command line naming `crates` needs, or nothing."""
+    features = ",".join(_TEST_FEATURES[c] for c in crates if c in _TEST_FEATURES)
+    return f"--features {features}" if features else ""
+
+
 def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     """Every step output ci-fast.yml's single `ci-fast` job reads.
 
@@ -567,7 +578,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     packages = sorted(tested)
     if p.tier == "full" and packages:
         # `--profile ci` runs the slow list; those binaries fork real processes and have
-        # a single-threaded step of their own below, so they come off this leg by name.
+        # a step of their own that never retries, so they come off this leg by name.
         expression = f"({_filterset(packages)}) and not ({slow_filterset(root)})"
     else:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
@@ -590,20 +601,19 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "profile": "ci" if p.tier == "full" else "quick",
         "clippy": _packages(clippy),
         "clippy_any": str(bool(clippy)).lower(),
+        "clippy_features": _features(clippy),
         "packages": _packages(packages),
         # `cargo test --doc` needs a library to have doctests in: naming a member without
         # one exits non-zero with "no library targets found in package".
         "doc_packages": _packages([c for c in packages if c not in NO_DOCTESTS]),
         "filterset": expression,
         "tests_any": str(bool(packages)).lower(),
-        # The slow list as a filterset, for a leg that has no `filterset` of its own.
+        "features": _features(packages),
+        # The slow list as a filterset, for the step that runs it.
         "slow": slow_filterset(root),
         # Legs with their own command line, each keyed on one crate as today.
-        # The SAML CLIPPY leg builds the second feature set on either tier; the SAML TEST
-        # leg repeats the whole sparq-lws-core suite under it and is full-tier only —
-        # every path the SAML suite is about is itself on the full-tier list.
-        "lws_saml": str("sparq-lws-core" in scope).lower(),
-        "lws_saml_tests": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
+        # Clippy above has the LWS server's SAML suite built in; this one lints it without.
+        "lws_default": str("sparq-lws-core" in scope).lower(),
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str(merkle).lower(),
         "zkrdf": str(zkrdf).lower(),
@@ -627,23 +637,20 @@ def _local_commands(values: dict[str, str]) -> list[str]:
     out = ["python3 scripts/verify-paper-evidence.py",
            "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
-        out.append(f"cargo clippy {values['clippy']} --all-targets -- -D warnings")
-    if values["lws_saml"] == "true":
-        out.append("cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings")
+        out.append(f"cargo clippy {values['clippy']} {values['clippy_features']} "
+                   "--all-targets -- -D warnings")
+    if values["lws_default"] == "true":
+        out.append(f"cargo clippy {values['clippy']} --lib --bins --test storage_boot -- -D warnings")
+    tests = f"cargo nextest run {values['packages']} {values['features']} --tests --no-fail-fast"
     if values["tests_any"] == "true":
-        out.append(f"cargo nextest run {values['packages']} --profile {values['profile']} "
-                   f"--no-fail-fast -E \"{values['filterset']}\"")
+        out.append(f"{tests} --profile {values['profile']} -E \"{values['filterset']}\"")
     if values["zk_exact"] == "true":
         out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
                    'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
-    if values["doc_packages"]:
-        out.append(f"cargo test {values['doc_packages']} --doc")
-    if values["lws_saml_tests"] == "true":
-        out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
-                   f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
-                   " --no-fail-fast -- --test-threads=1")
+        out.append(f"{tests} --profile ci --retries 0 -E \"{values['slow']}\"")
+    if values["doc_packages"]:
+        out.append(f"cargo test {values['doc_packages']} {values['features']} --doc")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")
     if values["zkrdf"] == "true":

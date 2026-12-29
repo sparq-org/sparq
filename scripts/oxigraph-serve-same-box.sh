@@ -54,10 +54,15 @@ LOAD_S=$(awk "BEGIN{printf \"%.3f\", $(date +%s.%N) - $T0}")
 printf '%s\n' "$LOAD_S" > "${OUT_TSV}.load_s"
 log "loaded in ${LOAD_S}s; starting oxigraph serve on :$OXIGRAPH_HTTP_PORT (read-only store)"
 
-"$OXIGRAPH_BIN" serve-read-only --location "$STORE_DIR" --bind "127.0.0.1:${OXIGRAPH_HTTP_PORT}" >"$TMP/server.log" 2>&1 &
+serve_args=()
+if [ -n "${OXIGRAPH_SERVER_TIMEOUT:-}" ]; then
+  serve_args+=(--timeout-s "$OXIGRAPH_SERVER_TIMEOUT")
+fi
+"$OXIGRAPH_BIN" serve-read-only "${serve_args[@]}" --location "$STORE_DIR" --bind "127.0.0.1:${OXIGRAPH_HTTP_PORT}" >"$TMP/server.log" 2>&1 &
 SRV_PID=$!
 
 sb_defer sb_stop_pid "$SRV_PID"
+sb_client "$ENDPOINT" "$SRV_PID"
 sb_wait_ready "$OXIGRAPH_READY_TIMEOUT" 1 sb_pid_alive "$SRV_PID" "$TMP/server.log" sb_sparql_probe "$ENDPOINT"
 log "server ready at $ENDPOINT"
 sb_http_queries oxigraph "$OXIGRAPH_QUERY_TIMEOUT"

@@ -528,7 +528,7 @@ fn evaluation_limits_keep_the_general_path() {
         let compiled = compile_expr(&e, &b, &local);
         let run = |general: bool| {
             let results = b.rows.iter().map(|row| {
-                budget::with_query_budget(&limits, Default::default(), || {
+                budget::with_query_budget(&limits, Default::default(), false, || {
                     let value = if general {
                         eval_expr(&graph, &local, &b, row, &e)
                     } else {
