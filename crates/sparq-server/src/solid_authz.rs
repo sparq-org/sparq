@@ -50,10 +50,14 @@
 //! view staler than the data it would read.
 //!
 //! The stateful lane is fail-closed on the same terms as the stateless one, and additionally
-//! REFUSES (never silently un-enforces) two combinations it cannot evaluate faithfully: under
+//! REFUSES (never silently un-enforces) a combination it cannot evaluate faithfully: under
 //! `odrl-authz`, a server store carrying ODRL policy rules (dropping a prohibition would be
-//! fail-OPEN); under `solid-authz-trust`, a request carrying a `"trust"` block (that extension
-//! decides over its own body-derived store).
+//! fail-OPEN).
+//!
+//! Under `solid-authz-trust`, a `"trust"` block composes with either source. Over the server's
+//! store the admitted facts go into a fork of the pinned generation that is materialised for that
+//! request and dropped with it. The store and the cached view are never written, so no other
+//! request sees them. A block that admits nothing is answered from the cached view.
 //!
 //! # Fail-closed (the soundness invariant)
 //!
@@ -883,8 +887,7 @@ fn infer_view(dataset: &str) -> AuthView {
 //
 // FAIL-CLOSED, same contract as the stateless lane: a materialisation failure is a retryable 503
 // and caches only deterministic count/size allowance refusals; under `odrl-authz` an ODRL-carrying server
-// store is REFUSED (dropping a prohibition would be fail-OPEN); under `solid-authz-trust` a `"trust"` block, which decides
-// over its own body-derived store, is refused in this lane.
+// store is REFUSED (dropping a prohibition would be fail-OPEN).
 
 /// Is the server's own store an ACP pod? True when it holds any `.acr` control graph — the
 /// graph-level twin of [`infer_view_is_acp`] (which scans N-Quads TEXT, unavailable here). WAC
@@ -1043,24 +1046,35 @@ fn build_server_view(
     if graph_carries_odrl(graph) {
         return Err(ServerViewError::Odrl);
     }
-    let view = requested_view.unwrap_or_else(|| {
-        if graph_view_is_acp(graph) {
-            AuthView::Acp
-        } else {
-            AuthView::Wac
-        }
-    });
-    let mut store = PodStore::new(graph.fork());
+    let view = requested_view.unwrap_or_else(|| infer_graph_view(graph));
+    let budget = sparq_solid::default_auth_budget();
     #[cfg(test)]
-    if let Some(budget) = *state.authz_build_pool().view_budget.lock().unwrap() {
-        store.set_auth_budget(budget);
+    let budget = state.authz_build_pool().view_budget.lock().unwrap().unwrap_or(budget);
+    materialize_server_view(graph.fork(), view, budget).map(Arc::new)
+}
+
+fn infer_graph_view(graph: &sparq_core::Graph) -> AuthView {
+    if graph_view_is_acp(graph) {
+        AuthView::Acp
+    } else {
+        AuthView::Wac
     }
+}
+
+/// Materialise `view` over `graph`, which this owns.
+fn materialize_server_view(
+    graph: sparq_core::Graph,
+    view: AuthView,
+    budget: sparq_solid::AuthBudget,
+) -> Result<PodStore, ServerViewError> {
+    let mut store = PodStore::new(graph);
+    store.set_auth_budget(budget);
     let materialized = match view {
         AuthView::Wac => store.materialize_wac(),
         AuthView::Acp => store.materialize_acp(),
     };
     materialized.map_err(|e| ServerViewError::Materialize(materialize_refusal_kind(&e)))?;
-    Ok(Arc::new(store))
+    Ok(store)
 }
 
 /// The shared-lock lookup is the sole definition of a warm hit.
@@ -1352,7 +1366,9 @@ where
         .map_err(crate::http::query_worker_error)
 }
 
-#[cfg(test)]
+/// The shared view alone, with no request work attached to its build.
+#[cfg(any(test, feature = "solid-authz-trust"))]
+#[allow(clippy::result_large_err)]
 async fn server_store(
     state: &AppState,
     requested_view: Option<AuthView>,
@@ -1546,17 +1562,6 @@ pub(crate) async fn decide_endpoint(
     #[cfg(feature = "solid-authz-trust")]
     if state.config().solid_authz_trust {
         if let Some(trust_val) = v.get_mut("trust") {
-            // sq-snopa.8 — the trust lane decides over its OWN store, built by
-            // injecting admitted facts into the BODY dataset, so it cannot compose with the
-            // stateful lane's shared per-generation view. Refuse rather than silently authorise
-            // over the wrong pod.
-            if req.source == AuthzSource::Server {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "the trust extension decides over the request dataset; it cannot be combined \
-                     with 'source':'server' (fail-closed)",
-                );
-            }
             return trust_authz_decide(&state, trust_val.take(), req, resource, mode).await;
         }
     }
@@ -1978,37 +1983,46 @@ async fn trust_authz_decide(
     resource: String,
     mode: sparq_solid::Mode,
 ) -> Response {
+    // The server's own store is taken through the shared view, which refuses an ODRL-carrying
+    // store and pins one generation. It is only read from here on.
+    #[cfg(feature = "backup")]
+    let core = state.authz_core();
+    let base = match req.source {
+        AuthzSource::Body => None,
+        AuthzSource::Server => match server_store(state, req.view).await {
+            Ok(base) => Some(base),
+            Err(response) => return response,
+        },
+    };
+    #[cfg(feature = "backup")]
+    let stateful = base.is_some();
     let st = state.clone();
-    let budget = state.authz_build_pool().body_budget();
-    #[cfg(test)]
-    let pool = state.authz_build_pool().clone();
-    match on_build_pool(state, move || {
-        trust_authz_decide_blocking(
-            &trust,
-            &req,
-            &resource,
-            mode,
-            st.config(),
-            budget,
-            #[cfg(test)]
-            &pool.trust_verification_calls,
-        )
+    let response = match on_build_pool(state, move || {
+        trust_authz_decide_blocking(&st, &trust, &req, base.as_deref(), &resource, mode)
     })
     .await
     {
         Ok(response) | Err(response) => response,
+    };
+    // A restore during the work replaced the store this decision read.
+    #[cfg(feature = "backup")]
+    if stateful {
+        let _cache = state.authz_view_cache().read().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&state.authz_core(), &core) {
+            return server_view_error_response(ServerViewError::StaleLineage);
+        }
     }
+    response
 }
 
 #[cfg(feature = "solid-authz-trust")]
 fn trust_authz_decide_blocking(
+    state: &AppState,
     trust_val: &serde_json::Value,
     req: &AuthzRequest,
+    base: Option<&PodStore>,
     resource: &str,
     mode: sparq_solid::Mode,
-    config: &crate::http::ServerConfig,
-    budget: sparq_solid::AuthBudget,
-    #[cfg(test)] verification_calls: &std::sync::atomic::AtomicUsize,
 ) -> Response {
     use sparq_trust::{
         admit, derive_effective_rules, policy::TrustRule, AdmittedFact,
@@ -2017,6 +2031,10 @@ fn trust_authz_decide_blocking(
     use sparq_trust::graph::{Certification, CertScope};
     use sparq_zk::sig::public_key_from_hex;
     use oxrdf::NamedNode;
+
+    let config = state.config();
+    #[cfg(test)]
+    let verification_calls = &state.authz_build_pool().trust_verification_calls;
 
     // ── 1. Parse the trust block object ──────────────────────────────────────
     let trust_obj = match trust_val.as_object() {
@@ -2359,15 +2377,35 @@ fn trust_authz_decide_blocking(
     // ── 7. Build the WAC/ACP store and decide ───────────────────────────────
     // The trust block extends, never replaces, the WAC/ACP admission stratum: admitted facts
     // are injected INTO the pod dataset for materialisation, exactly as the design specifies.
-    // Build the store over the original dataset with admitted facts injected.
+    // Build the store over the original dataset, or over a fork of the server's store, with
+    // admitted facts injected.
+    if base.is_some() {
+        all_admitted.retain(is_ground);
+    }
     let admitted_count = all_admitted.len();
     let admitted_source = all_admitted.first().map(|f| f.issuer.as_str().to_owned());
-    let mut ledger = AuthLedger::with_source_limit(budget, config.max_body_bytes);
-    let store = match build_store_with_admitted_in(req, &all_admitted, &mut ledger) {
-        Ok(store) => store,
-        Err(response) => return response,
+    let built;
+    let store = match base {
+        // Nothing to add to the view already in force.
+        Some(base) if all_admitted.is_empty() => base,
+        _ => {
+            let result = match base {
+                None => {
+                    let budget = state.authz_build_pool().body_budget();
+                    let mut ledger = AuthLedger::with_source_limit(budget, config.max_body_bytes);
+                    build_store_with_admitted_in(req, &all_admitted, &mut ledger)
+                }
+                Some(base) => overlay_admitted(base, req.view, &all_admitted)
+                    .map_err(server_view_error_response),
+            };
+            built = match result {
+                Ok(store) => store,
+                Err(response) => return response,
+            };
+            &built
+        }
     };
-    if let Err(error) = validate_request_resource(&store, resource) {
+    if let Err(error) = validate_request_resource(store, resource) {
         return server_view_error_response(error);
     }
     let decision = store.decide(&req.session(), resource, mode);
@@ -2399,8 +2437,8 @@ fn trust_authz_decide_blocking(
     json_response_with_link(status, body_obj.to_string(), acl_link.as_deref())
 }
 
-/// (sq-pfae.17) Build a `PodStore` with admitted trust facts injected into the
-/// dataset. Admitted facts are emitted into TWO positions so they reach the WAC/ACP materialiser:
+/// Write the admitted trust facts as N-Quads, each in the TWO positions that reach the WAC/ACP
+/// materialiser and the query path:
 ///
 /// 1. **Named-graph position** (the subject's document, e.g. `<https://ex/g>` for a fact about
 ///    `<https://ex/g#team>`) — the WAC loader reads a group document named by an
@@ -2418,10 +2456,72 @@ fn trust_authz_decide_blocking(
 /// subject as `<<…>>`, producing invalid N-Quads that the parser rejects, so admitted facts
 /// silently never reached the store before this fix. Emit `{} {} {} .` / `{} {} {} <graph> .`
 /// and let oxrdf Display produce the canonical N-Quads term syntax.
+#[cfg(feature = "solid-authz-trust")]
+fn write_admitted<'a>(
+    out: &mut impl std::fmt::Write,
+    admitted: impl IntoIterator<Item = &'a sparq_trust::AdmittedFact>,
+) -> std::fmt::Result {
+    // POSITIONAL format args throughout (CodeQL rust/unused-variable guard).
+    for fact in admitted {
+        // Named-graph position: the document of the fact's subject (a group IRI's group
+        // document, which may itself be an `.acl`), the only document whose statements about
+        // that node the loader keeps. The loader applies the same confinement to it as to the
+        // rest of that document.
+        if let oxrdf::NamedOrBlankNode::NamedNode(group) = &fact.triple.subject {
+            let doc = group.as_str().split('#').next().unwrap_or(group.as_str());
+            writeln!(
+                out,
+                "{} {} {} <{}> .",
+                fact.triple.subject, fact.triple.predicate, fact.triple.object, doc,
+            )?;
+        }
+        // Default-graph position: reachable via SPARQL query on the full dataset.
+        writeln!(
+            out,
+            "{} {} {} .",
+            fact.triple.subject, fact.triple.predicate, fact.triple.object,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether an admitted fact mentions no blank node. One in a credential names nothing in the
+/// server's store but could share a label with one of its nodes, so such a fact is not added.
+#[cfg(feature = "solid-authz-trust")]
+fn is_ground(fact: &sparq_trust::AdmittedFact) -> bool {
+    use oxrdf::{NamedOrBlankNode, Term};
+    matches!(fact.triple.subject, NamedOrBlankNode::NamedNode(_))
+        && matches!(fact.triple.object, Term::NamedNode(_) | Term::Literal(_))
+}
+
+/// The server's own store with `admitted` facts added, materialised for one request. `base` is
+/// the shared view of the pinned generation. It is only forked, and [`PodStore::new`] strips the
+/// fork's own copy of the auth view before it is rebuilt.
+///
+/// Only facts that [`is_ground`] keeps are added.
+#[cfg(feature = "solid-authz-trust")]
+fn overlay_admitted(
+    base: &PodStore,
+    requested_view: Option<AuthView>,
+    admitted: &[sparq_trust::AdmittedFact],
+) -> Result<PodStore, ServerViewError> {
+    // Inferred before any fact is added, so an admitted fact never switches the model.
+    let view = requested_view.unwrap_or_else(|| infer_graph_view(base.graph()));
+    let mut nquads = String::new();
+    write_admitted(&mut nquads, admitted.iter().filter(|fact| is_ground(fact)))
+        .map_err(|_| ServerViewError::Materialize(None))?;
+    let mut graph = base.graph().fork();
+    graph
+        .apply_delta_nquads(&nquads, "")
+        .map_err(|_| ServerViewError::Materialize(None))?;
+    materialize_server_view(graph, view, base.auth_budget())
+}
+
+/// (sq-pfae.17) Build a `PodStore` over the request's dataset with admitted trust facts
+/// injected ([`write_admitted`]).
 ///
 /// HONEST SCOPE: this is a PoC injection path (anchored-not-proven; sq-qhy4 pending external
-/// audit). A production wiring would use `trust:admitted`-named-graph tagging and epoch-based
-/// cache invalidation (design `research/solid-trust-graph-authz-design.md`).
+/// audit).
 #[cfg(all(test, feature = "solid-authz-trust"))]
 #[allow(clippy::result_large_err)]
 fn build_store_with_admitted(
@@ -2473,7 +2573,6 @@ fn build_store_with_admitted_in(
     admitted: &[sparq_trust::AdmittedFact],
     ledger: &mut AuthLedger,
 ) -> Result<PodStore, Response> {
-    use std::fmt::Write as _;
     ledger
         .with_dataset_bytes(|core| {
             core.charge(sparq_core::meter::Dim::SourceBytes, req.dataset.len())
@@ -2488,32 +2587,8 @@ fn build_store_with_admitted_in(
                 text: req.dataset.clone(),
                 error: None,
             };
-            for fact in admitted {
-                // Named-graph position: the document of the fact's subject (a group IRI's group
-                // document, which may itself be an `.acl`), the only document whose statements about
-                // that node the loader keeps. The loader applies the same confinement to it as to the
-                // rest of that document.
-                if let oxrdf::NamedOrBlankNode::NamedNode(group) = &fact.triple.subject {
-                    let doc = group.as_str().split('#').next().unwrap_or(group.as_str());
-                    let _ = writeln!(
-                        &mut augmented,
-                        "{} {} {} <{}> .",
-                        fact.triple.subject, fact.triple.predicate, fact.triple.object, doc,
-                    );
-                    if augmented.error.is_some() {
-                        break;
-                    }
-                }
-                // Default-graph position: reachable via SPARQL query on the full dataset.
-                let _ = writeln!(
-                    &mut augmented,
-                    "{} {} {} .",
-                    fact.triple.subject, fact.triple.predicate, fact.triple.object,
-                );
-                if augmented.error.is_some() {
-                    break;
-                }
-            }
+            // A refused charge is kept in `augmented.error`.
+            let _ = write_admitted(&mut augmented, admitted);
             if let Some(error) = augmented.error {
                 return Err(sparq_core::meter::LoadError::Ledger(error));
             }
@@ -5071,6 +5146,104 @@ mod build_pool_tests {
             "the trust lane's build went through the pool"
         );
     }
+
+    /// The overlay keeps the pinned view's budget, writes nothing back to it, and leaves out a
+    /// fact whose blank node could share a label with one of the store's own nodes.
+    #[cfg(feature = "solid-authz-trust")]
+    #[test]
+    fn a_trust_overlay_leaves_its_base_alone() {
+        use oxrdf::{BlankNode, NamedNode, Term, Triple};
+        let group = NamedNode::new("https://pod.ex/groups#team").unwrap();
+        let fact = |object: Term| sparq_trust::AdmittedFact {
+            triple: Triple::new(
+                group.clone(),
+                NamedNode::new("http://www.w3.org/2006/vcard/ns#hasMember").unwrap(),
+                object,
+            ),
+            issuer: NamedNode::new("https://issuer.ex/").unwrap(),
+        };
+        let bob = Term::NamedNode(NamedNode::new("https://bob.ex/card#me").unwrap());
+        let blank = Term::BlankNode(BlankNode::new("b0").unwrap());
+        let mut base = PodStore::new(
+            sparq_core::Graph::load_dataset(WAC_NQUADS, "nquads").unwrap(),
+        );
+        let mut budget = sparq_solid::default_auth_budget().without_deadline();
+        budget.max_input_facts -= 1;
+        base.set_auth_budget(budget);
+        base.materialize_wac().unwrap();
+
+        let admitted = [fact(bob.clone()), fact(blank.clone())];
+        let overlay = overlay_admitted(&base, None, &admitted).unwrap();
+        let doc = Term::NamedNode(NamedNode::new("https://pod.ex/groups").unwrap());
+        let members = overlay.graph().named_graph(&doc).expect("the fact's document");
+        assert_eq!(members.len(), 1);
+        assert!(members.id_of(&bob).is_some());
+        assert!(members.id_of(&blank).is_none());
+        assert_eq!(overlay.auth_budget(), budget);
+        assert!(base.graph().named_graph(&doc).is_none());
+        assert!(base.graph().id_of(&bob).is_none());
+
+        // A fact about a node of an `.acr` document does not make this WAC store an ACP one.
+        let mut in_acr = fact(bob);
+        in_acr.triple.subject = NamedNode::new("https://pod.ex/x.acr#me").unwrap().into();
+        let overlay = overlay_admitted(&base, None, &[in_acr]).unwrap();
+        assert!(graph_view_is_acp(overlay.graph()), "the document now looks like ACP");
+        let alice = sparq_solid::Session {
+            agent: Some("https://alice.ex/card#me"),
+            client: None,
+            issuer: None,
+            now: None,
+        };
+        let readable = |s: &PodStore| s.accessible(&alice, sparq_solid::Mode::Read);
+        assert!(!readable(&base).is_empty());
+        for graph in readable(&base).iter() {
+            assert!(readable(&overlay).contains(graph), "{graph}");
+        }
+    }
+
+    /// A trust decision over the server's store that a restore overtakes is refused, not
+    /// answered from the store it replaced.
+    #[cfg(all(feature = "solid-authz-trust", feature = "backup"))]
+    #[tokio::test]
+    async fn a_restore_during_a_trust_decision_refuses_it() {
+        let pod = || {
+            AppState::with_config(
+                sparq_core::Graph::load_dataset(WAC_NQUADS, "nquads").unwrap(),
+                ServerConfig {
+                    solid_authz: true,
+                    solid_authz_trust: true,
+                    ..ServerConfig::default()
+                },
+            )
+        };
+        let st = pod();
+        let body = decide_bytes(serde_json::json!({
+            "source": "server",
+            "session": { "agent": "https://alice.ex/card#me" },
+            "resource": "https://pod.ex/n1",
+            "mode": "read",
+            "trust": {
+                "agentIri": "https://alice.ex/card#me",
+                "nowUnixSecs": 1_720_000_000_i64,
+                "rules": [],
+                "credentials": []
+            }
+        }));
+        let decide = |st: AppState| decide_endpoint(State(st), HeaderMap::new(), body.clone());
+        assert_eq!(decide(st.clone()).await.status(), StatusCode::OK);
+
+        let hook = Arc::new(BuildHook::default());
+        let _release = ReleaseOnDrop(hook.clone());
+        *st.authz_build_pool().build_hook.lock().unwrap() = Some(hook.clone());
+        let overtaken = tokio::spawn(decide(st.clone()));
+        wait_for_running(&hook, 1).await;
+        let mut artifact = Vec::new();
+        pod().export_backup(&mut artifact).unwrap();
+        st.restore_from(artifact.as_slice(), false).unwrap();
+        hook.release();
+        assert_eq!(overtaken.await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     async fn wait_for_waiters(st: &AppState, view: Option<AuthView>, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
