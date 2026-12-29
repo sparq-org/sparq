@@ -21,3 +21,15 @@ opt-level = "z"
 opt-level = "z"
 [profile.release-wasm.package.serde_json]
 opt-level = "z"
+
+# Thin layers over other crates: the JavaScript bindings, the regex front end, the
+# SPARQL parser's runtime and serde's traits. The loops that run per row are in the
+# engine and in regex-automata, which keep their speed settings.
+[profile.release-wasm.package.sparq-wasm]
+opt-level = "z"
+[profile.release-wasm.package.regex]
+opt-level = "z"
+[profile.release-wasm.package.peg-runtime]
+opt-level = "z"
+[profile.release-wasm.package.serde_core]
+opt-level = "z"
