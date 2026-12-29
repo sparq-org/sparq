@@ -726,6 +726,10 @@ class OneSideJob(unittest.TestCase):
     def test_every_condition_runs_its_step_when_the_scope_says_nothing(self):
         # `!= 'false'`: an output that is missing leaves nothing out.
         self.assertLessEqual({s["if"] for s in self.steps if "if" in s}, self.CONDITIONS)
+        # A red list hides nothing that comes after it.
+        [listed] = [i for i, s in enumerate(self.steps) if s.get("shell") == _side_checks.SHELL]
+        for step in self.steps[listed + 1:]:
+            self.assertTrue(step["if"].startswith("${{ !cancelled() && "), step["name"])
         [scope] = [s for s in self.steps if s.get("id") == "scope"]
         self.assertEqual(scope["run"], "python3 scripts/side_checks.py plan")
         self.assertLessEqual({"if", "continue-on-error"} & set(scope), set())

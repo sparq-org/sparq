@@ -153,6 +153,22 @@ class Steps(unittest.TestCase):
                 faults = [line for line in out.getvalue().splitlines() if line.startswith("  - ")]
                 self.assertEqual([f.split()[-1] for f in faults], ["one", "two"])
 
+    def test_the_test_floors_name_each_crate_on_a_line_of_its_own(self):
+        sys.path.insert(0, str(REPO / "scripts"))
+        self.addCleanup(sys.path.remove, str(REPO / "scripts"))
+        spec = importlib.util.spec_from_file_location("presence", REPO / "scripts/coverage-presence.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        crate = {"tests": 1, "integration_dir": False}
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(module, "scan", lambda: dict.fromkeys(("a", "b", "c", "d"), crate)):
+            floors = Path(temp, "floors.json")
+            floors.write_text('{"crates": {"a": {"min_tests": 2}, "b": {"had_integration_dir": true}}}')
+            self.assertEqual(module.check(str(floors)), 1)
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line[:5] for line in lines if line.startswith("  - ")], ["  - a", "  - b"])
+        self.assertEqual(len([line for line in lines if line.startswith("::error::no ")]), 2, lines)
+
     def test_without_a_base_the_check_runs_and_its_result_stands(self):
         for name, checks in COMMANDS.items():
             for head in (None, (1, A)):
