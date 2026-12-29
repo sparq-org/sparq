@@ -139,17 +139,20 @@ const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 
 // The ZK prover warms up by downloading its proving parameters from these hosts, which the hermetic
 // layer blocks (a request the service worker re-issues escapes it: see hermetic-net.ts). That abort
-// is the harness's own; zk-prewarm.spec.ts covers the prover with the network open.
+// is the harness's own; zk-prewarm.spec.ts covers the prover with the network open. Only the page
+// that runs the prover may start that download, so anywhere else the abort is still reported.
+const PROVER_ROUTE = "showcase/zk-car-hire/";
 const PROVER_DOWNLOAD = /^https:\/\/crs\.aztec-(cdn\.foundation|labs\.com)\//;
 
-function trackErrors(page: Page, hermetic: HermeticController): string[] {
+function trackErrors(page: Page, hermetic: HermeticController, route: string): string[] {
   const errors: string[] = [];
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
     if (BENIGN_RESOURCE_404.test(text)) return;
     const { url } = msg.location();
-    if (PROVER_DOWNLOAD.test(url) && hermetic.externalRequests.includes(url)) return;
+    const blockedByHarness = PROVER_DOWNLOAD.test(url) && hermetic.externalRequests.includes(url);
+    if (blockedByHarness && route === PROVER_ROUTE) return;
     errors.push(`${text} ${url}`);
   });
   page.on("pageerror", (err: Error) => errors.push(String(err)));
@@ -504,9 +507,14 @@ test("non-vacuity: a request that fails while the page loads is caught by the sw
   page,
   hermetic,
 }) => {
-  const errors = trackErrors(page, hermetic);
+  const errors = trackErrors(page, hermetic, "");
   // Nothing listens on the first; the hermetic layer or the missing host fails the second.
-  const failing = ["http://127.0.0.1:1/", "https://sweep.invalid/"];
+  // The last is the prover download, which only the prover's own page may start.
+  const failing = [
+    "http://127.0.0.1:1/",
+    "https://sweep.invalid/",
+    "https://crs.aztec-cdn.foundation/sweep",
+  ];
   await page.addInitScript((urls) => {
     for (const url of urls) void fetch(url).catch(() => {});
   }, failing);
@@ -520,7 +528,7 @@ test("non-vacuity: a request that fails while the page loads is caught by the sw
 
 for (const entry of ALL_ROUTES) {
   test(`[sweep] ${entry.name} — zero console errors + main + artifact`, async ({ page, hermetic }) => {
-    const errors = trackErrors(page, hermetic);
+    const errors = trackErrors(page, hermetic, "");
 
     await gotoAppReady(page, entry.path);
 
