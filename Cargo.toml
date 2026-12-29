@@ -80,7 +80,7 @@ smallstr = { path = "vendor/smallstr-shim" }
 i_overlay = { path = "vendor/i_overlay" }
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.10" # the release tag goes on the last commit that changes this line (release-plz.yml)
 edition = "2021"
 license = "MIT"
 # (sq-qmth) MSRV floor 1.88. Upstream-driven: `geo@0.33.1` (a transitive dep
