@@ -26,7 +26,7 @@ from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
 WORKFLOWS = ROOT / ".github" / "workflows"
-GATE = "python3 scripts/main_health.py --commit"
+GATE = "python3 scripts/main_health.py"
 # (workflow, job id, the step whose side effect the gate must precede)
 ENTRY_POINTS = (
     ("release-plz.yml", "release-plz-release", "Run release-plz (create v<version> tag"),
@@ -39,6 +39,11 @@ def job_of(workflow: str, job_id: str) -> dict:
     return doc["jobs"][job_id]
 
 
+def gate_step(workflow: str, job_id: str) -> dict:
+    return next(s for s in job_of(workflow, job_id)["steps"]
+                if GATE in str(s.get("run", "")))
+
+
 class ReleaseGate(unittest.TestCase):
     def test_both_release_entry_points_run_the_gate_unconditionally(self):
         for workflow, job_id, _ in ENTRY_POINTS:
@@ -47,6 +52,9 @@ class ReleaseGate(unittest.TestCase):
                 steps = [s for s in job["steps"] if GATE in str(s.get("run", ""))]
                 self.assertEqual(len(steps), 1, f"{workflow} {job_id} must run the gate once")
                 step = steps[0]
+                # It must ask about a commit. Without `--commit` the script reports main's
+                # health, which is a different question and exits 0 far more often.
+                self.assertIn("--commit", step["run"], workflow)
                 # No escape hatch: a skipped or tolerated gate is no gate.
                 self.assertNotIn("if", step, workflow)
                 self.assertNotIn("continue-on-error", step, workflow)
@@ -88,16 +96,37 @@ class ReleaseGate(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 job = job_of(workflow, job_id)
                 self.assertEqual(job["permissions"].get("actions"), "read", workflow)
-                step = next(s for s in job["steps"] if GATE in str(s.get("run", "")))
-                self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+                self.assertEqual(gate_step(workflow, job_id)["env"]["GH_TOKEN"],
+                                 "${{ github.token }}")
+
+    def test_release_plz_runs_the_gate_before_it_detaches_to_the_tag_target(self):
+        # The tag target is an older commit whose tree need not contain this script at all,
+        # so a gate run from the detached target is `No such file or directory` — which on
+        # that job is no gate. The commit judged is an argument; the judge is this push's.
+        steps = job_of("release-plz.yml", "release-plz-release")["steps"]
+        runs = [str(s.get("run", "")) for s in steps]
+        gate = next(i for i, run in enumerate(runs) if GATE in run)
+        detach = next(i for i, run in enumerate(runs) if "git checkout --detach" in run)
+        self.assertLess(gate, detach, "the gate must run before the detach")
+        # And it must judge the target, not whatever HEAD happens to be.
+        target = next(i for i, step in enumerate(steps)
+                      if str(step.get("id")) == "target")
+        self.assertLess(target, gate)
+        self.assertIn("steps.target.outputs.sha", runs[gate])
+        self.assertNotIn("git rev-parse HEAD", runs[gate])
+
+    def test_only_release_plz_takes_the_already_tagged_exit(self):
+        # release-plz's tag job runs on EVERY push to main, so between versions it must
+        # exit 0 with an explanation; the script decides that, not a step `if:`.
+        self.assertIn("--release-plz", gate_step("release-plz.yml", "release-plz-release")["run"])
+        # release.yml runs because a `v*` tag was pushed: there is always something to check.
+        self.assertNotIn("--release-plz", gate_step("release.yml", "setup")["run"])
 
     def test_the_gate_covers_every_suite_by_default(self):
         # No --workflow narrowing at either entry point: the default is every suite.
         for workflow, job_id, _ in ENTRY_POINTS:
             with self.subTest(workflow=workflow):
-                step = next(s for s in job_of(workflow, job_id)["steps"]
-                            if GATE in str(s.get("run", "")))
-                self.assertNotIn("--workflow", step["run"], workflow)
+                self.assertNotIn("--workflow", gate_step(workflow, job_id)["run"], workflow)
         self.assertIn("zk-toolchain.yml", main_health.SUITES)
         self.assertIn("zk-exact-evaluator.yml", main_health.SUITES)
         # The required check's suite after the merge. ci-fast.yml itself runs on pull

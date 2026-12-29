@@ -210,11 +210,49 @@ class Lifecycle(AlertCase):
         self.handle(4, "success", job("mutants", "success"))
         self.assertIn("passes again", self.body)
 
-    def test_a_job_that_cannot_fail_the_run_does_not_block_recovery(self):
+    def test_a_job_that_cannot_fail_the_run_is_still_reported(self):
+        # These lanes no longer run on pull requests, so a `continue-on-error` job that
+        # fails on main is seen by nobody: the run is green and the health report says
+        # PASS. The issue is the only place it can be heard.
         advisory = job("advisory", "failure", "red but tolerated")
         self.handle(1, "failure", advisory, job("gate", "failure"))
         self.handle(2, "success", advisory, job("gate", "success"))
+        self.assertNotIn("passes again", self.body)
+        self.assertIn("ADVISORY jobs only", self.body)
+        self.assertIn("advisory: the run stayed green", self.body)
+        self.assertIn("red but tolerated", self.body)
+
+    def test_an_advisory_failure_opens_the_issue_on_its_own(self):
+        # The run concluded success, so the old code returned before reading any job.
+        self.handle(1, "success", job("advisory", "failure", "red but tolerated"),
+                    job("gate", "success"))
+        self.assertEqual(len(self.github.issues), 1, self.github.issues)
+        self.assertIn("ADVISORY jobs only", self.body)
+
+    def test_an_advisory_job_leaves_the_list_by_passing(self):
+        advisory = job("advisory", "failure", "red but tolerated")
+        self.handle(1, "success", advisory, job("gate", "success"))
+        self.handle(2, "success", job("advisory", "success"), job("gate", "success"))
         self.assertIn("passes again", self.body)
+
+    def test_a_cancelled_job_inside_a_green_run_is_not_news(self):
+        # A matrix row that was never scheduled, inside a run the other rows carried to
+        # green: there is no failure to report, and saying so every run would be noise.
+        self.handle(1, "success", job("never-scheduled", "cancelled"), job("gate", "success"))
+        self.assertEqual(len(self.github.issues), 0, self.github.issues)
+
+    def test_a_run_nobody_took_says_so_instead_of_linking_a_blank_failure(self):
+        # The v0.1.10 shape: the RUN concluded `failure` while its only trouble was a job
+        # no runner accepted. No job reached a verdict and no step failed, so without this
+        # the issue is a bare link to a run with nothing in it.
+        self.handle(1, "failure",
+                    job("macos thing", "cancelled",
+                        "The job was not acquired by Runner of type hosted even after "
+                        "multiple attempts"),
+                    job("gate", "success"))
+        self.assertIn("No runner accepted macos thing", self.body)
+        self.assertIn("Nothing here is a verdict on the code", self.body)
+        self.assertIn("/actions/runs/1/rerun", self.body)
 
     def test_a_rerun_that_passes_is_a_recovery(self):
         self.handle(1, "failure", job("a", "failure"))
@@ -572,6 +610,16 @@ class Finding(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
+    # Watched although they are neither scheduled nor one of the release suites: each runs
+    # on a push to main, can fail there, and reaches nobody otherwise. A reason per entry,
+    # so the list cannot grow by accident.
+    ALSO_WATCHED = {
+        "docs-quality": "holds the checker tests for the release gate itself, and three of "
+                        "them now run unconditionally only on main",
+        "vectorized-feature-off": "a feature-off build break on main is invisible otherwise",
+        "actionlint": "a workflow this lane edits can only be linted on main after a merge",
+        "pages": "a failed site publish on main is otherwise silent",
+    }
 
     def test_every_scheduled_workflow_and_main_suite_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
@@ -582,7 +630,7 @@ class Wiring(unittest.TestCase):
         # The full suites moved off pull requests, so a red main push must reach an issue too.
         suites = {WORKFLOWS[f]["name"] for f in main_health.SUITES}
         self.assertGreater(len(suites), 10)
-        expected = (scheduled | suites) - self.OWN_ISSUE
+        expected = (scheduled | suites | set(self.ALSO_WATCHED)) - self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
         self.assertEqual(expected - set(watched), set(),
                          "a workflow is silent when it fails on main: add its name to the "
@@ -590,6 +638,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(set(watched) - expected, set(),
                          "listed, but neither scheduled nor a main suite")
         self.assertGreater(len(expected), 10)
+
+    def test_every_extra_watched_workflow_exists_and_runs_on_main(self):
+        for name, reason in self.ALSO_WATCHED.items():
+            with self.subTest(workflow=name):
+                self.assertTrue(reason.strip(), name)
+                doc = WORKFLOWS.get(f"{name}.yml")
+                self.assertIsNotNone(doc, f"{name}.yml does not exist")
+                self.assertEqual(doc["name"], name)
+                push = triggers(doc).get("push") or {}
+                self.assertIn("main", push.get("branches", []),
+                              f"{name} does not run on a push to main, so watching it is "
+                              f"pointless")
 
     def test_workflow_names_are_unique(self):
         names = [doc["name"] for doc in WORKFLOWS.values()]

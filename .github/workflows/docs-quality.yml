@@ -169,6 +169,11 @@ jobs:
   quick-gates:
     name: docs-quality quick-gates
     runs-on: ubuntu-latest
+    # `dorny/paths-filter` lists a pull request's files through the API, which needs
+    # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       # ---- shared setup ----
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -998,6 +1003,11 @@ jobs:
         run: python3 scripts/tests/test_main_health.py
       - name: A release tag is cut only from a green commit (structural, both entry points)
         run: python3 scripts/tests/test_release_green_main.py
+      # These lanes no longer gate a pull request, so `continue-on-error` on their jobs only
+      # hides a failure from main. This pins which GUI build rows are allowed to be advisory
+      # and keeps the registry entry attached to the job's live name.
+      - name: Only the GUI rows with no verdict of their own are advisory
+        run: python3 scripts/tests/test_advisory_rows.py
       # The answer-receipt pin is a release record, not a claim about every commit: it was
       # failing mid-job on main and skipping the real proof and the evidence with it.
       - name: Answer-receipt pin is enforced while a release is pending, and only then

@@ -31,6 +31,7 @@ on:
     types: [completed]
     branches: [main]
     workflows:
+      - actionlint
       - asan
       - Benchmarks
       - CI
@@ -41,6 +42,7 @@ on:
       - differential-update
       - differential
       - docs
+      - docs-quality
       - feature-matrix
       - formal-verification
       - fuzz
@@ -52,6 +54,7 @@ on:
       - miri
       - nightly-full-sweep
       - notation3tests
+      - pages
       - proof-methods
       - Python bindings
       - scorecard
@@ -63,6 +66,7 @@ on:
       - sparql-crdt-lean
       - supply-chain
       - VC-API interoperability
+      - vectorized-feature-off
       - vectors-aarch64
       - windows-store
       - xpath-differential

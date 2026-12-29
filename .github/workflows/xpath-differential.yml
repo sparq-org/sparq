@@ -47,7 +47,9 @@ on:
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# One run at a time per ref, and a run already going is never cancelled: a burst of merges
+# queues behind the current run and only the newest waiting one survives, so main always gets
+# a verdict on a commit at or after the last one it judged.
 concurrency:
   group: xpath-differential-${{ github.ref }}
   cancel-in-progress: false

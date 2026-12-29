@@ -3,11 +3,12 @@ name: zk-exact-evaluator
 
 on:
   workflow_dispatch:
-  # Only the SHORT `evaluator-guards` job runs here: real guest compilation and genuine
-  # proving (`exact-evaluator`, `guest-reproducibility`) are post-merge, on the `push` leg
-  # below, which keeps the full input set. These paths are the harness this cheap job
-  # actually reads — PR_PREFIXES / PR_FILES in scripts/ci_exact_evaluator_paths.py no longer
-  # drive a pull_request run and are gone with it.
+  # Only `evaluator-guards` (Python harness guards) and `verifier-tests` (the host receipt
+  # verifier's Rust tests, no proving, on a narrower path filter of its own) run here;
+  # genuine proving (`exact-evaluator`, `guest-reproducibility`) is post-merge, on the `push`
+  # leg below, which keeps the full input set. These paths are what those two jobs read —
+  # PR_PREFIXES / PR_FILES in scripts/ci_exact_evaluator_paths.py no longer drive a
+  # pull_request run and are gone with it.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -98,9 +99,73 @@ jobs:
           python3 -m unittest discover -s bench/zk-bindings -p 'test_*.py'
           python3 -m unittest discover -s zk/sparql-evaluator/scripts -p 'test_paper_executor_audit.py'
 
+  # THE RECEIPT VERIFIER, BEFORE THE MERGE. A pull request changing `verify_answer` or
+  # `verify_hidden` in zk/sparql-evaluator/host used to reach `main` with no Rust test of
+  # the verifier run at all: the guards above are Python, ci-fast only builds this
+  # workspace's documentation, and zk-toolchain's forge suite does not watch this tree. A
+  # wrongly accepted proof has to be caught before merging, so this job exists.
+  #
+  # WHAT IT COVERS: the host verifier's own tests and the model's authenticated-RDF tests,
+  # with NO proving. The four selected host targets construct receipts in-process
+  # (tests/support/authenticated_rdf.rs) and verify them; none of them reaches `prove` or
+  # `r0vm`, and the genuine-proof drivers live in separate targets
+  # (`authenticated_rdf_genuine.rs`, `vcq_authenticated_genuine.rs`, `real_proof.rs`) that
+  # are NOT selected here. Acceptance and rejection of a receipt against a pinned image is
+  # therefore exercised; the cost of a real proof is not paid.
+  #
+  # WHAT IT COSTS, HONESTLY: the host crate depends on `sparq-proved-evaluator-methods`,
+  # whose build script refuses to be skipped (`RISC0_SKIP_BUILD` is asserted unset), and with
+  # `authenticated-rdf` that script compiles BOTH the exact and the V5 guest. So two guests
+  # are built even though nothing is proved; there is no cheaper way to make these tests
+  # link. The model half needs no guest and runs first, so a model-level regression fails
+  # before the expensive half starts. The guest build dominates and has not been measured
+  # here — documented-untested; read the first run's timing before widening the filter.
+  verifier-tests:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
+    name: receipt verifier tests (no proving)
+    runs-on: ubuntu-latest
+    # `dorny/paths-filter` lists a pull request's files through the API, which needs
+    # `pull-requests: read`; a job-level block replaces the workflow's, so repeat `contents`.
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      # Narrower than the workflow's own pull-request paths: only a change to the verifier,
+      # the relation it verifies against, or the guest it is pinned to needs this.
+      - name: Does this pull request touch the verifier?
+        id: changes
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            verifier:
+              - 'zk/sparql-evaluator/host/**'
+              - 'zk/sparql-evaluator/model/**'
+              - 'zk/sparql-evaluator/methods/**'
+              - 'zk/sparql-evaluator/Cargo.toml'
+              - 'zk/sparql-evaluator/Cargo.lock'
+              - 'zk/sparql-evaluator/fixtures/**'
+              - '.github/actions/zk-exact-setup/**'
+              - '.github/workflows/zk-exact-evaluator.yml'
+      - name: Set up exact evaluator toolchains
+        if: steps.changes.outputs.verifier == 'true'
+        uses: ./.github/actions/zk-exact-setup
+        with:
+          cache-key: zk-verifier-tests-risc0-3.0.6-rust-1.97.0
+      - name: Relation tests (no guest, so a model regression fails first)
+        if: steps.changes.outputs.verifier == 'true'
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features authenticated-rdf --test authenticated_rdf --test merkle_suite --test issuance
+      - name: Host receipt verifier tests
+        if: steps.changes.outputs.verifier == 'true'
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --lib --test authenticated_rdf --test artifacts --test vcq_adapter --test vcq_authenticated
+
   exact-evaluator:
-    # Post-merge only: genuine proving dominates this job, and the pre-merge soundness leg
-    # is zk-toolchain's forge suite. The guards above cover its harness on a pull request.
+    # Post-merge only: genuine proving dominates this job. Pre-merge, soundness is covered by
+    # zk-toolchain's forge suite plus `verifier-tests` above (the host verifier's own Rust
+    # tests, no proving); `evaluator-guards` covers this job's Python harness.
     if: github.event_name != 'pull_request'
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest

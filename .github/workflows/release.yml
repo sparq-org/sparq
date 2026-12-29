@@ -119,11 +119,15 @@ jobs:
         run: python3 scripts/release-interval-guard.py --enforce --repo-root . --released-tag "${RELEASED_TAG}"
       # THE GREEN-MAIN GATE. LOAD-BEARING, and the reason the heavy suites may run after the
       # merge instead of before it: only `ci-fast` gates a merge, so a release tag is the
-      # last place the full suites can still be insisted on. scripts/main_health.py asks,
-      # for EACH suite, whether the newest run at or before this commit on main passed and
-      # whether any later commit up to it touched that workflow's inputs. It FAILS CLOSED:
-      # a red run, no finished run, a filter it cannot read, or a truncated answer all exit
-      # non-zero, and the message names the workflow to dispatch on main.
+      # last place the full suites can still be insisted on. scripts/main_health.py asks, for
+      # EACH suite, whether there is a PASSING RUN WHOSE head_sha IS this tag's commit — this
+      # repository's own run, started by push, schedule or workflow_dispatch, on any branch.
+      # No ancestry and no path filters. It FAILS CLOSED: a red run, no run at all, a run
+      # still going, a cancelled run or an unreadable listing all exit non-zero, and the
+      # message prints the exact commands that give the commit the runs it lacks.
+      #
+      # `${GITHUB_SHA}` is the tagged commit, and on this workflow the checked-out tree IS
+      # that commit, so the script judging it is the one that shipped with it.
       #
       # DO NOT add an `if:`, do not set `continue-on-error`, and do not append `|| true`.
       # scripts/tests/test_release_green_main.py parses THIS FILE structurally and fails on

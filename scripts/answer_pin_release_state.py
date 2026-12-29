@@ -25,53 +25,16 @@ can never be the thing that reddens the lane.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.release_tags import Unreadable, release_tag_exists, workspace_version  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SENTINEL = "released"
 VARIABLE = "SPARQ_ANSWER_PIN_DRIFT_OK"
-
-
-class Unreadable(RuntimeError):
-    """Something this script needed could not be read. Enforce."""
-
-
-def workspace_version(root: Path | None = None) -> str:
-    """`[workspace.package].version` from the root manifest."""
-    manifest = (root or ROOT) / "Cargo.toml"
-    try:
-        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise Unreadable(f"{manifest}: {exc}") from exc
-    version = data.get("workspace", {}).get("package", {}).get("version")
-    if not isinstance(version, str) or not version:
-        raise Unreadable(f"{manifest}: no [workspace.package].version")
-    return version
-
-
-def release_tag_exists(version: str, run=None) -> bool:
-    """Is there an exact `refs/tags/v<version>` on the remote?"""
-    repository = os.environ.get("GITHUB_REPOSITORY")
-    if not repository:
-        raise Unreadable("GITHUB_REPOSITORY is unset, so the tag list cannot be read")
-    wanted = f"refs/tags/v{version}"
-    runner = run or (lambda argv: subprocess.run(
-        argv, check=True, stdout=subprocess.PIPE, text=True).stdout)
-    try:
-        # matching-refs answers a PREFIX, so `v0.1.1` also returns `v0.1.10`.
-        # Compare the whole ref: a prefix hit is not this version's tag.
-        raw = runner(["gh", "api", f"repos/{repository}/git/matching-refs/tags/v{version}"])
-        refs = json.loads(raw)
-    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
-        raise Unreadable(f"could not read the remote tag list: {exc}") from exc
-    if not isinstance(refs, list):
-        raise Unreadable(f"unexpected answer for the tag list: {refs!r}")
-    return any(isinstance(r, dict) and r.get("ref") == wanted for r in refs)
 
 
 def decide(root: Path | None = None, run=None) -> tuple[bool, str]:
@@ -81,7 +44,7 @@ def decide(root: Path | None = None, run=None) -> tuple[bool, str]:
     except Unreadable as exc:
         return True, f"ENFORCED: {exc}"
     try:
-        released = release_tag_exists(version, run)
+        released = release_tag_exists(os.environ.get("GITHUB_REPOSITORY", ""), version, run)
     except Unreadable as exc:
         return True, f"ENFORCED: {exc}"
     if released:

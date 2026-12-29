@@ -266,32 +266,57 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    if it no longer identifies the workflow commit.
 
    Last in `setup`, `python3 scripts/main_health.py --commit "$GITHUB_SHA"` requires the full
-   post-merge suites on `main` to be **green at the release commit**. Only `ci-fast` gates a
-   merge, so the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
-   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is the
-   last place they can still be insisted on. A path-filtered lane has no run on every commit by
-   design, so a commit counts as covered when that workflow's newest finished run **at or
-   before** it passed and no later commit up to it touched the workflow's `on.push.paths`; a
-   lane with no paths filter needs a passing run on the commit itself. It **fails closed** — a
-   red run, no finished run, an unreadable listing or a truncated answer all refuse — and the
-   message names every suite that is not green, plus the `gh api` call that dispatches one on
-   `main`.
+   post-merge suites to be **green at the release commit**. Only `ci-fast` gates a merge, so
+   the heavy suites (`zk-toolchain`, `zk-exact-evaluator`, `gui`, `js`, the site and
+   conformance lanes, and the rest of its `SUITES` list) run on the push to `main`; this is
+   the last place they can still be insisted on.
+
+   **The rule is deliberately blunt: each suite needs a passing run whose `head_sha` IS that
+   commit** — this repository's own run, started by `push`, `schedule` or `workflow_dispatch`,
+   on any branch. There is no ancestry, no path-filter reasoning and no "an earlier run covers
+   it". The subtler version could not be satisfied from the outside: when a version commit's
+   run was replaced, failed or never started, nothing anyone could do made that commit green,
+   because every remedy runs on a later commit. A run can always be put on an exact commit, so
+   this rule can always be met, and the script prints the commands that meet it. It **fails
+   closed**: red, no run at all, a run still going, a cancelled run and an unreadable listing
+   all refuse.
 
    **Expect it to refuse the first time, and that is not a fault.** The version commit lands
    on `main` and the tag job starts within seconds, while the suites it asks about need an
    hour or more; on that first pass nothing is red and several suites simply have no answer
-   yet. The gate says `NOT READY YET`, names those suites, and prints the one call that runs
-   the tag job again once they finish — `gh api -X POST
-   repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs`, with this run's own id
-   filled in. It still exits non-zero, so nothing is tagged or published in the meantime.
-   Wait for the suites, then make that call; there is no schedule and nothing retries on its
-   own. If instead it says `NOT GREEN`, a suite genuinely failed: fix or revert on `main`
-   first.
+   yet. The gate prints one of four things, and each names its own next step:
 
-   The same check runs in `release-plz.yml`
-   before the tag is created, so the refusal usually happens before a tag exists at all. Run
-   `python3 scripts/main_health.py` yourself to see the current state of `main` and, when a
-   suite is red, the merges since it last passed.
+   - `NOT READY YET … Running or without a verdict` — wait, then run the tag job again with
+     the `gh api -X POST repos/<owner>/<repo>/actions/runs/<run id>/rerun-failed-jobs` it
+     prints, with this run's own id already filled in. Nothing retries on its own.
+   - `NOT READY YET … No runner ever took a job of these` — a job nobody picked up (a
+     capacity shortage or a runner image the hosted pool no longer offers). GitHub records
+     that as `cancelled`, so it is **not** a verdict on the commit and no fix is owed; start
+     each named run again with the `…/rerun` call printed beside it. This is how the v0.1.10
+     release run ended.
+   - `NOT READY YET … No run at all on this commit` — the suite never ran there. The gate
+     prints the dispatch commands, including, when `main` has moved on, the branch to point at
+     the commit and the call that deletes it afterwards. Every suite accepts a
+     `workflow_dispatch` and runs in full on it, none can publish or deploy, and the branch
+     gets its own concurrency group, so dispatching there disturbs nothing on `main`.
+   - `RED AT THIS COMMIT` — a suite genuinely failed. **Land a new version commit carrying
+     the fix and release that one.** Re-run the suite instead only when the failure was not
+     this commit's fault (an infrastructure failure, a flake, a timeout with no cause in the
+     diff); the gate prints that call too.
+
+   The same check runs in `release-plz.yml` **before** the tag is created and before that job
+   detaches to the tag target, so the refusal usually happens before a tag exists at all.
+   There it carries `--release-plz`, which exits 0 with one line of explanation when
+   `v<version>` is already tagged — that job runs on every push to `main`, and between
+   versions there is nothing to release. Run `python3 scripts/main_health.py` with no
+   arguments to see the current state of `main` and, when a suite is red, the merges since it
+   last passed.
+
+   **After a version PR merges, the whole procedure is:** watch the suites on the version
+   commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they
+   stand; do what the one refusal it prints says — wait, re-run, or dispatch; then re-run
+   `release-plz.yml`'s tag job. When every suite has a passing run on that commit, the tag is
+   created and `release.yml` takes over, re-checking the same rule at the tag.
 1. **package** — builds `sparq-cli` for every hardware tier (same matrix as `dist.yml`:
    arm64/x64 darwin, x86-64 baseline/v2/v3/v4 + arm64 Linux, x64/arm64 Windows) and packages
    each as `sparq-cli-vX.Y.Z-<tier>.tar.gz` (`.zip` on Windows) containing the binary,
