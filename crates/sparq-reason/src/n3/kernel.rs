@@ -150,7 +150,8 @@ impl NotGroup {
     /// Atoms that share no local variable are independent, so each part is
     /// searched on its own, in the order of its first atom.
     pub(crate) fn split(atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Vec<Self> {
-        let mut parts: Vec<(FxHashSet<u32>, Vec<(usize, [CTerm; 3])>)> = Vec::new();
+        type Atoms = Vec<(usize, [CTerm; 3])>;
+        let mut parts: Vec<(FxHashSet<u32>, Atoms)> = Vec::new();
         for (i, a) in atoms.into_iter().enumerate() {
             let mut vars: FxHashSet<u32> = a
                 .iter()
@@ -892,7 +893,7 @@ impl<'a> Kernel<'a> {
             'rows: for row in rows {
                 for fact in store.probe(p.bound(self.syms, row)) {
                     // Stop at the first excess row. The charge below refuses the run.
-                    if sjoin::Budget::exhausted(&left, out.len()) {
+                    if <bounded::RowsLeft as sjoin::Budget>::exhausted(&left, out.len()) {
                         break 'rows;
                     }
                     let mut next = row.clone();
