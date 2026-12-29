@@ -6,7 +6,7 @@
 </p>
 
 A **Model Context Protocol (MCP)** server exposing a sparq RDF graph as **agent tools** —
-an **opt-in** crate. An LLM/agent can use `query`, `introspect`, `stats`, `classes`, `prefixes`, and `void` over a
+an **opt-in** crate. An LLM/agent can use `query`, `introspect`, `stats`, `classes`, `prefixes`, `void`, and `facets` over a
 dataset as first-class MCP tools; SPARQL **`update` is OFF by default**. It is a thin
 wrapper over the existing engine read API (`sparq-engine` query path + `sparq-introspect`
 schema mining): nothing in the workspace depends on it, the default engine build does not
@@ -50,10 +50,12 @@ standard MCP stdio transport — the same loop `serve_stdio(&mut server)` runs f
 - **`classes`** — list class IRIs with instance and predicate counts, largest class first. <!-- sq-cekgj -->
 - **`prefixes`** — list detected namespace declarations and distinct IRI term counts, largest namespace first. <!-- sq-kx5b0 -->
 - **`void`** — emit a W3C VoID dataset descriptor as N-Triples, optionally including characteristic-set statistics; `dataset` defaults to `urn:sparq:dataset`.
+- **`facets`** — count the subjects that match a class and value filters, with their most frequent types, predicates and values; `top_k` (at most 50) bounds every list.
 - **`ask`** / **`nl_query`** *(feature `nlq`, OFF by default)* — NL via `sparq-nlq`: `ask` runs NL→SPARQL→validate→**execute** server-side (executed SPARQL + real result rows + citations); `nl_query` **translates only**, returning a validated (parses, no `SERVICE`) but **unexecuted** query to review and run via `query`. Both embed a **configurable** LLM call (`ANTHROPIC_API_KEY`, or OpenAI-compatible `SPARQ_NLQ_ENDPOINT_URL`+`_MODEL`); no model is bundled, and unconfigured they are unadvertised and error "not configured" — never fabricate.
 - **`update`** *(gated, OFF by default)* — apply an atomic SPARQL 1.1 Update; neither advertised in `tools/list` nor callable unless `ServerConfig::allow_update` is set.
 - **`template_list` / `template_invoke`** *(feature `templates`, OFF by default)* — named parameterized templates (registered on `ServerConfig::templates`) invoked with **typed, fail-closed** JSON arguments through the #901 injection-safe algebra binding; an UPDATE template stays behind the same `allow_update` gate (sq-lsp7k.10).
 - **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the graph's string literals (`sparq-text`; lazily built, incrementally reconciled).
+- **`complete`** *(feature `text`, OFF by default)* — IRIs whose full IRI, local name or label starts with a prefix; at most 100 candidates, `truncated` when more exist.
 - **`validate`** *(feature `shacl`, OFF by default)* — read-only validation against caller-supplied shapes; returns `{conforms, results}`, with parse failures as tool errors. sq-lsp7k.22
 - **`describe_form`** *(feature `shacl`, OFF by default)* — derive a shape-aware form for one focus node against caller-supplied shapes via `sparq-forms`; returns the `FormDescription` JSON **verbatim** (fields, widget choices, constraints, current values). Read-only; `mode` `edit`/`view`, optional explicit `shape` IRI. sq-lsp7k.1.6
 
@@ -73,7 +75,7 @@ so a hostile argument is refused rather than rendered. <!-- sq-sjey1 -->
 `PodStore` (named graph per document, WAC/ACP-authorized, bound to one session) with LDP
 tools per the MCP-Solid proposal draft — session-scoped `query`, `resource_get`,
 `container_list` (containment from stored `ldp:contains` data, never IRI-path guessing; members the session cannot read are omitted),
-`introspect` / `shapes` / `stats` mined from **only the documents the session may read** (all three derive from the same authorized `DatasetView` `query` runs under, so no grants means an empty schema and zero totals — the base server's whole-graph versions would instead hand one principal the classes, predicates and volume of documents it cannot open, an aggregate leak no per-resource check catches) <!-- sq-8n6iv -->, and gated `update` / `resource_put` / `resource_delete` / `container_create`. A resource the session cannot read errors **identically to one that does not exist**; `.acl`/`.acr` writes route
+`introspect` / `shapes` / `stats` mined from **only the documents the session may read** (all three derive from the same authorized `DatasetView` `query` runs under, so no grants means an empty schema and zero totals — the base server's whole-graph versions would instead hand one principal the classes, predicates and volume of documents it cannot open, an aggregate leak no per-resource check catches; `facets` and `complete` are not offered here for the same reason) <!-- sq-8n6iv -->, and gated `update` / `resource_put` / `resource_delete` / `container_create`. A resource the session cannot read errors **identically to one that does not exist**; `.acl`/`.acr` writes route
 through the pod store's atomic fail-closed ACL write-through. `resource_get` serves
 N-Triples or `text/turtle` on `accept` (anything else refused, never coerced), and
 **non-RDF binaries are scoped out by decision** (an RDF pod has nowhere to put the bytes). <!-- sq-wbsf5 --> Its own `resources` surface adds **`subscribe: true`**:
