@@ -28,8 +28,8 @@ export interface SampleCredential {
   format: VcFormat;
 }
 
-// A W3C VC JSON-LD university-degree credential. JSON-LD maps to RDF via the engine's oxjsonld
-// parser (the lean wasm bundle ships the `jsonld` feature), so this is queryable as triples
+// A W3C VC JSON-LD university-degree credential. JSON-LD maps to RDF via the engine's
+// JSON-LD loader (the lean wasm bundle ships the `jsonld` feature), so this is queryable as triples
 // with no pre-processing. IMPORTANT: the lean in-tab bundle has NO remote-context loader, so
 // the `@context` is fully INLINE here (a credential that references the W3C VC context only by
 // URL would need that context inlined or be supplied as Turtle/N-Quads — see the page caveat).
