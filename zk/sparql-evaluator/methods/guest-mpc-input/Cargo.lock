@@ -2322,6 +2322,7 @@ dependencies = [
  "sparq-jsonld",
  "sparq-spargebra",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
