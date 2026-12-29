@@ -74,10 +74,7 @@ fn unchanged_materialization_writes_nothing_and_one_rule_logs_only_its_differenc
             "unchanged view appended or rewrote its WAL"
         );
     }
-    let old: FxHashSet<_> =
-        loader::graph_triples(store.graph.named_graph(&named(AUTH_GRAPH)).unwrap())
-            .into_iter()
-            .collect();
+    let old = view(&store.graph);
     let slot = store
         .graph
         .named()
@@ -97,10 +94,7 @@ fn unchanged_materialization_writes_nothing_and_one_rule_logs_only_its_differenc
         )
         .unwrap();
     store.materialize_wac().unwrap();
-    let new: FxHashSet<_> =
-        loader::graph_triples(store.graph.named_graph(&named(AUTH_GRAPH)).unwrap())
-            .into_iter()
-            .collect();
+    let new = view(&store.graph);
     let after = std::fs::read(&log).unwrap();
     assert!(
         after.starts_with(&before),
@@ -115,12 +109,66 @@ fn unchanged_materialization_writes_nothing_and_one_rule_logs_only_its_differenc
     );
     drop(store);
     let reopened = Graph::open(&dir).unwrap();
-    let recovered: FxHashSet<_> =
-        loader::graph_triples(reopened.named_graph(&named(AUTH_GRAPH)).unwrap())
-            .into_iter()
-            .collect();
-    assert_eq!(recovered, new);
+    assert_eq!(view(&reopened), new);
     drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The installed view.
+fn view(graph: &Graph) -> FxHashSet<[Term; 3]> {
+    let auth = graph.named_graph(&named(AUTH_GRAPH)).unwrap();
+    loader::graph_triples(auth).into_iter().collect()
+}
+
+/// Commit an update that gives alice `mode` on the document.
+fn grant(store: &mut PodStore, mode: &str) -> Result<(), String> {
+    let sparql = format!(
+        "INSERT DATA {{ GRAPH <{DOC}.acl> {{ <{DOC}.acl#r> <{ACL}mode> <{ACL}{mode}> }} }}"
+    );
+    let effects = sparq_engine::data_update_effects(&sparql, &QueryBudget::default());
+    store.commit_update(&effects.unwrap().unwrap(), None, false, true)
+}
+
+#[test]
+fn a_scoped_rebuild_logs_only_its_difference_and_a_failed_one_denies() {
+    let (dir, mut store) = pod("scoped");
+    grant(&mut store, "Write").unwrap();
+    assert!(store.last_rebuild().unwrap().fallback.is_some());
+    let log = wal(&dir, &store);
+    let (before, old) = (std::fs::read(&log).unwrap(), view(&store.graph));
+    grant(&mut store, "Append").unwrap();
+    assert_eq!(store.last_rebuild().unwrap().scoped_origins, Some(1));
+    let (after, new) = (std::fs::read(&log).unwrap(), view(&store.graph));
+    assert!(after.starts_with(&before));
+    let difference = new.symmetric_difference(&old).count();
+    assert!(difference > 0);
+    assert_eq!(records(&after[before.len()..]), difference);
+    drop(store);
+    let reopened = Graph::open(&dir).unwrap();
+    assert_eq!(view(&reopened), new);
+
+    let mut store = PodStore::new(reopened);
+    store.materialize_wac().unwrap();
+    grant(&mut store, "Append").unwrap();
+    assert!(store.scoped.is_some());
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    assert!(store.decide(&session, DOC, Mode::Append).allow);
+    loader::FAIL_VIEW_WRITE.set(true);
+    let failed = grant(&mut store, "Control").unwrap_err();
+    assert!(
+        !loader::FAIL_VIEW_WRITE.replace(false),
+        "the view was not written"
+    );
+    assert!(failed.contains("every request is denied"), "{failed}");
+    assert!(!store.decide(&session, DOC, Mode::Append).allow);
+    // Nothing is retained of the failed rebuild: the next one is the full run asked for.
+    assert!(store.scoped.is_none());
+    store.materialize_wac().unwrap();
+    assert!(store.decide(&session, DOC, Mode::Control).allow);
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

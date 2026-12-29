@@ -14,7 +14,13 @@
 //   plugin:dialog|open → "/tmp/test.ttl"
 //   query_service    → [FABLE-5] sq-ixc3.14: fail-closed allowlist mirror of the Rust command —
 //                      rejects with the "SERVICE egress refused" marker unless the caller's
-//                      allow[] contains fed.example.org; else resolves a joined SELECT doc
+//                      allow[] contains the endpoint's host; else resolves { kind, body } (joined SELECT
+//                      rows, or N-Triples for a CONSTRUCT). An endpoint on slow.example.org does
+//                      not answer until the test calls window.__TAURI_RELEASE_HELD__()
+//   open_project_page → null (handed to the system browser); rejects any address that is not one
+//                      of the project's GitHub pages, like the Rust command
+//   cancel_service_query → true (the run was in flight); like the real command, it does not make
+//                      the held run answer
 //   odrl_preview     → [FABLE-5] sq-ixc3.15: fail-closed mirror of the Rust command — a policy
 //                      that does not look like Turtle ODRL resolves the DENY-EVERYTHING shape
 //                      (policy_ok:false + verbatim-style reason + zero-row panes); a well-formed
@@ -47,7 +53,10 @@ export const tauriMockScript: string = `
   // rejects with the engine's stable egress-refusal marker (a plain string, exactly like a
   // real Tauri command Err). When allowed, it resolves a SPARQL-Results-JSON doc whose row
   // JOINS a local sample-graph binding (Alice) with a remote-only binding (remote-captain).
-  var FED_HOST = "fed.example.org";
+  var HELD = [];
+  window.__TAURI_RELEASE_HELD__ = function () {
+    HELD.splice(0).forEach(function (release) { release(); });
+  };
   var SERVICE_FIXTURE = JSON.stringify({
     head: { vars: ["name", "fedRole"] },
     results: { bindings: [
@@ -55,6 +64,8 @@ export const tauriMockScript: string = `
         fedRole: { type: "literal", value: "remote-captain" } }
     ] }
   });
+  var SERVICE_GRAPH_FIXTURE =
+    '<http://example.org/alice> <http://example.org/fedRole> "remote-captain" .\\n';
 
   // [FABLE-5] sq-ixc3.15 — the ODRL policy tool's native round-trip (odrl_preview). The mock
   // mirrors the Rust contract (gui/src-tauri/src/odrl.rs): the SAME SPARQL-JSON docs the real
@@ -102,18 +113,26 @@ export const tauriMockScript: string = `
         ));
         if (cmd === "plugin:dialog|open") return Promise.resolve("/tmp/test.ttl");
         if (cmd === "query_service") {
-          var allow = (args && args.allow) || [];
-          var permitted = false;
-          for (var i = 0; i < allow.length; i++) {
-            if (allow[i] === FED_HOST) permitted = true;
-          }
-          if (!permitted) {
+          var host = new URL(/SERVICE\\s*<([^>]+)>/.exec(args.query)[1]).host;
+          if (args.allow.indexOf(host) === -1) {
             // The stable marker substring sparq_engine::SERVICE_EGRESS_REFUSED_MARKER carries.
             return Promise.reject(
-              'SERVICE egress refused: endpoint host "' + FED_HOST + '" is not allowlisted'
+              'SERVICE egress refused: endpoint host "' + host + '" is not allowlisted'
             );
           }
-          return Promise.resolve(SERVICE_FIXTURE);
+          var answer = /CONSTRUCT/.test(args.query)
+            ? { kind: "graph", body: SERVICE_GRAPH_FIXTURE }
+            : { kind: "solutions", body: SERVICE_FIXTURE };
+          if (host !== "slow.example.org") return Promise.resolve(answer);
+          return new Promise(function (resolve) {
+            HELD.push(function () { resolve(answer); });
+          });
+        }
+        if (cmd === "cancel_service_query") return Promise.resolve(true);
+        if (cmd === "open_project_page") {
+          return args.url.indexOf("https://github.com/sparq-org/sparq/") === 0
+            ? Promise.resolve(null)
+            : Promise.reject("The app only opens its own GitHub pages.");
         }
         if (cmd === "odrl_preview") {
           var policyText = (args && args.policy) || "";
