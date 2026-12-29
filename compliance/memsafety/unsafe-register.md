@@ -463,8 +463,12 @@ A site name has three parts: the file, the enclosing item (`-` if there is none)
 operation. For a block, the operation is the first function or macro it calls, or `block`
 if it calls none. For the rest it is `fn`, `trait`, `extern`, `fn-pointer` or
 `impl:<Trait>`. When two sites in one file have the same name, the later one ends in `#2`,
-then `#3`, in source order. Such sites can swap places without a mismatch, so review their
-rows together.
+then `#3`, in source order.
+
+The check compares names only. It cannot see an edit that keeps the names in a file the same:
+one site replaced by another with the same first call in the same item, or two sites with one
+name that swap places, also between two items with one name (such as `from` in two
+`impl From<..> for X`). Review the rows of sites with one name together.
 
 The check reports all mismatches in one run. Moving a site to another item, renaming that
 item or changing the first call requires updating the Site cell, and removing a site

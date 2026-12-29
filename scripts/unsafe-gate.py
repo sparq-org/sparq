@@ -29,7 +29,10 @@
 #   operation  for a block, the first function or macro it calls (`block` if it calls none);
 #              `fn`, `trait`, `extern` or `fn-pointer`; `impl:<Trait>` for an impl
 # A site that is added, removed, moved to another function or changed to call something
-# else first is a mismatch. Two sites with one name can swap places unnoticed.
+# else first is a mismatch. An edit that leaves the list of names in a file the same is
+# not: a site replaced by another with the same first call in the same item, or two sites
+# with one name that swap places (also between two items with one name, such as `from` in
+# two `impl From<..> for X`).
 #
 # WHY A GREP-STYLE COUNTER, NOT `cargo geiger`
 # --------------------------------------------
@@ -95,7 +98,7 @@ _THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
 # One site per cell, optionally annotated with a feature as in
 # `src/simd.rs l2_avx2 fn` (`approx-ann`). A second site must have its own row.
 _REGISTER_CELL = re.compile(
-    r"`([^`\s]+\.rs) ([\w:]+|-) ([\w:!-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
+    r"`([^`\s]+\.rs) ([\w:$]+|-) ([\w:!$-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
 )
 
 # Comments and literals, whose text is not code. A lifetime such as `'a` is not a literal.
@@ -106,12 +109,15 @@ _BLOCK_COMMENT = re.compile(r"/\*|\*/")
 _STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
 # What decides which item a site is in.
 _TOKEN = re.compile(
-    rf"(?P<site>{_KW})|\b(?P<kind>fn|mod|trait)\s+(?:r#)?(?P<name>\w+)|\b(?P<impl>impl)\b|[{{}}()\[\];]"
+    rf"(?P<site>{_KW})|\b(?P<kind>fn|mod|trait)\s+(?:r#)?(?P<name>\$?\w+)|\b(?P<impl>impl)\b|[{{}}()\[\];]"
 )
-_TURBOFISH = r"(?:\s*::\s*<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?"
+_TURBOFISH = r"(?:\s*::\s*<(?:->|[^<>]|<(?:->|[^<>]|<(?:->|[^<>])*>)*>)*>)?"
 _CALL = re.compile(rf"\b([A-Za-z_]\w*)(!?){_TURBOFISH}\s*\(")
-_NOT_CALLED = {"as", "else", "for", "if", "in", "let", "loop", "match", "move", "mut", "ref",
-               "return", "unsafe", "while", "Err", "None", "Ok", "Some"}
+_NOT_CALLED = {"as", "await", "break", "const", "dyn", "else", "extern", "fn", "for", "if",
+               "impl", "in", "let", "loop", "match", "move", "mut", "ref", "return", "unsafe",
+               "while", "Err", "None", "Ok", "Some"}
+# A braced constant as a generic argument, as in `Block<{ N }>`.
+_CONST_ARGUMENT = re.compile(r"([<,]\s*)\{([^{}]*)\}(?=\s*[,>])")
 
 
 def _mask(source):
@@ -143,7 +149,7 @@ def _mask(source):
 
 
 def _last_name(path):
-    names = re.findall(r"\w+", path)
+    names = re.findall(r"\$?\w+", path)
     return names[-1] if names else "-"
 
 
@@ -174,7 +180,7 @@ def sites_in(source):
     This reads tokens and does not expand macros or evaluate `cfg`, so it sees the code
     of every feature. An item is pushed at its opening brace and popped at the matching one.
     """
-    code = _mask(source)
+    code = _CONST_ARGUMENT.sub(r"\1(\2)", _mask(source))
     scopes = []  # the item each open brace starts, or None
     depth = 0  # of ( and [
     pending = None  # (name, bracket depth) of an item whose `{` or `;` is still to come
@@ -189,7 +195,7 @@ def sites_in(source):
                 name, trait = _impl_header(code, token.end() + len("impl"))
                 item.append(name)
                 operation = f"impl:{trait}" if trait else "impl"
-            elif named := re.match(r"(?:extern\s+)?(fn|trait)\s+(?:r#)?(\w+)", after):
+            elif named := re.match(r"(?:extern\s+)?(fn|trait)\s+(?:r#)?(\$?\w+)", after):
                 item.append(named[2])
                 operation = named[1]
             else:
@@ -201,13 +207,15 @@ def sites_in(source):
         elif token["impl"]:
             # Elsewhere `impl` is a type, as in `-> impl Iterator`.
             before = code[:start].rstrip()[-7:]
-            if pending is None and (not before or before[-1] in "{};]>)" or before.endswith("unsafe")
+            if pending is None and (not before or before[-1] in "{};]>()" or before.endswith("unsafe")
                                     or before.endswith("default")):
                 pending = _impl_header(code, token.end())[0], depth
         elif text in "([":
             depth += 1
         elif text in ")]":
             depth -= 1
+            if pending and pending[1] > depth:
+                pending = None  # Only the arguments of a macro.
         elif text == ";":
             if pending and pending[1] == depth:
                 pending = None  # A declaration without a body.
@@ -481,6 +489,16 @@ NAMING_CASES = [
      unsafe impl Tr<fn() -> u8> for W {}""",
      ["f asm!", "f cast", "f block", "f block", "g fn", "- fn-pointer", "- fn-pointer",
       "W impl:GlobalAlloc", "W::alloc fn", "W impl:Tr"]),
+    ("macros",
+     """foo!(fn bar); impl A { fn f() { unsafe { x() } } } macro_rules! m { ($($t:ty)*) => {
+       $(impl Tr for $t { unsafe fn $name() { unsafe { y() } } })* } }""",
+     ["A::f x", "$t::$name fn", "$t::$name y"]),
+    ("constants-as-generic-arguments",
+     """fn g() -> A<{ N }, { M }> { unsafe { x() } } impl B<{ N }> for C<1, { N }> {
+       fn h<T>() where T: Copy, { unsafe { y() } } }""", ["g x", "C::h y"]),
+    ("types-in-a-block",
+     """fn f() { unsafe { transmute::<*const (), fn(u8) -> u8>(p) };
+       unsafe { let g: extern "C" fn(u8) = *p; g(1) } }""", ["f transmute", "f g"]),
     ("other-words", "#![deny(unsafe_code)] fn not_unsafe() { r#unsafe(); }", []),
 ]
 
