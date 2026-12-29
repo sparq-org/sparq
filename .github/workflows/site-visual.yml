@@ -4,8 +4,8 @@
 # Linux-only baselines. The renderer is the DIGEST-PINNED official Playwright container —
 # site/scripts/vr.sh wraps `docker run` on that image, so this job, `npm run vr` on a dev box,
 # and the baselines themselves all rasterize in the byte-identical environment
-# (research/web-gui-test-program.md §4). The wasm build runs on the HOST (normal toolchain +
-# cargo cache); only the browser/render step is containerised.
+# (research/web-gui-test-program.md §4). The wasm bundle comes from the HOST
+# (.github/actions/wasm-bundle); only the browser/render step is containerised.
 #
 # ADVISORY (continue-on-error on the job; the whole word `advisory` in the job NAME also
 # is declared in .github/advisory-registry.json). Per the checked-in gating/probation policy
@@ -28,6 +28,8 @@ on:
       - "site/**"
       - "package.json"
       - "package-lock.json"
+      - "scripts/wasm_bundle.py"
+      - ".github/actions/wasm-bundle/**"
       - ".github/workflows/site-visual.yml"
   workflow_dispatch:
 
@@ -64,38 +66,12 @@ jobs:
       - name: Install npm dependencies (from the repo-root workspace lock)
         run: npm ci
 
-      # Rust stable + wasm32 + wasm-pack: the /try workbench capture waits on the REAL
-      # engine-ready state, so the lean wasm bundle is built from source (mirrors
-      # site-e2e-hero.yml, sharing its cargo cache key family for a warm rebuild).
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      # The captures wait on the REAL engine-ready state, so they need a bundle. The baselines were
+      # taken with the lean one.
+      - name: Provide the lean wasm bundle
+        uses: ./.github/actions/wasm-bundle
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
-        with:
-          # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
-          # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
-          # lanes — ONE shared dependency cache across them keeps demand inside the
-          # 10 GB Actions-cache budget (sq-3sbrr doctrine: save on push-to-main
-          # only, so PR runs are restore-only and never churn the shared budget).
-          shared-key: site-wasm
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Prebuilt, SHA-pinned, exactly-versioned wasm-pack (sq-khm3f, #5776): a
-      # `cargo install` recompiles it from crates.io and flakes on a registry blip.
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
-        with:
-          version: v0.15.0
-
-      # PR #3511 review finding 5: redundant second cargo cache REMOVED —
-      # the Swatinem/rust-cache above (shared-key: site-wasm) already caches
-      # ~/.cargo/registry + ~/.cargo/git + the workspace target/ across the js/pages/
-      # gui/site wasm lanes, restore-only off main. The former PR-scoped
-      # `actions/cache` covered the same paths and only churned the shared 10 GB
-      # Actions-cache budget with a duplicate PR-scoped copy.
-
-      - name: Build lean wasm bundle
-        run: cd ../js && npm run build:wasm:lean
+          bundle: lean
 
       - name: Sync wasm bundle into site/public/wasm/
         run: npm run sync-wasm

@@ -1049,6 +1049,10 @@ jobs:
       # (The name is quoted: unquoted, YAML would truncate it at the first ` #`.)
       - name: "wasm-pack install posture (prebuilt + pinned + one version + hints — sq-khm3f, #5771, #5776, #5777)"
         run: python3 scripts/tests/test_js_wasm_pack_install.py
+      # The browser lanes reuse a built bundle under an exact content key. A key that misses an
+      # input would serve a stale engine and hide a failure.
+      - name: "wasm bundle cache is keyed on everything the build reads"
+        run: python3 scripts/tests/test_wasm_bundle.py
       # issue #6349 — HOSTED-RUNNER RESERVATION for the scheduled safety lanes.
       # miri.yml (24 shards + a doctest job) and kani.yml (per-suite proofs) used to admit
       # their WHOLE matrices at once, and their jobs are long-lived by construction, so a
