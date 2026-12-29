@@ -1,0 +1,14 @@
+{
+ "pr": 7958,
+ "sha": "46d7b2cb0af4647ae20fb118928f5bedc66ab896",
+ "title": "feat(kb): print findings with their sources from pkg-query, and repair four stale texts",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-29T22:35:51.569678+00:00",
+ "hold_from": "2026-12-29T22:35:51.569678+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
