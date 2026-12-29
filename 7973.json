@@ -1,0 +1,14 @@
+{
+ "pr": 7973,
+ "sha": "75674e850049757f5729e0df99e997619b57df35",
+ "title": "ci: build the docs of each feature alone, once a week",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG8NvQaoVBi7pt9vVBok1HbC",
+ "joined": "2026-12-29T23:35:16.640601+00:00",
+ "hold_from": "2026-12-29T23:35:16.640601+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
