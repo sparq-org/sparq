@@ -1,7 +1,7 @@
-#![cfg(any(feature = "aws-kms", feature = "azure-kv"))]
+#![cfg(any(feature = "aws-kms", feature = "azure-kv", feature = "attested"))]
 
-//! Mutation witness for the default dependency boundary. It runs in the cloud-provider
-//! feature-matrix legs and inspects the DEFAULT graph, so enabling either provider by
+//! Mutation witness for the default dependency boundary. It runs in the feature-matrix legs
+//! of the default-off providers and inspects the DEFAULT graph, so enabling one of them by
 //! default — or moving one of their dependency edges out of its optional entry — turns
 //! this test red.
 
@@ -28,6 +28,7 @@ fn the_default_graph_carries_no_cloud_provider_dependency() {
         "serde_json v",
         "base64 v",
         "hyper v",
+        "tokio v",
         "aws-sdk-",
         "azure_",
     ] {
