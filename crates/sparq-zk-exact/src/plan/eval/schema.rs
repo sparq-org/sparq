@@ -39,7 +39,8 @@ pub(super) enum Sort {
     Iri,
     /// An IRI or a blank node in every used row, by the signed kind.
     Resource { iri: Wire, blank: Wire },
-    /// Any term. Both words are zero for a literal and in an unused row.
+    /// Any term. Both words are zero for a literal. In an unused row of the
+    /// registry suite they are arbitrary bits, since the subject decides.
     Mixed { iri: Wire, blank: Wire },
 }
 
@@ -48,7 +49,7 @@ fn require(when: &Bit, valid: Bit) -> Result<()> {
 }
 
 // The product is nonzero in a used row. One row shows the inverse.
-fn nonzero_when(on: &Bit, v: &Wire) -> Result<()> {
+pub(super) fn nonzero_when(on: &Bit, v: &Wire) -> Result<()> {
     let hint = || Ok(v.value()?.inverse().unwrap_or_default());
     let on = Wire::from(on.clone());
     let cs = v.cs().or(on.cs());

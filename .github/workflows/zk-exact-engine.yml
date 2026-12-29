@@ -74,6 +74,49 @@ jobs:
           EXPECTED: arkworks
         run: bash scripts/tests/test_exact_routing.sh --no-default-features
 
+  bindings:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-bindings', github.run_id) }}
+      queue: max
+    timeout-minutes: 35
+    env:
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Native WHIR and wallet wire tests
+        run: cargo test --locked --release -p sparq-whir -p sparq-zk-exact-wasm
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+        with:
+          version: v0.15.0
+      - name: WHIR proofs and key digests on wasm32
+        working-directory: crates/sparq-whir
+        run: wasm-pack test --node --release
+      - name: JavaScript bindings and native proof exchange
+        working-directory: crates/sparq-zk-exact-wasm
+        run: |
+          export SPARQ_PQ_CROSS="$RUNNER_TEMP"
+          cargo run --locked --release --example cross -- write "$SPARQ_PQ_CROSS"
+          wasm-pack test --node --release -- --locked -- --include-ignored
+          cargo run --locked --release --example cross -- check "$SPARQ_PQ_CROSS"
+      - name: Generated bindings in Node and a Chromium worker
+        working-directory: crates/sparq-zk-exact-wasm
+        run: |
+          wasm-pack build --release --target web --no-opt --out-dir tests/js/pkg
+          node tests/js/node.mjs "$RUNNER_TEMP"
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-save playwright@1.63.0
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps chromium
+          node tests/js/browser.mjs "$RUNNER_TEMP"
+
   compact:
     runs-on: ubuntu-latest
     concurrency:
