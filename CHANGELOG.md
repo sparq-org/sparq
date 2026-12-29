@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
   that a `Link` header may name; the server fetches none.
-- **sparq-cli:** `sparq dump` takes `--context`, `--frame`, `--jsonld-base` and
-  `--rdf-direction`. The opt-in feature `remote-contexts` adds
-  `--allow-remote-contexts HOSTS`.
+- **sparq-cli:** `dump` (feature `serialize-rdf`) takes `--frame`, `--jsonld-base` and
+  `--rdf-direction`, and `--context` for every compacted or flattened form. The opt-in
+  feature `remote-contexts` adds `--allow-remote-contexts HOSTS`.
 - **sparq-py:** `expand`, `compact`, `flatten` and `frame`, and `context`, `frame` and
   `options` for `Graph.serialize`.
 - **sparq-wasm, @sparq-org/sparq:** `SparqStore.fromStream` loads a document from the
@@ -26,16 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **sparq-cli, sparq-server:** default builds read RDF/XML. The streaming and external
+- **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
-- **sparq-cli:** `sparq dump` exits 2 for an unknown option, and for one without an
+- **sparq-cli:** `dump` exits 2 for an unknown option, and for one without an
   effect on the chosen format. It ignored them.
 
 ### Fixed
 
 - **JSON-LD output:** the base direction of a literal is written, as `@direction`.
-  Compaction no longer drops a direction that a `@language` container cannot hold,
-  writes a relative IRI that resolves to another IRI, or converts with `rdfDirection` a
+  Compaction no longer drops a direction that a `@language` container cannot hold, or
+  writes a relative IRI that resolves to another IRI. `rdfDirection` no longer converts a
   literal that a value object cannot hold in full.
 
 ## [0.1.10] - 2026-12-28

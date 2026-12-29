@@ -29,7 +29,8 @@ use crate::Store;
 ///
 /// A chunk may end anywhere, also inside a token or a UTF-8 character: the store is the one
 /// `Store.load` builds from the whole document. Triple terms may nest 128 deep. `Store.load`
-/// may refuse other nesting in Turtle, such as that of collections, where this does not.
+/// may refuse other nesting in Turtle, such as that of collections, where this does not. This
+/// refuses a `"""` or `'''` string inside a triple term, which `Store.load` may accept.
 #[wasm_bindgen]
 pub struct StoreLoader {
     state: State,
