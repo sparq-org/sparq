@@ -160,16 +160,96 @@ its space for a while after `complete` is logged. After each skipped or failed a
 in a row the server waits twice as long before the next check, up to one hour. A
 platform that cannot report free space relies on that cleanup and delay alone.
 
-SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
-HTTP/3 connections close at once. A TCP connection still busy after that time, such as a
-client that has stopped reading its response, is abandoned so that it cannot hold up the
-steps below. Allow more than that, plus time for compaction, in an orchestrator's stop
-timeout. The server stops WAL monitoring and the periodic reconciler and ends
-re-encryption before its next body or blob cleanup, before
-`EmbeddedSparqClient::compact()` runs on the embedded actor for a directory-backed
-index. Successful compaction empties its journals;
+By default SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
+HTTP/3 connections close at once. A TCP connection still busy then, such as a client that has
+stopped reading its response, is abandoned so that it cannot hold up the steps below. The
+[time limits](#time-limits) also bound writes in progress. Allow for them, plus time for
+compaction, in an orchestrator's stop timeout. The server stops WAL monitoring and the periodic
+reconciler at once and ends re-encryption before its next body or blob cleanup and a key rewrap
+before its next key. It waits for them before `EmbeddedSparqClient::compact()` runs on the
+embedded actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
+
+## Drain and handover
+
+The native binary reserves `POST /admin/drain` at the listener root in both
+protocol modes, including with a mounted LWS base. With no
+`SOLID_SERVER_DRAIN_TOKEN` (default), the POST returns 404. If configured,
+use a random token of at least 32 printable ASCII characters without spaces
+(shorter tokens fail startup) and send a single `Authorization: Bearer <token>`
+header over TLS or loopback only. Missing, duplicate or wrong
+credentials return 401. An authorized POST returns 202, including repeated
+requests during drain. Keep this operation private and separate from ordinary
+resource write permissions. Alternatively set `SOLID_SERVER_DRAIN_ON_SIGTERM`
+to `1` or `true` (also `TRUE` or `True`; surrounding whitespace is ignored;
+default off) for the same transition on Unix SIGTERM. Startup logs when it is
+on. Other values and Ctrl-C retain ordinary graceful shutdown.
+
+The first trigger wins. At drain start the server cancels the periodic blob reconciler
+and WAL monitoring, ends re-encryption before its next body or blob cleanup and a key
+rewrap before its next key, changes `/readyz` to 503 and keeps `/livez` up. It rejects
+new mutations before dispatch with `503`, `Content-Type: application/problem+json`,
+`Cache-Control: no-store` and `Retry-After: 2`. GET, HEAD, OPTIONS, QUERY and the
+enabled query-only SPARQL POST continue through normal authorization. New WebSocket
+upgrades get the same 503 as writes. Active collaboration sockets finish the current
+frame and disconnect. Edits the relay accepted are stored before the checkpoint, within
+the limits below. Keep unacknowledged edits locally for
+[resynchronization](collaboration.md) after reconnecting. History sweeps and LWS
+subscription expiry stop at drain start; a notification stream that ends during the
+drain keeps its stored subscription until it expires, and a webhook that fails then
+keeps its own. A snapshot in progress completes before the checkpoint, and
+`POST /admin/snapshot` and the `/admin/crypt/` routes get the same 503 as other mutations.
+Repeat an interrupted [rewrap or
+re-encryption](blob-encryption.md#rotation-and-recovery) on the replacement. Once
+admitted requests and their held work finish, collaboration rooms have stored their
+accepted edits and GC has joined, the actor compacts and syncs the durable index.
+Ordinary graceful shutdown waits for the same work after the listeners stop. The
+listeners then shut down gracefully. Event streams end so clients can reconnect. The
+graph keeps its locks until the last handle drops. Compaction errors propagate to
+process exit.
+
+### Time limits
+
+No client can hold the index lock indefinitely. In a drain and in an ordinary
+shutdown, these limits apply in order:
+
+1. Admitted requests get ten seconds. A request whose body is still arriving
+   then is refused with the drain's 503 and writes nothing.
+2. Work that no longer needs a client, such as a write waiting for the blob
+   store, gets ten more seconds. Then the checkpoint goes ahead of it.
+3. Collaboration rooms get 30 seconds to store accepted edits, which matters only
+   when the store keeps failing. A room whose log has no space for its edits
+   does not wait. The server logs each room that still had unstored edits.
+4. Listeners get ten seconds to close their connections: after the checkpoint
+   in a drain, and from the start in an ordinary shutdown.
+
+With encryption, the checkpoint also waits for the key or body that key maintenance is
+working on. That can take a minute or more when the key service is slow.
+
+If admitted work is still running at the end, the process exits at once and logs
+it. It keeps the index locked until it is gone, so that work cannot write after a
+replacement takes over. An index update that reached the journal is recovered by
+the next start. One that did not is lost, as in a crash, and was not acknowledged.
+
+A replacement validates the marker before it waits and again after it acquires
+the lock. It starts the optional reconciler at listener readiness after opening
+both planes. Only one instance serves the data directory at a time. Allow for
+read retries across the listener gap. See the [deployment and rollback recipes](../../../deploy/lws-handover.md).
+
+For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per process and
+call `wrap(router, cors, query_path)` on the assembled router. Pass the exact read-only
+SPARQL POST path, including any mount prefix, or `None` when absent. Also set
+`LwsConfig::drain` (LWS) or `LdpState::drain` (Solid) to the same `Drain` so background
+maintenance stops at drain start. After binding call `ready(|| None)` or return the
+periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
+listener stop and await `drain.run(serving, signal, compact)`. `run` does not know about
+other background work: stop it when `drain.draining()` resolves and wait for its end at
+the start of the `compact` future. The signal future yields `true` for handover and
+`false` for ordinary shutdown. The serving and checkpoint futures return the same result
+type. A host may also call `begin(true)` directly. If `unfinished()` is true after `run`
+returns, end the process while still holding a client clone. Otherwise drop all router
+and client clones at shutdown so the next owner can take the lock.
 
 ## Online snapshots
 
@@ -308,7 +388,7 @@ The format upgrade preserves an object backend's recorded backend and URL.
 ### Make an offline backup
 
 1. Send SIGTERM to the server and **wait for the process to exit successfully**.
-   Exit status zero means requests have drained or were abandoned after ten seconds,
+   Exit status zero means requests have drained or reached their [time limits](#time-limits),
    the reconciler has stopped and shutdown compaction has completed. Sending the
    signal alone is insufficient.
    Run `wait` in the shell that owns the server process, or use the service

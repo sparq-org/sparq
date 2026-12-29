@@ -121,6 +121,25 @@ raising `replicaCount`.
 - Set `service.port` only to change the cluster-internal Service port. The
   container port and health contract remain selector-dependent.
 
+## Upgrade durable LWS and roll back
+
+Use the [Kubernetes and ECS/ALB drain recipes](../../deploy/lws-handover.md).
+Keep the chart's single replica, `Recreate` and RWO block PVC. Apply the
+documented pod overlay after rendering to enable
+`SOLID_SERVER_DRAIN_ON_SIGTERM=1` (default off). For an explicit preStop
+POST to `/admin/drain`, use the helper image and an existing Secret for
+`SOLID_SERVER_DRAIN_TOKEN` (default unset). These are native settings,
+outside the chart's values. The stock image supports the SIGTERM path.
+
+For two Deployments, use one pod each on the same node with the same
+existing claim only where the volume driver supports it. Start green with
+`SOLID_SERVER_WAIT_FOR_LOCK_SECS` positive (default `0`), confirm it is
+waiting, then scale blue to zero. Green cannot become Ready while blue owns
+the lock. On ECS use a shared host-mounted block filesystem and ALB target
+groups checking `/readyz`. Allow startup and termination budgets for the
+handover. Retry reads across the gap and honor `Retry-After: 2` on a drain
+503. Reverse the process with a compatible previous image for rollback.
+
 ## Use the plain manifest
 
 Follow the header in

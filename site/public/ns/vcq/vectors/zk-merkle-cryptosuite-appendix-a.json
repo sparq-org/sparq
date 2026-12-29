@@ -1,5 +1,5 @@
 {
-  "set": "Appendix A: component vectors (A.1 to A.4)",
+  "set": "Appendix A: component vectors (A.1 to A.5)",
   "document": "zk-merkle-cryptosuite",
   "requirements": [
     "MRK-15",
@@ -13,9 +13,10 @@
     "MRK-48",
     "MRK-53",
     "MRK-58",
+    "MRK-65",
     "ENC-10"
   ],
-  "description": "Component vectors of Hashing and Proof Serialization for the four members that Table 6 of Merkle-Root Cryptosuites for RDF Verifiable Credentials lists. Digests are lower-case hexadecimal; field elements are 0x-prefixed big-endian hexadecimal; byte strings written as a repeated byte are given in full.",
+  "description": "Component vectors of Hashing and Proof Serialization for the five members that Table 6 of Merkle-Root Cryptosuites for RDF Verifiable Credentials lists. Digests are lower-case hexadecimal; field elements are 0x-prefixed big-endian hexadecimal; byte strings written as a repeated byte are given in full.",
   "generator": "cargo run --release --manifest-path site/scripts/vcq-vectors-gen/Cargo.toml",
   "vectors": [
     {
@@ -621,6 +622,142 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-indexed"
+          }
+        }
+      }
+    },
+    {
+      "id": "A.5",
+      "description": "mldsa44-poseidon2-merkle-2026 (MRK-22): the decimal quad and the scalar inputs of A.3, an ML-DSA-44 key pair from a seed of 32 bytes of 0x03, no creation time; the key digest and Multikey (MRK-65), the key word of a hashed issuer set, the hash e_key of the Multikey, meta, the suite value, the signed message, the 64-byte signing input (MRK-48) and the SHA-256 digests of the raw key and of the deterministic signature. Computed by the module mldsa of sparq-merkle-suite.",
+      "requirements": [
+        "MRK-21",
+        "MRK-22",
+        "MRK-48",
+        "MRK-65"
+      ],
+      "input": {
+        "configurationDigest": "0909090909090909090909090909090909090909090909090909090909090909",
+        "member": "mldsa44-poseidon2-merkle-2026",
+        "n": 1,
+        "quads": [
+          "_:c14n0 <http://ex/balance> \"1250.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."
+        ],
+        "sigma": 7,
+        "signingKeySeed": "0303030303030303030303030303030303030303030303030303030303030303",
+        "verificationMethod": "urn:method"
+      },
+      "expected": {
+        "keyDigest": "0x06f2222eb8a3f1150e4cb75df0055a216c592a9efacaf88db4fcf0813e13c239",
+        "keyHash": "0x27fa94e704177a7cff11ce35396429d80cb426938b2a26bfbc72ea936045b351",
+        "keyWord": "0x27a56aa10a391655331279a7bcc9216ec7cdaa047265479169c72e98814d4507",
+        "meta": "0x24f55c369f64caec2dda1032faad978c976825cdc331efeeefa9099ebf095271",
+        "publicKeyMultibase": "f8480c00106f2222eb8a3f1150e4cb75df0055a216c592a9efacaf88db4fcf0813e13c239",
+        "rawKeySha256": "df5b5f45decfb203862a372b2fe7047bdbfdd7c54b39e8bff3f4b5442795f54b",
+        "root": "0x0a6bb130a5e4691b0f13a1abe83604e81f62a55e3c0f91ef15c859dee31c83ff",
+        "signatureSha256": "3acf0973d5309864289c4e8882d2bf45cfe946156d4eb7b0a3af13cc4ccfad75",
+        "signedMessage": "0x1fcfc1a156763dee88ebcb28f6e10c3ef0c2cf769e85abc3f4d3979b5ef97d7d",
+        "signingInput": "014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c1fcfc1a156763dee88ebcb28f6e10c3ef0c2cf769e85abc3f4d3979b5ef97d7d",
+        "suiteValue": "0x014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c"
+      },
+      "provenance": {
+        "input.quads": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          }
+        },
+        "input.signingKeySeed": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa",
+            "statedAs": "a seed of 32 bytes `0x03`",
+            "repeat": {
+              "count": 32,
+              "byte": "03"
+            }
+          }
+        },
+        "input.verificationMethod": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "input.configurationDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon",
+            "statedAs": "32 bytes of `0x09` for `c`",
+            "repeat": {
+              "count": 32,
+              "byte": "09"
+            }
+          }
+        },
+        "expected.keyDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.keyHash": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.keyWord": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.meta": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.publicKeyMultibase": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.rawKeySha256": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.root": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon"
+          }
+        },
+        "expected.signatureSha256": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.signedMessage": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.signingInput": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
+          }
+        },
+        "expected.suiteValue": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-mldsa"
           }
         }
       }

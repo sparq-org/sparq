@@ -129,6 +129,53 @@ mod durable {
             .into()
     }
 
+    /// Key maintenance ends when a drain begins and not at its checkpoint: the drain waits for
+    /// admitted requests first, and a rewrap is one.
+    #[tokio::test]
+    async fn a_drain_ends_key_maintenance_before_it_waits_for_requests() {
+        use sparq_lws_core::drain::Drain;
+        let dir = Directory::new();
+        let cfg = local(&dir, &kek(&dir, "kek", 1), &[]);
+        let (index, store) = encrypted_store(&cfg).await;
+        let iri = format!("{BASE}/a/doc");
+        store
+            .write(&iri, Bytes::from_static(BODY), "text/plain")
+            .await
+            .unwrap();
+        let admin = store.crypt_admin().unwrap();
+        admin.rewrap().await.unwrap();
+        let mut shutdown = StorageShutdown::default();
+        shutdown.retain(&cfg, &index);
+        drop((index, store));
+
+        let drain = Drain::new(None).unwrap();
+        let begin = drain.clone();
+        // Stands for a rewrap of so many keys that only a stop ends it.
+        let rewrap = axum::routing::post(move || async move {
+            begin.begin(true);
+            while admin.rewrap().await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+        let app = axum::Router::new().route("/rewrap", rewrap);
+        let app = drain.wrap(app, Default::default(), None);
+        drain.ready(|| None);
+        let request = Request::post("/rewrap").body(Body::empty()).unwrap();
+        let serving = async {
+            let response = app.oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            drain.clone().stopped().await;
+            Ok(())
+        };
+        let run = shutdown.run(&drain, serving, std::future::pending());
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the drain waited for a rewrap that nothing stops")
+            .unwrap();
+        assert!(!drain.unfinished());
+    }
+
     // This calls the production assembly entry point, including the provider branch,
     // the decorator, and sharing with the optional reconciler. Only authentication is a fixture.
     async fn app(
@@ -175,10 +222,12 @@ mod durable {
             replay,
         )?;
         let auth = sparq_lws_core::auth::AuthContext::new(verifier, BASE);
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs,
             reconcile.then_some(Duration::from_secs(3600)),
+            &drain,
             cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -188,7 +237,8 @@ mod durable {
             None,
         )
         .await?;
-        Ok((index, app, task))
+        drain.ready(|| None);
+        Ok((index, native.behind(&drain), start()))
     }
 
     fn request(
@@ -760,10 +810,12 @@ mod durable {
             replay,
         )
         .unwrap();
-        let (app, task) = crate::build_app_for_backend(
+        let drain = sparq_lws_core::drain::Drain::new(None).unwrap();
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs.clone(),
             None,
+            &drain,
             &cfg,
             BASE,
             auth_fixture::ISSUER,
@@ -774,7 +826,9 @@ mod durable {
         )
         .await
         .unwrap();
-        assert!(task.is_none());
+        assert!(start().is_none());
+        drain.ready(|| None);
+        let app = native.behind(&drain);
         put_get(&app, "/item", &issuer, &key).await;
         let meta = index.get_meta(&format!("{BASE}/item")).await.unwrap();
         let bytes = blobs.get(&meta.blob_key).await.unwrap();

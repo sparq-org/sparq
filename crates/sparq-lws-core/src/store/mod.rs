@@ -62,7 +62,7 @@ use oxrdf::NamedNode;
 pub struct Lifecycle {
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_job: Arc<tokio::sync::Mutex<()>>,
-    /// Set at shutdown. A re-encryption pass ends before its next body or reclaim.
+    /// Set when a drain or shutdown begins. A re-encryption pass ends before its next body or reclaim.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub(crate) crypt_stop: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
@@ -102,8 +102,8 @@ impl Lifecycle {
         drop(self.crypt_job.lock().await);
     }
 
-    /// After draining listeners, end re-encryption before its next body or reclaim, or a
-    /// rewrap before its next key, and wait for it. The next pass picks up the rest.
+    /// End re-encryption before its next body or reclaim, or a rewrap before its next key, and
+    /// wait for it, once a drain or shutdown has begun. The next pass picks up the rest.
     #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
     pub async fn stop_crypt(&self) {
         self.crypt_stop

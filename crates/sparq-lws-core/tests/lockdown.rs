@@ -18,7 +18,9 @@ use std::path::Path;
 use durable::{Fixture, Mode, LWS_JSON};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 
+/// The snapshot route's token, and the drain route's.
 const OPERATOR: &str = "lockdown-operator";
+const DRAINER: &str = "lockdown-drain-token-of-forty-characters";
 const PRIVATE: &str = "/private/canary-name.ttl";
 const TRIPLE: &str = "<urn:canary:subject> <urn:canary:predicate> \"canary-object\" .\n";
 const QUERY: &str = "SELECT ?s ?o WHERE { GRAPH ?g { ?s <urn:canary:predicate> ?o } }";
@@ -28,6 +30,7 @@ const QUERY: &str = "SELECT ?s ?o WHERE { GRAPH ?g { ?s <urn:canary:predicate> ?
 static ONE_SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const SNAPSHOT: &str = "/admin/snapshot";
+const DRAIN: &str = "/admin/drain";
 const ROTATE: &str = "/admin/crypt/rotate-dek";
 const REWRAP: &str = "/admin/crypt/rewrap";
 const REENCRYPT: &str = "/admin/crypt/reencrypt";
@@ -36,7 +39,9 @@ const REENCRYPT: &str = "/admin/crypt/reencrypt";
 /// its operator token in `operator_routes_expose_nothing` if it has one, or it stays disabled
 /// and untested. Its success then needs an assertion beside the snapshot's.
 /// Builds without `crypt` leave its paths to the resource router.
-const ROUTES: &[&str] = &[SNAPSHOT, ROTATE, REWRAP, REENCRYPT, "/livez", "/readyz"];
+const ROUTES: &[&str] = &[
+    SNAPSHOT, DRAIN, ROTATE, REWRAP, REENCRYPT, "/livez", "/readyz",
+];
 
 /// The answer to an accepted key-maintenance call. None of these routes has a token of its
 /// own: they accept a signed-in caller that may write the storage root.
@@ -87,6 +92,7 @@ fn encrypt(f: &mut Fixture) {
 enum Caller {
     Anonymous,
     Operator,
+    Drainer,
     Owner,
 }
 
@@ -96,6 +102,9 @@ fn call(f: &Fixture, caller: Caller, method: &Method, path: &str) -> RequestBuil
         Caller::Operator => f
             .request_as(method.clone(), path, None)
             .bearer_auth(OPERATOR),
+        Caller::Drainer => f
+            .request_as(method.clone(), path, None)
+            .bearer_auth(DRAINER),
         Caller::Owner => f.request(method.clone(), path),
     }
 }
@@ -136,8 +145,10 @@ async fn query(f: &Fixture, caller: Caller) -> (StatusCode, String) {
 async fn operator_routes_expose_nothing(mode: Mode) {
     let _one_server = ONE_SERVER.lock().await;
     let mut f = Fixture::new(mode).await;
-    f.settings
-        .push(("SOLID_SERVER_SNAPSHOT_TOKEN".into(), OPERATOR.into()));
+    f.settings.extend([
+        ("SOLID_SERVER_SNAPSHOT_TOKEN".into(), OPERATOR.into()),
+        ("SOLID_SERVER_DRAIN_TOKEN".into(), DRAINER.into()),
+    ]);
     #[cfg(feature = "crypt")]
     encrypt(&mut f);
     let server = f.boot().await;
@@ -167,14 +178,23 @@ async fn operator_routes_expose_nothing(mode: Mode) {
     assert!(secrets.len() > 3, "the corpus must have stored bodies");
     // In Solid mode the fixture signs no request, so the owner would repeat the anonymous caller.
     let callers: &[Caller] = match mode {
-        Mode::Solid => &[Caller::Anonymous, Caller::Operator],
-        Mode::Lws => &[Caller::Anonymous, Caller::Operator, Caller::Owner],
+        Mode::Solid => &[Caller::Anonymous, Caller::Operator, Caller::Drainer],
+        Mode::Lws => &[
+            Caller::Anonymous,
+            Caller::Operator,
+            Caller::Drainer,
+            Caller::Owner,
+        ],
     };
     let mut snapshots = 0;
     let mut maintained = 0;
     for path in ROUTES {
         for method in [Method::GET, Method::HEAD, Method::POST, Method::OPTIONS] {
             for &caller in callers {
+                if *path == DRAIN && method == Method::POST && caller == Caller::Drainer {
+                    // Accepted, this ends the server: see the end of the test.
+                    continue;
+                }
                 let request =
                     call(&f, caller, &method, &target(&f, path)).header("Accept", LWS_JSON);
                 let response = request.send().await.unwrap();
@@ -199,8 +219,11 @@ async fn operator_routes_expose_nothing(mode: Mode) {
                         continue;
                     }
                 }
+                if *path == DRAIN && method == Method::POST {
+                    assert_eq!(status, StatusCode::UNAUTHORIZED, "{caller:?}");
+                }
                 if let Some(accepted) = maintenance(path).filter(|_| method == Method::POST) {
-                    // A snapshot token is no key-maintenance credential either.
+                    // An operator token is no key-maintenance credential either.
                     let allowed = caller == Caller::Owner;
                     // A public storage root does not let an anonymous caller in: 403.
                     let refused = [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN];
@@ -230,7 +253,7 @@ async fn operator_routes_expose_nothing(mode: Mode) {
     let expected = if mode == Mode::Lws { served.count() } else { 0 };
     assert_eq!(maintained, expected);
 
-    for caller in [Caller::Anonymous, Caller::Operator] {
+    for caller in [Caller::Anonymous, Caller::Operator, Caller::Drainer] {
         for path in [PRIVATE, "/private/"] {
             let response = call(&f, caller, &Method::GET, path).send().await.unwrap();
             let (status, text) = whole(response).await;
@@ -243,7 +266,11 @@ async fn operator_routes_expose_nothing(mode: Mode) {
         let (status, text) = query(&f, caller).await;
         assert!(!text.contains("canary"), "query as {caller:?}: {status}");
     }
-    server.stop();
+    let drain = call(&f, Caller::Drainer, &Method::POST, DRAIN);
+    let response = drain.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(response.bytes().await.unwrap().is_empty());
+    assert_eq!(server.finish().status.code(), Some(0));
 }
 
 #[tokio::test]

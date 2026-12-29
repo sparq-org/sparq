@@ -735,23 +735,12 @@ impl<'a> Checker<'a> {
                 graph.entry(s).or_default().push((r, ai));
             }
         }
-        // `R →*` reachability in the hierarchy, computed on demand.
-        let mut below: FxHashMap<ObjectProperty, FxHashSet<ObjectProperty>> = FxHashMap::default();
-        let mut reach_hierarchy = |from: ObjectProperty| -> FxHashSet<ObjectProperty> {
-            below
-                .entry(from)
-                .or_insert_with(|| {
-                    let mut seen = FxHashSet::default();
-                    let mut work = vec![from];
-                    while let Some(x) = work.pop() {
-                        if seen.insert(x) {
-                            work.extend(edges.get(&x).into_iter().flatten().copied());
-                        }
-                    }
-                    seen
-                })
-                .clone()
-        };
+        let mut subs: FxHashMap<ObjectProperty, Vec<ObjectProperty>> = FxHashMap::default();
+        for (&r, supers) in &edges {
+            for &s in supers {
+                subs.entry(s).or_default().push(r);
+            }
+        }
         let mut starts: Vec<ObjectProperty> = graph.keys().copied().collect();
         starts.sort();
         let mut cycle_axioms: Vec<usize> = Vec::new();
@@ -769,7 +758,15 @@ impl<'a> Checker<'a> {
                 }
             }
             // Irreflexive, and no `x < y` with `y →* x`.
-            let bad = above.contains(&x) || above.iter().any(|&y| reach_hierarchy(y).contains(&x));
+            let mut below = FxHashSet::default();
+            let mut work = vec![x];
+            let mut bad = false;
+            while let (Some(y), false) = (work.pop(), bad) {
+                if below.insert(y) {
+                    bad = above.contains(&y);
+                    work.extend(subs.get(&y).into_iter().flatten().copied());
+                }
+            }
             if bad {
                 cycle_axioms.extend(used);
             }

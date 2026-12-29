@@ -20,9 +20,11 @@ key. Resource names, metadata and access-control documents are in that index.
 ## What the server guarantees
 
 - No operator route returns resource bytes or index rows. A snapshot answers with its
-  timestamp, and an accepted key-maintenance call with a status alone. `/livez` and `/readyz` report health only.
-- An operator credential is not a data credential. `SOLID_SERVER_SNAPSHOT_TOKEN` opens no
-  resource, no query endpoint and no key-maintenance route.
+  timestamp, and an accepted drain or key-maintenance call with a status alone. `/livez`
+  and `/readyz` report health only.
+- An operator credential is not a data credential. Neither `SOLID_SERVER_SNAPSHOT_TOKEN`
+  nor `SOLID_SERVER_DRAIN_TOKEN` opens a resource, a query endpoint or a key-maintenance
+  route.
 - `/sparql` in Solid mode and `/.lws/sparql` in LWS mode answer from the resources the
   caller may read. An operator route never widens that set.
 - Wrapped data keys are internal index records. They are not addressable over HTTP and
@@ -39,7 +41,7 @@ with `crypt`, for the key-maintenance routes over encrypted storage.
 Reject `/admin/*` at the load balancer or ingress and call those routes on loopback or a
 private management path with TLS.
 
-- A route with its own operator token, such as `/admin/snapshot`, exists only while that
+- `/admin/snapshot` and `/admin/drain` have an operator token each and exist only while that
   token is set. Leave the token unset to remove the route. Inject each token from a secret
   manager and never reuse one for another purpose.
 - Key-maintenance routes below `/admin/crypt/`, in builds that serve them, have no operator
