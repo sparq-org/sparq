@@ -181,6 +181,18 @@ updates:
           - version-update:semver-major
           - version-update:semver-minor
           - version-update:semver-patch
+      # The JavaScript half of the same pinned Noir toolchain, for the same reason.
+      - dependency-name: "@noir-lang/*"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+          - version-update:semver-patch
+      # TypeScript 7 does not export the JavaScript compiler API that the package tests
+      # call, and typescript-eslint does not accept it yet. Take the major by hand once
+      # both are ready. Security updates still come through.
+      - dependency-name: "typescript"
+        update-types:
+          - version-update:semver-major
 
   # The CycloneDX generator behind the published JS SBOMs (scripts/gen-js-sbom.sh).
   - package-ecosystem: npm
