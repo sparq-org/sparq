@@ -183,9 +183,14 @@ SOUNDNESS_RE="${SOUNDNESS_RE%|}"
 # whether a given hit was an absolute one or a guarded soundness one.
 UNION_RE="${RE}|${SOUNDNESS_RE}"
 
+# One grep names the files with a hit; only those are read line by line.
+mapfile -t SUSPECTS < <(
+  printf '%s\0' "${FILES[@]}" | xargs -0 grep -liE -e "$UNION_RE" -- 2>/dev/null || true
+)
+
 fail=0
 hits=0
-for f in "${FILES[@]}"; do
+for f in "${SUSPECTS[@]}"; do
   [ -f "$f" ] || continue
   # -n line numbers, -i case-insensitive, -E extended.
   while IFS= read -r line; do

@@ -108,33 +108,30 @@ try {
 // it from there into public/wasm/text/. This bundle is OPTIONAL: if it has not been built (e.g. a
 // `next dev` that skips it), we WARN and skip rather than fail — the Full-text tool then
 // surfaces a clear "bundle unavailable" state at runtime and degrades gracefully.
-const textSrc = join(here, "..", "..", "..", "crates", "sparq-text-wasm", "pkg");
-const textDest = join(dest, "text");
-const textFiles = ["sparq_text_wasm.js", "sparq_text_wasm_bg.wasm"];
-
-try {
-  await access(join(textSrc, "sparq_text_wasm_bg.wasm"));
-  await mkdir(textDest, { recursive: true });
-  for (const f of textFiles) {
-    await copyFile(join(textSrc, f), join(textDest, f));
+// Forms uses the same loading and hashing scheme.
+for (const name of ["text", "forms"]) {
+  const source = join(here, "..", "..", "..", "crates", `sparq-${name}-wasm`, "pkg");
+  const directory = join(dest, name);
+  const stem = `sparq_${name}_wasm`;
+  const runtime = [`${stem}.js`, `${stem}_bg.wasm`];
+  // Never serve a previous build when this one lacks an optional bundle.
+  await rm(directory, { recursive: true, force: true });
+  try {
+    for (const file of runtime) await access(join(source, file));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    console.warn(`[sync-wasm] Missing ${name} bundle. Build it in js/ with npm run build:${name}-wasm`);
+    continue;
   }
-  await rmStale(join(textDest, "sparq_text_wasm.d.ts"));
-  console.log(
-    `[sync-wasm] copied ${textFiles.length} files → public/wasm/text/ (W-text)`,
-  );
-  // [SONNET-4.6] sq-b66fc — hash W-text runtime files.
-  for (const f of textFiles) {
-    const destPath = join(textDest, f);
-    const hash = await hashFile(destPath);
-    const hashed = hashedName(f, hash);
-    await copyFile(destPath, join(textDest, hashed));
-    manifest[`text/${f}`] = hashed;
+  await mkdir(directory, { recursive: true });
+  for (const file of runtime) {
+    const path = join(source, file);
+    const hashed = hashedName(file, await hashFile(path));
+    await copyFile(path, join(directory, file));
+    await copyFile(path, join(directory, hashed));
+    manifest[`${name}/${file}`] = hashed;
   }
-} catch {
-  console.warn(
-    `[sync-wasm] W-text bundle not found at ${textSrc}; the Full-text tool will not run\n` +
-      `            live. Build it:  (cd ../../js && npm run build:text-wasm)`,
-  );
+  console.log(`[sync-wasm] copied ${name} bundle → public/wasm/${name}/`);
 }
 
 // [HAIKU-4.5] sq-9ifq4 — also sync the tier-b "W-rsp" bundle that powers the Streaming tool
