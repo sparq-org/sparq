@@ -2128,8 +2128,8 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     // before opening the scan so the indexed join can read it just once.
     let mut postings: Vec<_> = input.rows.iter().collect();
     postings.sort_by_key(|row| row[k]);
-    let groups = postings.chunk_by(|a, b| a[k] == b[k]);
-    let distinct = groups.clone().count();
+    let groups = || postings.chunk_by(|a, b| a[k] == b[k]);
+    let distinct = groups().count();
     if prefer_indexed_probe(postings.len(), distinct) {
         return None;
     }
@@ -2159,7 +2159,7 @@ fn project_sparse_matches(graph: &Graph, p: &Prepared, input: &Bindings) -> Opti
     // Iterate the matching triples first, just as the hash probe would do.
     let mut data = scan.rows.as_ref();
     let mut rows = Vec::new();
-    'groups: for group in groups {
+    'groups: for group in groups() {
         if budget::exhausted(rows.len()) {
             break;
         }

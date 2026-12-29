@@ -134,13 +134,22 @@ right export with no extra step.
 
 ### Browser smoke tests (Playwright)
 
-`e2e/` holds headless-browser smoke tests driven by Playwright against a real `next dev`
-server (config: `playwright.config.ts`). The first time, install the browser:
+`e2e/` holds headless-browser smoke tests driven by Playwright (config: `playwright.config.ts`),
+by default against a real `next dev` server. The first time, install the browser:
 
 ```bash
 npx playwright install chromium
 npm run test:e2e
 ```
+
+CI tests the static export instead, in parallel. To do the same (it needs the wasm bundle):
+
+```bash
+npm run build && npm run build:dev-react
+SPARQ_E2E_EXPORT=1 npm run test:e2e
+```
+
+The second export has development React, whose console warnings the console-asserting specs check.
 
 Coverage spans the critical site flows. **Critical-flow smoke** (bead sq-jp7ry, issue #835):
 `home-smoke.spec.ts` asserts the home hero + primary nav boot with zero console errors;
@@ -157,9 +166,8 @@ report. The
 waits for the *Prover ready* pill, and asserts the first **Generate ZK proof** click pays no
 cold start (observed via a test-only `window.__zkProverColdStarts` counter — pure observability).
 The wasm-engine specs (`try-query`, `shacl-*`, `repl-results`) `test.skip` when the wasm bundle
-is absent, so the **light** CI lane (no Rust toolchain) stays green; they run in full once
-`npm run sync-wasm` has synced a `build:wasm` bundle. CI runs this lane on site-touching PRs
-(`.github/workflows/site-e2e.yml`); Playwright outputs (`test-results/`, `playwright-report/`,
+is absent; they run in full once `npm run sync-wasm` has synced a `build:wasm` bundle, as in CI.
+CI runs this lane on site-touching pushes to `main` (`.github/workflows/site-e2e.yml`); Playwright outputs (`test-results/`, `playwright-report/`,
 the browser cache) are git-ignored.
 
 ## Papers (the academic paper factory)

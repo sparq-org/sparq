@@ -158,7 +158,7 @@ pub fn assemble_leakage_envelope(
 /// The honest label for what a disclosed `operand` reveals: a global IRI reveals the bound IRI's
 /// predicate (the membership key); a predicate operand reveals that predicate's bindings. Either
 /// way, the *predicate id* is the unit of disclosure recorded in the envelope.
-fn operand_disclosure_label(operand: &Operand) -> String {
+pub(crate) fn operand_disclosure_label(operand: &Operand) -> String {
     match operand {
         // A global-IRI operand reveals which predicate it binds (e.g. the membership key on the
         // flat IRI). The empty-predicate case (an IRI binding no specific predicate) records the
