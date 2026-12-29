@@ -7,13 +7,12 @@
  "joined": "2026-12-29T18:08:07.412710+00:00",
  "hold_from": "2026-12-29T20:11:58.464880+00:00",
  "reruns": 2,
- "built_with": "",
+ "built_with": "4103d2232e0d2d1f5e62207d58ec23b4ecc06d4d",
  "fixes_main": "",
- "note": "NOT MERGED #7862: main changed crates/sparq-conformance/ crates/sparq-server/ crates/sparq-solid/ since the green run. Test with current main and pass BUILT_WITH=<that main sha>, or update and review the head. The three retries are used up. Update and review the head.",
+ "note": "",
  "side_check_ok": "",
  "requested": [
   52582201119,
   3
- ],
- "state": "stuck"
+ ]
 }
