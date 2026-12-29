@@ -109,6 +109,48 @@ paths = [
 ]
 
 [[suite]]
+workflow = "zk-exact-engine.yml"
+hours = 24
+paths = [
+  "crates/sparq-zk-exact/**",
+  "crates/sparq-core/**",
+  "crates/sparq-engine/**",
+  "crates/sparq-substrate/**",
+  "crates/sparq-merkle-suite/**",
+  "crates/sparq-canon/**",
+  "crates/sparq-zk/**",
+  "vendor/spargebra/**",
+  "vendor/spargebra-shim/**",
+  # The JSON exchange and routing examples build the answers adapter.
+  "crates/sparq-jsonld/**",
+  "crates/sparq-query-protocol/**",
+  "crates/sparq-vc/**",
+  "crates/sparq-zk-compose/**",
+  "crates/sparq-zk-query/**",
+  "crates/sparq-zkrdf/**",
+  "zk/sparql-evaluator/model/**",
+  "proof-methods/answers/**",
+  "proof-methods/disclosed/**",
+  "proof-methods/tee/**",
+  "proof-methods/Cargo.toml",
+  "proof-methods/Cargo.lock",
+  "proof-methods/bench-routing.sh",
+  "proof-methods/check_routing.py",
+  "proof-methods/routing-fixtures.json",
+  "proof-methods/routing_output.rs",
+  "scripts/check-exact-tests.py",
+  "scripts/tests/test_exact_json.sh",
+  "scripts/tests/test_exact_blinding.py",
+  "scripts/tests/test_bench_routing.py",
+  "scripts/tests/test_exact_routing.sh",
+  ".cargo/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".github/workflows/zk-exact-engine.yml",
+]
+
+[[suite]]
 workflow = "zk-native-composition.yml"
 hours = 3
 # Equal to the inputs in scripts/ci_native_composition_paths.py (a test checks it).
@@ -142,6 +184,8 @@ paths = [
   "crates/sparq-engine/**",
   "crates/sparq-substrate/**",
   "proof-methods/**",
+  "crates/sparq-zk-exact/**",
+  "crates/sparq-merkle-suite/**",
   "crates/sparq-zk-query/**",
   "crates/sparq-zkrdf/**",
   "zk/sparql-evaluator/model/**",

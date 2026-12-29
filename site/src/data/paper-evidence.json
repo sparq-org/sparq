@@ -239,21 +239,21 @@
       "note": "Number of first-party crates carrying at least one counted unsafe site in bench/unsafe-snapshot.json. Five of them (sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc) ALSO carry a source forbid(unsafe_code): sparq-py's is conditional on the arrow feature being off, and the counted sites of the other four are allocators in tests or examples, outside the crate root the attribute covers. A machine-independent partition of the workspace, not a measurement. See compliance/memsafety/evidence.md MS-1 for the per-crate accounting."
     },
     "memsafety.forbid_crates": {
-      "value": 62,
+      "value": 63,
       "unit": "crates",
       "environment": "canonical",
       "kind": "unsafe-surface-partition",
       "family": "memory-safety attestation",
-      "source": "compliance/memsafety/evidence.md MS-1 (grep -rlE '^\\s*#!?\\[[^]]*forbid\\(unsafe_code\\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l); 62 of 84 workspace crates",
+      "source": "compliance/memsafety/evidence.md MS-1 (grep -rlE '^\\s*#!?\\[[^]]*forbid\\(unsafe_code\\)' crates/ --include='*.rs' | sed 's#crates/##;s#/.*##' | sort -u | wc -l); 63 of 85 workspace crates",
       "binding": {
         "kind": "doc-anchor",
         "file": "compliance/memsafety/evidence.md",
-        "quote": "→ **62 crates** carry a `forbid(unsafe_code)` attribute in their source"
+        "quote": "→ **63 crates** carry a `forbid(unsafe_code)` attribute in their source"
       },
-      "note": "Number of first-party crates carrying a source forbid(unsafe_code) attribute; sparq-py is conditional — forbid without the arrow feature, deny-level with it. Deterministic and machine-independent (a de-duplicated attribute grep over committed code). The forbid set (62) and the unsafe-bearing set (12) OVERLAP on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, so they do NOT sum to the 84 total — see evidence.md MS-1. The binding checks the number stated in evidence.md; the grep in `source` is what regenerates it."
+      "note": "Number of first-party crates carrying a source forbid(unsafe_code) attribute; sparq-py is conditional — forbid without the arrow feature, deny-level with it. Deterministic and machine-independent (a de-duplicated attribute grep over committed code). The forbid set (63) and the unsafe-bearing set (12) OVERLAP on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, so they do NOT sum to the 85 total — see evidence.md MS-1. The binding checks the number stated in evidence.md; the grep in `source` is what regenerates it."
     },
     "memsafety.total_crates": {
-      "value": 84,
+      "value": 85,
       "unit": "crates",
       "environment": "canonical",
       "kind": "unsafe-surface-partition",
@@ -263,7 +263,7 @@
         "kind": "path-count",
         "file": "crates/*/Cargo.toml"
       },
-      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (62) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 84 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
+      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (63) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 85 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
     },
     "memsafety.unsafe_sites_core": {
       "value": 49,
