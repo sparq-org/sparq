@@ -2379,6 +2379,9 @@ fn trust_authz_decide_blocking(
     // are injected INTO the pod dataset for materialisation, exactly as the design specifies.
     // Build the store over the original dataset, or over a fork of the server's store, with
     // admitted facts injected.
+    if base.is_some() {
+        all_admitted.retain(is_ground);
+    }
     let admitted_count = all_admitted.len();
     let admitted_source = all_admitted.first().map(|f| f.issuer.as_str().to_owned());
     let built;
@@ -2482,27 +2485,30 @@ fn write_admitted<'a>(
     Ok(())
 }
 
+/// Whether an admitted fact mentions no blank node. One in a credential names nothing in the
+/// server's store but could share a label with one of its nodes, so such a fact is not added.
+#[cfg(feature = "solid-authz-trust")]
+fn is_ground(fact: &sparq_trust::AdmittedFact) -> bool {
+    use oxrdf::{NamedOrBlankNode, Term};
+    matches!(fact.triple.subject, NamedOrBlankNode::NamedNode(_))
+        && matches!(fact.triple.object, Term::NamedNode(_) | Term::Literal(_))
+}
+
 /// The server's own store with `admitted` facts added, materialised for one request. `base` is
 /// the shared view of the pinned generation. It is only forked, and [`PodStore::new`] strips the
 /// fork's own copy of the auth view before it is rebuilt.
 ///
-/// A blank node in a credential names nothing in the server's store but could share a label with
-/// one of its nodes, so a fact that mentions one is left out.
+/// The facts must be ones [`is_ground`] keeps.
 #[cfg(feature = "solid-authz-trust")]
 fn overlay_admitted(
     base: &PodStore,
     requested_view: Option<AuthView>,
     admitted: &[sparq_trust::AdmittedFact],
 ) -> Result<PodStore, ServerViewError> {
-    use oxrdf::{NamedOrBlankNode, Term};
-    let ground = admitted.iter().filter(|fact| {
-        matches!(fact.triple.subject, NamedOrBlankNode::NamedNode(_))
-            && matches!(fact.triple.object, Term::NamedNode(_) | Term::Literal(_))
-    });
     // Inferred before any fact is added, so an admitted fact never switches the model.
     let view = requested_view.unwrap_or_else(|| infer_graph_view(base.graph()));
     let mut nquads = String::new();
-    write_admitted(&mut nquads, ground).map_err(|_| ServerViewError::Materialize(None))?;
+    write_admitted(&mut nquads, admitted.iter()).map_err(|_| ServerViewError::Materialize(None))?;
     let mut graph = base.graph().fork();
     graph
         .apply_delta_nquads(&nquads, "")
@@ -5165,8 +5171,9 @@ mod build_pool_tests {
         base.set_auth_budget(budget);
         base.materialize_wac().unwrap();
 
-        let overlay =
-            overlay_admitted(&base, None, &[fact(bob.clone()), fact(blank.clone())]).unwrap();
+        let mut admitted = vec![fact(bob.clone()), fact(blank.clone())];
+        admitted.retain(is_ground);
+        let overlay = overlay_admitted(&base, None, &admitted).unwrap();
         let doc = Term::NamedNode(NamedNode::new("https://pod.ex/groups").unwrap());
         let members = overlay.graph().named_graph(&doc).expect("the fact's document");
         assert_eq!(members.len(), 1);
@@ -5175,6 +5182,23 @@ mod build_pool_tests {
         assert_eq!(overlay.auth_budget(), budget);
         assert!(base.graph().named_graph(&doc).is_none());
         assert!(base.graph().id_of(&bob).is_none());
+
+        // A fact about a node of an `.acr` document does not make this WAC store an ACP one.
+        let mut in_acr = fact(bob);
+        in_acr.triple.subject = NamedNode::new("https://pod.ex/x.acr#me").unwrap().into();
+        let overlay = overlay_admitted(&base, None, &[in_acr]).unwrap();
+        assert!(graph_view_is_acp(overlay.graph()), "the document now looks like ACP");
+        let alice = sparq_solid::Session {
+            agent: Some("https://alice.ex/card#me"),
+            client: None,
+            issuer: None,
+            now: None,
+        };
+        let readable = |s: &PodStore| s.accessible(&alice, sparq_solid::Mode::Read);
+        assert!(!readable(&base).is_empty());
+        for graph in readable(&base) {
+            assert!(readable(&overlay).contains(&graph), "{graph}");
+        }
     }
 
     /// A trust decision over the server's store that a restore overtakes is refused, not

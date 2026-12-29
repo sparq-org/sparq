@@ -483,6 +483,65 @@ fn explicit_rules_are_cached_and_outlive_a_policy_change() {
     assert_eq!(present(&mut store, &cred, NOW), (0, false));
 }
 
+/// Rules parsed afresh for each presentation are the same rules under new blank-node labels:
+/// they replace the verdict they repeat, so verdicts do not pile up.
+#[test]
+fn explicit_rules_parsed_afresh_replace_their_verdict() {
+    let (sk, pk) = gov_key();
+    let mut store = wac_store();
+    let cred = signed_cred(&sk, "25");
+    for _ in 0..3 {
+        let rules = gov_age_rules(GOV_ISSUER, &pk);
+        let out = store
+            .admit_trust_credential_static(&cred, &rules, &iri(RESOURCE_X), ACR_ABAC_RULE)
+            .unwrap();
+        assert_eq!(out.installed_count, 1);
+        assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    }
+    assert_eq!(store.revoke_trust_credential(&cred).unwrap(), 1);
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
+/// Replacing the whole policy retracts what the policy admitted, not what a caller did under
+/// its own rules.
+#[test]
+fn replacing_the_policy_leaves_explicit_grants() {
+    let (_, pk) = gov_key();
+    let (mut store, cred) = policy_store();
+    present(&mut store, &cred, NOW);
+    store
+        .admit_trust_credential_static(&cred, &gov_age_rules(GOV_ISSUER, &pk), &iri(RESOURCE_X), ACR_ABAC_RULE)
+        .unwrap();
+    assert_eq!(store.set_trust_store(TrustStore::default()).unwrap(), 1);
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(store.revoke_trust_credential(&cred).unwrap(), 1);
+}
+
+/// An access-control write that rebuilds only its own origin drops trust grants too, and the
+/// credential presented again gets its grant back.
+#[test]
+fn a_scoped_rebuild_drops_trust_grants() {
+    let acl = |pod: &str, agent: &str| {
+        let ns = "http://www.w3.org/ns/auth/acl#";
+        format!(
+            "<{pod}.acl#a> a <{ns}Authorization> ; <{ns}default> <{pod}> ; \
+             <{ns}accessTo> <{pod}> ; <{ns}agent> <{agent}> ; <{ns}mode> <{ns}Read> ."
+        )
+    };
+    let (mut store, cred) = policy_store();
+    let write = |store: &mut PodStore, pod: &str, agent: &str| {
+        store.put_acl(&format!("{pod}.acl"), &acl(pod, agent), "turtle").unwrap();
+        store.last_rebuild().unwrap().scoped_origins
+    };
+    write(&mut store, "https://p1.ex/", ALICE);
+    write(&mut store, "https://p2.ex/", ALICE);
+    assert_eq!(present(&mut store, &cred, NOW), (1, false));
+    assert!(write(&mut store, "https://p1.ex/", JESSE).is_some(), "the rebuild was scoped");
+    assert!(!reads(&store, JESSE, RESOURCE_X, NOW));
+    assert_eq!(present(&mut store, &cred, NOW), (1, false), "not answered from the old verdict");
+    assert!(reads(&store, JESSE, RESOURCE_X, NOW));
+}
+
 /// Retracting the only grant of a materialized view leaves "nothing granted", not
 /// "never materialized".
 #[test]

@@ -269,7 +269,10 @@ impl PodStore {
     /// installs them, holder and freshness re-checked per request, and are limited to
     /// `target`. Presenting the same credential again
     /// answers from the remembered verdict ([`TrustStaticOutcome::cached`]) until something
-    /// it rests on changes; see the module docs for what retracts one.
+    /// it rests on changes; see the module docs for what retracts one. The store does not
+    /// hold `abac_rule_n3`, so presenting the credential under another rule text is a second
+    /// admission beside the first. After tightening a rule, retract what it admitted with
+    /// [`PodStore::revoke_trust_credential`] or a static re-materialization.
     ///
     /// `now_unix_secs` is the trusted current time. It decides which certification windows
     /// are open, and only a grant in its validity period at that time is installed.
@@ -384,9 +387,9 @@ impl PodStore {
             v.from_store == now.is_some()
                 && v.target == *target
                 && v.abac_rule_n3 == abac_rule_n3
-                // Two explicit rule lists are two admissions; a policy has one at a time.
-                && (v.from_store || v.rules == rules)
         };
+        // Two explicit rule lists are two admissions; a policy has one at a time.
+        let same_rules = |v: &TrustVerdict| v.from_store || v.rules == rules;
         let lapsed = |v: &TrustVerdict| now.is_some_and(|now| v.lapsed(now));
         if self.may_install_grants() {
             let known = self
@@ -440,11 +443,18 @@ impl PodStore {
         // same credential: one that copies another's claims without its signature must not
         // retract that other's grant. An admitted credential is signed, so it also replaces
         // a verdict on a re-encoding of itself, and the ledger holds one per credential.
-        let admitted = verdict.as_ref().map(|v| (v.evidence, v.credential.issued_at_unix_secs));
+        // The same holds for explicit rules parsed afresh: their blank nodes are renamed, so
+        // the lists differ, but the verdict is the one that has the same grants.
+        let admitted = verdict
+            .as_ref()
+            .map(|v| (v.evidence, v.credential.issued_at_unix_secs, v.heads.clone()));
         let superseded = |v: &TrustVerdict| {
-            same_request(v)
-                && (v.credential == *credential
-                    || admitted == Some((v.evidence, v.credential.issued_at_unix_secs)))
+            let replaced = admitted.as_ref().is_some_and(|(evidence, issued_at, heads)| {
+                *evidence == v.evidence
+                    && *issued_at == v.credential.issued_at_unix_secs
+                    && (same_rules(v) || *heads == v.heads)
+            });
+            same_request(v) && (replaced || (v.credential == *credential && same_rules(v)))
         };
         self.change_trust_grants(|v| lapsed(v) || superseded(v), verdict)?;
         Ok(TrustStaticOutcome { conditional_grants: grants, installed_count, cached: false })

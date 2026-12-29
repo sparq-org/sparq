@@ -1237,8 +1237,8 @@ SAME `Vec<TrustRule>` the gate consumes:
   materialise-time path under the **store's own trust policy**. Load the policy once with
   `set_trust_store(TrustStore)` or one document at a time with `put_trust_document` /
   `revoke_trust_document`. The call derives the effective (narrowed) rules for `target` and
-  installs the grants as the static path below does; with no document covering `target` nothing
-  is admitted. A repeat of the same admission is answered from the remembered verdict
+  installs the grants as the static path below does; with no server-wide document nothing
+  is admitted, since a container's document only narrows it. A repeat of the same admission is answered from the remembered verdict
   (`TrustStaticOutcome::cached`), without re-checking the signature or rebuilding the view. A
   verdict is remembered under the auth-view epoch and `AdmissionCacheKey`, and is reused only
   while the credential, the effective rules, the target and the ABAC rule are unchanged and its
@@ -1248,7 +1248,10 @@ SAME `Vec<TrustRule>` the gate consumes:
     `revoke_trust_credential(credential)` retracts one credential's grants, and so does
     presenting it again with `revoked` set. A lapsed grant already denies at the next request,
     whether or not anything retracts it. Each of these calls returns how many verdicts it
-    retracted. Rebuilding the auth view (`materialize_wac`/`_acp`, an ODRL refresh) drops trust
+    retracted. A changed `abac_rule_n3` retracts nothing: the caller holds that rule, so an
+    admission under the new text is a new one and the grants of the old text stay. After
+    tightening the rule, call `revoke_trust_credential` for the credentials admitted under it,
+    or rebuild the view, and present them again. Rebuilding the auth view (`materialize_wac`/`_acp`, an ODRL refresh) drops trust
     grants: present the credential again.
 - **`admit_trust_credential_static(credential, rules, target, abac_rule_n3)`** — the same path
   under rules the caller passes, for a policy kept elsewhere. A policy change in the store does

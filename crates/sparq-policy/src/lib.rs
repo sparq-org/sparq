@@ -45,7 +45,7 @@ pub use compare::{
 };
 pub use eval::{
     cmp_datetime, datetime_status, decide, decide_with_duties, duty_discharged, evaluate,
-    matched_prohibition, prohibition_status, purpose_status, recipient_status, spatial_status,
+    matched_prohibition, names_party, prohibition_status, purpose_status, recipient_status, spatial_status,
     DateTimeMatch, Decision, DutyMode, Permit, ProhibitionStatus, PurposeMatch, RecipientMatch, Request, SpatialMatch, ODRL_COUNT, ODRL_DATETIME, ODRL_PURPOSE,
     ODRL_RECIPIENT, ODRL_SPATIAL,
 };

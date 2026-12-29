@@ -3219,7 +3219,9 @@ impl PodStore {
     /// # Errors
     ///
     /// A policy whose `odrl:conflict` strategy `decide` cannot honour is refused, as is
-    /// one with prohibitions that names more than four `odrl:PartyCollection`s.
+    /// one with prohibitions that names more than four party collections: those its document
+    /// identifies as an `odrl:PartyCollection`, and those a membership was recorded in
+    /// ([`PodStore::add_odrl_party_membership`]).
     #[cfg(feature = "odrl-bridge")]
     pub fn attach_odrl_policy(&mut self, policy: sparq_policy::ValidatedPolicy) -> Result<(), String> {
         self.odrl.attach(policy)
@@ -3235,16 +3237,29 @@ impl PodStore {
 
     /// Record `party odrl:partOf collection` as evidence on every request `party` makes, so
     /// a permission for the collection's members covers it and one excluding them does not.
-    /// A membership that is not recorded counts as unknown, not as false.
+    /// A membership that is not recorded counts as unknown, not as false: a prohibition on a
+    /// collection applies to every authenticated agent. Recording a member of an IRI makes it
+    /// a party collection in every attached policy that names it. Until then a policy that
+    /// does not declare it an `odrl:PartyCollection` is read as naming a single party.
+    ///
+    /// # Errors
+    ///
+    /// Refused, recording nothing, when an attached policy with prohibitions would then name
+    /// more than four party collections.
     #[cfg(feature = "odrl-bridge")]
-    pub fn add_odrl_party_membership(&mut self, party: impl Into<String>, collection: impl Into<String>) {
-        self.odrl.party_memberships.add(party.into(), collection.into());
+    pub fn add_odrl_party_membership(
+        &mut self,
+        party: impl Into<String>,
+        collection: impl Into<String>,
+    ) -> Result<(), String> {
+        self.odrl.add_party_membership(party.into(), collection.into())
     }
 
-    /// Withdraw the evidence [`PodStore::add_odrl_party_membership`] recorded.
+    /// Withdraw the evidence [`PodStore::add_odrl_party_membership`] recorded. The party's
+    /// membership is then unknown again; the collection stays one.
     #[cfg(feature = "odrl-bridge")]
     pub fn remove_odrl_party_membership(&mut self, party: &str, collection: &str) {
-        self.odrl.party_memberships.remove(party, collection);
+        self.odrl.remove_party_membership(party, collection);
     }
 
     /// Withdraw the `asset odrl:partOf collection` evidence recorded by

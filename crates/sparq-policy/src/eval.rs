@@ -1600,6 +1600,28 @@ fn compare_recipient(actual: &Value, op: Operator, bound: &Value, request: &Requ
     }
 }
 
+/// Whether `party` is named by `policy` where a party-membership edge can decide a rule: as
+/// a rule's `odrl:assignee`, or in the bound of an `odrl:recipient` constraint. For any
+/// other IRI, whether the requester is a member of it changes no decision.
+pub fn names_party(policy: &Policy, party: &str) -> bool {
+    fn atomic(c: &Constraint, party: &str) -> bool {
+        c.left == ODRL_RECIPIENT
+            && (c.right.as_str() == party || c.right.any_set_member(|m| m == party))
+    }
+    fn logical(l: &LogicalConstraint, party: &str) -> bool {
+        l.operands.iter().any(|o| match o {
+            ConstraintNode::Atomic(c) => atomic(c, party),
+            ConstraintNode::SharedAtomic(c) => atomic(c, party),
+            ConstraintNode::Compound(l) => logical(l, party),
+        })
+    }
+    policy.permissions.iter().chain(&policy.prohibitions).any(|r| {
+        r.assignee.as_deref() == Some(party)
+            || r.constraints.iter().any(|c| atomic(c, party))
+            || r.logical_constraints.iter().any(|l| logical(l, party))
+    })
+}
+
 /// The *actual* world value a constraint's `leftOperand` is compared against, or
 /// `None` when the request supplies no evidence for that dimension (⇒ unprovable /
 /// fail-closed). sq-5037.

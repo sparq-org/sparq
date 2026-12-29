@@ -28,7 +28,8 @@
 //!   [`Mode::Write`], since either mode can change the resource.
 //!
 //! Recorded party memberships are known to hold; an agent may also have others nobody
-//! recorded. So when a policy names an `odrl:PartyCollection` a prohibition applies if it
+//! recorded. So when a policy names a party collection (one its document identifies as an
+//! `odrl:PartyCollection`, or one a membership was recorded in) a prohibition applies if it
 //! applies under any membership the agent could have, and a permission grants only if it
 //! permits under every one: a prohibition on a collection applies to every authenticated
 //! agent, as the materializing bridge's denies do, one excluding a collection spares only
@@ -38,7 +39,7 @@
 //! `urn:sparq:` graphs are never touched, so an attached policy cannot lock an owner out
 //! of their own rules. Policies whose `odrl:conflict` strategy `decide` cannot honour, and
 //! policies with prohibitions naming more than four party collections, are refused at
-//! attach time.
+//! attach time. A membership that would take an attached policy past four is refused too.
 //!
 //! Every [`crate::PodStore`] entry point that authorizes a session consults one gate:
 //! the cached set behind `accessible`, the views, queries and `wac_allow`; point
@@ -46,8 +47,10 @@
 
 use crate::authindex::{Mode, Session};
 use oxrdf::NamedNode;
-use sparq_policy::{conflict_admissibility, decide, matched_prohibition, Request, ValidatedPolicy};
-use std::collections::HashMap;
+use sparq_policy::{
+    conflict_admissibility, decide, matched_prohibition, names_party, Request, ValidatedPolicy,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 const ODRL_NS: &str = "http://www.w3.org/ns/odrl/2/";
@@ -76,15 +79,20 @@ fn named_change_policy(policy: &ValidatedPolicy) -> Option<ValidatedPolicy> {
 }
 
 /// The most party collections a policy with prohibitions may name: every subset of them
-/// is evaluated per request, so a larger policy is refused at attach time.
+/// is evaluated per request, so a larger policy is refused.
 const MAX_PARTY_COLLECTIONS: usize = 4;
 
 /// Whether a prohibition of `policy` applies to `req`. A membership `req` does not
 /// evidence is unknown, so when the policy names party collections the prohibition applies
 /// if it applies under any membership the agent could have (its evidenced ones and any
-/// subset of those collections). `attach` keeps that at most [`MAX_PARTY_COLLECTIONS`]
-/// collections.
-fn prohibited(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> bool {
+/// subset of `collections`). A policy with prohibitions has at most
+/// [`MAX_PARTY_COLLECTIONS`] of them.
+fn prohibited(
+    policy: &ValidatedPolicy,
+    collections: &[String],
+    req: &Request,
+    agent: Option<&str>,
+) -> bool {
     if policy.prohibitions.is_empty() {
         return false;
     }
@@ -92,16 +100,12 @@ fn prohibited(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> b
         return true;
     }
     let Some(agent) = agent else { return false };
-    let collections: Vec<&str> = policy.party_collections.iter().map(String::as_str).collect();
-    if collections.is_empty() {
-        return false;
-    }
     (1u32..1 << collections.len()).any(|mask| {
         let member_of = collections
             .iter()
             .enumerate()
             .filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, c)| (agent, *c));
+            .map(|(_, c)| (agent, c.as_str()));
         matched_prohibition(policy, &req.clone().with_party_memberships(member_of)).is_some()
     })
 }
@@ -109,13 +113,17 @@ fn prohibited(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> b
 /// Whether `policy` permits `req` through [`decide`] whatever party memberships the
 /// agent has. A membership `req` does not evidence is unknown, so when the policy names
 /// party collections every membership the agent could have (its evidenced ones and each
-/// subset of those collections) must permit; a policy naming more than
+/// subset of `collections`) must permit; a policy naming more than
 /// [`MAX_PARTY_COLLECTIONS`] never grants.
-fn permitted(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> bool {
+fn permitted(
+    policy: &ValidatedPolicy,
+    collections: &[String],
+    req: &Request,
+    agent: Option<&str>,
+) -> bool {
     if policy.permissions.is_empty() {
         return false;
     }
-    let collections: Vec<&str> = policy.party_collections.iter().map(String::as_str).collect();
     if collections.len() > MAX_PARTY_COLLECTIONS {
         return false;
     }
@@ -128,7 +136,7 @@ fn permitted(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> bo
             .iter()
             .enumerate()
             .filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, c)| (agent, *c));
+            .map(|(_, c)| (agent, c.as_str()));
         decide(policy, &req.clone().with_party_memberships(member_of)).allow
     })
 }
@@ -137,17 +145,50 @@ fn permitted(policy: &ValidatedPolicy, req: &Request, agent: Option<&str>) -> bo
 /// evidence (`member odrl:partOf collection`) each request carries.
 #[derive(Debug, Clone, Default)]
 pub struct OdrlEnforcement {
-    policies: Vec<Arc<ValidatedPolicy>>,
-    /// Each attached policy with only the permissions that name a change action
-    /// ([`CHANGE_GRANT_ACTIONS`]) itself, same index as `policies`: the policies `Write`
-    /// and `Append` are granted from, so a broader action such as `odrl:use` grants
-    /// neither.
-    change_policies: Vec<Option<Arc<ValidatedPolicy>>>,
+    policies: Vec<Attached>,
     /// `asset -> collections`. A rule's target test only consults the edges of the
     /// request's own target, so a request carries exactly that asset's edges.
     pub(crate) asset_memberships: Memberships,
     /// The same for parties; a request carries the edges of its own agent.
-    pub(crate) party_memberships: Memberships,
+    party_memberships: Memberships,
+    /// Every collection a party membership was recorded in since the policies were last
+    /// detached. Withdrawing a membership keeps its collection here: the agent is then not
+    /// known to be a member, which is not evidence that it is none.
+    party_collections: BTreeSet<String>,
+}
+
+/// One attached policy.
+#[derive(Debug, Clone)]
+struct Attached {
+    policy: Arc<ValidatedPolicy>,
+    /// The policy with only the permissions that name a change action
+    /// ([`CHANGE_GRANT_ACTIONS`]) itself: the one `Write` and `Append` are granted from, so
+    /// a broader action such as `odrl:use` grants neither.
+    change: Option<Arc<ValidatedPolicy>>,
+    /// The party collections it names: the ones its document identifies, and the ones a
+    /// membership was recorded in.
+    collections: Vec<String>,
+}
+
+impl Attached {
+    /// Whether `collection` is one the policy names and `collections` does not hold yet.
+    fn gains(&self, collection: &str) -> bool {
+        !self.collections.iter().any(|c| c == collection)
+            && names_party(&self.policy, collection)
+    }
+}
+
+/// Refuse a policy with prohibitions that names `collections` party collections when that is
+/// more than [`MAX_PARTY_COLLECTIONS`].
+fn check_collections(policy: &ValidatedPolicy, collections: usize) -> Result<(), String> {
+    if policy.prohibitions.is_empty() || collections <= MAX_PARTY_COLLECTIONS {
+        return Ok(());
+    }
+    Err(format!(
+        "a policy with prohibitions may name at most {MAX_PARTY_COLLECTIONS} party \
+         collections; <{}> would name {collections}",
+        policy.iri.as_deref().unwrap_or_default()
+    ))
 }
 
 /// `member -> collections`.
@@ -188,17 +229,43 @@ impl OdrlEnforcement {
     /// [`MAX_PARTY_COLLECTIONS`] party collections.
     pub(crate) fn attach(&mut self, policy: ValidatedPolicy) -> Result<(), String> {
         conflict_admissibility(&policy)?;
-        if !policy.prohibitions.is_empty() && policy.party_collections.len() > MAX_PARTY_COLLECTIONS
-        {
-            return Err(format!(
-                "a policy with prohibitions may name at most {MAX_PARTY_COLLECTIONS} party \
-                 collections; this one names {}",
-                policy.party_collections.len()
-            ));
-        }
-        self.change_policies.push(named_change_policy(&policy).map(Arc::new));
-        self.policies.push(Arc::new(policy));
+        let recorded = self.party_collections.iter().filter(|c| {
+            !policy.party_collections.contains(*c) && names_party(&policy, c)
+        });
+        let collections: Vec<String> =
+            policy.party_collections.iter().chain(recorded).cloned().collect();
+        check_collections(&policy, collections.len())?;
+        self.policies.push(Attached {
+            change: named_change_policy(&policy).map(Arc::new),
+            policy: Arc::new(policy),
+            collections,
+        });
         Ok(())
+    }
+
+    /// Record that `party` is a member of `collection`, which every attached policy naming
+    /// `collection` then reads as a party collection. Refused, changing nothing, when that
+    /// takes a policy with prohibitions past [`MAX_PARTY_COLLECTIONS`].
+    pub(crate) fn add_party_membership(
+        &mut self,
+        party: String,
+        collection: String,
+    ) -> Result<(), String> {
+        if !self.party_collections.contains(&collection) {
+            for p in self.policies.iter().filter(|p| p.gains(&collection)) {
+                check_collections(&p.policy, p.collections.len() + 1)?;
+            }
+            for p in self.policies.iter_mut().filter(|p| p.gains(&collection)) {
+                p.collections.push(collection.clone());
+            }
+            self.party_collections.insert(collection.clone());
+        }
+        self.party_memberships.add(party, collection);
+        Ok(())
+    }
+
+    pub(crate) fn remove_party_membership(&mut self, party: &str, collection: &str) {
+        self.party_memberships.remove(party, collection);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -239,12 +306,12 @@ impl OdrlEnforcement {
             Mode::Control => return false,
         };
         // Permission-only policies cannot remove a mode, so they cost nothing here.
-        if !Self::governs(target) || self.policies.iter().all(|p| p.prohibitions.is_empty()) {
+        if !Self::governs(target) || self.policies.iter().all(|p| p.policy.prohibitions.is_empty()) {
             return false;
         }
         actions.iter().any(|a| {
             let req = self.request(a, target, s);
-            self.policies.iter().any(|p| prohibited(p, &req, s.agent))
+            self.policies.iter().any(|p| prohibited(&p.policy, &p.collections, &req, s.agent))
         })
     }
 
@@ -269,17 +336,19 @@ impl OdrlEnforcement {
         {
             return false;
         }
-        let permits = |p: &ValidatedPolicy, action: &str| {
-            permitted(p, &self.request(action, target, s), s.agent)
+        // Whether `policy`, an attached one or its narrowed form, permits every action.
+        let permits = |policy: &ValidatedPolicy, of: &Attached, actions: &[&str]| {
+            actions.iter().all(|a| {
+                permitted(policy, &of.collections, &self.request(a, target, s), s.agent)
+            })
+        };
+        let changes = |actions: &[&str]| {
+            self.policies.iter().any(|p| p.change.as_ref().is_some_and(|c| permits(c, p, actions)))
         };
         match mode {
-            Mode::Read => self.policies.iter().any(|p| permits(p, "read")),
-            Mode::Write => self
-                .change_policies
-                .iter()
-                .flatten()
-                .any(|p| permits(p, "modify") && permits(p, "delete")),
-            Mode::Append => self.change_policies.iter().flatten().any(|p| permits(p, "append")),
+            Mode::Read => self.policies.iter().any(|p| permits(&p.policy, p, &["read"])),
+            Mode::Write => changes(&["modify", "delete"]),
+            Mode::Append => changes(&["append"]),
             Mode::Control => false,
         }
     }
@@ -288,7 +357,7 @@ impl OdrlEnforcement {
     ///
     /// [`grants`]: OdrlEnforcement::grants
     pub(crate) fn has_permissions(&self) -> bool {
-        self.policies.iter().any(|p| !p.permissions.is_empty())
+        self.policies.iter().any(|p| !p.policy.permissions.is_empty())
     }
 
     /// Whether some attached permission could match a request on `target`: one with no
@@ -303,7 +372,7 @@ impl OdrlEnforcement {
         };
         self.policies
             .iter()
-            .flat_map(|p| p.permissions.iter())
+            .flat_map(|p| p.policy.permissions.iter())
             .any(|r| r.target.as_deref().is_none_or(covers))
     }
 

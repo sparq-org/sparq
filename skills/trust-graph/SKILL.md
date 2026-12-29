@@ -135,7 +135,11 @@ Field-by-field, each is a **ceiling** the closure can only narrow, never widen:
 - `trust:scope` — the resource ceiling. A certification narrows WHO and WHAT-TYPE, never
   widens WHERE: the derived rule inherits the anchor's resource scope **unchanged**.
 - `trust:freshWithin` (`xsd:duration`) — the staleness ceiling: the derived rule's
-  freshness is `min(anchor.fresh_within, certification window remaining)`. The lexical
+  freshness is `min(anchor.fresh_within, certification window remaining)`. The remaining
+  window shrinks with the clock and is compared with the credential's age, so presenting a
+  credential again later (`PodStore::admit_trust_credential`) can replace its grant by one
+  that ends earlier, or remove it before the certification ends: publish a renewed
+  certification in time. The lexical
   value must be an **exact** day/time duration — `PnDTnHnMnS` (`P30D`, `PT12H`,
   `P1DT2H3M4S`). The nominal `P1Y` / `P6M` designators have no exact seconds value
   without an anchor instant, so they are **rejected fail-closed** (the whole policy is

@@ -1074,6 +1074,42 @@ fn an_unnamed_rule_is_recorded_once() {
     }
 }
 
+// 25d'. The batch call records what the single calls would, and a deny the refresh keeps
+//       because its evidence is missing still names its rule.
+#[test]
+fn batches_and_kept_denies_are_recorded() {
+    let read = Request::new(odrl("read")).on(N1);
+    let pol = policy_of(
+        "urn:pol/b",
+        &[("urn:rule/x", "prohibition", "read", ALICE), ("urn:rule/y", "permission", "read", BOB)],
+    );
+    let mut store = PodStore::new(pod());
+    let requests = [read.clone().by(ALICE), read.clone().by(BOB)];
+    store.materialize_odrl_policy_for_each(&pol, &requests).unwrap();
+    let deny = format!("{AUTH}denyRead");
+    for pass in ["batch", "refresh"] {
+        assert_eq!(origins(&store, ALICE, &deny, N1), pairs(&[("urn:rule/x", "urn:pol/b")]), "{pass}");
+        store.refresh_odrl_grants().unwrap();
+    }
+
+    let gated = |value: &str| {
+        parse_policy_str(
+            &format!(
+                "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:pol/g> a o:Set ; \
+                 o:prohibition <urn:rule/g> . <urn:rule/g> o:action o:read ; o:target <{N1}> ; \
+                 o:constraint [ o:leftOperand o:purpose ; o:operator o:eq ; o:rightOperand <{value}> ] ."
+            ),
+            "turtle",
+        )
+        .unwrap()
+    };
+    let mut store = PodStore::new(pod());
+    let request = read.by(ALICE);
+    assert!(store.materialize_odrl_prohibition(&gated("urn:p/1"), &request).unwrap().prohibited);
+    store.refresh_odrl_grant(&gated("urn:p/2"), &request, BridgeKind::Prohibition).unwrap();
+    assert_eq!(origins(&store, ALICE, &deny, N1), pairs(&[("urn:rule/g", "urn:pol/g")]));
+}
+
 // 25e. A loaded dataset cannot plant a record: the whole graph is stripped at load.
 #[test]
 fn a_loaded_rule_record_is_stripped() {
