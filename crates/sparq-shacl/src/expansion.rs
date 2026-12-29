@@ -41,6 +41,19 @@ pub(crate) fn shared<T>(g: &GraphView, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Adds `parts` to `used`, a count with an allowance of its own, or returns false when that
+/// would exceed it.
+pub(crate) fn count(used: &mut usize, parts: usize, g: &GraphView) -> bool {
+    let total = used.saturating_add(parts);
+    let fits = total <= g.graph().len().saturating_add(EXTRA);
+    if fits {
+        *used = total;
+    } else {
+        exceed();
+    }
+    fits
+}
+
 /// Takes `parts` from the allowance, or returns false when it is used up.
 pub(crate) fn take(parts: usize) -> bool {
     REMAINING.with(|r| {

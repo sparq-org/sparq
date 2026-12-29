@@ -343,6 +343,7 @@ fn run_rules(
             .expect("fresh in-memory graphs take in-memory named graphs");
         let view = GraphView::new(&augmented);
         let pass_new = crate::functions::with_validation(&augmented, shapes, severity, || {
+            let limits = crate::functions::limits();
             let mut pass_new = false;
 
             for (sid, rule) in &ruleset.scheduled {
@@ -350,6 +351,9 @@ fn run_rules(
                     continue;
                 }
                 for focus in focus_nodes(&view, model, *sid, severity) {
+                    if limits.stopped(inferred.len()) {
+                        return false;
+                    }
                     if !conforms_to_all(&augmented, model, &rule.conditions, &focus, severity) {
                         continue;
                     }
@@ -649,7 +653,9 @@ fn fire_rule(
             // Pre-bind $this to the focus node by injecting a VALUES table, then
             // run the CONSTRUCT through the engine (graph-form query → Vec<Triple>).
             match build_construct_with_this(construct, focus) {
-                Some(sparql) => sparq_engine::construct(augmented, &sparql).unwrap_or_default(),
+                Some(sparql) => crate::functions::limits()
+                    .construct(augmented, &sparql)
+                    .unwrap_or_default(),
                 None => Vec::new(),
             }
         }
