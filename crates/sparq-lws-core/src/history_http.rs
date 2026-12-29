@@ -753,29 +753,16 @@ pub(crate) fn spawn_solid_sweep<S: Store + 'static>(
         return;
     }
     let weak = std::sync::Arc::downgrade(state);
-    tokio::spawn(async move {
-        let every = HISTORY_SWEEP_EVERY;
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticks.tick().await;
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            let _ = tokio::time::timeout(
-                HISTORY_SWEEP_TIMEOUT,
-                async {
-                    #[cfg(feature = "sparql-endpoint")]
-                    let _snapshot_guard = state.sparql_snapshot_write().await;
-
-                    state
-                        .store
-                        .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
-                        .await
-                },
-            )
-            .await;
-        }
+    spawn_sweep(state.drain.clone(), move || {
+        let state = weak.upgrade()?;
+        Some(async move {
+            #[cfg(feature = "sparql-endpoint")]
+            let _snapshot_guard = state.sparql_snapshot_write().await;
+            let _ = state
+                .store
+                .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
+                .await;
+        })
     });
 }
 pub(crate) fn spawn_lws_sweep<S: Store + 'static>(state: &crate::lws::LwsState<S>) {
@@ -783,22 +770,43 @@ pub(crate) fn spawn_lws_sweep<S: Store + 'static>(state: &crate::lws::LwsState<S
         return;
     }
     let weak = state.downgrade();
+    spawn_sweep(state.cfg.drain.clone(), move || {
+        let state = weak.upgrade()?;
+        Some(async move {
+            let _ = state
+                .store
+                .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
+                .await;
+        })
+    });
+}
+
+/// Run each `sweep` under [`HISTORY_SWEEP_TIMEOUT`] every [`HISTORY_SWEEP_EVERY`] until its
+/// state is gone or a drain begins. A sweep may be cut short, as by its timeout, so nothing is
+/// pruned after the final checkpoint.
+fn spawn_sweep<F, Fut>(drain: Option<crate::drain::Drain>, sweep: F)
+where
+    F: Fn() -> Option<Fut> + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
     tokio::spawn(async move {
+        let drain = crate::drain::begun(drain);
+        tokio::pin!(drain);
         let every = HISTORY_SWEEP_EVERY;
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticks.tick().await;
-            let Some(state) = weak.upgrade() else {
+            tokio::select! {
+                () = &mut drain => return,
+                _ = ticks.tick() => {}
+            }
+            let Some(sweep) = sweep() else {
                 return;
             };
-            let _ = tokio::time::timeout(
-                HISTORY_SWEEP_TIMEOUT,
-                state
-                    .store
-                    .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH),
-            )
-            .await;
+            tokio::select! {
+                () = &mut drain => return,
+                _ = tokio::time::timeout(HISTORY_SWEEP_TIMEOUT, sweep) => {}
+            }
         }
     });
 }
