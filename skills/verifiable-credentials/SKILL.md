@@ -183,13 +183,25 @@ config first, per the spec). Consequences you can rely on:
 
 ## DID resolution
 
+`verify` calls `DidResolver::resolve_method(verification_method, proof_purpose)` with the
+complete IRI. Implement it for your own key table and refuse a method that is not
+authorized for the purpose. `resolve_str(method)` is the same for `assertionMethod`.
+
 - **`did:key`** (`DidKeyResolver`, default) — offline, self-certifying. The Ed25519 key
   is encoded in the DID (`z`-base58btc over the `0xed01` multicodec). `did_key_for(&vk)`
   mints it; the resolver decodes it. **Only standard Ed25519 is accepted** — a published
-  W3C `did:key` example round-trips byte-identically (regression-tested).
+  W3C `did:key` example round-trips byte-identically (regression-tested). A fragment must repeat the
+  key; any other fragment is `DidError::BadKeyMaterial`.
 - **`did:web`** (`DidWebResolver`, `did-web` feature) — document-fetched, host-rooted.
-  Maps the DID to its `https://…/did.json` URL and reads a verification method's
-  `publicKeyMultibase`. The HTTP fetch is a **pluggable `DidDocumentFetcher`** — this
+  Maps the DID to its `https://…/did.json` URL and reads the `publicKeyMultibase` of the
+  verification method that the proof names. All of these must hold, otherwise the result
+  is `DidError::NoIssuerKey`: the IRI has a fragment, the document `id` is the DID, the
+  relationship of the proof purpose lists the method (by reference or embedded), one
+  object has that id, its `controller` is the DID, and the time is before any `expires`
+  and `revoked`. The system clock is used unless you call `.at("2026-06-01T12:00:00Z")`.
+  `verification_method(method, purpose)` returns the checked JSON object for suites with
+  another key encoding. A host must be a domain name with an optional `%3A` or `%3a`
+  port. IP addresses and encoded `/`, `?`, `#` or `@` are `DidError::Malformed`. The HTTP fetch is a **pluggable `DidDocumentFetcher`** — this
   crate ships no HTTP client, so it forces no `reqwest`/`ureq` on anyone and stays
   offline-testable (an in-memory map is a valid fetcher).
 
@@ -205,6 +217,18 @@ config first, per the spec). Consequences you can rely on:
   credential + its proof config (exactly what RDFC-1.0 canonicalizes). Transforming a
   JSON-LD credential to RDF (context expansion) is the caller's job — e.g. via the
   engine's JSON-LD parser — to keep the lean build free of a JSON-LD context processor.
+  Expansion silently drops unmapped terms, `null` values and relative types, which the
+  signature then does not cover. Before you use the JSON members of a credential, enable
+  the default-off `jsonld` feature and call `sparq_vc::jsonld::check(&document, &contexts)`
+  with `(url, text)` pairs of the remote contexts. It refuses such documents
+  (`JsonLdRefusal::Dropped`) and those over its size and depth limits, and fetches nothing.
+  The signature covers the RDF, not the member names. Also compare the `@context` values
+  at every level with those you expect, because another context can give a name another
+  meaning. The check follows the JSON-LD that credential contexts use and refuses the rest
+  (such as `@included`, index maps and `@propagate`). It accepts
+  empty arrays, repeated values, `@direction` and blank node labels, none of which is
+  signed, and integers beyond 2^53 in a JSON literal, which are rounded. To convert the
+  document to RDF, use `sparq_vc::jsonld::expand`, which returns the expanded form it checked.
 - **W3C proof-config mapping (breaking).** `created` is hashed as
   `dcterms:created` and `cryptosuite` as a `sec:cryptosuiteString`-typed literal, per
   the published [vc-di-eddsa test vectors](https://www.w3.org/TR/vc-di-eddsa/#test-vectors)
@@ -263,10 +287,23 @@ let bad = ProofConfig::new(vm).with_created("2023-02-29T00:00:00Z");
 assert!(matches!(bad.validate(), Err(ProofOptionError::Created { .. })));
 ```
 
-Validation is **lexical only**. A successful `verify` is a signature check: it does
-not establish that the key is authorized for the purpose (issuer/controller
-authorization), nor that purpose, `domain`, `challenge` or `created` match what you
-expect, nor credential status. Check those yourself on `VerifiedProof::config`.
+Validation is **lexical only**. A successful `verify` is a signature check under a key that
+the resolver authorized for the purpose. It does not establish that the signer is the
+issuer you expect, that purpose, `domain` or `challenge` match what you expect, that the
+proof is current, nor credential status. Check those yourself on `VerifiedProof::config`:
+
+```rust
+use sparq_vc::{check_validity, credential};
+
+let config = &verified.config;
+assert_eq!(config.purpose_term(), Some("assertionMethod"));
+check_validity(now, config.created.as_deref(), config.expires.as_deref())?;
+// The issuer IRI of the one VerifiableCredential node, if it names exactly one.
+let issuer = credential::issuer(&triples);
+```
+
+`check_validity` compares exact instants and refuses a time without an offset. The end of
+the period is exclusive. For ECDSA the caller supplies and authorizes the key.
 
 ## See also
 
