@@ -1,7 +1,7 @@
 #![cfg(feature = "rank")]
 
 use sparq_core::Graph;
-use sparq_text::{importance, CandidateKind, CompletionIndex};
+use sparq_text::{importance, CandidateKind, CompletionIndex, CompletionQuery};
 
 /// `berlin-wall` sorts after `berlin-bear` but is linked far more often.
 const DATA: &str = r#"
@@ -18,11 +18,15 @@ fn importance_orders_candidates_by_how_linked_they_are() {
     let graph = Graph::load_str(DATA, "turtle").unwrap();
     let index = CompletionIndex::build(&graph);
     let scores = importance(&graph);
+    let complete = |limit, scores| {
+        let mut query = CompletionQuery::new("berlin", limit);
+        query.scores = scores;
+        index.complete(&graph, &query)
+    };
     let labels = |scores| -> Vec<String> {
-        index
-            .complete("berlin", 10, scores)
+        complete(10, scores)
             .into_iter()
-            .filter(|c| matches!(c.kind, CandidateKind::Label(_)))
+            .filter(|c| matches!(c.kind, CandidateKind::Label { .. }))
             .map(|c| c.key.to_string())
             .collect()
     };
@@ -30,8 +34,8 @@ fn importance_orders_candidates_by_how_linked_they_are() {
     assert_eq!(labels(Some(&scores)), ["berlin wall", "berlin bear"]);
 
     // The limit applies after ranking, and predicates, which are not entities, come last.
-    let ranked = index.complete("berlin", 10, Some(&scores));
-    let top = index.complete("berlin", 1, Some(&scores));
+    let ranked = complete(10, Some(&scores));
+    let top = complete(1, Some(&scores));
     assert_eq!(top, ranked[..1]);
     let last = ranked.last().unwrap();
     assert_eq!((last.key.as_ref(), last.score), ("berlinpart", 0.0));
