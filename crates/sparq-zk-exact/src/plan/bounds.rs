@@ -94,6 +94,9 @@ struct Domain {
     duration: bool,
     // Can be a literal whose lexical form isn't a string key.
     typed: bool,
+    // The bytes of a typed literal that the query spells out. Signed and
+    // computed ones have at most 128.
+    spelled: usize,
 }
 
 // The rounded AVG remainder is strictly below twice the divisor.
@@ -131,6 +134,7 @@ impl Domain {
             opaque: self.opaque || b.opaque,
             duration: self.duration || b.duration,
             typed: self.typed || b.typed,
+            spelled: self.spelled.max(b.spelled),
         }
     }
     fn typed() -> Self {
@@ -212,6 +216,7 @@ impl Domain {
             opaque: true,
             duration: true,
             typed: true,
+            spelled: 0,
         }
     }
     fn term(t: &Term) -> Result<Self> {
@@ -242,6 +247,7 @@ impl Domain {
                     let n = if v > -v { -n } else { n };
                     Integers { lo: n, hi: n }
                 });
+                number.spelled = l.value().len();
                 number.with_decimal(k != Fr::from(table::INT))
             }
             Term::Literal(l) => {
@@ -257,6 +263,7 @@ impl Domain {
                     opaque,
                     boolean: k == Fr::from(table::BOOL),
                     duration: k == Fr::from(table::DURATION),
+                    spelled: l.value().len() + l.datatype().as_str().len(),
                     ..Self::typed()
                 }
             }
@@ -337,7 +344,10 @@ impl Domain {
             blank: self.blank,
             unbound: self.unbound,
             unique_key: count || (!self.blank && !self.typed && !self.tagged),
-            bytes: text.max(iri).max(if self.typed { 128 } else { 0 }),
+            bytes: text
+                .max(iri)
+                .max(self.spelled)
+                .max(if self.typed { 128 } else { 0 }),
             annotation: if self.opaque {
                 256
             } else if self.tagged {

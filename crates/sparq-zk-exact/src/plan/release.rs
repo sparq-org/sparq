@@ -979,11 +979,17 @@ fn network(n: usize, limit: usize) -> Vec<(usize, usize)> {
     }
     // For a short prefix a sequence of minimum selections uses fewer
     // switches. Only the first limit destinations need their exact place.
-    // Every other output still participates in the liveness check.
+    // Every other output still participates in the liveness check. Each
+    // selection is a tournament. A switch adds one term to both of its
+    // outputs, and a linear scan would add all of them to one row.
     if prefix < pairs.len() {
         pairs.clear();
         for i in 0..k {
-            pairs.extend((i + 1..n).map(|j| (i, j)));
+            let mut d = 1;
+            while i + d < n {
+                pairs.extend((i..n - d).step_by(2 * d).map(|j| (j, j + d)));
+                d *= 2;
+            }
         }
     }
     pairs
