@@ -5746,15 +5746,46 @@ name = "sparq-e2ee-ng"
 version = "0.1.10"
 dependencies = [
  "chacha20poly1305",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "hmac",
  "proptest",
  "rand_core 0.6.4",
  "sha2 0.10.9",
+ "sparq-crdt",
  "subtle",
+ "tempfile",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "sparq-e2ee-ng-broker"
+version = "0.1.10"
+dependencies = [
+ "fs4",
+ "proptest",
+ "sha2 0.10.9",
+ "sparq-e2ee-ng",
+ "tempfile",
+]
+
+[[package]]
+name = "sparq-e2ee-sync"
+version = "0.1.10"
+dependencies = [
+ "fs4",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "oxrdf 0.3.3",
+ "rand_core 0.6.4",
+ "sparq-core",
+ "sparq-crdt",
+ "sparq-e2ee-ng",
+ "sparq-e2ee-ng-broker",
+ "sparq-engine",
+ "tempfile",
 ]
 
 [[package]]

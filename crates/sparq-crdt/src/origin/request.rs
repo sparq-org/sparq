@@ -1,7 +1,7 @@
 //! Reading a SPARQL Update request into the operations of the CRDT profile,
 //! and refusing the rest (`CRDT-SCOPE-1/2`).
 
-use super::UpdateError;
+use super::{service, UpdateError};
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{GroundQuad, GroundQuadPattern, NamedNodePattern, Quad, QuadPattern};
 use spargebra::{GraphUpdateOperation, Update};
@@ -27,7 +27,12 @@ pub(super) fn parse(request: &str) -> Result<Vec<Update>, UpdateError> {
             GraphUpdateOperation::DeleteData { data } => {
                 modify(data.into_iter().map(delete_template).collect(), Vec::new())
             }
-            GraphUpdateOperation::DeleteInsert { .. } => operation,
+            GraphUpdateOperation::DeleteInsert { ref pattern, .. } => {
+                if service::in_pattern(pattern) {
+                    return Err(UpdateError::Refused(service::REASON.into()));
+                }
+                operation
+            }
             GraphUpdateOperation::Load { .. } => return Err(refused_form("LOAD")),
             GraphUpdateOperation::Clear { .. } => return Err(refused_form("CLEAR")),
             GraphUpdateOperation::Create { .. } => return Err(refused_form("CREATE")),
