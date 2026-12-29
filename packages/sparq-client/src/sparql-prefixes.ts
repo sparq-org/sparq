@@ -40,17 +40,19 @@ export const COMMON_PREFIXES: readonly PrefixBinding[] = [
 ];
 
 // `PREFIX foo: <iri>` declaration matcher (case-insensitive `PREFIX`, tolerant of the empty
-// prefix `:`). Used to read which prefixes a query already declares.
-const DECLARED_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<[^>]*>/gi;
+// prefix `:`). Used to read which prefixes a query already declares. An IRI cannot hold `<`;
+// stopping there keeps the scan linear.
+const DECLARED_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<[^<>]*>/gi;
 
 // As above, but also CAPTURES the namespace IRI between the angle brackets, so a query's full
 // `prefix -> IRI` bindings can be recovered (e.g. to abbreviate result IRIs with the user's own
 // prefixes). Group 1 is the (optional) label, group 2 the IRI.
-const DECLARED_WITH_IRI_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<([^>]*)>/gi;
+const DECLARED_WITH_IRI_RE = /(?:^|\s)PREFIX\s+([A-Za-z][\w.-]*)?:\s*<([^<>]*)>/gi;
 
 // A used prefixed-name's prefix label, e.g. `foaf` in `foaf:name`. Excludes IRIs, variables,
 // and the `_:bnode` form. The label must start a token (preceded by start/whitespace/`{(,;.[`).
-const USED_RE = /(?:^|[\s{(,;.[])([A-Za-z][\w.-]*):[A-Za-z_]/g;
+// The part after the label is optional so that every run is read once, prefixed name or not.
+const USED_RE = /(?:^|[\s{(,;.[])([A-Za-z][\w.-]*)(:[A-Za-z_])?/g;
 
 /** The set of prefix labels a query DECLARES (via `PREFIX foo: <…>`). The empty prefix `:`
  * is represented as the empty string. */
@@ -86,7 +88,7 @@ export function declaredPrefixBindings(query: string): PrefixBinding[] {
  * it" hint. */
 export function usedPrefixes(query: string): Set<string> {
   const out = new Set<string>();
-  for (const m of query.matchAll(USED_RE)) out.add(m[1]);
+  for (const m of query.matchAll(USED_RE)) if (m[2]) out.add(m[1]);
   return out;
 }
 

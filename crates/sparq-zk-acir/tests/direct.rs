@@ -801,12 +801,11 @@ fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
 }
 
 #[test]
-fn creation_profile_distinguishes_absence_and_signed_literal_types() {
+fn creation_profile_accepts_absence_and_a_zoned_date_time() {
     let mut case = catalogue("authenticated-smoke");
     let absent = Fixture::new(&case).unwrap();
     let compiled = emit(&absent.plan, None).unwrap();
-    let timestamp = "2026-09-01T00:00:00Z";
-    case["created"] = timestamp.into();
+    case["created"] = "2026-09-01T00:00:00Z".into();
     let timed = Fixture::new(&case).unwrap();
     assert_ne!(absent.public, timed.public);
     for f in [&absent, &timed] {
@@ -815,45 +814,24 @@ fn creation_profile_distinguishes_absence_and_signed_literal_types() {
             compiled.artifact
         );
     }
-    let unsupported = Some(Error::Unsupported(
-        "ACIR creation requires xsd:dateTime".into(),
-    ));
-    for (value, datatype) in [(timestamp, "string"), ("2026-09-01", "date")] {
-        case["created"] = value.into();
-        case["createdDatatype"] = datatype.into();
+    // The configuration is checked before the circuit opens the credential.
+    for (from, to, reason) in [
+        ("#dateTime>", "#date>", "configuration creation time"),
+        ("00:00:00Z", "00:00:00", "configuration creation time"),
+        (
+            "#assertionMethod>",
+            "#authentication>",
+            "configuration members",
+        ),
+    ] {
         let mut f = Fixture::new(&case).unwrap();
-        assert_eq!(f.plan.hash(), absent.plan.hash());
-        assert_ne!(f.public, timed.public);
-        assert_ne!(f.public, absent.public);
-        assert_eq!(emit(&f.plan, Some(f.input())).err(), unsupported);
-        f.public[31] ^= 1;
+        let config = &mut f.credentials[0].credential.proof_config;
+        assert!(config.contains(from));
+        *config = config.replace(from, to);
         assert_eq!(
             emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Invalid("ACIR constraint in statement".into()))
+            Some(Error::Invalid(reason.into()))
         );
-        f.public[31] ^= 1;
-        f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
-        assert_both_refuse(
-            &f,
-            Error::Invalid("credential suite signature or opening".into()),
-        );
-    }
-
-    case["bounds"]["quadsPerCredential"] = 4.into();
-    let unknown = Some(Error::Invalid("creation time unavailable".into()));
-    for (policy, subject, expected) in [
-        ("freshness", "urn:vc", &unknown),
-        ("validity", "urn:other", &unknown),
-        ("validity", "urn:vc", &unsupported),
-    ] {
-        case["envelope"] = serde_json::json!({(policy): true});
-        case["sources"][0] = format!(
-            "<{subject}> <https://www.w3.org/2018/credentials#validFrom> {} .",
-            typed(timestamp, "dateTime")
-        )
-        .into();
-        let f = Fixture::new(&case).unwrap();
-        assert_eq!(&emit(&f.plan, Some(f.input())).err(), expected);
     }
 }
 

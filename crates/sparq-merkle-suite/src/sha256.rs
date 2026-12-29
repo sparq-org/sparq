@@ -1,5 +1,5 @@
 //! SHA-256 member. Existing vectors retain their byte encodings.
-use crate::{term_kind, SALT_BYTES};
+use crate::{canonical, term_kind, SALT_BYTES};
 use oxrdf::{GraphName, Quad, Term};
 use sha2::{Digest, Sha256};
 /// Data Integrity suite identifier.
@@ -144,11 +144,13 @@ fn tagged(out: &mut Vec<u8>, tag: u8, text: &str) {
 /// Canonicalizes `document` and `proof_config` with RDFC-1.0, orders the
 /// document quads by leaf, signs the salted root message with `key`, and returns
 /// the witness form: the leaf-ordered document, the canonical configuration, and
-/// `signature || salt` as the `proofValue` bytes. `proof_config` must name this
-/// suite; issuance and verification both check that configuration.
+/// `signature || salt` as the `proofValue` bytes. `proof_config` must have exactly
+/// the members of [`crate::configuration`]; verification checks them again.
 ///
 /// # Errors
-/// Rejects input that does not parse or canonicalize, or that has a triple term.
+/// Rejects input that does not parse or canonicalize within
+/// [`crate::CANONICALIZATION_LIMITS`], another configuration, a triple term, or a
+/// literal with a control character, U+FFFE or U+FFFF (MRK-62).
 #[cfg(not(target_os = "zkvm"))]
 pub fn issue(
     document: &str,
@@ -157,19 +159,13 @@ pub fn issue(
     salt: [u8; SALT_BYTES],
 ) -> Result<crate::SignedCredential, crate::Error> {
     use ed25519_dalek::Signer;
-    let canonical = |text: &str| {
-        sparq_canon::canonicalize_nquads(text)
-            .map_err(|_| crate::Error("issuer canonicalization rejected"))
-    };
-    let document = canonical(document)?;
-    let proof_config = crate::canonical_config(proof_config, EDDSA_SHA256_MERKLE_2026)?;
+    let limits = &crate::CANONICALIZATION_LIMITS;
+    let (document, quads) =
+        canonical::canonical_document(document, EDDSA_SHA256_MERKLE_2026, limits)?;
+    let proof_config = canonical::canonical_config(proof_config, EDDSA_SHA256_MERKLE_2026, limits)?;
     let mut leaves = Vec::new();
-    for (quad, line) in oxttl::NQuadsParser::new()
-        .for_slice(document.as_bytes())
-        .zip(document.lines())
-    {
-        let quad = quad.map_err(|_| crate::Error("issuer N-Quads parse rejected"))?;
-        let leaf = leaf(&quad).ok_or(crate::Error("RDF 1.2 triple terms are not admitted"))?;
+    for (quad, line) in quads.iter().zip(document.lines()) {
+        let leaf = leaf(quad).ok_or(crate::Error("RDF 1.2 triple terms are not admitted"))?;
         leaves.push((leaf, line));
     }
     leaves.sort_unstable();
@@ -191,28 +187,16 @@ pub fn issue(
 /// Verify an ordered SHA-256 credential, including its private salt.
 pub fn verify(credential: &crate::SignedCredential, key: &ed25519_dalek::VerifyingKey) -> bool {
     let check = || -> Result<(), crate::Error> {
-        let configuration =
-            crate::canonical_config(&credential.proof_config, EDDSA_SHA256_MERKLE_2026)?;
-        if configuration != credential.proof_config {
-            return Err(crate::Error("configuration is not canonical"));
-        }
-        let canonical = sparq_canon::canonicalize_nquads(&credential.document)
-            .map_err(|_| crate::Error("document canonicalization rejected"))?;
-        let mut ordered = credential.document.lines().collect::<Vec<_>>();
-        ordered.sort_unstable();
-        if ordered.join("\n") + "\n" != canonical {
-            return Err(crate::Error("document is not canonical"));
-        }
         if credential.signature.len() != 64 + SALT_BYTES {
             return Err(crate::Error("signature and salt length"));
         }
-        let leaves = oxttl::NQuadsParser::new()
-            .for_slice(credential.document.as_bytes())
-            .map(|q| {
-                leaf(&q.map_err(|_| crate::Error("quad parsing rejected"))?)
-                    .ok_or(crate::Error("triple term"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let limits = &crate::CANONICALIZATION_LIMITS;
+        canonical::check_configuration(&credential.proof_config, EDDSA_SHA256_MERKLE_2026, limits)?;
+        let leaves =
+            canonical::check_document(&credential.document, EDDSA_SHA256_MERKLE_2026, limits)?
+                .iter()
+                .map(|quad| leaf(quad).ok_or(crate::Error("triple term")))
+                .collect::<Result<Vec<_>, _>>()?;
         let root = root(&leaves).ok_or(crate::Error("leaf order or count"))?;
         let count = u32::try_from(leaves.len())
             .map_err(|_| crate::Error("quad count exceeds member range"))?;

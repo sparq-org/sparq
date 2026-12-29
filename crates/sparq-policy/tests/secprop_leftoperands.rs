@@ -12,7 +12,7 @@
 
 use sparq_policy::secprop::{
     discharge_requirements, is_secprop_left_operand, over_dimension, Deontic, DischargeExpr,
-    PROFILE_IRI, REQUIRES_ADVERSARY_MODEL, REQUIRES_ASSURANCE, REQUIRES_CORRUPTION_THRESHOLD,
+    FORBIDS_ASSUMPTION, PROFILE_IRI, REQUIRES_ADVERSARY_MODEL, REQUIRES_ASSURANCE, REQUIRES_CORRUPTION_THRESHOLD,
     REQUIRES_UNLINKABILITY_SCOPE, SECPROP_LEFT_OPERANDS,
 };
 use sparq_policy::{
@@ -52,6 +52,42 @@ fn mpc_trust_model_left_operands_are_registered() {
         over_dimension(REQUIRES_CORRUPTION_THRESHOLD),
         Some("https://w3id.org/zkp-sparql/sec-prop#CorruptionThreshold")
     );
+}
+
+/// `secx:forbidsAssumption` (#3610) is a registered leftOperand, so a preference using it
+/// is reported as a requirement on the proof method, with the forbidden assumption and
+/// the `eq` operator intact. An unregistered operand would come back as
+/// `DischargeExpr::Other`, which a host decides without looking at the method at all.
+/// Evaluating the policy without evidence stays a refusal.
+#[test]
+fn a_forbidden_assumption_is_reported_as_a_method_requirement() {
+    let ttl = r#"
+@prefix odrl:     <http://www.w3.org/ns/odrl/2/> .
+@prefix secx:     <https://w3id.org/zkp-sparql/sec-prop#> .
+@prefix sparqorl: <https://sparq.dev/ns/odrl-secprop-profile#> .
+
+<urn:pref:no-semi-honest> a odrl:Policy ;
+  odrl:profile sparqorl: ;
+  odrl:permission [
+    odrl:action odrl:read ;
+    odrl:constraint
+      [ odrl:leftOperand  secx:forbidsAssumption ;
+        odrl:operator      odrl:eq ;
+        odrl:rightOperand  secx:SemiHonest ] ] .
+"#;
+    let policy = parse_policy_str(ttl, "turtle").expect("the preference must parse");
+    let requirements = discharge_requirements(&policy);
+    assert_eq!(requirements.len(), 1);
+    let obligations = requirements[0].requirement.obligations();
+    assert_eq!(obligations.len(), 1);
+    assert_eq!(obligations[0].left_operand, FORBIDS_ASSUMPTION);
+    assert_eq!(obligations[0].dimension, "https://w3id.org/zkp-sparql/sec-prop#Assumption");
+    assert_eq!(obligations[0].operator, Operator::Eq);
+    assert_eq!(
+        obligations[0].required,
+        Value::Iri("https://w3id.org/zkp-sparql/sec-prop#SemiHonest".into())
+    );
+    assert!(!evaluate(&policy, &Request::new(format!("{ODRL_NS}read"))).allow);
 }
 
 /// The published profile TTL parses with the real ODRL parser AND its `secx:requires…`

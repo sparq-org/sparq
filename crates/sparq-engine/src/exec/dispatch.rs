@@ -2451,8 +2451,8 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
-                // Resolve this graph's columns into the shared `?g`-first schema (set on the first
-                // graph; every named sub-graph yields the same `inner` schema, so it is stable).
+                // Resolve this graph's columns into the shared `?g`-first schema, set on the first
+                // graph and extended below.
                 let schema = out_vars.get_or_insert_with(|| {
                     let mut s = Vec::with_capacity(b.vars.len() + 1);
                     s.push(v.clone());
@@ -2485,8 +2485,15 @@ pub(super) fn eval_graph_named_pref(
                         }
                     }
                 }
-                // Map each row into the shared schema (column positions can differ per graph only
-                // if the inner schema ever reordered — it does not — so this is a cheap permute).
+                // A relation without rows can lack variables of `inner`, because evaluation may stop
+                // before the scan that binds them. So a later graph can bring new columns.
+                for var in &b.vars {
+                    if !schema.contains(var) {
+                        schema.push(var.clone());
+                        out_rows.iter_mut().for_each(|row| row.push(NO_ID));
+                    }
+                }
+                // Map each row into the shared schema.
                 // Precompute schema-column -> position-in-`b.vars` ONCE per binding-set (instead of
                 // an O(vars) linear `position(..)` search per (row, var) cell — an O(rows·vars²)
                 // hotspot on large `GRAPH ?g` scans), then map each row with O(1) indexed lookups.
