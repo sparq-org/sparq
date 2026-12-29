@@ -32,6 +32,7 @@ class GraphCoverage(unittest.TestCase):
             "zk/sparql-evaluator/methods/guest/Cargo.toml",
             "zk/sparql-evaluator/methods/guest-authrdf/Cargo.toml",
             "zk/sparql-evaluator/methods/guest-canon/Cargo.toml",
+            "zk/sparql-evaluator/methods/guest-mpc-input/Cargo.toml",
             "proof-methods/Cargo.toml"))
         for missing in gate.MANIFESTS:
             with self.subTest(missing=str(missing)):
@@ -49,12 +50,12 @@ class GraphCoverage(unittest.TestCase):
                     SimpleNamespace(returncode=int(i == failing)) for i in range(len(gate.MANIFESTS))
                 ]) as run:
                     self.assertEqual(gate.run_graphs("deny-advisories", self.root), 1)
-                    self.assertEqual(run.call_count, 6)
+                    self.assertEqual(run.call_count, 7)
 
     def test_all_graph_successes_are_required(self):
         with patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
             self.assertEqual(gate.run_graphs("vet", self.root), 0)
-            self.assertEqual(run.call_count, 6)
+            self.assertEqual(run.call_count, 7)
             for call in run.call_args_list:
                 args = call.args[0]
                 self.assertIn("--cargo-arg=--locked", args)
@@ -62,8 +63,8 @@ class GraphCoverage(unittest.TestCase):
                 self.assertIn("--frozen", args)
                 self.assertNotIn("--filter-graph", args)
 
-    def test_deny_uses_one_absolute_policy_for_exactly_six_manifests(self):
-        self.assertEqual(len(gate.MANIFESTS), 6)
+    def test_deny_uses_one_absolute_policy_for_exactly_seven_manifests(self):
+        self.assertEqual(len(gate.MANIFESTS), 7)
         for manifest in gate.MANIFESTS:
             self.assertEqual(gate.command("deny-integrity", manifest, self.root), [
                 gate.os.environ.get("CARGO", "cargo"), "deny", "--manifest-path", str(manifest),
@@ -101,14 +102,15 @@ class GraphCoverage(unittest.TestCase):
     def test_sbom_inventory_includes_detached_guests(self):
         with patch.object(gate.subprocess, "check_output", side_effect=self.metadata()):
             paths = gate.sbom_paths(self.root)
-        self.assertEqual(len(paths), 6)
+        self.assertEqual(len(paths), 7)
         self.assertIn(Path("zk/sparql-evaluator/methods/guest/member2.cdx.json"), paths)
         self.assertIn(Path("zk/sparql-evaluator/methods/guest-authrdf/member3.cdx.json"), paths)
         self.assertIn(Path("zk/sparql-evaluator/methods/guest-canon/member4.cdx.json"), paths)
-        self.assertIn(Path("proof-methods/member5.cdx.json"), paths)
+        self.assertIn(Path("zk/sparql-evaluator/methods/guest-mpc-input/member5.cdx.json"), paths)
+        self.assertIn(Path("proof-methods/member6.cdx.json"), paths)
 
     def test_root_sboms_cannot_mask_missing_guest_sbom(self):
-        for missing in (2, 3, 4):
+        for missing in (2, 3, 4, 5):
             with self.subTest(missing=missing):
                 with patch.object(gate.subprocess, "check_output", side_effect=self.metadata(missing=missing)):
                     with self.assertRaises(FileNotFoundError):
@@ -142,13 +144,14 @@ class GraphCoverage(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "six pinned packages"):
                     gate.patch_policy(self.root)
 
-    def test_committed_six_host_four_guest_patch_inventory(self):
+    def test_committed_sdk_patch_inventory(self):
         metadata = json.loads((REPO / "vendor/zk-sdk/UPSTREAM.json").read_text())
         self.assertEqual({p["name"]: p["version"] for p in metadata["packages"]}, gate.SDK_PATCHES)
         # Each guest workspace patches the guest-side SDK crates.
         guests = {"zk/sparql-evaluator/methods/guest/Cargo.toml",
                   "zk/sparql-evaluator/methods/guest-authrdf/Cargo.toml",
-                  "zk/sparql-evaluator/methods/guest-canon/Cargo.toml"}
+                  "zk/sparql-evaluator/methods/guest-canon/Cargo.toml",
+                  "zk/sparql-evaluator/methods/guest-mpc-input/Cargo.toml"}
         self.assertTrue(guests <= set(map(str, gate.MANIFESTS)))
         for manifest in gate.MANIFESTS[1:]:
             lock = gate.tomllib.loads((REPO / manifest.with_name("Cargo.lock")).read_text())

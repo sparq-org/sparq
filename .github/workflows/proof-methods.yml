@@ -11,10 +11,18 @@ on:
   push:
     branches: [main]
     paths:
+      # The MPC input proof compares its rows with the engine's.
+      - "crates/sparq-core/**"
+      - "crates/sparq-engine/**"
+      - "crates/sparq-substrate/**"
       - "proof-methods/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zkrdf/**"
       - "zk/sparql-evaluator/model/**"
+      - "zk/sparql-evaluator/mpc-input/**"
+      - "crates/sparq-mpc/**"
+      - "crates/sparq-canon/**"
+      - "vendor/spargebra/**"
       - "vendor/spargebra-shim/**"
       - ".github/actions/wasm-bindgen/**"
       - ".github/workflows/proof-methods.yml"
@@ -53,7 +61,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
-        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers --check
+        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers -p sparq-mpc-proved-input --check
 
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
