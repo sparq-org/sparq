@@ -36,7 +36,8 @@ Run the binary (server stack is the default-on `server` feature):
 cargo run -p sparq-server -- --format turtle data.ttl
 # no data file => empty default graph (still answers queries, just no rows)
 cargo run -p sparq-server
-# custom bind addr / format (turtle | ntriples | nquads | trig). A NON-loopback bind
+# custom bind addr / format (turtle | ntriples | nquads | trig, and jsonld | rdfxml through the
+# default-on features of those names). A NON-loopback bind
 # (e.g. 0.0.0.0) is REFUSED unless --allow-remote / SPARQ_ALLOW_REMOTE=1 (no auth — see below).
 cargo run -p sparq-server -- --addr 0.0.0.0:8080 --allow-remote --format ntriples data.nt
 ```
@@ -207,7 +208,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
 - `struct ServerConfig { query_timeout: Option<Duration>, update_where_timeout: Option<Duration>,
   adaptive_commit: bool,
   max_body_bytes: usize,
-  max_concurrent: usize, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
+  max_concurrent: usize, max_stale_streams: usize, stale_stream_timeout: Option<Duration>, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
@@ -338,7 +339,7 @@ and the Graph-Store-Protocol read path keeps its lenient default):
 | --- | --- | --- |
 | SELECT | `application/sparql-results+json` (default) / `+xml` / `text/csv` / `text/tab-separated-values` | matching results media |
 | ASK | json (default) / xml | `application/sparql-results+json` / `+xml` |
-| CONSTRUCT / DESCRIBE | `application/n-triples` (default) / `text/turtle` / `application/rdf+xml` / `application/ld+json` (the `jsonld` feature — **default-on**) | matching RDF media; N-Triples, prefix-compacting Turtle, RDF/XML, <!-- sq-rt6v --> or flattened JSON-LD <!-- sq-oy1f.1/.4 --> |
+| CONSTRUCT / DESCRIBE | `application/n-triples` (default) / `text/turtle` / `application/rdf+xml` / `application/ld+json` (the `jsonld` feature — **default-on**) | matching RDF media; N-Triples, prefix-compacting Turtle, RDF/XML, <!-- sq-rt6v --> or JSON-LD: flattened, or the form a `profile` names <!-- sq-oy1f.1/.4 --> |
 
 **CSV / TSV / XML SELECT bodies stream too** (#5517), with the CONSTRUCT / DESCRIBE contract
 below: the engine materialises the `QueryResult`, then the document is written straight into
@@ -395,7 +396,7 @@ for a complete result.* Two mechanisms enforce it, the second strictly on top of
 2. **The reason is reported out of band.** A client that sends `TE: trailers` gets a `Trailer`
    response header plus, after the last data chunk, either `X-Sparq-Complete: true` or
    `X-Sparq-Truncated: <reason>` where the reason is `deadline` | `max-rows` | `max-bytes` |
-   `cancelled` | `panic` | `error` — the same classification the pre-first-byte path maps to
+   `cancelled` | `snapshot-pressure` | `panic` | `error` — the same classification the pre-first-byte path maps to
    `503`/`413`. A client that did NOT negotiate trailers instead sees the chunked stream abort
    **without its terminating zero-length chunk** (a transport error), since hyper would drop a
    trailers frame for it anyway.
@@ -431,6 +432,42 @@ then the worker gives up and frees its blocking thread and the result it holds. 
 worker also holds one of `max_concurrent` streaming slots until it exits, so a pile-up of slow
 readers is shed with `429` instead of exhausting the blocking pool.
 
+**Slow readers and old generations.** CONSTRUCT / DESCRIBE and CSV / TSV / XML results release
+their store generation before the first byte is sent. A JSON SELECT reads the store while it
+serialises, so a slow reader can keep a generation in memory after writes have superseded it.
+When that happens (the ring has dropped the generation and the client has not taken a chunk for
+one 50 ms poll), the worker buffers the rest of the result, up to 8 MiB or `max_query_bytes` if
+that is smaller, releases the generation as soon as evaluation ends, and sends the buffered bytes
+at the client's pace.
+
+A result that does not fit is sent while it is evaluated, and what happens depends on the client:
+
+- **It keeps accepting bytes, however slowly:** nothing here cuts it off. Any bytes accepted
+  restart the time.
+- **It pauses,** accepting nothing for `stale_stream_timeout` (`--stale-stream-timeout`, default 60
+  seconds) after the generation was superseded: it needs one of the `max_stale_streams` permits
+  (default 4), and returns it when it reads again. If none is free, the body is truncated with
+  reason `snapshot-pressure`, signalled like every other truncation (see above): the
+  `X-Sparq-Truncated` trailer, or an aborted chunked stream (a stream reset on HTTP/2), and never
+  a document that parses. Retry the query, or read faster and process afterwards.
+
+`--stale-stream-timeout 0` turns the limit off, so that no client is truncated for this reason.
+`--max-stale-streams 0` is the strictest setting: no client may pause for longer than the limit.
+
+The trade-off is memory. A generation shares unchanged data with its successors, so holding one
+costs what the writes since have replaced, up to a whole copy after the store has been compacted. A
+stream that is reading, has a permit, or runs with the limit off holds its generation until its
+result is evaluated or `query_timeout` ends it, so with the query timeout off or raised, up to
+`max_concurrent` slow streams can each hold one. The buffers add at most 8 MiB × `max_concurrent`.
+Clients that keep up, and all clients of a store that is not being written, are not affected.
+
+"Accepted" means acknowledged by the client's network stack, which is all a server can see: a client
+that takes less from its own receive buffer within the limit than its system waits for before asking
+for more looks paused. On an HTTP/2 connection, bytes accepted for any of its streams count.
+`sparq_server::serve` and `serve_tls` count the bytes on Unix; over HTTP/3, on other systems, or
+under a listener of your own, progress shows in coarser steps, so allow more time for very slow
+clients.
+
 The buffered library writers `sparq_server::graph::triples_to_{ntriples,turtle,rdfxml}` return
 `Result<String, String>`: a writer refusal is an `Err`, never a truncated document.
 
@@ -460,6 +497,11 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/rdf+xml' \
      --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
 # JSON-LD (flattened) — default-on, works on the standard build: sq-oy1f.1/.4
 curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
+     --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
+# JSON-LD framed by a frame the operator supplied with --jsonld-document:
+curl -G http://127.0.0.1:3030/sparql \
+     -H 'Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#framed"' \
+     -H 'Link: <http://ex/frame>; rel="http://www.w3.org/ns/json-ld#frame"' \
      --data-urlencode 'query=CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }'
 ```
 
@@ -517,11 +559,11 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > with the server's `federation-descriptors` runtime flag ON — and drives RAW HTTP at the bound
 > port, so it does not touch the engine's egress allowlist). It ratchets a MEASURED PASS floor
 > over **(A) the Service Description** (`GET /sparql` with no query): the `sd:Service` advertises
-> exactly the result/input formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML), the query/update
+> exactly the result/input formats (SRJ/SRX/CSV/TSV + Turtle/N-Triples/RDF-XML/JSON-LD), the query/update
 > languages, the SPARQL versions (`sd:supportedVersion` 1.0/1.1) and `sd:BasicFederatedQuery`
 > that the server GENUINELY implements — **no over-advertising** (each advertised result format is
-> cross-checked against a real SELECT request, and JSON-LD — not served in this build — must NOT
-> appear) — and **(B) the Graph Store Protocol**: a GET/PUT/POST/DELETE round-trip on a named graph
+> cross-checked against a real SELECT or CONSTRUCT request) — and **(B) the Graph Store
+> Protocol**: a GET/PUT/POST/DELETE round-trip on a named graph
 > (indirect `?graph=<iri>` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING
 > store state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
 > **200/201/204/400/404/405 (with `Allow`)/415**). **Honest boundary:** a GSP read of an ABSENT
@@ -541,10 +583,29 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
 > JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
 > definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
-> `application/ld+json` is unrecognised — an `Accept` for it falls back to a supported graph format
-> (never a 406 — the endpoint always has a representation), and a write body in it is a plain `415`
-> — byte-identical to a JSON-LD-disabled build. What is default-on now: JSON-LD parse + serialise
-> (flattened) + content-negotiation; full conneg-conformance ratcheting is on the sq-oy1f roadmap.
+> `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
+> supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
+> — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
+> and input format exactly when the feature is built.
+>
+> **Document forms.** A `profile` on the range that wins the negotiation picks the form of a
+> CONSTRUCT / DESCRIBE result or Graph Store read, and the response `Content-Type` names it. The
+> first known profile of a space-separated list counts; without one the answer stays flattened.
+>
+> | `http://www.w3.org/ns/json-ld#…` | document |
+> |---|---|
+> | `expanded`, `flattened` | that form |
+> | `compacted` | compacted against the context of `Link: <iri>; rel="http://www.w3.org/ns/json-ld#context"`, which the document then references; without the link, compacted with the common prefixes |
+> | `framed` | framed by `Link: <iri>; rel="http://www.w3.org/ns/json-ld#frame"`, which is required |
+>
+> A link with an `anchor` is ignored, and every successful graph answer carries `Vary: Accept, Link`.
+>
+> The server **never fetches** a context or frame. An IRI resolves only to a file the operator gave
+> with `--jsonld-document IRI PATH` (or `ServerConfig::jsonld_documents`), read once at startup; the
+> same holds for contexts those files reference. Anything else is a `400` carrying the JSON-LD error
+> code, such as `loading remote context failed`, `multiple context link headers` or `invalid frame`,
+> before the query runs. A context or frame that cannot represent the graph, or that needs more work
+> than the processor allows, is also a `400`. A JSON-LD write body still cannot name a context by IRI.
 
 <!-- sq-7d3dj.30.13: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
@@ -707,7 +768,7 @@ gauge count SSE streams and WS subscriptions together.
 ```sh
 # READ (GET/HEAD): serialises the addressed graph in the Accept-negotiated RDF syntax
 # (default N-Triples; also text/turtle = prefix-compacting Turtle, application/rdf+xml = RDF/XML,
-#  and application/ld+json = flattened JSON-LD with `--features jsonld` sq-oy1f.1)
+#  and application/ld+json = JSON-LD, flattened or in the form a `profile` names)
 curl http://127.0.0.1:3030/sparql/graph?default                 # GSP indirect (default graph)
 curl 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g'     # GSP indirect (named graph)
 curl http://127.0.0.1:3030/graphs/whatever                      # GSP direct (request URI is the graph IRI)
@@ -1039,7 +1100,9 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
 - **An entry without a plan** has a single operator in its place that says why: `Update`;
   `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
   which would have to be merged again; `Unplanned (planner busy)` when another plan was being
-  made, as there is at most one at a time; `Unplanned (planner error)`.
+  made, as there is at most one at a time; `Unplanned (store changed since)` when the snapshot a
+  streamed response read was dropped while its client was still receiving it;
+  `Unplanned (planner error)`.
 - **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
   `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
   gives the query text and the full labels. The choice is made when the entry is recorded: redacted
@@ -1656,6 +1719,8 @@ env overrides the default.
 | `--no-adaptive-commit` | `SPARQ_ADAPTIVE_COMMIT` (`0` disables) | adaptive **on** | **adaptive group-commit**: a serial interactive client commits in engine-time (µs) instead of paying a fixed group-commit window; concurrent load still batches. Pure latency change — FIFO/atomicity/durability unchanged. `--no-adaptive-commit` restores the always-windowed writer (`sq-p7kk5`) |
 | `--max-body-bytes N` | `SPARQ_MAX_BODY_BYTES` | `1048576` | body cap → `413` |
 | `--max-concurrent N` | `SPARQ_MAX_CONCURRENT` | `32` | in-flight cap, load-shed → `429` |
+| `--stale-stream-timeout SECS` | `SPARQ_STALE_STREAM_TIMEOUT` | `60` (`0`=off) | **paused readers during writes**: how long the client of a streamed JSON SELECT too large to buffer may accept no bytes while its stream keeps a superseded store generation in memory; any progress restarts it. Exceeded without a free permit → truncated with reason `snapshot-pressure`; see "Slow readers and old generations" |
+| `--max-stale-streams N` | `SPARQ_MAX_STALE_STREAMS` | `4` (`0`=none) | how many such clients may pause for longer than `--stale-stream-timeout` |
 | `--header-read-timeout SECS` | `SPARQ_HEADER_READ_TIMEOUT` | `15` (`0`=off) | **slow-loris guard**: max time a connection may take to send its complete request-header block — enforced at hyper's HTTP/1 connection layer by `sparq_server::serve` (NOT `axum::serve`, which never installs a timer so its header deadline is inert), so it fires BEFORE a handler and frees the concurrency slot a dribbling client would otherwise hold forever; connection closed when exceeded (`sq-2gqr`) |
 | `--body-read-timeout SECS` | `SPARQ_BODY_READ_TIMEOUT` | `30` (`0`=off) | **slow-body guard** (complement to `--header-read-timeout`): idle deadline between consecutive request-**body** reads — applied by `sparq_server::serve` via a `tower_http` `RequestBodyTimeoutLayer`. Closes the slow-**body** dribble a complete-header client could otherwise use (declare a large `Content-Length`, send a few bytes, stall) to hold the slot under `--max-body-bytes` and before `--query-timeout` starts. The timer RESETS after each received chunk, so an honest large upload is not penalised — only an idle stall is; body read fails → request aborted (`sq-lodb`) |
 | `--max-results N` | `SPARQ_MAX_RESULTS` | unlimited (`0`=off) | result/solution cap (SELECT + CONSTRUCT/DESCRIBE WHERE-solutions + EXPLAIN ANALYZE; not ASK/GSP-read/UPDATE) → honest `413` (not truncation) |
@@ -1673,6 +1738,7 @@ env overrides the default.
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
 | `--service-allow HOST[:PORT]\|*.SUFFIX[:PORT]` (repeatable) | `SPARQ_SERVICE_ALLOW` (comma/ws-sep) | empty = **deny ALL SERVICE** | (feature `service`) allowlist a SERVICE egress host (exact or `*.suffix` wildcard); a `:PORT` makes it **port-scoped** — that host on THAT port only (else every port) (`sq-a7jw4`); CLI + file + env are all merged (combined additively) |
 | `--service-allow-file PATH` | — | — | (feature `service`) load allowlist entries, one per line (`#` comments + blanks ignored) |
+| `--jsonld-document IRI PATH` (repeatable) | — | none = **every request context or frame is a `400`** | (feature `jsonld`) a JSON-LD context or frame that requests may name in a `Link` header; read at startup, never fetched — see "Document forms" |
 | `--cors-allow-origin ORIGIN` (repeatable) | `SPARQ_CORS_ALLOW_ORIGIN` (comma/ws-sep) | empty = **no CORS headers** | allowlist a first-party browser origin (`scheme://host[:port]`); a listed `Origin` is reflected into `Access-Control-Allow-Origin` (never `*`, never credentials) + `Vary: Origin`, preflight `OPTIONS` answered; CLI + file + env merged additively — see "CORS" |
 | `--cors-allow-origin-file PATH` | — | — | load CORS origins, one per line (`#` comments + blanks ignored) |
 | `--time-travel-generations N` | `SPARQ_TIME_TRAVEL_GENERATIONS` | `16` | (feature) retained generations |
@@ -1683,7 +1749,7 @@ env overrides the default.
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
-| `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup; required when the guard is on |
+| `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup, in the format of its extension (`.nt`, `.nq`, `.trig`, `.rdf` / `.owl`, else Turtle); required when the guard is on |
 | `--solid-authz` | `SPARQ_SOLID_AUTHZ` | off | (feature `solid-authz`) serve the Solid WAC/ACP authorization endpoints `POST /authz/decide`+`/wac-allow`+`/query` — a fail-closed HTTP shell over `sparq-solid`; POST the pod dataset (or `"source":"server"` for the server's own loaded store, sq-snopa.8) + an already-resolved session, get the decision / `WAC-Allow` value / access-controlled query result; read-only — see "Solid WAC/ACP authorization endpoints" |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset, then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` | `16384` | (feature `solid-authz-trust`) combined verify budget: `3 × certifications + direct rules + presented credentials + (direct rules + certifications) × presented credentials`. This includes key decodes and per-credential canonicalize-and-commit, even without a matching rule. Checked before key decoding and admission; excess → `403` with `trustDenyReason: "trust verify budget exceeded"`, retaining `trustDenied: true`. A sole override retains the legacy signature/pair ceiling and derives the combined allowance; with both limits explicit, `0` permits none of this work. |
@@ -2051,7 +2117,11 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   read/write and subscriptions always operate on current).
 - **Update operations.** Engine handles `INSERT DATA`, `DELETE DATA`, `CLEAR`/`DROP`/`CREATE`
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
-  named graphs. A failing operation is refused with `400`, atomically (no partial effect
+  named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
+  The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
+  resolved IRIs. They apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
+  is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
+  A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use
   `spawn_blocking`.
@@ -2201,6 +2271,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 
 ## See also
 
+- [graph-explorer and graph-notebook](references/graph-explorer-and-notebook.md) — tested recipes
+  for the two tools against this server, and what does not work.
 - `serve` — the underlying `sparq-serve` generation-ring + sequenced group-commit writer
   (the concurrency primitives `router`/`AppState` wire up).
 - `engine` — `sparq-engine` query/ask/construct/describe + `QueryBudget` the server drives.

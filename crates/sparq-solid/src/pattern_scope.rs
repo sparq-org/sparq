@@ -238,7 +238,7 @@ impl ScopedDataset {
     /// triples' absence.
     ///
     /// # Errors
-    /// `Err` iff the query does not parse or the engine fails on the wrapped query.
+    /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn query(&self, sparql: &str) -> Result<QueryResult, String> {
         let wrapped = crate::wrap_read(sparql)?;
         sparq_engine::query_view(&self.view(), &wrapped)
@@ -247,7 +247,7 @@ impl ScopedDataset {
     /// [`ScopedDataset::query`], returning the SPARQL 1.1 JSON results serialization.
     ///
     /// # Errors
-    /// `Err` iff the query does not parse or the engine fails on the wrapped query.
+    /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn query_json(&self, sparql: &str) -> Result<String, String> {
         let wrapped = crate::wrap_read(sparql)?;
         sparq_engine::query_json_view(&self.view(), &wrapped)
@@ -256,7 +256,7 @@ impl ScopedDataset {
     /// ASK over the replica (same rewrite + view path as [`PodStore::ask_as`]).
     ///
     /// # Errors
-    /// `Err` iff the query does not parse or the engine fails on the wrapped query.
+    /// Returns `Err` if parsing, rewriting, or evaluation fails, as in [`PodStore::query_as`].
     pub fn ask(&self, sparql: &str) -> Result<bool, String> {
         let wrapped = crate::wrap_read(sparql)?;
         sparq_engine::ask_view(&self.view(), &wrapped)

@@ -28,21 +28,23 @@
 pub mod access;
 pub mod authz_server;
 mod discovery;
-pub mod native_routing;
 pub mod index;
 mod intents;
+pub mod native_routing;
 pub use sparq_lws_authn::jose;
 pub mod notify;
 mod records;
+#[cfg(feature = "sparql-endpoint")]
+pub(crate) use records::LOCK_WAIT;
 pub mod resources;
 #[cfg(feature = "sparql-endpoint")]
-mod sparql;
-#[cfg(feature = "sparql-endpoint")]
 mod snapshot;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql;
 pub mod tokens;
-pub mod tracked;
 #[cfg(test)]
 mod touchstone_tests;
+pub mod tracked;
 
 #[cfg(test)]
 mod concurrent_listing_tests;
@@ -125,20 +127,9 @@ pub struct LwsConfig {
     /// buffered further. The server-wide ceiling (`SOLID_SERVER_MAX_BODY_BYTES`, see
     /// [`crate::body_limit`]), the same one the Solid surface enforces.
     pub max_body: usize,
-    /// Maximum readable resources assembled by one LWS query (default 10000; 507 past it).
+    /// What one query of `/.lws/sparql` may use.
     #[cfg(feature = "sparql-endpoint")]
-    pub sparql_max_resources: usize,
-    /// Maximum authorized RDF bytes parsed by one LWS query (default 64 MiB; 413 past it).
-    #[cfg(feature = "sparql-endpoint")]
-    pub sparql_max_bytes: usize,
-    /// Query assembly and evaluation deadline (default: server request timeout).
-    /// `None` disables it; embedders may supply a shorter duration.
-    #[cfg(feature = "sparql-endpoint")]
-    pub sparql_timeout: Option<std::time::Duration>,
-    /// Maximum query barrier wait and assembly time (default 500 ms).
-    /// Must be positive and shorter than the two-second mutation admission wait.
-    #[cfg(feature = "sparql-endpoint")]
-    pub sparql_barrier_budget: std::time::Duration,
+    pub sparql: crate::SparqlLimits,
     /// Bounds on outgoing webhook deliveries (see [`notify::DeliveryLimits`]).
     pub delivery: notify::DeliveryLimits,
     /// Start in the notification service's recovery mode: [`LwsState::new`] removes every stored
@@ -284,15 +275,7 @@ impl LwsConfig {
             allow_insecure_fetch: false,
             max_body: crate::body_limit::DEFAULT_MAX_BODY_BYTES,
             #[cfg(feature = "sparql-endpoint")]
-            sparql_max_resources: 10_000,
-            #[cfg(feature = "sparql-endpoint")]
-            sparql_max_bytes: 64 * 1024 * 1024,
-            #[cfg(feature = "sparql-endpoint")]
-            sparql_timeout: Some(std::time::Duration::from_secs(
-                crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
-            )),
-            #[cfg(feature = "sparql-endpoint")]
-            sparql_barrier_budget: std::time::Duration::from_millis(500),
+            sparql: crate::SparqlLimits::lws(),
             delivery: notify::DeliveryLimits::default(),
             reset_subscription_clock: false,
             suites: default_suites(),
@@ -346,8 +329,7 @@ impl LwsConfig {
     ///   ids to their keys, which offers the SAML 2.0 suite (set when that suite is not offered,
     ///   it is an error; `saml` in `SOLID_SERVER_LWS_AUTHN` without it is an error too);
     /// - `SOLID_SERVER_MAX_BODY_BYTES`: the request body ceiling shared with the Solid surface.
-    /// - `SOLID_SERVER_LWS_SPARQL_BARRIER_MS`: query barrier wait and assembly budget
-    ///   with `sparql-endpoint` (default 500 ms; positive and less than 2000 ms).
+    /// - with `sparql-endpoint`, the query limits (see [`crate::SparqlLimits::with_env`]).
     /// - `SOLID_SERVER_CORS_ORIGINS`: an optional comma-separated exact-origin allowlist.
     pub fn from_env(base_url: &str) -> Result<Self, String> {
         let mut cfg = Self::new(base_url);
@@ -355,7 +337,7 @@ impl LwsConfig {
         cfg.max_body = crate::body_limit::max_body_bytes_from_env();
         #[cfg(feature = "sparql-endpoint")]
         {
-            cfg.sparql_timeout = crate::overload::request_timeout_from_env();
+            cfg.sparql = cfg.sparql.with_env()?;
         }
         let var = |k: &str| {
             std::env::var(k)
@@ -388,20 +370,6 @@ impl LwsConfig {
             }
             Ok(())
         };
-        #[cfg(feature = "sparql-endpoint")]
-        {
-            positive(
-                "SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES",
-                &mut cfg.sparql_max_resources,
-            )?;
-            positive(
-                "SOLID_SERVER_LWS_SPARQL_MAX_BYTES",
-                &mut cfg.sparql_max_bytes,
-            )?;
-            if let Some(ms) = var("SOLID_SERVER_LWS_SPARQL_BARRIER_MS") {
-                cfg.sparql_barrier_budget = snapshot::parse_barrier_budget(&ms)?;
-            }
-        }
         positive("SOLID_SERVER_LWS_DELIVERY_QUEUE", &mut cfg.delivery.queue)?;
         positive(
             "SOLID_SERVER_LWS_DELIVERY_WORKERS",
@@ -724,10 +692,10 @@ pub struct Inner<S: Store> {
     /// How many failed releases were not kept for the sweeper, the wait list being full (see
     /// [`LwsState::release_later`]).
     dropped_releases: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "sparql-endpoint")]
+    sparql_slots: crate::sparql_view::CpuSlots,
     #[cfg(all(test, feature = "sparql-endpoint"))]
-    sparql_evaluation: std::sync::Mutex<Option<sparql::EvaluationGate>>,
-    #[cfg(all(test, feature = "sparql-endpoint"))]
-    sparql_parsing: std::sync::Mutex<Option<sparql::ParsingGate>>,
+    sparql_gates: std::sync::Mutex<crate::sparql_view::CpuGates>,
 }
 
 /// An [`LwsState`] that does not keep it alive: what a task the state owns holds (see
@@ -794,7 +762,12 @@ impl<S: Store + 'static> LwsState<S> {
         additional: crate::describe::ServiceCatalog,
     ) -> Result<Self, String> {
         #[cfg(feature = "sparql-endpoint")]
-        snapshot::validate_barrier_budget(cfg.sparql_barrier_budget)?;
+        {
+            cfg.sparql.validate()?;
+            if cfg.sparql.barrier_budget.is_none() {
+                return Err("an LWS query needs a barrier budget".into());
+            }
+        }
         store
             .exclusive()
             .map_err(|e| format!("the storage cannot be served over this store: {e}"))?;
@@ -856,10 +829,10 @@ impl<S: Store + 'static> LwsState<S> {
                 settlements: Default::default(),
                 unreleased: Default::default(),
                 dropped_releases: Default::default(),
+                #[cfg(feature = "sparql-endpoint")]
+                sparql_slots: Default::default(),
                 #[cfg(all(test, feature = "sparql-endpoint"))]
-                sparql_evaluation: Default::default(),
-                #[cfg(all(test, feature = "sparql-endpoint"))]
-                sparql_parsing: Default::default(),
+                sparql_gates: Default::default(),
             }),
         };
         #[cfg(feature = "crdt-sync")]
@@ -1271,8 +1244,8 @@ pub struct LwsRequest {
     pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
-    /// The request's share of its admission permit, when the server runs admission control. A
-    /// write detached from the request holds it until the write ends.
+    /// The request's share of its admission permit, when the server runs admission control. Work
+    /// detached from the request, a write or a query's evaluation, holds it until it ends.
     pub admission: Option<crate::overload::AdmissionSlot>,
 }
 
@@ -2748,6 +2721,23 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
     if crate::crdt::is_ticket(path) {
         return crate::crdt::lws_ticket(state, &req, &agent).await;
     }
+    #[cfg(feature = "crypt")]
+    if crate::crypt_http::PATHS.contains(&path) {
+        if req.method != Method::POST {
+            return method_not_allowed("POST");
+        }
+        let root = state.cfg.storage();
+        if !agent.is_authenticated() || !state.allowed(access::Action::Modify, &root, &agent).await
+        {
+            return state.deny(&agent);
+        }
+        if let Some(refused) = resources::set_aside(state, &root, &req.method) {
+            return refused;
+        }
+        return crate::crypt_http::serve(&state.store, &root, path, req.query.as_deref())
+            .await
+            .into_response();
+    }
     if crate::history_http::recognizes(path, true, &state.store.history_config()) {
         return crate::history_http::lws_handler(state, &req, &agent).await;
     }
@@ -3658,7 +3648,12 @@ pub(crate) mod test_store {
             let cycles = self.write_cycles.lock().unwrap().clone();
             if let Some(cycles) = cycles.filter(|cycles| cycles.uris.iter().any(|key| key == iri)) {
                 cycles.entered.add_permits(1);
-                cycles.release.acquire().await.expect("write cycle").forget();
+                cycles
+                    .release
+                    .acquire()
+                    .await
+                    .expect("write cycle")
+                    .forget();
             }
             if self.fail_write_of.lock().unwrap().as_deref() == Some(iri)
                 || self
@@ -4613,8 +4608,6 @@ mod tests {
             iri: uri.clone(),
         }])]);
         let during = sparql::handle(&state, &req, &Agent::anonymous()).await;
-        let during_status = during.status();
-        let during = body_json(during).await;
         state.settle_hidden(hidden);
         tokio::time::timeout(Duration::from_secs(2), async {
             while !state.visible(&uri) {
@@ -4624,19 +4617,18 @@ mod tests {
         .await
         .expect("settlement completed");
         let after = sparql::handle(&state, &req, &Agent::anonymous()).await;
-        assert_eq!(during_status, StatusCode::OK);
+        // An answer without what is set aside would leave its graphs out.
+        assert_eq!(during.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(during.headers().contains_key(header::RETRY_AFTER));
         assert_eq!(after.status(), StatusCode::OK);
         let after = body_json(after).await;
-        let names = |result: &Value| -> BTreeSet<String> {
-            result["results"]["bindings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        assert_eq!(names(&during), BTreeSet::new());
-        assert_eq!(names(&after), [root, uri].into_iter().collect());
+        let names: BTreeSet<String> = after["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, [root, uri].into_iter().collect());
     }
 
     #[tokio::test]

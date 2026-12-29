@@ -288,7 +288,7 @@ function EntailedFactsBrowser({
                   type="button"
                   className="shrink-0 rounded border border-transparent bg-primary/10 px-1.5 py-0 font-mono text-[10px] text-primary hover:bg-primary/20"
                   onClick={() => onExplain(fact)}
-                  aria-label={`Explain inferred fact: ${fact.ntriples}`}
+                  aria-label={`Why? Explain inferred fact: ${fact.ntriples}`}
                   title="Explain this inferred fact"
                   data-entailed-fact-explain
                 >

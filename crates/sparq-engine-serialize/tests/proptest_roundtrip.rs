@@ -7,9 +7,10 @@ use oxrdf::{NamedOrBlankNode, Term, Triple};
 use proptest::prelude::*;
 use sparq_core::Graph;
 use sparq_engine_serialize::serialize::{
-    default_prefixes, graph_to_nquads, graph_to_trig, graph_to_trig_streaming, graph_to_turtle,
-    graph_to_turtle_streaming, write_nquads, write_trig, write_trig_streaming, write_turtle,
-    write_turtle_streaming, NamedGraph,
+    default_prefixes, graph_to_jsonld_document, graph_to_jsonld_with, graph_to_nquads,
+    graph_to_trig, graph_to_trig_streaming, graph_to_turtle, graph_to_turtle_streaming,
+    prefixes_from_pairs, write_nquads, write_trig, write_trig_streaming, write_turtle,
+    write_turtle_streaming, JsonLdDocument, JsonLdForm, JsonLdOptions, NamedGraph, NoopLoader,
 };
 
 #[derive(Clone, Debug)]
@@ -260,5 +261,148 @@ proptest! {
         streamed_trig.clear();
         write_trig_streaming(&view, &prefixes, &mut streamed_trig).unwrap();
         prop_assert_eq!(trig.as_bytes(), streamed_trig.as_slice());
+    }
+}
+
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+/// A `rdf:first` / `rdf:rest` cell in one of the graphs of [`graph_name`].
+fn cell(n: u8, first: &str, rest: &str, graph: &str) -> String {
+    format!("_:b{n} <{RDF}first> {first} {graph} .\n_:b{n} <{RDF}rest> {rest} {graph} .\n")
+}
+
+fn graph_name(n: u8) -> &'static str {
+    ["", "", "<http://example.test/g>", "_:b0"][n as usize]
+}
+
+/// Asserts that every form of the direct JSON-LD writer, and the document pipeline, writes
+/// `source` (N-Quads) so that it reads back as the same dataset.
+fn assert_jsonld_round_trips(source: &str) {
+    let graph = Graph::load_dataset(source, "nquads").expect("valid N-Quads");
+    let prefixes = prefixes_from_pairs([
+        ("ex", "http://example.test/"),
+        ("item", "http://example.test/ns/item-"),
+        ("urn", "http://example.test/urn/"),
+        ("", "http://example.test/ns/"),
+    ]);
+    let pipeline = graph_to_jsonld_document(
+        &graph,
+        JsonLdDocument::Expanded,
+        &JsonLdOptions::default(),
+        &NoopLoader,
+    );
+    let forms = [JsonLdForm::Expanded, JsonLdForm::Flattened, JsonLdForm::Compacted];
+    for doc in forms
+        .map(|form| graph_to_jsonld_with(&graph, form, &prefixes))
+        .into_iter()
+        .chain([pipeline.unwrap()])
+    {
+        let read = Graph::load_dataset(&doc, "jsonld").expect("invalid JSON-LD output");
+        assert!(isomorphic(&graph, &read), "{source}\n{doc}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// List cells in every arrangement: well formed, shared, cyclic, holding one another,
+    /// spread over graphs or naming one.
+    #[test]
+    fn jsonld_round_trips_lists_and_odd_iris(
+        cells in prop::collection::vec((0u8..4, 0usize..7, 0usize..6, 0u8..4), 0..5),
+        links in prop::collection::vec((0usize..4, 0usize..5, 0usize..7, 0u8..4), 0..5),
+    ) {
+        let nil = format!("<{RDF}nil>");
+        let objects = ["_:b0", "_:b1", "_:b2", "_:b3", "<urn:a:b>", "<http://example.test/ns/item-1>", "\"x\""];
+        let rests = ["_:b1", "_:b2", "_:b3", &nil, &nil, &nil];
+        let subjects = ["<http://example.test/s>", "<urn:a:b>", "_:b0", "<http://example.test/ns/x>"];
+        let predicates = ["http://example.test/p", "http://example.test/ns/item-p", "urn:p", "http://example.test/ns/p", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"];
+        let mut source = String::new();
+        for (n, first, rest, graph) in cells {
+            source.push_str(&cell(n, objects[first], rests[rest], graph_name(graph)));
+        }
+        for (s, p, o, graph) in links {
+            source.push_str(&format!("{} <{}> {} {} .\n", subjects[s], predicates[p], objects[o], graph_name(graph)));
+        }
+        assert_jsonld_round_trips(&source);
+    }
+}
+
+#[test]
+fn jsonld_keeps_lists_that_hold_one_another() {
+    let nil = format!("<{RDF}nil>");
+    assert_jsonld_round_trips(&cell(1, "_:b1", &nil, ""));
+    assert_jsonld_round_trips(&(cell(1, "_:b2", &nil, "") + &cell(2, "_:b1", &nil, "")));
+}
+
+#[test]
+fn jsonld_keeps_list_cells_used_by_several_graphs() {
+    let nil = format!("<{RDF}nil>");
+    let list = format!("<urn:s> <urn:p> _:b0 .\n{}", cell(0, "\"x\"", &nil, ""));
+    assert_jsonld_round_trips(&format!("{list}<urn:s> <urn:p> <urn:o> _:b0 .\n"));
+    assert_jsonld_round_trips(&format!("{list}<urn:s> <urn:p> _:b0 <urn:g> .\n"));
+}
+
+/// The bound the document pipeline keeps, which sparq's reader loads.
+#[test]
+fn jsonld_bounds_list_nesting() {
+    let mut source = String::from("<urn:s> <urn:p> _:b0 .\n");
+    for n in 0..100 {
+        source.push_str(&cell(n, &format!("_:b{}", n + 1), &format!("<{RDF}nil>"), ""));
+    }
+    let graph = Graph::load_dataset(&source, "nquads").unwrap();
+    let doc = graph_to_jsonld_with(&graph, JsonLdForm::Expanded, &default_prefixes());
+    assert!(doc.contains(&r#"{"@list":["#.repeat(16)), "{doc}");
+    assert!(!doc.contains(&r#"{"@list":["#.repeat(17)), "{doc}");
+    let read = Graph::load_dataset(&doc, "jsonld").unwrap();
+    assert_eq!(read.iter_ids().count(), graph.iter_ids().count());
+}
+
+/// A `@context` declares only prefixes that a JSON-LD processor resolves as written.
+#[test]
+fn jsonld_context_prefixes_resolve() {
+    let source = "<urn:a:b> <http://example.test/ns/p> <http://example.test/ns/item-1> .\n\
+                  <http://example.test/urn/x> <http://example.test/p> \"v\" .\n";
+    assert_jsonld_round_trips(source);
+    let graph = Graph::load_dataset(source, "nquads").unwrap();
+    let prefixes = prefixes_from_pairs([
+        ("", "http://example.test/ns/"),
+        ("ex", "http://example.test/"),
+        ("item", "http://example.test/ns/item-"),
+        ("urn", "http://example.test/urn/"),
+    ]);
+    let doc = graph_to_jsonld_with(&graph, JsonLdForm::Compacted, &prefixes);
+    let context = r#"{"@context":{"ex":"http://example.test/","item":{"@id":"http://example.test/ns/item-","@prefix":true}},"#;
+    assert!(doc.starts_with(context), "{doc}");
+}
+
+/// Labels that a JSON-LD `@context` gives another meaning, or none.
+#[test]
+fn jsonld_context_leaves_out_labels_that_are_no_prefix() {
+    let source = "<http://e/a> <http://e/p> <http://e/b> .\n";
+    let graph = Graph::load_dataset(source, "nquads").unwrap();
+    for label in ["_", "@foo", "@vocab", "@Type", "@id", "a:b", "http://e/p", "a/b", "//"] {
+        let prefixes = prefixes_from_pairs([(label, "http://e/")]);
+        let doc = graph_to_jsonld_with(&graph, JsonLdForm::Compacted, &prefixes);
+        let read = Graph::load_dataset(&doc, "jsonld").expect("invalid JSON-LD output");
+        assert!(isomorphic(&graph, &read), "{label}: {doc}");
+    }
+    let doc = graph_to_jsonld_with(&graph, JsonLdForm::Compacted, &prefixes_from_pairs([("e", "http://e/")]));
+    assert!(doc.contains(r#""e:p""#), "{doc}");
+}
+
+/// A cell that a triple term mentions too keeps its blank node.
+#[test]
+fn jsonld_keeps_list_cells_used_in_a_triple_term() {
+    let nil = format!("<{RDF}nil>");
+    let list = format!("<urn:s> <urn:p> _:b0 .\n{}", cell(0, "\"x\"", &nil, ""));
+    let write = |source: &str| {
+        let graph = Graph::load_dataset(source, "nquads").expect("valid N-Quads");
+        graph_to_jsonld_with(&graph, JsonLdForm::Expanded, &default_prefixes())
+    };
+    assert!(write(&list).contains("@list"));
+    for term in ["_:b0 <urn:p> <urn:o>", "<urn:o> <urn:p> _:b0", "<urn:o> <urn:p> <<( _:b0 <urn:p> <urn:o> )>>"] {
+        let doc = write(&format!("{list}<urn:s> <urn:says> <<( {term} )>> .\n"));
+        assert!(!doc.contains("@list"), "{doc}");
     }
 }

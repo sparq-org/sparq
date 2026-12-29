@@ -559,13 +559,13 @@ impl RuntimeStats {
         self.clock += gap;
         let base = self.effective_alpha(source);
         let alpha = match self.decay_half_life {
-            // Only inflate α when there IS a prior value to decay; a fresh source seeds verbatim.
-            Some(half_life) if self.observed_latency.contains_key(&source) => {
+            // A fresh source ignores α: `fold_latency` seeds it with the sample itself.
+            Some(half_life) => {
                 let decay = 1.0 - 0.5_f64.powf(gap / half_life);
                 // α_eff = α₀ + (1 − α₀)·decay, clamped into (0, 1].
                 Self::clamp_alpha(base + (1.0 - base) * decay)
             }
-            _ => base,
+            None => base,
         };
         self.fold_latency(source, latency, alpha);
     }
@@ -1027,7 +1027,8 @@ fn plan_suffix_greedy(
         .filter(|p| suffix.contains(p))
         .collect();
 
-    while !rem.is_empty() {
+    // One step per remaining pattern: a counted loop, so it ends whatever the body does.
+    for _ in 0..rem.len() {
         // (pat, true_out_card, latency_weighted_score, connected)
         let mut best: Option<(usize, f64, f64, bool)> = None;
         for &cand in &rem {
@@ -2705,5 +2706,135 @@ mod tests {
         let bgp = chain_bgp();
         let solutions: SolutionSets = vec![vec![], vec![], vec![]];
         assert!(evaluate(&bgp, &solutions, &[]).is_empty());
+    }
+
+    // ============================================================================
+    // Suffix re-planning decisions that the end-to-end tests above leave open.
+    // ============================================================================
+
+    /// One source per predicate of a two-variable-object BGP, source `i` serving pattern `i`
+    /// with `cards[i]` rows.
+    fn one_source_per_pattern(bgp: &Bgp, cards: &[u64]) -> Vec<SourceDescriptor> {
+        assert_eq!(bgp.len(), cards.len());
+        bgp.patterns
+            .iter()
+            .zip(cards)
+            .enumerate()
+            .map(|(i, (tp, &n))| {
+                SourceDescriptor::builder(SourceId::new(format!("S{i}")))
+                    .total_triples(100_000)
+                    .predicate(pred(tp.predicate_iri().unwrap(), n, n, n))
+                    .build()
+            })
+            .collect()
+    }
+
+    /// The suffix order after pattern 0, with `slow` patterns' sources at the latency cap.
+    fn suffix_after_first(bgp: &Bgp, cards: &[u64], suffix: &[usize], slow: &[usize]) -> Vec<usize> {
+        let srcs = one_source_per_pattern(bgp, cards);
+        let sel = select_sources(bgp, &srcs);
+        let mut stats = RuntimeStats::new();
+        for &source in slow {
+            stats.record_source_latency(source, 1000.0);
+        }
+        let (opts, policy) = (PlanOptions::default(), ReplanPolicy::default());
+        plan_suffix_greedy(bgp, &[0], suffix, &sel, &srcs, &opts, &stats, &policy)
+    }
+
+    // ---- A connected arm stays ahead of a Cartesian one even when its latency-weighted
+    //      score is worse (10 rows x 4 against 10 x 1), whichever is considered first.
+    #[test]
+    fn replanned_suffix_keeps_connected_arms_first() {
+        let bgp = Bgp::new(vec![
+            TriplePattern::new(v("s"), iri("http://ex/a"), v("x")),
+            TriplePattern::new(v("s"), iri("http://ex/b"), v("y")),
+            TriplePattern::new(v("u"), iri("http://ex/iso"), v("w")),
+        ]);
+        for suffix in [[1, 2], [2, 1]] {
+            assert_eq!(suffix_after_first(&bgp, &[10, 1000, 1], &suffix, &[1]), [1, 2]);
+        }
+    }
+
+    // ---- Latency MULTIPLIES the output estimate: 4 rows at factor 4 rank behind 10 rows at
+    //      factor 1, though 4 rows alone would rank first.
+    #[test]
+    fn replanned_suffix_ranks_on_output_times_latency() {
+        let bgp = star_bgp();
+        assert_eq!(suffix_after_first(&bgp, &[10, 4, 10], &[1, 2], &[]), [1, 2]);
+        assert_eq!(suffix_after_first(&bgp, &[10, 4, 10], &[1, 2], &[1]), [2, 1]);
+    }
+
+    // ---- The smallest output goes first, and only EQUAL outputs fall back to the pattern
+    //      index, whatever order the suffix arrives in.
+    #[test]
+    fn replanned_suffix_breaks_ties_on_the_index_only() {
+        let bgp = star_bgp();
+        for suffix in [[1, 2], [2, 1]] {
+            assert_eq!(suffix_after_first(&bgp, &[10, 10, 10], &suffix, &[]), [1, 2]);
+            assert_eq!(suffix_after_first(&bgp, &[10, 10, 4], &suffix, &[]), [2, 1]);
+        }
+    }
+
+    // ---- The latency trigger needs a source STRICTLY slower than factor x baseline.
+    #[test]
+    fn latency_trigger_boundary_is_strict() {
+        let bgp = star_bgp();
+        let srcs = one_source_per_pattern(&bgp, &[10, 100, 200]);
+        let sel = select_sources(&bgp, &srcs);
+        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let outcome = |latency: f64| {
+            let policy = ReplanPolicy::default(); // factor 4, baseline 100.
+            let mut exec =
+                AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, PlanOptions::default(), policy);
+            exec.advance().unwrap();
+            let mut stats = RuntimeStats::new();
+            stats.record_source_latency(1, latency);
+            exec.maybe_replan(&stats)
+        };
+        assert_eq!(outcome(400.0), ReplanOutcome::NoDivergence);
+        assert_ne!(outcome(401.0), ReplanOutcome::NoDivergence);
+    }
+
+    // ---- With no margin a merely EQUAL cost does not switch: the order in hand is kept.
+    #[test]
+    fn equal_cost_suffix_is_not_adopted() {
+        let bgp = star_bgp();
+        let srcs = one_source_per_pattern(&bgp, &[10, 100, 100]);
+        let sel = select_sources(&bgp, &srcs);
+        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let policy = ReplanPolicy {
+            improvement_margin: 0.0,
+            ..ReplanPolicy::default()
+        };
+        let mut exec =
+            AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, PlanOptions::default(), policy);
+        exec.advance().unwrap();
+        exec.remaining = vec![2, 1]; // the greedy pass would pick [1, 2] at the same cost.
+        let mut stats = RuntimeStats::new();
+        stats.record_leaf_cardinality(1, 1000.0);
+        stats.record_leaf_cardinality(2, 1000.0);
+        assert_eq!(exec.maybe_replan(&stats), ReplanOutcome::KeptWithinHysteresis);
+        assert_eq!(exec.remaining_order(), &[2, 1]);
+    }
+
+    // ---- Every adopted switch is charged to the re-plan budget.
+    #[test]
+    fn a_switch_uses_up_the_replan_budget() {
+        let bgp = star_bgp();
+        let srcs = one_source_per_pattern(&bgp, &[10, 100, 200]);
+        let sel = select_sources(&bgp, &srcs);
+        let plan = plan_bgp(&bgp, &sel, &srcs, &PlanOptions::default()).unwrap();
+        let policy = ReplanPolicy {
+            max_replans: 1,
+            improvement_margin: 0.0,
+            ..ReplanPolicy::default()
+        };
+        let mut exec =
+            AdaptiveExecutor::new(&bgp, &srcs, &sel, &plan, PlanOptions::default(), policy);
+        exec.advance().unwrap();
+        let mut stats = RuntimeStats::new();
+        stats.record_source_latency(1, 1000.0);
+        assert_eq!(exec.maybe_replan(&stats), ReplanOutcome::Switched);
+        assert_eq!(exec.maybe_replan(&stats), ReplanOutcome::BudgetExhausted);
     }
 }
