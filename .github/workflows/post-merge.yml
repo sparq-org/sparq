@@ -91,3 +91,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/nightly_alert.py --catch-up
+
+  retry:
+    name: retry jobs no runner accepted
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Also after a merge, because the hourly clock is late or absent. One at a time, and a newer
+    # one does the work of one that waits.
+    concurrency:
+      group: post-merge-retry-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # script and tags
+      actions: write # list runs and retry failed jobs
+      checks: read # failure annotations
+      pull-requests: read # current heads of open pull requests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Retry jobs no runner accepted
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/retry_unstarted.py
