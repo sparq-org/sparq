@@ -105,9 +105,10 @@
   test: true
 
 # Exercise the query rewriter against the built CLI. The default job tests the missing feature.
+# shacl is on because one test checks that --shapes is refused.
 - name: "sparq-cli (ql — OWL 2 QL query rewriting)"
   crate: "sparq-cli"
-  features: "ql"
+  features: "ql,shacl"
   test: true
 
 # sq-p4zci: the stratified-Datalog surface — `--reason datalog:<rules.dlog>` on
