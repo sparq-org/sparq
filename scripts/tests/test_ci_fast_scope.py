@@ -728,6 +728,13 @@ class Plan(unittest.TestCase):
             with self.subTest(key):
                 self.assertEqual(values[key], "true")
 
+    def test_unsafe_check_covers_the_register_and_its_parser(self):
+        for path in ("crates/sparq-example/tests/demo.rs", "compliance/memsafety/unsafe-register.md",
+                     "scripts/unsafe-gate.py", "scripts/lib/unsafe_register.py", "scripts/lib/ratchet.py"):
+            with self.subTest(path=path):
+                plan = ci_fast_scope.Plan("none", False, "", paths=[path])
+                self.assertEqual(ci_fast_scope.outputs(plan)["unsafe_register"], "true")
+
     def test_the_ratchet_keys_on_the_closure_in_both_tiers(self):
         """An engine change is a quick tier but must still run the W3C ratchet."""
         for tier in ("quick", "full"):
