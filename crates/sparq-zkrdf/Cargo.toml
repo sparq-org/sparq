@@ -37,11 +37,11 @@ pairing = "0.23"
 
 # The tests compare both backends. Guest arithmetic tests also use the field types.
 [target.'cfg(not(target_os = "zkvm"))'.dev-dependencies]
-bls12_381 = { version = "0.8", default-features = false, features = ["alloc", "pairings"] }
+bls12_381 = { version = "0.9", default-features = false, features = ["alloc", "pairings"] }
 bls12_381_plus = { version = "0.10.1", default-features = false, features = ["pairings", "expose-fields"] }
 
 # The authenticated RDF guest patches `bls12_381` to its accelerated fork.
 [target.'cfg(target_os = "zkvm")'.dependencies]
-bls12_381 = { version = "0.8", default-features = false, features = ["alloc", "pairings"] }
+bls12_381 = { version = "0.9", default-features = false, features = ["alloc", "pairings"] }
 bls12_381_plus = { version = "0.10.1", default-features = false, features = ["groups"] }
 risc0-bigint2 = { version = "1.4.14", default-features = false }
