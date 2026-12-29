@@ -76,7 +76,7 @@ exclude = ["vendor/spargebra", "vendor/spargebra-shim", "vendor/smallstr-shim", 
 spargebra = { path = "vendor/spargebra-shim" }
 # The native collaboration dependency uses this narrow, standard-library-backed interface.
 smallstr = { path = "vendor/smallstr-shim" }
-# `geo` overlays polygons with i_overlay 4.5; see vendor/i_overlay/SPARQ-PATCHES.md.
+# `geo` and `sparq-geo` overlay polygons with i_overlay 4.5; see vendor/i_overlay/SPARQ-PATCHES.md.
 i_overlay = { path = "vendor/i_overlay" }
 
 [workspace.package]
