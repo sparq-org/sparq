@@ -328,7 +328,7 @@ impl AclIndex {
         let own = [ACL_SUFFIX, ACR_SUFFIX]
             .map(|suffix| NamedNode::new_unchecked(format!("{target}{suffix}")))
             .into_iter()
-            .find(|n| graph.named_graph(&n.clone().into()).is_some());
+            .find(|n| graph.named_graph_index(&n.clone().into()).is_some());
         match own {
             Some(own) => {
                 self.max_target_depth = self.max_target_depth.max(depth);

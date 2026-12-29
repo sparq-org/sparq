@@ -141,7 +141,7 @@ fn versions_for<'a>(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    versions_selected(&graph.fork_scoped(&names), None)
+    versions_selected(&fork_scoped(graph, &names, "history/read")?, None)
 }
 pub(super) fn version_entry(
     graph: &sparq_core::Graph,
@@ -478,7 +478,9 @@ fn reclaim_scope(
     };
     let mut referencing = Vec::new();
     for key in retired {
-        referencing.extend(graph.blob_references.graphs(&graph.graph, key).cloned());
+        let graphs = graph.blob_references.graphs(&graph.graph, key);
+        let graphs = graphs.map_err(|e| engine_err("subtree/scope", e.to_string()))?;
+        referencing.extend(graphs.cloned());
     }
     let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
     let mut seen = HashSet::new();
