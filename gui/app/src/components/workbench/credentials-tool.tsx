@@ -13,18 +13,18 @@ import { useWorkbench, type ToolHandoff } from "./workbench-context";
 const action = "h-auto max-w-full whitespace-normal px-2 py-1";
 const input = "w-full min-w-0 rounded-md border bg-background p-1.5 focus-visible:ring-2 focus-visible:ring-ring";
 
-function Empty({ onSample }: { onSample: () => void }) {
+function Empty({ onImport }: { onImport: () => void }) {
   const { setOpen, importFiles } = useImportDrawer();
   const load = () => importFiles({
     files: samples.map(({ name, text }) => ({ file: new File([text], name), handle: null })),
     rejected: [],
   });
   return (
-    <div className="space-y-3 py-3">
+    <div data-credentials-empty className="space-y-3 py-3">
       <p>This workspace has no credentials yet.</p>
       <div className="flex flex-wrap gap-2">
-        <Button size="sm" className={action} onClick={() => setOpen(true)}>Import</Button>
-        <Button size="sm" className={action} variant="outline" onClick={() => { onSample(); load(); }}>Load sample credentials</Button>
+        <Button size="sm" className={action} onClick={() => { onImport(); setOpen(true); }}>Import</Button>
+        <Button size="sm" className={action} variant="outline" onClick={() => { onImport(); load(); }}>Load sample credentials</Button>
       </div>
     </div>
   );
@@ -148,15 +148,17 @@ export default function CredentialsTool() {
 
 function Credentials() {
   const { open } = useImportDrawer();
-  const focusAfterSample = React.useRef(false);
+  const focusAfterImport = React.useRef(false);
   const explorer = useExplorer();
   const { panelRef, reader, active } = explorer;
   const task = React.useMemo(() => reader && ((signal: AbortSignal) => readCredentials(reader, signal)), [reader]);
   const { data, pending, error } = useStoreTask(task, active);
   const notice = useExploreNotice(explorer, false);
   React.useEffect(() => {
-    if (open || !focusAfterSample.current || pending) return;
-    focusAfterSample.current = false;
+    if (open || !focusAfterImport.current || pending) return;
+    focusAfterImport.current = false;
+    // Nothing was imported, so the button is still there and the drawer returns focus to it.
+    if (panelRef.current?.querySelector("[data-credentials-empty]")) return;
     const filter = panelRef.current?.querySelector<HTMLInputElement>('input[type="search"]');
     if (filter) filter.focus();
     else focusSelectedTab();
@@ -168,7 +170,7 @@ function Credentials() {
       {error ? <TaskError message={error} /> : !data ? reader && (
         <p role="status">Reading credentials…</p>
       ) : !data.rows.length && !data.partial ? (
-        <Empty onSample={() => { focusAfterSample.current = true; }} />
+        <Empty onImport={() => { focusAfterImport.current = true; }} />
       ) : (
         <div {...staleProps(pending)}>
           {data.truncated && <p role="status">More than 200 credentials. Filters apply to the first 200.</p>}

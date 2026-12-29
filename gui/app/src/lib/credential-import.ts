@@ -9,6 +9,10 @@ const envelopeQuery = `ASK {
   { ?id a ?type } UNION { GRAPH ?g { ?id a ?type } }
   FILTER(STRSTARTS(STR(?id), "data:"))
 }`;
+const literalQuery = `ASK {
+  { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }
+  FILTER(DATATYPE(?o) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>)
+}`;
 const pairs = Array.from(contexts, ([url, context]) => [url, JSON.stringify({ "@context": context })]);
 
 function unknown(url: string) {
@@ -21,6 +25,17 @@ function isEnvelope(node: Record<string, unknown>) {
   return typeof id === "string" && id.startsWith("data:") &&
     (Array.isArray(type) ? type : [type]).some((t) =>
       envelopes.some((name) => t === name || t === VC + name));
+}
+
+function hasEnvelope(document: object) {
+  const stack: unknown[] = [document];
+  while (stack.length) {
+    const value = stack.pop();
+    if (!value || typeof value !== "object") continue;
+    if (!Array.isArray(value) && isEnvelope(value as Record<string, unknown>)) return true;
+    for (const child of Object.values(value)) stack.push(child);
+  }
+  return false;
 }
 
 function namesContext(document: object) {
@@ -47,8 +62,6 @@ export function loadWithContexts(Store: WasmStoreCtor, text: string, format = "j
   } catch {
     return null;
   }
-  // A bare envelope would expand to no triples.
-  if (!("@context" in document) && isEnvelope(document)) throw new Error(JWT_MESSAGE);
   const remote = namesContext(document);
   const possibleData = text.includes("data:") || text.includes("\\u");
   if (!possibleData && (format !== "jsonld" || (!remote && !text.includes("@import")))) return null;
@@ -72,7 +85,8 @@ export function loadWithContexts(Store: WasmStoreCtor, text: string, format = "j
     }
     throw error;
   }
-  const envelope = store.ask(envelopeQuery);
+  // An envelope whose terms no context defines leaves no statements. In a JSON literal it is data.
+  const envelope = store.ask(envelopeQuery) || (hasEnvelope(document) && !store.ask(literalQuery));
   if (!envelope && format === "jsonld") return store;
   store.free();
   if (envelope) throw new Error(JWT_MESSAGE);

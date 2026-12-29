@@ -22,6 +22,25 @@ test("the sample button imports both files in an ordinary workspace", async ({ p
   await expect.poll(() => panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
 
+test("the empty state's Import button gives focus back, or to the list", async ({ page }) => {
+  await page.locator('[data-tool="credentials"]').click();
+  const button = page.locator("[data-credentials-empty]").getByRole("button", { name: "Import", exact: true });
+  const drawer = page.locator("[data-import-drawer]");
+  await button.click();
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+  await expect(button).toBeFocused();
+
+  await button.click();
+  await drawer.locator('[data-import-tab="paste"]').click();
+  await drawer.locator("textarea").fill(pass);
+  await drawer.getByRole("button", { name: /Import \(add to store\)/ }).click();
+  await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByLabel("Filter credentials")).toBeFocused();
+});
+
 async function paste(page: import("@playwright/test").Page, text: string, fold = false) {
   await page.locator('[data-import-trigger="topbar"]').click();
   const drawer = page.locator("[data-import-drawer]");

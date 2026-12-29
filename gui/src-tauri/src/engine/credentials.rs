@@ -87,6 +87,16 @@ fn envelope(value: &Json) -> bool {
         }
 }
 
+fn has_envelope(value: &Json) -> bool {
+    match value {
+        Json::Obj(entries) => {
+            envelope(value) || entries.iter().any(|(_, child)| has_envelope(child))
+        }
+        Json::Arr(items) => items.iter().any(has_envelope),
+        _ => false,
+    }
+}
+
 fn names_context(value: &Json, context: bool) -> bool {
     match value {
         Json::Str(_) => context,
@@ -108,6 +118,12 @@ const ENVELOPE_QUERY: &str = r#"
         FILTER(STRSTARTS(STR(?id), "data:"))
     }"#;
 
+const LITERAL_QUERY: &str = r#"
+    ASK {
+        { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }
+        FILTER(DATATYPE(?o) = <http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>)
+    }"#;
+
 pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, ImportError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let start = text.trim_start();
@@ -121,9 +137,6 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
     {
         if let Ok(value) = Json::parse(text) {
             let context = value.get("@context");
-            if context.is_none() && envelope(&value) {
-                return Err(ImportError::Refused(JWT.into()));
-            }
             let imported = context
                 .and_then(|c| c.get("@import"))
                 .and_then(Json::as_str);
@@ -134,7 +147,11 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
             };
             // A pasted envelope can arrive with the default format still selected.
             if let Ok(graph) = &result {
-                if sparq_engine::ask(graph, ENVELOPE_QUERY)? {
+                // An envelope whose terms no context defines leaves no statements. In a JSON
+                // literal it is data.
+                if sparq_engine::ask(graph, ENVELOPE_QUERY)?
+                    || (has_envelope(&value) && !sparq_engine::ask(graph, LITERAL_QUERY)?)
+                {
                     return Err(ImportError::Refused(JWT.into()));
                 }
             }
@@ -317,7 +334,14 @@ mod tests {
 
     #[test]
     fn refuses_enveloped_presentations() {
-        for key in ["presentation", "bare"] {
+        for key in [
+            "presentation",
+            "bare",
+            "bareInArray",
+            "bareInGraph",
+            "withoutOwnContext",
+            "underVersion1",
+        ] {
             assert_eq!(import(&fixture(key)).unwrap_err(), JWT);
         }
     }

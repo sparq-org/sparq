@@ -220,7 +220,7 @@ test("an import in a JSON literal reports the input guard", () => {
   assert.throws(() => loadWithContexts(Store, JSON.stringify(envelopes.literalImport)), /@import is not accepted/);
 });
 
-for (const key of ["presentation", "bare", "aliased"]) {
+for (const key of ["presentation", "bare", "aliased", "bareInArray", "bareInGraph", "withoutOwnContext", "underVersion1"]) {
   test(`refuse an envelope (${key})`, () => {
     assert.throws(() => loadWithContexts(Store, JSON.stringify(envelopes[key])), /Signed JWT credentials/);
   });
