@@ -992,6 +992,8 @@ jobs:
         run: python3 scripts/tests/test_ci_fast_scope.py
       - name: ci-fast replaces superseded runs without waiting for them
         run: python3 scripts/tests/test_ci_fast_concurrency.py
+      - name: Test that ci-fast's lock and count steps stop only new faults
+        run: python3 scripts/tests/test_ci_new_failure.py
       # ci-fast's quick tier leaves the `[sparq.slow-tests]` list out. This proves the
       # list, the `quick` nextest profile and the ci-fast step that still runs every
       # entry on main cannot drift apart, so nothing on the list can quietly stop being
