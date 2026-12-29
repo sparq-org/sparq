@@ -322,7 +322,7 @@ backup = ["server", "dep:arc-swap", "sparq-serve/backup"]
 #   * ACCEPT — a GSP PUT/POST (or the SHACL shapes-body reader, which shares the same media-type
 #     matrix) with `Content-Type: application/ld+json` is parsed into the store via the engine's
 #     JSON-LD parser.
-# It turns on `sparq-core/jsonld` (the `oxjsonld` parser that `Graph::load_str` dispatches the
+# It turns on `sparq-core/jsonld` (the JSON-LD parser that `Graph::load_str` dispatches the
 # "jsonld" token to) and `sparq-engine/serialize-rdf` (the `write_jsonld` serialiser). Both are
 # native-pure (no wasm impact — sparq-wasm depends on sparq-core/-engine directly, never on
 # sparq-server). Without the feature the `GraphFormat::JsonLd` variant, its negotiation arm and

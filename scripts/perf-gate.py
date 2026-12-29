@@ -860,7 +860,7 @@ def self_test():
 
     for name, band in RESOURCE_RATCHETS.items():
         cfg = {name: {"floor": 120, "threshold": band, "mode": "auto"}}
-        rc, output = _run_main(cfg, {name: 122})
+        rc, output = _run_main(cfg, {name: 123})  # outside every band above
         assert rc == 2 and f"{name} [DETERMINISTIC]" in output, output
         rc, output = _run_main(cfg, {name: 0})
         assert rc == 1 and "positive integer" in output, output

@@ -961,10 +961,16 @@ class Rerun(unittest.TestCase):
         _, self.refresh, self.plan = gate_steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
-                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml"):
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(ci_fast_scope.ROOT / rel, target)
+        # The planner refuses a tree without a crate.
+        crate = self.origin / "crates/one/Cargo.toml"
+        crate.parent.mkdir(parents=True)
+        crate.write_text('[package]\nname = "one"\n')
+        (self.origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
         self.commit("old", "old main")
         self.git("checkout", "-qb", "topic")
         self.head = self.commit("note.md", "reviewed")
