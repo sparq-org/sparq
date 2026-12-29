@@ -1815,6 +1815,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "memmap2",
+ "oxiri",
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
@@ -1822,6 +1823,7 @@ dependencies = [
  "rustc-hash",
  "same-file",
  "sparq-jsonld",
+ "sparq-spargebra",
  "winapi-util",
  "windows-sys 0.61.2",
 ]
@@ -1883,6 +1885,7 @@ version = "0.1.10"
 dependencies = [
  "geo",
  "geo-types",
+ "i_overlay 4.5.2",
  "i_overlay 7.0.2",
  "oxrdf 0.3.3",
  "quick-xml",
@@ -1955,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

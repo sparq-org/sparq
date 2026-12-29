@@ -863,6 +863,41 @@ fn a_plan_without_the_source_of_the_query_is_refused() {
     }
 }
 
+#[test]
+fn new_plans_cannot_become_input_statements() {
+    for (pattern, reason) in [
+        (
+            format!("{{ SELECT DISTINCT ?p ?v WHERE {{ {PAY} }} }} {APPLIES}"),
+            "distinct facts",
+        ),
+        (format!("{PAY} MINUS {{ {APPLIES} }}"), "absent weights"),
+        (
+            format!("{PAY} FILTER NOT EXISTS {{ {APPLIES} }}"),
+            "absent weights",
+        ),
+        (
+            format!("{PAY} FILTER EXISTS {{ {APPLIES} }}"),
+            "top-level FILTER",
+        ),
+        (
+            format!("{PAY} {APPLIES} FILTER(?v > 1)"),
+            "top-level FILTER",
+        ),
+    ] {
+        let text = format!("SELECT (SUM(?v) AS ?t) WHERE {{ {pattern} }}");
+        let query = SumQuery::parse(&text).unwrap();
+        for facts in [vec![4, 0, 0, 0], vec![4; 4]] {
+            let mut limits = limits(4, &[]);
+            limits.fact_rows = facts;
+            let plan = query.plan(&limits, [9; 32]).unwrap();
+            for holder in [0, 1] {
+                let err = statement(&query, &limits, &plan, holder).unwrap_err();
+                assert_eq!(err.0, format!("the input proof does not cover {reason}"));
+            }
+        }
+    }
+}
+
 /// What cannot be proved is refused before a run.
 #[test]
 fn statements_say_what_is_not_covered() {

@@ -44,6 +44,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
+| `exact-g16:v2` | `ExactG16` | `schnorr-poseidon2-columns-v3` | Experimental hidden compact credentials, local setup |
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `risc0-authenticated-rdf:v6` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, credential graphs and issuer graph. No receipt produced for this comparison |
 | `full-disclosure:v4` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
@@ -55,6 +56,18 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `development-replay:v6` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v2` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, credential graphs and issuer graph, re-evaluated by the verifier |
 | `tee-attestation:v2` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, credential graphs and issuer graph |
+
+The draft routing driver also exercises checked requests with the
+[bounded exact method](../../crates/sparq-zk-exact/README.md).
+`age-subject` requires a single subject with one birth date, including
+validity, holder and status checks. Compare the ordinary age ASK on a
+licence that also mentions a different, older person. The draft carrier
+allows an empty `@graph` array for an empty CONSTRUCT answer.
+
+For local comparisons use `ExactG16::new(owner, approved, origin, select, consent)`.
+Selection chooses a wallet entry for private processing. Consent sees a
+self-verified candidate. Use the [scheduled carrier](../../crates/sparq-zk-exact/README.md#-exchange-and-disclosures)
+for transport. The measurement driver advances a fixture clock without sleeping.
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
 Use `.with_suite(suite)` on each adapter to select another V5 suite. For
@@ -159,8 +172,14 @@ together with `GRAPH`, and `GROUP_CONCAT` over a variable that may hold a
 blank node. They reject `EXISTS` over a credential that contains a blank node
 with `Rejection::Credential`. Full disclosure
 evaluates `EXISTS` in both cases.
-Only the matches extension uses `Answer::Construct { nquads }`. Both `Circuit::prepare` and
-`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+The exact adapter extends this fragment to bounded expressions, paths,
+ordering, slicing and CONSTRUCT. Its `Answer::Construct { nquads }` contains
+canonical default-graph N-Quads. The empty string represents an empty graph.
+See its [query limits](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+The [zkRDF matches extension](#zkrdf) uses the same variant for a nonempty
+set of authenticated matches encoded as sorted default-graph N-Triples.
+Both `Circuit::prepare` and `Circuit::prepare_ecdsa` return
+`Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.
 
 ### SELECT answers
@@ -177,9 +196,10 @@ blank nodes differ, the credential's own label order is visible.
 
 `verify` returns `Rejection::ResultForm` for a wrong projection, row width,
 term spelling, language tag case, first-use label or checkable row order.
-Two encodings keep their own checks. The circuit numbers blank nodes before
-the public sort, so `_:b1` can appear before `_:b0`. Both zkRDF matches
-profiles sort N-Triples strings, so `"a"` can appear before `<urn:z>`.
+Three encodings keep their own checks. The circuit numbers blank nodes before
+the public sort, so `_:b1` can appear before `_:b0`. The exact method and both
+zkRDF matches profiles sort N-Triples strings, so `"a"` can appear before
+`<urn:z>`.
 
 ### Full and selective disclosure
 

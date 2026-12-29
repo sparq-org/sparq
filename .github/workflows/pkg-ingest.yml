@@ -1,19 +1,11 @@
 name: pkg-ingest
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'crates/sparq-kb/ingest/**'
-      - 'crates/sparq-kb/ontology/**'
-      - 'crates/sparq-kb/shapes/**'
-      - '.beads/**'
-      - 'skills/**'
   workflow_dispatch: {}
 
 concurrency:
-  group: pkg-ingest
-  cancel-in-progress: true
+  group: pkg-ingest-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -23,7 +15,7 @@ jobs:
     name: pkg-ingest
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-ingest', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-ingest', github.run_id) }}
       queue: max
     steps:
       - name: Checkout

@@ -1246,10 +1246,12 @@ version = "0.1.10"
 dependencies = [
  "hashbrown 0.17.2",
  "memchr",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-spargebra",
 ]
 
 [[package]]
@@ -1286,15 +1288,18 @@ dependencies = [
  "getrandom 0.4.2",
  "hmac",
  "ml-dsa",
+ "oxiri",
  "oxrdf 0.3.3",
+ "oxttl 0.2.3",
  "sha2 0.10.9",
  "sparq-canon",
+ "sparq-core",
  "sparq-zk",
 ]
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

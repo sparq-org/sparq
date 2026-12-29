@@ -2,7 +2,20 @@ use super::math::Stream;
 use super::party::Round;
 use super::*;
 
+mod absent;
+mod compatibility;
 mod encoding;
+
+thread_local! {
+    // Only the threads of a fixed-seed transcript opt in.
+    static SEED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn fixed_seed() -> Option<[u64; 4]> {
+    let n = SEED.get()?;
+    SEED.set(Some(n + 1));
+    Some([n; 4])
+}
 
 /// The rows of all holders in the clear, with small numbers as keys.
 #[derive(Debug, Clone, Default)]
@@ -53,17 +66,28 @@ impl Tables {
     /// The totals, computed row by row.
     fn totals(&self, query: &Query) -> Vec<Option<u64>> {
         let mut out = vec![(query.groups == 1).then_some(0); query.groups];
-        for (keys, group, value) in self.fact.iter().flatten() {
-            let mut weight = 1;
-            for ((k, parts), join) in keys.iter().zip(&self.registers).zip(&query.joins) {
-                let hits = parts.iter().flatten().filter(|(r, _)| r == k);
-                weight *= match join.weight {
-                    Weight::Once => u64::from(hits.count() > 0),
-                    Weight::Pairs { .. } => hits.map(|(_, amount)| amount).sum(),
-                };
-            }
-            if weight > 0 {
-                *out[*group].get_or_insert(0) += weight * value;
+        for (holder, rows) in self.fact.iter().enumerate() {
+            for (keys, group, value) in rows {
+                if query.distinct
+                    && self.fact[..holder]
+                        .iter()
+                        .flatten()
+                        .any(|(earlier, _, _)| earlier.last() == keys.last())
+                {
+                    continue;
+                }
+                let mut weight = 1;
+                for ((k, parts), join) in keys.iter().zip(&self.registers).zip(&query.joins) {
+                    let hits = parts.iter().flatten().filter(|(r, _)| r == k);
+                    weight *= match join.weight {
+                        Weight::Once => u64::from(hits.count() > 0),
+                        Weight::Absent => u64::from(hits.count() == 0),
+                        Weight::Pairs { .. } => hits.map(|(_, amount)| amount).sum(),
+                    };
+                }
+                if weight > 0 {
+                    *out[*group].get_or_insert(0) += weight * value;
+                }
             }
         }
         out
@@ -72,6 +96,7 @@ impl Tables {
     fn query(&self, weights: &[Weight], groups: usize, output: Output) -> Query {
         Query {
             layout: Layout::Cheapest,
+            distinct: false,
             fact_rows: self.fact.iter().map(Vec::len).collect(),
             joins: self
                 .registers
@@ -266,6 +291,15 @@ fn run_with_changes(
     holders: &[HolderRows],
     change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
 ) -> Vec<Result<Outcome, MpcError>> {
+    intercept(plan, holders, false, change)
+}
+
+fn intercept(
+    plan: &Plan,
+    holders: &[HolderRows],
+    fixed: bool,
+    change: &(impl Fn((usize, usize), usize, &mut Vec<u64>) + Sync),
+) -> Vec<Result<Outcome, MpcError>> {
     std::thread::scope(|scope| {
         let link = |a: usize, b: usize| {
             let (end_a, mut at_a) = Link::pair();
@@ -294,7 +328,10 @@ fn run_with_changes(
                 to_holders[party].push(end);
                 holder
             });
-            scope.spawn(move || share_rows(plan, h, rows, &mut links));
+            scope.spawn(move || {
+                SEED.set(fixed.then_some(4 + 3 * h as u64));
+                share_rows(plan, h, rows, &mut links)
+            });
         }
         let parties: Vec<_> = [(n0, p0), (n1, p1), (n2, p2)]
             .into_iter()
@@ -302,6 +339,7 @@ fn run_with_changes(
             .enumerate()
             .map(|(id, ((next, previous), mut links))| {
                 scope.spawn(move || {
+                    SEED.set(fixed.then_some(1 + id as u64));
                     let mut party = Party::connect(id, next, previous, plan.digest())?;
                     run(&mut party, plan, &mut links)
                 })
@@ -638,6 +676,7 @@ fn rows_outside_the_limits_are_refused() {
 fn check_row_limits(layout: Layout) {
     let query = Query {
         layout,
+        distinct: false,
         fact_rows: vec![2, 0],
         joins: vec![Join {
             register_rows: vec![2, 0],
@@ -1099,7 +1138,7 @@ fn comparisons_are_right_for_every_split_of_a_number() {
                         return Ok(zero.finish(&mut party.exchange(round)?));
                     }
                     tests.look_up(&mut heard, &mut round);
-                    tests.finish(&mut party.exchange(round)?);
+                    tests.finish(&mut party.exchange(round)?, false);
                     let mut round = Round::default();
                     let results = party.start_open(tests.results(), &mut round);
                     let results = party::finish_open(results, &mut party.exchange(round)?);
@@ -1405,7 +1444,7 @@ fn binary_tests_count_up_to_63_differences() {
         tests.count(&mut heard, &mut round);
         let (mut heard, mut round) = (party.exchange(round)?, Round::default());
         tests.look_up(&mut heard, &mut round);
-        tests.finish(&mut party.exchange(round)?);
+        tests.finish(&mut party.exchange(round)?, false);
         Ok(tests.results())
     });
     for i in 0..rows.len() {
@@ -1618,34 +1657,49 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
     };
     for (j, size) in plan.sizes.iter().enumerate() {
         let before = payload(&products, &tests);
-        let spec = &plan.query.joins[j];
+        let distinct = j == plan.query.joins.len();
+        let identity = Join {
+            register_rows: plan.query.fact_rows.clone(),
+            weight: Weight::Absent,
+        };
+        let spec = if distinct {
+            &identity
+        } else {
+            &plan.query.joins[j]
+        };
         let b = size.bins;
         let spread = (b + plan.rows).max(wide);
-        let mut variable = facts.len()
-            * (4 * b
-                + if rows {
-                    2 * spread.div_ceil(2) + 6 * spread
-                } else {
-                    2 * b * sums * groups
-                });
         let registers: Vec<_> = (0..plan.holders())
             .filter(|&h| spec.register_rows[h] > 0)
             .collect();
-        let local = |h| registers.len() > 1 && registers.contains(&h);
+        let local = |h| !distinct && registers.len() > 1 && registers.contains(&h);
         let mut tested = vec![];
         for &f in &fact_holders {
             for &h in &registers {
-                if f != h || registers.len() == 1 {
+                let test = if distinct {
+                    h < f
+                } else {
+                    f != h || registers.len() == 1
+                };
+                if test {
                     tested.push((f, h));
                 }
             }
         }
         assert_eq!(plan.tested(j), tested);
-        let once = spec.weight == Weight::Once;
+        let factors = |h| tested.iter().filter(|(f, _)| *f == h).count();
+        let active = facts.iter().filter(|&&h| factors(h) > 0).count();
+        let mut variable = 4 * active * b
+            + if rows {
+                active * (2 * spread.div_ceil(2) + 6 * spread)
+            } else {
+                facts.len() * 2 * b * sums * groups
+            };
+        let once = !matches!(spec.weight, Weight::Pairs { .. });
         let mut batch = |skip: Option<usize>, bits| {
             let mut counts = [0; 3];
             for (f, &h) in facts.iter().enumerate() {
-                if Some(h) != skip {
+                if Some(h) != skip && factors(h) > 0 {
                     counts[(3 * f / facts.len() + j) % 3] += b;
                 }
             }
@@ -1662,10 +1716,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         };
         if once {
             for d in 1..=registers.len() {
-                let count = facts
-                    .iter()
-                    .filter(|&&h| registers.len() - usize::from(local(h)) == d)
-                    .count();
+                let count = facts.iter().filter(|&&h| factors(h) == d).count();
                 if count > 0 {
                     product_words(&mut products, d, b * count);
                 }
@@ -1675,7 +1726,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         for &h in &registers {
             let skip = local(h).then_some(h);
             let step = size.steps.iter().find(|e| e.0 == h);
-            let shared = facts.iter().any(|&f| Some(f) != skip);
+            let shared = tested.iter().any(|&(_, r)| h == r);
             assert_eq!(plan.shares_register(j, h), shared);
             if !shared {
                 assert!(step.is_none());
@@ -1695,6 +1746,9 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
             }
         }
         for (f, &h) in facts.iter().enumerate() {
+            if factors(h) == 0 {
+                continue;
+            }
             let input = &mut inputs[h];
             column_words(input, 2 * b);
             if local(h) && !once {
@@ -1720,7 +1774,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         }
         variable += payload(&products, &tests) - before;
         if !rows && columns == 0 {
-            variable += 3 * facts.len() * b + plan::ROUND;
+            variable += 3 * active * b + plan::ROUND;
         }
         assert_eq!(
             plan::cost(
@@ -1739,6 +1793,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         rounds[0][p][q] += 4;
     } // comparison
     let mut markers = [[0; 3]; 3];
+    let mut first_products = [[0; 3]; 3];
     let mut final_products = [[0; 3]; 3];
     let mut blocks = [false; 3];
     for (f, &h) in facts.iter().enumerate() {
@@ -1754,10 +1809,22 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         let t = 3 * f / facts.len();
         let (p, q) = ((t + 1) % 3, (t + 2) % 3);
         blocks[t] = true;
-        let shared = (1 << joins) - 1 - joins;
-        let per_value = (1 << joins) - 1;
-        final_products[p][q] += (joins + sums) * wide;
-        final_products[q][p] += (joins + sums) * wide;
+        let weights = if joins > 3 {
+            let groups = joins.div_ceil(4);
+            for i in 0..groups {
+                let k = (i + 1) * joins / groups - i * joins / groups;
+                first_products[p][q] += k * wide;
+                first_products[q][p] += k * wide;
+                first_products[t][q] += ((1 << k) - 1 - k) * wide;
+            }
+            groups
+        } else {
+            joins
+        };
+        let shared = (1 << weights) - 1 - weights;
+        let per_value = (1 << weights) - 1;
+        final_products[p][q] += (weights + sums) * wide;
+        final_products[q][p] += (weights + sums) * wide;
         final_products[t][q] += (shared + sums * per_value - usize::from(groups == 1)) * wide;
         if groups > 1 {
             map_words(&mut markers, [p, q, t], sums * wide);
@@ -1766,20 +1833,24 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
         }
     }
     if rows {
-        assert!(joins <= 3);
         if groups == 1 {
             for (t, used) in blocks.into_iter().enumerate() {
                 final_products[t][(t + 2) % 3] += usize::from(used);
             }
         }
-        rounds.extend([spread_round, last_round, final_products]);
+        rounds.extend([spread_round, last_round]);
+        if joins > 3 {
+            rounds.push(first_products);
+        }
+        rounds.push(final_products);
         if groups > 1 {
             rounds.push(markers);
         }
     } else if columns == 0 {
         let mut reshare = [[0; 3]; 3];
         for (p, link) in reshare.iter_mut().enumerate() {
-            link[(p + 2) % 3] = plan.sizes[0].bins * facts.len();
+            link[(p + 2) % 3] =
+                plan.sizes[0].bins * (facts.len() - usize::from(plan.query.joins.is_empty()));
         }
         rounds.push(reshare);
     }
@@ -1851,7 +1922,7 @@ fn three_tables_per_holder_give_every_party_the_same_load() {
 
 fn check_links(tables: &Tables, query: Query) {
     let auto = Plan::new(query.clone(), [82; 32]).unwrap();
-    if query.joins.len() == 1 && query.groups > 1 {
+    if auto.sizes.len() == 1 && query.groups > 1 {
         let [columns, rows] = [Layout::Columns, Layout::Rows].map(|layout| {
             let plan = Plan::new(
                 Query {
@@ -1943,12 +2014,22 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
         let variable: u128 = (0..joins)
             .map(|j| {
                 let (size, tests) = (&plan.sizes[j], &plan.tests[j]);
-                plan::cost(size, &query.joins[j], tests, 0, plan.spread(j)).0
+                plan::cost(size, &plan.steps[j], tests, 0, plan.spread(j)).0
             })
             .sum();
         // Without groups each dealer sends one number for its full products.
         let sums = if groups == 1 { f.min(3) } else { 0 };
-        let fixed = plan::row_extra(query, f, plan.rows) + sums;
+        // row_extra omits the preliminary level, independent of bin count.
+        let earlier = if joins > 3 {
+            plan::factors(joins)
+                .map(|k| (1 << k) - 1 + k)
+                .sum::<usize>()
+                * f
+                * plan.wide_rows()
+        } else {
+            0
+        };
+        let fixed = plan::row_extra(query, &plan.tests, plan.rows) + sums + earlier;
         assert_eq!(words as u128, variable + fixed as u128);
         // The party that deals for the most tables sets the time.
         return words * 3 * f.div_ceil(3) / f + 4 * plan::ROUND;
@@ -1956,7 +2037,7 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
     let columns = groups * plan.sums();
     let (variable, together) = plan::cost(
         &plan.sizes[0],
-        &query.joins[0],
+        &plan.steps[0],
         &plan.tests[0],
         columns,
         plan.spread(0),
