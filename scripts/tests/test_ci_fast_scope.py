@@ -1559,7 +1559,9 @@ class Wiring(unittest.TestCase):
         self.assertEqual(scope["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
 
     def test_the_merge_queue_knows_the_step_and_the_jobs_by_their_names(self):
-        queue = runpy.run_path(str(ci_fast_scope.ROOT / "scripts/merge/merge_queue.py"))
+        folder = ci_fast_scope.ROOT / "scripts/merge"
+        with patch.object(sys, "path", [str(folder), *sys.path]):
+            queue = runpy.run_path(str(folder / "merge_queue.py"))
         jobs = yaml.safe_load(SIDE_FILE.read_text())["jobs"]
         self.assertEqual(queue["REFRESH"], self.gate["steps"][1]["name"])
         self.assertEqual(queue["JOBS"], {"ci-fast": self.gate["name"],

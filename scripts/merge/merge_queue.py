@@ -2,7 +2,7 @@
 """Land reviewed sparq pull requests, oldest first.
 
   merge-clean.sh <PR> <reviewed head sha> <commit title> [commit message file]
-  merge_queue.py list | drain | leave <PR>
+  merge_queue.py list | drain | leave <PR> | hold <why> | resume
 
 Call when the review of that exact head is clean, even while checks run, and
 again when they finish. Each drain attempts everybody's ready work.
@@ -15,23 +15,26 @@ A green ci-fast is stale once main changes a crate of the pull request, or a
 file under scripts/, .github/, ci/ or .config/ that the pull request changes
 too. For a file, docs-quality is repeated as well.
 
-Each PR lives in one replaceable file. A delayed directory listing can affect
-order, so neither the listing nor disappearance of a file is proof of a merge.
+Entries, the lease and the hold live on GitHub (merge_state.py), so every
+project that merges into sparq sees the same queue. While main is broken, hold
+stops every merge but the fix (FIXES_MAIN=1), until resume. An entry that is
+gone is no proof of a merge.
 """
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
+from merge_state import HOLD as MAIN_HOLD
+from merge_state import Busy, Lease, State, now
+
 HERE = Path(__file__).resolve().parent
-QUEUE = HERE / "queue"
+STATE = State()
 REPO = "repos/sparq-org/sparq"
 HOLD = dt.timedelta(minutes=100)
 FORGET = dt.timedelta(hours=12)
@@ -53,10 +56,6 @@ CRATE = re.compile(r"^(?:crates|vendor|gui|bindings|js|zk|proof-methods)/[^/]+/"
 THREAD = re.compile(r"thread=(cmsg_[\w-]+)")
 ERRORS = (subprocess.SubprocessError, RuntimeError, OSError, ValueError, KeyError,
           TypeError, AttributeError, IndexError, SyntaxError)
-
-
-def now() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
 
 
 def crates(files: list[str]) -> set[str]:
@@ -138,6 +137,7 @@ class GitHub:
     def __init__(self) -> None:
         self.dir = os.environ.get("SPARQ_CLONE", ".")
         self.main = ""
+        self.lease = ""
 
     def api(self, path: str, *args: str):
         out = subprocess.run(["gh", "api", f"{REPO}/{path}", *args], check=True,
@@ -233,10 +233,7 @@ class GitHub:
         return result.stdout
 
     def fetch(self, prs: list[int]) -> None:
-        origin = self.output("config", "--get", "remote.origin.url").strip()
-        if not re.fullmatch(r"(?:https://|ssh://git@|git@)github\.com[:/]sparq-org/sparq(?:\.git)?/?",
-                            origin):
-            raise RuntimeError("run inside a clone of sparq-org/sparq or set SPARQ_CLONE to one")
+        STATE.check_origin()
         fetch = ("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin")
         main = "+refs/heads/main:refs/merge-queue/main"
         refs = [f"refs/pull/{n}/head" for n in prs]
@@ -264,7 +261,7 @@ class GitHub:
     def land(self, e: dict) -> tuple[int, str]:
         # No shared message file for another drain to overwrite or remove.
         env = {**os.environ, "BUILT_WITH": e["built_with"], "FIXES_MAIN": e["fixes_main"],
-               "QUEUE_MAIN": self.main}
+               "QUEUE_MAIN": self.main, "QUEUE_LEASE": self.lease}
         # The caller may be draining another PR.
         env.pop("SIDE_CHECK_OK", None)
         if e.get("side_check_ok"):
@@ -275,25 +272,22 @@ class GitHub:
         return done.returncode, (done.stdout + done.stderr).strip()
 
 
-def entry_path(pr: int) -> Path:
-    return QUEUE / f"{pr}.json"
+def entry_path(pr: int) -> str:
+    return f"{pr}.json"
 
 
-def load(path: Path) -> dict | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+def load(name: str) -> dict | None:
+    return json.loads(STATE.read().get(name, "null"))
 
 
 def read_queue() -> list[dict]:
     entries = []
-    for path in QUEUE.glob("*.json"):
+    for name, text in STATE.read().items():
+        if not re.fullmatch(r"\d+\.json", name):
+            continue
         try:
-            e = load(path)
-            if e is None:
-                continue
-            if (type(e["pr"]) is not int or e["pr"] < 1 or path != entry_path(e["pr"])
+            e = json.loads(text)
+            if (type(e["pr"]) is not int or e["pr"] < 1 or name != entry_path(e["pr"])
                     or not SHA.fullmatch(e["sha"])):
                 raise ValueError("invalid PR or reviewed head")
             for key in ("joined", "hold_from"):
@@ -301,20 +295,20 @@ def read_queue() -> list[dict]:
                     raise ValueError("missing queue time zone")
             entries.append(e)
         except ERRORS as error:
-            print(f"Cannot read {path.name}, repair or add that PR again: {error}", file=sys.stderr)
+            print(f"Cannot read {name}, repair or add that PR again: {error}", file=sys.stderr)
     return sorted(entries, key=lambda e: (dt.datetime.fromisoformat(e["joined"]), e["pr"]))
 
 
-def save(e: dict) -> None:
-    # Pids can coincide on different machines.
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=QUEUE, delete=False) as part:
-        json.dump(e, part, indent=1)
-        part.write("\n")
-    os.replace(part.name, entry_path(e["pr"]))
+def replace(before: dict, after: dict | None) -> None:
+    """Change or remove an entry, unless its thread changed it meanwhile."""
+    name = entry_path(before["pr"])
 
+    def edit(files: dict) -> dict:
+        if json.loads(files.get(name, "null")) != before:
+            return {}
+        return {name: after and json.dumps(after, indent=1) + "\n"}
 
-def drop(e: dict) -> None:
-    entry_path(e["pr"]).unlink(missing_ok=True)
+    STATE.change(edit)
 
 
 def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=None) -> dict:
@@ -324,23 +318,28 @@ def add(gh, pr: int, sha: str, title: str, message: str, at: dt.datetime, pull=N
         pull = gh.pull(pr)
     if reason := invalid(pull, sha):
         sys.exit(f"NOT QUEUED #{pr}: {reason}")
-    old = load(entry_path(pr))
     thread = THREAD.search(pull["body"] or "")
     e = {"pr": pr, "sha": sha, "title": title, "message": message,
          "thread": thread[1] if thread else "", "joined": at.isoformat(),
          "hold_from": at.isoformat(), "reruns": 0, "built_with": os.environ.get("BUILT_WITH", ""),
          "fixes_main": os.environ.get("FIXES_MAIN", ""), "note": "",
          "side_check_ok": side_check_reason()}
-    if old and at - dt.datetime.fromisoformat(old["hold_from"]) <= FORGET:
-        e["joined"] = old["joined"]
-        if old["sha"] == sha:
-            if not e["side_check_ok"]:
-                e["side_check_ok"] = old.get("side_check_ok", "")
-            for key in ("hold_from", "reruns", "requested", "requested_docs"):
-                if key in old:
-                    e[key] = old[key]
-    save(e)
-    return e
+    done = {}
+
+    def edit(files: dict) -> dict:
+        nonlocal done
+        done, old = dict(e), json.loads(files.get(entry_path(pr), "null"))
+        if old and at - dt.datetime.fromisoformat(old["hold_from"]) <= FORGET:
+            done["joined"] = old["joined"]
+            if old["sha"] == sha:
+                done["side_check_ok"] = e["side_check_ok"] or old.get("side_check_ok", "")
+                for key in ("hold_from", "reruns", "requested", "requested_docs"):
+                    if key in old:
+                        done[key] = old[key]
+        return {entry_path(pr): json.dumps(done, indent=1) + "\n"}
+
+    STATE.change(edit)
+    return done
 
 
 def describe(e: dict) -> str:
@@ -359,6 +358,8 @@ class Queue:
         self.gh, self.at, self.say = gh, at, []
         self.reserved: dict[int, set[str]] = {}
         self.merged: set[tuple[int, str]] = set()
+        self.lease = Lease(STATE)
+        gh.lease = self.lease.token
 
     def in_the_way(self, e: dict, after: str, holder: dict) -> str:
         shared = self.reserved[e["pr"]] & self.reserved[holder["pr"]]
@@ -455,6 +456,13 @@ class Queue:
                      f"started again.{left_out}")
         return "waiting"
 
+    def replace(self, before: dict, after: dict | None) -> None:
+        """A note that cannot be saved must not hide a merge or stop the drain."""
+        try:
+            replace(before, after)
+        except ERRORS as error:
+            self.say.append(f"#{before['pr']} could not be updated in the queue: {error}")
+
     def one(self, e: dict, holders: list[dict]) -> str:
         pr, sha = e["pr"], e["sha"]
         pull = self.gh.pull(pr)
@@ -502,6 +510,14 @@ class Queue:
         return "waiting" if code in (RUNNING, WAITS) else "stuck"
 
     def drain(self) -> None:
+        """Raises Busy when another drain has the lease, or took it over."""
+        self.lease.take()
+        try:
+            self.drain_all()
+        finally:
+            self.lease.release()
+
+    def drain_all(self) -> None:
         seen, holders = set(), []
         while True:
             # Pick up arrivals during this drain, without polling an unfinished check.
@@ -516,6 +532,7 @@ class Queue:
         refresh = False
         for e in entries:
             before = dict(e)
+            self.lease.keep()
             if refresh:
                 self.gh.fetch([])
                 refresh = False
@@ -534,8 +551,7 @@ class Queue:
                 print(e["note"])
                 refresh = True
             if state in ("merged", "gone"):
-                if load(entry_path(e["pr"])) == before:
-                    drop(e)
+                self.replace(before, None)
                 if state == "gone":
                     self.say.append(f"#{e['pr']} left the queue: {e['note']}")
                 continue
@@ -543,20 +559,26 @@ class Queue:
                     and self.at - dt.datetime.fromisoformat(e["hold_from"]) <= HOLD):
                 holders.append(e)
             e["state"] = state
-            if e != before and load(entry_path(e["pr"])) == before:
-                save(e)
+            if e != before:
+                self.replace(before, e)
             self.say.append(describe(e))
 
 
 def main(argv: list[str]) -> int:
-    QUEUE.mkdir(exist_ok=True)
     gh = GitHub()
     if argv == ["list"]:
+        if why := STATE.read().get(MAIN_HOLD, "").strip():
+            print(f"Every merge waits, because main is broken: {why}")
         for e in read_queue():
             print(describe(e))
         return 0
     if argv[:1] == ["leave"] and len(argv) == 2:
-        drop({"pr": int(argv[1])})
+        name = entry_path(int(argv[1]))
+        STATE.change(lambda files: {name: None})
+        return 0
+    if argv == ["resume"] or (argv[:1] == ["hold"] and len(argv) == 2 and argv[1].strip()):
+        text = " ".join(argv[1].split()) + "\n" if argv[0] == "hold" else None
+        STATE.change(lambda files: {MAIN_HOLD: text})
         return 0
     asked = None
     if argv[:1] == ["add"] and len(argv) in (4, 5):
@@ -578,15 +600,13 @@ def main(argv: list[str]) -> int:
         return 2
 
     queue = Queue(gh, now())
-    with (QUEUE / ".drain").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("Another thread is draining the queue. Run the same command again shortly.")
-            for e in read_queue():
-                print(describe(e))
-            return 1
+    try:
         queue.drain()
+    except Busy as busy:
+        print(f"Another thread is draining the queue, {busy}. Run the same command again shortly.")
+        for e in read_queue():
+            print(describe(e))
+        return 1
     for line in queue.say:
         print(line)
     if asked is None:
