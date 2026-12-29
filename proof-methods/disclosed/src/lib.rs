@@ -1,4 +1,4 @@
-//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation:v1`.
+//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation:v2`.
 //!
 //! The evidence is the credentials themselves. The holder sends every
 //! credential in the input dataset together with the salt of the dataset
@@ -9,8 +9,8 @@
 //!
 //! This is not a zero-knowledge method. The verifier learns every disclosed
 //! credential. Issuer signatures and disclosed data can link presentations.
-//! The selective suites use derived proofs. A verifier lists the `disclosed` signature
-//! mode only when it may see that data.
+//! The selective suites use derived proofs. A verifier authorizes
+//! this method only when it may see that data.
 //!
 //! [`auth::evaluate_disclosed`] shares the authenticated graph mapping with
 //! the private V5 guest ([`auth::evaluate`]). Both methods therefore compute the same dataset commitment
@@ -54,13 +54,11 @@ pub mod fixtures;
 pub use admission::MAX_PROOF_JSON_BYTES;
 
 /// Proof-method identifier, with its version.
-pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v1";
+pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v2";
 /// Proof-method version.
-pub const METHOD_VERSION: u32 = 1;
+pub const METHOD_VERSION: u32 = 2;
 /// Kind of evidence, as named in the answer specification.
 pub const EVIDENCE_KIND: &str = "disclosed credentials";
-/// Signature mode this method uses.
-pub const SIGNATURE_MODE: &str = "disclosed";
 
 /// The `proof` member of a presentation under this method.
 #[derive(Clone, Debug, Serialize, Deserialize)]

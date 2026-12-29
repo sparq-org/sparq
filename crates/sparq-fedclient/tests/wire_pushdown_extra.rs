@@ -24,9 +24,9 @@
 #![cfg(feature = "fedclient")]
 
 use sparq_fedclient::{
-    bind_block_size, common_variable_check, decode_bindings, encode_bindings, encode_bindings_text,
-    group_vars, push_group, Capability, ExclusiveGroup, Filter, FilterClass, FragTerm, WireError,
-    BINARY_MAGIC, BINARY_VERSION,
+    bind_block_size, common_variable_check, decode_bindings, encode_bindings, group_vars,
+    push_group, Capability, ExclusiveGroup, Filter, FilterClass, FragTerm, WireError, BINARY_MAGIC,
+    BINARY_VERSION,
 };
 use sparq_fedplan::{Bgp, Term, TriplePattern, Var};
 
@@ -82,7 +82,11 @@ fn decode_rejects_term_length_past_end() {
     bytes.push(0); // term kind = IRI
     bytes.push(50); // varint length = 50 (but no bytes follow)
     let err = decode_bindings(&bytes).unwrap_err();
-    assert_eq!(err, WireError::Truncated, "a length past the end is Truncated");
+    assert_eq!(
+        err,
+        WireError::Truncated,
+        "a length past the end is Truncated"
+    );
 }
 
 #[test]
@@ -113,7 +117,9 @@ fn decode_version_and_magic_contract() {
     future[4] = BINARY_VERSION.wrapping_add(7);
     assert_eq!(
         decode_bindings(&future),
-        Err(WireError::UnsupportedVersion(BINARY_VERSION.wrapping_add(7)))
+        Err(WireError::UnsupportedVersion(
+            BINARY_VERSION.wrapping_add(7)
+        ))
     );
 }
 
@@ -137,11 +143,8 @@ fn decode_every_truncation_point_is_clean() {
 }
 
 #[test]
-fn text_wire_drops_non_position_vars_binary_keeps_them() {
-    // A binding over a non-position variable has no brTPF text slot (dropped), but the binary
-    // wire carries it losslessly.
+fn binary_wire_carries_any_variable_name() {
     let block: Vec<FragBinding> = vec![vec![("person".to_string(), iri("http://ex/dave"))]];
-    assert_eq!(encode_bindings_text(&block), "");
     assert_eq!(decode_bindings(&encode_bindings(&block)).unwrap(), block);
 }
 
@@ -234,9 +237,17 @@ fn push_group_empty_group_fails_closed() {
 fn bind_block_size_clamps_and_disables_correctly() {
     // brTPF maxMpR(0) is clamped to 1 (never a zero-sized block ⇒ no infinite loop), maxMpR(n)
     // is n, plain TPF (no bind-join) is 0, and a full endpoint is the default block.
-    assert_eq!(bind_block_size(&Capability::brtpf(0)), 1, "maxMpR 0 clamps to 1");
+    assert_eq!(
+        bind_block_size(&Capability::brtpf(0)),
+        1,
+        "maxMpR 0 clamps to 1"
+    );
     assert_eq!(bind_block_size(&Capability::brtpf(7)), 7);
-    assert_eq!(bind_block_size(&Capability::tpf()), 0, "plain TPF has no bind-join");
+    assert_eq!(
+        bind_block_size(&Capability::tpf()),
+        0,
+        "plain TPF has no bind-join"
+    );
     assert!(
         bind_block_size(&Capability::endpoint()) >= 1,
         "a full endpoint accepts a non-empty VALUES block"

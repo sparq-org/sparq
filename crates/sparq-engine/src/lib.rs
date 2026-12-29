@@ -6,6 +6,7 @@
 // wasm builds are byte-identical (no new deps).
 #[cfg(feature = "result-cache")]
 pub mod cache;
+pub mod brtpf;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -165,8 +166,8 @@ pub use update::{
     apply_effects, apply_effects_checked, data_update_effects, parse_update_rec2013, update, update_graph_scope,
     update_in_place, update_in_place_algebra_capturing, update_in_place_algebra_with_budget,
     update_in_place_atomic, update_in_place_atomic_with_budget, update_in_place_capturing,
-    update_in_place_with_budget, where_update_effects, with_load_base, ApplyError, UpdateEffect,
-    WriteAuthorizer,
+    update_in_place_with_budget, where_update_effects, where_update_effects_over, with_load_base,
+    ApplyError, UpdateEffect, WriteAuthorizer,
 };
 
 /// Test/measurement hooks for sideways information passing (SIP) — the correlated
@@ -973,6 +974,8 @@ impl PreparedQuery {
     /// # Errors
     /// Rejects unsupported labels or announcements requiring different EBV rules.
     pub fn from_query_with_versions(query: Query, versions: Vec<String>) -> Result<Self, String> {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         let prepared = Self {
             query,
             versions,
@@ -1120,6 +1123,8 @@ impl PreparedQuery {
 impl From<Query> for PreparedQuery {
     /// Wraps already-parsed (or programmatically built / rewritten) algebra.
     fn from(query: Query) -> PreparedQuery {
+        #[cfg(feature = "zk")]
+        zk::record_preparation();
         PreparedQuery {
             query,
             versions: Vec::new(),

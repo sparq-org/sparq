@@ -473,3 +473,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     (from..=haystack.len().saturating_sub(needle.len()))
         .find(|&i| &haystack[i..i + needle.len()] == needle)
 }
+
+/// A tag with a base direction gives the same dictionary record from HDT as from N-Triples, so
+/// that the term is found again by its value.
+#[test]
+fn directional_literals_are_found_after_a_round_trip() {
+    let nt = "<urn:s> <urn:p> \"abc\"@en--ltr .\n<urn:s> <urn:p> \"abc\"@en .\n";
+    let graph = Graph::load_str(nt, "ntriples").unwrap();
+    let dir = scratch_dir();
+    let path = dir.path().join("directional.hdt");
+    sparq_hdt::save(&graph, &path).unwrap();
+    let back = sparq_hdt::load(&path).unwrap();
+    assert_eq!(triple_set(&back), triple_set(&graph));
+    for [_, _, o] in graph.iter_ids() {
+        let term = graph.dict().term(o);
+        assert!(back.id_of(&term).is_some(), "{term}");
+    }
+}

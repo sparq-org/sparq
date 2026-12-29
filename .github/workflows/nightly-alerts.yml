@@ -1,11 +1,12 @@
 # nightly-alerts — one open issue per workflow whose latest run on main failed.
 #
-# Nobody watches the nightly runs or the suites that run on main after merges, so a red one has
+# Nobody watches the scheduled runs or the suites that run on main after merges, so a red one has
 # to reach an issue. This workflow runs after each run below completes and
 # scripts/nightly_alert.py brings that lane's issue up to date. It never closes one.
 #
-# THREE EVENTS, ONE ISSUE PER LANE: `schedule` (the nightly safety nets), `workflow_dispatch`
-# on main (the suites of ci/post-merge.toml, which post-merge.yml starts) and `push` to main
+# THREE EVENTS, ONE ISSUE PER LANE: `schedule` (the checks that watch something outside this
+# repository), `workflow_dispatch` on main (the suites of ci/post-merge.toml, which
+# post-merge.yml starts, the daily ones too) and `push` to main
 # (for a watched workflow with that trigger; none has it today). A lane that has several keeps
 # ONE issue: the record is keyed by the workflow's file name, not by the event. The issue title
 # keeps its `[nightly]` prefix because it is the stable key an already-open issue is found by;
@@ -23,8 +24,8 @@
 # concludes `cancelled` with no failed job, and the script records nothing for it — see its
 # "superseded or stopped" branch.
 #
-# The suites are started with a workflow's own token, and GitHub does not document whether
-# `workflow_run` follows such a run. The `alerts` job of post-merge.yml records what this misses.
+# The suites are started with a workflow's own token, and GitHub starts no `workflow_run` when such
+# a run ends (docs.github.com, "GITHUB_TOKEN"). The `alerts` job of post-merge.yml records those.
 #
 # Check what a run would file: scripts/nightly_alert.py <run id> --dry-run
 name: nightly-alerts
@@ -57,6 +58,7 @@ on:
       - lws-flip-drill
       - metamorph
       - miri
+      - mutants
       - nightly-full-sweep
       - notation3tests
       - pages
@@ -79,6 +81,7 @@ on:
       - vectors-aarch64
       - windows-store
       - xpath-differential
+      - zk-exact-engine
       - zk-exact-evaluator
       - zk-native-composition
       - zk-sparql-lean

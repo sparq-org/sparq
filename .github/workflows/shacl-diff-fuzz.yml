@@ -16,10 +16,12 @@
 # catch bugs where sparq and ONE reference happen to agree but are both wrong. See
 # crates/sparq-shacl/tests/diff_fuzz.rs.
 #
-# TRIGGER — NIGHTLY/HEAVY tier ONLY. Deliberately NOT on pull_request / push /
+# TRIGGER — HEAVY tier ONLY: on main at most once a day, when a crate changed since its last run
+# (ci/post-merge.toml), and by hand. The seeds are fixed, so without a change it would only repeat
+# its last answer. Deliberately NOT on pull_request / push /
 # merge_group: it installs reference engines and runs thousands of validations,
 # which is too heavy + too slow for the per-PR fast path, and the `#[ignore]`d test
-# is excluded from `cargo nextest run` anyway. Running only on `schedule` +
+# is excluded from `cargo nextest run` anyway. Running only on
 # `workflow_dispatch` means this workflow never produces a check-run on a PR head
 # commit (the intended heavy-lane isolation).
 #
@@ -38,17 +40,13 @@ on:
         description: "number of seeds (cases) to run"
         required: false
         default: "2000"
-  # Daily heavy tier. 05:11 UTC — offset from fuzz.yml (04:23) and ci.yml's coverage
-  # cron (03:17) so the heavy nightly lanes do not contend for the same runner window.
-  schedule:
-    - cron: "11 5 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: shacl-diff-fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -67,6 +65,9 @@ jobs:
   diff-fuzz:
     name: SHACL differential fuzz (sparq-shacl vs pySHACL + Jena + Node RDF-JS)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-diff-fuzz', github.run_id) }}
+      queue: max
     # Generous ceiling: ~thousands of cases × a per-case reference subprocess, now
     # across three engines (each case spawns a fresh interpreter/JVM/Node). A hung
     # run fails with a clear timeout rather than running away.
@@ -158,7 +159,7 @@ jobs:
         id: budget
         run: |
           set -euo pipefail
-          # workflow_dispatch carries an input; schedule uses the nightly default.
+          # A dispatch may carry an input; without one the default applies.
           count="${{ github.event.inputs.count }}"
           if [ -z "$count" ]; then count=2000; fi
           echo "count=$count" >> "$GITHUB_OUTPUT"

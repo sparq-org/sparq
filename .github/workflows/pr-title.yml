@@ -1,4 +1,9 @@
-# Conventional-Commits PR-title validator — bead sq-v286.5. 🤖 SPARQ agent.
+# Check the PR title and issue links.
+#
+# Write `Closes #N` for each full fix. GitHub closes it on merge into `main`.
+# For partial work, write `Addresses #N` and say what remains. Never close an epic,
+# an issue with open sub-issues, or one waiting for a person. The same rule applies
+# to commit messages.
 #
 # WHY (the release-plz prerequisite): release-plz (release-plz.yml, #792) infers the
 # semver bump from the Conventional-Commit history. Because `main` merges PRs with
@@ -38,20 +43,17 @@
 # and delete its registry entry (and add it to the ruleset's required checks if wanted).
 name: pr-title
 
-# Title is only meaningful on a pull_request. Re-validate when the title changes
-# (`edited`) and on (re)open. NOT on `synchronize`: a push cannot change the title,
-# so a run per push only spent a runner to repeat the last verdict. The check is
-# advisory (not required), so a head commit with no fresh run blocks nothing.
-# NOT on merge_group: a merge_group ref has no PR title to validate.
+# Edits can change the description or the base. Pushes can change commit messages.
 on:
   pull_request:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, synchronize]
 
-# Least privilege: the validator only READS the PR (its title) to post the check result.
 permissions:
+  contents: read
+  issues: read
   pull-requests: read
 
-# One validation per PR; cancel a superseded run when the title is edited again quickly.
+# Only the latest revision needs a verdict.
 concurrency:
   group: pr-title-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -62,9 +64,10 @@ jobs:
     name: conventional-commits (advisory)
     runs-on: ubuntu-latest
     steps:
-      # sq-v286.5: amannn/action-semantic-pull-request, SHA-pinned to the
-      # v6.1.1 commit (the repo SHA-pins ALL actions; code-scanning=0). Verified the tag
-      # peels to this commit via `gh api .../git/ref/tags/v6.1.1 --jq .object.sha`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
       - name: Validate PR title is a Conventional Commit
         uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
         env:
@@ -88,3 +91,9 @@ jobs:
             revert
           # A scope is optional — e.g. both `feat: …` and `feat(sparq-core): …` are fine.
           requireScope: false
+      - name: Check which issues the merge closes
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 scripts/check-issue-links.py "$PR"

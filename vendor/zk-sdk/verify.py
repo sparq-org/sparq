@@ -128,8 +128,12 @@ def check() -> None:
                 assert "source" not in selected[0] and "checksum" not in selected[0], (relative, package["name"], "registry package selected")
         assert not {p["name"] for p in lock["package"]} & {
             "rsa", "option-ext", "dirs", "dirs-sys", "derivative", "rrs-lib",
-            "downcast-rs", "no_std_strings", "include_bytes_aligned",
+            "downcast-rs", "no_std_strings",
         }
+        # The kernel feature needs this crate too, so only the bigint precompile may use it.
+        assert {p["name"] for p in lock["package"]
+                if any(d.split()[0] == "include_bytes_aligned" for d in p.get("dependencies", []))
+                } <= {"risc0-bigint2"}, (relative, "include_bytes_aligned")
         assert {p["version"] for p in lock["package"] if p["name"] == "risc0-zkvm"} == {"3.0.6"}
         assert {p["version"] for p in lock["package"] if p["name"] == "tracing-subscriber"} == {"0.3.23"}
     print("SDK upstream/patched inventories, patch reconstruction, hashes, retained feature defaults and detached patch selections match")
