@@ -3,7 +3,7 @@
 //! behaviors on the in-process engine (`EmbeddedSparqClient` over a `CompositeStore`), NOT assuming
 //! them from the in-memory double.
 //!
-//! These mirror the core data-path cases in `tests/store.rs` (meta read, exists, put/rewrite,
+//! These mirror the core data-path cases in `tests/suite/store.rs` (meta read, exists, put/rewrite,
 //! create-child membership + missing-container guard, delete, delete-if-empty's three outcomes,
 //! containment, parent-detach, referenced-blob-keys) but run them against the REAL sparq engine via
 //! the embedded client. A green run proves the engine executes the named-graph builders in

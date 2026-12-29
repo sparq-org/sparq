@@ -1,6 +1,6 @@
 //! Browser CORS contract through the native protocol routers and production overload stack.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::time::Duration;

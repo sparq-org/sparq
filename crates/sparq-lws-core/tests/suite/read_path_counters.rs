@@ -42,7 +42,7 @@
 //! bypass WAC (authorization runs BEFORE the body fetch, hit or miss — pinned by
 //! `warm_body_cache_never_serves_an_unauthorized_request` below).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

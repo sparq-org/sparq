@@ -1,7 +1,7 @@
 // AUTHORED-BY Claude Fable 5
 //! sq-hfnyz — the **fail-closed policy-differential contract, end-to-end through the REAL embedded
 //! Solid server** (`EmbeddedSparqClient::in_memory()`, the same harness shape as
-//! `tests/embedded_read_counters.rs`): the SAME read driven by two different requesters provably
+//! `tests/suite/embedded_read_counters.rs`): the SAME read driven by two different requesters provably
 //! yields DIFFERENT result sets — the granted party sees the rows, the non-granted party sees none —
 //! and a malformed or un-admissible policy DENIES everyone, never silently allows.
 //!
@@ -35,7 +35,7 @@
 
 #![cfg(feature = "embedded-sparq")]
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{header, Request, StatusCode};

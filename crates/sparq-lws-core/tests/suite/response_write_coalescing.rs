@@ -65,7 +65,7 @@
 //! → hyper's Flatten strategy) — an INFERENCE from the strategy selection, not measured here; the
 //! EC2 follow-up covers it.
 
-mod common;
+use crate::common;
 
 use std::io;
 use std::net::SocketAddr;

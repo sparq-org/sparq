@@ -1,7 +1,7 @@
 //! Public discovery over the real routers, without a remote JSON-LD loader.
 #![cfg(not(target_arch = "wasm32"))]
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{Request, StatusCode};
@@ -79,9 +79,10 @@ async fn lws(catalog: ServiceCatalog, open: bool) -> Router {
 async fn lws_history(catalog: ServiceCatalog, open: bool, history: HistoryConfig) -> Router {
     let mut cfg = LwsConfig::new(common::BASE_URL);
     cfg.open = open;
-    cfg.notify_key =
-        lws::jose::EcKey::from_jwk(include_str!("fixtures/storage-description/test-key.json"))
-            .unwrap();
+    cfg.notify_key = lws::jose::EcKey::from_jwk(include_str!(
+        "../fixtures/storage-description/test-key.json"
+    ))
+    .unwrap();
     lws::router_with_catalog(store().with_history(history).unwrap(), cfg, catalog)
         .await
         .unwrap()
@@ -243,7 +244,7 @@ fn shacl(graph: &[Triple], shapes: &str) -> Result<(), String> {
 fn solid_sd_shapes(graph: &[Triple]) -> Result<(), String> {
     shacl(
         graph,
-        include_str!("fixtures/storage-description/solid-sd-shapes.ttl"),
+        include_str!("../fixtures/storage-description/solid-sd-shapes.ttl"),
     )
 }
 
@@ -254,7 +255,7 @@ fn jlws_shape() -> String {
         sh:path did:service ;
         sh:qualifiedValueShape [
             sh:class jlws:StorageDescription ;"#;
-    let shape = include_str!("fixtures/jlws-storage-description.ttl");
+    let shape = include_str!("../fixtures/jlws-storage-description.ttl");
     let start = shape
         .find(required)
         .expect("JLWS StorageDescription constraint");
@@ -999,7 +1000,7 @@ fn history_shapes(graph: &[Triple], lws_mode: bool) -> Result<(), String> {
         } else {
             String::new()
         },
-        include_str!("fixtures/history-shapes.ttl")
+        include_str!("../fixtures/history-shapes.ttl")
     );
     shacl(graph, &shape)
 }

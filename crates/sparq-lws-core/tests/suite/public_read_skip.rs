@@ -24,7 +24,7 @@
 //! - **private-resource-still-crypto:** a private resource still runs the FULL verifier — a valid
 //!   owner token gets its access; anonymous gets 401; a forged token gets 401.
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, Response, StatusCode};

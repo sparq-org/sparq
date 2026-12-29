@@ -1,6 +1,6 @@
 //! Version/trash lifecycle through the deployed HTTP routers.
 #![cfg(not(target_arch = "wasm32"))]
-mod common;
+use crate::common;
 use axum::{
     body::{to_bytes, Body, Bytes},
     http::{HeaderMap, Request, StatusCode},
@@ -1658,9 +1658,11 @@ async fn rdf_history_listings_use_the_iana_original_relation() {
             let ttl = serialize_triples(RdfFormat::Turtle, &graph).unwrap();
             let data =
                 sparq_core::Graph::load_str(std::str::from_utf8(&ttl).unwrap(), "turtle").unwrap();
-            let shapes =
-                sparq_core::Graph::load_str(include_str!("fixtures/history-shapes.ttl"), "turtle")
-                    .unwrap();
+            let shapes = sparq_core::Graph::load_str(
+                include_str!("../fixtures/history-shapes.ttl"),
+                "turtle",
+            )
+            .unwrap();
             let report = sparq_shacl::validate(&data, &shapes);
             assert!(report.conforms, "{}", report.to_text());
         }

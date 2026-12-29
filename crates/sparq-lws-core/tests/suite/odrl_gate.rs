@@ -1,6 +1,6 @@
 // AUTHORED-BY Claude Sonnet 4.6
 //! sq-elg47 — the ODRL gate seam (`authz::odrl`, the `odrl-authz` feature), end-to-end through
-//! the assembled router: the follow-up `tests/odrl_query_enforcement.rs` filed ("`sparq-lws-core`
+//! the assembled router: the follow-up `tests/suite/odrl_query_enforcement.rs` filed ("`sparq-lws-core`
 //! today has NO reach to the ODRL bridge … a src seam" — now it does). An ODRL policy attached at
 //! router assembly ([`LdpState::set_odrl_gate`]) gates the read path natively, superseding the
 //! WAC-only graph-granularity contract:
@@ -19,7 +19,7 @@
 
 #![cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ fn policy_turtle() -> String {
 }
 
 /// Mint a well-formed RFC-9068 access token for an ARBITRARY WebID (the `common` helper
-/// hard-codes the owner's) — the same shape as `tests/odrl_query_enforcement.rs`.
+/// hard-codes the owner's) — the same shape as `tests/suite/odrl_query_enforcement.rs`.
 fn mint_access_token_for(issuer_key: &KeyKit, cnf_jkt: &str, webid: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);

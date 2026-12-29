@@ -1,7 +1,7 @@
 //! Public URLs through native LWS routing and a test prefix-stripping proxy.
 #![cfg(not(target_arch = "wasm32"))]
 
-mod common;
+use crate::common;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
@@ -95,8 +95,10 @@ impl Server {
             }
         });
         let mut cfg = LwsConfig::new(base);
-        cfg.as_key =
-            EcKey::from_jwk(include_str!("fixtures/storage-description/test-key.json")).unwrap();
+        cfg.as_key = EcKey::from_jwk(include_str!(
+            "../fixtures/storage-description/test-key.json"
+        ))
+        .unwrap();
         Self {
             _process: process,
             client,

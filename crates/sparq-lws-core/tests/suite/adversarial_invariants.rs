@@ -7,7 +7,7 @@
 //! Built over the FULL router (auth middleware → WAC → store) with the production verified-token
 //! cache ENABLED, so the invariants are checked on the same code path the perf harness benchmarks.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
