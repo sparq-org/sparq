@@ -942,6 +942,20 @@ pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: 
 }
 
 pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(exists_value::Resolved { rows, exprs }) = exists_value::resolve(graph, local, &b, &[expr], &[])? {
+        let values = extend_rows(graph, local, rows, var, &exprs[0])?;
+        for (row, value) in b.rows.iter_mut().zip(values.rows) {
+            row.extend(value.last().copied());
+        }
+        b.vars.push(var.clone());
+        b.sorted_by = None;
+        return Ok(b);
+    }
+    extend_rows(graph, local, b, var, expr)
+}
+
+fn extend_rows(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
     let tree = compile_expr(expr, &b, local);
     #[cfg(feature = "scalar-program")]

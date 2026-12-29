@@ -289,6 +289,27 @@ fn left_outer_join_impl(
     right: Bindings,
     expr: Option<&Expression>,
     cap: usize,
+    witness: Option<&Variable>,
+) -> Result<Bindings, String> {
+    // No caller limits an OPTIONAL that has a test in its condition.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(e) = expr.filter(|_| cap == usize::MAX) {
+        if exists_value::tests_pairs(local, &left, &right, e)? {
+            return exists_value::left_join(graph, local, left, right, e, |left, right, e| {
+                left_outer_join_rows(graph, local, left, right, e, cap, None)
+            });
+        }
+    }
+    left_outer_join_rows(graph, local, left, right, expr, cap, witness)
+}
+
+fn left_outer_join_rows(
+    graph: &Graph,
+    local: &LocalVocab,
+    left: Bindings,
+    right: Bindings,
+    expr: Option<&Expression>,
+    cap: usize,
     _witness: Option<&Variable>,
 ) -> Result<Bindings, String> {
     let (out_vars, shared, right_only) = join_layout(&left, &right);

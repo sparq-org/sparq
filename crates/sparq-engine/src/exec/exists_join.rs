@@ -65,37 +65,14 @@ pub(super) fn try_filter(
     b: &mut Bindings,
     expr: &Expression,
 ) -> Result<bool, String> {
-    let conjuncts = match expr {
-        Expression::Exists(_) | Expression::Not(_) | Expression::And(..) => split_and(expr),
-        _ => return Ok(false),
-    };
-    if !conjuncts.iter().any(|e| as_exists(e).is_some())
-        || b.rows.len() < 2
-        || !local.correlation.is_empty()
-        || local.substitute_exists_domains
-        || local.substitute_nested_exists
-        // One evaluation charges its rows at once, and stops at other limits
-        // than an evaluation per solution would.
-        || budget::working_set_limited()
-        || budget::evaluation_capacity_active()
-        || budget::canonical_answers()
-        || !all_expr(expr, &mut Repeatable)
-    {
+    if b.rows.len() < 2 || !exists_value::has_exists(expr) || !admits(local, expr) {
         return Ok(false);
     }
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return Ok(false);
-    }
-    #[cfg(test)]
-    if DISABLED.get() {
-        return Ok(false);
-    }
-    if !conjuncts
-        .iter()
-        .filter_map(|e| as_exists(e))
-        .any(|(p, _)| !correlated(b, p) || Plan::new(b, p).is_some() || exists_group::applies(b, p))
-    {
+    let conjuncts = split_and(expr);
+    if !conjuncts.iter().any(|e| match as_exists(e) {
+        Some((p, _)) => batchable(b, p),
+        None => exists_value::applies(b, e),
+    }) {
         return Ok(false);
     }
     // The caller installed the column kinds for one consumer. The columns
@@ -114,6 +91,11 @@ pub(super) fn try_filter(
                 b.retain_rows(|_| found.next() == Some(wanted));
                 continue;
             }
+        } else if let Some(passing) = exists_value::filter(graph, local, b, None, conjunct)? {
+            let mut passing = passing.into_iter().peekable();
+            let mut rows = 0..;
+            b.retain_rows(|_| passing.next_if_eq(&rows.next().unwrap_or(u32::MAX)).is_some());
+            continue;
         }
         #[cfg(feature = "id-filter-fastpath")]
         with_idfast_nonlit_cols(kinds.clone(), || {
@@ -123,6 +105,33 @@ pub(super) fn try_filter(
         apply_filter_scalar(graph, local, b, conjunct)?;
     }
     Ok(true)
+}
+
+/// Can the tests in `e` be evaluated for all solutions at once? The answer and
+/// the errors have to stay the same.
+pub(super) fn admits(local: &LocalVocab, e: &Expression) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    #[cfg(test)]
+    if DISABLED.get() {
+        return false;
+    }
+    local.correlation.is_empty()
+        && !local.substitute_exists_domains
+        && !local.substitute_nested_exists
+        // One evaluation charges its rows at once, and stops at other limits
+        // than an evaluation per solution would.
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active()
+        && !budget::canonical_answers()
+        && all_expr(e, &mut Repeatable)
+}
+
+/// Is there a plan that tests `p` for all solutions at once?
+pub(super) fn batchable(b: &Bindings, p: &GraphPattern) -> bool {
+    !correlated(b, p) || Plan::new(b, p).is_some() || exists_group::applies(b, p)
 }
 
 /// Accepts expressions whose value depends only on the solution, so evaluating
@@ -509,7 +518,7 @@ fn with_columns<'d>(
 }
 
 /// One verdict per outer solution, or `None` to test them one at a time.
-fn matches(
+pub(super) fn matches(
     graph: &Graph,
     local: &LocalVocab,
     outer: &Bindings,

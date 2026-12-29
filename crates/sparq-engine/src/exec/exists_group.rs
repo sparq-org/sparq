@@ -852,7 +852,7 @@ fn reduce(table: &mut Bindings, outer: &Bindings) -> Result<(), String> {
 }
 
 /// Would the join of the two have too many rows to hold?
-fn too_large(left: &Bindings, right: &Bindings) -> Result<bool, String> {
+pub(super) fn too_large(left: &Bindings, right: &Bindings) -> Result<bool, String> {
     let limit = max_rows().max(left.rows.len()).max(right.rows.len());
     if left.rows.len().saturating_mul(right.rows.len()) <= limit {
         return Ok(false);

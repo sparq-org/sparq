@@ -136,8 +136,7 @@ fn conjunctions_test_each_conjunct_once_per_survivor() {
         let q = "SELECT * { ?a :p0 ?b OPTIONAL { ?b :p1 ?c } FILTER(ISIRI(?b) \
                  && EXISTS { ?a :p1 ?x } && !BOUND(?c) && NOT EXISTS { ?b :p2 ?x FILTER(?x != ?a) }) }";
         assert!(check(&g, q) <= 2);
-        // A disjunction or an extension argument needs the value per row.
-        assert_eq!(check(&g, "SELECT * { ?a :p0 ?b FILTER(ISBLANK(?b) || EXISTS { ?a :p1 ?x }) }"), 0);
+        assert!(check(&g, "SELECT * { ?a :p0 ?b FILTER(ISBLANK(?b) || EXISTS { ?a :p1 ?x }) }") <= 1);
         assert_eq!(check(&g, "SELECT * { ?a :p0 ?b FILTER(RAND() < 2 && EXISTS { ?a :p1 ?x }) }"), 0);
         // Substitution inside a projection still governs a nested test.
         check(&g, "SELECT * { ?a :p0 ?b FILTER EXISTS { SELECT ?a { ?a :p1 ?x FILTER EXISTS { ?x :p2 ?b } } } }");
@@ -625,24 +624,24 @@ fn lookups_stop_at_the_deadline_and_when_cancelled() {
 }
 
 /// A small random number generator for repeatable test data.
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % n as u64) as usize
     }
-    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+    pub(super) fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[self.below(of.len())]
     }
 }
 
-const XSD: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+pub(super) const XSD: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
 /// Terms that compute to each other, that are equal but not identical, or that make a function fail.
 const TERMS: &[&str] = &[
@@ -652,7 +651,7 @@ const TERMS: &[&str] = &[
     ":n1", ":n2", ":n3", ":n4",
 ];
 
-fn terms_graph(seed: u64) -> Graph {
+pub(super) fn terms_graph(seed: u64) -> Graph {
     let mut random = Random::new(seed);
     let mut trig = format!("{XSD}{PREFIX}");
     for _ in 0..70 {
@@ -683,7 +682,7 @@ fn compare(g: &Graph, q: &str) -> (Result<Vec<String>, String>, usize) {
     (batched, used)
 }
 
-const BIND_OUTER: &[&str] = &[
+pub(super) const BIND_OUTER: &[&str] = &[
     "?a :p0 ?b",
     "?a :p0 ?b OPTIONAL { ?a :p1 ?c }",
     "?a :p1 ?b OPTIONAL { ?b :p2 ?c }",
@@ -807,7 +806,7 @@ fn batched_exists_with_bind_matches_substitution() {
 }
 
 /// An expression over the variables of a random query.
-fn expression(random: &mut Random, depth: usize) -> String {
+pub(super) fn expression(random: &mut Random, depth: usize) -> String {
     if depth == 0 || random.below(4) == 0 {
         return match random.below(3) {
             0 => random.pick(TERMS).to_string(),
@@ -836,7 +835,7 @@ fn expression(random: &mut Random, depth: usize) -> String {
     }
 }
 
-fn condition(random: &mut Random, depth: usize) -> String {
+pub(super) fn condition(random: &mut Random, depth: usize) -> String {
     let a = expression(random, depth);
     let b = expression(random, depth);
     match random.below(12) {
@@ -855,7 +854,7 @@ fn condition(random: &mut Random, depth: usize) -> String {
     }
 }
 
-fn group(random: &mut Random, depth: usize) -> String {
+pub(super) fn group(random: &mut Random, depth: usize) -> String {
     let mut out = String::new();
     for _ in 0..=random.below(3) + usize::from(depth > 0) {
         out += &match random.below(if depth > 0 { 16 } else { 12 }) {

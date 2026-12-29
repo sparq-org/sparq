@@ -82,6 +82,56 @@ pub(super) fn group_aggregate(
     group_vars: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
 ) -> Result<Bindings, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((rows, aggregates)) = with_verdicts(graph, local, &b, group_vars, aggregates)? {
+        drop(b);
+        return group_rows(graph, local, rows, group_vars, &aggregates);
+    }
+    group_rows(graph, local, b, group_vars, aggregates)
+}
+
+/// Compute the EXISTS tests in the arguments for all solutions at once.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::type_complexity)]
+fn with_verdicts(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    group_vars: &[Variable],
+    aggregates: &[(Variable, AggregateExpression)],
+) -> Result<Option<(Bindings, Vec<(Variable, AggregateExpression)>)>, String> {
+    use AggregateExpression as A;
+    // COUNT(DISTINCT *) compares whole solutions.
+    if aggregates.iter().any(|(_, a)| matches!(a, A::CountSolutions { distinct: true })) {
+        return Ok(None);
+    }
+    let arguments = aggregates.iter().filter_map(|(_, a)| match a {
+        A::FunctionCall { expr, .. } => Some(expr),
+        A::CountSolutions { .. } => None,
+    });
+    let arguments: Vec<&Expression> = arguments.collect();
+    let Some(exists_value::Resolved { rows, exprs }) = exists_value::resolve(graph, local, b, &arguments, group_vars)?
+    else {
+        return Ok(None);
+    };
+    let mut aggregates = aggregates.to_vec();
+    let arguments = aggregates.iter_mut().filter_map(|(_, a)| match a {
+        A::FunctionCall { expr, .. } => Some(expr),
+        A::CountSolutions { .. } => None,
+    });
+    for (argument, e) in arguments.zip(exprs) {
+        *argument = e;
+    }
+    Ok(Some((rows, aggregates)))
+}
+
+fn group_rows(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    b: Bindings,
+    group_vars: &[Variable],
+    aggregates: &[(Variable, AggregateExpression)],
+) -> Result<Bindings, String> {
     // The opt-in columnar reducer below keeps its own eligibility test.
     #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
     if let Some(rows) = id_groups::try_group_rows(graph, local, &b, group_vars, aggregates)? {

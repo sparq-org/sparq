@@ -674,10 +674,14 @@ mod path_group_tests;
 mod exists_join;
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_group;
+#[cfg(not(target_arch = "wasm32"))]
+mod exists_value;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_join_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod exists_group_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exists_value_tests;
 
 #[cfg(feature = "parallel")]
 mod worker;

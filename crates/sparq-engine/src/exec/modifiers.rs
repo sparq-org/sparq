@@ -825,13 +825,32 @@ pub(super) fn order_bindings(
     exprs: &[OrderExpression],
     row_budget: Option<usize>,
 ) -> Result<(), String> {
-    let compiled_order = compile_order(exprs, b, local);
-
     if row_budget == Some(0) {
         b.rows.clear();
         b.sorted_by = None;
         return Ok(());
     }
+
+    // The sort below does not move the BNODE(str) identity of each solution.
+    #[cfg(not(target_arch = "wasm32"))]
+    if b.bnode_scope.get().is_none() {
+        let keys: Vec<&Expression> = exprs.iter().map(|(OrderExpression::Asc(e) | OrderExpression::Desc(e))| e).collect();
+        if let Some(mut r) = exists_value::resolve(graph, local, b, &keys, &b.vars)? {
+            b.rows = Vec::new();
+            let descending = |e: &OrderExpression| matches!(e, OrderExpression::Desc(_));
+            let compiled: Vec<_> =
+                exprs.iter().zip(&r.exprs).map(|(o, e)| (descending(o), compile_expr(e, &r.rows, local))).collect();
+            order_compiled(graph, local, &mut r.rows, &compiled, row_budget)?;
+            b.rows = r.rows.rows;
+            for row in &mut b.rows {
+                row.truncate(b.vars.len());
+            }
+            b.sorted_by = r.rows.sorted_by;
+            return Ok(());
+        }
+    }
+
+    let compiled_order = compile_order(exprs, b, local);
 
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) =
