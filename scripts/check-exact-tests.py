@@ -13,6 +13,12 @@ DEFERRED = """
 artifacts::tests::mutations::point_bytes_match_checked_canonical_decoding
 artifacts::tests::owner_registration_and_witness_independent_prefetch
 artifacts::tests::rotation::rotated_keys_share_only_identical_local_templates
+joint::tests::a_constant_that_depends_on_several_holders
+joint::tests::a_join_across_holders
+joint::tests::a_party_that_sends_wrong_messages_gets_no_false_evidence
+joint::tests::a_sum_over_three_holders
+joint::tests::a_threshold_on_the_total_of_four_holders
+joint::tests::unsupported_requests_are_refused_before_any_contribution
 plan::eval::order::tests::the_top_row_is_the_smallest_live_one
 prover::tests::pools_of_any_size_agree
 tests::bags::breadth_constraints
@@ -82,6 +88,14 @@ artifacts::tests::mutations::single_bit_header_changes_require_a_canonical_shape
 artifacts::tests::production_key_perturbations
 artifacts::tests::rotation::subject_binding_requires_a_separate_template
 artifacts::tests::template_identity_includes_source_and_parameters
+joint::shares::tests::bits_of_every_size
+joint::shares::tests::every_summand_leaves_with_a_fresh_mask
+joint::shares::tests::runs_of_every_length
+joint::tests::a_failed_check_opens_a_random_value
+joint::tests::a_wrong_contribution_stops_before_anything_is_open
+joint::tests::each_proof_has_new_blinders
+joint::tests::parties_with_different_copies_stop_before_they_compute
+joint::tests::the_verifier_reads_an_ordinary_presentation
 prover::coins::tests::independent_os_masks_reject_without_reducing
 prover::coins::tests::repeated_entropy_is_bound_to_every_input
 prover::map::tests::checks_every_row_including_repeated_forms

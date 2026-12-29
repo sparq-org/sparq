@@ -1937,7 +1937,7 @@ fn parse_instant(s: &str) -> Option<Instant> {
     let day_carry = utc_nanos.div_euclid(86_400_000_000_000);
     let nanos_in_day = utc_nanos.rem_euclid(86_400_000_000_000);
     Some(Instant {
-        day: epoch_day + day_carry,
+        day: epoch_day.checked_add(day_carry)?,
         nanos_in_day,
     })
 }
@@ -2038,23 +2038,15 @@ fn parse_fixed<T: std::str::FromStr>(s: &str, width: usize) -> Option<T> {
     s.parse().ok()
 }
 
-/// Days from 1970-01-01 to `year-month-day` (proleptic Gregorian). Adapted from
-/// Howard Hinnant's `days_from_civil` (public-domain `date` algorithms): a
-/// branch-free civil-to-days conversion valid for the full `i64` year range.
+/// Days from 1970-01-01 to `year-month-day` (proleptic Gregorian), or `None` for a date
+/// the calendar does not have or whose day number does not fit an `i64`.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     // Reject obviously-out-of-range days-of-month for the given month.
     let dim = days_in_month(year, month)?;
     if day < 1 || day > dim {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let d = day as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
+    i64::try_from(sparq_core::civil::days_from_civil(year, month, day)).ok()
 }
 
 /// Days in `month` of `year` (Gregorian leap rules).
@@ -2165,6 +2157,30 @@ mod instant_tests {
         }
         // An order comparison against a malformed operand is undefined (fail-closed).
         assert_eq!(cmp_datetime("not-a-date", "2026-06-16T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn instants_beyond_the_day_range_are_rejected() {
+        let day = |days: i64| {
+            let (y, m, d) = sparq_core::civil::civil_from_days(days);
+            format!("{y}-{m:02}-{d:02}")
+        };
+        let (first, last) = (day(i64::MIN), day(i64::MAX));
+        for (date, days) in [(&first, i64::MIN), (&last, i64::MAX)] {
+            assert_eq!(parse_instant(date).unwrap().day, days, "{date}");
+        }
+        for bad in [
+            "30000000000000000-01-01".to_string(),
+            "-30000000000000000-01-01".to_string(),
+            format!("{}-01-01", i64::MAX),
+            format!("-{}-01-01", i64::MAX),
+            // The date is in range, but the offset moves the UTC day out of it.
+            format!("{first}T01:00:00+02:00"),
+            format!("{last}T23:00:00-02:00"),
+        ] {
+            assert!(parse_instant(&bad).is_none(), "should reject {bad:?}");
+            assert_eq!(cmp_datetime(&bad, "2026-01-01T00:00:00Z"), None, "{bad:?}");
+        }
     }
 
     #[test]
