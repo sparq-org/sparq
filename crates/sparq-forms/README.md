@@ -93,7 +93,7 @@ Without `review`, requesting `"validate": true` is an error.
   overlay and returns the one SPARQL update that makes exactly the reviewed
   changes, with explicit refusals for what cannot be written. Guard mode blocks
   only new violations. Composite deletion spares sub-forms still in use. A rebase
-  omits edits to missing fields and lists them in `review.unavailable`.
+  omits edits whose field or value is missing and lists each once in `review.unavailable`.
 - **Standalone changes** — `review_changes` checks a `ChangeSet` against the current form.
   Unknown display labels create new nodes. A missing removal makes the edit stale.
   `review_changes_with_optional_guard` takes a query budget and reports an incomplete

@@ -1238,3 +1238,52 @@ fn rebase_without_the_resource_or_its_class_only_lists_the_edit() {
         );
     }
 }
+
+// ---- sub-forms shown through a longer path -------------------------------------
+
+/// Removes the address of ex:alice, whose parts another field shows through `path`.
+fn remove_address(path: &str, data: &str) -> (Graph, Vec<String>) {
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        ex:PersonShape sh:property [ sh:path {path} ; sh:name "Place" ; sh:node ex:PointShape ] .
+        ex:PointShape a sh:NodeShape ; sh:property [ sh:path ex:lat ; sh:name "Lat" ] ."#
+    ));
+    let data = graph(data);
+    let result = edit(&data, &shapes, |form| {
+        assert!(field(form, "Place").values[0].nested.is_some());
+        set(form, "Address", &[]);
+    });
+    (apply(&data, &result.update.unwrap()), result.notes)
+}
+
+#[test]
+fn a_part_shown_through_a_sequence_goes_with_the_link_to_it() {
+    let (after, notes) = remove_address("( ex:address ex:geo )", HOUSE);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(after.len(), 2);
+}
+
+/// The path goes through a triple that is only removed because its subject is.
+#[test]
+fn a_part_shown_through_a_removed_part_goes_with_it() {
+    let (after, notes) = remove_address(
+        "( [ sh:inversePath ex:owner ] ex:geo )",
+        &format!("{HOUSE} ex:home ex:owner ex:alice ."),
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(after.len(), 2);
+}
+
+/// No triple points to ex:point any more, but the form still shows it.
+#[test]
+fn a_part_still_shown_through_a_longer_path_is_kept() {
+    let (after, notes) = remove_address(
+        "( ex:club [ sh:inversePath ex:member ] )",
+        &format!("{HOUSE} ex:alice ex:club ex:c . ex:point ex:member ex:c ."),
+    );
+    assert_eq!(
+        notes,
+        ["<http://example.org/point> is still in use, so its own triples are kept"]
+    );
+    assert_eq!(after.len(), 5);
+}

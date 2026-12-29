@@ -5,6 +5,7 @@ use crate::changes::{triple_from_terms, Changes, MAX_CHANGES};
 use crate::derive::{bool_object, dash, sh, RDF_REIFIES};
 use crate::description::FormDescription;
 use crate::diff::fields;
+use crate::field_path::parse_field_path;
 use oxrdf::{NamedNode, Term, Triple};
 use sparq_core::dict::{Id, TermParts};
 use sparq_shacl::view::GraphView;
@@ -17,10 +18,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) struct Composite {
     fields: HashMap<(Term, NamedNode), Vec<Term>>,
     links: HashMap<Term, Vec<(Term, Vec<Triple>)>>,
+    /// The sub-forms a node shows through a path of more than one step.
+    paths: HashMap<Term, Vec<(Path, Vec<Term>)>>,
 }
 
 impl Composite {
-    fn held(&self, focus: &Term, removed: &HashSet<Triple>) -> HashSet<Term> {
+    /// The nodes the form still shows once `removed` is gone. Without the data `after`
+    /// that, a longer path counts as unbroken.
+    fn held(
+        &self,
+        focus: &Term,
+        removed: &HashSet<Triple>,
+        after: Option<&GraphView>,
+    ) -> HashSet<Term> {
         let mut held = HashSet::new();
         let mut pending = vec![focus];
         while let Some(parent) = pending.pop() {
@@ -29,6 +39,15 @@ impl Composite {
                     if !links.iter().any(|link| removed.contains(link)) {
                         pending.push(child);
                     }
+                }
+                for (path, children) in self.paths.get(parent).into_iter().flatten() {
+                    let reached: Option<HashSet<_>> =
+                        after.map(|after| path.values(after, parent).into_iter().collect());
+                    pending.extend(
+                        children
+                            .iter()
+                            .filter(|child| reached.as_ref().is_none_or(|r| r.contains(child))),
+                    );
                 }
             }
         }
@@ -111,7 +130,7 @@ pub(crate) fn cascade(
         data,
         shapes,
         model,
-        held: composite.held(focus, &gone),
+        held: composite.held(focus, &gone, None),
         gone,
         pending: changes
             .removed
@@ -129,14 +148,19 @@ pub(crate) fn cascade(
         out: Vec::new(),
         kept: Vec::new(),
     };
-    while let Some((triple, part)) = cascade.pending.pop() {
-        if cascade.out.len() > MAX_CHANGES {
-            break; // the caller refuses an edit this large
+    'all: loop {
+        while let Some((triple, part)) = cascade.pending.pop() {
+            if cascade.out.len() > MAX_CHANGES {
+                break 'all; // the caller refuses an edit this large
+            }
+            // Poll the enclosing review even when no SPARQL query runs.
+            sparq_shacl::with_query_budget(Default::default(), |_| ())
+                .map_err(|message| crate::Refusal::new(crate::RefusalReason::TooLarge, message))?;
+            cascade.follow(&triple, part);
         }
-        // Poll the enclosing review even when no SPARQL query runs.
-        sparq_shacl::with_query_budget(Default::default(), |_| ())
-            .map_err(|message| crate::Refusal::new(crate::RefusalReason::TooLarge, message))?;
-        cascade.follow(&triple, part);
+        if !cascade.release(composite) {
+            break;
+        }
     }
     let notes = cascade
         .kept
@@ -204,6 +228,31 @@ impl Cascade<'_> {
         if part.is_some() || kept {
             self.delete(&triple.object, part.unwrap_or_default());
         }
+    }
+
+    /// Follows the parts that were kept only for a sub-form whose path the removals so far
+    /// have broken. True if there is more to follow.
+    fn release(&mut self, composite: &Composite) -> bool {
+        let shown = self.kept.iter().any(|(node, _)| self.held.contains(node));
+        if composite.paths.is_empty() || !shown {
+            return false;
+        }
+        let removed = self.gone.iter().cloned().collect();
+        let changes = Changes::new(self.changes.added.clone(), removed);
+        let Ok(after) = changes.apply_to(self.data.graph()) else {
+            return false;
+        };
+        let held = composite.held(self.focus, &self.gone, Some(&GraphView::new(&after)));
+        let before = std::mem::replace(&mut self.held, held);
+        let kept = self.kept.iter().map(|(node, _)| node);
+        let released: Vec<Term> = kept
+            .filter(|node| before.contains(node) && !self.held.contains(node))
+            .cloned()
+            .collect();
+        for node in released {
+            self.delete(&node, PartShapes::new());
+        }
+        !self.pending.is_empty()
     }
 
     /// The triples `node` still has.
@@ -353,6 +402,23 @@ pub(crate) fn composite_fields(form: &FormDescription, out: &mut Composite) {
                         .and_then(|shape| shape.to_term().ok()),
                 );
             }
+        }
+        let longer = predicate.is_none().then(|| parse_field_path(&field.path));
+        if let Some(path) = longer.flatten() {
+            let parts: Vec<_> = field
+                .values
+                .iter()
+                .filter_map(|value| value.nested.as_deref())
+                .filter_map(|sub| {
+                    composite_fields(sub, out);
+                    sub.focus.to_term().ok()
+                })
+                .collect();
+            if !parts.is_empty() {
+                let paths = out.paths.entry(parent.clone()).or_default();
+                paths.push((path, parts));
+            }
+            continue;
         }
         for value in &field.values {
             let nested = value.nested.as_deref().map(|sub| (sub, false));

@@ -128,7 +128,8 @@ pub struct Review {
     /// Why the edit cannot be written. Empty for an edit that can.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub refusals: Vec<Refusal>,
-    /// During rebase, changes left out because their fields no longer exist.
+    /// During rebase, changes left out because their field, or the value they are about,
+    /// no longer exists.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub unavailable: Vec<crate::UnavailableEdit>,
     /// Consequences worth telling the person about.
@@ -495,7 +496,7 @@ fn review_inner(
     let mut unavailable = Vec::new();
     let carried = rebase.map(|before| {
         let mut draft = edited.clone();
-        crate::diff::retain_available(before, &mut draft, Some(&baseline), &mut unavailable);
+        unavailable = crate::diff::take_unavailable(before, &mut draft, &baseline);
         draft
     });
     let edited = carried.as_ref().unwrap_or(edited);
@@ -553,27 +554,29 @@ fn review_inner(
         }
         changes = effective.then(changes);
     }
-    match Changes::from_set(&edit.patch) {
-        Ok(mut patch) => {
+    let mut patch = edit.patch.clone();
+    match Changes::from_set(&patch) {
+        Ok(mut next) => {
             if matches!(input, Input::Patch) {
-                crate::cascade::move_annotations(&mut patch, &view)?;
-            } else if patch.removed.iter().any(|triple| {
-                !changes.added.contains(triple)
-                    && !view.contains(
-                        &triple.subject.clone().into(),
-                        triple.predicate.as_str(),
-                        &triple.object,
-                    )
-            }) {
-                // An outside repair can go stale without any visible field changing.
-                refusals.push(stale_edit());
+                crate::cascade::move_annotations(&mut next, &view)?;
+            } else {
+                let count = next.removed.len();
+                if !drop_done(&view, &changes, &mut next, &mut patch) {
+                    // An outside repair can go stale without any visible field changing.
+                    refusals.push(stale_edit());
+                }
+                if next.removed.len() < count {
+                    notes.push(format!(
+                        "{} removal(s) of a repair already hold in the data and are left out",
+                        count - next.removed.len()
+                    ));
+                }
             }
-            changes = changes.then(patch);
+            changes = changes.then(next);
         }
         Err(refusal) => refusals.push(refusal),
     }
     let mut direct = changes.effective(&view);
-    let mut patch = edit.patch.clone();
     if matches!(input, Input::Draft) {
         drop_unused_nodes(&view, &mut direct, &mut patch);
     }
@@ -684,6 +687,35 @@ fn review_inner(
         },
         after,
     ))
+}
+
+/// Drops the removals of a repair that somebody else has made as well. False if one is
+/// left that cannot be made: it belongs to a replacement, and the new value would stand
+/// beside whatever has taken the place of the old one.
+fn drop_done(data: &GraphView, form: &Changes, next: &mut Changes, patch: &mut ChangeSet) -> bool {
+    let present = |triple: &oxrdf::Triple| {
+        data.contains(
+            &triple.subject.clone().into(),
+            triple.predicate.as_str(),
+            &triple.object,
+        )
+    };
+    let missing = |triple: &oxrdf::Triple| !form.added.contains(triple) && !present(triple);
+    let (done, blocked): (Vec<_>, Vec<_>) = next
+        .removed
+        .iter()
+        .filter(|triple| missing(triple))
+        .cloned()
+        .partition(|old| {
+            !next.added.iter().any(|new| {
+                new.subject == old.subject && new.predicate == old.predicate && !present(new)
+            })
+        });
+    next.removed.retain(|triple| !done.contains(triple));
+    patch.removed.retain(|triple| {
+        !crate::changes::to_triple(triple).is_ok_and(|triple| done.contains(&triple))
+    });
+    blocked.is_empty()
 }
 
 /// Drops the class of a new unnamed node that no longer has a place: once a created
