@@ -30,11 +30,14 @@ fn frozen_verify(c: &SignedCredential, pk: &ed25519_dalek::VerifyingKey) -> bool
     };
     check().is_some()
 }
+fn config(created: Option<&str>) -> String {
+    let method = NamedNode::new_unchecked("urn:method");
+    sparq_merkle_suite::configuration(current::EDDSA_SHA256_MERKLE_2026, &method, created)
+}
+
 #[test]
 fn frozen_source_and_current_suite_match_vectors_and_generated_inputs() {
     let sk = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
-    let base_config =
-        "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-2026\" .\n";
     let mut seed = 0x324d_5678_92ab_cdefu64;
     let mut classes = std::collections::BTreeSet::new();
     for generation in 0..24 {
@@ -81,7 +84,7 @@ fn frozen_source_and_current_suite_match_vectors_and_generated_inputs() {
             assert_eq!(a, b);
             document.push_str(&format!("_:s{i} <urn:p> {term} .\n"));
         }
-        let config = format!("{base_config}<urn:p> <urn:option> \"{generation}\" .\n");
+        let config = config(Some(&format!("2026-01-01T00:00:{generation:02}Z")));
         let salt = [generation as u8; 32];
         let a = current::issue(&document, &config, &sk, salt).unwrap();
         let b = frozen::issue(&document, &config, &sk, salt).unwrap();
@@ -201,14 +204,17 @@ fn vector_key() -> ed25519_dalek::SigningKey {
 
 #[test]
 fn legacy_issuance_pins_unsalted_root_and_signs_each_salt() {
-    let config = "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-2026\" .\n";
+    // The digest pins below predate the checked configuration members, so the
+    // frozen issuer produces them and the current issuer refuses that text.
+    let bare = "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-2026\" .\n";
+    let config = config(None);
     let ordered = concat!(
         "<urn:s> <urn:p> \"+0255\"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <urn:g> .\n",
         "<urn:s> <urn:p> \"café\"@fr .\n",
         "<urn:s> <urn:p> \"2000-02-29\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
     );
     let key = vector_key();
-    let dig = Sha256::digest(config.as_bytes()).into();
+    let dig = Sha256::digest(bare.as_bytes()).into();
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     for (salt, message, signature) in [
         (
@@ -228,14 +234,17 @@ fn legacy_issuance_pins_unsalted_root_and_signs_each_salt() {
             ),
         ),
     ] {
-        let credential = current::issue(ordered, config, &key, salt).unwrap();
+        let pinned = frozen::issue(ordered, bare, &key, salt).unwrap();
+        assert_eq!(hex(&pinned.signature[..64]), signature);
+        assert!(current::issue(ordered, bare, &key, salt).is_err());
+        assert!(!current::verify(&pinned, &key.verifying_key()));
+        let credential = current::issue(ordered, &config, &key, salt).unwrap();
         assert_eq!(
             credential,
-            frozen::issue(ordered, config, &key, salt).unwrap()
+            frozen::issue(ordered, &config, &key, salt).unwrap()
         );
         assert_eq!(credential.document, ordered);
         assert_eq!(credential.proof_config, config);
-        assert_eq!(hex(&credential.signature[..64]), signature);
         assert_eq!(&credential.signature[64..], &salt);
         let leaves: Vec<_> = oxttl::NQuadsParser::new()
             .for_slice(credential.document.as_bytes())
