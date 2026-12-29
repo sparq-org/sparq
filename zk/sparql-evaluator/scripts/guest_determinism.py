@@ -599,7 +599,7 @@ def main():
     args = parser.parse_args()
     runtime = Path(os.environ["RISC0_SERVER_PATH"]).resolve()
     version = subprocess.check_output([str(runtime), "--version"], text=True).strip()
-    if version != "risc0-r0vm 3.0.6":
+    if version != "risc0-r0vm 3.2.0":
         raise ValueError("the syscall observer requires the pinned runtime")
     binary = args.binary
     workers = os.cpu_count() or 1

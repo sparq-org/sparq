@@ -243,7 +243,7 @@ class Plan(unittest.TestCase):
             "vendor/spargebra/src/lib.rs", "clippy.toml", ".clippy.toml",
             ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
             "scripts/ci_fast_scope.py", "scripts/ci_select.py",
-            "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
+            "scripts/ci_audit_inputs.py", "scripts/workspace_members.py", "ci/path-ownership.toml",
             "scripts/check-exact-tests.py",
             ".config/nextest.toml", "scripts/fetch-conformance.sh",
             "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
@@ -852,6 +852,10 @@ class WorkspaceFacts(unittest.TestCase):
     def test_no_change_to_a_member_can_shrink_what_runs_for_it(self):
         """B1, over every member: a README, a manifest or the lock beside a source change
         never takes that crate out of clippy or out of the tests."""
+        # `everything` reads the members again on each call; nothing changes them here.
+        members = patch.object(ci_fast_scope, "_members", lambda *_: self.members)
+        members.start()
+        self.addCleanup(members.stop)
         for directory, crate in sorted(self.members.items()):
             with self.subTest(crate):
                 for extra in (f"{directory}/README.md", f"{directory}/Cargo.toml"):
@@ -960,7 +964,8 @@ class Rerun(unittest.TestCase):
         _, self.refresh, self.plan = gate_steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
-                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml"):
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(ci_fast_scope.ROOT / rel, target)

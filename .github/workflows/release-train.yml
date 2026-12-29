@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - id: decision
@@ -67,6 +67,7 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.decide.outputs.version }}
+      BASE: ${{ needs.decide.outputs.base }}
       STAMP: ${{ needs.decide.outputs.stamp }}
       PREVIOUS: ${{ needs.decide.outputs.previous }}
       BUILD_ATTEMPT: ${{ github.run_attempt }}
@@ -86,7 +87,7 @@ jobs:
         run: python3 scripts/release_prepare.py --version "$VERSION" --date "$(date -u -d "@$STAMP" +%F)"
       - uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: release-train-risc0-3.0.6-rust-1.97.0
+          cache-key: release-train-risc0-3.2.0-rust-1.97.0
       - name: Export the authenticated answers guest from the bumped workspace
         run: |
           set -euo pipefail
@@ -137,6 +138,10 @@ jobs:
         if: needs.decide.outputs.dry_run == 'false' && needs.decide.outputs.act == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.decide.outputs.base }}
+          RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+          RELEASE_APPROVAL: ${{ vars.RELEASE_APPROVAL }}
+          RELEASE_TRAIN: ${{ vars.RELEASE_TRAIN }}
           TRAIN_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLZ_TOKEN }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           EXPECTED: ${{ needs.decide.outputs.action }}
@@ -185,6 +190,10 @@ jobs:
         if: needs.decide.outputs.dry_run == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.decide.outputs.base }}
+          RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+          RELEASE_APPROVAL: ${{ vars.RELEASE_APPROVAL }}
+          RELEASE_TRAIN: ${{ vars.RELEASE_TRAIN }}
           TRAIN_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLZ_TOKEN }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           DRY_RUN: ${{ needs.decide.outputs.dry_run }}

@@ -204,8 +204,8 @@ def main():
         # paper_sweep varies a single nonce byte by attempt + 1.
         require(args.repeat <= 255, "paper_sweep supports at most 255 distinct attempts")
         for runtime in (args.r0_cpu, args.r0_gpu):
-            require(run(runtime, "--version").stdout.split()[-1:] == ["3.0.6"],
-                    f"expected r0vm 3.0.6: {runtime}")
+            require(run(runtime, "--version").stdout.split()[-1:] == ["3.2.0"],
+                    f"expected r0vm 3.2.0: {runtime}")
     report = dict(platform=platform.platform(), stock_sha256=digest(args.stock),
                   candidate_sha256=digest(args.prover), bb=BB, cases=[], paper=[])
     output = args.output / f"{args.backend}-{time.time_ns()}.json"

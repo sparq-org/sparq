@@ -4,8 +4,7 @@
 exact-evaluator workspaces. RISC Zero stays at the pinned SDK release. The main
 workspace does not select these patches.
 
-`UPSTREAM.json` records each immutable archive URL, its checksum from the original
-evaluator lockfile, upstream VCS identity, complete original file hashes, changed
+`UPSTREAM.json` records each immutable archive URL, its crates.io checksum, upstream VCS identity, complete original file hashes, changed
 file hashes and the accompanying unified patch hash. Original license files and
 `Cargo.toml.orig` are retained. The normalized `Cargo.toml` is the effective manifest.
 The RISC Zero archives omitted standalone license text; their additional `LICENSE`
@@ -59,7 +58,8 @@ and adds explicitly pinned test dependencies; it is not a proof artifact lock.
 The harness sets a synthetic GitHub token and a private temporary RISC0 directory.
 It neither installs artifacts nor accesses hosted proving or publication services.
 
-The earlier scoped native Clippy record selects `risc0-build`, `rzup`,
+The Clippy and feature-edge records below were made with SDK 3.0.6 and were not repeated for
+3.2.0. The earlier scoped native Clippy record selects `risc0-build`, `rzup`,
 `ark-relations` and `ark-crypto-primitives` from the locked host workspace, with
 `--lib -- -D warnings`. Its resolved features are `risc0-build/unstable`, no rzup
 features, `ark-relations/std,tracing-subscriber`, and
@@ -68,7 +68,7 @@ features, `ark-relations/std,tracing-subscriber`, and
 `risc0-zkos-v1compat` and `risc0-build`, with the same library-only Clippy flags.
 That selection resolves `risc0-zkvm/client,disable-dev-mode,std`, no kernel library
 features, and `risc0-build/unstable`. Together these recorded scopes include every
-patched package; neither covers every feature combination or the guest target.
+package that is patched; neither covers every feature combination or the guest target.
 The feature compile matrix uses `cargo check`, not code generation or linking;
 the separate embedded-ELF API test builds and executes a native test binary.
 
@@ -88,11 +88,9 @@ the SDK's empty, client, default and prover selections and the kernel library wi
 its default feature. It verifies the resolved dependency edges and exact vendor manifest paths, then compares the
 public embedded-ELF slice with its recorded source file. It does not run a prover,
 profile a program, or contact the hosted proving service. `--offline` is available
-when these additional feature dependencies are cached and `RECURSION_SRC_PATH`
-points to the upstream checksum-pinned recursion archive. Cargo's offline option
-alone does not prohibit a dependency build script from downloading that archive;
-the edge harness checks its bytes before the offline compile and rejects
-`DOCS_RS` and `RISC0_SKIP_BUILD_KERNELS` build stubs. Feature-harness lockfiles
+when these additional feature dependencies are cached. The recursion programs are ordinary
+crates.io dependencies of the prover selection, so no build script downloads them. The harness
+rejects the `DOCS_RS` and `RISC0_SKIP_BUILD_KERNELS` build stubs. Feature-harness lockfiles
 are temporary and separate from the two pinned evaluator lockfiles.
 
 Direct Cargo kernel builds retain default feature activation. Code embedding the

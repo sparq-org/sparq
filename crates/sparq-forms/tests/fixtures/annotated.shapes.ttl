@@ -1,0 +1,24 @@
+# SCOPE: two-file rule. A content change here moves fixtures/annotated.golden.json;
+# regenerate it in the same change with
+# `UPDATE_GOLDENS=1 cargo test -p sparq-forms --test golden` and review the diff.
+# What surrounds a value: sh:reifierShape annotations, sh:values, dash:propertyRole,
+# text direction, and the concrete classes under an abstract sh:class.
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix dash: <http://datashapes.org/dash#> .
+@prefix ex: <http://example.org/> .
+
+ex:PersonShape a sh:NodeShape ;
+  sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:name ; sh:name "Name" ; sh:order 1 ; dash:propertyRole dash:LabelRole ] ;
+  sh:property [ sh:path ex:salary ; sh:name "Salary" ; sh:order 2 ;
+                sh:reifierShape ex:SourceShape ; sh:reificationRequired true ] ;
+  sh:property [ sh:path ex:motto ; sh:name "Motto" ; sh:order 3 ; sh:datatype rdf:dirLangString ] ;
+  sh:property [ sh:path ex:initial ; sh:name "Initial" ; sh:order 4 ;
+                sh:values [ sh:select "SELECT (SUBSTR(?n, 1, 1) AS ?i) { $this <http://example.org/name> ?n }" ] ] ;
+  sh:property [ sh:path ex:pet ; sh:name "Pet" ; sh:order 5 ; sh:class ex:Animal ] .
+
+ex:SourceShape a sh:NodeShape ;
+  sh:property [ sh:path ex:source ; sh:name "Source" ; sh:minCount 1 ] .
+
+ex:Animal dash:abstract true .
