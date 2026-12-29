@@ -401,6 +401,7 @@ impl ProofMethod for Circuit<'_> {
             },
         };
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&frame).map_err(|_| Rejection::Malformed)?,

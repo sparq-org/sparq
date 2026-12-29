@@ -3,6 +3,7 @@
 
 mod admission;
 mod artifacts;
+mod conditions;
 pub mod joint;
 mod plan;
 pub mod pq;
@@ -17,6 +18,7 @@ mod witness;
 
 pub use admission::{Checks, Issuer, IssuerKey, Plan, Request, StatusPolicy, TrustList};
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
+pub use conditions::{Condition, ConditionSet};
 pub use plan::{
     ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
     Width, WidthEncoding,
@@ -90,6 +92,8 @@ fn compact_json_orders_keys_by_utf16_code_units() {
 pub enum Error {
     UnsupportedQuery,
     UnsupportedChecks,
+    /// The supplied list differs from the plan's canonical list.
+    NeededConditions(ConditionSet),
     InvalidRequest,
     Issuer,
     Credential,
@@ -100,6 +104,8 @@ pub enum Error {
     Capacity,
     /// The complete answer exceeds the request. Keep this local to the holder.
     TooManyRows,
+    /// A live operand failed a requested check. Keep this local to the holder.
+    OutsideConditions(Condition),
     Window,
     Refused,
     Replay,
@@ -109,6 +115,16 @@ pub enum Error {
     Peer,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+impl Error {
+    // Admission can explain a public list mismatch locally. The scheduled
+    // service still collapses every failure to a single refusal.
+    pub(crate) fn admission_refusal(self) -> Self {
+        match self {
+            Self::NeededConditions(_) => self,
+            _ => Self::Refused,
+        }
+    }
+}
 impl From<ark_relations::gr1cs::SynthesisError> for Error {
     fn from(_: ark_relations::gr1cs::SynthesisError) -> Self {
         Self::Proof

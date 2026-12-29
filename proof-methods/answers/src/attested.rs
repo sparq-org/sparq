@@ -69,6 +69,7 @@ impl ProofMethod for DisclosedReevaluation {
             .map_err(|_| Rejection::Credential)?;
         let (result, commitment) = vm::answer(statement, &expected)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof: serde_json::to_vec(&proof).map_err(|_| Rejection::Malformed)?,
@@ -279,6 +280,7 @@ impl ProofMethod for TeeAttestation {
         })
         .map_err(|_| Rejection::Malformed)?;
         Ok(Evidence {
+            conditions: Vec::new(),
             result,
             commitment,
             proof,

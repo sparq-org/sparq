@@ -304,7 +304,17 @@ fn unsupported_requests_are_refused_before_any_contribution() {
     linked.issuers.truncate(1);
     let signer = sparq_merkle_suite::columns::link::SigningKey::ed25519([7; 32]);
     linked.issuers[0].key = crate::IssuerKey::Linkable(signer.public_key());
-    for other in [bound, listed, named, linked] {
+    // Whether the data fits a condition is a fact about one holder.
+    let mut fitting = req(
+        "PREFIX : <urn:payments:> SELECT (SUM(?v) AS ?t) { ?s :p ?v }",
+        2,
+    );
+    fitting.issuers.clone_from(&r.issuers);
+    for issuer in &mut fitting.issuers {
+        issuer.schema = sparq_merkle_suite::columns::NUMERIC_SCHEMA;
+    }
+    fitting.checks.conditions = vec![crate::Condition::TotalRange];
+    for other in [bound, listed, named, linked, fitting] {
         let (r, key) = approve_request(other);
         assert_eq!(
             key.joint(&r, &r.domain).err(),

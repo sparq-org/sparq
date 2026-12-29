@@ -33,7 +33,7 @@ ASK over joins, SUM, COUNT, COUNT DISTINCT and thresholds on them, and SELECT qu
 - SELECT queries that can return a signed term, such as MIN, MAX and SAMPLE over a credential's values, because the parties see only its hash.
 - CONSTRUCT, the fixed age check and requests for one credential
 - queries whose circuit takes a value from the prover that the parties cannot compute on shares, such as AVG
-- the linkable and post-quantum methods, holder binding, status lists and pre-agreed input commitments
+- the linkable and post-quantum methods, holder binding, pseudonyms, status and revocation lists, data conditions and pre-agreed input commitments
 
 The limits of the method itself still apply, see [exact answers](../SKILL.md#exact-bounded-answers). In particular the answer covers the presented credentials, not everything that the holders have.
 

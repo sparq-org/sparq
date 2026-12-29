@@ -1,6 +1,6 @@
 //! Public admission checks for private pages. No wallet or setup is required.
 use sparq_merkle_suite::columns::{NUMERIC_SCHEMA, SCHEMA};
-use sparq_zk_exact::{Error, Plan};
+use sparq_zk_exact::{Condition, Error, Plan};
 
 const PREFIX: &str = "PREFIX : <urn:payments:> PREFIX schema: <https://schema.org/> ";
 
@@ -496,10 +496,17 @@ fn a_signed_subject_key_can_use_every_word() {
                 let q = format!("SELECT ?s {{ ?s :p ?x FILTER(?s IN (<{prefix}a>,<{prefix}b>)) BIND(?s AS ?copy) }} ORDER BY {key} {cut}");
                 check_cut(&q, None);
                 check_cut(&q.replace(&format!(",<{prefix}b>"), ""), FIXED);
-                if n > 30 {
-                    let query = format!("{PREFIX}{q}");
-                    assert!(Plan::with_schema(&query, 1, 64, SCHEMA).is_err(), "{query}");
-                }
+                let query = format!("{PREFIX}{q}");
+                // The signed key can sort every matching subject. The base
+                // schema must check the live term, including a direct copy.
+                let signed = Plan::with_schema(&query, 1, 64, NUMERIC_SCHEMA).unwrap();
+                assert!(signed.conditions().is_empty(), "{query}");
+                let base = Plan::with_schema(&query, 1, 64, SCHEMA).unwrap();
+                assert_eq!(
+                    base.conditions(),
+                    [Condition::NoBlankKey, Condition::ShortIri],
+                    "{query}"
+                );
             }
         }
     }
