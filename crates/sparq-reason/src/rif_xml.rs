@@ -49,7 +49,7 @@
 //! # `rif_xml` — W3C RIF-Core XML importer
 //!
 //! Parses the **W3C RIF/XML presentation syntax** for the RIF-Core dialect into a
-//! [`crate::rif::Document`] AST that the existing `rif-core` forward chainer can run.
+//! [`crate::rif::Document`] evaluated by [`crate::rif::Document::closure`].
 //!
 //! ## Entry point
 //!

@@ -167,7 +167,9 @@ impl Columns {
         }
     }
 
-    pub(super) fn finish(&mut self) {
+    /// Digest every view. In the `registry` suite the place of a root among
+    /// the signed ones names the view, and a used row has a used image.
+    pub(super) fn finish(&mut self, registry: bool) {
         for view in VIEWS {
             let i = view as usize;
             let data = &mut self.data[i];
@@ -175,7 +177,11 @@ impl Columns {
             let mut words = vec![DOMAIN.into(), Fr::from(i as u64), Fr::from(count as u64)];
             data.resize(ROWS * view.width(), Fr::from(0));
             words.extend_from_slice(data);
-            self.roots[i] = hash(&words);
+            self.roots[i] = if registry {
+                super::registry::chain(data)
+            } else {
+                hash(&words)
+            };
         }
     }
 }

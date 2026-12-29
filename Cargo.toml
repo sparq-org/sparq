@@ -172,6 +172,10 @@ opt-level = 3
 # keeping debug assertions and overflow checks enabled.
 [profile.dev.package.sparq-zk-exact]
 opt-level = 3
+[profile.dev.package.sparq-whir]
+opt-level = 3
+[profile.dev.package.provekit-whir]
+opt-level = 3
 [profile.dev.package.ark-bn254]
 opt-level = 3
 [profile.dev.package.ark-ed-on-bn254]

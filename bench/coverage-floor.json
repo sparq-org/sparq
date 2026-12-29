@@ -279,6 +279,10 @@
     "sparq-wasm": {
       "floor": 93
     },
+    "sparq-whir": {
+      "floor": 0,
+      "note": "No line coverage has been measured yet. ci-fast runs the crate's tests on crate changes and the bindings job of zk-exact-engine runs them in release mode. The test count is checked separately."
+    },
     "sparq-wrapper": {
       "floor": 89
     },
@@ -295,6 +299,10 @@
     "sparq-zk-exact": {
       "floor": 0,
       "note": "The full exact proof suites run in zk-exact-engine. A short suite runs in ci-fast on crate changes and when the planner falls back to everything. The shared coverage shards do not repeat the proof suites serially. The test count and required test names are checked separately."
+    },
+    "sparq-zk-exact-wasm": {
+      "floor": 0,
+      "note": "The bindings job of zk-exact-engine builds the package and tests it natively, in Node and in Chromium. The shared coverage shards do not see code that runs as WebAssembly. The test count is checked separately."
     },
     "sparq-zk-query": {
       "floor": 84
