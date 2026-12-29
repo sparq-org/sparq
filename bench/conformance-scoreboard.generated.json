@@ -444,24 +444,8 @@
       "floor_basis": "pass",
       "is_extension": false,
       "label": "W3C JSON-LD 1.1 toRdf",
-      "note": "JSON-LD 1.1 → RDF through the native sparq-jsonld processor; legacy 1.0-only entries retain the oxjsonld path; HTML and remote documents have separate ratchets",
-      "ratchet_floor": 454,
-      "runner": {
-        "crate": "sparq-conformance",
-        "feature": "jsonld-suite",
-        "kind": "feature-gated-crate-test",
-        "target": "jsonld_suite"
-      }
-    },
-    {
-      "ci_job": "jsonld-conformance",
-      "command": "cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite",
-      "family": "W3C JSON-LD",
-      "floor_basis": "pass",
-      "is_extension": false,
-      "label": "W3C JSON-LD toRdf-ingest (Graph / oxjsonld)",
-      "note": "Separate non-EARL Graph ingest ratchet over all toRdf entries via parse_jsonld_dataset; oxjsonld, base only, rejection-only negatives; failure ceiling in floors::to_rdf_ingest",
-      "ratchet_floor": 429,
+      "note": "JSON-LD 1.1 → RDF through the native sparq-jsonld processor, which each entry's load into a sparq-core Graph must equal; HTML and remote documents have separate ratchets",
+      "ratchet_floor": 460,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "jsonld-suite",
@@ -896,8 +880,8 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8507,
-    "conformance_suites": 47,
+    "conformance_floor_total": 8084,
+    "conformance_suites": 46,
     "extension_assertion_total": 20009,
     "extension_suites": 11
   }

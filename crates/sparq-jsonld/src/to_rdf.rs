@@ -4,8 +4,9 @@ use crate::context::budget;
 use crate::context::iri::{is_absolute_iri, is_blank_node};
 use crate::from_rdf::{RdfQuad, RdfTerm};
 use crate::fx::{FxMap, FxSet};
+use crate::json::ArrayItems;
 use crate::node_map::BlankNodeIssuer;
-use crate::{DocumentLoader, Json, JsonLdError, JsonLdErrorCode as E, JsonLdOptions, RdfDirection};
+use crate::{DocumentLoader, Json, JsonLdError, JsonParseError, JsonLdErrorCode as E, JsonLdOptions, RdfDirection};
 
 pub(crate) mod limits;
 pub use limits::ToRdfLimits;
@@ -58,6 +59,11 @@ pub trait RdfSink {
     /// A term. Cloned for each quad the subject, predicate or graph name recurs in.
     type Term: Clone;
 
+    /// Whether the sink keeps the text of a term once, however many quads it is in. Then
+    /// [`ToRdfLimits::max_bytes`] counts the input and the expanded document, which hold all
+    /// that text, but not the terms of every quad.
+    const INTERNS: bool = false;
+
     /// An absolute IRI.
     fn iri(&mut self, iri: &str) -> Self::Term;
 
@@ -88,6 +94,11 @@ pub trait RdfSink {
         object: Self::Term,
         graph: Option<&Self::Term>,
     );
+
+    /// Whether the sink wants no more quads. Asked after each one; the conversion then fails.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// Expand a JSON-LD document and hand its quads to `sink` as it is walked, so those of a nested
@@ -101,21 +112,59 @@ pub fn to_rdf_sink<S: RdfSink>(
     sink: &mut S,
 ) -> Result<(), JsonLdError> {
     let expanded = limits.expand(input, options, loader)?;
+    convert_expanded(expanded, options, limits, sink)
+}
+
+/// Like [`to_rdf_sink`] for the text of a JSON-LD document. The items of a top-level array, or
+/// of the `@graph` array in an object that has just a `@context` before it, are parsed, expanded
+/// and converted one at a time, so only the largest one is held as a tree. In a text that is not
+/// valid JSON, those before the mistake are converted too, before the call fails.
+pub fn to_rdf_sink_str<S: RdfSink>(
+    text: &str,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    limits: ToRdfLimits,
+    sink: &mut S,
+) -> Result<(), JsonLdError> {
+    let Some(mut items) = ArrayItems::new(text) else {
+        let input = Json::parse(text).map_err(invalid_json)?;
+        // A string is a value without a node here, and not the URL of the document to load.
+        if input.as_str().is_some() {
+            return Ok(());
+        }
+        let expanded = limits.expand(&input, options, loader)?;
+        drop(input);
+        return convert_expanded(expanded, options, limits, sink);
+    };
+    let mut converter = Converter::new(options, limits, sink);
+    let converted = limits.expand_items(&mut items, options, loader, |item| {
+        converter.nodes(item, &Graph::Default)
+    });
+    converted.map_err(|error| match Json::parse(text) {
+        // What an item means does not matter in a text that is not JSON further on.
+        Err(invalid) if !error.is_limit => invalid_json(invalid),
+        _ => error,
+    })
+}
+
+fn invalid_json(error: JsonParseError) -> JsonLdError {
+    if error.message == crate::json::NESTS_TOO_DEEPLY {
+        return JsonLdError::limit(crate::json::NESTS_TOO_DEEPLY);
+    }
+    JsonLdError::with_detail(E::LoadingDocumentFailed, error.to_string())
+}
+
+fn convert_expanded<S: RdfSink>(
+    expanded: Json,
+    options: &JsonLdOptions,
+    limits: ToRdfLimits,
+    sink: &mut S,
+) -> Result<(), JsonLdError> {
     let mut bytes = limits.max_bytes;
     // Expansion adds array wrappers around properties and an outer array.
     // Bound the resulting tree separately before the recursive walk.
     limits::check_tree(&expanded, crate::json::MAX_DEPTH, &mut bytes)?;
-    Converter {
-        options,
-        sink,
-        nodes: 0,
-        numbers: FxMap::default(),
-        indexes: FxMap::default(),
-        compounds: FxSet::default(),
-        bytes: limits.max_bytes,
-        quads: limits.max_quads,
-    }
-    .nodes(expanded, &Graph::Default)
+    Converter::new(options, limits, sink).nodes(expanded, &Graph::Default)
 }
 
 /// The dataset in the crate's own model, with blank nodes relabelled in document order.
@@ -198,7 +247,20 @@ struct Converter<'a, S: RdfSink> {
 
 type Object<T> = Result<Option<Term<T>>, JsonLdError>;
 
-impl<S: RdfSink> Converter<'_, S> {
+impl<'a, S: RdfSink> Converter<'a, S> {
+    fn new(options: &'a JsonLdOptions, limits: ToRdfLimits, sink: &'a mut S) -> Self {
+        Self {
+            options,
+            sink,
+            nodes: 0,
+            numbers: FxMap::default(),
+            indexes: FxMap::default(),
+            compounds: FxSet::default(),
+            bytes: limits.max_bytes,
+            quads: limits.max_quads,
+        }
+    }
+
     /// Converts the node objects of `element` and of its lists. Anything else has no subject and
     /// is dropped.
     fn nodes(&mut self, element: Json, graph: &Graph<S::Term>) -> Result<(), JsonLdError> {
@@ -380,10 +442,15 @@ impl<S: RdfSink> Converter<'_, S> {
         self.quads = self
             .quads
             .checked_sub(1)
-            .ok_or_else(|| JsonLdError::limit("toRdf quad limit exceeded"))?;
-        let bytes = s.bytes + p.bytes + o.bytes + g.map_or(0, |g| g.bytes);
-        limits::charge(&mut self.bytes, bytes)?;
+            .ok_or_else(|| JsonLdError::limit(crate::error::TO_RDF_QUADS))?;
+        if !S::INTERNS {
+            let bytes = s.bytes + p.bytes + o.bytes + g.map_or(0, |g| g.bytes);
+            limits::charge(&mut self.bytes, bytes)?;
+        }
         self.sink.quad(&s.term, &p.term, o.term, g.map(|g| &g.term));
+        if self.sink.stopped() {
+            return Err(JsonLdError::limit(crate::error::SINK_FULL));
+        }
         Ok(())
     }
 
