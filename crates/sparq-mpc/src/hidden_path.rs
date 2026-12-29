@@ -117,9 +117,8 @@
 //!
 //!   These are the views this module can account for; it does NOT claim a complete
 //!   enumeration of what an arbitrary party or an arbitrary transport learns.
-//!   Hiding `D` would need oblivious grouping with a schedule uniform in the edge
-//!   count, which is NOT built. Two precisions: "every successful run" is meant
-//!   literally — a refusal from `check_params` or from the public half of the bound
+//!   [`fixed_schedule`] evaluates the same paths without disclosing `D`. Two
+//!   precisions: "every successful run" is meant literally — a refusal from `check_params` or from the public half of the bound
 //!   contract happens before any candidate exists, and a tight-bound refusal runs
 //!   the data-dependent projection but no build, so neither produces a draw
 //!   schedule to read; and the padding also discloses the uniform payload WIDTH
@@ -810,9 +809,8 @@ fn check_params(backend: &ShamirBackend, edges: &HiddenEdges, k: usize) -> Resul
 /// positions. This crate implements a single-process simulation and does not
 /// establish a per-party input or wiring-distribution boundary.
 /// The `T = |E|^k` tuples cost `T − D` ORs, and the output
-/// pads from `D` to `B`, so the multiplication count carries `D` regardless. Hiding
-/// `D` would need oblivious grouping with a uniform schedule, which is not built;
-/// see the module docs for the transport note and the limits of this account. A
+/// pads from `D` to `B`, so the multiplication count carries `D` regardless. The
+/// operator in [`fixed_schedule`] does not disclose `D`; see the module docs for the transport note and the limits of this account. A
 /// public-half refusal happens before any candidate exists, and a tight-bound
 /// refusal runs the data-dependent projection but no build — neither leaves a draw
 /// schedule.
@@ -1322,17 +1320,8 @@ fn predicated_tuple_chain_bit(
     Ok(bit)
 }
 
-/// Fail-closed parameter checks for the bounded hidden path. `min <= max`, non-empty
-/// alternation, `n >= 2t+1` (the AND/OR chain needs degree reduction), and the total
-/// enumerated edge-tuples across the whole union — `Σ_ℓ (a^ℓ · |E|^ℓ)` — must be
-/// within [`MAX_CHAIN_TUPLES`], all from PUBLIC parameters before any crypto runs
-/// (the same public, statically-computable guard discipline as the exactly-k
-/// operator).
-fn check_bounded_params(
-    backend: &ShamirBackend,
-    edges: &PredicatedEdges,
-    form: &HiddenBoundedPath,
-) -> Result<(), MpcError> {
+/// The checks on the path form alone: a non-empty alternation, `min <= max` and the hop cap.
+fn check_form(form: &HiddenBoundedPath) -> Result<(), MpcError> {
     if form.alternatives.is_empty() {
         return Err(MpcError::Protocol(
             "hidden bounded path step has no predicates (empty alternation)".into(),
@@ -1354,6 +1343,21 @@ fn check_bounded_params(
             form.min, form.max, MAX_HOP_COUNT
         )));
     }
+    Ok(())
+}
+
+/// Fail-closed parameter checks for the bounded hidden path. `min <= max`, non-empty
+/// alternation, `n >= 2t+1` (the AND/OR chain needs degree reduction), and the total
+/// enumerated edge-tuples across the whole union — `Σ_ℓ (a^ℓ · |E|^ℓ)` — must be
+/// within [`MAX_CHAIN_TUPLES`], all from PUBLIC parameters before any crypto runs
+/// (the same public, statically-computable guard discipline as the exactly-k
+/// operator).
+fn check_bounded_params(
+    backend: &ShamirBackend,
+    edges: &PredicatedEdges,
+    form: &HiddenBoundedPath,
+) -> Result<(), MpcError> {
+    check_form(form)?;
     let t = backend.threshold();
     if backend.parties() < 2 * t + 1 {
         return Err(MpcError::Protocol(format!(
@@ -1560,8 +1564,8 @@ fn build_bounded_candidates(
 /// `T + N₀ − D` when `min == 0`, the reflexive diagonal folding in one entry per
 /// node of the `N₀`-node DECLARED public node domain, and
 /// `T − D` otherwise. The output then pads from `D` to `B`, so the multiplication
-/// count carries `D` regardless. Hiding `D` would need oblivious grouping with a
-/// uniform schedule, which is not built; see the module docs for the transport note
+/// count carries `D` regardless. The operator in [`fixed_schedule`]
+/// does not disclose `D`; see the module docs for the transport note
 /// and the limits of this account. A public-half refusal happens before any
 /// candidate exists, and a tight-bound refusal runs the data-dependent projection
 /// but no build — neither leaves a draw schedule.
@@ -1687,6 +1691,8 @@ pub(crate) fn eval_bounded_path_hidden_slots_through(
     let candidates = build_bounded_candidates(backend, source, edges, form)?;
     oblivious_set_output_through(source, backend, &candidates, widths, bound)
 }
+
+pub mod fixed_schedule;
 
 /// Planner guard + cost-model wiring for the hidden bounded property-path operator
 /// (`sq-py8h.5`): reject statically-large unrolls, refuse a hidden UNBOUNDED path
