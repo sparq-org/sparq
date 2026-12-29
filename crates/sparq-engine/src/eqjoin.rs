@@ -68,11 +68,12 @@
 //!   needs that conjunct to be TRUE (false and type-error both eliminate), which
 //!   is exactly join semantics. An equality under `||` / `!` / `IF` is never used
 //!   as a key.
-//! * No row or byte budget is armed (`budget::working_set_limited()`): those
-//!   debits are plan-shaped, so the safe answer is the verbatim plan. A deadline
-//!   or cancellation flag alone does not depend on the plan, so it keeps the
-//!   join (the join loops poll it), and so do proof-only capacity checks off.
-//!   Strict numeric capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
+//! * Any row or byte cap can be retried with the verbatim plan
+//!   (`budget::keep_ordinary_plan()`): those debits are plan-shaped, so
+//!   exceeding a cap here must not decide the query. The join charges its
+//!   inputs and output like any other. A deadline or cancellation flag alone
+//!   does not depend on the plan, and the join loops poll it. Strict numeric
+//!   capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
 //!   also declines (the recorded FILTER obligation set must cover the full
 //!   product-side operand stream, exactly as `columnar_filter` I2 declines).
 //!
@@ -193,7 +194,7 @@ pub(crate) fn component_join_plan(
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || budget::keep_ordinary_plan() {
         return None;
     }
 
@@ -405,13 +406,15 @@ fn execute_component_join(
     let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
     for component in components {
-        clusters.push(Some(eval_flat_conjunctive(
+        let b = eval_flat_conjunctive(
             graph,
             local,
             &component.patterns,
             component.filters,
             None,
-        )?));
+        )?;
+        budget::check_with_width(b.rows.len(), b.vars.len())?;
+        clusters.push(Some(b));
     }
 
     // Merge clusters along the equality edges (each merge is one value join). An
@@ -455,7 +458,9 @@ fn execute_component_join(
                     }
                 }
             }
-            clusters[ca] = Some(value_join(graph, local, left, a, right, b)?);
+            let joined = value_join(graph, local, left, a, right, b)?;
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            clusters[ca] = Some(joined);
             for c in cluster_of_comp.iter_mut() {
                 if *c == cb {
                     *c = ca;
@@ -476,6 +481,7 @@ fn execute_component_join(
     let mut b = live.next().expect("at least one cluster");
     for next in live {
         b = join_bindings(b, next);
+        budget::check_with_width(b.rows.len(), b.vars.len())?;
     }
     for f in &residual {
         apply_filter(graph, local, &mut b, f)?;
@@ -809,6 +815,9 @@ pub(crate) fn literal_seed_plan<'a>(
         }
     }
     plan.ids.retain(|id| *id != NO_ID);
+    if budget::ordinary_plan_required() {
+        return Ok(None);
+    }
     Ok(Some(plan))
 }
 
@@ -841,6 +850,9 @@ pub(super) fn try_literal_seed(
         }
     }
 
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
     record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
@@ -872,6 +884,9 @@ pub(super) fn try_literal_seed(
             // Cardinality estimates can choose different layouts for each id.
             Some(prev) => union_bindings(prev, part),
         });
+        if let Some(b) = &result {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
+        }
     }
     if trace::enabled() {
         trace::literal_seed(graph, &plan);
@@ -897,19 +912,41 @@ fn value_join(
         // BGP-derived bindings) — fall back to the generic join (cross product).
         return Ok(join_bindings(left, right));
     };
-    let lkeys: Vec<JKey> = left.rows.iter().map(|r| key_of(graph, r[lc])).collect();
-    let rkeys: Vec<JKey> = right.rows.iter().map(|r| key_of(graph, r[rc])).collect();
+    // Rows only hold ids. A key, its table entry and any text of its own are
+    // extra memory that the cross product does without.
+    let mut scratch_bytes = 0usize;
+    let mut keys_of = |rows: &[Row], col: usize| -> Result<Vec<JKey>, String> {
+        let mut keys = Vec::with_capacity(budget::cap_alloc(rows.len()));
+        for (i, row) in rows.iter().enumerate() {
+            let key = key_of(graph, row[col]);
+            scratch_bytes += size_of::<JKey>()
+                + size_of::<(&JKey, Vec<u32>)>()
+                + match &key {
+                    JKey::Str(value) => value.len(),
+                    JKey::LangLit(tag, value) => tag.len() + value.len(),
+                    _ => 0,
+                };
+            keys.push(key);
+            if (i + 1).is_multiple_of(4096) || i + 1 == rows.len() {
+                budget::charge_scratch(scratch_bytes);
+                budget::check(0)?;
+            }
+        }
+        Ok(keys)
+    };
+    let lkeys = keys_of(&left.rows, lc)?;
+    let rkeys = keys_of(&right.rows, rc)?;
 
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
     let mut rows: Vec<Row> = Vec::new();
-    // Polls the deadline and cancellation flag while the output grows.
+    // Charges the output while it grows.
     let emit = |rows: &mut Vec<Row>, l: &Row, r: &Row| -> Result<(), String> {
         let mut row = l.clone();
         row.extend_from_slice(r);
         rows.push(row);
         if rows.len().is_multiple_of(4096) {
-            budget::check(0)?;
+            budget::check_with_width(rows.len(), out_vars.len())?;
         }
         Ok(())
     };
@@ -1453,9 +1490,13 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        let limited = crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let run = || crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let limited = crate::with_ordinary_plans(run);
         assert!(limited.contains("1. scan ?s <urn:q> ?n"), "{limited}");
         assert!(!limited.contains("literal seed"), "{limited}");
+        let limited = run();
+        assert!(!limited.contains("1. scan ?s <urn:q>"), "{limited}");
+        assert!(limited.contains("literal seed"), "{limited}");
     }
 
     #[test]
@@ -1617,8 +1658,11 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 1);
+        let run = || query_with_budget(&g, &q, &budget).unwrap().rows.len();
+        assert_eq!(crate::with_ordinary_plans(run), 1);
         assert_eq!(fired(), before);
+        assert_eq!(run(), 1);
+        assert_eq!(fired(), before + 1);
     }
 
     #[test]
@@ -1945,15 +1989,22 @@ mod tests {
     }
 
     #[test]
-    fn declines_when_budget_armed() {
+    fn declines_for_the_ordinary_plan_under_a_cap() {
         let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
         let q = format!(
             "{PFX} SELECT ?x ?y WHERE {{ <http://ex/a> ex:p ?x . <http://ex/b> ex:q ?y . FILTER(?x = ?y) }}"
         );
-        let before = fired();
-        let r = query_with_budget(&g, &q, &QueryBudget { max_rows: Some(1_000_000), ..Default::default() }).unwrap();
-        assert_eq!(fired(), before, "must decline under an armed budget");
-        assert_eq!(r.rows.len(), 1);
+        for cap in [
+            QueryBudget { max_rows: Some(1_000_000), ..Default::default() },
+            QueryBudget { max_bytes: Some(1_000_000), ..Default::default() },
+        ] {
+            let run = || query_with_budget(&g, &q, &cap).unwrap().rows.len();
+            let before = fired();
+            assert_eq!(crate::with_ordinary_plans(run), 1);
+            assert_eq!(fired(), before);
+            assert_eq!(run(), 1);
+            assert_eq!(fired(), before + 1);
+        }
     }
 
     #[test]

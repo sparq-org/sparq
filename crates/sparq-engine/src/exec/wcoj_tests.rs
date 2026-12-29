@@ -138,6 +138,38 @@ fn key_only_merge_reuses_ordered_rows_and_declines_incompatible_inputs() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn capped_merge_keeps_the_ordinary_plan_for_a_short_key_prefix() {
+    let k = Variable::new("key").unwrap();
+    let v = Variable::new("value").unwrap();
+    let cap = crate::QueryBudget {
+        max_rows: Some(100),
+        ..Default::default()
+    };
+    for (id, capped, retained) in [(1, true, false), (100, true, true), (1, false, true)] {
+        let unlimited = crate::QueryBudget::unlimited();
+        let budget = if capped { &cap } else { &unlimited };
+        budget::with_query_budget(budget, crate::EbvSemantics::Rec2013, true, || {
+            let keys = Bindings::new(
+                vec![k.clone()],
+                vec![Row::from_slice(&[id]), Row::from_slice(&[id + 1])],
+                Some(k.clone()),
+            );
+            let data = Bindings::new(
+                vec![k.clone(), v.clone()],
+                (1..=100).map(|i| Row::from_slice(&[i, 7])).collect(),
+                Some(k.clone()),
+            );
+            CHECKED_UNIQUENESS.set(false);
+            let out = join_bindings(keys, data);
+            assert_eq!(out.rows[0], Row::from_slice(&[id, 7]));
+            assert_eq!(CHECKED_UNIQUENESS.get(), retained);
+            assert_eq!(budget::replanned(), capped && retained);
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn key_only_merge_skips_uniqueness_scan_for_a_short_prefix() {
     let k = Variable::new("key").unwrap();
     let v = Variable::new("value").unwrap();
@@ -477,6 +509,39 @@ fn wcoj_repeated_variable_pattern() {
 }
 
 // ---- (sq-5zf8i / §A4) Yannakakis full-semijoin prepass ---------
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "yannakakis",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn yannakakis_scan_does_not_retry_the_same_plan() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+    use std::fmt::Write;
+
+    let mut ttl = String::from("@prefix : <urn:> . :s0 :b 1 ; :c 2 .");
+    for i in 0..5000 {
+        writeln!(ttl, ":s{i} :a {i} .").unwrap();
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let query =
+        PreparedQuery::parse("PREFIX : <urn:> SELECT * { ?s :a ?x ; :b ?y ; :c ?z }").unwrap();
+    for (max_rows, max_bytes, cause) in [
+        (Some(100), None, BudgetExceeded::Rows),
+        (None, Some(800), BudgetExceeded::Bytes),
+    ] {
+        let cap = QueryBudget {
+            max_rows,
+            max_bytes,
+            ..Default::default()
+        };
+        budget::RESTARTS.set(0);
+        let error = crate::query_prepared_with_budget_detailed(&graph, &query, &cap).unwrap_err();
+        assert_eq!(error, QueryFailure::Budget(cause));
+        assert_eq!(budget::RESTARTS.take(), 0);
+    }
+}
 
 /// A direct unit test for the ENGAGED prepass: a relation large enough to clear the
 /// `YANNAKAKIS_MIN_REL` cost-gate, with most rows DANGLING (no join partner), so the
@@ -820,6 +885,7 @@ std::thread_local! {
     pub(super) static PROJECTED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static OBJECT_POSTING_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_BUILD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static CHAIN_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CHAIN_GROUPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PROBED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1129,6 +1195,22 @@ fn chain_skips_only_subjects_that_cannot_join_its_left_sibling() {
                 assert!((1..scan).contains(&probes), "{left} {edge} {predicate}");
             } else {
                 assert_eq!(probes, scan, "{left} {edge} {predicate}");
+            }
+            if left == "?x :pick ?s" && edge == "edge" && predicate == "all" && prune {
+                // The deferred reserve includes a short prefix from the sibling.
+                let limit = crate::QueryBudget {
+                    max_rows: Some(2000),
+                    ..Default::default()
+                };
+                CHAIN_CAPACITY.take();
+                let (_, error) = planning::limits_tests::first_attempt(&limit, || {
+                    eval_join_tree(&graph, &prepared, &tree, &[], projection)
+                });
+                assert_eq!(
+                    error,
+                    Some(crate::QueryFailure::Budget(crate::BudgetExceeded::Rows))
+                );
+                assert!((2001..=2048).contains(&CHAIN_CAPACITY.take()));
             }
         } else {
             assert_eq!(probes, 0);
@@ -1519,7 +1601,7 @@ fn keyed_star_matches_materialized_joins_in_order() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = QueryBudget::cancelled_by(Default::default());
-    // A row cap retains materialization and the original DP tree.
+    // The ordinary plan retains materialization and the original DP tree.
     let capped = QueryBudget {
         max_rows: Some(g.len()),
         ..Default::default()
@@ -1542,13 +1624,16 @@ fn keyed_star_matches_materialized_joins_in_order() {
     ] {
         let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
         KEYED_STAR_STEPS.take();
-        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        let run = |b| crate::query_with_budget(&g, &q, b).unwrap();
+        let expected = crate::with_ordinary_plans(|| run(&capped));
         assert!(KEYED_STAR_STEPS.take().is_none());
         assert_eq!(expected.rows.is_empty(), body == disjoint);
-        let got = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
-        assert_eq!(got.vars, expected.vars);
-        assert!(got.rows == expected.rows, "{q}");
+        for budget in [&live, &capped] {
+            let got = run(budget);
+            assert_eq!(KEYED_STAR_STEPS.take().is_some(), eligible && pso, "{q}");
+            assert_eq!(got.vars, expected.vars);
+            assert!(got.rows == expected.rows, "{q}");
+        }
     }
 
     if pso {

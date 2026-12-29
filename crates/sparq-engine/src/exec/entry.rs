@@ -97,17 +97,17 @@ fn select_bindings(
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
             if patterns.len() >= 3
                 // Deadlines and cancellation allow indexed joins. Keep the
-                // original intermediates for working-set and capacity checks.
-                && !budget::working_set_limited()
+                // original intermediates for capacity checks.
                 && !budget::evaluation_capacity_active()
                 && ordered_reads_allowed(graph)
                 && flat_dp_candidate(patterns)
                 && bgp_uses_binary(patterns)
+                && !budget::ordinary_plan_required()
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
                 let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
-                budget::check(b.rows.len())?;
+                budget::check_with_width(b.rows.len(), b.vars.len())?;
                 return Ok(project_bindings(b, variables));
             }
         }
@@ -115,6 +115,7 @@ fn select_bindings(
     #[cfg(feature = "algebra-rewrite")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let Some(b) = predicate_bind_filter(graph, inner)? {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
             #[cfg(test)]
             IRI_FILTER_USED.set(true);
             return Ok(project_bindings(b, variables));
@@ -311,7 +312,10 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
     if prepared[seed].est == 0 {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
-    if goo_seed(&prepared) != seed || !prepared[i].prefer_bind(prepared[seed].est) {
+    if goo_seed(&prepared) != seed
+        || !prepared[i].prefer_bind(prepared[seed].est)
+        || budget::keep_ordinary_plan()
+    {
         return Ok(None);
     }
     let id = graph.id_of(&Term::NamedNode(iri.clone())).unwrap_or(NO_ID);
@@ -360,7 +364,7 @@ fn seek_predicate(
     let mut rest = subjects.rows.as_ref();
     let mut rows = Vec::new();
     'blocks: for block in matches.rows.chunks(1024) {
-        budget::check(0)?;
+        budget::check_with_width(rows.len(), 3)?;
         #[cfg(all(
             feature = "dp-planner",
             feature = "parallel",
@@ -404,6 +408,7 @@ pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)
+        && (!budget::working_set_limited() || pattern_components(patterns, |_| false).1 == 1)
 }
 
 #[cfg(feature = "dp-planner")]

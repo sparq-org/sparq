@@ -590,56 +590,68 @@ fn object_filtered_seed_forces_hash_and_charges_the_whole_join() {
     check_join_budget(&g, query, 26, 3, 22, 0);
 }
 
+fn both_plans(run: impl Fn()) {
+    crate::with_ordinary_plans(&run);
+    run();
+}
+
 fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usize, scans: usize) {
-    let bytes = rows * width * std::mem::size_of::<Id>();
-    for query in [query, &format!("{query} LIMIT 1")] {
-        let mut limit = crate::QueryBudget {
-            max_rows: Some(rows),
-            max_bytes: Some(bytes),
-            ..crate::QueryBudget::unlimited()
-        };
-        assert_eq!(crate::query_with_budget(g, query, &limit).unwrap().len(), 1);
-        for (max_rows, max_bytes, cause) in [
-            (Some(cap), None, "max-rows"),
-            (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
-            (None, Some(bytes - 1), "max-bytes"),
-        ] {
-            limit.max_rows = max_rows;
-            limit.max_bytes = max_bytes;
-            take_observed();
-            let err = crate::query_with_budget(g, query, &limit).unwrap_err();
-            assert_eq!(err, format!("query budget exceeded ({cause})"));
-            assert_eq!(take_observed().1, scans);
+    both_plans(|| {
+        let bytes = rows * width * std::mem::size_of::<Id>();
+        for query in [query, &format!("{query} LIMIT 1")] {
+            let mut limit = crate::QueryBudget {
+                max_rows: Some(rows),
+                max_bytes: Some(bytes),
+                ..crate::QueryBudget::unlimited()
+            };
+            let run = |limit: &_| crate::query_with_budget(g, query, limit);
+            assert_eq!(run(&limit).unwrap().len(), 1);
+            for (max_rows, max_bytes, cause) in [
+                (Some(cap), None, "max-rows"),
+                (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
+                (None, Some(bytes - 1), "max-bytes"),
+            ] {
+                limit.max_rows = max_rows;
+                limit.max_bytes = max_bytes;
+                take_observed();
+                budget::RESTARTS.set(0);
+                let err = run(&limit).unwrap_err();
+                assert_eq!(err, format!("query budget exceeded ({cause})"));
+                assert_eq!(take_observed().1, scans * (1 + budget::RESTARTS.take()));
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
-    let g = query_graph();
-    let limit = crate::QueryBudget {
-        max_rows: Some(40),
-        ..crate::QueryBudget::unlimited()
-    };
-    let seed_sorts = usize::from(!BUILT.contains(&Perm::Pso));
-    for (query, sorts) in [(SORTED_QUERY, seed_sorts), (FILTER_QUERY, 1)] {
-        take_observed();
-        let err = crate::query_with_budget(&g, query, &limit).unwrap_err();
-        assert_eq!(err, "query budget exceeded (max-rows)");
-        assert_eq!(take_observed(), (sorts, 21));
-        assert_eq!(
-            crate::query(&g, query).unwrap().rows.len(),
-            64,
-            "budget state must not leak"
-        );
-    }
+    both_plans(|| {
+        let g = query_graph();
+        let limit = crate::QueryBudget {
+            max_rows: Some(40),
+            ..crate::QueryBudget::unlimited()
+        };
+        let check = |g: &Graph, query: &str, sorts| {
+            take_observed();
+            budget::RESTARTS.set(0);
+            let err = crate::query_with_budget(g, query, &limit).unwrap_err();
+            assert_eq!(err, "query budget exceeded (max-rows)");
+            let attempts = 1 + budget::RESTARTS.take();
+            assert_eq!(take_observed(), (sorts * attempts, 21 * attempts));
+        };
+        let seed_sorts = usize::from(!BUILT.contains(&Perm::Pso));
+        for (query, sorts) in [(SORTED_QUERY, seed_sorts), (FILTER_QUERY, 1)] {
+            check(&g, query, sorts);
+            assert_eq!(
+                crate::query(&g, query).unwrap().rows.len(),
+                64,
+                "budget state must not leak"
+            );
+        }
 
-    // Two rows per probe. The poll after crossing 40 must stop the next probe.
-    let compressed = g.into_compressed();
-    take_observed();
-    let err = crate::query_with_budget(&compressed, FILTER_QUERY, &limit).unwrap_err();
-    assert_eq!(err, "query budget exceeded (max-rows)");
-    assert_eq!(take_observed(), (1, 21));
+        // Two rows per probe. The poll after crossing 40 must stop the next probe.
+        check(&g.into_compressed(), FILTER_QUERY, 1);
+    });
 }
 
 // ---------------------------------------------------------------------------------
@@ -1379,9 +1391,10 @@ fn dp_single_driver_preserves_all_projected_duplicates() {
     assert_eq!(check_cout_plan(&g, q, false).len(), 2047);
 }
 
-// A working-set limit uses the original Cout planner and generic executor.
+// The ordinary plan uses the original Cout planner and generic executor.
 // Compare the actual splits, all intermediate row counts (including any
-// speculative visits), and the complete projected bag with both budget modes.
+// speculative visits), and the complete projected bag with each budget. A
+// cap must not change the plan of an interruptible query.
 #[cfg(feature = "dp-planner")]
 fn check_cout_plan(g: &Graph, q: &str, interruptible_indexed: bool) -> Vec<String> {
     check_cout_plan_and_probes(g, q, interruptible_indexed).0
@@ -1401,21 +1414,28 @@ fn check_cout_plan_and_probes(
         let plan = DP_PLAN.take().expect("fixture must reach DP");
         (bag, plan, DP_WORK.take(), DP_JOINS.take())
     };
-    let (expected, plan, work, (indexed, joins)) = run(&crate::QueryBudget {
+    let capped = crate::QueryBudget {
         max_rows: Some(1 << 20),
         ..Default::default()
-    });
+    };
+    let (expected, plan, work, (indexed, joins)) = crate::with_ordinary_plans(|| run(&capped));
     assert_eq!(indexed, 0);
     assert!(joins > 0);
-    let probes = [
+    let [unlimited, interruptible, limited] = [
         (crate::QueryBudget::unlimited(), true),
         (
             crate::QueryBudget::cancelled_by(Arc::default()),
             interruptible_indexed,
         ),
+        (capped, interruptible_indexed),
     ]
     .map(|(b, indexed)| {
         take_observed();
+        // Compare each run separately. Callers also inspect the final run.
+        #[cfg(not(target_arch = "wasm32"))]
+        wcoj_tests::MERGED_SCANS.take();
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        wcoj_tests::PROJECTED_SCANS.take();
         let (got, tree, actual, dispatch) = run(&b);
         assert_eq!(got, expected);
         assert_eq!(
@@ -1425,9 +1445,16 @@ fn check_cout_plan_and_probes(
         );
         assert_eq!(tree, plan, "{q}");
         assert_eq!(actual, work, "{q}");
-        take_observed().1
+        (
+            take_observed().1,
+            #[cfg(not(target_arch = "wasm32"))]
+            wcoj_tests::MERGED_SCANS.get(),
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            wcoj_tests::PROJECTED_SCANS.get(),
+        )
     });
-    (expected, probes)
+    assert_eq!(limited, interruptible, "{q}");
+    (expected, [unlimited.0, interruptible.0])
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1705,9 +1732,12 @@ fn dp_sparse_chains_match_general_bags_and_discard_excess_fanout() {
     let check_select = |vars: &str, body: &str, rows, used| {
         let q = format!("PREFIX : <urn:> SELECT {vars} WHERE {{ {body} }}");
         SPARSE_USED.take();
-        let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+        let run = || crate::query_with_budget(&g, &q, &capped).unwrap();
+        let expected = crate::with_ordinary_plans(run);
         assert!(!SPARSE_USED.take());
         assert_eq!(expected.rows.len(), rows, "{body}");
+        assert_eq!(query_bag(run()), query_bag(crate::with_ordinary_plans(run)));
+        assert_eq!(SPARSE_USED.take(), used, "{q}");
         take_observed();
         wcoj_tests::MERGED_SCANS.take();
         crate::dp::PAIR_WALKS.take();
@@ -1912,8 +1942,8 @@ fn dp_wide_star_bounds_all_probes_and_replays_on_overflow() {
     }
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let live = crate::QueryBudget::cancelled_by(Arc::default());
-    // Force ordinary DP joins for the reference without limiting any result.
-    let general = crate::QueryBudget {
+    // Large enough for every result.
+    let capped = crate::QueryBudget {
         max_rows: Some(1 << 20),
         ..Default::default()
     };
@@ -1951,15 +1981,18 @@ fn dp_wide_star_bounds_all_probes_and_replays_on_overflow() {
                 {seed} . ?s {prop} ?a ; {prop} ?b ; {prop} ?c ; {last}
             }}"
         );
-        let expected = crate::query_with_budget(&g, &q, &general).unwrap();
+        let expected =
+            crate::with_ordinary_plans(|| crate::query_with_budget(&g, &q, &capped).unwrap());
         assert_eq!(expected.rows.len(), count, "{q}");
-        DP_JOINS.take();
-        take_observed();
-        let actual = crate::query_with_budget(&g, &q, &live).unwrap();
-        assert_eq!(actual.vars, expected.vars, "{q}");
-        assert_eq!(query_bag(actual), query_bag(expected), "{q}");
-        assert_eq!(take_observed().1 > 0, tried, "{q}");
-        assert_eq!(DP_JOINS.take() == (0, 0), completed, "{q}");
+        let bag = query_bag(expected);
+        for budget in [&live, &capped] {
+            DP_JOINS.take();
+            take_observed();
+            let actual = crate::query_with_budget(&g, &q, budget).unwrap();
+            assert_eq!(query_bag(actual), bag, "{q}");
+            assert_eq!(take_observed().1 > 0, tried, "{q}");
+            assert_eq!(DP_JOINS.take() == (0, 0), completed, "{q}");
+        }
     }
 
     // Cancel after the first arm has reduced the three seed keys to two.
@@ -2106,8 +2139,6 @@ fn dp_preserves_parallel_chain_join_after_fanout() {
             ("?u :active true . ?v :name ?name . ?u :follows ?v", false),
         ] {
             let q = format!("PREFIX : <urn:> SELECT ?u WHERE {{ {body} }}");
-            wcoj_tests::MERGED_SCANS.take();
-            wcoj_tests::PROJECTED_SCANS.take();
             let (bag, probes) = check_cout_plan_and_probes(&g, &q, false);
             assert_eq!(bag.len(), 2048);
             assert_eq!(probes[1], attempts, "{body}");
@@ -2149,12 +2180,17 @@ fn dp_variable_predicate_keeps_all_predicates() {
 }
 
 #[cfg(feature = "dp-planner")]
-fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 2]) {
-    let budgets = [
-        crate::QueryBudget::unlimited(),
-        crate::QueryBudget::cancelled_by(Arc::default()),
-    ];
-    for (budget, count) in budgets.into_iter().zip(probes) {
+fn check_star_probes(g: &Graph, q: &str, expected: &[String], probes: [usize; 3]) {
+    // The bounded bind can share a subject range after the first probe.
+    let capped = crate::QueryBudget {
+        max_rows: Some(1 << 20),
+        ..Default::default()
+    };
+    for (budget, count) in [
+        (crate::QueryBudget::unlimited(), probes[0]),
+        (crate::QueryBudget::cancelled_by(Arc::default()), probes[1]),
+        (capped, probes[2]),
+    ] {
         take_observed();
         DP_JOINS.take();
         let got = crate::query_with_budget(g, q, &budget).unwrap();
@@ -2172,11 +2208,11 @@ fn dp_index_depth_only_limits_interruptible_subject_probes() {
     // then requires a separate SPO range search on both arms.
     let q = "PREFIX : <urn:> SELECT * WHERE { ?s :name ?n ; :country :c0 ; :age ?a }";
     for (people, countries, probes) in [
-        (240, 24, [20, 20]),
-        (2400, 24, [200, 0]),
-        (1000, 10, [200, 0]),
-        (1000, 8, [0, 0]),
-        (1000, 1000, [2, 2]),
+        (240, 24, [20, 20, 4]),
+        (2400, 24, [200, 0, 0]),
+        (1000, 10, [200, 0, 0]),
+        (1000, 8, [0, 0, 0]),
+        (1000, 1000, [2, 2, 2]),
     ] {
         let mut ttl = String::from("@prefix : <urn:> .\n");
         for i in 0..people {
@@ -2191,7 +2227,8 @@ fn dp_index_depth_only_limits_interruptible_subject_probes() {
             max_rows: Some(people),
             ..Default::default()
         };
-        let expected = query_bag(crate::query_with_budget(&g, q, &capped).unwrap());
+        let run = || query_bag(crate::query_with_budget(&g, q, &capped).unwrap());
+        let expected = crate::with_ordinary_plans(run);
         assert_eq!(expected.len(), people / countries);
         check_star_probes(&g, q, &expected, probes);
     }
@@ -2217,9 +2254,9 @@ fn dp_compressed_star_scans_moderate_arms_but_probes_sparse_keys() {
     let compressed = g.fork().into_compressed();
     // Raw object probes share one ordered range after the first key.
     for (anchor, rows, raw_probes, compressed_probes) in [
-        ("common", 256, [4, 0], [512, 0]),
-        ("moderate", 96, [4, 4], [192, 0]),
-        ("rare", 1, [2, 2], [2, 2]),
+        ("common", 256, [4, 0, 0], [512, 0, 0]),
+        ("moderate", 96, [4, 4, 4], [192, 0, 0]),
+        ("rare", 1, [2, 2, 2], [2, 2, 2]),
     ] {
         let q = format!(
             "PREFIX : <urn:> SELECT ?s ?x ?y WHERE {{
@@ -2350,15 +2387,15 @@ fn dp_projected_joins_keep_the_final_product_inline() {
                 assert_eq!(bag.len(), 10);
                 bag
             };
-            // A working-set cap requires the original width. Compare the
+            // The ordinary plan keeps the original width. Compare the
             // complete bag, including duplicates when the key is hidden.
             let capped = QueryBudget {
                 max_rows: Some(100),
                 ..Default::default()
             };
-            let expected = run(&capped, 10, (0, joins));
+            let expected = crate::with_ordinary_plans(|| run(&capped, 10, (0, joins)));
             assert_eq!(run(&QueryBudget::unlimited(), 10, (joins, 0)), expected);
-            for b in [&deadline, &QueryBudget::cancelled_by(Arc::default())] {
+            for b in [&deadline, &QueryBudget::cancelled_by(Arc::default()), &capped] {
                 let dispatch = if vars == "*" { (joins, 0) } else { (0, joins) };
                 assert_eq!(run(b, spills, dispatch), expected);
             }
@@ -2475,26 +2512,28 @@ fn dp_large_star_preserves_the_ordered_key_intersection() {
         (":rare true", ":rank ?r", 1, 2, true),
     ] {
         let q = format!("PREFIX : <urn:> SELECT * WHERE {{ ?s {first} ; {second} ; :value ?v }}");
-        let expected = query_bag(crate::query_with_budget(&g, &q, &capped).unwrap());
+        let run = |b| query_bag(crate::query_with_budget(&g, &q, b).unwrap());
+        let expected = crate::with_ordinary_plans(|| run(&capped));
         assert_eq!(expected.len(), rows);
         let cout = DP_PLAN.take().expect("generic plan");
-        DP_JOINS.take();
-        wcoj_tests::MERGED_SCANS.take();
-        wcoj_tests::PROJECTED_SCANS.take();
-        take_observed();
-        let got = query_bag(crate::query_with_budget(&g, &q, &deadline).unwrap());
-        assert_eq!(got, expected);
-        assert_eq!(take_observed().1, probes, "{q}");
-        if indexed {
-            assert_eq!(DP_JOINS.take(), (2, 0));
-        } else {
-            assert_eq!(DP_PLAN.take(), Some(cout));
-            assert_eq!(DP_JOINS.take(), (0, 2));
-            assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
-            assert_eq!(
-                wcoj_tests::PROJECTED_SCANS.take(),
-                usize::from(probes == 0 && pso)
-            );
+        for budget in [&deadline, &capped] {
+            DP_JOINS.take();
+            wcoj_tests::MERGED_SCANS.take();
+            wcoj_tests::PROJECTED_SCANS.take();
+            take_observed();
+            assert_eq!(run(budget), expected);
+            assert_eq!(take_observed().1, probes, "{q}");
+            if indexed {
+                assert_eq!(DP_JOINS.take(), (2, 0));
+            } else {
+                assert_eq!(DP_PLAN.take().as_ref(), Some(&cout));
+                assert_eq!(DP_JOINS.take(), (0, 2));
+                assert_eq!(wcoj_tests::MERGED_SCANS.take(), 1);
+                assert_eq!(
+                    wcoj_tests::PROJECTED_SCANS.take(),
+                    usize::from(probes == 0 && pso)
+                );
+            }
         }
     }
 }
@@ -2510,18 +2549,20 @@ fn check_ordered_pair(g: &Graph, body: &str, rows: usize, direct: bool, probes: 
         ..deadline.clone()
     };
     let q = format!("PREFIX : <urn:> SELECT * WHERE {{ {body} }}");
-    let expected = query_bag(crate::query_with_budget(g, &q, &capped).unwrap());
+    let run = |b| query_bag(crate::query_with_budget(g, &q, b).unwrap());
+    let expected = crate::with_ordinary_plans(|| run(&capped));
     assert_eq!(expected.len(), rows);
-    wcoj_tests::MERGED_SCANS.take();
-    take_observed();
-    let got = query_bag(crate::query_with_budget(g, &q, &deadline).unwrap());
-    assert_eq!(got, expected);
-    assert_eq!(
-        wcoj_tests::MERGED_SCANS.take(),
-        usize::from(direct),
-        "{body}"
-    );
-    assert_eq!(take_observed().1, probes, "{body}");
+    for budget in [&deadline, &capped] {
+        wcoj_tests::MERGED_SCANS.take();
+        take_observed();
+        assert_eq!(run(budget), expected);
+        assert_eq!(
+            wcoj_tests::MERGED_SCANS.take(),
+            usize::from(direct),
+            "{body}"
+        );
+        assert_eq!(take_observed().1, probes, "{body}");
+    }
 }
 
 #[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -2599,7 +2640,6 @@ fn dp_preserves_independent_ordered_star_intersections() {
     let q =
         "PREFIX : <urn:> SELECT * WHERE { ?s :isbn ?i ; :pages ?p ; :duration ?d ; :studio :X }";
     let pso = BUILT.contains(&Perm::Pso);
-    wcoj_tests::MERGED_SCANS.take();
     assert_eq!(check_cout_plan(&g, q, !pso).len(), 1);
     assert_eq!(wcoj_tests::MERGED_SCANS.take(), if pso { 2 } else { 0 });
 }
@@ -2684,8 +2724,9 @@ fn dp_interruptible_select_matches_generic_bags() {
                 max_rows: Some(65536),
                 ..deadline.clone()
             };
-            let expected = run(&capped, (0, 2));
+            let expected = crate::with_ordinary_plans(|| run(&capped, (0, 2)));
             assert_eq!(run(&deadline, joins), expected);
+            assert_eq!(run(&capped, joins), expected);
             assert_eq!(
                 run(&QueryBudget::cancelled_by(Default::default()), joins),
                 expected
@@ -2798,14 +2839,17 @@ fn dp_singleton_miss_matches_materialized_joins() {
         ] {
             let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {body} }}");
             DP_PLAN.take();
-            let expected = crate::query_with_budget(&g, &q, &capped).unwrap();
+            let run = |b| crate::query_with_budget(&g, &q, b).unwrap();
+            let expected = crate::with_ordinary_plans(|| run(&capped));
             assert_eq!(expected.rows.len(), rows, "{body}");
             assert!(DP_PLAN.take().is_some(), "{body}");
-            let actual = crate::query_with_budget(&g, &q, &live).unwrap();
-            assert_eq!(actual.vars, expected.vars);
-            assert_eq!(actual.rows, expected.rows, "{body}");
             let eligible = miss && g.has_raw_memory_indexes() && BUILT.contains(&Perm::Pso);
-            assert_eq!(DP_PLAN.take().is_none(), eligible, "{body}");
+            for budget in [&live, &capped] {
+                let actual = run(budget);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows, "{body}");
+                assert_eq!(DP_PLAN.take().is_none(), eligible, "{body}");
+            }
         }
     }
 }

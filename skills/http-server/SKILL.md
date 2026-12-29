@@ -369,8 +369,10 @@ the same buffered response. Without `ORDER BY` its rows can come in another orde
 worker's. Filters, modifiers, datasets, triple terms and mapped or compressed indexes always
 use the worker. With a small pending update set, an inline join can still use unchanged
 predicates if all required ranges are borrowed. Variable predicates require a clean store.
-Row or byte limits also use the worker, except that an `ASK` for one triple of IRIs is a
-point lookup under any limit. The streamed body is
+With a row or byte limit, the inline join checks each step's row count and the bytes of its
+full ID table, including the final step. If either limit is exceeded, the engine evaluates the
+query under the same limits and decides the response. An `ASK` for one triple of IRIs remains
+a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
@@ -602,8 +604,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > **Default-on equality value join (`value-join` feature).** The server's default set also
 > lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
 > pattern groups runs as a hash join instead of a cross product, under the query deadline and
-> for ASK and LIMIT too. It declines to the original plan under `--max-query-rows` /
-> `--max-query-bytes`, and the original FILTER rechecks every joined row.
+> for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
+> output. If they exceed a cap, eligible queries retry once with the original plan.
+> The original FILTER rechecks every joined row.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1787,6 +1790,13 @@ quota:
    and more width/literal-aware than the row cap, but still a coarse circuit-breaker, **not**
    an exact RSS quota. Composes with (2) and `--max-results`: whichever ceiling trips first
    aborts.
+   Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
+   once more with a more conservative plan, and only that outcome is final. The query timeout
+   spans both attempts. A limited query can do its work twice, so a query that previously
+   finished close to its deadline can time out. Queries containing SERVICE or calls to
+   registered functions or aggregates start with the conservative plan to avoid
+   repeating external calls.
+   A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
    default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of

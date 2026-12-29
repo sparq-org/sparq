@@ -172,7 +172,15 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   literals, so a few very wide rows or a huge computed literal is bounded where the row cap is
   blind. Both are coarse cooperative ceilings (checked at operator entry / per outer loop), a
   conservative LOWER bound on heap — not an exact RSS quota; whichever trips first aborts with
-  `query budget exceeded (max-rows|max-bytes)`. `with_cancel(Arc<AtomicBool>)` adds a cross-thread
+  `query budget exceeded (max-rows|max-bytes)`. If a faster plan exceeds a cap, the engine
+  retries once with the ordinary plan and returns that outcome. The deadline and cancellation
+  flag span both attempts. A limited query can do its work twice, so a query that once
+  finished close to its deadline can time out. With the `zk` recorder armed, a limited
+  query uses the ordinary plan from the start and records a single attempt. The same
+  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
+  Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
+  Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
+  `with_cancel(Arc<AtomicBool>)` adds a cross-thread
   cancellation handle; a `Relaxed` store of `true` aborts cooperatively at the next coarse poll with
   `query budget exceeded (cancelled)`. `cancelled_by(flag)` creates an otherwise-unlimited budget.
 
@@ -1217,8 +1225,11 @@ SPARQL Update `USING` identity behavior.
   can select directly from a large raw PSO range. A complete plain-string
   scan can record [block bounds](../data-formats/SKILL.md#plain-string-object-scans)
   for later scans. Inconclusive blocks still use full lexical comparisons.
-  Mixed objects use general selection. Working-set limits retain the original
-  intermediate row and byte checks.
+  Mixed objects use general selection. Row and byte limits count the retained
+  prefix, including OFFSET, at the width of the subject and object.
+- **Grouping a single triple pattern** can fold the index range directly on native
+  builds without `vectorized`. Row limits count groups. Byte limits also account for
+  the output width, group states, lookup table and computed terms.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
@@ -1360,17 +1371,43 @@ SPARQL Update `USING` identity behavior.
   both leaves need scans.
   Other connected inputs use a merge or hash join.
 
-  A deadline or cancellation flag alone allows indexed joins. The executor
+  A deadline, cancellation flag or row or byte limit allows indexed joins.
+  With a row or byte cap, the executor checks known projection counts before
+  copying rows and limits speculative reservations for chain probes. Merge and
+  hash joins in the indexed plan and direct merges of scan pairs check growing
+  results at their output width. The executor also checks each completed
+  intermediate at its own width. An indexed bind sizes the matches for each
+  key against the remaining allowance before copying them. For two
+  materialized inputs sorted on the same key, the indexed plan checks the
+  matching runs first. A large candidate product switches the join to hash
+  probing, which checks the limit for each probe row. Extra shared columns
+  still have to match. Direct join indexes and sparse maps count toward the
+  byte limit. Input charges cover the small membership bitmaps.
+
+  A grouped scan can maintain counts and inline integer sums per group.
+  When a fold lays out members it charges one ID per scanned row along
+  with its grouping storage. Under either cap, `GROUP_CONCAT` uses the
+  ordinary grouping path. For ordered strings the executor checks that
+  the range qualifies for top-k selection before choosing a capped scan.
+
+  If an eligible fast plan exceeds either cap, the executor starts over on
+  the ordinary path. Updates and nested budget scopes begin there. The executor
   checks the budget before choosing a fallback and before projection.
-  Bind joins and merges of materialized rows can also poll during large
-  groups. A worker that observes cancellation during
-  parallel hash probing or JSON serialization reports it even if the flag is
-  later cleared. Row or byte limits, evaluation-capacity checks,
-  FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path. With row or byte limits, merge and bind joins keep their
-  group boundary checks. At each check a row or byte failure takes priority
-  over a concurrent interruption. Nested groups and tracing also keep their
-  existing plans. A declined optimization leaves the original generic DP
+  A worker that observes cancellation during parallel hash probing or
+  JSON serialization reports it even if the flag is
+  later cleared.
+
+  Evaluation-capacity checks, tracing and modifiers such as `LIMIT` or
+  `OFFSET` exclude the plain root SELECT plan. A projection directly over
+  a connected conjunction of at least three patterns can still use a fast
+  projected join under a cap. It can select up to four variables. After
+  scan filters are pushed down, each remaining `FILTER` must use only
+  projected variables. A filter that needs another column or contains
+  `EXISTS` keeps the ordinary join. Projection expressions, `VALUES` and
+  modifiers between the projection and the join also keep the ordinary
+  join. On that path, merge and bind joins check row and byte limits at
+  group boundaries. At each check a row or byte failure takes priority
+  over a concurrent interruption. A declined optimization leaves the generic DP
   executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
@@ -1457,9 +1494,9 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
-  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
+  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
+  flag. Literal seeding declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can probe from one anchor through a
   shared endpoint to the other anchor before evaluating both components. A candidate
   must pass SPARQL value comparison. A miss resumes the component plan because distinct

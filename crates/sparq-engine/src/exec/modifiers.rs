@@ -613,7 +613,6 @@ pub(super) fn try_string_scan(
         || !local.correlation.is_empty()
         || trace::enabled()
         || view::default_is_empty()
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         || store.is_compressed()
         || !store.has_perm(Perm::Pso)
@@ -631,11 +630,14 @@ pub(super) fn try_string_scan(
     let scan = store.scan(&pat);
     let n = scan.rows.len();
     let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
-    if trial
+    let strings = trial
         && string_sample(&scan.rows, |row| {
             graph.dict().plain_string_value(row[2]).is_some()
-        })
-    {
+        });
+    if budget::working_set_limited() && (!strings || budget::keep_ordinary_plan()) {
+        return Ok(None);
+    }
+    if strings {
         let rows = if desc {
             string_rows(
                 graph,
@@ -703,7 +705,7 @@ fn string_rows<'a, K: Ord + Copy>(
         predicate,
         &mut heap,
         |heap, bounds| {
-            budget::check(0)?;
+            budget::check_with_width(heap.len(), 2)?;
             Ok::<_, String>(
                 heap.len() == k && bounds.is_some_and(|b| loses(b, heap.peek().unwrap().0)),
             )
@@ -714,6 +716,9 @@ fn string_rows<'a, K: Ord + Copy>(
             keep_best(heap, k, (key(v), i));
         },
     )?;
+    // Include the last block, even when a mixed column ends the trial.
+    // Each retained position represents the subject and object.
+    budget::check_with_width(heap.len(), 2)?;
     Ok(complete.then(|| {
         heap.into_sorted_vec()
             .into_iter()
@@ -1037,10 +1042,34 @@ fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
         max_rows: Some(10),
         ..Default::default()
     };
-    assert!(crate::query_with_budget(&g, q, &limited)
-        .unwrap_err()
-        .contains("max-rows"));
+    let run = || crate::query_with_budget(&g, q, &limited);
+    assert!(crate::with_ordinary_plans(run).unwrap_err().contains("max-rows"));
     assert_eq!(STRING_SCAN_VISITS.take(), 0);
+    if pso {
+        assert_eq!(run().unwrap().rows, crate::query(&g, q).unwrap().rows);
+        STRING_SCAN_VISITS.take();
+        // Visit every block so a cached bound cannot hide a missed poll.
+        let scan = g.store().scan(&[None, Some(p), None]);
+        let select = |k, limit: crate::QueryBudget| {
+            budget::with_budget(&limit, || {
+                string_rows(&g, p, &scan.rows, k, std::convert::identity, |_, _| false)
+            })
+        };
+        // The first block fills the heap. Stop before reading the rest.
+        let small = crate::QueryBudget { max_bytes: Some(7), ..Default::default() };
+        assert!(select(1, small).unwrap_err().contains("max-bytes"));
+        assert!((1..n).contains(&STRING_SCAN_VISITS.take()));
+        // With a heap large enough for every row, only the last partial
+        // block crosses this cap. Check it before returning the rows.
+        let last = crate::QueryBudget { max_rows: Some(n - 1), ..Default::default() };
+        assert!(select(n, last).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n);
+
+        // A late non-string discards the heap and charges the full scan.
+        let mixed = q.replace("urn:p", "urn:mixed");
+        assert!(crate::query_with_budget(&g, &mixed, &limited).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n - 2);
+    }
     g.insert_triple(
         oxrdf::NamedNode::new("urn:extra").unwrap(),
         oxrdf::NamedNode::new("urn:p").unwrap(),
