@@ -312,6 +312,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         #[cfg(feature = "embedded-sparq")]
         if let [command, id] = args.as_slice() {
+            #[cfg(feature = "log-shipping")]
+            if command == "bootstrap-replica" {
+                StorageConfig::from_env()?
+                    .bootstrap_replica(std::path::Path::new(id))
+                    .await?;
+                eprintln!("Bootstrapped replica");
+                return Ok(());
+            }
             if command == "restore-snapshot" {
                 let id = id.to_str().ok_or("expected a decimal snapshot timestamp")?;
                 StorageConfig::from_env()?.restore_snapshot(id).await?;
@@ -319,6 +327,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
         }
+        #[cfg(feature = "log-shipping")]
+        return Err("usage: sparq-lws-core [restore-snapshot <timestamp> | bootstrap-replica <image-directory>]".into());
+        #[cfg(not(feature = "log-shipping"))]
         return Err("usage: sparq-lws-core [restore-snapshot <timestamp>] (requires embedded-sparq)".into());
     }
 
@@ -473,6 +484,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cache_capacity = parse_cache_capacity(std::env::var(ENV_TOKEN_CACHE_CAPACITY).ok());
 
+    let storage = StorageConfig::from_env()?;
+    #[cfg(feature = "log-shipping")]
+    storage.bind_replay(&inner_replay)?;
     let shared_replay = SharedReplay::new(Arc::new(inner_replay));
     // The cache marks jti through a CLONE of the SAME `SharedReplay` (it forwards to the one inner
     // `Arc<InMemoryReplayStore>`), so the verifier's miss path and the cache's hit path share one jti
@@ -671,7 +685,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // (`embedded-sparq` feature, default-on — the first-class backend); `http` wires the live
     // HttpSparqClient (opt-in `http-sparq` feature — the remote shared-service shape). See
     // `research/lws-design-records.md` §3.
-    let storage = StorageConfig::from_env()?;
     let backend = &storage.backend;
     sparq_lws_core::store::history::HistoryConfig::from_env()?.validate_backend(backend)?;
     // Data-directory boot pairs the durable index with the configured native bytes.
@@ -702,10 +715,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let reconcile_interval = reconcile_interval_from_env()?;
     #[allow(unused_mut)]
     let mut storage_shutdown = StorageShutdown::default();
-    let (native, reconcile) = match backend.as_str() {
+    let (app, reconcile) = match backend.as_str() {
         "memory" => {
             eprintln!("  STORAGE: SPARQ backend = MEMORY (in-memory double — boot-without-SPARQ; the conformance/test default).");
-            build_app_for_backend(
+            let (native, start) = build_app_for_backend(
                 InMemorySparqClient::new(),
                 InMemoryBlobStore::new(),
                 reconcile_interval,
@@ -718,7 +731,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 overload_config,
                 identity,
             )
-            .await?
+            .await?;
+            (native.behind(&drain), start)
         }
         #[cfg(feature = "http-sparq")]
         "http" => {
@@ -737,7 +751,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .into());
             }
             eprintln!("  STORAGE: SPARQ backend = HTTP (live SPARQL endpoint {endpoint}).");
-            build_app_for_backend(
+            let (native, start) = build_app_for_backend(
                 HttpSparqClient::new(endpoint),
                 InMemoryBlobStore::new(),
                 reconcile_interval,
@@ -750,13 +764,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 overload_config,
                 identity,
             )
-            .await?
+            .await?;
+            (native.behind(&drain), start)
         }
         #[cfg(feature = "embedded-sparq")]
         "embedded" => {
             let (sparq, blob) = storage.open_embedded().await?;
             storage_shutdown.retain(&storage, &sparq);
-            let (mut native, start) = build_app_for_backend(
+            let (native, start) = build_app_for_backend(
                 sparq.clone(),
                 blob,
                 reconcile_interval,
@@ -770,8 +785,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             )
             .await?;
-            native.app = storage.with_snapshot_route(native.app, sparq);
-            (native, start)
+            let app = storage.finish_embedded(native, sparq, &base_url, &drain).await?;
+            (app, start)
         }
         #[cfg(not(feature = "http-sparq"))]
         "http" => {
@@ -801,8 +816,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     };
-
-    let app = native.behind(&drain);
 
     // Build the rustls config (reads + validates the PEM files) for TLS mode; `None` for plain mode.
     // Done after the router is assembled but before binding, so a bad cert/key fails at boot.
@@ -1129,6 +1142,8 @@ struct NativeApp {
     app: axum::Router,
     cors: sparq_lws_core::ldp::cors::CorsPolicy,
     query_path: Option<String>,
+    #[cfg(feature = "log-shipping")]
+    replica: Option<sparq_lws_core::store::embedded::ReplicaAccess>,
 }
 
 impl NativeApp {
@@ -1222,6 +1237,9 @@ where
     J: JwksProvider + Send + Sync + 'static,
     R: ReplayStore + Send + Sync + 'static,
 {
+    if sparq.lifecycle().is_replica() && reconcile_interval.is_some() {
+        return Err("a replica cannot run blob reconciliation".into());
+    }
     if reconcile_interval.is_some() {
         let sparq = SharedStore::new(sparq);
         let blob = SharedStore::new(blob);
@@ -1232,6 +1250,8 @@ where
         )
         .with_blob_scope(storage.blob_scope(base_url))
         .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
+        #[cfg(feature = "log-shipping")]
+        store.delay_reclaims(storage.reclaim_delay(), drain.clone())?;
         let app = build_app_for_store(
             store,
             drain,
@@ -1249,6 +1269,10 @@ where
         let store = CompositeStore::with_body_cache(sparq, blob, body_cache_from_env())
             .with_blob_scope(storage.blob_scope(base_url))
             .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
+        #[cfg(feature = "log-shipping")]
+        if !store.lifecycle().is_replica() {
+            store.delay_reclaims(storage.reclaim_delay(), drain.clone())?;
+        }
         let app = build_app_for_store(
             store,
             drain,
@@ -1296,6 +1320,9 @@ where
     // Linked Web Storage (`SOLID_SERVER_PROTOCOL=lws`): the LWS 1.0 surface replaces the Solid
     // router on the same store. Its own `SOLID_SERVER_LWS_*` settings configure it.
     if std::env::var(ENV_PROTOCOL).is_ok_and(|v| v.trim().eq_ignore_ascii_case("lws")) {
+        if store.lifecycle().is_replica() {
+            return Err("replicas require Solid protocol mode".into());
+        }
         let mount_base_path = match std::env::var(ENV_LWS_MOUNT_BASE_PATH) {
             Ok(value) => native_routing::parse_mount_base_path(Some(&value))?,
             Err(std::env::VarError::NotPresent) => false,
@@ -1331,9 +1358,19 @@ where
         };
         let app =
             with_overload_layers_over_store(mount(lws), overload_config, cors.clone(), lifecycle);
-        return Ok(NativeApp { app, cors, query_path });
+        return Ok(NativeApp {
+            app, cors, query_path,
+            #[cfg(feature = "log-shipping")]
+            replica: None,
+        });
     }
-    resume_reclaims(&store).await;
+    // Solid has no LWS intent recovery. Resume committed deletes before seeding.
+    if !store.lifecycle().is_replica() {
+        resume_reclaims(&store).await;
+    } else if seed_requested_from_env() {
+        return Err("a replica cannot seed fixtures".into());
+    }
+
     // Dev/conformance seeding (gated): write the test users' WebID profiles + the container tree the
     // Solid CTH dereferences to bootstrap. Done BEFORE the store is moved into the LDP state; a seeding
     // failure aborts boot (better than a half-seeded store). In identity mode the seed mints id-host
@@ -1417,7 +1454,18 @@ where
     };
     ldp.set_acl_cache(acl_cache);
     #[cfg(feature = "sparql-endpoint")]
-    ldp.set_sparql_limits(sparq_lws_core::SparqlLimits::default().with_env()?)?;
+    {
+        use sparq_lws_core::SparqlLimits;
+        let limits = if ldp.store.lifecycle().is_replica() {
+            SparqlLimits::replica()
+        } else {
+            SparqlLimits::default()
+        };
+        ldp.set_sparql_limits(limits.with_env()?)?;
+    }
+
+    #[cfg(feature = "log-shipping")]
+    let replica = sparq_lws_core::store::embedded::ReplicaAccess::for_server(&ldp)?;
 
     // Identity-host serving (when configured) rides the same AppState — the gate is mounted by the
     // router assembly; the namespace refusal is mounted regardless.
@@ -1428,7 +1476,11 @@ where
     }
     let query_path = cfg!(feature = "sparql-endpoint").then(|| "/sparql".to_owned());
     let app = build_router_with_overload(app_state, overload_config);
-    Ok(NativeApp { app, cors, query_path })
+    Ok(NativeApp {
+        app, cors, query_path,
+        #[cfg(feature = "log-shipping")]
+        replica,
+    })
 }
 
 /// Format an optional seconds-duration for a startup log line: `Some(d)` ⇒ `"<n>s"`, `None` ⇒
@@ -2023,17 +2075,17 @@ mod tests {
 
     /// The real `SOLID_SERVER_*` names are process-global, so unlike [`with_env`]
     /// (which gives each test a unique synthetic key) these tests must serialise.
-    static REAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static REAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// RAII set/clear of a REAL env var, restoring the previous value on drop — so a
     /// failing assertion cannot leak the flag into the sibling test.
-    struct RealEnvVar {
+    pub(crate) struct RealEnvVar {
         key: &'static str,
         prev: Option<String>,
     }
 
     impl RealEnvVar {
-        fn set(key: &'static str, val: Option<&str>) -> Self {
+        pub(crate) fn set(key: &'static str, val: Option<&str>) -> Self {
             let prev = std::env::var(key).ok();
             match val {
                 Some(v) => std::env::set_var(key, v),

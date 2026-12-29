@@ -158,6 +158,9 @@ pub struct LdpState<S: Store> {
     #[cfg(not(target_arch = "wasm32"))]
     pub drain: Option<crate::drain::Drain>,
     /// Every change to a resource holds the gate from its precondition check to its commit.
+    #[cfg(all(feature = "log-shipping", not(target_arch = "wasm32")))]
+    pub(crate) writes: std::sync::Arc<WriteGate>,
+    #[cfg(not(all(feature = "log-shipping", not(target_arch = "wasm32"))))]
     pub(crate) writes: WriteGate,
     /// What one `/sparql` query may use (see [`set_sparql_limits`](Self::set_sparql_limits)).
     #[cfg(feature = "sparql-endpoint")]
@@ -271,7 +274,7 @@ impl<S: Store> LdpState<S> {
             crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             store,
             drain: None,
-            writes: WriteGate::default(),
+            writes: Default::default(),
             #[cfg(feature = "sparql-endpoint")]
             sparql_limits: Default::default(),
             #[cfg(feature = "sparql-endpoint")]
