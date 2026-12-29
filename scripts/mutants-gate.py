@@ -62,8 +62,8 @@ load = ratchet.load
 
 MARGIN = 2  # surviving-mutant slack above the measured value
 
-# sq-has2g: the `-shard-<k>-<n>` suffix the nightly lane appends to a sub-sharded
-# crate's output dir AND to its artifact name (ci.yml maps `--shard k/n` -> "-shard-k-n"), i.e.
+# sq-has2g: the `-shard-<k>-<n>` suffix the sweep appends to a sub-sharded
+# crate's output dir AND to its artifact name (mutants.yml maps `--shard k/n` -> "-shard-k-n"), i.e.
 # target/mutants/<crate>-shard-2-24/mutants.out/outcomes.json, and after `gh run download`
 # mutants-outcomes-nightly-<crate>-shard-2-24/outcomes.json. cargo-mutants does NOT record the
 # shard inside outcomes.json, so this path suffix is the ONLY available shard identity.
@@ -298,8 +298,8 @@ def _comment_block():
         "(--seed will not raise it without --allow-higher). caught_pct is recorded for humans "
         "but the GATE is the surviving COUNT (stable: caught% has a moving denominator).",
         "Tiering: cargo-mutants rebuilds + reruns the suite ONCE PER MUTANT, so it is far too "
-        "slow for per-commit. It runs in the NIGHTLY tier only — .github/workflows/ci.yml "
-        "`mutants-nightly` (schedule + workflow_dispatch), and is ADVISORY (non-gating: the "
+        "slow for per-commit. It runs once in four weeks at most — .github/workflows/mutants.yml, "
+        "and is ADVISORY (non-gating: the "
         "lane name contains \"advisory\" so the ci-summary aggregator excludes it) until this "
         "baseline is fully seeded across the workspace, then it ratchets to gating. It is NOT "
         "on the per-PR required ci-summary path — adding it there would blow the PR budget.",

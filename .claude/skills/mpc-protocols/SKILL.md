@@ -91,7 +91,10 @@ malicious-against-N−1**.
   input MPC + the RQ1 SPARQL-correctness circuit with global-IRI join keys), not
   wiring off-the-shelf parts. "The join nobody has built" = verifying a
   BBS+/EdDSA signature over a *secret-shared* witness inside a collaborative
-  proof. We know of no published construction.
+  proof. We know of no published construction. `sparq-zk-exact::joint` avoids
+  the problem for up to four small credentials: each holder checks its own
+  signature wires in the clear and shares them, and three parties prove the
+  ordinary exact statement (`research/zk-joint-answers.md`, unreviewed).
 
 ## Hard dependency — do not start the MPC build prematurely
 

@@ -116,6 +116,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from workspace_members import workspace_members
+
 try:
     import tomllib  # stdlib >= 3.11
 except ModuleNotFoundError:  # pragma: no cover - the runner ships 3.11+
@@ -244,12 +246,10 @@ def publishable_crates(repo_root: Path) -> list[Crate]:
     workspace = root.get("workspace")
     if not isinstance(workspace, dict):
         raise GuardRefusal("Cargo.toml has no [workspace] table — refusing to publish")
-    members = workspace.get("members")
-    if not isinstance(members, list) or not members:
-        raise GuardRefusal(
-            "[workspace].members is missing or empty — the publishable-crate set is "
-            "unknown, refusing to publish"
-        )
+    try:
+        members = workspace_members(repo_root, workspace)
+    except (OSError, ValueError) as error:
+        raise GuardRefusal(f"cannot determine workspace members: {error}") from error
     workspace_version = ((workspace.get("package") or {}) or {}).get("version")
 
     # Keep every member until dependency closure is validated. The old code
@@ -257,7 +257,7 @@ def publishable_crates(repo_root: Path) -> list[Crate]:
     # public -> private path edge invisible even though `cargo publish` cannot resolve it.
     all_members: dict[str, tuple[str, Path, dict, bool]] = {}
     for member in members:
-        member_dir = repo_root / str(member)
+        member_dir = repo_root / member
         manifest = _load_toml(member_dir / "Cargo.toml")
         package = manifest.get("package")
         if not isinstance(package, dict):

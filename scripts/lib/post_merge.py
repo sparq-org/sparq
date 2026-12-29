@@ -13,6 +13,8 @@ import tomllib
 
 TABLE = Path(__file__).resolve().parents[2] / "ci" / "post-merge.toml"
 DEFAULT_HOURS = 3.0
+# Who started a run that a workflow dispatched with its own token.
+BOT = "github-actions[bot]"
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,8 @@ class Entry:
     workflow: str
     hours: float
     paths: tuple[str, ...] | None
+    idle_hours: float | None = None
+    own_runs_only: bool = False
 
     @property
     def any_change(self) -> bool:
@@ -50,10 +54,19 @@ def read_entries(text: str) -> tuple[dict[str, list[Entry]], list[str]]:
                 and all(isinstance(p, str) and pattern_ok(p) for p in paths)):
             problems.append(f"{workflow}: `paths` cannot be read; every change counts")
             paths = None
-        for key in sorted(set(row) - {"workflow", "hours", "paths"}):
+        idle = row.get("idle_hours")
+        if idle is not None and (isinstance(idle, bool) or not isinstance(idle, (int, float))
+                                 or idle < hours):
+            problems.append(f"{workflow}: `idle_hours` is {idle!r}; ignored")
+            idle = None
+        own = row.get("own_runs_only", False)
+        if not isinstance(own, bool):
+            problems.append(f"{workflow}: `own_runs_only` is {own!r}; ignored")
+        for key in sorted(set(row) - {"workflow", "hours", "paths", "idle_hours", "own_runs_only"}):
             problems.append(f"{workflow}: unknown key {key!r}")
         found.setdefault(workflow, []).append(
-            Entry(workflow, float(hours), None if paths is None else tuple(paths)))
+            Entry(workflow, float(hours), None if paths is None else tuple(paths), idle,
+                  own is True))
     if not found:
         raise ValueError("the table names no suite")
     return found, problems
@@ -67,6 +80,14 @@ def suites() -> dict[str, list[Entry]]:
 def suite_paths(workflow: str) -> list[str]:
     """Every pattern the table lists for a workflow, first entry first."""
     return [path for entry in suites()[workflow] for path in entry.paths or ["**"]]
+
+
+def speaks_for_main(run: dict, workflow: str) -> bool:
+    """Is this run on main the suite's own? A dispatch always is, unless the table says that a
+    person's dispatch does something else."""
+    return (run["event"] != "workflow_dispatch"
+            or not any(entry.own_runs_only for entry in suites().get(workflow, ()))
+            or (run.get("actor") or {}).get("login") == BOT)
 
 
 def pattern_ok(pattern: str) -> bool:

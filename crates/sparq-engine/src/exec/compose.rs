@@ -37,11 +37,10 @@ pub(super) fn eval_filter_input(
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn unmatched_witness(local: &LocalVocab, filter: &Expression) -> Option<Variable> {
     let witness = as_not_bound_var(filter)?;
-    // Captured bindings override columns. Limits and traces must see
-    // the entire intermediate, including solutions the filter removes.
+    // Captured bindings override columns. Capacity checks and traces must
+    // see the entire intermediate, including solutions the filter removes.
     if !local.correlation.is_empty()
         || local.substitute_exists_domains
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
         || trace::enabled()
     {
@@ -49,6 +48,9 @@ pub(super) fn unmatched_witness(local: &LocalVocab, filter: &Expression) -> Opti
     }
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
+        return None;
+    }
+    if budget::keep_ordinary_plan() {
         return None;
     }
     Some(witness)
@@ -115,7 +117,7 @@ fn eval_conditional_unmatched(
                 rows.retain(|row| !keys.contains(row[lk]));
                 for (i, row) in rows.iter_mut().enumerate() {
                     if i.is_multiple_of(1024) {
-                        budget::check(i)?;
+                        budget::check_with_width(i, vars.len())?;
                     }
                     row.resize(vars.len(), NO_ID);
                 }

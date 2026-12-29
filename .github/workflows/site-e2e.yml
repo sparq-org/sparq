@@ -112,6 +112,11 @@ jobs:
         with:
           bundle: web
 
+      - name: Provide the policy playground bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
+
       # `prebuild` bakes the spec and paper fragments (with the honesty scan over the spec sources);
       # `next build` typechecks; `postbuild` is the bundle guard.
       - name: Static export (as shipped)
