@@ -731,23 +731,30 @@ class RatchetGateTest(unittest.TestCase):
     def test_presence_seed_and_loss_of_integration_directory_or_crate(self):
         # Scan relative to the fixture, even if TMPDIR is under a target/ directory.
         with chdir(self.root), patch.object(presence, "CRATES_DIR", "crates"):
-            self.source.write_text("#[test]\n#[tokio::test]\n#[rstest]\n")
+            self.source.write_text("#[test]\n#[tokio::test]\n#[rstest]\n"
+                                   '#[tokio::test(flavor = "multi_thread")]\n')
             (self.crate / "tests").mkdir()
             args = ("--file", self.base)
             self.run_cli(presence, "--seed", *args)
             self.assertEqual(json.loads(Path(self.base).read_text())["crates"]["sample"],
-                             {"min_tests": 3, "had_integration_dir": True})
+                             {"min_tests": 4, "had_integration_dir": True})
             self.source.write_text("#[test]\n")
             self.run_cli(presence, "--seed", *args)
             output = self.run_cli(presence, "--check", *args, expected=1)
-            self.assertEqual(output, "  FAIL sample: 1 tests < floor 3 (tests removed?)\n"
-                             "::error::test-presence gate: 1 crate(s) regressed\n"
+            self.assertEqual(output, "  FAIL sample: 1 tests < floor 4 (tests removed?)\n"
+                             "::error::test-presence gate: 1 crate(s) regressed. Put the tests back or, "
+                             "if they went for a reason, edit that crate's row in "
+                             "bench/coverage-presence.json and give the reason in its note\n"
                              "\npresence gate: 0 ok / 1 fail\n")
             self.run_cli(presence, "--seed", "--allow-lower", *args)
             self.run_cli(presence, "--check", *args)
             (self.crate / "tests").rmdir()
             self.assertIn("lost its tests/ integration dir",
                           self.run_cli(presence, "--check", *args, expected=1))
+            Path(self.base).write_text('{"crates":{}}')
+            self.assertIn("no test-presence floor for sample",
+                          self.run_cli(presence, "--check", *args, expected=1))
+            self.run_cli(presence, "--seed", *args)
             (self.crate / "Cargo.toml").unlink()
             self.assertIn("crate DISAPPEARED", self.run_cli(presence, "--check", *args, expected=1))
 
@@ -804,7 +811,11 @@ class RatchetGateTest(unittest.TestCase):
         self.assertEqual((entry["floor"], entry["nightly_floor"]), (80, 85))
         self.assertIn("84.90% < floor 85", self.run_cli(coverage, "--check", *args,
                                                        str(summary), expected=1))
-        # The first seed omits 'other'. Only the second lowers the nightly floor.
+        # A partial summary keeps the rows it did not measure. Drop 'other' by hand; only the
+        # second seed lowers the nightly floor.
+        seeded = json.loads(Path(self.base).read_text())
+        self.assertEqual(seeded["crates"].pop("other"), 0)
+        Path(self.base).write_text(json.dumps(seeded))
         first = self.root / "first.json"
         first.write_bytes(Path(self.base).read_bytes())
         self.run_cli(coverage, "--seed", "--allow-lower", *args, str(summary))

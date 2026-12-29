@@ -54,7 +54,8 @@ Importing this `test` gives you, with no boilerplate:
 5. **Anti-flake bar.** Every new spec must pass `npm run test:e2e:stress` (`--repeat-each=5
    --retries=0`). CI keeps `retries=1` + trace-on-first-retry as telemetry — a pass-on-retry is a
    defect to fix, not a success.
-6. **Parallel by default.** `fullyParallel` is on; serialize only genuinely shared state.
+6. **Parallel in CI.** `fullyParallel` is on for the static export (`SPARQ_E2E_EXPORT=1`);
+   serialize only genuinely shared state.
 7. **Never assert a timing value.** Latency/size/version strings are presence-checked or masked.
 
 ## What's here
@@ -64,7 +65,7 @@ Importing this `test` gives you, with no boilerplate:
 | `fixtures.ts` | the extended `test`/`expect` (hermetic + determinism auto-fixtures + `github`/`allowHosts` options) |
 | `determinism.ts` | frozen clock, seeded PRNG, animations-off; `applyDeterminism(page)` |
 | `hermetic-net.ts` | request classifier + block/route policy + `HermeticController` |
-| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` (SW-reload + hydration barrier, no sleep) |
+| `app-ready.ts` | `waitForAppReady` / `gotoAppReady` / `waitForCoiReload` (SW-reload + hydration barrier, no sleep) |
 | `runner-state.ts` | `RunnerState` × surface → stable-locator map; `expectRunnerState` |
 | `surface-demo.ts` | for one-surface specs: a `test` that fails on console errors, `requiresBundle` (skip gate), `openDemo`, table readers |
 | `page-objects/base-page.ts` | `BasePage` (nav + ⌘K palette + runner-state); subclass per surface |
@@ -75,9 +76,10 @@ Importing this `test` gives you, with no boilerplate:
 
 ## CI, gating & flake-quarantine
 
-`.github/workflows/site-e2e-foundation.yml` runs this foundation smoke (+ the axe a11y scan) as an
-**advisory** (`continue-on-error`) lane — it never gates the merge queue. The site journey/visual
-lanes (`site-e2e-hero.yml`, `site-visual.yml`) are likewise advisory.
+`.github/workflows/site-e2e.yml` runs the determinism grep gate, then the whole chromium project,
+including this foundation smoke and the axe a11y ratchet, against the static export, as one
+**hard** job. The home-runner journeys (`site-e2e-hero.yml`) and the visual lane
+(`site-visual.yml`) are advisory.
 
 Promotion of any of these deterministic lanes to a **required** check is governed by the
 checked-in policy **[`.github/E2E-GATING-POLICY.md`](../../../.github/E2E-GATING-POLICY.md)**

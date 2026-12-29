@@ -164,6 +164,8 @@ The production exact image also executes both its original and named-dataset
 entries repeatedly, comparing their journals with native evaluation. The same
 check executes the published P-256 alumni credential on the production V5
 image in hidden mode, independently of the Ed25519 paper measurements.
+Independent corpus commands run concurrently, one per CPU, each with its own
+observer; their evidence is then merged in a fixed corpus order.
 
 The observer permits exactly the SDK's guest-start entropy request, varies its
 reply between samples, checks the reply by reading its buffer back, and stops

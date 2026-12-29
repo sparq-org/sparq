@@ -80,10 +80,27 @@ fn refuses_substituted_image_and_development_receipt() {
     assert!(error.to_string().contains("receipt"), "{error}");
 }
 
+/// The pin records the guest image of a release, so it matches the image this commit
+/// builds only until the engine moves again. CI sets `SPARQ_ANSWER_PIN_DRIFT_OK=released`
+/// once the workspace version's `v<version>` tag exists on the remote, which means the pin
+/// has become the record of a shipped release rather than a claim about this commit.
+/// Anything else — unset, another value, an unreadable tag list — enforces; the decision
+/// is `scripts/answer_pin_release_state.py` and nothing else reads this variable.
+/// This example is not an input of any guest image: `methods/build.rs` lists the guest
+/// sources, and `zk/sparql-evaluator/host` is not among them.
 #[test]
 fn answer_fixture_matches_the_embedded_guest() {
     let approved: sparq_proved_evaluator::ArtifactPin =
         serde_json::from_str(include_str!("../../fixtures/answers-authrdf-pin.json")).unwrap();
+    if std::env::var("SPARQ_ANSWER_PIN_DRIFT_OK").is_ok_and(|value| value == "released") {
+        println!(
+            "answers-authrdf-pin.json records the released image {:?}; this commit's guest \
+             is expected to differ. Refresh the pin before the next release — the check is \
+             enforced again as soon as the workspace version has no tag on the remote.",
+            approved.image_id
+        );
+        return;
+    }
     assert_eq!(embedded_authrdf_pin(), approved);
     assert_eq!(
         guest(approved.image_id).unwrap().image_id(),
