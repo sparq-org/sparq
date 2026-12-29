@@ -1236,8 +1236,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1577,8 +1577,8 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or canonical
+  answers, and no proof trace. The join charges a row or byte budget and polls a deadline or cancellation
   flag. Literal seeding declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can probe from one anchor through a
   shared endpoint to the other anchor before evaluating both components. A candidate

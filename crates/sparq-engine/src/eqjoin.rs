@@ -73,7 +73,7 @@
 //!   exceeding a cap here must not decide the query. The join charges its
 //!   inputs and output like any other. A deadline or cancellation flag alone
 //!   does not depend on the plan, and the join loops poll it. Strict numeric
-//!   capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
+//!   capacity, a temporal year range and canonical answers decline. With the `zk` feature, an armed proof trace
 //!   also declines (the recorded FILTER obligation set must cover the full
 //!   product-side operand stream, exactly as `columnar_filter` I2 declines).
 //!
