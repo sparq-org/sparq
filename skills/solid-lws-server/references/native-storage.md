@@ -156,9 +156,9 @@ size and 64 MiB. A triggered compaction that finds less is skipped in the same w
 Retained snapshots hold full index copies on the same volume and count against that
 space. A copy that fails part-way is removed at once, and the live index and its
 journals stay in use. The replaced copy is removed in the background and can still use
-its space for a while after `complete` is logged. After each skipped or failed attempt in a row the server waits
-twice as long before the next check, up to one hour. A platform that cannot report
-free space relies on that cleanup and delay alone.
+its space for a while after `complete` is logged. After each skipped or failed attempt
+in a row the server waits twice as long before the next check, up to one hour. A
+platform that cannot report free space relies on that cleanup and delay alone.
 
 SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
 HTTP/3 connections close at once. A TCP connection still busy after that time, such as a
