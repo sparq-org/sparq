@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 sparq-core = { path = "../sparq-core", default-features = false }
+sparq-jsonld = { path = "../sparq-jsonld", default-features = false }
 sparq-engine = { path = "../sparq-engine", default-features = false }
 oxrdf = { workspace = true, features = ["serde"] }
 oxttl.workspace = true

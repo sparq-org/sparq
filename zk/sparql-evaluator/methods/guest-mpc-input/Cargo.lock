@@ -2002,6 +2002,7 @@ dependencies = [
  "oxttl 0.2.3",
  "sha2 0.10.9",
  "sparq-core",
+ "sparq-jsonld",
  "thiserror",
 ]
 
@@ -2032,6 +2033,10 @@ dependencies = [
  "sparq-substrate",
  "uuid",
 ]
+
+[[package]]
+name = "sparq-jsonld"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-mpc-input"
@@ -2117,6 +2122,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 

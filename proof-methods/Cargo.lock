@@ -1829,6 +1829,7 @@ dependencies = [
  "oxttl 0.2.3",
  "sha2 0.10.9",
  "sparq-core",
+ "sparq-jsonld",
  "thiserror",
 ]
 
@@ -2148,7 +2149,6 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "oxrdf 0.3.3",
- "oxttl 0.2.3",
  "p256",
  "serde_json",
  "sha2 0.10.9",
@@ -2181,6 +2181,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-spargebra",
 ]
 

@@ -97,10 +97,8 @@ impl Credential {
         open_cells(self.quads()?, credential_index)
     }
     pub(crate) fn quads(&self) -> Result<Vec<Quad>, Error> {
-        oxttl::NQuadsParser::new()
-            .for_slice(self.credential.document.as_bytes())
-            .map(|q| q.map_err(|e| Error::Invalid(e.to_string())))
-            .collect()
+        sparq_canon::parse_nquads(&self.credential.document)
+            .map_err(|e| Error::Invalid(e.to_string()))
     }
     pub fn metadata(&self) -> Result<sparq_merkle_suite::metadata::Metadata, Error> {
         sparq_merkle_suite::metadata::from_configuration(

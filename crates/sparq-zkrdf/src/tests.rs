@@ -598,6 +598,26 @@ fn check_result_requires_the_requested_columns_form_and_row_budget() {
             }),
         Err(Error::NoSolutions)
     );
+    let deep = format!(
+        "<urn:x> <urn:p> {}<urn:o>{} .\n",
+        "<<( <urn:x> <urn:p> ".repeat(300_000),
+        " )>>".repeat(300_000)
+    );
+    assert_eq!(
+        Profile::Matches
+            .declaration()
+            .admit_answer(&Answer::Construct {
+                nquads: deep.clone(),
+            }),
+        Err(Error::WrongAnswer)
+    );
+    assert_eq!(
+        Profile::Matches
+            .issue(&SecretKey::generate(), &deep)
+            .map(|_| ())
+            .unwrap_err(),
+        Error::UnsupportedRdf
+    );
     for bad in [select("s", vec![row]), Answer::Ask(true)] {
         assert_eq!(plan.check_result(&bad, 1), Err(Error::WrongAnswer));
     }

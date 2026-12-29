@@ -223,6 +223,8 @@ impl Declaration {
             Answer::Ask(false) => Err(Error::FalseAsk),
             Answer::Ask(true) => Ok(()),
             Answer::Construct { nquads } => {
+                sparq_jsonld::rdf_text::check_turtle(nquads.as_bytes(), 0)
+                    .map_err(|_| Error::WrongAnswer)?;
                 let mut count = 0;
                 for triple in oxttl::NTriplesParser::new().for_slice(nquads.as_bytes()) {
                     triple.map_err(|_| Error::WrongAnswer)?;
