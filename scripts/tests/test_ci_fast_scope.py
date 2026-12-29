@@ -964,7 +964,8 @@ class Rerun(unittest.TestCase):
         _, self.refresh, self.plan = gate_steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
-                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml"):
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(ci_fast_scope.ROOT / rel, target)
