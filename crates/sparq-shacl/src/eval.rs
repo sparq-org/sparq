@@ -123,6 +123,9 @@ pub(crate) fn validate_graph(
     let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
+        if v.limits.stopped(out.len()) {
+            break;
+        }
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
         // prepare its indexed or grouped `sh:sparql` plan for the focus walk.
         // Non-batchable constraints and uncovered foci use individual queries.
@@ -161,6 +164,8 @@ pub(crate) fn validate_graph(
     // Unlike the shapes-graph targets above this is discovered per-data-graph, so
     // it is handled here rather than as a per-shape `Target`.
     v.validate_data_shape_targets(shapes, &mut out);
+    // The last focus node can exceed the result cap.
+    v.limits.stopped(out.len());
     #[cfg(test)]
     CLOSED_CACHE_ENTRIES.with(|n| n.set(v.closed.len()));
     (out, v.diagnostics)
@@ -592,6 +597,7 @@ struct Validator<'a> {
     ranges: PredicateRanges<'a>,
     shapes: &'a ShapesModel,
     severity: SeverityPolicy,
+    limits: crate::limits::Limits,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
     stack: InProgress,
@@ -725,6 +731,7 @@ impl<'a> Validator<'a> {
             ranges: PredicateRanges::new(data, 0),
             shapes,
             severity,
+            limits: crate::functions::limits(),
             stack: InProgress::default(),
             depth: 0,
             #[cfg(not(test))]
@@ -1244,6 +1251,9 @@ impl<'a> Validator<'a> {
             wanted: Wanted::Results,
         };
         let mut frame = Frame::new(root, caller_member_depth);
+        // The limits count the results that the caller already has.
+        frame.out = std::mem::take(out);
+        frame.first_result = frame.out.len();
         let mut callers: Vec<Frame> = Vec::new();
         loop {
             if let Some(request) = frame.waiting.next() {
@@ -1306,7 +1316,7 @@ impl<'a> Validator<'a> {
         for failure in &frame.failures {
             crate::functions::record_failure(failure);
         }
-        out.append(&mut frame.out);
+        *out = frame.out;
     }
 
     /// Finds the value nodes of `frame` or evaluates its next component. Returns
@@ -1332,7 +1342,7 @@ impl<'a> Validator<'a> {
                 }
                 values
             }
-            None => match self.value_nodes(*sid, focus, *focus_id) {
+            None => match self.value_nodes(*sid, focus, *focus_id, kept) {
                 Some((fid, values)) => {
                     frame.ready = Some(fid);
                     values
@@ -1413,7 +1423,7 @@ impl<'a> Validator<'a> {
         // carry the nested shape's own metas) and restoring it on exit lets
         // the override survive the recursion for the composite's OWN result.
         let caller_meta = self.active_meta.take();
-        if let Some((fid, mut values)) = self.value_nodes(sid, focus, focus_id) {
+        if let Some((fid, mut values)) = self.value_nodes(sid, focus, focus_id, out.len()) {
             for i in 0..shape.components.len() {
                 self.eval_occurrence(sid, focus, fid, i, &mut values, out);
             }
@@ -1452,13 +1462,15 @@ impl<'a> Validator<'a> {
     }
 
     /// The id of `focus` in the data and the value nodes of shape `sid`, or `None`
-    /// when the shape does not apply to `focus`.
+    /// when the shape does not apply to `focus`, or when a limit stops the validation
+    /// with this many `results`.
     #[allow(clippy::type_complexity)]
     fn value_nodes<'f>(
         &mut self,
         sid: usize,
         focus: &'f Term,
         focus_id: Option<Option<Id>>,
+        results: usize,
     ) -> Option<(Option<Id>, ValueNodes<'f>)> {
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
@@ -1468,7 +1480,7 @@ impl<'a> Validator<'a> {
         } else {
             focus_id
         };
-        if shape.deactivated {
+        if shape.deactivated || self.limits.stopped(results) {
             return None;
         }
         // The focus node's dictionary id, resolved AT MOST ONCE per (shape, focus)
@@ -1535,6 +1547,9 @@ impl<'a> Validator<'a> {
         values: &mut ValueNodes,
         out: &mut Vec<ValidationResult>,
     ) {
+        if self.limits.stopped(out.len()) {
+            return;
+        }
         let shapes: &'a ShapesModel = self.shapes;
         let shape = &shapes.shapes[sid];
         // (sq-pb0wm) Per-constraint-statement RDF-1.2 reified-annotation
@@ -2298,6 +2313,10 @@ impl<'a> Validator<'a> {
                 // way, so only the comparand WALK is id-level here.
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less)) {
                             out.push(self.result(
@@ -2314,6 +2333,10 @@ impl<'a> Validator<'a> {
             Component::LessThanOrEquals(p) => {
                 let others = self.comparand_terms(sid, comp_idx, fid, p, focus);
                 for v in values {
+                    // The pairs can far outnumber the values.
+                    if self.limits.stopped(out.len()) {
+                        break;
+                    }
                     for o in &others {
                         if !matches!(cmp_terms(v, o), Some(Ordering::Less | Ordering::Equal)) {
                             out.push(self.result(
@@ -3080,6 +3103,9 @@ impl<'a> Validator<'a> {
         }
         self.ranges = PredicateRanges::new(self.data.graph(), ids.len());
         for &id in ids {
+            if self.limits.stopped(out.len()) {
+                break;
+            }
             let term = OnceCell::new();
             let focus = Focus::Indexed(id, &term);
             for &(child, components) in &properties {
@@ -3126,9 +3152,17 @@ impl<'a> Validator<'a> {
             // append results even when this is the only targeted shape.
             let sole_batch =
                 self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
-            plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            for ids in ids.chunks(self.limits.stride(ids.len())) {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
+                plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+            }
         } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
             for &id in ids {
+                if self.limits.stopped(out.len()) {
+                    break;
+                }
                 if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
                     out.push(stamp(node, fields));
                 }
