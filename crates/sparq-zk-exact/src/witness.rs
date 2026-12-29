@@ -199,7 +199,9 @@ impl Imported {
                     return None;
                 }
             }
-            let same = from.pages[i] == to.pages[i];
+            let same = from.pages[i] == to.pages[i]
+                && from.subject_keys[i] == to.subject_keys[i]
+                && from.quantity_keys[i] == to.quantity_keys[i];
             to.pages[i].clone_from(&from.pages[i]);
             to.subject_keys[i].clone_from(&from.subject_keys[i]);
             to.quantity_keys[i].clone_from(&from.quantity_keys[i]);
