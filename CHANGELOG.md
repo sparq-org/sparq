@@ -29,7 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none of the premise's predicates. The refusals that remain (builtin operands, quoted
   values, scoped clauses, blank constants) are unchanged. (#6882)
 
+- **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
+  endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+
 ### Changed
+
+- **sparq-server:** paused clients no longer keep superseded store generations in memory
+  indefinitely while the store is being written. Materialised results release their generation
+  before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client
+  accepts no bytes for `ServerConfig::stale_stream_timeout` (`--stale-stream-timeout`,
+  `SPARQ_STALE_STREAM_TIMEOUT`, default 60 seconds, `0` = off), it needs one of
+  `ServerConfig::max_stale_streams` permits (`--max-stale-streams`, `SPARQ_MAX_STALE_STREAMS`,
+  default 4) or is truncated with reason `snapshot-pressure`. A client that keeps accepting
+  bytes is not cut off by this, however slow.
 
 - **sparq-cli, sparq-server:** default builds read RDF/XML files. The streaming and external
   loaders of `sparq-core` read it too, where they took such a file for N-Triples.
@@ -42,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   large share of their facts. A rule that reads an unbound builtin input now runs in
   fallback mode. (#2895)
 
+- **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
+  `Term(s p o)`, and carriage returns in literals are escaped.
+
 ### Fixed
 
 - **JSON-LD output:** the base direction of a literal is written, as `@direction`.
@@ -52,6 +67,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   orders when a premise joined on the subject of a `log:uri` over a literal that is not a
   plain `xsd:string`, or read a variable written inside a triple term in a builtin
   operand. (#2895)
+- **sparq-jsonld:** compaction and framing keep JSON literals as they are, also
+  arrays, `null` and those that contain framing keywords, and no longer put another
+  value under a `@json` or `@list` term that would read it differently. A term named
+  by its own IRI leaves no other spelling, so a value that its `@container` or `@json`
+  type can read differently is an error there. Framing with `compactArrays` off writes a
+  missing property as `[]`, no longer as `[["@null"]]`. Value
+  objects always get a string `@type`, and index maps of reverse properties, `@nest`
+  inside `@reverse` and empty lists under reverse terms are written so that they can be
+  read back. The whole value of a `@json` term is one JSON literal also under an
+  `@index`, `@id` or `@language` container, as the recommendation has it.
+  Expansion accepts a scalar under a term whose scoped context redefines a
+  protected term.
+- **sparq-engine-serialize:** expanded, flattened and prefix-compacted JSON-LD keep every
+  statement. List cells that are used elsewhere, or that also name a graph, are written
+  as nodes. The compacted
+  `@context` declares only the prefixes that a JSON-LD processor resolves as written.
 
 ## [0.1.10] - 2026-12-28
 

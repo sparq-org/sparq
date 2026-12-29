@@ -111,7 +111,7 @@ default-off `serialize-rdf` feature, enabled by the native binaries' default-on
 ## 📚 Learn more
 
 - Usage and loader examples: `skills/jsonld/SKILL.md` and its references.
-- Conformance floors: `crates/sparq-conformance/src/floors/`.
+- Conformance floors: `crates/sparq-conformance/src/floors/`. Read-back by pyld: `tests/pyld/`.
 - JSON-LD 1.1 API: <https://www.w3.org/TR/json-ld11-api/>
 - JSON-LD 1.1 Framing: <https://www.w3.org/TR/json-ld11-framing/>
 

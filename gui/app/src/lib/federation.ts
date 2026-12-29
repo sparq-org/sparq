@@ -2,7 +2,7 @@
 //
 // The in-tab WASM engine fundamentally cannot evaluate a SPARQL 1.1 `SERVICE` clause (the
 // browser has no blocking cross-origin HTTP — CORS), so the Query tool routes SERVICE-bearing
-// SELECT/ASK runs to the desktop shell's native engine over Tauri IPC (`query_service`,
+// queries to the desktop shell's native engine over Tauri IPC (`query_service`,
 // gui/src-tauri/src/federation.rs), which evaluates them under the engine's STRICT fail-closed
 // egress allowlist (the per-workspace federation setting). On the hosted web build the same
 // detection produces an HONEST degradation message instead — per the tools.ts tier taxonomy
@@ -18,6 +18,8 @@ import {
   askValue,
   type SparqlResults,
 } from "@sparq/client";
+
+import { blankLiteralsCommentsAndIris, graphOutcome, type GraphOutcome } from "./query-form.js";
 
 /**
  * The stable marker substring every engine SERVICE egress-refusal error carries — byte-for-byte
@@ -38,66 +40,13 @@ export const WEB_FEDERATION_MESSAGE =
   "native engine under the workspace's federation allowlist.";
 
 /**
- * Strip SPARQL string literals (single/double/long), `#` comments, and IRI refs from a query,
- * so keyword detection cannot be fooled by `"SERVICE"` inside a literal, a comment, or an IRI
- * like `<http://example.org/service>`. A `<` is treated as an IRI opener only when a
- * whitespace-free IRI body up to `>` follows (so a comparison `?x < 5` is untouched).
- */
-function stripLiteralsCommentsAndIris(sparql: string): string {
-  let out = "";
-  let i = 0;
-  const n = sparql.length;
-  while (i < n) {
-    const c = sparql[i];
-    if (c === "#") {
-      // Comment: skip to end of line.
-      while (i < n && sparql[i] !== "\n") i++;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      // String literal: honour long (triple-quoted) forms and backslash escapes.
-      const quote = c;
-      const long = sparql.startsWith(quote.repeat(3), i);
-      const close = long ? quote.repeat(3) : quote;
-      i += close.length;
-      while (i < n) {
-        if (sparql[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (sparql.startsWith(close, i)) {
-          i += close.length;
-          break;
-        }
-        i++;
-      }
-      out += " ";
-      continue;
-    }
-    if (c === "<") {
-      // IRI ref: skip only a whitespace-free <...> body (IRIs cannot contain whitespace),
-      // leaving comparison operators like `?x < 5` alone.
-      const m = /^<[^<>"{}|^`\\\s]*>/.exec(sparql.slice(i));
-      if (m) {
-        i += m[0].length;
-        out += " ";
-        continue;
-      }
-    }
-    out += c;
-    i++;
-  }
-  return out;
-}
-
-/**
  * Whether a query uses the SPARQL 1.1 `SERVICE` keyword (outside strings/comments/IRIs) and
  * should therefore route to the native federated path (desktop) or degrade honestly (web).
  * A pragmatic keyword scan, not a full parse: a false positive merely routes a query to the
  * native engine (which evaluates it identically), never to a wrong answer.
  */
 export function queryUsesService(sparql: string): boolean {
-  return /\bSERVICE\b/i.test(stripLiteralsCommentsAndIris(sparql));
+  return /\bSERVICE\b/i.test(blankLiteralsCommentsAndIris(sparql));
 }
 
 /**
@@ -114,8 +63,20 @@ export function describeServiceRefusal(message: string): string | null {
   );
 }
 
-/** The parsed outcome of a native `query_service` run (SELECT or ASK results JSON). */
+/**
+ * What the native `query_service` command returns — the Rust `ServiceAnswer`
+ * (gui/src-tauri/src/federation.rs). `kind` comes from the query the native engine parsed:
+ * `solutions` is SPARQL 1.1 results JSON (SELECT / ASK), `graph` is N-Triples (CONSTRUCT /
+ * DESCRIBE), each exactly what the matching in-tab engine binding returns.
+ */
+export interface ServiceAnswer {
+  kind: "solutions" | "graph";
+  body: string;
+}
+
+/** The parsed outcome of a native `query_service` run. */
 export type ServiceResultsOutcome =
+  | GraphOutcome
   | {
       kind: "select";
       results: SparqlResults;
@@ -126,6 +87,41 @@ export type ServiceResultsOutcome =
     }
   | { kind: "ask"; value: boolean; rawJson: string }
   | { kind: "error"; message: string };
+
+/** Turn a native answer into the Query tool's outcome; see {@link parseServiceResults}. */
+export function parseServiceAnswer(answer: ServiceAnswer, rowCap: number): ServiceResultsOutcome {
+  return answer.kind === "graph"
+    ? graphOutcome(answer.body)
+    : parseServiceResults(answer.body, rowCap);
+}
+
+/** Shown when a native SERVICE run is stopped: Stop cannot recall a request already sent. */
+export const SERVICE_STOP_NOTE =
+  "If a request to a remote endpoint was already sent, it cannot be recalled: the native engine " +
+  "stops when that request returns or times out, and its answer is discarded.";
+
+/**
+ * Wait for `work`, but no longer than until `signal` fires: then call `onAbort` once and return
+ * `{ aborted: true }` straight away. Whatever `work` does afterwards, including failing, is
+ * dropped.
+ */
+export function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  onAbort: () => void,
+): Promise<{ aborted: false; value: T } | { aborted: true }> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      onAbort();
+      resolve({ aborted: true });
+    };
+    work
+      .finally(() => signal?.removeEventListener("abort", abort))
+      .then((value) => resolve({ aborted: false, value }), reject);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  });
+}
 
 /**
  * Parse the SPARQL 1.1 JSON results document the native `query_service` command returns into

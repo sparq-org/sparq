@@ -6,11 +6,18 @@ use spargebra::{
     algebra::{Expression as E, GraphPattern as G, OrderExpression},
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
+use sparq_proved_evaluator_model::authenticated_rdf as auth;
+
+/// Parse a query under the SPARQL 1.2 rules that every method shares.
+fn algebra(query: &str) -> Outcome<Query> {
+    auth::check_query(query).map_err(|_| Rejection::UnsupportedQuery)?;
+    SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| Rejection::UnsupportedQuery)
+}
 
 pub(crate) fn parse(query: &str) -> Outcome<Query> {
-    let query = SparqlParser::new()
-        .parse_query(query)
-        .map_err(|_| Rejection::UnsupportedQuery)?;
+    let query = algebra(query)?;
     if query.dataset().is_some() || !matches!(query, Query::Ask { .. } | Query::Select { .. }) {
         return Err(Rejection::UnsupportedQuery);
     }
@@ -40,9 +47,7 @@ pub(crate) fn check(
         zkrdf::admit(profile, &req.query)?;
     }
     let query = if exact || extended {
-        SparqlParser::new()
-            .parse_query(&req.query)
-            .map_err(|_| Rejection::UnsupportedQuery)?
+        algebra(&req.query)?
     } else {
         parse(&req.query)?
     };
