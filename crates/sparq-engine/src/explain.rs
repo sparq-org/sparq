@@ -83,17 +83,28 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         return Err("EXPLAIN ANALYZE supports SELECT and ASK queries only (use EXPLAIN for CONSTRUCT/DESCRIBE)".into());
     }
 
-    let mut out = String::new();
-    let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
-    let _ = writeln!(out, "Plan:");
-    let _tguard = exec::trace::install();
-    // Replay budget-dependent declines without charging planning to execution.
-    exec::budget::with_budget(budget, || {
-        let cap = join_cap(&pattern, matches!(q, Query::Ask { .. }).then_some(1));
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)
-    })?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
-    exec::budget::with_query_budget(budget, semantics, || {
+    let render = || {
+        // The plan of a LIMIT depends on whether ANALYZE runs it in full.
+        let _tguard = exec::trace::install();
+        let mut out = String::new();
+        let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
+        let _ = writeln!(out, "Plan:");
+        let cap = join_cap(&pattern, matches!(q, Query::Ask { .. }).then_some(1));
+        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)?;
+        Ok::<_, String>(out)
+    };
+    // Replay budget-dependent declines without charging planning to execution.
+    let repeatable = exec::budget::repeatable(budget, q);
+    let mut plan = Some(exec::budget::with_query_budget(budget, semantics, repeatable, render)?);
+    // Execute under the budget with the operator trace installed.
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+        let mut out = match plan.take() {
+            Some(plan) => plan,
+            // That plan exceeded a cap. This attempt runs the ordinary one.
+            None => exec::budget::with_budget(budget, render)?,
+        };
+        let _tguard = exec::trace::install();
         #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         let total_rows = match &q {

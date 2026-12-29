@@ -164,18 +164,20 @@ The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`
 for canonicalization. V5 applies the selected suite's proof configuration byte
 limit. All configuration statements must share one blank subject. Credential
-documents must omit the `vcq:verifiedIssuer` predicate. For the low-level
-Solid profile, set `policy.mapping = Mapping::VerifiedIssuerGraphs` to enable
-named credential graphs. Only the guest generates the issuer links in the
-`vcq:verifiedIssuers` graph, after checking the credentials.
-V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
-commitment encoding. Both the exact and V5 guests use the Appendix A graph
+documents must omit the `vcq:verifiedIssuer` predicate. The relation builds
+one named graph per credential, the `vcq:verifiedIssuers` graph and a default
+graph that merges the credential graphs (`Mapping::VerifiedIssuerGraphs`, the
+only mapping). Only the guest generates the issuer links, after checking the
+credentials. To attribute a claim to an issuer, join `GRAPH ?g` with the issuer
+graph; a default-graph pattern reads all credentials together.
+V5 uses RDFC-1.0 Appendix A for signature inputs. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
 only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
 binds `Cryptosuite::max_witness_bytes()`. Only selective suites use
 `MAX_SD_WITNESS_BYTES`. The VCQ adapter accepts only hidden
-Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
+Ed25519 or ML-DSA-44 RDFC with listed keys, and admits `GRAPH` only for
+`CredentialNamedGraphs` requests. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
 The host feature [`mpc-input`](../../zk/sparql-evaluator/mpc-input/README.md) uses a separate guest.
 It checks a holder's committed stores, fact bins and local zero rows or sums against signed
 credentials. Use an approved image for version 1 and plan digest `/6`. The proof covers one
@@ -256,8 +258,8 @@ The V5 host also exposes `AnswerPresentation`, `verify_answer_with_artifact` and
 `verify_answer_with_artifact_timed`. The timed entry point partitions the existing
 verifier work once, with an absent signature interval in hidden mode; see the
 [authenticated RDF guest reference](references/authenticated-rdf-guest.md) and its
-linked host measurement boundaries. Authenticated evaluator requests are limited to
-the default graph and receive a named host refusal for `GRAPH`. Size records distinguish serde_json number-array
+linked host measurement boundaries. Authenticated evaluator requests may use `GRAPH` over the credential
+graphs and the issuer graph. Size records distinguish serde_json number-array
 carriers from complete bincode companion encodings. These local diagnostics add no cryptographic
 assurance; external audit remains pending.
 
@@ -283,6 +285,9 @@ with a complete package-specific component witness. No general V2 builder is add
 including V2 scan/join members, and every value member by name.
 
 ## Field hex values
+
+For a constraint backend mirroring the native hash, `sparq_zk::poseidon2::parameters()`
+returns the internal diagonal and round constants in permutation order.
 
 Hardening: field-hex values compare by field element, with a canonical serialized form.
 `manifest::FieldHex` accepts short, uppercase and prefix-free spellings without

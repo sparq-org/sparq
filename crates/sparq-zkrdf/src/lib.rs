@@ -35,6 +35,8 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+mod aggregate;
+mod curve;
 mod filters;
 mod legacy;
 mod masks;
@@ -42,14 +44,15 @@ mod patterns;
 mod query;
 mod range;
 mod rdf;
+mod visible;
 
 use bbs::{Proof, PublicKey};
-use bls12_381_plus::Scalar;
-use elliptic_curve::hash2curve::ExpandMsgXmd;
+use curve::Scalar;
 use oxrdf::{BlankNode, Term, Variable};
 use query::{Claims, Plan, Row};
 pub use rdf::{issue, Credential, View};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -104,6 +107,11 @@ pub fn typed_matches_iri() -> &'static str {
     "urn:sparq:vcq:method:zkrdf-matches:typed-v1"
 }
 
+/// Authenticated matches with one compact range proof and visible expressions.
+pub fn compact_matches_iri() -> &'static str {
+    "urn:sparq:vcq:method:zkrdf-matches:compact-v1"
+}
+
 /// The verifier selects the method and result semantics before requesting a proof.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub enum Profile {
@@ -114,11 +122,21 @@ pub enum Profile {
     Matches,
     /// Matches with value-preserving casts of typed comparison constants.
     TypedMatches,
+    /// Typed matches with one compact range proof and visible expressions.
+    CompactMatches,
 }
 
 impl Profile {
     fn is_matches(self) -> bool {
-        matches!(self, Self::Matches | Self::TypedMatches)
+        matches!(
+            self,
+            Self::Matches | Self::TypedMatches | Self::CompactMatches
+        )
+    }
+
+    // Whether typed literals can be comparison constants.
+    fn has_typed_constants(self) -> bool {
+        matches!(self, Self::TypedMatches | Self::CompactMatches)
     }
 
     fn is_v1(&self) -> bool {
@@ -137,6 +155,13 @@ impl Profile {
                 method: typed_matches_iri(),
                 signature_mode: "hidden",
                 cryptosuite: "zkrdf-matches-bbs-sha256-typed-v1",
+                result_kind: ResultKind::AuthenticatedMatches,
+                ..declaration()
+            },
+            Self::CompactMatches => Declaration {
+                method: compact_matches_iri(),
+                signature_mode: "hidden",
+                cryptosuite: "zkrdf-matches-bbs-sha256-compact-v1",
                 result_kind: ResultKind::AuthenticatedMatches,
                 ..declaration()
             },
@@ -178,6 +203,7 @@ impl Declaration {
         match self.method {
             name if name == matches_iri() => Profile::Matches,
             name if name == typed_matches_iri() => Profile::TypedMatches,
+            name if name == compact_matches_iri() => Profile::CompactMatches,
             name if name == ask_v3_iri() => Profile::AskV3,
             _ => Profile::Ask,
         }
@@ -384,7 +410,18 @@ pub struct Presentation {
     pub result: Answer,
     signatures: Vec<Proof>,
     ranges: Vec<(RangeKey, [range::Side; 2])>,
+    // Only the compact profile has this field, and only with a range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range_proof: Option<aggregate::Aggregate>,
+    #[serde(with = "curve::text")]
     challenge: Scalar,
+}
+
+// A present field must hold a proof. Its absence is the only empty form.
+fn present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<aggregate::Aggregate>, D::Error> {
+    aggregate::Aggregate::deserialize(d).map(Some)
 }
 
 impl Presentation {
@@ -402,6 +439,9 @@ impl Presentation {
             result: Answer,
             signatures: Vec<Proof>,
             ranges: Vec<(RangeKey, [range::Side; 2])>,
+            #[serde(default, deserialize_with = "present")]
+            range_proof: Option<aggregate::Aggregate>,
+            #[serde(with = "curve::text")]
             challenge: Scalar,
         }
         if bytes.len() > request.max_presentation_bytes {
@@ -419,6 +459,16 @@ impl Presentation {
         {
             return Err(Error::InvalidProof);
         }
+        // Each profile has one form of range proof.
+        let compact = request.profile == Profile::CompactMatches;
+        if (compact && !presentation.ranges.is_empty())
+            || (!compact && presentation.range_proof.is_some())
+        {
+            return Err(Error::InvalidProof);
+        }
+        if compact && !has_lowercase_numbers(bytes) {
+            return Err(Error::InvalidProof);
+        }
         check_view_count(presentation.view.len())?;
         Ok(Self {
             profile: request.profile,
@@ -429,6 +479,7 @@ impl Presentation {
             result: presentation.result,
             signatures: presentation.signatures,
             ranges: presentation.ranges,
+            range_proof: presentation.range_proof,
             challenge: presentation.challenge,
         })
     }
@@ -484,13 +535,14 @@ fn challenge(
     mut commitments: Vec<u8>,
 ) -> Result<Scalar> {
     commitments.extend(digest((request, input, answer, keys))?);
-    Ok(Scalar::hash::<ExpandMsgXmd<Sha256>>(
+    Ok(curve::hash_to_scalar(
         &commitments,
         match profile {
             Profile::Ask => b"SPARQ_ZKRDF_COMPOSITE_V1_",
             Profile::AskV3 => b"SPARQ_ZKRDF_COMPOSITE_V2_",
             Profile::Matches => b"SPARQ_ZKRDF_MATCHES_ORDERED_V1_",
             Profile::TypedMatches => b"SPARQ_ZKRDF_MATCHES_TYPED_V1_",
+            Profile::CompactMatches => b"SPARQ_ZKRDF_MATCHES_COMPACT_V1_",
         },
     ))
 }
@@ -1547,12 +1599,21 @@ impl<'a> Draft<'a> {
         // Measure the exact JSON frame with fixed-width samples. Account for
         // range arrays arithmetically so a small budget never allocates them.
         let cap = request.max_presentation_bytes.min((holder.budget)(&result));
+        let compact = request.profile == Profile::CompactMatches;
         let bits = openings.iter().fold(0usize, |size, (_, _, bounds)| {
-            size.saturating_add(bounds.bit_bytes())
+            size.saturating_add(if compact { 0 } else { bounds.bit_bytes() })
         });
         if bits > cap {
             return Err(Error::Capacity);
         }
+        // The aggregate is logarithmic, so its sample has its real size.
+        let range_proof = if compact {
+            let keys = openings.iter().map(|(key, _, _)| key.clone()).collect();
+            let widths = openings.iter().map(|(_, _, b)| aggregate::width(*b));
+            aggregate::size_sample(keys, widths.sum())?
+        } else {
+            None
+        };
         let sample = Presentation {
             profile: request.profile,
             request_digest: [0; 32],
@@ -1562,11 +1623,15 @@ impl<'a> Draft<'a> {
                 .iter()
                 .map(|graph| Proof::size_sample(graph.hidden_responses()))
                 .collect(),
-            ranges: openings
-                .iter()
-                .map(|(key, _, _)| key.clone().size_sample())
-                .collect(),
-            challenge: Scalar::ZERO,
+            ranges: match compact {
+                true => Vec::new(),
+                false => openings
+                    .iter()
+                    .map(|(key, _, _)| key.clone().size_sample())
+                    .collect(),
+            },
+            range_proof,
+            challenge: curve::ZERO,
             view,
             result,
         };
@@ -1659,11 +1724,17 @@ impl<'a> Feasible<'a> {
             pending.push(init);
         }
         let mut pending_ranges = vec![];
+        let mut secrets = vec![];
         for (key, term, bounds) in openings {
             let Term::Literal(lit) = term else {
                 return Err(Error::UnsupportedComparison);
             };
             let (kind, x) = filters::number(lit).ok_or(Error::UnsupportedComparison)?;
+            if request.profile == Profile::CompactMatches {
+                let mask = masks[&key.node];
+                secrets.push((key, bounds, aggregate::Secret { kind, x, mask }));
+                continue;
+            }
             let kind = if !request.profile.is_matches() {
                 bounds.kind
             } else {
@@ -1679,7 +1750,11 @@ impl<'a> Feasible<'a> {
             frame(&mut commitments, &input);
             pending_ranges.push((key, init));
         }
-        let presentation = assemble(request, view, result, pending, pending_ranges, commitments)?;
+        let presentation = if request.profile == Profile::CompactMatches {
+            assemble_compact(request, view, result, pending, secrets, commitments)?
+        } else {
+            assemble(request, view, result, pending, pending_ranges, commitments)?
+        };
         let actual = presentation.encode()?.len();
         debug_assert_eq!(predicted, actual);
         if actual != predicted {
@@ -1721,9 +1796,90 @@ fn assemble(
             .into_iter()
             .map(|(key, p)| (key, range::finish(p, c)))
             .collect(),
+        range_proof: None,
         challenge: c,
     };
     Ok(presentation)
+}
+
+// The transcript of the compact profile starts with the public statement
+// and the framed BBS commitments, in the order of the view.
+fn compact_transcript(
+    request_digest: [u8; 32],
+    input: [u8; 32],
+    answer: &Answer,
+    keys: &[&RangeKey],
+    commitments: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let mut transcript = digest((request_digest, input, answer, keys))?.to_vec();
+    transcript.extend(commitments);
+    Ok(transcript)
+}
+
+fn assemble_compact(
+    request: &QueryRequest,
+    view: Vec<View>,
+    result: Answer,
+    pending: Vec<bbs::Pending>,
+    ranges: Vec<(RangeKey, range::Bounds, aggregate::Secret)>,
+    commitments: Vec<u8>,
+) -> Result<Presentation> {
+    let request_digest = digest((request.profile.declaration(), request))?;
+    let input_commitment = digest(&view)?;
+    let keys: Vec<_> = ranges.iter().map(|(key, _, _)| key).collect();
+    let transcript = compact_transcript(
+        request_digest,
+        input_commitment,
+        &result,
+        &keys,
+        commitments,
+    )?;
+    let (c, range_proof) = aggregate::prove(transcript, ranges)?;
+    Ok(Presentation {
+        profile: request.profile,
+        request_digest,
+        input_commitment,
+        view,
+        result_kind: request.profile.declaration().result_kind,
+        result,
+        signatures: pending.into_iter().map(|p| p.finish(c)).collect(),
+        ranges: Vec::new(),
+        range_proof,
+        challenge: c,
+    })
+}
+
+// Whether a presentation writes each point and scalar in lowercase. The older
+// methods also accept uppercase digits, so the numbers themselves are read in
+// either case. The keys of the ranges contain names and are left out.
+fn has_lowercase_numbers(bytes: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Numbers {
+        signatures: Value,
+        challenge: Value,
+        range_proof: Option<RangeNumbers>,
+    }
+    #[derive(Deserialize)]
+    struct RangeNumbers {
+        ranges: Vec<(serde::de::IgnoredAny, Value)>,
+        #[serde(flatten)]
+        others: Value,
+    }
+    fn is_lowercase(value: &Value) -> bool {
+        match value {
+            Value::String(text) => !text.bytes().any(|c| c.is_ascii_uppercase()),
+            Value::Array(items) => items.iter().all(is_lowercase),
+            Value::Object(members) => members.values().all(is_lowercase),
+            _ => true,
+        }
+    }
+    let Ok(numbers) = serde_json::from_slice::<Numbers>(bytes) else {
+        return false;
+    };
+    let ranges = numbers.range_proof.iter();
+    let ranges = ranges.flat_map(|r| r.ranges.iter().map(|(_, v)| v).chain([&r.others]));
+    let mut all = ranges.chain([&numbers.signatures, &numbers.challenge]);
+    all.all(is_lowercase)
 }
 
 /// Check every credential against the verifier's key table and recompute the requested result.
@@ -1737,9 +1893,11 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
         Profile::Ask => serde_json::to_vec(p)
             .map_err(|_| Error::InvalidProof)?
             .len(),
-        Profile::AskV3 | Profile::Matches | Profile::TypedMatches => encode_presentation(p)
-            .map_err(|_| Error::InvalidProof)?
-            .len(),
+        Profile::AskV3 | Profile::Matches | Profile::TypedMatches | Profile::CompactMatches => {
+            encode_presentation(p)
+                .map_err(|_| Error::InvalidProof)?
+                .len()
+        }
     };
     if length > request.max_presentation_bytes {
         return Err(Error::Capacity);
@@ -1760,12 +1918,12 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     let mut commitments = vec![];
     let mut responses = HashMap::new();
     let mut issuers = HashSet::new();
+    let mut pairings = bbs::Pairings::new();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
         let key = request.view_key(graph.issuer, &mut issuers)?;
-        let layout = graph.layout(request.profile, key.key)?;
-        let input = layout
-            .params
-            .verify_init(proof, &layout.disclosed, p.challenge)?;
+        let layout = graph.layout(request.profile, key.key, Some(proof.hidden.len()))?;
+        let params = &layout.params;
+        let input = params.verify_init(proof, &layout.disclosed, p.challenge, &mut pairings)?;
         graph.check_issuer(&key.issuer)?;
         frame(&mut commitments, &input);
         for (node, response) in layout.links.into_iter().zip(&proof.hidden) {
@@ -1781,19 +1939,43 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     }
     let mut claims = Claims::new();
     let mut keys = vec![];
-    for (key, proof) in &p.ranges {
+    let compact = request.profile == Profile::CompactMatches;
+    if (compact && !p.ranges.is_empty()) || (!compact && p.range_proof.is_some()) {
+        return Err(Error::InvalidProof);
+    }
+    // The compact profile checks the same keys and claims, then its own
+    // transcript and challenge.
+    let entries = p.range_proof.iter().flat_map(|proof| &proof.ranges);
+    let mut statements = vec![];
+    for (key, proof) in entries
+        .map(|(key, _)| (key, None))
+        .chain(p.ranges.iter().map(|(key, proof)| (key, Some(proof))))
+    {
         let var = Variable::new(&key.variable).map_err(|_| Error::InvalidProof)?;
         let bounds = plan.bounds(key.scope, &var)?;
         let response = responses.get(&key.node).ok_or(Error::InvalidProof)?;
-        let mut input = vec![];
-        range::verify_init(bounds, proof, *response, p.challenge, &mut input)?;
-        frame(&mut commitments, &input);
+        if let Some(proof) = proof {
+            let mut input = vec![];
+            range::verify_init(bounds, proof, *response, p.challenge, &mut input)?;
+            frame(&mut commitments, &input);
+        } else {
+            statements.push((bounds, *response));
+        }
         keys.push(key);
         if !claims.insert((key.node.clone(), var, key.scope)) {
             return Err(Error::InvalidProof);
         }
     }
-    if p.challenge
+    if compact {
+        let transcript = compact_transcript(
+            p.request_digest,
+            p.input_commitment,
+            &p.result,
+            &keys,
+            commitments,
+        )?;
+        aggregate::verify(transcript, p.range_proof.as_ref(), &statements, p.challenge)?;
+    } else if p.challenge
         != challenge(
             request.profile,
             p.request_digest,
@@ -1805,6 +1987,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     {
         return Err(Error::InvalidProof);
     }
+    pairings.finish().map_err(|_| Error::InvalidProof)?;
     if plan.view_answer(&p.view, &claims, request.max_result_size, &p.result)? != p.result {
         return Err(Error::WrongAnswer);
     }

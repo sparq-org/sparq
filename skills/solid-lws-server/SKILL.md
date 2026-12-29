@@ -232,6 +232,8 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+On Unix the server creates [owner-only storage directories](references/native-storage.md#owner-only-storage-directories)
+and logs a warning when an existing data directory is accessible by other users.
 Journal checkpoints can upgrade the index's named-graph manifest. With the outside
 lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
 Keep a pre-upgrade backup or save a fresh index image with the current build before
@@ -345,8 +347,8 @@ With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, 
 
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
-and wait for exit status zero: shutdown has drained requests and completed
-compaction. Then archive the **whole** data directory, including `format.json`,
+and wait for exit status zero: requests have drained or reached their time
+limits, and shutdown compaction has completed. Then archive the **whole** data directory, including `format.json`,
 `index/`, `blobs/` and the advisory lock files (harmless to copy).
 
 Restore by unpacking into an **empty** directory and starting the server with
@@ -510,7 +512,7 @@ only for an ephemeral test instance.
 ## Encryption at rest
 
 Build the native server with `cargo build -p sparq-lws-core --features crypt`
-and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the P1-2 decorator
+and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the encryption decorator
 `store::blob_crypt::EncryptingBlobStore` over the P1-1
 [envelope and key-provider API](../../crates/sparq-lws-crypt/README.md).
 `BlobStore::put_scoped(&BlobScope, key, body)` defaults to `put` for ordinary
@@ -550,16 +552,20 @@ generation. A later independent request can retry after a failed call.
 |---|---|---|
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature, `aws-kms` requires `crypt-aws-kms`, `azure-kv` requires `crypt-azure-kv`. A provider this binary was not built with aborts the boot and names the missing feature. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only local KEK during rotation. Same file requirements as the active KEK. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN (recommended), key id or alias. Recorded in each wrapped key, so the spelling must stay stable; pointing an alias at a new key makes every existing data key fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` | unset | Optional: the key being replaced, spelled as before, while moving to another key in the same region. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com` such as `aws-cn`, or a local test endpoint (`http` only for loopback). Anything else aborts the boot. |
 | `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` | unset | Optional: the key being replaced, in the same form, while moving to another key, vault or Managed HSM. |
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, which must not be a mount point itself, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
-Each provider reads only its own variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
-with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
+Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
+(and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
 identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the ECS /
 EKS Pod Identity container credential endpoint; instance-metadata and web-identity
 credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
@@ -569,7 +575,7 @@ Container Apps require for one); because those operations take no
 additional authenticated data, the server seals a commitment to the pod and scheme inside
 the wrapped block and refuses a data key it issued when presented under another pod's
 context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
-naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
+naming neither that key nor the previous one before contacting the service. `deploy/aws/crypt-kms-*.json` and
 `deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity;
 their READMEs say which other principals could still obtain them.
 A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on every
@@ -580,16 +586,38 @@ A refused call logs a warning with the HTTP status and the service's error code.
 server errors and lost connections are tried again a few times within a fixed time limit;
 an authentication, permission or wrong-key answer fails at once.
 Native boot constructs one decorator per exclusive index, before sharing it with
-the router and reconciler. Boot checks every record's provider and local KEK
-identity, then unwraps one existing DEK plus every current DEK,
-without repeating the probe if it is current. Other DEKs unwrap lazily on first
-read through the same TTL cache and single-flight. A different local KEK fails
-startup with `WrongKek` (reported as `wrong KEK`).
+the router and reconciler. Boot checks every record's provider and KEK
+identity against the configuration, then unwraps the newest record. `local` also
+unwraps every current DEK; a cloud provider does not, so startup needs one unwrap
+call however many pods there are. Other DEKs unwrap on first
+use through the same TTL cache and single-flight. A wrapped record naming an
+unconfigured KEK fails startup with `WrongKek` (reported as `wrong KEK`).
 The protocol's fixed wrapping-context `scheme` is `solid` or `lws`.
+
+The native `crypt` build reserves three admin POST paths. They require an
+authenticated caller with Write on the storage root (Modify in LWS).
+Use `/admin/crypt/rotate-dek?pod=…` for future writes and
+`/admin/crypt/reencrypt?pod=…` for a background pass over legacy and retired-key
+bodies. Supply the URL-encoded exact pod identity, including its trailing slash
+for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
+`https://pods.example/tenant/` unless a fixed scope is configured.
+The pass retries concurrent snapshot changes and reports incomplete migration
+if writes keep winning, a hold or a retained online snapshot keeps a plaintext body
+or cleanup fails. The server log names the pod when a pass starts and when it ends
+as complete or incomplete. Both per-pod calls return 404 for a pod
+with [no stored data](references/blob-encryption.md#rotation-and-recovery). Native Solid startup on an exclusive
+index and each pass retry pending reclaims even with history off. Startup limits
+the time it spends on them.
+To move to another KEK, restart with the new key and the provider's previous-key
+setting, POST `/admin/crypt/rewrap`, then remove the previous setting once it has succeeded.
+KMS key rotation needs none of this. A new Azure key version needs only the POST.
+Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
+for retry behavior, holds and the Rust maintenance API.
 
 Opening a data directory with encryption atomically changes `format.json` to
 `"blobs":{"major":2,"encryption":"envelope-v1"}`. This is a **one-way major
 bump**: older binaries reject it, and provider `none` refuses to open it.
+Online snapshots taken before it cannot be restored afterwards.
 Existing plaintext remains readable; subsequent writes are encrypted.
 Bodies written with encryption enabled must be envelopes; non-envelope bytes
 for them are refused, including after restart.
@@ -604,6 +632,14 @@ Reinstate restores a held record only to its original resource, with or without
 without a recorded original IRI fail with a storage error when reinstated;
 they remain available for release.
 
+**Network lockdown.** No operator route returns resource bytes or index rows, an
+operator token opens no resource or query endpoint, and `/sparql` and
+`/.lws/sparql` answer only from resources the caller may read. The deployment
+supplies the rest: keep `/admin/*` off the public listener, let only the server's
+identity reach the data volume, bucket and key, and turn on audit logging.
+Follow the [lockdown guide](../../deploy/lws-network-lockdown.md), which has an S3 bucket
+policy to start from.
+
 Blob encryption protects lost/stolen volumes and snapshots, cloud/backup
 operators with byte-plane access and no KMS grant, and storage admins without
 the KEK. Someone who can write the index can replace a wrapped-key record: `local`,
@@ -614,7 +650,7 @@ mmap'd index on the running host (P3 scope). The sparq index directory holds the
 RDF graph in plaintext on disk; P1 requires a CMK-encrypted block volume
 (EBS/Azure Disk/dm-crypt). Application-level index encryption is research
 ([#2567](https://github.com/sparq-org/sparq/issues/2567)).
-Full replacements derive ETags from plaintext. Stored inserts use fresh opaque
+Full replacements derive ETags from plaintext, so equal bodies of the same type can share tags across pods. Stored inserts use fresh opaque
 ETags, so equal bodies need not have equal tags.
 
 ## Authenticate requests

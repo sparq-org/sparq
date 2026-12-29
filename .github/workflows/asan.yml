@@ -28,7 +28,7 @@
 # HOW (the documented Rust ASan flow — https://github.com/rust-lang/rust/blob/master/src/doc/unstable-book/src/compiler-flags/sanitizer.md):
 #   RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target <host-gnu-triple>
 #   • -Zsanitizer=address  : instruments codegen with ASan (nightly-only, hence the nightly
-#                            toolchain + the schedule trigger, mirroring fuzz.yml / miri.yml).
+#                            toolchain, mirroring fuzz.yml / miri.yml).
 #   • -Zbuild-std          : REQUIRED — the prebuilt std is NOT sanitizer-instrumented, so std
 #                            code (incl. the slice bounds + the mmap byte reads via std) must
 #                            be rebuilt from source with the same -Zsanitizer flag. Needs the
@@ -47,7 +47,8 @@
 # TRIGGER (deliberately OFF the per-PR critical path — like miri.yml + the nightly fuzz tier):
 # -Zbuild-std recompiles the whole standard library under ASan instrumentation, so a cold run
 # is many minutes; this is a NIGHTLY UB safety net, not a per-PR tax.
-#   • schedule (nightly) — the standing ASan safety net over the corruption corpus.
+#   • on main, once a day at most, when a crate changed since the last run (ci/post-merge.toml):
+#     the standing ASan safety net over the corruption corpus.
 #   • workflow_dispatch  — on demand.
 # There is intentionally NO pull_request / merge_group / push trigger, so this workflow
 # creates NO check-run on a PR head. This lane is INFORMATIONAL / NON-BLOCKING, exactly the
@@ -62,10 +63,6 @@ name: asan
 
 on:
   workflow_dispatch:
-  # Nightly safety net at 05:41 UTC — offset from ci.yml (03:17), fuzz/zk-toolchain (04:23),
-  # and miri (05:11) so the heavy nightly lanes do not contend for the same runner window.
-  schedule:
-    - cron: "41 5 * * *"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -73,7 +70,7 @@ permissions:
 
 concurrency:
   group: asan-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -95,6 +92,9 @@ jobs:
   asan:
     name: asan (mmap corruption corpus, informational)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-asan', github.run_id) }}
+      queue: max
     # -Zbuild-std recompiles std under ASan from cold on the first run; the two test suites
     # then run instrumented. Generous ceiling so a hung run fails with a clear timeout rather
     # than running away (matches miri.yml's posture).

@@ -40,7 +40,7 @@ assert!(jsonld.starts_with('['));
   the graph column.
 - **JSON-LD 1.1** — a native, dependency-free writer (`graph_to_jsonld` / `write_jsonld`)
   emitting the **expanded**, **flattened**, or prefix-only **compacted** document form
-  (`JsonLdForm`), plus indented `*_pretty` output. Full W3C **Compaction**
+  (`JsonLdForm`) straight from the triples, plus indented `*_pretty` output. Full W3C **Compaction**
   (`write_jsonld_compact`) and **Framing** (`write_jsonld_framed`) are thin `from_rdf ∘ compact`
   / `from_rdf ∘ frame` adapters over the zero-dependency `sparq-jsonld` crate's document-level
   pipeline — the same algorithms its W3C `compact` / `frame` conformance lanes measure — under

@@ -11,7 +11,7 @@ with `--persist DIR` (updates WAL-fsync'd, survive a restart with no rebuild; se
 "Durability" gotcha). It implements the **SPARQL 1.1 Protocol** (`query` + `update` at
 `/sparql`) and the **Graph Store HTTP Protocol** (read + write), with `Accept`-driven
 content negotiation, hardening guards, Prometheus `/metrics`, WebSocket + SSE subscriptions,
-and opt-in grouped facet counts, prefix completion, time-travel, and GeoSPARQL.
+and opt-in grouped facet counts, IRI/label completion, time-travel, and GeoSPARQL.
 
 Build with the default-off `response-compression` feature to negotiate gzip or zstd for outbound
 result bodies from `Accept-Encoding`. Compression is transport-transparent and streaming; SSE
@@ -208,7 +208,7 @@ Library surface re-exported from `sparq_server` (behind the default `server` fea
 - `struct ServerConfig { query_timeout: Option<Duration>, update_where_timeout: Option<Duration>,
   adaptive_commit: bool,
   max_body_bytes: usize,
-  max_concurrent: usize, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
+  max_concurrent: usize, max_stale_streams: usize, stale_stream_timeout: Option<Duration>, header_read_timeout: Option<Duration>, body_read_timeout: Option<Duration>, max_results: Option<usize>, max_query_rows: Option<usize>,
   max_query_bytes: Option<usize>,
   max_decompress_ratio: usize, max_subscriptions: usize, max_subscriptions_per_conn: usize,
   verbose: bool, redact_logs: bool, allow_remote: bool, auth_token: Option<String>, auth_token_read: bool,
@@ -366,9 +366,13 @@ blocking worker feeds a bounded channel so headers and early solutions can arriv
 serialisation. After admission, a plain `SELECT` or `ASK` over one basic graph pattern whose
 join fits a small fixed work cap skips the worker and is answered from the in-memory indexes with
 the same buffered response. Without `ORDER BY` its rows can come in another order than the
-worker's. Filters, modifiers, datasets, triple terms, pending updates and mapped or compressed
-indexes always use the worker. Row or byte limits do too, except that an `ASK` for one triple of
-IRIs is a plain lookup under any limit. The streamed body is
+worker's. Filters, modifiers, datasets, triple terms and mapped or compressed indexes always
+use the worker. With a small pending update set, an inline join can still use unchanged
+predicates if all required ranges are borrowed. Variable predicates require a clean store.
+With a row or byte limit, the inline join checks each step's row count and the bytes of its
+full ID table, including the final step. If either limit is exceeded, the engine evaluates the
+query under the same limits and decides the response. An `ASK` for one triple of IRIs remains
+a plain lookup under any limit. The streamed body is
 **byte-identical** to the single materialised JSON string (same solution order, same escaping) —
 `query_json_stream_with_budget` shares one emit core with the buffered serialiser. Two response
 shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
@@ -396,7 +400,7 @@ for a complete result.* Two mechanisms enforce it, the second strictly on top of
 2. **The reason is reported out of band.** A client that sends `TE: trailers` gets a `Trailer`
    response header plus, after the last data chunk, either `X-Sparq-Complete: true` or
    `X-Sparq-Truncated: <reason>` where the reason is `deadline` | `max-rows` | `max-bytes` |
-   `cancelled` | `panic` | `error` — the same classification the pre-first-byte path maps to
+   `cancelled` | `snapshot-pressure` | `panic` | `error` — the same classification the pre-first-byte path maps to
    `503`/`413`. A client that did NOT negotiate trailers instead sees the chunked stream abort
    **without its terminating zero-length chunk** (a transport error), since hyper would drop a
    trailers frame for it anyway.
@@ -431,6 +435,42 @@ worker wait, but only until `query_timeout` + the 2 s grace (or a `DELETE /queri
 then the worker gives up and frees its blocking thread and the result it holds. Each streaming
 worker also holds one of `max_concurrent` streaming slots until it exits, so a pile-up of slow
 readers is shed with `429` instead of exhausting the blocking pool.
+
+**Slow readers and old generations.** CONSTRUCT / DESCRIBE and CSV / TSV / XML results release
+their store generation before the first byte is sent. A JSON SELECT reads the store while it
+serialises, so a slow reader can keep a generation in memory after writes have superseded it.
+When that happens (the ring has dropped the generation and the client has not taken a chunk for
+one 50 ms poll), the worker buffers the rest of the result, up to 8 MiB or `max_query_bytes` if
+that is smaller, releases the generation as soon as evaluation ends, and sends the buffered bytes
+at the client's pace.
+
+A result that does not fit is sent while it is evaluated, and what happens depends on the client:
+
+- **It keeps accepting bytes, however slowly:** nothing here cuts it off. Any bytes accepted
+  restart the time.
+- **It pauses,** accepting nothing for `stale_stream_timeout` (`--stale-stream-timeout`, default 60
+  seconds) after the generation was superseded: it needs one of the `max_stale_streams` permits
+  (default 4), and returns it when it reads again. If none is free, the body is truncated with
+  reason `snapshot-pressure`, signalled like every other truncation (see above): the
+  `X-Sparq-Truncated` trailer, or an aborted chunked stream (a stream reset on HTTP/2), and never
+  a document that parses. Retry the query, or read faster and process afterwards.
+
+`--stale-stream-timeout 0` turns the limit off, so that no client is truncated for this reason.
+`--max-stale-streams 0` is the strictest setting: no client may pause for longer than the limit.
+
+The trade-off is memory. A generation shares unchanged data with its successors, so holding one
+costs what the writes since have replaced, up to a whole copy after the store has been compacted. A
+stream that is reading, has a permit, or runs with the limit off holds its generation until its
+result is evaluated or `query_timeout` ends it, so with the query timeout off or raised, up to
+`max_concurrent` slow streams can each hold one. The buffers add at most 8 MiB × `max_concurrent`.
+Clients that keep up, and all clients of a store that is not being written, are not affected.
+
+"Accepted" means acknowledged by the client's network stack, which is all a server can see: a client
+that takes less from its own receive buffer within the limit than its system waits for before asking
+for more looks paused. On an HTTP/2 connection, bytes accepted for any of its streams count.
+`sparq_server::serve` and `serve_tls` count the bytes on Unix; over HTTP/3, on other systems, or
+under a listener of your own, progress shows in coarser steps, so allow more time for very slow
+clients.
 
 The buffered library writers `sparq_server::graph::triples_to_{ntriples,turtle,rdfxml}` return
 `Result<String, String>`: a writer refusal is an `Err`, never a truncated document.
@@ -601,9 +641,9 @@ curl -G http://127.0.0.1:3030/sparql \
 > disconnected pattern groups can use a hash join, including for ASK and LIMIT. Date
 > and dateTime keys retain exact fractional seconds and timezone presence. The original
 > FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to
-> each input and to the cumulative pairs considered by each join, including exact
-> fallback comparisons and pairs rejected by filters. ANALYZE honors the cap under
-> a deadline alone. A count marked `stopped at cap` has no q-error.
+> each input, the hash index and the cumulative pairs considered by each join, including
+> exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
+> queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -1066,7 +1106,9 @@ curl -X DELETE -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/sl
 - **An entry without a plan** has a single operator in its place that says why: `Update`;
   `Unplanned (dataset clause)` for a query with `FROM` / `FROM NAMED` or a protocol dataset,
   which would have to be merged again; `Unplanned (planner busy)` when another plan was being
-  made, as there is at most one at a time; `Unplanned (planner error)`.
+  made, as there is at most one at a time; `Unplanned (store changed since)` when the snapshot a
+  streamed response read was dropped while its client was still receiving it;
+  `Unplanned (planner error)`.
 - **Redaction:** by default `query` is the `<redacted len=N fp=…>` placeholder (the `fp` of
   `/queries` and the audit log) and a plan label is only the operator name. `--log-full-requests`
   gives the query text and the full labels. The choice is made when the entry is recorded: redacted
@@ -1243,39 +1285,49 @@ READ, so `--auth-token-read` gates it. It is double opt-in and OFF by default: t
 feature compiles the route + `sparq-introspect` dependency, and `--facets` / `SPARQ_FACETS=1`
 serves it. Feature on but flag off gives `404`; feature off compiles no route or dependency.
 
-**5c-ter. IRI/label prefix completion (OPT-IN, `sq-lsp7k.9.3`; feature
-`complete`).** `GET /complete?q=<prefix>&limit=<k>` returns case-insensitive prefix matches from
-complete IRI strings, IRI local names, and literal `rdfs:label` / `skos:prefLabel` values. `q` is
-required (missing → `400`); `limit` defaults to 20 and is capped at 100. The response is a JSON
-array in deterministic rank/key/id/source order:
+**5c-ter. IRI/label completion (OPT-IN, `sq-lsp7k.9.3`; feature `complete`).**
+`GET /complete?q=<text>` returns the IRIs of the **default graph** whose full text, local name, or
+`rdfs:label` / `skos:prefLabel` begins with `q`, ignoring case. Blank nodes are never offered.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `q` | required, up to 1024 bytes | what has been typed |
+| `limit` | `20`, at most `100` | candidates to return |
+| `lang` | any | up to 16 language ranges, best first, comma-separated (`en,de`); labels in other languages are left out, untagged ones stay |
+| `fuzzy` | `0` | typos to tolerate, `0` to `2` (one from three typed characters, two from six, counted after the last `/`, `#` or `:`) |
+| `distinct` | `false` | `true` returns each IRI once, as its best match |
+| `rank` | omitted | `importance` requests PageRank scores (feature `complete-rank`) |
 
 ```json
 [
-  {"iri":"http://ex/alice","key":"alice","kind":"localName","score":0.0},
-  {"iri":"http://ex/alice","key":"alice","kind":"label","score":0.0}
+  {"iri":"http://ex/alice","key":"alice","kind":"localName","score":0.0,"edits":0,"label":"Alice"},
+  {"iri":"http://ex/alice","key":"alice","kind":"label","score":0.0,"edits":0,"label":"Alice"}
 ]
 ```
 
-`kind` is `iri`, `localName`, or `label`. One entity may appear more than once when multiple keys
-or sources match. `score` is `0.0` unless the request ranks. `&rank=importance` (build with
-`complete-rank`) puts the best-connected entities first: `score` is then the entity's PageRank in
-the default graph, computed on the first ranked request of a generation and cached with the index.
-An IRI used only as a predicate scores `0.0`. Any other `rank`, or this one in a build without the
-feature, is `400`. The server pins one immutable generation, lazily builds its
-`CompletionIndex` on the blocking pool, caches it in `AppState`, and rebuilds when a later update
-publishes a different generation. Thus a successful update is visible to the next completion
-request without serving stale candidates. An IRI whose triples were all deleted can still appear,
-because the store's dictionary keeps it. Labelled blank nodes are left out.
+Each result gives the IRI, the folded `key` that matched and its `kind` (`iri`, `localName` or
+`label`). An IRI may match several times. `edits` counts typos. When available, `label` gives
+the matching label or the best display label, with `lang` for tagged literals. Results sort by
+fewer typos, higher `score`, preferred language, then text.
+
+With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
+in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
+An unsupported `rank`, including `importance` without the feature, returns `400`.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete
 curl -G http://127.0.0.1:3030/complete --data-urlencode 'q=ali' --data-urlencode 'limit=10'
 ```
 
-The endpoint is a READ, so `--auth-token-read` gates it. It is double opt-in and OFF by default:
-the `complete` cargo feature compiles the route and the pure-index `sparq-text` dependency
-(`default-features = false`), while `--complete` / `SPARQ_COMPLETE=1` serves it. Feature on but
-flag off gives `404`; feature off compiles no route, cache, or text dependency.
+The endpoint is a READ, so `--auth-token-read` gates it (`401`), and the query timeout and
+concurrency limit apply. A bad parameter is a `400`. It is double opt-in and OFF by default: the
+cargo feature compiles it, and `--complete` / `SPARQ_COMPLETE=1` serves it (`404` otherwise).
+With `--solid-authz`, the endpoint refuses authorized reads with `403` because it cannot apply per-user graph permissions.
+
+Each request reads one immutable generation. The server caches one generation's index and scores.
+The first request builds the index on the blocking pool and the first ranked request computes
+PageRank. Concurrent requests share those results. After an update or restore, the next request
+uses the new graph, including deletions.
 
 **5d. Triple Pattern Fragments / LDF source endpoint (OPT-IN, `sq-bzh1`).** A server can expose
 itself as a low-cost [Linked Data Fragments](http://linkeddatafragments.org/) /
@@ -1308,11 +1360,12 @@ re-fetching the whole pattern once per binding.
   the request **body** of a `POST /tpf`. The wire format is one mapping per line; within a line,
   whitespace-separated `position=term` pairs where `position` is `subject`/`predicate`/`object`
   (or short `s`/`p`/`o`) and `term` is the SAME N-Triples-term grammar as the pattern parameters
-  (e.g. `s=<http://ex/alice>`). A blank line / empty payload is the no-restriction (plain-TPF)
+  (e.g. `s=<http://ex/alice>`, `o="Alice Smith"@en`). A blank line / empty payload is the no-restriction (plain-TPF)
   case; a malformed payload is a sanitized `400` (the offending input is NOT echoed).
 - The fragment is the **deduplicated union** of each mapping's specialised-pattern matches.
   `hydra:totalItems` and the paging window reflect the bindings-RESTRICTED result, not the
-  unrestricted pattern, and the `hydra:search` control advertises an extra `hydra:mapping` for the
+  unrestricted pattern. The page links of a `GET` carry the `values` parameter. A set sent as a
+  body is not in the links, so `POST` the same body to each page URL. The `hydra:search` control advertises an extra `hydra:mapping` for the
   `values` variable so a client discovers the dataset accepts a restriction.
 - A `tpf`-only build is **byte-identical** to before: the `values` parsing + the `POST` route are
   `#[cfg]`-stripped, so a stray `values` parameter is just an ignored unknown parameter (plain
@@ -1683,6 +1736,8 @@ env overrides the default.
 | `--no-adaptive-commit` | `SPARQ_ADAPTIVE_COMMIT` (`0` disables) | adaptive **on** | **adaptive group-commit**: a serial interactive client commits in engine-time (µs) instead of paying a fixed group-commit window; concurrent load still batches. Pure latency change — FIFO/atomicity/durability unchanged. `--no-adaptive-commit` restores the always-windowed writer (`sq-p7kk5`) |
 | `--max-body-bytes N` | `SPARQ_MAX_BODY_BYTES` | `1048576` | body cap → `413` |
 | `--max-concurrent N` | `SPARQ_MAX_CONCURRENT` | `32` | in-flight cap, load-shed → `429` |
+| `--stale-stream-timeout SECS` | `SPARQ_STALE_STREAM_TIMEOUT` | `60` (`0`=off) | **paused readers during writes**: how long the client of a streamed JSON SELECT too large to buffer may accept no bytes while its stream keeps a superseded store generation in memory; any progress restarts it. Exceeded without a free permit → truncated with reason `snapshot-pressure`; see "Slow readers and old generations" |
+| `--max-stale-streams N` | `SPARQ_MAX_STALE_STREAMS` | `4` (`0`=none) | how many such clients may pause for longer than `--stale-stream-timeout` |
 | `--header-read-timeout SECS` | `SPARQ_HEADER_READ_TIMEOUT` | `15` (`0`=off) | **slow-loris guard**: max time a connection may take to send its complete request-header block — enforced at hyper's HTTP/1 connection layer by `sparq_server::serve` (NOT `axum::serve`, which never installs a timer so its header deadline is inert), so it fires BEFORE a handler and frees the concurrency slot a dribbling client would otherwise hold forever; connection closed when exceeded (`sq-2gqr`) |
 | `--body-read-timeout SECS` | `SPARQ_BODY_READ_TIMEOUT` | `30` (`0`=off) | **slow-body guard** (complement to `--header-read-timeout`): idle deadline between consecutive request-**body** reads — applied by `sparq_server::serve` via a `tower_http` `RequestBodyTimeoutLayer`. Closes the slow-**body** dribble a complete-header client could otherwise use (declare a large `Content-Length`, send a few bytes, stall) to hold the slot under `--max-body-bytes` and before `--query-timeout` starts. The timer RESETS after each received chunk, so an honest large upload is not penalised — only an idle stall is; body read fails → request aborted (`sq-lodb`) |
 | `--max-results N` | `SPARQ_MAX_RESULTS` | unlimited (`0`=off) | result/solution cap (SELECT + CONSTRUCT/DESCRIBE WHERE-solutions + EXPLAIN ANALYZE; not ASK/GSP-read/UPDATE) → honest `413` (not truncation) |
@@ -1707,7 +1762,7 @@ env overrides the default.
 | `--time-travel-max-age SECS` | `SPARQ_TIME_TRAVEL_MAX_AGE` | off | (feature) age-out window |
 | `--federation-descriptors` | `SPARQ_FEDERATION_DESCRIPTORS` | off | (feature `federation-descriptors`) serve a VoID at `/.well-known/void` + a SPARQL Service Description on `GET /sparql` with no query — see "Federation discovery" |
 | `--facets` | `SPARQ_FACETS` | off | (feature `facets`) serve `POST /facets` grouped type/predicate/value counts over a pinned snapshot; read-gated — see "Grouped facet counts" (sq-lsp7k.5.2) |
-| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<prefix>&limit=<k>[&rank=importance]` IRI/local-name/label prefix completion from a generation-cached index; read-gated — see "IRI/label prefix completion" (sq-lsp7k.9.3) |
+| `--complete` | `SPARQ_COMPLETE` | off | (feature `complete`) serve `GET /complete?q=<text>` IRI/local-name/label completion over the default graph; read-gated, refused under `--solid-authz` — see "IRI/label completion" (sq-lsp7k.9.3) |
 | `--tpf` | `SPARQ_TPF` | off | (feature `tpf`) serve a Triple Pattern Fragments / LDF source endpoint at `GET /tpf?subject=&predicate=&object=` (paged, full Hydra paging incl. `first`/`last`, read-only); same flag also serves brTPF bind-restricted fragments (`values` param / `POST` body) when built with the `brtpf` feature — see "Triple Pattern Fragments" |
 | `--shacl` | `SPARQ_SHACL` | off | (feature `shacl`) serve the SHACL validate endpoint `POST /shacl/validate` — POST a shapes graph, the server validates its loaded data graph against it; JSON report (default) or W3C report Turtle (`Accept: text/turtle`); read-only — see "SHACL validation endpoint" |
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
@@ -1787,6 +1842,13 @@ quota:
    and more width/literal-aware than the row cap, but still a coarse circuit-breaker, **not**
    an exact RSS quota. Composes with (2) and `--max-results`: whichever ceiling trips first
    aborts.
+   Both caps measure the plan that runs. If a faster plan exceeds one, the query is evaluated
+   once more with a more conservative plan, and only that outcome is final. The query timeout
+   spans both attempts. A limited query can do its work twice, so a query that previously
+   finished close to its deadline can time out. Queries containing SERVICE or calls to
+   registered functions or aggregates start with the conservative plan to avoid
+   repeating external calls.
+   A query cannot start over once part of its response has been sent.
 3. **Decompression-ratio cap** (`--max-decompress-ratio`, `SPARQ_MAX_DECOMPRESS_RATIO`,
    default `20`×, `0`=refuse gzip). When a GSP write body arrives `Content-Encoding: gzip`
    the server inflates it with a hard ceiling of
@@ -2233,6 +2295,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
 
 ## See also
 
+- [graph-explorer and graph-notebook](references/graph-explorer-and-notebook.md) — tested recipes
+  for the two tools against this server, and what does not work.
 - `serve` — the underlying `sparq-serve` generation-ring + sequenced group-commit writer
   (the concurrency primitives `router`/`AppState` wire up).
 - `engine` — `sparq-engine` query/ask/construct/describe + `QueryBudget` the server drives.

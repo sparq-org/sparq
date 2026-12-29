@@ -11,12 +11,12 @@
 //! Each component and join step is budgeted at its own width. A join charges
 //! candidate pairs cumulatively across filter batches, including rejected pairs
 //! and fallback comparisons. This can be stricter than the capped product,
-//! which checks each seed block separately.
+//! which checks each seed block separately, so a query that exceeds a cap here
+//! starts over with the product plan (`budget::keep_ordinary_plan`).
 //!
 //! For ASK or LIMIT a trial join can read just the leading blocks. If too few
 //! rows survive, discard that result and join the full inputs from the start.
-//! Literal seeding is separate. It restores each stored id before filtering
-//! and declines under a row or byte limit.
+//! Literal seeding is separate. It restores each stored id before filtering.
 
 use super::*;
 use rustc_hash::FxBuildHasher;
@@ -41,6 +41,7 @@ thread_local! {
     #[cfg(feature = "id-filter-fastpath")]
     pub(super) static CLASSIFICATIONS: Cell<usize> = const { Cell::new(0) };
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
+    static PROBE_BATCHES: Cell<usize> = const { Cell::new(0) };
     static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
     static PUSHED: Cell<usize> = const { Cell::new(0) };
@@ -75,15 +76,10 @@ fn fired() -> u64 {
 }
 
 /// All plans can change the row stream seen by a filter, budget or proof trace.
+/// Each caller asks for the working-set policy once it has a plan.
 pub(super) fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
-    !budget::working_set_limited() && joinable(patterns, filters)
-}
-
-/// A component join charges its own relations, so it can run under a row or
-/// byte budget (see the module docs).
-fn joinable(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
     !DISABLED.with(Cell::get)
-        && filter_operands_free()
+        && filter_reordering_allowed()
         && !patterns.iter().any(has_quoted_triple_term)
         && filters.iter().all(expr_total)
 }
@@ -107,7 +103,7 @@ pub(crate) fn component_join_plan(
     patterns: &[TriplePattern],
     filters: &[Expression],
 ) -> Option<ComponentJoin> {
-    if patterns.len() < 2 || filters.is_empty() || !joinable(patterns, filters) {
+    if patterns.len() < 2 || filters.is_empty() || !eligible(patterns, filters) {
         return None;
     }
 
@@ -139,7 +135,7 @@ pub(crate) fn component_join_plan(
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || budget::keep_ordinary_plan() {
         return None;
     }
 
@@ -190,22 +186,31 @@ pub(super) fn probe_chain(
     let Some((&(mut pattern, input), rest)) = steps.split_first() else {
         return accept(path);
     };
-    pattern[input] = path.last().copied();
-    let scan = graph.store().scan(&pattern);
-    for row in scan.rows.iter() {
-        if *remaining == 0 {
-            break;
-        }
-        *remaining -= 1;
-        #[cfg(test)]
-        PROBE_EDGES.set(PROBE_EDGES.get() + 1);
-        path.push(scan.to_spo(row)[2 - input]);
-        if probe_chain(graph, rest, path, remaining, accept) {
-            return true;
-        }
-        path.pop();
+    if *remaining == 0 {
+        return false;
     }
-    false
+    pattern[input] = path.last().copied();
+    let mut hit = false;
+    let _ = graph.store().scan_batches(&pattern, None, |scan| {
+        #[cfg(test)]
+        PROBE_BATCHES.set(PROBE_BATCHES.get() + 1);
+        for row in scan.rows.iter() {
+            *remaining -= 1;
+            #[cfg(test)]
+            PROBE_EDGES.set(PROBE_EDGES.get() + 1);
+            path.push(scan.to_spo(row)[2 - input]);
+            if probe_chain(graph, rest, path, remaining, accept) {
+                hit = true;
+                return ControlFlow::Break(());
+            }
+            path.pop();
+            if *remaining == 0 {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    hit
 }
 
 // Recheck candidates from both index probes and materialised endpoints.
@@ -245,7 +250,7 @@ pub(super) fn try_ask(
     if patterns.len() != 6
         || trace::enabled()
         || view::default_is_empty()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
         || patterns.iter().any(has_intra_triple_repeated_var)
     {
         return Ok(None);
@@ -281,7 +286,7 @@ pub(super) fn try_ask(
     }
     budget::check(0)?;
     // Look for a shared endpoint by walking the second path backwards.
-    // Only borrow raw ranges, and only speculate when all scans are large.
+    // Only speculate on raw indexes when all scans are large.
     if !graph.store().is_compressed() {
         let left = prepare_bgp(graph, &plan.components[0].patterns)?;
         let right = prepare_bgp(graph, &plan.components[1].patterns)?;
@@ -959,6 +964,9 @@ pub(crate) fn literal_seed_plan<'a>(
         }
     }
     plan.ids.retain(|id| *id != NO_ID);
+    if budget::ordinary_plan_required() {
+        return Ok(None);
+    }
     Ok(Some(plan))
 }
 
@@ -991,6 +999,9 @@ pub(super) fn try_literal_seed(
         }
     }
 
+    if budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
     record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
@@ -1022,6 +1033,9 @@ pub(super) fn try_literal_seed(
             // Cardinality estimates can choose different layouts for each id.
             Some(prev) => union_bindings(prev, part),
         });
+        if let Some(b) = &result {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
+        }
     }
     if trace::enabled() {
         trace::literal_seed(graph, &plan);
@@ -1153,15 +1167,22 @@ struct JoinIndex {
 }
 
 impl JoinIndex {
-    fn new(len: usize) -> Self {
-        Self {
+    /// Memory per row. The product plan has no index, so this counts towards the byte cap.
+    const ROW_BYTES: usize = size_of::<(JKey, (usize, usize))>() + size_of::<usize>();
+
+    /// `held` counts the indexes alive with this one. A trial fails here as well,
+    /// because the full join indexes at least as many rows.
+    fn new(len: usize, held: usize) -> Result<Self, String> {
+        budget::charge_scratch(len.saturating_mul(held * Self::ROW_BYTES));
+        budget::check(0)?;
+        Ok(Self {
             buckets: FxHashMap::with_capacity_and_hasher(len, FxBuildHasher),
             next: vec![usize::MAX; len],
-        }
+        })
     }
 
     fn promoted(right: &Bindings, rc: usize, out: &mut JoinOutput) -> Result<Self, String> {
-        let mut index = Self::new(right.rows.len());
+        let mut index = Self::new(right.rows.len(), 2)?;
         for (ri, row) in right.rows.iter().enumerate().rev() {
             out.poll()?;
             let JKey::Num(bits) = key_of(out.graph, row[rc]) else {
@@ -1221,7 +1242,7 @@ fn value_join(
         return Ok(());
     }
     let (graph, local) = (out.graph, out.local);
-    let mut table = JoinIndex::new(right.rows.len());
+    let mut table = JoinIndex::new(right.rows.len(), 1)?;
     let mut hard = Vec::new();
     let mut has_floats = false;
     let mut has_numbers = false;
@@ -1791,9 +1812,13 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        let limited = crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let run = || crate::explain_analyze_with_budget(&g, q, &budget).unwrap();
+        let limited = crate::with_ordinary_plans(run);
         assert!(limited.contains("1. scan ?s <urn:q> ?n"), "{limited}");
         assert!(!limited.contains("literal seed"), "{limited}");
+        let limited = run();
+        assert!(!limited.contains("1. scan ?s <urn:q>"), "{limited}");
+        assert!(limited.contains("literal seed"), "{limited}");
     }
 
     #[test]
@@ -1955,8 +1980,11 @@ mod tests {
             max_rows: Some(10),
             ..Default::default()
         };
-        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 1);
+        let run = || query_with_budget(&g, &q, &budget).unwrap().rows.len();
+        assert_eq!(crate::with_ordinary_plans(run), 1);
         assert_eq!(fired(), before);
+        assert_eq!(run(), 1);
+        assert_eq!(fired(), before + 1);
     }
 
     #[test]
@@ -2315,6 +2343,9 @@ mod tests {
         }
     }
 
+    /// What one indexed row costs, in ids. It exceeds the width of these joins.
+    const INDEX_IDS: usize = JoinIndex::ROW_BYTES / budget::BYTES_PER_ID;
+
     #[test]
     fn runs_under_a_working_set_budget_that_the_product_exceeds() {
         for g in [
@@ -2323,7 +2354,7 @@ mod tests {
             two_sides(100, |i| i.to_string(), |_| "1".into()),
         ] {
             let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
-            for budget in [rows_budget(100), bytes_budget(100, 4)] {
+            for budget in [rows_budget(100), bytes_budget(100, INDEX_IDS)] {
                 let before = fired();
                 assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 100);
                 assert!(fired() > before);
@@ -2760,7 +2791,7 @@ mod tests {
         let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
         let full = general_bag(&g, &q);
         assert_eq!(full.len(), n);
-        for budget in [rows_budget(n), bytes_budget(n, 4)] {
+        for budget in [rows_budget(n), bytes_budget(n, INDEX_IDS)] {
             assert_eq!(
                 result_bag(query_with_budget(&g, &q, &budget).unwrap()),
                 full
@@ -2788,7 +2819,7 @@ mod tests {
             let q = format!("{PFX} SELECT * WHERE {{ {TWO_SIDES} }}");
             let full = general_bag(&g, &q);
             assert!(full.is_empty());
-            for budget in [rows_budget(50), bytes_budget(50, 2)] {
+            for budget in [rows_budget(50), bytes_budget(50, 2 * INDEX_IDS)] {
                 assert_limit(&g, &q, &budget, 1, &full);
                 assert!(query_with_budget(&g, &q, &budget).unwrap().rows.is_empty());
             }
@@ -3121,6 +3152,87 @@ mod tests {
             let rows = bag(&g, &format!("{PFX} {query}"));
             assert_eq!(rows.len(), 1);
             assert_eq!(CLASSIFICATIONS.take(), 0, "{query}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_probe_chain_stops_on_a_hit_or_spent_allowance() {
+        let mut data = String::new();
+        for i in 0..500 {
+            data.push_str(&format!("<urn:s> <urn:p> <urn:o{i}> .\n"));
+        }
+        let g = Graph::load_str(&data, "ntriples").unwrap();
+        for (pending, fresh, _) in pending_cases(
+            &g,
+            "<urn:s> <urn:p> <urn:new> .",
+            "<urn:s> <urn:p> <urn:o50> .",
+        ) {
+            let [s, p, _] = g.iter_ids().next().unwrap();
+            let pat = [Some(s), Some(p), None];
+            let expected = fresh.store().scan(&pat);
+            for limit in [1, 100] {
+                let mut path = smallvec::smallvec![s];
+                let mut left = limit;
+                PROBE_BATCHES.take();
+                let target = expected.rows[99][2];
+                let hit = probe_chain(&pending, &[(pat, 0)], &mut path, &mut left, &|path| {
+                    path[1] == target
+                });
+                assert_eq!(hit, limit == 100);
+                assert_eq!(left, 0);
+                assert_eq!(path.len(), if hit { 2 } else { 1 });
+                assert!(PROBE_BATCHES.take() > 0);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_ask_witnesses_probe_large_ranges_and_resume_after_misses() {
+        // Serial TriG gives the two actual paths the first IDs. Padding
+        // exceeds the threshold without introducing another witness.
+        let mut data = format!(
+            "{PFX} ex:d a ex:D ; ex:link ex:s ; ex:by ex:key, ex:s .
+             ex:e a ex:E ; ex:other ex:t . ex:s ex:value ex:n . ex:t ex:value ex:n .
+             ex:key a ex:Person ; ex:id 1 ."
+        );
+        for i in 0..8200 {
+            data.push_str(&format!(
+                " ex:d{i} a ex:D . ex:e{i} a ex:E .
+                  ex:x{i} ex:value {i} ; ex:link ex:y{i} ; ex:other ex:y{i} ; ex:by ex:y{i} ."
+            ));
+        }
+        let base = Graph::load_str(&data, "trig").unwrap();
+        let paths = format!(
+            "{PFX} ASK {{ ?d a ex:D ; ex:link ?s . ?e a ex:E ; ex:other ?t .
+             ?s ex:value ?a . ?t ex:value ?b FILTER(?a = ?b) }}"
+        );
+        #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+        let arms = format!(
+            "{PFX} ASK {{ ?k a ex:Person ; ex:id 1 .
+             {{ ?d ex:by ?k, ?a . ?a ex:value ?n FILTER(?a != ?k) }} UNION
+             {{ ?e ex:other ?k, ?b . ?b ex:value ?m FILTER(?b != ?k) }} }}"
+        );
+        for (pending, fresh, _) in pending_cases(
+            &base,
+            "<http://ex/s> <http://ex/value> <http://ex/m> .",
+            "<http://ex/s> <http://ex/value> <http://ex/n> .",
+        ) {
+            for q in [
+                &paths,
+                #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+                &arms,
+            ] {
+                let expected = !general_bag(&fresh, q).is_empty();
+                PROBE_EDGES.take();
+                PROBE_BATCHES.take();
+                let (answer, scans) = with_scans(|| crate::ask(&pending, q).unwrap());
+                assert_eq!(answer, expected, "{q}");
+                assert!(PROBE_BATCHES.take() > 0, "{q}");
+                assert!((1..=128).contains(&PROBE_EDGES.take()));
+                assert_eq!(scans.iter().all(|p| p[2].is_some()), expected, "{q}");
+            }
         }
     }
 

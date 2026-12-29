@@ -40,14 +40,13 @@
 
 /**
  * Where one imported data source came from. We persist enough METADATA to (a) re-draw the
- * dataset list and (b) re-fetch a URL source on demand. We do NOT persist a file-system
- * handle: browsers cannot silently re-read a previously chosen local file across sessions
- * (no persistent handle without a fresh user gesture + the non-static File System Access
- * API), so a `local` source re-hydrates from the workspace SNAPSHOT, not from the original
- * file. This limitation is documented honestly in the UI, not papered over.
+ * dataset list and (b) re-fetch a URL source on demand. A `local` source re-hydrates from the
+ * workspace SNAPSHOT, not from the original file: browsers cannot silently re-read a previously
+ * chosen file across sessions. Where a browser can do so when asked, `fileId` names the host's
+ * handle of the file. This limitation is documented honestly in the UI, not papered over.
  */
 export interface WorkspaceSourceMeta {
-  /** A `local` file import (re-hydrates from the snapshot only) or a `url` load (re-fetchable). */
+  /** A `local` file import (re-hydrates from the snapshot) or a `url` load (re-fetchable). */
   kind: "local" | "url";
   /** Display label — a filename for `local`, a short URL tail for `url`. */
   label: string;
@@ -59,6 +58,12 @@ export interface WorkspaceSourceMeta {
   bytes?: number;
   /** Epoch milliseconds the source was imported (for ordering / display). */
   importedAt: number;
+  /**
+   * Names the host's stored handle of a `local` file that it can read again, in a browser with the
+   * File System Access API. The handle itself cannot be serialised into a workspace. Optional and
+   * additive: absent for a file that can only be picked again.
+   */
+  fileId?: string;
 }
 
 /** Which engine the editor was driving when the workspace was saved. */
@@ -164,6 +169,18 @@ export interface Workspace {
    */
   serviceAllowlist?: string[];
   /**
+   * The workspace's saved graph lenses (the GUI's Graph view), absent in older records. Kept
+   * here exactly as stored: the GUI validates each one, says which it cannot use, and writes
+   * those back unchanged, so a lens from a newer version is not lost.
+   */
+  graphLenses?: unknown[];
+  /**
+   * (#2700) The visual query builder's draft, as text only the builder reads: it carries its own
+   * version inside, so its shape can change without a schema bump here. Optional and
+   * backward-compatible: an older record omits it, and an older app drops it when it saves.
+   */
+  builderDraft?: string;
+  /**
    * The schema version of this persisted record. Bumped if the on-disk shape changes so a
    * loader can migrate or discard an incompatible old record rather than crash.
    */
@@ -263,6 +280,12 @@ export function parseWorkspace(value: unknown): Workspace | null {
     rulesDocs: parseRulesDocs(v.rulesDocs),
     // [FABLE-5] sq-ixc3.14 — backward-compatible: no `serviceAllowlist` → empty (fail-closed).
     serviceAllowlist: parseServiceAllowlist(v.serviceAllowlist),
+    // Anything but a list is still passed on as one entry, for the GUI to report.
+    graphLenses:
+      v.graphLenses === undefined || Array.isArray(v.graphLenses)
+        ? v.graphLenses
+        : [v.graphLenses],
+    builderDraft: typeof v.builderDraft === "string" ? v.builderDraft : undefined,
     schema: WORKSPACE_SCHEMA,
   };
 }
@@ -293,6 +316,7 @@ function parseSource(value: unknown): WorkspaceSourceMeta | null {
     format: s.format,
     bytes: typeof s.bytes === "number" ? s.bytes : undefined,
     importedAt: typeof s.importedAt === "number" ? s.importedAt : Date.now(),
+    fileId: typeof s.fileId === "string" ? s.fileId : undefined,
   };
 }
 

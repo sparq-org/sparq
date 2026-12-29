@@ -278,15 +278,15 @@ export const MATRIX: MatrixSection[] = [
       {
         feature: "Notebook UX (%%magic + hosted notebooks)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "yes",
-        tier: "GAP",
-        note: "A %%sparq magic in sparq-py plus a JupyterLite/WASM zero-install demo; graph-notebook already speaks generic SPARQL, so server compat may be nearly free (S/M).",
+        tier: "PARTIAL",
+        note: "The Python package has a %%sparq magic for graphs and endpoints, and graph-notebook's %%sparql runs against sparq-server. There are no hosted notebooks, and no zero-install demo in the browser yet.",
         beads: ["sq-lsp7k.11"],
       },
       {
         feature: "Third-party explorer compat (graph-explorer etc.)",
         rdfox: "no", stardog: "no", graphdb: "no", topbraid: "no", ent: "yes",
-        tier: "GAP",
-        note: "Verify and document sparq-server as a graph-explorer SPARQL target for a free visualization story. Trivial; folded into the notebook bead.",
+        tier: "PARTIAL",
+        note: "graph-explorer searches, expands and draws data from sparq-server. CONSTRUCT and DESCRIBE in its query tab do not work: it asks for them in a format only some stores offer.",
         beads: ["sq-lsp7k.11"],
       },
       {

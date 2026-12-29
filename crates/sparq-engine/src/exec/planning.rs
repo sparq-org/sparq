@@ -420,7 +420,7 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 
 /// A single row with one free slot fixes its key in every solution.
 /// Test just the next smallest range before planning. Leave large
-/// scans to the parallel planner and never decode or sort a range here.
+/// scans to the parallel planner. The seed may include pending changes.
 #[cfg(all(
     feature = "dp-planner",
     feature = "parallel",
@@ -445,10 +445,12 @@ fn singleton_misses(graph: &Graph, prepared: &[Prepared]) -> bool {
     else {
         return false;
     };
+    let [None, Some(predicate), None] = other.id_pat else {
+        return false;
+    };
     if other.est >= PAR_THRESHOLD
-        || !matches!(other.id_pat, [None, Some(_), None])
         || !graph.has_raw_memory_indexes()
-        || !graph.store().has_exact_pred_stats()
+        || !graph.store().has_exact_pred_stat(predicate)
     {
         return false;
     }
@@ -501,6 +503,10 @@ pub(super) fn eval_bgp_dp(
         BgpOutput::General(_) => None,
     };
     let (tree, single_key, access) = plan_bgp_dp(graph, prepared, cfg, plain_select)?;
+    // A declined enumeration leaves both forms of SELECT on the greedy plan.
+    if !matches!(output, BgpOutput::General(None)) && budget::keep_ordinary_plan() {
+        return None;
+    }
     let result = if let DpAccess::Indexed(cost) = access {
         let result = eval_plain_tree(graph, prepared, &tree, cost);
         #[cfg(test)]
@@ -908,6 +914,7 @@ fn try_root_leaf(
     #[cfg(target_arch = "wasm32")]
     let keyed = None;
     let driver = keyed.unwrap_or_else(|| eval_join_tree(graph, prepared, child, &[], None));
+    budget::charge_intermediate(driver.rows.len(), driver.vars.len());
     budget::check(0)?;
     let n = driver.rows.len();
     if n == 0 {
@@ -938,6 +945,7 @@ fn try_root_leaf(
     } else {
         join_projected(driver, other, vars)
     };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_work(out.rows.len());
     Ok(Some(out))
@@ -1131,6 +1139,9 @@ fn unique_on(graph: &Graph, p: &Prepared, key: &Variable) -> bool {
     let Some(stats) = p.id_pat[1].and_then(|id| graph.store().pred_stat(id)) else {
         return false;
     };
+    if graph.store().has_pending(&p.id_pat) {
+        return false;
+    }
     match p.var_pos(key) {
         Some(0) if graph.store().has_perm(Perm::Pso) => stats.ndv_subj == stats.count,
         Some(2) => stats.ndv_obj == stats.count,
@@ -1221,6 +1232,7 @@ fn eval_plain_tree(
                     if let Some(out) =
                         try_project_scans(graph, prepared, tree, &[], Some(merge), None)
                     {
+                        budget::charge_intermediate(out.rows.len(), out.vars.len());
                         return Ok(out);
                     }
                 }
@@ -1248,6 +1260,26 @@ fn eval_plain_tree(
     budget::check(driver.rows.len())?;
     let (col, pos) = p.driver_key(&driver);
     if p.prefer_bind_at_cost(driver.rows.len(), probe_cost) {
+        if budget::working_set_limited() {
+            // Size a common key's matches before building them. Each pair
+            // contributes a row and only the join column is shared.
+            let width = driver.vars.len() + p.pos_vars.iter().flatten().count() - 1;
+            let admitted = budget::admitted_rows(width);
+            let mut remaining = admitted;
+            return bind_join_bounded::<true>(
+                (graph, graph.store()),
+                driver,
+                &p.id_pat,
+                &p.pos_vars,
+                (col, pos),
+                None,
+                (&mut remaining, |_| true, |_| true),
+            )?
+            .ok_or_else(|| {
+                budget::charge_intermediate(admitted + 1, width);
+                budget::check(0).expect_err("the unfiltered bind exceeds its allowance")
+            });
+        }
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
@@ -1276,13 +1308,52 @@ fn eval_plain_tree(
 }
 
 #[cfg(feature = "dp-planner")]
+fn large_shared_run(left: &Bindings, right: &Bindings, key: &Variable) -> bool {
+    let (lk, rk) = (left.col(key).unwrap(), right.col(key).unwrap());
+    let mut l = left.rows.chunk_by(|a, b| a[lk] == b[lk]).peekable();
+    let mut r = right.rows.chunk_by(|a, b| a[rk] == b[rk]).peekable();
+    while let (Some(a), Some(b)) = (l.peek(), r.peek()) {
+        let order = a[0][lk].cmp(&b[0][rk]);
+        if order.is_eq() && a.len().saturating_mul(b.len()) > 65_536 {
+            return true;
+        }
+        if !order.is_gt() {
+            l.next();
+        }
+        if !order.is_lt() {
+            r.next();
+        }
+    }
+    false
+}
+
+#[cfg(feature = "dp-planner")]
 fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
     budget::check(0)?;
+    let limited = budget::working_set_limited();
+    let _width = limited.then(|| {
+        let extra = other
+            .vars
+            .iter()
+            .filter(|v| driver.col(v).is_none())
+            .count();
+        budget::row_width(driver.vars.len() + extra)
+    });
     // Compact indexes can decline a requested scan order.
-    Ok(match driver.sorted_by.as_ref() {
-        Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
+    let out = match driver.sorted_by.as_ref() {
+        Some(key) if other.sorted_by.as_ref() == Some(key) => {
+            // Size a common key's matches before building them. Hash probing
+            // checks the limit after each probe row in a large run.
+            if limited && large_shared_run(&driver, &other, key) {
+                hash_join_with_parallelism(&driver, &other, false)
+            } else {
+                merge_join_ref(&driver, &other, key)
+            }
+        }
         _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
-    })
+    };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
+    Ok(out)
 }
 
 /// Evaluate the chosen join tree. Project matching rows directly for ordered
@@ -1314,9 +1385,10 @@ fn eval_subtree(
             bind_join_run_grouping::observe_dp_join(false);
             bind_join_run_grouping::observe_dp_work(out.rows.len());
         }
+        budget::charge_intermediate(out.rows.len(), out.vars.len());
         return out;
     }
-    match tree {
+    let out = match tree {
         crate::dp::JoinTree::Leaf(i) => {
             let p = &prepared[*i];
             scan_to_bindings(
@@ -1345,7 +1417,9 @@ fn eval_subtree(
             bind_join_run_grouping::observe_dp_work(result.rows.len());
             result
         }
-    }
+    };
+    budget::charge_intermediate(out.rows.len(), out.vars.len());
+    out
 }
 
 pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
@@ -1408,3 +1482,7 @@ pub(super) fn pattern_components(
     let k = label.len();
     (out, k)
 }
+
+#[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
+#[path = "planning_limits_tests.rs"]
+pub(super) mod limits_tests;

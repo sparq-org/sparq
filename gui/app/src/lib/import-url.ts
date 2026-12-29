@@ -14,7 +14,13 @@
 import { fetchRdfDocument, type FetchedRdfDocument } from "./file-decompress.js";
 import { formatFromContentType, guessFormat, urlLabel } from "./rdf-format.js";
 
-import type { ImportMode, ImportRequest, ImportResult } from "@/lib/engine-context";
+import type {
+  ImportMode,
+  ImportRequest,
+  ImportResult,
+  TrackIngest,
+} from "@/lib/engine-context";
+import type { ReportProgress } from "@/lib/ingest-progress";
 import type { WorkspaceSourceMeta } from "@sparq/client";
 
 /** How the document should land in the live store. */
@@ -25,12 +31,14 @@ export interface UrlImportOptions {
   preserveGraphs: boolean;
 }
 
-/** The collaborators this step needs. Only `importRdf` is required in production. */
+/** The collaborators this step needs. The engine context provides the first two. */
 export interface UrlImportDeps {
   /** Bring the fetched body into the live store (engine-context's `importRdf`). */
   importRdf: (req: ImportRequest) => Promise<ImportResult>;
+  /** Show the whole of the work, download included, as one import in progress. */
+  trackIngest: TrackIngest;
   /** Override the fetch+decompress step (tests stub it; production uses `fetchRdfDocument`). */
-  fetchDocument?: (url: string) => Promise<FetchedRdfDocument>;
+  fetchDocument?: (url: string, report?: ReportProgress) => Promise<FetchedRdfDocument>;
   /** Epoch-ms clock, injected so a test can pin `importedAt`. */
   now?: () => number;
 }
@@ -63,22 +71,23 @@ export async function importUrlDocument(
   const target = url.trim();
   if (target === "") throw new Error("Enter a URL to fetch.");
 
-  const fetchDocument = deps.fetchDocument ?? fetchRdfDocument;
+  const fetchDocument =
+    deps.fetchDocument ??
+    ((url: string, report?: ReportProgress) => fetchRdfDocument(url, undefined, report));
   const now = deps.now ?? (() => Date.now());
 
-  const document = await fetchDocument(target);
-  const format =
-    formatFromContentType(document.contentType) ?? guessFormat(document.effectiveName);
   const label = urlLabel(target);
-
-  const result = await deps.importRdf({
-    kind: "url",
-    mode: options.mode,
-    preserveGraphs: options.preserveGraphs,
-    label,
-    format,
-    text: document.text,
-    url: target,
+  const result = await deps.trackIngest(label, async (report) => {
+    const document = await fetchDocument(target, report);
+    return deps.importRdf({
+      kind: "url",
+      mode: options.mode,
+      preserveGraphs: options.preserveGraphs,
+      label,
+      format: formatFromContentType(document.contentType) ?? guessFormat(document.effectiveName),
+      text: document.text,
+      url: target,
+    });
   });
 
   return {

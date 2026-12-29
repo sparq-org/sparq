@@ -87,12 +87,15 @@ wasm = [
   "sparq-reason-wasm",
   "sparq-rsp-wasm",
   "sparq-text-wasm",
+  "sparq-fedplan-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
   "sparq-introspect",
   "sparq-solid",
   # [FABLE-5] sq-98c: rlib-only wasm smoke — memmap2 target-gated out on wasm32.
   "sparq-vectors",
+  # Compiles for the browser, but there is no bundle of it.
+  "sparq-e2ee-sync",
 ]
 # [SONNET-4.6] sq-mel85: bench.yml `bench` job — the perf regression gate.
 # TRUE INVARIANT: every hard-gated metric measured on the PR/merge_group tier must have
@@ -355,6 +358,12 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# The recorded CLI sessions the website replays; sparq-cli's tests/site_walkthrough.rs
+# re-runs them. Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/src/data/terminal-walkthroughs.json"
+crates = ["sparq-cli"]
+
 # sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
 # reads these repository JSON-LD documents. Matched before the site/** safe entry
 # (first match wins).
@@ -365,6 +374,12 @@ crates = ["sparq-conformance"]
 [[map]]
 pattern = "site/public/ns/**"
 crates = ["sparq-conformance"]
+
+# sparq-e2ee-ng checks its limits against the E2EE-SPARQL proposal (tests/repo.rs and
+# tests/crdt.rs). Matched before the site/** safe entry (first match wins).
+[[map]]
+pattern = "site/specs/e2ee-sparql.typ"
+crates = ["sparq-e2ee-ng"]
 
 # sparq-crdt decodes the example envelope in the SPARQL-CRDT proposal
 # (src/envelope.rs, `the_example_in_the_proposal_decodes`), so that the text and
@@ -522,9 +537,8 @@ pattern = "deploy/**"
 safe = true
 
 # [FABLE-5] sq-63ups: the formal-verification manifest (proof suites -> verified
-# paths + the alarmed lanes). Consumed ONLY by the formal-verification.yml /
-# formal-alarm.yml workflows via scripts/fv_select.py / check-fv-manifest.py /
-# formal_lane_alarm.py — no workspace crate reads it, so it is inert for the Rust
+# paths). Consumed ONLY by the formal-verification.yml and kani.yml workflows via
+# scripts/fv_select.py / check-fv-manifest.py — no workspace crate reads it, so it is inert for the Rust
 # test matrix. It is NOT inert for the FV workflow itself: scripts/fv_select.py
 # treats a change to this file as an FV full trigger (every pr_gate proof suite
 # runs on that PR), so this safe-listing weakens nothing.
