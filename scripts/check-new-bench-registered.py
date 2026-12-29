@@ -7,6 +7,7 @@
 # engine (scripts/flow-on.py, rule `new-bench-dashboard-row`) mints a follow-on
 # ISSUE after a PR merges; THIS gate flags the gap BEFORE merge so a new bench
 # suite never lands invisible to the registry + capability dashboard.
+# Crate coverage is checked on the entire tree, even when only Cargo.toml changed.
 #
 # sq-ncvq.10 doc-sync: this gate is the "Enforced by: **G3**" cell of
 # the "new bench suite" row in the AGENTS.md "Post-batch re-evaluation checklist"
@@ -64,7 +65,17 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+
+if __spec__ and __spec__.parent:
+    from .lib.bench_registry import package_info, registered_crates
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from lib.bench_registry import package_info, registered_crates
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_REGISTRY = REPO_ROOT / "bench" / "benchmarks.toml"
@@ -199,15 +210,27 @@ def git_base_bench_suites(base: str) -> set[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Registry (benchmarks.toml) introspection — textual, mirroring the sibling
-# gates (the registry is hand-authored prose-heavy TOML; a structural array
-# parse is unnecessary and brittle).
+# Registry (benchmarks.toml) introspection.
 # --------------------------------------------------------------------------- #
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
     except OSError:
         return ""
+
+
+def crate_coverage(root: Path, registry: str) -> list[str]:
+    """Check explicit ownership in both directions, independent of the diff."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    paths = {p for pattern in workspace["members"] for p in root.glob(pattern)}
+    for pattern in workspace.get("exclude", []):
+        paths.difference_update(root.glob(pattern))
+    members = dict(package_info(p / "Cargo.toml", root) for p in paths)
+    published = {name for name, publish in members.items() if publish}
+    covered, errors = registered_crates(registry, set(members))
+    for name in sorted(published - covered):
+        errors.append(f"{name} needs a benchmark with status ok or a reason in [crate_exemptions]")
+    return errors
 
 
 def registry_ids(text: str) -> list[str]:
@@ -461,23 +484,27 @@ def main(argv: list[str] | None = None) -> int:
         base_suites=base_suites,
     )
 
-    if not violations:
+    coverage_errors = crate_coverage(REPO_ROOT, head_toml)
+    if not violations and not coverage_errors:
         print(
-            "G3 new-bench->registry+dashboard: PASS — no new bench suite missing artifacts."
+            "G3 new-bench->registry+dashboard: PASS — suites registered and published crates covered."
         )
         return 0
 
     print("G3 new-bench->registry+dashboard: FAIL")
+    for error in coverage_errors:
+        print(f"  bench/benchmarks.toml: {error}")
     for label, missing in violations:
         print(f"\n  new bench suite `{label}` is missing:")
         for m in missing:
             print(f"    - {m}")
-    print(
-        "\nA new bench suite must be REGISTERED in bench/benchmarks.toml and "
-        "(if a capability suite) either added to FEATURED_SUITES in "
-        "bench/dashboard/dashboard.js OR flagged `featured = false` in its toml "
-        "entry (research/maintenance-flow-on-automation-design.md §2.1, gate G3)."
-    )
+    if violations:
+        print(
+            "\nA new bench suite must be REGISTERED in bench/benchmarks.toml and "
+            "(if a capability suite) either added to FEATURED_SUITES in "
+            "bench/dashboard/dashboard.js OR flagged `featured = false` in its toml "
+            "entry (research/maintenance-flow-on-automation-design.md §2.1, gate G3)."
+        )
 
     if args.advisory or args.dry_run:
         print("\n(advisory/dry-run: not failing the build)")

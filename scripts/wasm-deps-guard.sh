@@ -34,7 +34,17 @@ set -euo pipefail
 
 TARGET="wasm32-unknown-unknown"
 # The shipped wasm bundle crates whose default wasm32 graph must stay lean.
-BUNDLES=(sparq-wasm sparq-reason-wasm sparq-rsp-wasm sparq-text-wasm sparq-fedplan-wasm sparq-shacl-wasm sparq-dl-wasm sparq-policy-wasm)
+BUNDLES=(
+  sparq-wasm
+  # Opt-in bundles
+  sparq-dl-wasm
+  sparq-fedplan-wasm
+  sparq-policy-wasm
+  sparq-reason-wasm
+  sparq-rsp-wasm
+  sparq-shacl-wasm
+  sparq-text-wasm
+)
 # Crates that must be absent from the wasm32 graph (non-dev deps).
 FORBIDDEN=(rayon flate2 zstd zstd-safe bzip2 sparq-parse mio tokio)
 

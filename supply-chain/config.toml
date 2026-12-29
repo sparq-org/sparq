@@ -67,6 +67,11 @@ version = "1.1.5"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba. Substring automata underneath the evaluator's regex path; retain matching correctness, allocation and bounded-input review, rather than treating this as build-only code. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.android_system_properties]]
+version = "0.1.7"
+criteria = "safe-to-deploy"
+notes = "Android dependency of iana-time-zone in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.anstream]]
 version = "1.0.0"
 criteria = "safe-to-deploy"
@@ -738,6 +743,11 @@ notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384)
 version = "4.1.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.curve25519-dalek]]
+version = "4.1.4"
+criteria = "safe-to-deploy"
+notes = "The registry release carries the AVX-512 fix. This exemption covers the locked backport only. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.curve25519-dalek-derive]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
@@ -812,6 +822,11 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 [[exemptions.deranged]]
 version = "0.5.8"
 criteria = "safe-to-deploy"
+
+[[exemptions.deranged]]
+version = "0.5.9"
+criteria = "safe-to-deploy"
+notes = "Dependency of time in proof-methods. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.derivative]]
 version = "2.2.0"
@@ -1348,6 +1363,11 @@ version = "2.14.2"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855. Ordered map behavior and allocation matter to serializers/parsers. Both selected versions remain distinct units; 1.x also has a build script, so neither is purely compile-time metadata. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.indexmap]]
+version = "2.15.0"
+criteria = "safe-to-deploy"
+notes = "Dependency of ark-relations and serde_with in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.inout]]
 version = "0.1.4"
 criteria = "safe-to-deploy"
@@ -1520,6 +1540,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "3.6.1"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 fd97232314824e6dbef1918a871bb93f51070455e3715bf26e19a6d01aa977a0. Compile-time regex parsing and emitted initialization execute at build/runtime boundaries; review pattern compilation behavior and host execution separately. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.lazy_static]]
+version = "1.5.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of sharded-slab in proof-methods. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.libbz2-rs-sys]]
 version = "0.2.5"
@@ -2014,6 +2039,11 @@ criteria = "safe-to-deploy"
 version = "0.2.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.powerfmt]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Dependency of time in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.ppv-lite86]]
 version = "0.2.21"
 criteria = "safe-to-deploy"
@@ -2362,6 +2392,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.rustix]]
 version = "1.1.4"
 criteria = "safe-to-run"
+
+[[exemptions.rustix]]
+version = "1.1.6"
+criteria = "safe-to-deploy"
+notes = "File system dependency of the root, evaluator and proof-methods graphs. This release includes the extended attribute fix. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.rustls]]
 version = "0.23.49"
@@ -2803,6 +2838,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "2.0.24"
 criteria = "safe-to-deploy"
 
+[[exemptions.thread_local]]
+version = "1.1.10"
+criteria = "safe-to-deploy"
+notes = "Dependency of tracing-subscriber in proof-methods. Exact-version exemption pending source review (#7756)."
+
 [[exemptions.threadpool]]
 version = "1.8.1"
 criteria = "safe-to-deploy"
@@ -2963,6 +3003,11 @@ criteria = "safe-to-deploy"
 [[exemptions.tracing-core]]
 version = "0.1.36"
 criteria = "safe-to-deploy"
+
+[[exemptions.tracing-core]]
+version = "0.1.37"
+criteria = "safe-to-deploy"
+notes = "Dependency of tracing and tracing-subscriber in proof-methods. Exact-version exemption pending source review (#7756)."
 
 [[exemptions.tracing-log]]
 version = "0.2.0"

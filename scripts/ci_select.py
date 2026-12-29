@@ -509,7 +509,9 @@ def parse_workspace(meta: dict) -> Workspace:
                 inrepo_dirs[name] = rel
                 inrepo_deps[name] = pkg.get("dependencies", [])
 
-    members = {id_to_name[i] for i in member_ids if i in id_to_name}
+    if not member_ids or not member_ids <= id_to_name.keys():
+        raise SelectorError("cargo metadata has empty or unresolved workspace_members")
+    members = {id_to_name[i] for i in member_ids}
 
     # Reverse edges among in-repo packages only. A dependency is matched to an
     # in-repo package by NAME (our crate names are distinctive `sparq-*`); this

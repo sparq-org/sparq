@@ -39,7 +39,31 @@ so that file produces no such check and needs no summary job.
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging).
 
-**Merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
+**Landing reviewed PRs.** From a clone, run
+[`scripts/merge/merge-clean.sh <PR> <reviewed-sha> <title> [message-file]`](../scripts/merge/merge-clean.sh)
+as soon as the full head SHA has passed review. Run it again when the check ends.
+Each call drains the shared queue. Only a confirmed merge of your PR returns zero.
+Keep the scripts together in one shared directory. They use the adjacent `queue/`,
+`landing-slots.tsv`, `main-hold.txt` and optional `cancel-stale-runs.py`.
+Use `merge_queue.py list` to see who needs to act and `merge_queue.py leave <PR>` to withdraw.
+
+An older PR reserves overlapping crates and conflicting changes for up to 100 minutes
+per reviewed head or automatic rerun. Repeating the command keeps the original deadline.
+Failed checks, drafts, moved heads and conflicts with main release their turns.
+Entries expire after 12 hours without a new reviewed head or automatic rerun.
+A stale green can trigger up to three reruns on that head. Each rerun builds a fresh
+merge with current main. If you built and tested those crates locally with main,
+`BUILT_WITH=<main-sha>` counts changes after that commit. A successful refresh
+can supersede an older local build. The queue checks main again immediately
+before the squash. The merge API pins only the reviewed head.
+
+Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue order,
+the red `ci-main` check and local holds. Release branches starting with `release-plz`
+always need a person. Even fixes wait while an open PR carries `release:landing`
+or an untagged workspace version is missing suite starts on its version commit.
+Each release hold expires with a warning after three hours.
+
+**GitHub merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
 plan takes the constant **everything** set unconditionally: the queued commit is what
 lands, its diff is not the first-parent shape the planner reads, and no narrowing from a
 pull request's diff applies to it. Its concurrency group keys on
@@ -49,7 +73,10 @@ ref, so a pull-request push can never cancel a queued commit's run.
 ### The two pull-request tiers
 
 [`scripts/ci_fast_scope.py`](../scripts/ci_fast_scope.py) is the one place that decides,
-from the diff of GitHub's test merge against the base. It holds the audited full-tier
+from the diff of the test merge against its first parent. On a PR rerun, the step
+`A re-run tests main as it is now` rebuilds that merge from the event head and a
+freshly fetched `main`. It fails on conflicts or unverifiable history.
+The planner holds the audited full-tier
 path list, each entry with the reason it may never be narrowed.
 
 | Tier | When | What runs |
@@ -333,6 +360,16 @@ leaves the suite alone and fails, and the next hourly run tries again. A run tha
 limit counts as failed. One that was cancelled or got no runner gives no verdict: the script repeats
 it once on that commit, and after that a person has to dispatch it (or re-run it with
 `gh run rerun <run id>`, for a suite with `own_runs_only`: see below).
+
+**Jobs that got no runner.** Every run of `post-merge.yml` also checks the last day
+of failures and cancellations. It retries only failed jobs and their dependants, up to attempt
+four and half an hour after the last attempt ended, when every failed or cancelled job ran no
+step and its annotations confirm that no runner took it. A timeout, a real failure
+or an outside cancellation stops the retry. Only the newest local run for that
+workflow, event and branch qualifies. PRs must still be open on that head and a
+release tag must still point at its commit. Alerts track each attempt separately.
+Preview the decisions with
+`GITHUB_REPOSITORY=sparq-org/sparq python3 scripts/retry_unstarted.py --dry-run`.
 
 **What this gives up.** A fault that the pull-request check misses can stay on `main` until the
 suite's next run, and that run covers several merges, so the one at fault has to be narrowed
