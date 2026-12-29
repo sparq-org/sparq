@@ -16,7 +16,7 @@ use sparq_vcq_tee::confidential_space as cs;
 pub use sparq_vcq_tee::protocol::{EnclaveRequest, EnclaveResponse};
 pub use sparq_vcq_tee::{TeeProof, TrustPolicy as NitroPolicy};
 
-/// For `disclosed-reevaluation:v1` the holder sends public credentials and the
+/// For `disclosed-reevaluation:v2` the holder sends public credentials and the
 /// commitment salt. The verifier checks the proofs and evaluates the query.
 /// BBS derived proofs bind the request digest. Other disclosed credentials
 /// can be reused to answer a new request. The verifier consumes each challenge
@@ -44,10 +44,10 @@ impl ProofMethod for DisclosedReevaluation {
     fn declaration(&self) -> Declaration {
         Declaration {
             iri: sparq_vcq_disclosed::METHOD_ID,
-            mode: Mode::Disclosed,
+            mode: Mode::of_credentials(self.suite),
             disclosure: Disclosure::Credentials,
             result_kind: vm::result_kind(self.suite),
-            profile: QueryProfile::DefaultGraph,
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key: Vec::new(),
             parameters: BTreeMap::new(),
@@ -62,6 +62,7 @@ impl ProofMethod for DisclosedReevaluation {
         salt: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
+        auth::check_dataset_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         let expected = vm::guest_request(req, digest, self.suite);
         let credentials = wallet.disclosed_credentials(self.suite, &expected.nonce)?;
         let (statement, proof) = sparq_vcq_disclosed::present(&expected, credentials, salt)
@@ -98,7 +99,7 @@ pub trait Enclave {
     fn run(&self, input: &EnclaveRequest) -> Outcome<EnclaveResponse>;
 }
 
-/// The platform of a `tee-attestation:v1` entry and the verifier's trust in it.
+/// The platform of a `tee-attestation:v2` entry and the verifier's trust in it.
 #[derive(Clone, Debug)]
 pub enum TeePlatform {
     /// `aws-nitro`: the pinned root, one accepted PCR0 and the largest age.
@@ -108,7 +109,7 @@ pub enum TeePlatform {
     ConfidentialSpace(cs::TrustPolicy),
 }
 
-/// For `tee-attestation:v1` the holder's enclave evaluates the query over
+/// For `tee-attestation:v2` the holder's enclave evaluates the query over
 /// private credentials and attests the statement digest with the
 /// envelope digest as its nonce. Hidden mode only.
 ///
@@ -239,7 +240,7 @@ impl ProofMethod for TeeAttestation {
             mode: Mode::Hidden,
             disclosure: Disclosure::OnlyResult,
             result_kind: vm::result_kind(self.suite),
-            profile: QueryProfile::DefaultGraph,
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key,
             parameters,
@@ -258,6 +259,8 @@ impl ProofMethod for TeeAttestation {
             .enclave
             .as_deref()
             .ok_or(Rejection::BackendUnavailable)?;
+        // Refuse the query before any credential reaches the enclave.
+        auth::check_dataset_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         let expected = vm::guest_request(req, digest, self.suite);
         let input = EnclaveRequest {
             request: expected.clone(),

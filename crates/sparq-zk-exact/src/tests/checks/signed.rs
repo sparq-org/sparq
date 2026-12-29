@@ -895,6 +895,9 @@ fn signed_status_with_a_compiled_query() {
         let h = HolderCache::default()
             .prefetch(v.digest(), &setup.encode())
             .unwrap();
+        // A joint answer supports neither kind of signed list.
+        let joint = h.joint(&r, &r.domain).err();
+        assert_eq!(joint, Some(Error::UnsupportedChecks));
         drop(setup);
         let docs = [(2, 7), (3, 5), (0, 1)].map(|(index, n)| {
             let doc = if full && index != 0 {

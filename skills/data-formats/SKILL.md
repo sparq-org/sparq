@@ -95,7 +95,8 @@ the original zero-based PSO range offset and the borrowed plain string.
 
 Use the state only on `Ok(true)`. A non-string can return `Ok(false)` after a
 partial scan. Short ranges, missing PSO, compressed indexes and pending
-updates also return `Ok(false)`. Forks and rebuilt indexes start without bounds.
+updates to this predicate also return `Ok(false)`. Unrelated changes allow both building
+and using bounds. Forks and rebuilt indexes start without bounds.
 
 ## Named graph access
 
@@ -250,10 +251,17 @@ Use `graph.store().has_perm(sparq_core::store::Perm::Pso)` to check whether the 
 can scan in predicate, subject, object order without issuing a scan. A full build can
 open a compact store that lacks this order. The pattern supplied to `scan_perm` must
 also bind a leading prefix of the requested order.
+`scan_perm_batches(&pattern, perm, visit)` streams that exact order and returns
+`Some(ControlFlow)`. It returns `None` without invoking the callback whenever
+`scan_perm` would decline. `has_pending(&pattern)` checks for a matching insertion
+or deletion in the order chosen by `scan`. A false result means a raw scan borrows.
+The first `estimate` or `has_pending` after an update can sort pending changes
+in the chosen order.
 
 Check `graph.store().has_exact_pred_stats()` before relying on the counts from
 `pred_stat(predicate_id)` to establish uniqueness. A fresh base with both predicate
-orders and no pending updates has exact counts. Forks inherit the base's guarantee.
+orders and no pending updates has exact counts. For one predicate, `has_exact_pred_stat(predicate_id)` allows pending changes elsewhere.
+Forks inherit the base's guarantee.
 Reopened indexes, including those decompressed into memory, and compact indexes
 only offer planner estimates. Check for unbound IDs separately.
 
@@ -265,7 +273,11 @@ on each element of `batch.rows.iter()` to recover canonical IDs. Return
 `std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
 block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
 Overlay merges deliver surviving rows before reading the next block and keep pending
-inserts in the store's cached permutation order.
+inserts in the store's cached permutation order. A merge covering every deletion
+caches their order immediately. Otherwise the store caches sorted deletions on
+the first read after `ilog2(deletion_count)` passes, counting partial sorts toward
+that threshold. Forks share initialized projections of both insertions and deletions.
+Enable `overlay-deleted-projections` on `sparq-core` to cache on first use.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 
@@ -497,6 +509,10 @@ assert_eq!(g.named().len(), 1);          // each named graph is its own sub-Grap
 ```
 
 **3. Load an HDT archive (and read its header metadata).**
+
+A store saved from an HDT file with an earlier version of sparq keeps
+`rdf:langString` for literals with a base direction. If the file contains
+such literals, convert it again to store them as `rdf:dirLangString`.
 
 ```rust
 let g    = sparq_hdt::load("dataset.hdt")?;        // .hdt / .hdt.gz / .hdt.zst / .hdt.bz2 (by magic bytes)
@@ -912,7 +928,9 @@ Rules that follow:
   record just before it is renamed in; a rollback marks the new half again before renaming the
   old one back, and clears the old one's record last. Cleanup removes the other entries,
   moves the record-only directory to its `.sparq-part` name, then removes its record and
-  directory; recovery can discard an empty scratch after a stop between those removals.
+  directory; recovery can discard an empty scratch after a stop between those removals. Each
+  named store in the tree loses its `sparq-store` marker after its other files, so a tree
+  removed in part is still recognised as this store's.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
   A swap that fails while still writing its copy removes that copy at once.
@@ -976,12 +994,24 @@ Rules that follow:
   for directory recovery first. This also works with only the inside lock under a read-only
   parent, where root-directory compaction is unavailable. It can be saved to another directory. A store made under a `077` umask has lock files only its owner can open, so other
   users cannot open it, even read-only.
+- **A swap keeps the directory's permissions** (Unix): the new base takes the group and mode
+  of the directory it replaces, so a store made private to its owner stays so. When a
+  process may not give it that group, the group it has instead and all other users get only
+  what both had. ACL entries are not carried over, and the mode's group bits then apply to the group.
 - **A swap releases the graph's files first.** `compact`, `vacuum` and `restore_in_place`
   stage the new base, then the graph lets go of every file it has in the directory (maps, logs,
   named graphs) before the renames, since Windows refuses to rename a directory with a file in
   it open or mapped. On Windows, a fork or snapshot that still maps the store makes the swap
   fail (the directory is left as it was). Durable named graphs stay within their root store;
   the named accessors refuse to take them out.
+- **The replaced base goes in the background.** `compact` and the restores return once the new
+  base is in place and open; a thread then removes `<dir>.compact-old` (on Windows, and where
+  no thread can start, that happens before they return). Count on up to twice the store's disk
+  space until it ends. The thread holds the store's lock, so nobody else opens the store
+  meanwhile. The next `compact`, `vacuum` or `restore_in_place`, `close`, and dropping the graph
+  wait for it; `vacuum` also waits for its own, so that what it erased is gone when it returns.
+  If the process dies first, the next writable open removes the rest; a read-only open is
+  refused until then, as after any interrupted swap.
 - **A failed swap** (`compact`, `vacuum`, `restore_in_place`) leaves the directory old-or-new,
   never lost: it is recovered at once, under the graph's lock. Completed, the call succeeds and
   the graph is the new store; rolled back, the error is returned and the graph keeps logging to

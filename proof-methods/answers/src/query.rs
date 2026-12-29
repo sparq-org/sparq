@@ -229,9 +229,6 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
         G::Project { .. } | G::Distinct { .. } if method.result_kind == ResultKind::Contained => {
             return Err(Rejection::UnsupportedQuery);
         }
-        G::Graph { .. } if method.profile == QueryProfile::DefaultGraph => {
-            return Err(Rejection::UnsupportedQuery);
-        }
         // Only the verifier supplies this graph. Its patterns (even wildcards)
         // do not require disclosure of any optional credential statements.
         G::Graph {

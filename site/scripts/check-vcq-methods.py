@@ -913,7 +913,7 @@ def samples():
         yield name, ([good], [change(good, mode=other), change(good, resultKind="exact"),
                               change(good, suite="bbs-2023"), change(good, inProofHash=SHA256)])
     kind_iri = "https://licensing.example/vocab#DrivingLicence"
-    columns = {"profile": "algebra-bn254-v13", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
+    columns = {"profile": "algebra-bn254-v14", "schema": kind_iri, "columnSchema": list(b"LICENCE3"),
                "allowedTypes": [kind_iri], "maxCredentials": 2, "minCredentials": 1}
     common = [
         change(columns, maxCredentials=5),

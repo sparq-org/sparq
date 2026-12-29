@@ -4,6 +4,7 @@
 mod admission;
 mod artifacts;
 mod conditions;
+pub mod joint;
 mod plan;
 mod prover;
 mod pseudonym;
@@ -109,6 +110,8 @@ pub enum Error {
     Replay,
     Store,
     Encoding,
+    /// Another computing party disagrees, sent bad data or went away.
+    Peer,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl Error {

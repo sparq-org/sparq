@@ -257,17 +257,19 @@ struct VerifiedView {
     canonical: String,
 }
 
-fn order(views: &mut [VerifiedView], method: Reevaluation) -> Outcome<()> {
+/// The issuer and canonical statements of one authenticated document.
+type Document = (NamedNode, Vec<Triple>);
+
+fn order(views: &mut [VerifiedView], suite: SdCryptosuite) -> Outcome<()> {
     // Each frame uses one suite. Baseline BBS has no proof-scoped key, so
     // each authenticated issuer can contribute only one credential.
     let mut identities = std::collections::HashSet::new();
     for view in views.iter() {
-        let identity: &[u8] = match method {
-            Reevaluation::Full(_) => &view.hash,
-            Reevaluation::Selective(SdCryptosuite::EcdsaSd2023) => {
+        let identity: &[u8] = match suite {
+            SdCryptosuite::EcdsaSd2023 => {
                 view.scoped_key.as_deref().ok_or(Rejection::Credential)?
             }
-            Reevaluation::Selective(SdCryptosuite::Bbs2023) => view.issuer.as_str().as_bytes(),
+            SdCryptosuite::Bbs2023 => view.issuer.as_str().as_bytes(),
         };
         if !identities.insert(identity) {
             return Err(Rejection::Credential);
@@ -286,32 +288,34 @@ fn evaluate(
     if data.salt == [0; 32] {
         return Err(Rejection::Credential);
     }
-    let (entries, full_commitment) = match method {
+    match method {
         Reevaluation::Full(suite) => {
-            // Use V5's authenticated graphs directly, including expanded vc+jwt payloads.
+            // Use V5's authenticated graphs directly, including expanded vc+jwt
+            // payloads, in the commitment's order. V5 also requires a
+            // credentialSubject on the root.
             let (commitment, documents) =
                 auth::disclosed_documents(data, &req.issuer_policy(suite), &digest)
                     .map_err(|_| Rejection::Credential)?;
-            let entries = documents
+            let documents = documents
                 .into_iter()
-                .map(|quads| {
-                    let doc: Vec<_> = quads.into_iter().map(Triple::from).collect();
-                    view(&doc, |_| Ok(None))
-                })
+                .map(|quads| whole(quads.into_iter().map(Triple::from).collect()))
                 .collect::<Outcome<_>>()?;
-            (entries, Some(commitment))
+            Ok((answer(req, digest, documents)?, commitment))
         }
         Reevaluation::Selective(suite) => {
             auth::check_rdf_sizes(&data.credentials).map_err(|_| Rejection::Capacity)?;
-            let entries = data
+            let views = data
                 .credentials
                 .iter()
                 .map(|credential| selective_view(req, credential, digest, suite))
                 .collect::<Outcome<_>>()?;
-            (entries, None)
+            answer_views(req, digest, data.salt, views, suite)
         }
-    };
-    answer(req, digest, data.salt, entries, method, full_commitment)
+    }
+}
+
+fn whole(doc: Vec<Triple>) -> Outcome<Document> {
+    Ok((credential_root(&doc)?.1, doc))
 }
 
 fn selective_view(
@@ -321,18 +325,9 @@ fn selective_view(
     suite: SdCryptosuite,
 ) -> Outcome<VerifiedView> {
     let doc = parse(&credential.document)?;
-    view(&doc, |issuer| {
-        verify_sd(req, credential, &doc, issuer, suite, digest)
-    })
-}
-
-fn view(
-    doc: &[Triple],
-    verify: impl FnOnce(&NamedNode) -> Outcome<Option<Vec<u8>>>,
-) -> Outcome<VerifiedView> {
-    let canonical = sd::canonical(doc)?;
-    let (_, issuer) = credential_root(doc)?;
-    let scoped_key = verify(&issuer)?;
+    let canonical = sd::canonical(&doc)?;
+    let (_, issuer) = credential_root(&doc)?;
+    let scoped_key = verify_sd(req, credential, &doc, &issuer, suite, digest)?;
     Ok(VerifiedView {
         hash: Sha256::digest(&canonical).into(),
         scoped_key,
@@ -341,35 +336,38 @@ fn view(
     })
 }
 
-fn answer(
+fn answer_views(
     req: &Request,
     digest: Digest,
     salt: Digest,
-    mut entries: Vec<VerifiedView>,
-    method: Reevaluation,
-    full_commitment: Option<Digest>,
+    mut views: Vec<VerifiedView>,
+    suite: SdCryptosuite,
 ) -> Outcome<(Answer, Digest)> {
-    order(&mut entries, method)?;
-    let commitment = if let Some(full) = full_commitment {
-        full
-    } else {
-        let mut hash = Sha256::new();
-        hash.update(b"sparq:selective-disclosure:v1\0");
-        hash.update(salt);
-        for entry in &entries {
-            hash.update(entry.hash);
-        }
-        hash.finalize().into()
-    };
+    order(&mut views, suite)?;
+    let mut hash = Sha256::new();
+    hash.update(b"sparq:selective-disclosure:v1\0");
+    hash.update(salt);
+    for view in &views {
+        hash.update(view.hash);
+    }
+    let documents = views
+        .into_iter()
+        .map(|view| Ok((view.issuer, parse(&view.canonical)?)))
+        .collect::<Outcome<_>>()?;
+    Ok((answer(req, digest, documents)?, hash.finalize().into()))
+}
+
+/// Evaluate the query over documents in the order of the input commitment.
+fn answer(req: &Request, digest: Digest, documents: Vec<Document>) -> Outcome<Answer> {
     let mut dataset = Graph::new();
     let mut issuers = Graph::new();
-    for (i, entry) in entries.into_iter().enumerate() {
+    for (i, (issuer, doc)) in documents.into_iter().enumerate() {
         let graph = credential_graph(digest, u32::try_from(i).map_err(|_| Rejection::Capacity)?)
             .map_err(|_| Rejection::Credential)?;
         let name = BlankNode::new(format!("g{}", multibase(&graph.enc)))
             .map_err(|_| Rejection::Credential)?;
         let mut claims = Graph::new();
-        for t in parse(&entry.canonical)? {
+        for t in doc {
             let scoped = relabel(&t, |b| {
                 BlankNode::new(format!("c{}_{}", graph.scope, b.as_str()))
                     .map_err(|_| Rejection::Credential)
@@ -388,7 +386,7 @@ fn answer(
             .add_named(name.clone().into(), claims)
             .map_err(|_| Rejection::Credential)?;
         issuers
-            .insert_triple(name, named(VERIFIED_ISSUER)?, entry.issuer)
+            .insert_triple(name, named(VERIFIED_ISSUER)?, issuer)
             .map_err(|_| Rejection::Credential)?;
     }
     dataset
@@ -402,30 +400,50 @@ fn answer(
         ebv_semantics: Some(auth::EBV_SEMANTICS),
         ..Default::default()
     };
-    let answer = if matches!(query, spargebra::Query::Ask { .. }) {
-        Answer::Ask(
+    if matches!(query, spargebra::Query::Ask { .. }) {
+        Ok(Answer::Ask(
             sparq_engine::ask_with_budget(&dataset, &req.query, &budget)
                 .map_err(|_| Rejection::UnsupportedQuery)?,
-        )
+        ))
     } else {
         let result = sparq_engine::query_with_budget(&dataset, &req.query, &budget)
             .map_err(|_| Rejection::UnsupportedQuery)?;
-        let mut rows: Vec<_> = result
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|t| t.as_ref().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        rows.sort();
-        Answer::Select {
+        let mut rows = result.rows;
+        rows.sort_by_cached_key(|row| row_key(row));
+        Ok(Answer::Select {
             variables: result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
-            rows,
-        }
+            rows: rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().map(ToString::to_string))
+                        .collect()
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The canonical row order: cells in projection order, unbound first, then
+/// blank nodes, IRIs, literals and triple terms, each kind by its N-Triples
+/// text. Blank nodes compare equal until the whole row ties, and then by label.
+fn row_key(row: &[Option<Term>]) -> (Vec<(u8, String)>, Vec<Option<String>>) {
+    let label = |cell: &Option<Term>| match cell {
+        Some(Term::BlankNode(node)) => Some(node.as_str().to_owned()),
+        _ => None,
     };
-    Ok((answer, commitment))
+    let term = |cell: &Option<Term>| match cell {
+        None => (0, String::new()),
+        Some(Term::BlankNode(_)) => (1, String::new()),
+        Some(iri @ Term::NamedNode(_)) => (2, iri.to_string()),
+        Some(literal @ Term::Literal(_)) => (3, literal.to_string()),
+        // Admitted credentials hold no triple terms, so no row does either.
+        Some(triple @ Term::Triple(_)) => (4, triple.to_string()),
+    };
+    (
+        row.iter().map(term).collect(),
+        row.iter().map(label).collect(),
+    )
 }
 
 type Derived = (SignedCredential, VerifiedView);
@@ -495,7 +513,6 @@ fn select_bbs(
             .map(|(group, j)| group[j].derive_bbs(&digest, &select))
             .collect();
     }
-    let method = SELECTIVE_DISCLOSURE_BBS;
     // Derive and verify each credential once, when a choice first needs it.
     let mut derived: Vec<Vec<Option<Outcome<Derived>>>> =
         groups.iter().map(|group| vec![None; group.len()]).collect();
@@ -520,7 +537,7 @@ fn select_bbs(
             let (credentials, views): (Vec<_>, Vec<_>) = candidate.into_iter().unzip();
             auth::check_rdf_sizes(&credentials).map_err(|_| Rejection::Capacity)?;
             Ok((
-                answer(req, digest, salt, views, method, None)?.0,
+                answer_views(req, digest, salt, views, SdCryptosuite::Bbs2023)?.0,
                 credentials,
             ))
         });
@@ -565,7 +582,7 @@ impl ProofMethod for Reevaluation {
     fn declaration(&self) -> Declaration {
         let (iri, suite, disclosure) = match self {
             Self::Full(suite) => (
-                "urn:sparq:vcq:method:full-disclosure:v1",
+                "urn:sparq:vcq:method:full-disclosure:v4",
                 suite.name(),
                 Disclosure::Credentials,
             ),
@@ -580,13 +597,18 @@ impl ProofMethod for Reevaluation {
             Self::Full(_) => (QueryProfile::CredentialGraphs, ResultKind::Exact),
             Self::Selective(_) => (QueryProfile::PositiveDisclosed, ResultKind::Contained),
         };
+        let mode = match self {
+            Self::Full(suite) => Mode::of_credentials(*suite),
+            Self::Selective(SdCryptosuite::EcdsaSd2023) => Mode::Revealed,
+            Self::Selective(SdCryptosuite::Bbs2023) => Mode::Hidden,
+        };
         Declaration {
             iri,
             suite,
             disclosure,
             profile,
             result_kind,
-            mode: Mode::Disclosed,
+            mode,
             verification_key: vec![],
             parameters: BTreeMap::new(),
         }
@@ -664,6 +686,36 @@ mod tests {
     }
 
     #[test]
+    fn row_order_ranks_kinds_and_reads_blank_labels_last() {
+        let blank = |label: &str| Some(Term::from(BlankNode::new(label).unwrap()));
+        let iri = |iri: &str| Some(Term::from(named(iri).unwrap()));
+        let text = |text: &str| Some(Term::from(oxrdf::Literal::new_simple_literal(text)));
+        // The first column decides before the second. Blank nodes tie there,
+        // so the second cell decides before any label does.
+        let ordered = [
+            [None, text("z")],
+            [blank("c0_b"), None],
+            [blank("c0_b"), blank("c0_a")],
+            [blank("c1_a"), blank("c0_a")],
+            [blank("c0_a"), iri("urn:a")],
+            [iri("urn:a1"), None],
+            // `>` closes the shorter IRI and sorts after `1`.
+            [iri("urn:a"), None],
+            [text("a"), None],
+            [text("b"), None],
+        ];
+        for i in 0..ordered.len() {
+            for j in 0..ordered.len() {
+                assert_eq!(
+                    row_key(&ordered[i]).cmp(&row_key(&ordered[j])),
+                    i.cmp(&j),
+                    "{i} {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn view_order_uses_the_hash_before_the_scoped_key() {
         let entry = |hash, key| VerifiedView {
             hash: [hash; 32],
@@ -672,19 +724,11 @@ mod tests {
             canonical: String::new(),
         };
         let mut entries = [entry(2, 1), entry(1, 3), entry(1, 2)];
-        order(&mut entries, SELECTIVE_DISCLOSURE).unwrap();
+        order(&mut entries, SdCryptosuite::EcdsaSd2023).unwrap();
         assert_eq!(entries.map(|e| e.scoped_key.unwrap()[0]), [2, 3, 1]);
         let mut repeated = [entry(1, 1), entry(2, 2), entry(3, 1)];
         assert_eq!(
-            order(&mut repeated, SELECTIVE_DISCLOSURE),
-            Err(Rejection::Credential)
-        );
-        let mut complete = [entry(2, 1), entry(2, 2)];
-        for e in &mut complete {
-            e.scoped_key = None;
-        }
-        assert_eq!(
-            order(&mut complete, FULL_DISCLOSURE),
+            order(&mut repeated, SdCryptosuite::EcdsaSd2023),
             Err(Rejection::Credential)
         );
     }
