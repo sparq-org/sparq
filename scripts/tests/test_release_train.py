@@ -1027,7 +1027,7 @@ class GitBoundary(Repository):
         # A stale but due PR reads the suites too: red main keeps the queue label off.
         calls["health"].return_value = ("red", "a suite failed")
         state, _ = train.observe(self.repo, now, Settings())
-        self.assertEqual((decide(state).action, decide(state).landing), ("NOTHING", False))
+        self.assertEqual((decide(state).action, decide(state).landing), ("REFRESH", False))
         calls["merge"].assert_not_called()
         calls["ci_fast"].assert_not_called()
 

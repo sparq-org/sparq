@@ -329,7 +329,12 @@ def observe(repo, now, settings, version=None, immediate=False, *, main=None):
         and not github.vetoed(proposal.reviews, settings.maintainer)
     ):
         health, note = github.health()
-        if proposal.current and proposal.mergeable and proposal.checks_passed and health == main_health.PASSED:
+        if (
+            proposal.current
+            and proposal.mergeable
+            and proposal.checks_passed
+            and health == main_health.PASSED
+        ):
             if target != plan.version:
                 plan = prepare.prepare(repo, main, target, now.date())
             ok = interval(repo, plan, now)
