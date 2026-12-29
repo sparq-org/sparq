@@ -695,6 +695,11 @@ mod tests {
                 "SPARQL UPDATE",
             ),
             ("ADD DEFAULT TO <urn:g>", "SPARQL UPDATE"),
+            // A copy onto itself is no operation.
+            (
+                "INSERT DATA { <urn:s> <urn:p> 1 } ; ADD DEFAULT TO DEFAULT",
+                "INSERT DATA",
+            ),
         ] {
             let derivation = derive_update(&mut Graph::new(), text, cfg()).unwrap();
             assert_eq!(derivation.kind, label, "{text}");

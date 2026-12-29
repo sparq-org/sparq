@@ -674,8 +674,10 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
     Ok(())
 }
 
-fn operation_base(update: &Update, index: usize) -> crate::exec::QueryBaseGuard {
-    crate::exec::set_query_base(update.base_of(index).map(|iri| iri.as_str()))
+/// Installs the base of operation `index` where it differs from the one the
+/// whole update shares, which the caller installs once.
+fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBaseGuard> {
+    update.operation_bases.get(index).map(crate::exec::query_base_worker_install)
 }
 
 /// The shared rebuild loop over an ALREADY-PARSED `Update` (decode → apply ops →
@@ -687,6 +689,7 @@ fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     graph.check_writable()?;
     crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, || {
         let mut ds = Dataset::decode(graph);
+        let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
         for (index, op) in upd.operations.iter().enumerate() {
             let _base = operation_base(upd, index);
             apply_op(&mut ds, op)?;
@@ -956,7 +959,8 @@ pub fn where_update_effects(
     require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let (dels, inss) = crate::exec::budget::with_budget(budget, || {
-        let _base = operation_base(upd, 0);
+        let base = upd.operation_bases.first().unwrap_or(&upd.base_iri);
+        let _base = crate::exec::query_base_worker_install(base);
         instantiate_on_store(graph, using.as_ref(), delete, insert, pattern)
     })?;
     let mut effects = Vec::new();
@@ -1038,6 +1042,7 @@ fn apply_update_in_place(
     mut sink: EffectSink,
     mut authorize: Option<&mut WriteAuthorizer<'_>>,
 ) -> Result<(), String> {
+    let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
     for (index, op) in upd.operations.iter().enumerate() {
         let _base = operation_base(upd, index);
         match op {
@@ -1924,6 +1929,19 @@ mod tests {
         update_in_place(&mut graph, request).unwrap();
         assert!(crate::ask(&graph, expected).unwrap());
         assert!(crate::ask(&update(&Graph::new(), request).unwrap(), expected).unwrap());
+    }
+
+    #[test]
+    fn a_shared_base_is_installed_once() {
+        for (request, per_operation) in [
+            ("BASE <http://e/> CLEAR ALL ; INSERT DATA {} ; CLEAR ALL", false),
+            ("BASE <http://e/> CLEAR ALL ; BASE <http://f/> CLEAR ALL", true),
+        ] {
+            let update = parse_update_rec2013(request).unwrap();
+            for index in 0..update.operations.len() {
+                assert_eq!(operation_base(&update, index).is_some(), per_operation);
+            }
+        }
     }
 
     #[test]

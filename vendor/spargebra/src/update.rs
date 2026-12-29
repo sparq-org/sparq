@@ -24,6 +24,7 @@ pub struct Update {
     /// The [update operations](https://www.w3.org/TR/sparql11-update/#formalModelGraphUpdate).
     pub operations: Vec<GraphUpdateOperation>,
     /// One base per operation, or empty when all use `base_iri`.
+    /// SPARQL cannot unset a base, so `None` never follows a base.
     pub operation_bases: Vec<Option<Iri<String>>>,
 }
 
