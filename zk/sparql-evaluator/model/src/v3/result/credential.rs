@@ -18,6 +18,29 @@ fn blank_tie(a: &[Option<Term>], b: &[Option<Term>]) -> bool {
         })
 }
 
+// Whether the order of tied rows can change the numbered table. It cannot if
+// each blank node in those rows occurs only once in the whole table.
+fn order_shows(rows: &[Vec<Option<Term>>]) -> bool {
+    let mut tied = Vec::new();
+    for (i, w) in rows.windows(2).enumerate() {
+        if blank_tie(&w[0], &w[1]) {
+            tied.extend([i, i + 1]);
+        }
+    }
+    if tied.is_empty() {
+        return false;
+    }
+    let mut uses = BTreeMap::new();
+    for cell in rows.iter().flatten().flatten() {
+        if let Term::BlankNode(node) = cell {
+            *uses.entry(node.as_str()).or_insert(0_usize) += 1;
+        }
+    }
+    tied.into_iter()
+        .flat_map(|i| rows[i].iter().flatten())
+        .any(|cell| matches!(cell, Term::BlankNode(node) if uses.get(node.as_str()) != Some(&1)))
+}
+
 fn parse_cell(text: &str) -> Result<Term, Rejected> {
     // oxrdf trims whitespace and descends into triple terms. Keep the parser
     // on its non-recursive paths even for a noncanonical spelling.
@@ -32,7 +55,7 @@ fn order_bag(
     policy: &CanonicalizationPolicy,
 ) -> Result<Vec<Vec<Option<Term>>>, Rejected> {
     table.rows.sort_unstable_by(|a, b| row_order(a, b, None));
-    if !table.rows.windows(2).any(|w| blank_tie(&w[0], &w[1])) {
+    if !order_shows(&table.rows) {
         return Ok(table.rows);
     }
     // Keep V3's bounded issuer and the exact guest's source intact.
@@ -55,9 +78,9 @@ fn order_bag(
 
 /// Encode a SELECT table evaluated with [`sparq_engine::QueryBudget::canonical_answers`].
 /// Pass the outer SELECT pattern. ORDER BY keeps the engine's sequence, including
-/// the order of the credential's own labels on otherwise tied rows. Unordered
-/// bags use whole-table RDFC-1.0 labels only to break such ties. In either case
-/// the public labels follow first occurrence in the final table.
+/// the order of the credential's own labels on otherwise tied rows. Bags break
+/// such ties by whole-table RDFC-1.0 labels if one of their blank nodes occurs
+/// more than once. The public labels follow first occurrence in the final table.
 ///
 /// # Errors
 /// Rejects invalid cells, inconsistent widths and exhausted encoding limits.

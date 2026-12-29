@@ -90,13 +90,14 @@ evidence hooks on the trait alone do not implement the protocol checks.
 Full disclosure, disclosed re-evaluation, TEE and zkVM share
 [canonical SELECT answers](../zk-query-proofs/references/authenticated-rdf-model.md#select-results).
 An absent time zone means UTC. Bags sort by projected terms and use bounded
-RDFC-1.0 only for blank-node ties. Read `_:b0`, `_:b1`, … as first occurrences
+RDFC-1.0 for blank-node ties where the order could show. Read `_:b0`, `_:b1`, … as first occurrences
 in final row and column order. With `ORDER BY` in the underlying evaluator,
 rows tied on every key and differing only in blank nodes reveal the order of
 the credential's own labels. `verify` rejects malformed tables with
-`Rejection::ResultForm`. The exact method and the zkRDF matches profiles use the
-same row order, except that the exact method proves its own sequence for
-`ORDER BY`. The circuit keeps its own row order and blank numbering.
+`Rejection::ResultForm`. The exact method and compact zkRDF matches use the same row
+order, but the exact method has its own sequence for `ORDER BY`, which its
+verifier checks. Ordered and typed zkRDF matches show the sequence of their
+proofs. The circuit keeps its own row order and blank numbering.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one

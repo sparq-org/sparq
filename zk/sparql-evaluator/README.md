@@ -444,7 +444,7 @@ wallet-completeness claim. See the
 
 V5 uses [canonical SELECT results](../../skills/zk-query-proofs/references/authenticated-rdf-model.md#select-results)
 and interprets missing time zones as UTC. Bags keep duplicates, sort by
-projected terms and use the bounded RDFC-1.0 table only for blank-node ties.
+projected terms and use the bounded RDFC-1.0 table for blank-node ties where the order could show.
 With `ORDER BY`, rows tied on every key and differing only in blank nodes
 follow the credential's own label order. That order is visible. Numbering
 starts at `_:b0` on first use in the final rows and columns. The exact V3

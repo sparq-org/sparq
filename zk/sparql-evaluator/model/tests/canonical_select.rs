@@ -109,8 +109,8 @@ fn every_row_has_a_cell_for_each_variable() {
 }
 
 #[test]
-fn only_ties_require_rdfc_capacity() {
-    let encode = |second: &str, policy: CanonicalizationPolicy| {
+fn only_ties_with_a_repeated_blank_node_require_rdfc_capacity() {
+    let encode = |second: &str, last: Option<&str>, policy: CanonicalizationPolicy| {
         let row = |node: &str, text: &str| {
             vec![
                 Some(Term::BlankNode(BlankNode::new(node).unwrap())),
@@ -122,7 +122,10 @@ fn only_ties_require_rdfc_capacity() {
             // A string sort of the intermediate RDFC table puts the IRI first.
             rows: vec![
                 row("z", second),
-                vec![Some("<urn:i>".parse().unwrap()), None],
+                vec![
+                    Some("<urn:i>".parse().unwrap()),
+                    last.map(|node| Term::BlankNode(BlankNode::new(node).unwrap())),
+                ],
                 row("a", "x"),
             ],
         };
@@ -137,7 +140,14 @@ fn only_ties_require_rdfc_capacity() {
             vec![Some("<urn:i>".into()), None],
         ],
     };
-    assert_eq!(encode("x", Default::default()), Ok(expected("x")));
+    // The two tied nodes differ: one occurs again in the last row. Renaming
+    // the nodes does not change the table.
+    let repeated = encode("x", Some("a"), Default::default()).unwrap();
+    assert_eq!(
+        encode("x", Some("z"), Default::default()),
+        Ok(repeated.clone())
+    );
+    assert_ne!(repeated, expected("x"));
     for policy in [
         CanonicalizationPolicy {
             max_quads: 1,
@@ -156,10 +166,40 @@ fn only_ties_require_rdfc_capacity() {
             ..Default::default()
         },
     ] {
-        // Two different nodes alone do not require the issuer.
-        assert_eq!(encode("y", policy.clone()), Ok(expected("y")));
-        assert!(encode("x", policy.clone()).is_err(), "{policy:?}");
+        // Neither different rows nor ties between nodes that occur only once
+        // require the issuer.
+        assert_eq!(encode("y", None, policy.clone()), Ok(expected("y")));
+        assert_eq!(encode("x", None, policy.clone()), Ok(expected("x")));
+        assert!(
+            encode("x", Some("a"), policy.clone()).is_err(),
+            "{policy:?}"
+        );
     }
+}
+
+#[test]
+fn many_unnamed_subjects_do_not_exhaust_the_issuer() {
+    let rows = |names: &mut dyn Iterator<Item = usize>| QueryResult {
+        vars: [Variable::new("x").unwrap()].into(),
+        rows: names
+            .map(|i| {
+                vec![Some(Term::BlankNode(
+                    BlankNode::new(format!("n{i}")).unwrap(),
+                ))]
+            })
+            .collect(),
+    };
+    let encode =
+        |table| canonical_select(table, &GraphPattern::default(), &Default::default()).unwrap();
+    let CanonicalResult::Select { rows: cells, .. } = encode(rows(&mut (0..500))) else {
+        panic!("expected SELECT")
+    };
+    assert_eq!(cells.len(), 500);
+    assert_eq!(cells[499], [Some("_:b499".into())]);
+    assert_eq!(
+        encode(rows(&mut (0..500))),
+        encode(rows(&mut (0..500).rev()))
+    );
 }
 
 #[test]
