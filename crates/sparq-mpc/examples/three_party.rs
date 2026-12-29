@@ -18,7 +18,7 @@
 //!
 //! A holder's folder has tab-separated files without a header. A missing file is an empty table.
 //!
-//! - `fact.tsv`: one key for each join, the group number, the value.
+//! - `fact.tsv`: one key per join, an identity key for `distinct facts`, the group number, the value.
 //! - `register-0.tsv`, `register-1.tsv`, …: the key and the amount.
 //!
 //! A key is an RDF term as N-Triples writes it. For `local`, `FOLDER` has one folder `holder-H` for
@@ -31,6 +31,8 @@
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
+//! Use one register line per explicit block in text order, then one per EXISTS or NOT EXISTS.
+//! The identity step takes no extra register limits or file.
 //! One optional line `layout columns` or `layout rows` forces the layout.
 //! Holders and parties compare the query and the ordered group list through the plan.
 //! Use identical query bytes, including white space.
@@ -210,11 +212,12 @@ fn read_table<T: Send>(
 
 fn read_rows(folder: &Path, plan: &Plan) -> Result<HolderRows> {
     let joins = plan.query().joins.len();
-    let fact = read_table(folder, "fact.tsv", joins + 2, |cells| {
+    let keys = joins + usize::from(plan.query().distinct);
+    let fact = read_table(folder, "fact.tsv", keys + 2, |cells| {
         Ok(FactRow {
-            keys: cells[..joins].iter().map(|k| JoinKey::of_term(k)).collect(),
-            group: cells[joins].parse()?,
-            value: cells[joins + 1].parse()?,
+            keys: cells[..keys].iter().map(|k| JoinKey::of_term(k)).collect(),
+            group: cells[keys].parse()?,
+            value: cells[keys + 1].parse()?,
         })
     })?;
     let mut registers = vec![];
@@ -427,6 +430,12 @@ fn tsv_preserves_order_and_reports_the_first_bad_line() {
     fs::write(&fact, "").unwrap();
     fs::write(&register, "a\t1\nb\nc\tbad\n").unwrap();
     assert_eq!(error(), "register-0.tsv, line 2: not 2 columns");
+    let distinct = Plan::from_text(&plan.to_text().replace("register once", "distinct facts\nregister absent")).unwrap();
+    fs::write(&fact, "<urn:k>\t<urn:id>\t0\t9\n").unwrap();
+    fs::write(&register, "<urn:k>\t0\n").unwrap();
+    let rows = read_rows(&folder, &distinct).unwrap();
+    assert!(rows.fact[0].keys == [JoinKey::of_term("<urn:k>"), JoinKey::of_term("<urn:id>")]);
+    assert_eq!((rows.fact[0].value, rows.registers.len()), (9, 1));
     fs::remove_file(fact).unwrap();
     fs::remove_file(register).unwrap();
     fs::remove_dir(folder).unwrap();
