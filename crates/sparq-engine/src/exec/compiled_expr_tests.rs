@@ -447,6 +447,11 @@ pub(super) fn record_operand(expr: &CompiledExpr) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) fn take_column_visits() -> usize {
+    COLUMN_VISITS.take()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn assert_borrowed_comparison(
     graph: &Graph,
     local: &LocalVocab,

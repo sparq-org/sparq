@@ -5,8 +5,9 @@
 # must produce a clean Err or bounded behaviour, never a panic, OOM/overflow abort,
 # or UB"; libFuzzer reports any crash and the run fails with the reproducer.
 #
-# WHEN: nightly (04:23 UTC, `NIGHTLY_SECS` of randomized fuzzing per target) and on
-# manual dispatch (`MAIN_SECS` per target). It does not run on pull requests; the one
+# WHEN: on main at most once a day, when a crate or a target changed since its last run, and once
+# a week anyway, because every run searches new inputs (ci/post-merge.toml, `NIGHTLY_SECS` of
+# randomized fuzzing per target); and on manual dispatch (`MAIN_SECS` per target). It does not run on pull requests; the one
 # required PR check is ci-fast (docs/branch-protection.md). To fuzz a branch before
 # merging: `gh workflow run fuzz.yml --ref <branch>`.
 #
@@ -32,16 +33,13 @@ name: fuzz
 
 on:
   workflow_dispatch:
-  # 04:23 UTC, offset from ci.yml's 03:17 so the two heavy nightly lanes do not contend.
-  schedule:
-    - cron: "23 4 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,6 +59,9 @@ jobs:
   fuzz:
     name: cargo-fuzz (parsers + mmap loader, bounded)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-fuzz', github.run_id) }}
+      queue: max
     # LEAST-PRIVILEGE: this job compiles and executes the fuzz targets, so it holds no
     # elevated scope (top-level `contents: read`). Only nightly-alerts.yml writes issues.
     # Ceiling above the worst case (nightly: 13 targets × 240s ≈ 52 min + build) so a
@@ -153,20 +154,20 @@ jobs:
           key: fuzz-corpus-v1-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-v1-
-      # Per-target budget: the nightly schedule gets NIGHTLY_SECS, a manual dispatch
-      # MAIN_SECS. (The run step still understands mode=replay, a deterministic
+      # Per-target budget: the run that post-merge.yml starts gets NIGHTLY_SECS, a person's
+      # dispatch MAIN_SECS. (The run step still understands mode=replay, a deterministic
       # `-runs=0` corpus replay, for local use; CI always runs randomized search.)
       - name: Pick the per-target budget for this trigger
         id: budget
         run: |
           set -euo pipefail
-          case "${{ github.event_name }}" in
-            schedule) secs="$NIGHTLY_SECS" ;;
-            *)        secs="$MAIN_SECS" ;;
+          case "$GITHUB_ACTOR" in
+            "github-actions[bot]") secs="$NIGHTLY_SECS" ;;
+            *)                     secs="$MAIN_SECS" ;;
           esac
           echo "secs=$secs" >> "$GITHUB_OUTPUT"
           echo "mode=fuzz" >> "$GITHUB_OUTPUT"
-          echo "Per-target fuzz for '${{ github.event_name }}': budget=${secs}s"
+          echo "Per-target fuzz for a run started by $GITHUB_ACTOR: budget=${secs}s"
       # Build every target ONCE up front so a compile error is reported distinctly
       # from a fuzzing crash, and the per-target runs below reuse the artifacts.
       - name: Build fuzz targets
@@ -278,6 +279,9 @@ jobs:
   differential-smoke:
     name: differential smoke (sparq vs Oxigraph, fixed regression windows)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-differential-smoke', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
