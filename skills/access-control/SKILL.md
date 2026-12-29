@@ -713,9 +713,12 @@ is promised as semver-stable is the maintainer's decision and is recorded in
    the answers current. After an edit through `graph_unchecked_mut` the previous answers stand
    until the next `materialize_*` or `rematerialize_after_edit` call.
 6. **`query_as`, `accessible` and `decide` agree.** For every stored graph, `query_as` sees it
-   exactly when `accessible` lists it and `decide` allows it, in every mode. One exception:
+   exactly when `accessible` lists it and `decide` allows it, in every mode. Two exceptions:
    when no container of a resource has an ACL, `decide` denies the resource's own ACL document
-   with `AclStatus::NoAcl`, also to a session with Control on the resource.
+   with `AclStatus::NoAcl`, also to a session with Control on the resource; and with an
+   attached rule on part of a graph (`odrl-bridge` with `pattern-scope`, "From ODRL rules"
+   below), `query_as` answers with the part that is visible while the other two decide on the
+   whole graph.
 7. **A resource that is not stored is denied.** Ask `decide_create` on the container before
    creating one. To delete, ask `decide_removal` on the resource and also `decide` for Write
    on its container. Write does not imply Append in these calls: where WAC accepts either,
@@ -1709,7 +1712,8 @@ graph-granular enforcement walk is reused unchanged.
   `ScopedDataset::{query, query_json, ask, view}` on the same `wrap_read`/empty-default
   path as `query_as`. It is a **snapshot**: after a write, ask for a new one. Asking is
   cheap, because replicas are cached per (graph, scope), shared between sessions, and
-  rebuilt only when that graph, or an access-control document, was written.
+  rebuilt only when that graph was written, or a document the authorization view is
+  built from (access-control and group documents).
 - `GraphScope::and(&other)` — what both scopes leave visible.
 
 **From ODRL rules (`odrl-bridge` too, issue #2730).**

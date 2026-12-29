@@ -42,8 +42,9 @@
 //! # Cost
 //!
 //! Replicas and assembled datasets are cached (`scope_cache`): sessions with the same
-//! scopes share them, and a write rebuilds only the replicas of the graphs it changed. An
-//! accepted write to an access-control document rebuilds them all.
+//! scopes share them, and a write rebuilds only the replicas of the graphs it changed. A
+//! write that rebuilds the authorization view (an access-control or group document)
+//! rebuilds them all.
 //! A [`ScopedDataset`] itself is a snapshot: it never sees a later write, so ask the store
 //! for a new one after writing.
 
