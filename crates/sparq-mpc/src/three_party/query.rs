@@ -75,6 +75,14 @@ pub struct Outcome {
 }
 
 /// Runs the plan. `holders[h]` leads to holder `h`.
+///
+/// All links are read at the same time. So an error of one holder is returned only after all others
+/// have sent their inputs or closed their links, and a holder that stays silent keeps the party
+/// waiting. Set a time limit outside if this matters.
+///
+/// Call this from an ordinary thread. The work then uses the global thread pool of rayon. On a
+/// worker thread of rayon, also inside `ThreadPool::install`, the result is the same but the links are
+/// read one after another, which is slower.
 pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outcome, MpcError> {
     if holders.len() != plan.holders() {
         return Err(MpcError::Protocol(

@@ -171,10 +171,16 @@ impl Drop for Link {
 ///
 /// Reading several links takes this: a link that nobody reads stalls as soon as the buffers of the
 /// system are full, also while another link has nothing to send.
+///
+/// On a worker thread of rayon the tasks run one after another. Otherwise they could wait for a free
+/// worker while this one waits for them.
 pub(crate) fn at_the_same_time<I: Send, T: Send>(
     items: impl IntoIterator<Item = I>,
     task: impl Fn(I) -> Result<T, MpcError> + Sync,
 ) -> Result<Vec<T>, MpcError> {
+    if rayon::current_thread_index().is_some() {
+        return items.into_iter().map(task).collect();
+    }
     let task = &task;
     let results: Vec<Result<T, MpcError>> = std::thread::scope(|scope| {
         let mut items = items.into_iter();

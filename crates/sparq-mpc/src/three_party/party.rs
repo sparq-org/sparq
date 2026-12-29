@@ -198,15 +198,19 @@ impl Party {
             0 => Ok(vec![]),
             _ => link.receive(len),
         };
-        // At the same time: a link that nobody reads stalls once its buffers are full.
-        let links = [
-            (&mut self.next, round.from_next),
-            (&mut self.previous, round.from_previous),
-        ];
-        let mut heard = at_the_same_time(links, |(link, len)| hear(link, len))?.into_iter();
+        let (n, p) = (round.from_next, round.from_previous);
+        let (next, previous) = if n == 0 || p == 0 {
+            (hear(&mut self.next, n)?, hear(&mut self.previous, p)?)
+        } else {
+            // At the same time: a link that nobody reads stalls once its buffers are full.
+            let links = [(&mut self.next, n), (&mut self.previous, p)];
+            let mut heard = at_the_same_time(links, |(link, len)| hear(link, len))?.into_iter();
+            let mut heard = || heard.next().expect("two links");
+            (heard(), heard())
+        };
         let mut heard = Heard {
-            next: heard.next().expect("two links").into_iter(),
-            previous: heard.next().expect("two links").into_iter(),
+            next: next.into_iter(),
+            previous: previous.into_iter(),
         };
         if let Some((hash, otherwise)) = comparison {
             // Everybody compares with both others, so all three notice any difference.

@@ -812,13 +812,20 @@ const MANY: usize = 1 << 21;
 #[test]
 fn tasks_at_the_same_time_keep_their_order_and_the_first_error() {
     use net::at_the_same_time;
-    // Every task waits for all others, so they have to run together.
-    let barrier = std::sync::Barrier::new(4);
-    let ended = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let started = AtomicUsize::new(0);
+    let ended = AtomicUsize::new(0);
     let run = |failing: &[usize]| {
+        let all = started.load(SeqCst) + 4;
         at_the_same_time(0..4, |i| {
-            barrier.wait();
-            ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Every task waits for all others, so they have to run together.
+            started.fetch_add(1, SeqCst);
+            let begin = std::time::Instant::now();
+            while started.load(SeqCst) < all {
+                assert!(begin.elapsed().as_secs() < 60, "the tasks run in turn");
+                std::thread::yield_now();
+            }
+            ended.fetch_add(1, SeqCst);
             match failing.contains(&i) {
                 true => Err(MpcError::Protocol(format!("task {i}"))),
                 false => Ok(10 * i),
@@ -830,6 +837,18 @@ fn tasks_at_the_same_time_keep_their_order_and_the_first_error() {
     assert!(run(&[0, 2]).unwrap_err().to_string().contains("task 0"));
     assert_eq!(ended.into_inner(), 12);
     assert!(at_the_same_time(0..0, |_| Ok(())).unwrap().is_empty());
+}
+
+#[test]
+fn a_worker_thread_does_the_tasks_itself() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    let threads = pool.unwrap().install(|| {
+        let here = std::thread::current().id();
+        let tasks = net::at_the_same_time(0..3, |_| Ok(std::thread::current().id()));
+        tasks.unwrap().into_iter().map(|id| id == here).collect()
+    });
+    let threads: Vec<bool> = threads;
+    assert_eq!(threads, [true; 3]);
 }
 
 /// One neighbour sends nothing until the other has written a long message.
