@@ -92,6 +92,8 @@ mod gated {
     pub const DL_PROFILE_NEGATIVE_REFUTED: usize = 134;
 
     /// Explicit negations contradicted by membership, plus pipeline errors.
+    /// Most come from a tag that also covers the conclusion, or from a graph without an
+    /// `owl:Ontology` header, which the extractor reads as an ontology without an IRI.
     pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 181;
 
     /// Explicit negations left undecided by extraction or the DL checks.
