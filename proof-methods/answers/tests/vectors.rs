@@ -561,8 +561,9 @@ fn json_and_v5_bind_the_same_mldsa44_verification_method() {
     };
     let verify =
         |vc: &serde_json::Value| verify_vc_json(&vc.to_string(), &contexts, &key.verifying_key());
-    let verified = verify(&vc).unwrap();
+    let (_, verified) = verify(&vc).unwrap();
     assert_eq!(verified.verification_method, method);
+    assert_eq!(verified.issuer.as_deref(), Some("urn:issuer"));
     lookup(&verified.verification_method).unwrap();
     assert!(lookup("alias:one").is_err());
     vc["proof"]["verificationMethod"] = "alias:one".into();
