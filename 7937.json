@@ -9,9 +9,8 @@
  "reruns": 1,
  "built_with": "",
  "fixes_main": "",
- "note": "waiting for ci-fast to finish",
+ "note": "",
  "side_check_ok": "",
- "state": "waiting",
  "requested": [
   52617761408,
   1
