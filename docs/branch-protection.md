@@ -290,7 +290,7 @@ issue per failing workflow, and `scripts/main_health.py` reports every suite's n
 main, the commit it ran on, and the merges since that suite last passed. Run it before
 merging anything else.
 
-**While `ci-fast` is red on main, merge only the fix.** Fix forward if the cause is obvious
+**While `ci-main` is red on main, merge only the fix.** Fix forward if the cause is obvious
 and the fix is small. Otherwise revert: take the suspects `main_health.py` names, `git revert
 <squash commit>` the one that fits (newest first when more than one fits), and merge that as a
 pull request like any other. Reverting is preferred while other work is queued.
