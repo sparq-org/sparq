@@ -1,0 +1,14 @@
+{
+ "pr": 7941,
+ "sha": "5aaec06d31bf57d923fff3f74544e8110360cf3b",
+ "title": "fix(forms): list every edit that a changed form can't carry over",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T21:46:29.817666+00:00",
+ "hold_from": "2026-12-29T21:46:29.817666+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
