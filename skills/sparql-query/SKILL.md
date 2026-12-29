@@ -137,8 +137,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - `sparq_core::hex::{encode, encode_into, decode}` are the shared base16 helpers (lowercase
   `encode`, either case via `encode_into`, case-insensitive `decode` returning `None` on bad input).
 - `sparq_core::json::escape_into(&mut String, &str)` appends JSON string escaping (no quotes) and
-  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; every
-  hand-written JSON serialiser in the workspace (results, reports, explain, change streams) uses them.
+  `sparq_core::json::push_string(&mut String, &str)` appends a quoted JSON string literal; the
+  hand-written JSON serialisers for results, reports, explain and change streams use them. The
+  JSON-LD writers use `sparq_jsonld::json::write_string`.
 - `sparq_core::civil::{days_from_civil, civil_from_days, format_utc}` convert proleptic-Gregorian
   dates to and from days since 1970-01-01 and format epoch seconds as a UTC `xsd:dateTime`
   (`YYYY-MM-DDTHH:MM:SSZ`), dependency-free.
@@ -263,6 +264,13 @@ Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialis
   such as `FROM <urn:g>` supplies a default graph from a visible named graph.
 
 Update (data lives in the default + named graphs):
+
+An operation can end with `;` followed by new `PREFIX` or `BASE` declarations.
+For example, `BASE <http://a/> CLEAR GRAPH <g> ; BASE <b/> CLEAR GRAPH <g>`
+addresses `http://a/g` then `http://a/b/g`. Declarations stay in force until
+replaced. A trailing prologue is valid. A leading `;` or a later `VERSION` is
+a syntax error. Use absolute strings in update expressions such as `IRI("urn:o")`
+and `URI("urn:o")`.
 
 - `update(&Graph, &str) -> Result<Graph, String>` — returns a NEW graph (O(n) rebuild).
 - `update_in_place(&mut Graph, &str) -> Result<(), String>` — incremental delta-overlay, O(batch);
@@ -1203,18 +1211,6 @@ SPARQL Update `USING` identity behavior.
   that the scanned rows collapse to a small fraction of the full join). SP2Bench q09: the 2-branch
   `DISTINCT ?predicate` over persons answers a handful of predicates without materialising the ~77 k-row
   join. Payoff on the canonical perf host is a measurable hypothesis, not a baked-in number.
-- **Characteristic-set anchor-incidence prune** is the opt-in `cs-anchor-incidence` Cargo feature
-  (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that
-  relate at least one anchor member at the join position. It skips absent predicates and checks
-  the remaining blocks exactly. This works for SP2Bench q09 and for probes with a constant
-  subject or object. In `SELECT DISTINCT ?p WHERE { ?person a <urn:Person> . ?person ?p <urn:target> }`,
-  only triples with object `<urn:target>` contribute to the set. The same rule applies to
-  `<urn:source> ?p ?person` and to literal objects.
-  Each pushdown caches sets by anchor, join positions and probe pattern, so UNION branches
-  with different constants get separate sets. For B keys and P distinct graph predicates,
-  the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
-  Non-predicate projections, pending updates and missing index orders use exact evaluation.
-  See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
 - **Bounded string ordering** keeps input order for ties in both directions.
   On native parallel builds a single `?s <urn:p> ?value` pattern with
   `ORDER BY ?value` or `ORDER BY DESC(?value)` and a small LIMIT plus OFFSET
@@ -1411,7 +1407,8 @@ SPARQL Update `USING` identity behavior.
   constant INTO those patterns (turning a post-join FILTER over every enumerated row into a
   constant-seeded indexed scan; `?v` is re-bound via `Extend` so it stays in scope), and **(b)
   anti-join** — `FILTER(!bound(?v), LeftJoin(A, B))` becomes `Minus(A, B)` when `?v` is certain in `B`,
-  absent from `A`, and `A`/`B` share a certain variable. **IRI-only:** rewrite (a) fires ONLY for
+  absent from `A`, and `A`/`B` share a certain variable (no variable of a `SERVICE` is certain: its
+  solutions may omit a binding). **IRI-only:** rewrite (a) fires ONLY for
   `NamedNode` constants (`=` on IRIs is term-identity, so the substitution is exact); a **literal**
   equality (`?v = 1`, `?v = "1"^^xsd:decimal`) is NEVER rewritten — this is the deliberate avoidance
   contract for the open value-equality/decimal bug `sq-lr2ii`. Every rewrite is **bag-result-equivalent**

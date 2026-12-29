@@ -1433,8 +1433,6 @@ impl TripleStore {
     /// (the derived perms are exact by construction). [sq-dzfzq] each derived perm
     /// now costs one single-column sort instead of a full 12-digit one — on wasm, where there
     /// are no threads to hide the work behind, this is the whole saving.
-    /// The wasm bundle byte count changes from the historical value — declared in
-    /// bench/feature-off-declarations/ and bench/perf-baseline.json feature_off_exact.
     #[cfg(not(feature = "parallel"))]
     fn build_raw_perms(mut triples: Vec<[Id; 3]>) -> [PermData; 6] {
         radix_sort_rows(&mut triples);

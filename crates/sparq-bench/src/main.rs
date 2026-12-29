@@ -68,14 +68,16 @@ fn main() {
         return;
     }
 
-    // `sparq-bench fuzz <seed_start> <count> [category]` — differential fuzzer vs
-    // Oxigraph (correctness audit of the optimizations).
+    // sparq-bench fuzz [seed_start] [count] [category] [--jena]
     if args.get(1).map(String::as_str) == Some("fuzz") {
-        let seed_start: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let count: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1000);
-        let category = args.get(4).map(String::as_str).unwrap_or("all");
-        fuzz::run(seed_start, count, category);
-        return;
+        match fuzz::run(&args[2..]) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        }
     }
 
     // `sparq-bench update-fuzz --seed-start N --seed-count M` — SPARQL UPDATE

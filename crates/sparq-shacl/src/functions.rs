@@ -1,5 +1,7 @@
 //! Query-local SHACL function definitions and processing failures.
+use crate::limits::Limits;
 use crate::model::sh;
+use crate::parameters::is_optional;
 use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
@@ -14,6 +16,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 struct Context {
     source: Arc<Graph>,
     severity: SeverityPolicy,
+    limits: Limits,
     graph_name: Term,
     messages: rustc_hash::FxHashMap<Term, Vec<Term>>,
     data: Option<Arc<Graph>>,
@@ -66,6 +69,13 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The limits of the enclosing validation, also on an engine worker thread.
+pub(crate) fn limits() -> Limits {
+    CONTEXT
+        .with(|c| c.borrow().last().map(|ctx| ctx.limits.clone()))
+        .unwrap_or_else(Limits::current)
+}
+
 pub(crate) fn with_validation<T>(
     data: &Graph,
     source: &Graph,
@@ -82,6 +92,7 @@ pub(crate) fn with_validation<T>(
     let context = Arc::new(Context {
         source,
         severity,
+        limits: limits(),
         messages,
         graph_name: oxrdf::BlankNode::default().into(),
         data: (!functions.is_empty()).then(|| Arc::new(fork_data(data))),
@@ -208,13 +219,11 @@ pub(crate) fn query(
     query: &PreparedQuery,
     shapes_graph: bool,
 ) -> Result<QueryResult, String> {
-    with_dataset(data, shapes_graph, |data| {
-        sparq_engine::query_prepared(data, query)
-    })
+    with_dataset(data, shapes_graph, |data| limits().query(data, query))
 }
 
 pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
-    with_dataset(data, false, |data| sparq_engine::ask_prepared(data, query))
+    with_dataset(data, false, |data| limits().ask(data, query))
 }
 
 #[cfg(feature = "sparql-rl")]
@@ -273,15 +282,14 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                         Term::NamedNode(n) => n.as_str().strip_prefix(&format!("{SHNEX}arg")).and_then(|s| s.parse::<usize>().ok()),
                         _ => None,
                     });
-                    let optional = matches!(shapes.object(&p, &sh("optional")), Some(Term::Literal(l)) if matches!(l.value(), "true" | "1"));
-                    if !optional && index.is_some_and(|i| i >= args.len()) {
+                    if !is_optional(&shapes, &p) && index.is_some_and(|i| i >= args.len()) {
                         return Err("Missing mandatory function argument".into());
                     }
                 }
                 let body = shapes.object(&function, &sh("bodyExpression")).ok_or("Missing function body")?;
                 let result = with_context(&context, || {
                     let model = context.model.get_or_init(|| {
-                        Arc::new(crate::ShapesModel::parse(&context.source))
+                        Arc::new(crate::ShapesModel::parse_as(&context.source, context.severity))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
                     crate::node_expr::eval_function_body(
