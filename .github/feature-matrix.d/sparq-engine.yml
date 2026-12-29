@@ -90,6 +90,8 @@
 #   * `service,service-local` compiles the intercept-then-fall-through arm and asserts
 #     the SSRF egress filter still judges every registry MISS, plus that the SERVICE
 #     bind-join declines for a locally-handled IRI.
+#     `algebra-rewrite` is on so that its rules also run over SERVICE solutions, which
+#     may leave a binding out.
 - name: "sparq-engine (service-local)"
   crate: "sparq-engine"
   features: "service-local"
@@ -97,7 +99,7 @@
 
 - name: "sparq-engine (service + service-local)"
   crate: "sparq-engine"
-  features: "service,service-local"
+  features: "service,service-local,algebra-rewrite"
   test: true
 
 # sq-vya1: SPARQL window functions + the custom-aggregate registry.
