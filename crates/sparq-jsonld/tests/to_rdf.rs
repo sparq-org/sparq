@@ -1,5 +1,5 @@
 use sparq_jsonld::from_rdf::RdfTerm;
-use sparq_jsonld::to_rdf::to_rdf;
+use sparq_jsonld::to_rdf::{to_rdf, to_rdf_sink, RdfSink, ToRdfLimits};
 use sparq_jsonld::{Json, JsonLdOptions, NoopLoader, RdfDirection};
 
 fn convert(text: &str) -> Vec<sparq_jsonld::from_rdf::RdfQuad> {
@@ -61,6 +61,66 @@ fn numbers_and_json_literals_use_canonical_forms() {
         r#"{"a":1,"z":[3,2,1]}"#,
         "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"
     )));
+}
+
+#[test]
+fn integers_below_1e21_keep_every_digit() {
+    for (number, lexical, datatype) in [
+        ("9007199254740993", "9007199254740993", "integer"),
+        ("-1050118621198921729", "-1050118621198921729", "integer"),
+        ("999999999999999999999", "999999999999999999999", "integer"),
+        ("1000000000000000000000", "1.0E21", "double"),
+        ("1000000000000000000001", "1.0E21", "double"),
+        ("-0", "0", "integer"),
+        ("12.0", "12", "integer"),
+        ("1e2", "100", "integer"),
+    ] {
+        let quads = convert(&format!(r#"{{"@id":"urn:s","urn:p":{number}}}"#));
+        let datatype = format!("http://www.w3.org/2001/XMLSchema#{datatype}");
+        let expected = RdfTerm::typed_literal(lexical, datatype.as_str());
+        assert_eq!(quads[0].object, expected, "{number}");
+    }
+    let quads = convert(
+        r#"{"@id":"urn:s","urn:p":{"@value":9007199254740993,"@type":"http://www.w3.org/2001/XMLSchema#double"}}"#,
+    );
+    let double = "http://www.w3.org/2001/XMLSchema#double";
+    let expected = RdfTerm::typed_literal("9.007199254740992E15", double);
+    assert_eq!(quads[0].object, expected);
+}
+
+#[test]
+fn a_reverse_map_and_reverse_terms_mix_in_any_order() {
+    let context = r#""@context":{"rv":{"@reverse":"urn:p"},"back":"@reverse"},"@id":"urn:s""#;
+    let term = r#""rv":{"@id":"urn:a"}"#;
+    let map = r#""@reverse":{"urn:p":{"@id":"urn:b"}}"#;
+    for members in [[term, map], [map, term]] {
+        let mut quads = record(&format!("{{{context},{}}}", members.join(",")));
+        quads.sort();
+        assert_eq!(
+            quads,
+            [
+                "<urn:a> <urn:p> <urn:s> default",
+                "<urn:b> <urn:p> <urn:s> default"
+            ]
+        );
+    }
+    // Two maps still collide.
+    let alias = r#""back":{"urn:q":{"@id":"urn:c"}}"#;
+    let empty = r#""back":{}"#;
+    for members in [
+        [term, map, alias],
+        [map, term, alias],
+        [map, alias, term],
+        [empty, map, term],
+        [term, empty, map],
+    ] {
+        let doc = Json::parse(&format!("{{{context},{}}}", members.join(","))).unwrap();
+        let error = to_rdf(&doc, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(
+            error.code(),
+            sparq_jsonld::JsonLdErrorCode::CollidingKeywords
+        );
+    }
 }
 
 #[test]
@@ -780,4 +840,220 @@ mod limits {
         opts.expand_context = None;
         assert_eq!(call(&opts).unwrap().len(), 1);
     }
+}
+
+/// Collects the calls [`to_rdf_sink`] makes, with labelled and fresh blank nodes told apart.
+#[derive(Default)]
+struct Recorder {
+    fresh: usize,
+    quads: Vec<String>,
+}
+
+impl RdfSink for Recorder {
+    type Term = String;
+    fn iri(&mut self, iri: &str) -> String {
+        format!("<{iri}>")
+    }
+    fn labelled_blank(&mut self, label: &str) -> String {
+        format!("_:{label}")
+    }
+    fn fresh_blank(&mut self) -> String {
+        self.fresh += 1;
+        format!("fresh{}", self.fresh)
+    }
+    fn typed_literal(&mut self, lexical: String, datatype: &str) -> String {
+        format!("'{lexical}'^^{}", datatype.rsplit('#').next().unwrap())
+    }
+    fn language_literal(&mut self, text: String, lang: String, dir: Option<&str>) -> String {
+        format!("'{text}'@{lang}--{}", dir.unwrap_or("none"))
+    }
+    fn quad(&mut self, s: &String, p: &String, o: String, g: Option<&String>) {
+        let g = g.map_or("default", String::as_str);
+        self.quads.push(format!("{s} {p} {o} {g}"));
+    }
+}
+
+fn record(doc: &str) -> Vec<String> {
+    let mut sink = Recorder::default();
+    to_rdf_sink(
+        &Json::parse(doc).unwrap(),
+        &JsonLdOptions::default(),
+        &NoopLoader,
+        ToRdfLimits::default(),
+        &mut sink,
+    )
+    .unwrap();
+    sink.quads
+}
+
+#[test]
+fn a_sink_sees_document_labels_directions_and_graphs() {
+    assert_eq!(
+        record(
+            r#"{"@id":"urn:g","@graph":{"@id":"_:b0","urn:p":[
+                 {"urn:q":1},
+                 {"@value":"x","@language":"HE","@direction":"rtl"},
+                 {"@value":"x","@language":"he"}]}}"#
+        ),
+        [
+            "fresh1 <urn:q> '1'^^integer <urn:g>",
+            "_:b0 <urn:p> fresh1 <urn:g>",
+            "_:b0 <urn:p> 'x'@he--rtl <urn:g>",
+            "_:b0 <urn:p> 'x'@he--none <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn repeated_values_and_wide_nodes_make_the_same_dataset() {
+    // More properties than are looked up by scanning, each also reached through @nest.
+    let fields = |v: &str| {
+        (0..60)
+            .map(|i| format!(r#""urn:p{i}":["{v}",{{"@id":"urn:o"}},"same"]"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let doc = format!(
+        r#"{{"@id":"urn:s",{},"@nest":{{{}}}}}"#,
+        fields("a"),
+        fields("b")
+    );
+    let quads = convert(&doc);
+    assert_eq!(quads.len(), 60 * 4);
+    let long = format!(r#"{{"urn:p":[{}]}}"#, vec!["1"; 50].join(","));
+    assert_eq!(convert(&long).len(), 1);
+}
+
+fn compound(doc: &str) -> usize {
+    let mut options = JsonLdOptions::default();
+    options.rdf_direction = RdfDirection::CompoundLiteral;
+    let quads = to_rdf(&Json::parse(doc).unwrap(), &options, &NoopLoader).unwrap();
+    quads.len()
+}
+
+#[test]
+fn a_repeated_directional_value_is_one_compound_literal() {
+    // The quad that links to it, its value and its direction.
+    let value = r#"{"@value":"x","@direction":"rtl"}"#;
+    let node = |values: &str| format!(r#"{{"@id":"urn:s","urn:p":[{values}]}}"#);
+    let twice = format!("{value},{value}");
+    assert_eq!(compound(&node(&twice)), 3);
+    assert_eq!(compound(&format!("[{0},{0}]", node(value))), 3);
+    // Beyond the number of values that are compared with one another.
+    let many: String = (0..16).map(|i| format!("{i},")).collect();
+    assert_eq!(compound(&node(&(many + &twice))), 16 + 3);
+    // Another subject, property or graph has its own.
+    let others = format!(
+        r#"[{{"@id":"urn:s","urn:p":{value},"urn:q":{value}}},{{"urn:p":{value}}},{{"urn:p":{value}}},
+            {{"@id":"urn:g","@graph":{{"@id":"urn:s","urn:p":{value}}}}}]"#
+    );
+    assert_eq!(compound(&others), 5 * 3);
+}
+
+#[test]
+fn nothing_is_left_of_a_value_whose_quad_is_dropped() {
+    for doc in [
+        r#"{"@id":"urn:s","_:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"urn:s","urn:a b":{"@list":[1,[2]]}}"#,
+        r#"{"@id":"a b","urn:p":{"@list":[1,2]}}"#,
+        r#"{"@id":"a b","@graph":{"@id":"urn:s","urn:p":{"@list":[1]}}}"#,
+        r#"{"@id":"urn:s","_:p":{"@value":"x","@direction":"rtl"}}"#,
+        // Such values are not converted, so they cannot fail to be either.
+        r#"{"@id":"a b","urn:p":1e999}"#,
+        r#"{"@id":"urn:s","_:p":{"@list":[1e999,{"@type":"@json","@value":1e999}]}}"#,
+    ] {
+        assert_eq!(compound(doc), 0, "{doc}");
+    }
+    // The nodes in it are still converted.
+    let nested = r#"{"@id":"urn:s","_:p":{"@list":[{"@id":"urn:o","urn:q":1}]}}"#;
+    assert_eq!(record(nested), ["<urn:o> <urn:q> '1'^^integer default"]);
+}
+
+#[test]
+fn nodes_in_a_list_that_is_directly_in_a_graph_are_converted() {
+    let doc = r#"{"@context":{"g":{"@id":"urn:g","@container":"@graph"}},"@id":"urn:x",
+        "g":{"@list":[{"@id":"urn:s","urn:p":1},{"@list":[{"@id":"urn:t","urn:p":2}]}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:s> <urn:p> '1'^^integer fresh1",
+            "<urn:t> <urn:p> '2'^^integer fresh1",
+            "<urn:x> <urn:g> fresh1 default",
+        ]
+    );
+}
+
+#[test]
+fn an_index_conflicts_only_within_one_graph() {
+    let node = |index: &str| format!(r#"{{"@id":"urn:a","@index":"{index}","urn:p":1}}"#);
+    let (one, two) = (node("1"), node("2"));
+    // Different graphs, of which two have no name.
+    let doc = format!(
+        r#"[{one},{{"@graph":{two},"urn:n":1}},{{"@graph":{one},"urn:n":2}},{{"@id":"urn:g","@graph":{two}}}]"#
+    );
+    assert_eq!(convert(&doc).len(), 6);
+    for conflict in [
+        format!("[{one},{two}]"),
+        format!(r#"[{{"@id":"urn:g","@graph":{one}}},{{"@id":"urn:g","@graph":{two}}}]"#),
+        format!(
+            r#"{{"@context":{{"g":{{"@id":"urn:g","@container":"@graph"}}}},"g":{{"@list":[{one},{two}]}}}}"#
+        ),
+    ] {
+        let input = Json::parse(&conflict).unwrap();
+        let error = to_rdf(&input, &JsonLdOptions::default(), &NoopLoader).unwrap_err();
+        assert_eq!(error.code().as_str(), "conflicting indexes", "{conflict}");
+    }
+}
+
+#[test]
+fn included_nodes_and_graphs_without_a_valid_name() {
+    let doc = r#"{"@id":"urn:s","@included":{"@id":"urn:i","urn:p":1},
+        "urn:q":{"@id":"a b","@graph":[
+            {"@id":"urn:t","@type":"urn:T","urn:p":[2,{"@id":"urn:o"}]},{"@id":"urn:g","@graph":{"@id":"urn:u","urn:p":3}}]}}"#;
+    assert_eq!(
+        record(doc),
+        [
+            "<urn:i> <urn:p> '1'^^integer default",
+            "<urn:u> <urn:p> '3'^^integer <urn:g>",
+        ]
+    );
+}
+
+#[test]
+fn wide_reverse_maps_keep_every_value() {
+    // Through a map and terms, beside forward properties of the same names in another order. Each
+    // has more members than are looked up by scanning.
+    let map: Vec<_> = (0..60)
+        .map(|i| format!(r#""urn:p{i}":{{"@id":"urn:o"}}"#))
+        .collect();
+    let terms: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":{{"@reverse":"urn:p{i}"}}"#))
+        .collect();
+    let uses: Vec<_> = (0..60)
+        .map(|i| format!(r#""r{i}":[{{"@id":"urn:u"}},{{"@id":"urn:v"}}]"#))
+        .collect();
+    let forward: Vec<_> = (0..60)
+        .rev()
+        .map(|i| format!(r#""urn:p{i}":{i}"#))
+        .collect();
+    let doc = format!(
+        r#"{{"@context":{{{}}},"@id":"urn:s",{},"@reverse":{{{}}},{}}}"#,
+        terms.join(","),
+        forward.join(","),
+        map.join(","),
+        uses.join(",")
+    );
+    let mut quads = record(&doc);
+    quads.sort();
+    let mut expected: Vec<_> = (0..60)
+        .flat_map(|i| {
+            let mut quads = vec![format!("<urn:s> <urn:p{i}> '{i}'^^integer default")];
+            for s in ["o", "u", "v"] {
+                quads.push(format!("<urn:{s}> <urn:p{i}> <urn:s> default"));
+            }
+            quads
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(quads, expected);
 }

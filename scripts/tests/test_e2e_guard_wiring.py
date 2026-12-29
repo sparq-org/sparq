@@ -152,7 +152,9 @@ class TestGuardWiring(unittest.TestCase):
             for spec in e2e.rglob("*.spec.ts")
             # These two trees have configurations of their own, on `next dev`.
             if spec.relative_to(e2e).parts[0] not in ("nightly", "visual")
-            and re.search(r"""\.on(?:ce)?\(\s*["'`]console["'`]|waitForEvent\(\s*["'`]console["'`]""",
+            # The `test` of support/surface-demo fails on any console error.
+            and re.search(r"""\.on(?:ce)?\(\s*["'`]console["'`]|waitForEvent\(\s*["'`]console["'`]"""
+                          r"""|from ["']\./support/surface-demo["']""",
                           spec.read_text(encoding="utf-8"))
         }
         self.assertEqual(set(listed.group(1).split("|")), listening)

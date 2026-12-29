@@ -38,8 +38,8 @@ export function CapabilityLane({
       // scroll-mt clears the sticky h-16 shell header when an in-page #anchor is targeted.
       className="scroll-mt-24 grid gap-7 border-t py-8 lg:grid-cols-[232px_1fr]"
     >
-      {/* Sticky numbered spine — the lane's identity. The outer div is as tall as the tile grid
-          beside it, so the spine stops there and does not slide over an open demo below. */}
+      {/* Sticky numbered spine — the lane's identity. The outer cell ends with the tile grid, so
+          the spine cannot stick over an open demo body in the row below. */}
       <div>
         <div className="lg:sticky lg:top-24">
           <div className="font-mono text-[12px] tracking-wide text-primary">
@@ -57,7 +57,7 @@ export function CapabilityLane({
             style={{ background: accent }}
           />
           {group.id === "query-data" && (
-            // [OPUS-4.8] sq-4hiqe — /app is the single workbench (the /try REPL was removed). /app is
+            // sq-4hiqe — /app is the single workbench (the /try REPL was removed). /app is
             // a separate overlaid Next app, so this is a HARD anchor, not a next/link soft nav.
             <a
               href={withBasePath("/app/")}

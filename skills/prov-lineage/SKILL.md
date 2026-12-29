@@ -101,6 +101,10 @@ let lineage  = d.prov_graph();  // its PROV-O record (Vec<Triple>)
 let turtle   = d.prov_turtle(); // prefix-compacted Turtle for that same graph
 ```
 
+A trailing prologue keeps the single operation's label. For example,
+`INSERT DATA { <urn:s> <urn:p> 1 } ; PREFIX x: <urn:x:>` has label `INSERT DATA`.
+Multiple operations share the label `SPARQL UPDATE`.
+
 Emitted shape — for update activity `A`, generated entity `E` (the inserts), inputs `Iᵢ`:
 
 ```turtle

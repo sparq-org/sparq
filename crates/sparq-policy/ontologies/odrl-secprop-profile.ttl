@@ -29,7 +29,9 @@
 # for the single generic primitive "a constraint over the dimension X": the one
 # `secx:overDimension` fact per leftOperand is what the admissibility rule reads, so
 # a working group standardises only the generic `hasProperty`/`overDimension`/
-# `atLeast` machinery, not one bespoke rule per leftOperand. ONE rule covers all.
+# `atLeast` machinery, not one bespoke rule per leftOperand. ONE rule covers all the
+# `secx:requires…` operands. `secx:forbidsAssumption` (issue #3610) is the exception:
+# it names an assumption rather than a level, and has its own rules.
 #
 # This file is pinned byte-for-byte to the Rust constants in
 # `crates/sparq-policy/src/secprop.rs` by the `secprop` module's drift tests (the
@@ -48,14 +50,14 @@
 
 <https://sparq.dev/ns/odrl-secprop-profile#> a odrl:Profile ;
   rdfs:label "sparq security-property ODRL profile"@en-GB ;
-  dcterms:description """Declares the custom secx:requires… leftOperands that let a
-W3C ODRL 2.2 policy express a privacy/security preference over the security
+  dcterms:description """Declares the custom secx:requires… leftOperands, and
+secx:forbidsAssumption, that let a W3C ODRL 2.2 policy express a privacy/security preference over the security
 properties of a ZK proof method (the design §4.3.1 admissibility bridge). A policy
 using any of these leftOperands MUST assert `odrl:profile
 <https://sparq.dev/ns/odrl-secprop-profile#>`. Each leftOperand carries one
 `secx:overDimension` fact naming the security-property dimension it ranges over; the
 right-operand of such a constraint is a level IRI (or a numeric parameter) of that
-dimension. This profile is research-grade and asserts NO security property of any
+dimension, or for secx:forbidsAssumption an assumption IRI. This profile is research-grade and asserts NO security property of any
 method (sq-qhy4)."""@en-GB ;
   rdfs:seeAlso <https://w3id.org/zkp-sparql/sec-prop#> .
 
@@ -63,11 +65,11 @@ method (sq-qhy4)."""@en-GB ;
 # One fact per leftOperand maps it to the dimension a constraint over it ranges
 # over. The admissibility rule (Phase 2) reads ONLY this property, so adding a new
 # requireable dimension is one leftOperand + one overDimension fact — no new rule.
+# (secx:forbidsAssumption is not a level requirement and has its own rules.)
 
 secx:overDimension a owl:ObjectProperty ;
   rdfs:label "over dimension"@en-GB ;
-  rdfs:comment "Maps a secx:requires… ODRL leftOperand to the secx: security-property dimension a constraint over it ranges over."@en-GB ;
-  rdfs:range secx:SecurityProperty .
+  rdfs:comment "Maps an ODRL leftOperand of this profile to what a constraint over it ranges over: a secx:SecurityProperty dimension for a secx:requires… operand, or the class secx:Assumption for secx:forbidsAssumption."@en-GB .
 
 # --- the requireable leftOperands (one per requireable dimension) ------------
 # Each is `owl:NamedIndividual, odrl:LeftOperand, skos:Concept` with
@@ -156,9 +158,8 @@ secx:requiresAssurance a owl:NamedIndividual, odrl:LeftOperand, skos:Concept ;
   secx:overDimension secx:AssuranceLevel .
 
 # The MPC TRUST-MODEL axes (issue #6186). Before these, an MPC protocol's
-# honest-majority / semi-honest posture was recorded only as `secx:assumption`
-# PROVENANCE, which the shared admissibility reasoner keys nothing on — so no ODRL
-# preference could exclude a semi-honest protocol. These two leftOperands put the
+# honest-majority / semi-honest posture was recorded only as `secx:assumption`,
+# which has no order — so no ODRL preference could ask for a stronger protocol. These two leftOperands put the
 # posture on an ordered dimension the existing discharge rule handles.
 secx:requiresAdversaryModel a owl:NamedIndividual, odrl:LeftOperand, skos:Concept ;
   rdfs:isDefinedBy <https://sparq.dev/ns/odrl-secprop-profile#> ;
@@ -169,3 +170,14 @@ secx:requiresCorruptionThreshold a owl:NamedIndividual, odrl:LeftOperand, skos:C
   rdfs:isDefinedBy <https://sparq.dev/ns/odrl-secprop-profile#> ;
   skos:prefLabel "requires corruption threshold"@en-GB ;
   secx:overDimension secx:CorruptionThreshold .
+
+# A forbidden ASSUMPTION (issue #3610): "the method must not rest on assumption X", e.g.
+# `secx:forbidsAssumption odrl:eq secx:SemiHonest`. The operator is `odrl:eq` and the
+# right-operand is a secx:Assumption individual, one constraint per forbidden
+# assumption. It FAILS CLOSED: a method satisfies it only if its annotations state
+# `secx:doesNotAssume X` and record no `secx:assumption X`. A method that says nothing
+# about X is refused.
+secx:forbidsAssumption a owl:NamedIndividual, odrl:LeftOperand, skos:Concept ;
+  rdfs:isDefinedBy <https://sparq.dev/ns/odrl-secprop-profile#> ;
+  skos:prefLabel "forbids assumption"@en-GB ;
+  secx:overDimension secx:Assumption .

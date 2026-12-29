@@ -448,3 +448,16 @@ fn blank_node_graph_names_are_rejected_or_observed_only_through_full_fallback() 
     apply_effects(&mut replay, &effects).unwrap();
     assert_eq!(dump(&replay), dump(&full));
 }
+
+#[test]
+fn a_prologue_may_come_before_each_operation() {
+    let run = |text: &str| {
+        let mut graph = Graph::new();
+        sparq_engine::update_in_place(&mut graph, text).unwrap();
+        sparq_engine::query(&graph, "SELECT ?s ?p ?o { ?s ?p ?o } ORDER BY ?s").unwrap().rows
+    };
+    assert_eq!(
+        run("PREFIX x: <urn:a:> INSERT DATA { x:s x:p 1 } ; PREFIX x: <urn:b:> INSERT DATA { x:s x:p 2 } ;"),
+        run("INSERT DATA { <urn:a:s> <urn:a:p> 1 . <urn:b:s> <urn:b:p> 2 }"),
+    );
+}
