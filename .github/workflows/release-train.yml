@@ -87,7 +87,7 @@ jobs:
         run: python3 scripts/release_prepare.py --version "$VERSION" --date "$(date -u -d "@$STAMP" +%F)"
       - uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: release-train-risc0-3.0.6-rust-1.97.0
+          cache-key: release-train-risc0-3.2.0-rust-1.97.0
       - name: Export the authenticated answers guest from the bumped workspace
         run: |
           set -euo pipefail
