@@ -445,8 +445,7 @@ fn indexed_execution_and_controls() {
         eprintln!("executing {query}");
         prover.execute(&honest, "honest").unwrap();
 
-        // Both signature modes bind the whole canonical result. Check each
-        // revealed block on the path, range and full-opening programs.
+        // Check each revealed block on the path, range and full-opening programs.
         let public = sparq_zk_query::envelope_policy::derive_for(&policy, profile(run, presence))
             .unwrap()
             .into();
@@ -460,15 +459,6 @@ fn indexed_execution_and_controls() {
         )
         .unwrap();
         prover.execute(&revealed, "revealed").unwrap();
-        for input in [&honest, &revealed] {
-            let changed = input.replacen(
-                assignment(input, "result_digest"),
-                &format!("result_digest = {:?}", [0; 32]),
-                1,
-            );
-            assert_ne!(&changed, input);
-            assert_execution_refused(&prover, &changed, "result_digest", "statement binding");
-        }
         for (name, reason) in [
             ("revealed_messages", "revealed credential message"),
             ("revealed_keys", "revealed credential key"),

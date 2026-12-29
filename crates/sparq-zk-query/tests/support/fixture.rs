@@ -329,7 +329,9 @@ pub fn assert_execution_refused(
     diagnostic: &str,
 ) {
     use sparq_zk_compose::driver::DriverError;
-    let error = prover.execute(input, tag).unwrap_err();
+    let Err(error) = prover.execute(input, tag) else {
+        panic!("{tag}: the altered witness is accepted, expected {diagnostic:?}")
+    };
     assert!(
         matches!(&error, DriverError::Tool { tool, stderr } if tool == "nargo execute" && stderr.contains(diagnostic)),
         "expected {diagnostic:?}: {error}"
