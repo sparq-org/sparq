@@ -5622,12 +5622,14 @@ dependencies = [
  "flate2",
  "memmap2",
  "mimalloc",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rayon",
  "serde_json",
  "sparq-core",
  "sparq-engine",
+ "sparq-engine-service",
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",
@@ -5635,6 +5637,7 @@ dependencies = [
  "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "ureq",
  "zstd",
 ]
 
@@ -6064,7 +6067,6 @@ dependencies = [
 name = "sparq-lws-core"
 version = "0.1.0"
 dependencies = [
- "async-lock",
  "async-trait",
  "aws-lc-rs",
  "axum",
@@ -6321,6 +6323,7 @@ dependencies = [
  "sparq-arrow",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-reason",
  "sparq-spargebra",
  "sparq-text",
@@ -6732,6 +6735,7 @@ dependencies = [
  "js-sys",
  "oxjsonld",
  "oxrdf 0.3.3",
+ "oxttl 0.2.3",
  "serde_json",
  "sparq-canon",
  "sparq-core",

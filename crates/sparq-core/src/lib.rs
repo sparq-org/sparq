@@ -1099,11 +1099,8 @@ impl Graph {
             // sparq-server GSP write-body + conformance paths already use.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                untrusted::rdfxml::check_rdfxml(bytes, 0)?;
-                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
-                for t in RdfXmlParser::new().for_slice(bytes) {
-                    let t = t.map_err(|e| e.to_string())?;
-                    budget.count(&t)?;
+                for t in rdfxml_triples(bytes, None)? {
+                    let t = t?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1200,14 +1197,8 @@ impl Graph {
             // has no named graphs, so nothing is folded. OPT-IN behind the `rdfxml` feature.
             #[cfg(feature = "rdfxml")]
             _ if is_rdfxml_format(format) => {
-                untrusted::rdfxml::check_rdfxml(bytes, base.len())?;
-                let parser = RdfXmlParser::new()
-                    .with_base_iri(base)
-                    .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
-                let mut budget = sparq_jsonld::rdf_text::TextBudget::for_document(bytes.len());
-                for t in parser.for_slice(bytes) {
-                    let t = t.map_err(|e| e.to_string())?;
-                    budget.count(&t)?;
+                for t in rdfxml_triples(bytes, Some(base))? {
+                    let t = t?;
                     push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
@@ -1974,8 +1965,9 @@ impl Graph {
     /// fits for datasets that fit in RAM; the streaming ingest *throughput*,
     /// however, is measurable on arbitrarily large inputs (see `sparq-cli ingest`).
     ///
-    /// JSON-LD is the exception: it is read whole before parsing, so its recursion bound
-    /// (`sparq_jsonld::untrusted`) can be checked first, as in the in-memory loaders.
+    /// JSON-LD and RDF/XML are the exception: they are read whole before parsing, so their limits
+    /// (`sparq_jsonld::untrusted` and `untrusted::rdfxml`) can be checked first, as in the
+    /// in-memory loaders.
     pub fn load_reader<R: std::io::Read>(reader: R, format: &str) -> Result<Graph, String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
@@ -2015,12 +2007,16 @@ impl Graph {
             // chains, which can sit anywhere in it) must be checked before oxjsonld parses it.
             #[cfg(feature = "jsonld")]
             _ if is_jsonld_format(format) => {
-                let mut bytes = Vec::new();
-                let mut reader = reader;
-                std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| e.to_string())?;
-                for q in jsonld_quads(&bytes, None)? {
+                for q in jsonld_quads(&read_whole(reader)?, None)? {
                     let q = q?;
                     push_triple!(&q.subject, &q.predicate, &q.object);
+                }
+            }
+            #[cfg(feature = "rdfxml")]
+            _ if is_rdfxml_format(format) => {
+                for t in rdfxml_triples(&read_whole(reader)?, None)? {
+                    let t = t?;
+                    push_triple!(&t.subject, &t.predicate, &t.object);
                 }
             }
             _ => {
@@ -2912,6 +2908,13 @@ impl Graph {
                 "turtle" | "ttl" => {
                     for t in TurtleParser::new().for_reader(reader) {
                         let t = t.map_err(|e| e.to_string())?;
+                        push_triple!(&t.subject, &t.predicate, &t.object);
+                    }
+                }
+                #[cfg(feature = "rdfxml")]
+                _ if is_rdfxml_format(format) => {
+                    for t in rdfxml_triples(&read_whole(reader)?, None)? {
+                        let t = t?;
                         push_triple!(&t.subject, &t.predicate, &t.object);
                     }
                 }
@@ -9338,6 +9341,31 @@ fn jsonld_quads<'a>(
     Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
 }
 
+/// Parses RDF/XML that passes [`untrusted::rdfxml::check_rdfxml`], and counts the text of what the
+/// parser yields.
+#[cfg(feature = "rdfxml")]
+fn rdfxml_triples<'a>(
+    bytes: &'a [u8],
+    base: Option<&str>,
+) -> Result<impl Iterator<Item = Result<oxrdf::Triple, String>> + use<'a>, String> {
+    untrusted::rdfxml::check_rdfxml(bytes, base.map_or(0, str::len))?;
+    let mut parser = RdfXmlParser::new();
+    if let Some(base) = base {
+        parser = parser
+            .with_base_iri(base)
+            .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
+    }
+    Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
+}
+
+/// The document that `reader` holds, for a syntax whose limits need all of it.
+#[cfg(any(feature = "jsonld", feature = "rdfxml"))]
+fn read_whole(mut reader: impl std::io::Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 /// sq-f47w1 (survey §B1) Whether `format` names the RDF/XML serialization: the
 /// short key, the hyphenated spelling, and the IANA media type (`application/rdf+xml`, what
 /// an `Accept`-negotiated URL load reports). Kept in one place so every RDF/XML loader arm
@@ -11538,7 +11566,40 @@ mod tests {
         );
     }
 
-    /// Both RDF/XML loaders refuse a document whose XML entities expand out of proportion.
+    /// The reader and the external build take the RDF/XML arm too, instead of
+    /// falling through to N-Triples.
+    #[cfg(feature = "rdfxml")]
+    #[test]
+    fn rdfxml_reader_loads_match_load_str() {
+        let doc = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://ex/">
+              <rdf:Description rdf:about="http://ex/alice">
+                <ex:name>Alice</ex:name>
+                <ex:knows rdf:resource="http://ex/bob"/>
+              </rdf:Description>
+            </rdf:RDF>"#;
+        for fmt in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
+            let expected = dump_terms(&Graph::load_str(doc, fmt).unwrap());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()), expected);
+            assert_eq!(
+                dump_terms(&Graph::load_reader_parallel(doc.as_bytes(), fmt).unwrap()),
+                expected
+            );
+            #[cfg(feature = "mmap")]
+            {
+                let dir = std::env::temp_dir()
+                    .join(format!("sparq-rdfxml-build-{}-{}", std::process::id(), fmt.len()));
+                let _ = std::fs::remove_dir_all(&dir);
+                Graph::build_external(doc.as_bytes(), fmt, &dir, 256).unwrap();
+                assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), expected);
+                std::fs::remove_dir_all(&dir).unwrap();
+                assert!(Graph::build_external(&b"<rdf:RDF>"[..], fmt, &dir, 256).is_err());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// Every RDF/XML loader refuses a document whose XML entities expand out of proportion.
     #[cfg(feature = "rdfxml")]
     #[test]
     fn rdfxml_expanding_entities_error() {
@@ -11551,8 +11612,17 @@ mod tests {
              <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
              <rdf:Description rdf:about=\"http://ex/a\"><ex:p>&e9;</ex:p></rdf:Description></rdf:RDF>"
         );
-        for result in [Graph::load_str(&doc, "rdfxml"), Graph::load_str_with_base(&doc, "rdfxml", "http://ex/")] {
-            assert_eq!(result.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        let refused = |loaded: Result<(), String>| {
+            assert_eq!(loaded.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
+        };
+        refused(Graph::load_str(&doc, "rdfxml").map(drop));
+        refused(Graph::load_str_with_base(&doc, "rdfxml", "http://ex/").map(drop));
+        refused(Graph::load_reader(doc.as_bytes(), "rdfxml").map(drop));
+        #[cfg(feature = "mmap")]
+        {
+            let dir = std::env::temp_dir().join(format!("sparq-rdfxml-entities-{}", std::process::id()));
+            refused(Graph::build_external(doc.as_bytes(), "rdfxml", &dir, 256).map(drop));
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
