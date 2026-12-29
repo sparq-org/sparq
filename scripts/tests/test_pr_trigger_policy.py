@@ -79,7 +79,10 @@ MOVED_TO_MAIN = (
 # declares the number; to change it, move the jobs between lanes too.
 LANE_COUNT = 8
 LANE = "post-merge-lane-"
-LANES = frozenset(f"{LANE}{number}" for number in range(1, LANE_COUNT + 1))
+# A Mac job can wait far longer for a machine than it runs, and it holds its lane while it
+# waits. So the Mac jobs have one more lane, and no other job may wait behind them.
+MAC_LANE = f"{LANE}mac"
+LANES = frozenset(f"{LANE}{number}" for number in range(1, LANE_COUNT + 1)) | {MAC_LANE}
 # ci-main must answer soon, so its jobs never wait behind the other suites. Its long `test`
 # job has its own runner; the short ones take turns in this many groups that only it uses.
 CI_MAIN_SHORT_COUNT = 2
@@ -285,6 +288,15 @@ def names_a_lane(holder: dict) -> bool:
     return any(part in group_of(holder) for part in (LANE, CI_MAIN_SHORT, "matrix.lane"))
 
 
+def machines_of(job: dict, lane: str | None) -> list[tuple[str, str]]:
+    """(what it runs on, its lane) for each leg; `lane` is the one all legs share, if any."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    rows = matrix.get("include", [{}]) if isinstance(matrix, dict) else [{}]
+    machine = str(job.get("runs-on"))
+    return [(f"{machine} {row}".lower() if "matrix." in machine else machine.lower(),
+             lane or str(row.get("lane"))) for row in rows]
+
+
 def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     """(the lanes this job's legs wait for, what is wrong with how it waits)."""
     where, (prefix, declared) = f"{name}:{job_id}", lanes_open_to(name)
@@ -311,6 +323,9 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     if group != expected:
         problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
     problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
+    for system, lane in machines_of(job, literal[1] if literal else None):
+        if lane in LANES and (lane == MAC_LANE) != ("macos" in system):
+            problems.append(f"{where}: {system} in {lane}, but {MAC_LANE} is for Mac jobs alone")
     return lanes, problems
 
 
@@ -348,7 +363,7 @@ def lane_problems(docs: dict[str, dict]) -> list[str]:
 
 
 class RunnerLanes(unittest.TestCase):
-    """The suites a merge starts hold at most LANE_COUNT runners between them."""
+    """The suites a merge starts hold at most LANE_COUNT runners between them, and a Mac."""
 
     def setUp(self):
         self.docs = documents()
@@ -417,6 +432,15 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: docs["ci-main.yml"]["jobs"].update(ninth={"steps": []})),
             ("nightly-alerts.yml:second: no lane",
              lambda docs: docs["nightly-alerts.yml"]["jobs"].update(second={"steps": []})),
+            # A lane where a Mac job waits for a machine must hold up nothing else.
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: rows(docs)["strategy"][
+                "matrix"]["include"][0].update(lane=f"{LANE}5")),
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: rows(docs)["strategy"][
+                "matrix"]["include"][2].update(lane=MAC_LANE)),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: regroup(store(docs), LANE + r"\d+", MAC_LANE)),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: store(docs).update({"runs-on": "macos-15"})),
             ("a job that takes hours", lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}4")),
             ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
                 "ci-fast"].update(concurrency={"group": "Post-Merge-Lane-3"})),
