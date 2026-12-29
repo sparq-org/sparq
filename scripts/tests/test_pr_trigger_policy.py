@@ -187,7 +187,8 @@ class PostMergeLanes(unittest.TestCase):
         self.assertIsNone(events["workflow_dispatch"])
         self.assertEqual(set(events["push"]["paths"]), {
             "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**",
-            "js/package.json", ".github/workflows/vectorized-feature-off.yml",
+            "js/package.json", "crates/sparq-wasm/npm.toml",
+            ".github/workflows/vectorized-feature-off.yml",
             "scripts/check-vectorized-feature-off.py",
             "scripts/tests/test_vectorized_feature_off.py"})
 

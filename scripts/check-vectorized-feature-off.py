@@ -8,8 +8,8 @@ build. Does NOT prove runtime performance neutrality: that is EC2-gated.
 Three legs:
   --leg1 <metadata-json>   cargo metadata check: `vectorized` absent from default features
   --leg2                   poisoned build: in a scratch copy of the tree, every source file
-                           that belongs to the feature gets a `compile_error!`, and the
-                           wasm bundle must still compile. How a file could get into the
+                           that belongs to the feature gets a `compile_error!`, and every
+                           wasm bundle that js/package.json builds must still compile. How a file could get into the
                            build (a lost gate, a second declaration, `#[path]`, `include!`,
                            a build script that sets the cfg, a feature default) does not
                            matter. The same tree is then built with the feature ON and must
@@ -19,13 +19,14 @@ Three legs:
                            child module the audit does not scan
   --self-test              run built-in tripwires that MUST fail (guard the guards)
 
-Leg 2 finds the files from the code: a gated `mod` declaration leads to the file, or the
-file's own `//!` header names the feature. A gated file must have that header, because the
-header is what still marks the file when its gate is lost.
+Leg 2 finds the files by one line in their `//!` header, `_MARKER` below. The gate alone
+would not do: a file that loses its gate would no longer count as a file of the feature.
+So a file that a gated `mod` declaration leads to, or that is a child of a marked file,
+must have the marker, or leg 2 is red. Modules for tests only are left out.
 
-What leg 2 does not see: gated code inside an ordinary file. All of it today calls into a
-poisoned file, so it cannot compile without the feature, and leg 3 audits exec. A copy of
-vectorized code in an ordinary file is ordinary code to every leg.
+What leg 2 does not see: a new file with neither gate nor marker, and gated code inside an
+ordinary file. All of the latter today calls into a poisoned file, so it cannot compile
+without the feature, and leg 3 audits exec.
 
 The SIZE of the default bundle is governed by the wasm_bundle_bytes ratchet in bench.yml.
 """
@@ -33,9 +34,11 @@ The SIZE of the default bundle is governed by the wasm_bundle_bytes ratchet in b
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -85,6 +88,8 @@ _PATH_ATTR = re.compile(r'^#\s*\[\s*path\s*=\s*"([^"\\]+)"\s*\]$')
 _DOC_STRING = re.compile(r'\bdoc\s*=\s*"(?:[^"\\]|\\.)*"')
 _PATH_TOKEN = re.compile(r'\bpath\b')
 _CFG_ATTR = re.compile(r'^#\s*\[\s*cfg\s*\((.*)\)\s*\]$', re.S)
+# A gate that only some builds have, such as `cfg_attr(unix, cfg(feature = "vectorized"))`.
+_HIDDEN_GATE = re.compile(r'\bcfg_attr\b.*(?<!doc\()\bcfg\s*\(.*"vectorized"')
 _CFG_TOKEN = re.compile(r'\s*(?:([A-Za-z_][A-Za-z0-9_]*)|("(?:[^"\\]|\\.)*")|([(),=]))')
 
 
@@ -153,101 +158,96 @@ def check_leg1(metadata_path: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Leg 2: poisoned build: no file of the feature is compiled into the wasm bundle
+# Leg 2: poisoned build: no file of the feature is compiled into a wasm bundle
 # ---------------------------------------------------------------------------
 
 _POISON = "vectorized code reached the default build"
-# The profile matters: a declaration can be gated on `debug_assertions`.
-_CHECK_BUNDLE = ["cargo", "check", "--profile", "release-wasm", "-p", "sparq-wasm",
-                 "--target", "wasm32-unknown-unknown"]
-_FEATURE_ON = "sparq-engine/vectorized"
-_HEADER_NAMES_FEATURE = re.compile(r'`vectorized`|feature\s*=\s*"vectorized"')
+# The one line that makes a file belong to the feature.
+_MARKER = "//! Only compiled with the `vectorized` feature."
+_NAMES_FEATURE = re.compile(r'\bfeature\s*=\s*"vectorized"')
 _INNER_CFG = re.compile(r"^#!\s*(\[\s*cfg\b.*\])\s*$")
+_INCLUDE = re.compile(r"\binclude!\s*[(\[{]")
+_CARGO_CHECK = ["cargo", "check", "--lib", "--target", "wasm32-unknown-unknown"]
+_FEATURE_ON = ("crates/sparq-wasm",
+               ["--profile", "release-wasm", "--features", "sparq-engine/vectorized"])
 
 
 def vectorized_files(root: str) -> tuple[list[str], list[str]]:
-    """(files, problems): the source files under crates/*/src that belong only to the feature,
-    and what keeps that list from being complete.
-
-    A file belongs to it when its `//!` header names the feature, when a gated `mod`
-    declaration leads to it, or when a module that does leads to it."""
-    named: list[str] = []
-    gated: list[str] = []
-    problems: list[str] = []
+    """(files, problems): the source files under crates/*/src that carry the marker, and what
+    says that a file of the feature lacks it."""
     sources: dict[str, list[str]] = {}
-    for crate in sorted(os.listdir(os.path.join(root, "crates"))):
-        for dirpath, dirnames, names in os.walk(os.path.join(root, "crates", crate, "src")):
-            dirnames.sort()
-            for name in sorted(n for n in names if n.endswith(".rs")):
-                path = os.path.join(dirpath, name)
-                with open(path, encoding="utf-8") as fh:
-                    lines = fh.read().split("\n")
-                sources[os.path.relpath(path, root).replace(os.sep, "/")] = lines
-
-    def follow(rel: str, everything: bool) -> None:
+    for rel in sorted(glob.glob("crates/*/src/**/*.rs", root_dir=root, recursive=True)):
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            sources[rel] = fh.read().split("\n")
+    marked = [rel for rel, lines in sources.items() if _MARKER in lines]
+    problems: list[str] = []
+    for rel, lines in sources.items():
+        # Only a file of the feature, or one with a gate for it, has declarations to follow.
+        if rel not in marked and not any(_NAMES_FEATURE.search(_strip_line_comment(line))
+                                         for line in lines if "vectorized" in line):
+            continue
+        if rel not in marked and any((m := _INNER_CFG.match(line))
+                                     and _attr_gates_vectorized("#" + m.group(1)) for line in lines):
+            problems.append(f"{rel}: gates itself on `vectorized`, but lacks the marker")
+        if rel in marked:
+            problems += [f"{rel}:{n}: `include!` cannot be read here; use a module"
+                         for n, line in enumerate(lines, start=1)
+                         if _INCLUDE.search(_strip_line_comment(line))]
         for lineno, name, child, is_gated, problem, test_only in _child_module_decls(
-                root, rel, sources[rel]):
+                root, rel, lines):
             # Without a child the declaration could not be read, so it may well be gated.
-            if child and not (is_gated or everything):
+            if test_only or (child and not (is_gated or rel in marked)):
                 continue
             if child not in sources:
                 problems.append(f"{rel}:{lineno}: the file of module `{name}` cannot be found, and "
                                 f"it may belong to the feature: {problem or child}")
-                continue
-            if is_gated and not test_only and child not in named:
-                problems.append(f"{child}: {rel}:{lineno} gates this file on `vectorized`, but its "
-                                "`//!` header does not name the feature. Say so there: the header "
-                                "is what still marks the file if the gate is lost.")
-            if child not in named and child not in gated:
-                gated.append(child)
-
-    for rel, lines in sources.items():
-        if any(line.startswith("//!") and _HEADER_NAMES_FEATURE.search(line) for line in lines):
-            named.append(rel)
-    for rel, lines in sources.items():
-        if any((m := _INNER_CFG.match(line)) and _attr_gates_vectorized("#" + m.group(1))
-               for line in lines) and rel not in named:
-            problems.append(f"{rel}: the file gates itself on `vectorized`, but its `//!` header "
-                            "does not name the feature.")
-        if any("vectorized" in line for line in lines):
-            follow(rel, everything=False)
-    files = named + gated
-    for rel in files:  # grows while it is walked
-        follow(rel, everything=True)
-        files.extend(f for f in gated if f not in files)
-    return sorted(files), problems
+            elif child not in marked:
+                problems.append(f"{child}: belongs to the feature ({rel}:{lineno}), but lacks the marker")
+    return marked, problems
 
 
-def _shipped_features(root: str) -> str:
-    """The features of the published bundle, from the script that builds it."""
+def _bundles(root: str) -> list[tuple[str, list[str]]]:
+    """(crate directory, cargo arguments) of every wasm bundle that js/package.json builds."""
     with open(os.path.join(root, "js", "package.json"), encoding="utf-8") as fh:
-        script = json.load(fh)["scripts"]["build:wasm"]
-    features = re.search(r"--features[ =](\S+)", script)
-    if not features:
-        raise ValueError("js/package.json: `build:wasm` names no --features")
-    return features.group(1)
+        scripts = json.load(fh)["scripts"]
+    bundles: list[tuple[str, list[str]]] = []
+    for command in (c for script in scripts.values() for c in script.split("&&") if "wasm-pack" in c):
+        words = shlex.split(command)
+        flags = list(zip(words[3::2], words[4::2]))
+        if (words[:2] != ["wasm-pack", "build"] or len(words) % 2 == 0 or {f for f, _ in flags}
+                - {"--target", "--out-dir", "--profile", "--features", "--config"}):
+            raise ValueError(f"js/package.json: this script cannot read `{command.strip()}`")
+        bundle = (os.path.normpath(os.path.join("js", words[2])), [
+            word for flag in flags if flag[0] not in ("--target", "--out-dir") for word in flag])
+        if bundle not in bundles:
+            bundles.append(bundle)
+    if not bundles:
+        raise ValueError("js/package.json builds no wasm bundle")
+    return bundles
 
 
-def _compile_bundle(tree: str, features: str) -> tuple[int, list[str], str]:
-    """`cargo check` the bundle: (exit code, poisoned files it compiled, output)."""
-    print(f"[leg2] checking the wasm bundle, features: {features or 'none'}", flush=True)
-    done = subprocess.run([*_CHECK_BUNDLE, "--features", features], cwd=tree, text=True,
+def _compile_bundle(tree: str, crate: str, args: list[str]) -> tuple[int, set[str], str]:
+    """`cargo check` a bundle in its crate directory, as wasm-pack does: (exit code, poisoned
+    files it compiled, output)."""
+    print(f"[leg2] {crate}: {' '.join(_CARGO_CHECK + args)}", flush=True)
+    done = subprocess.run([*_CARGO_CHECK, *args], cwd=os.path.join(tree, crate), text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env={**os.environ, "CARGO_TERM_COLOR": "never"})
     hits = re.findall(re.escape(_POISON) + r': ([^\s"]+)', done.stdout)
-    return done.returncode, sorted(set(hits)), done.stdout
+    return done.returncode, set(hits), done.stdout
 
 
 def check_leg2(repo_root: str = ".") -> int:
-    """Return 0 if the wasm bundle, lean and as published, compiles with every file of the
-    feature poisoned, and stops compiling when the feature is turned on."""
+    """Return 0 if every wasm bundle compiles with the files of the feature poisoned, and the
+    build stops at each of those files when the feature is turned on."""
     files, problems = vectorized_files(repo_root)
     if not files:
-        problems.append("no source file belongs to the `vectorized` feature, so there is nothing "
-                        "to look for. If the feature is gone, remove this check.")
+        problems.append("no source file has the marker, so there is nothing to look for. If the "
+                        "feature is gone, remove this check.")
     if problems:
         print("[leg2] FAIL: the files of the feature cannot be listed:")
         print("\n".join(f"  - {p}" for p in problems))
+        print(f"  The marker is this line in the file's header:\n  {_MARKER}")
         return 1
     failed = False
     with tempfile.TemporaryDirectory(prefix="feature-off-") as tmp:
@@ -260,32 +260,31 @@ def check_leg2(repo_root: str = ".") -> int:
                 fh.write(f'\ncompile_error!("{_POISON}: {rel}");\n')
         print(f"[leg2] poisoned {len(files)} files of the `vectorized` feature:")
         print("\n".join(f"  - {rel}" for rel in files))
-        shipped = _shipped_features(repo_root)
-        for features in ("", shipped):
-            rc, hits, output = _compile_bundle(tree, features)
+        for crate, args in _bundles(repo_root):
+            rc, hits, output = _compile_bundle(tree, crate, args)
             if rc == 0:
                 continue
             failed = True
             print(output)
             if hits:
                 print(f"[leg2] FAIL: {_POISON}:")
-                print("\n".join(f"  - {rel}" for rel in hits))
+                print("\n".join(f"  - {rel}" for rel in sorted(hits)))
                 print("  Put whatever leads to the file (a `mod` declaration, `#[path]`, `include!`, a "
                       "feature, a build script) back behind the `vectorized` feature. To move the "
-                      "code into the default build on purpose, remove its gate and the sentence "
-                      "about the feature in its `//!` header.")
+                      "code into the default build on purpose, remove its gate and its marker.")
             else:
                 print("[leg2] FAIL: the default build does not compile, and not because of the "
-                      "poison. Gated code may have lost its gate; see the errors above.")
-        rc, hits, output = _compile_bundle(tree, f"{shipped},{_FEATURE_ON}")
-        if rc == 0 or not hits:
+                      "poison. Gated code may have lost its gate, or this is an ordinary compile "
+                      "error; see the errors above.")
+        rc, hits, output = _compile_bundle(tree, *_FEATURE_ON)
+        if missed := sorted(set(files) - hits):
             failed = True
             print(output)
             print("[leg2] FAIL: the poison does not work: the build with the feature ON did not "
-                  "stop at a poisoned file, so a green default build proves nothing.")
+                  "stop at these files, so a green default build says nothing about them:")
+            print("\n".join(f"  - {rel}" for rel in missed))
         else:
-            print(f"[leg2] the poison works: with the feature ON the build stops at {len(hits)} "
-                  "poisoned files")
+            print("[leg2] the poison works: with the feature ON the build stops at every file")
     if failed:
         return 1
     print("[leg2] OK: the default build compiles no file of the `vectorized` feature")
@@ -564,6 +563,8 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
         test_only = any(_cfg_requires_test(_parse_cfg(m.group(1)))
                         for m in map(_CFG_ATTR.match, map(str.strip, attrs)) if m)
         path_like = [a.strip() for a in attrs if _PATH_TOKEN.search(_DOC_STRING.sub("", a))]
+        if problem is None and any(_HIDDEN_GATE.search(a) for a in attrs):
+            problem = "a gate inside `cfg_attr` is unsupported"
         if problem is None:
             odd = [a for a in path_like if not _PATH_ATTR.match(a)]
             if odd:
@@ -1079,7 +1080,7 @@ def main() -> int:
                       help="cargo metadata JSON to check for vectorized absence")
     mode.add_argument("--leg2", action="store_true",
                       help="poison every file of the feature in a scratch copy and check that "
-                           "the default wasm bundle still compiles")
+                           "the default wasm bundles still compile")
     mode.add_argument("--leg3", action="store_true",
                       help="cfg-audit of vectorized call sites in lib.rs, exec.rs and "
                            "exec's child modules")

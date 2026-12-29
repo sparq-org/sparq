@@ -3,9 +3,9 @@
 #   Leg 1 (feature resolution): cargo metadata check that `vectorized` is absent from the
 #     resolved default workspace feature set and the wasm profile (no build).
 #   Leg 2 (poisoned build): in a scratch copy, every source file of the feature gets a
-#     `compile_error!`. The default (feature-OFF) wasm bundle must still compile, and with the
-#     feature ON it must not. There is no base commit, so an ordinary change cannot turn it red
-#     and a red one stays red until it is fixed.
+#     `compile_error!`. Every default (feature-OFF) wasm bundle that js/package.json builds must
+#     still compile, and with the feature ON the build must stop at each of those files.
+#     Nothing is compared with an earlier commit, so a red stays red until it is fixed.
 #   Leg 3 (cfg audit): every `vectorized` module registration and evaluator call site in
 #     crates/sparq-engine/src/lib.rs and exec.rs sits under `#[cfg(feature = "vectorized")]`.
 #
@@ -26,7 +26,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain*"
       - ".cargo/**"
-      - "js/package.json" # the features of the published bundle
+      - "js/package.json" # the wasm bundles and their features
+      - "crates/sparq-wasm/npm.toml"
       - ".github/workflows/vectorized-feature-off.yml"
       - "scripts/check-vectorized-feature-off.py"
       - "scripts/tests/test_vectorized_feature_off.py"
@@ -82,7 +83,7 @@ jobs:
           PYTHONPATH: "."
 
   default-build:
-    name: poisoned default build (wasm bundle feature-OFF)
+    name: poisoned default build (wasm bundles feature-OFF)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-default-build', github.run_id) }}
@@ -98,7 +99,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Leg 2 — no vectorized code in the default wasm bundle
+      - name: Leg 2 — no vectorized code in the default wasm bundles
         run: python3 scripts/check-vectorized-feature-off.py --leg2
       - name: Tripwire self-test (every leg can fail)
         if: always()

@@ -123,12 +123,18 @@ _SRC = "crates/sparq-engine/src"
 _LIB, _REDUCE, _CHUNK = f"{_SRC}/lib.rs", f"{_SRC}/reduce.rs", f"{_SRC}/chunk.rs"
 _GATE = '#[cfg(feature = "vectorized")]\n'
 _PACKAGE = '[package]\nname = "{}"\nversion = "0.0.0"\nedition = "2021"\n'
+_HEADER = _check._MARKER + "\n"
+_PACK = "wasm-pack build ../crates/sparq-wasm --profile release-wasm"
 _TREE = {
     "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n'
                   '[profile.release-wasm]\ninherits = "release"\n',
     ".cargo/config.toml": "[build]\nrustflags = []\n",
     "js/package.json": json.dumps({"scripts": {
-        "build:wasm": "wasm-pack build ../crates/sparq-wasm --features shacl,regex --config n.toml"}}),
+        "build": "npm run build:web && npm run build:lean && npm run build:node",
+        "build:web": f"{_PACK} --target web --features shacl,regex --config npm.toml && npm run copy",
+        "build:lean": f"{_PACK} --target web",
+        "build:node": f"{_PACK} --target nodejs --out-dir node --features shacl,regex --config npm.toml"}}),
+    "crates/sparq-wasm/npm.toml": "[profile.release-wasm]\nstrip = false\n",
     "crates/sparq-wasm/Cargo.toml": _PACKAGE.format("sparq-wasm") + (
         '[features]\ndefault = []\nshacl = []\nregex = ["sparq-engine/regex"]\n'
         '[dependencies]\nsparq-engine = { path = "../sparq-engine", default-features = false }\n'),
@@ -141,14 +147,15 @@ _TREE = {
            f"pub fn eval(x: u32) -> u32 {{\n    {_GATE}"
            "    if x > 1 {\n        return chunk::columnar() + reduce::sum();\n    }\n    x + 1\n}\n"),
     f"{_SRC}/plain.rs": "//! Ordinary code.\npub fn row() -> u32 { 3 }\n",
-    _CHUNK: "//! Kernels of the `vectorized` feature.\n#![allow(unused)]\nmod inner;\n"
-            "pub fn columnar() -> u32 { inner::kernel() } // no newline at the end",
-    f"{_SRC}/chunk/inner.rs": "pub fn kernel() -> u32 { 2 }\n",
-    _REDUCE: '//! Only compiled when `feature = "vectorized"` is active.\npub fn sum() -> u32 { 1 }\n',
+    _CHUNK: f"//! Kernels.\n//!\n{_HEADER}#![allow(unused)]\nmod inner;\n"
+            "#[cfg(test)]\nmod tests;\npub fn columnar() -> u32 { inner::kernel() } // no newline at the end",
+    f"{_SRC}/chunk/inner.rs": _HEADER + "pub fn kernel() -> u32 { 2 }\n",
+    f"{_SRC}/chunk/tests.rs": "#[test]\nfn kernels() {}\n",
+    _REDUCE: _HEADER + "pub fn sum() -> u32 { 1 }\n",
     f"{_SRC}/seam.rs": "#[test]\nfn same() {}\n",
 }
 # The fixture has no dependencies, so the host target does and no wasm std is needed.
-_HOST_CHECK = [a for a in _check._CHECK_BUNDLE if a not in ("--target", "wasm32-unknown-unknown")]
+_HOST_CHECK = [a for a in _check._CARGO_CHECK if a not in ("--target", "wasm32-unknown-unknown")]
 
 
 def _write(root: str, files: dict[str, str]) -> str:
@@ -178,7 +185,7 @@ def _leg2(tree: dict[str, str], **patches) -> tuple[int, set[str], str]:
     env = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN")}
     with (tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(out),
           mock.patch.dict(os.environ, env, clear=True),
-          mock.patch.multiple(_check, **{"_CHECK_BUNDLE": _HOST_CHECK, **patches})):
+          mock.patch.multiple(_check, **{"_CARGO_CHECK": _HOST_CHECK, **patches})):
         rc = _check.check_leg2(_write(root, tree))
     text = out.getvalue()
     leaked = {line[4:] for block in text.split("FAIL: vectorized code reached the default build:\n")[1:]
@@ -201,11 +208,9 @@ def test_leg2_rejects_every_route_into_the_default_build() -> bool:
         "#[path] to a gated file": (_add(_LIB, path), {_REDUCE}),
         "#[path] to a child of a gated module": (
             _add(_LIB, '#[path = "chunk/inner.rs"]\npub mod always;\n'), {f"{_SRC}/chunk/inner.rs"}),
-        "#[path] to a test file of the feature": (
-            _add(_LIB, '#[path = "seam.rs"]\npub mod always;\n'), {f"{_SRC}/seam.rs"}),
         "#[path] in the shipped profile only": (
             _add(_LIB, "#[cfg(not(debug_assertions))]\n" + path), {_REDUCE}),
-        "#[path] in the published bundle only": (
+        "#[path] in the full bundles only": (
             _add(_LIB, '#[cfg(feature = "regex")]\n' + path), {_REDUCE}),
         "#[path] in the lean bundle only": (
             _add(_LIB, '#[cfg(not(feature = "regex"))]\n' + path), {_REDUCE}),
@@ -218,6 +223,12 @@ def test_leg2_rejects_every_route_into_the_default_build() -> bool:
                  'fn main() { println!("cargo:rustc-cfg=feature=\\"vectorized\\""); }\n'), everything),
         "cfg passed by the cargo config": (
             _edit(".cargo/config.toml", "[]", "['--cfg', 'feature=\"vectorized\"']"), everything),
+        "cfg passed by the config of the full bundles": (
+            _add("crates/sparq-wasm/npm.toml",
+                 "[build]\nrustflags = ['--cfg', 'feature=\"vectorized\"']\n"), everything),
+        "feature in the node bundle only": (
+            _edit("js/package.json", "--out-dir node --features ",
+                  "--out-dir node --features sparq-engine/vectorized,"), everything),
         "feature on by default": (
             _edit("crates/sparq-wasm/Cargo.toml", "default = []", 'default = ["sparq-engine/vectorized"]'),
             everything),
@@ -247,9 +258,14 @@ def test_leg2_accepts_ordinary_and_gated_changes() -> bool:
         "ordinary module": {**_edit(_LIB, "pub mod plain;", "pub mod plain;\npub mod more;"),
                             f"{_SRC}/more.rs": "pub fn more() {}\n"},
         "gated code": _edit(_REDUCE, "{ 1 }", "{ 9 }"),
-        "a comment that names the feature": _add(f"{_SRC}/plain.rs", "// the `vectorized` feature\n"),
-        "code for builds without the feature": _add(
-            _LIB, '#[cfg(not(feature = "vectorized"))]\npub fn scalar() {}\n'),
+        "a module for builds without the feature": {
+            **_add(_LIB, '#[cfg(not(feature = "vectorized"))]\npub mod scalar_only;\n'),
+            f"{_SRC}/scalar_only.rs":
+                "//! The scalar path, used when the `vectorized` feature is off.\npub fn f() {}\n"},
+        "a header that mentions the feature": _edit(
+            _LIB, "#![allow", '//! See the `vectorized` feature (`feature = "vectorized"`).\n#![allow'),
+        "a comment beside a `mod` in a string": _add(
+            f"{_SRC}/plain.rs", '// `feature = "vectorized"` later\npub const S: &str = "\n  mod x;\n";\n'),
     }
     results = {name: _leg2(tree) for name, tree in cases.items()}
     return _verdict({k: v for k, v in results.items() if v[0] != 0})
@@ -258,23 +274,34 @@ def test_leg2_accepts_ordinary_and_gated_changes() -> bool:
 def test_leg2_proves_that_the_poison_works() -> bool:
     """A green default build counts only when the build with the feature on stops at the poison."""
     wrong = {}
-    for name, feature in {"the feature is not turned on": "sparq-engine/regex",
-                          "the build stops for another reason": "sparq-engine/nope"}.items():
-        rc, leaked, text = _leg2(_TREE, _FEATURE_ON=feature)
-        if rc != 1 or leaked or "the poison does not work" not in text:
+    orphan = {**_TREE, f"{_SRC}/orphan.rs": _HEADER}
+    for name, (tree, feature, missed) in {
+            "the feature is not turned on": (_TREE, "sparq-engine/regex", _REDUCE),
+            "the build stops for another reason": (_TREE, "sparq-engine/nope", _REDUCE),
+            "a file is not compiled at all": (orphan, "sparq-engine/vectorized", "orphan.rs")}.items():
+        rc, leaked, text = _leg2(tree, _FEATURE_ON=("crates/sparq-wasm", ["--features", feature]))
+        verdict = text.rsplit("the poison does not work", 1)
+        if rc != 1 or leaked or len(verdict) != 2 or missed not in verdict[1]:
             wrong[name] = (rc, text)
     return _verdict(wrong)
 
 
 def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
     """An empty or incomplete list of files is red before anything is built."""
-    no_header = _edit(_REDUCE, '//! Only compiled when `feature = "vectorized"` is active.\n', "")
+    lacks = "lacks the marker"
     cases = {
         "nothing to poison": ({"crates/a/src/lib.rs": "pub fn f() {}\n"}, "nothing to look for"),
-        "a gated file does not say so": (no_header, "header does not name the feature"),
-        "a file that gates itself does not say so": (
-            _edit(f"{_SRC}/plain.rs", "//! Ordinary code.\n", '#![cfg(feature = "vectorized")]\n'),
-            "gates itself"),
+        "a gated file": (_edit(_REDUCE, _HEADER, "//! Uses the `vectorized` feature.\n"),
+                         f"{_REDUCE}: belongs to the feature"),
+        "a child of a marked file": (_edit(f"{_SRC}/chunk/inner.rs", _HEADER, ""), "inner.rs: belongs"),
+        "a file that gates itself": (
+            _edit(f"{_SRC}/plain.rs", "//! Ordinary code.\n", '#![cfg(feature = "vectorized")]\n'), lacks),
+        "a gate that only some builds have": (
+            _edit(_LIB, f"{_GATE}pub(crate) mod reduce;",
+                  '#[cfg_attr(unix, cfg(feature = "vectorized"))]\npub(crate) mod reduce;'),
+            "a gate inside `cfg_attr`"),
+        "an include in a marked file": (
+            _add(_REDUCE, 'include!("more.rs");\n'), "`include!` cannot be read"),
         "a gated module has no file": (
             {k: v for k, v in _TREE.items() if k != _REDUCE}, "module `reduce` cannot be found"),
         "a gate over several lines": (
@@ -285,14 +312,14 @@ def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
     }
     wrong = {}
     for name, (tree, message) in cases.items():
-        rc, _, text = _leg2(tree, _CHECK_BUNDLE=["false"])
-        if rc != 1 or message not in text or "checking" in text:
+        rc, _, text = _leg2(tree, _CARGO_CHECK=["false"])
+        if rc != 1 or message not in text or "poisoned" in text:
             wrong[name] = (rc, text)
     return _verdict(wrong)
 
 
 def test_leg2_reads_test_only_cfgs() -> bool:
-    """Only a cfg that cannot hold outside tests or proofs excuses a file from the header."""
+    """Only a cfg that cannot hold outside tests or proofs excuses a file from the marker."""
     cases = {
         'all(test, feature = "vectorized")': True,
         'all(kani, feature = "vectorized")': True,
@@ -306,20 +333,43 @@ def test_leg2_reads_test_only_cfgs() -> bool:
                      if _check._cfg_requires_test(_check._parse_cfg(p)) != want})
 
 
-def test_leg2_checks_the_shipped_bundle_of_this_repo() -> bool:
+def test_leg2_reads_the_bundles_from_package_json() -> bool:
+    """Every bundle once, with cargo's own flags; a command it cannot read is an error."""
+    def bundles(*scripts):
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, {"js/package.json": json.dumps({"scripts": dict(enumerate(scripts))})})
+            try:
+                return _check._bundles(root)
+            except ValueError:
+                return "error"
+
+    a = "wasm-pack build ../crates/a --target web"
+    wrong = {
+        "bundles": bundles(f"{a} --features x --config n.toml && npm run y",
+                           "wasm-pack build ../crates/a --target nodejs --features x --config n.toml",
+                           f"npm ci && {a}")
+        != [("crates/a", ["--features", "x", "--config", "n.toml"]), ("crates/a", [])],
+        **{script: bundles(a, script) != "error" for script in (
+            f"{a} --release", f"{a} --release --features x", f"{a} --dev yes", f"X=1 {a}",
+            f"{a} --features=x")},
+        "no bundle": bundles("tsc") != "error",
+    }
+    return _verdict({k: v for k, v in wrong.items() if v})
+
+
+def test_leg2_checks_the_wasm_bundles_of_this_repo() -> bool:
     root = os.path.dirname(_SCRIPT_DIR)
     files, problems = _check.vectorized_files(root)
-    with open(os.path.join(root, "js/package.json")) as fh:
-        shipped = json.load(fh)["scripts"]["build:wasm"]
+    bundles = _check._bundles(root)
     wrong = {
         "problems": problems,
-        "files not found": {f"{_SRC}/{f}.rs" for f in (
-            "chunk", "chunk_select", "reduce", "vec_dispatch")} - set(files),
-        "ordinary files": {f for f in files if f.endswith(("lib.rs", "exec.rs", "expr.rs"))},
-        "command": _check._CHECK_BUNDLE != [
-            "cargo", "check", "--profile", "release-wasm", "-p", "sparq-wasm",
-            "--target", "wasm32-unknown-unknown"],
-        "features": f"--profile release-wasm --features {_check._shipped_features(root)} " not in shipped,
+        "files": set(files) ^ {f"{_SRC}/{f}.rs" for f in (
+            "chunk", "chunk_select", "reduce", "vec_dispatch")},
+        "command": _check._CARGO_CHECK != [
+            "cargo", "check", "--lib", "--target", "wasm32-unknown-unknown"],
+        "crates": {f"crates/sparq-{c}wasm" for c in ("", "reason-", "rsp-", "text-")}
+        - {crate for crate, _ in bundles},
+        "profile": [b for b in bundles if b[1][:2] != ["--profile", "release-wasm"]],
     }
     return _verdict({k: v for k, v in wrong.items() if v})
 
@@ -509,7 +559,8 @@ def main() -> int:
         ("leg2 proves that the poison works", test_leg2_proves_that_the_poison_works),
         ("leg2 fails when the files cannot be listed", test_leg2_fails_when_the_files_cannot_be_listed),
         ("leg2 reads test-only cfgs", test_leg2_reads_test_only_cfgs),
-        ("leg2 checks this repo's shipped bundle", test_leg2_checks_the_shipped_bundle_of_this_repo),
+        ("leg2 reads the bundles from package.json", test_leg2_reads_the_bundles_from_package_json),
+        ("leg2 checks this repo's wasm bundles", test_leg2_checks_the_wasm_bundles_of_this_repo),
         ("leg2 command line reports the verdict", test_leg2_command_line_reports_the_verdict),
         ("leg3 ungated reference in exec child rejected", test_leg3_ungated_child_rejected),
         ("leg3 unscanned exec child module rejected", test_leg3_unscanned_child_rejected),

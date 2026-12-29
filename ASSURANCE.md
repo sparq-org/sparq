@@ -248,7 +248,7 @@ builds + tests + clippy-gates each opt-in feature set (assembled from
 `--no-default-features` server leg. The OFF side:
 [`vectorized-feature-off.yml`](.github/workflows/vectorized-feature-off.yml) asserts that no
 `vectorized` code is in the default build: the resolved features, a cfg audit, and a **poisoned
-build** in which every file of that feature is a compile error and the wasm bundle must still
+build** in which every file of that feature is a compile error and the wasm bundles must still
 compile.
 
 - **See it run:** the per-leg `opt-in <name>` check-runs on any PR touching those crates.
