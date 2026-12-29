@@ -84,6 +84,10 @@
     "sparq-fedplan-mpc": {
       "floor": 95
     },
+    "sparq-fedplan-wasm": {
+      "floor": 0,
+      "seed_pending": true
+    },
     "sparq-forms": {
       "floor": 93,
       "note": "[GPT-5.6] sq-ncrhx: opt-in headless SHACL-to-form derivation crate. The crate defines no Cargo features, so its whole surface is measured in the default feature state. Measured line% 95.39 (1345/1410) via COVERAGE_CRATES=sparq-forms scripts/coverage.sh; floor = floor(measured) - 2 margin = 93. Conservative work-box seed; CI's --check-robust is the ratchet of record."
