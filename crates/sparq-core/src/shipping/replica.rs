@@ -1,6 +1,6 @@
 //! Offline images, marker-first bootstrap and prevalidated replica batches.
 
-use super::{format, invalid, History, Position};
+use super::{format, invalid, History, Inclusion, Position};
 use crate::{
     claim_store, dir_lock, fault_point, fsync_dir, needs_writable_open, publish_rename,
     refuse_legacy_staging, retained_journal_under, something_at, staging_path, write_store_marker,
@@ -84,6 +84,18 @@ impl Graph {
     /// `root-replica` at a previously absent index path. An interrupted copy
     /// is never writable as an ordinary root. Retry into a fresh directory.
     pub fn bootstrap_replica(image: &Path, index: &Path) -> io::Result<Graph> {
+        let (fork, history) = Self::open_image(image)?;
+        let owned = claim_store(index, Claim::Bootstrap, |_, _| Ok(()))?;
+        fork.save_unlocked(&owned.dir, Role::Replica)?;
+        let graph = Self::attach_replica(owned)?;
+        if graph.shipping_history()? != history {
+            return Err(invalid("replica position differs from the image"));
+        }
+        Ok(graph)
+    }
+
+    /// A fork of a complete `root-image`, and its history.
+    fn open_image(image: &Path) -> io::Result<(Graph, History)> {
         let source = Self::open_read_only(image)?;
         if !source
             .tree
@@ -94,14 +106,42 @@ impl Graph {
             return Err(invalid("bootstrap requires a root-image"));
         }
         let history = source.shipping_history()?;
-        let fork = source.try_fork()?;
-        let owned = claim_store(index, Claim::Bootstrap, |_, _| Ok(()))?;
-        fork.save_unlocked(&owned.dir, Role::Replica)?;
-        let graph = Self::attach_replica(owned)?;
-        if graph.shipping_history()? != history {
+        Ok((source.try_fork()?, history))
+    }
+
+    /// Replace the whole content of this open replica with a newer image of its writer, for
+    /// a replica that is too far behind to follow the log. The directory, its lock and its
+    /// role stay. The crash-safe swap of a compaction puts the new content in place, so an
+    /// interrupted call leaves either the old state or the new one.
+    ///
+    /// Refuse an image whose history does not include this replica's position: the replica
+    /// then has commits that the writer lacks, and only an operator may discard those.
+    /// After an error the replica is unchanged, or frozen if the swap could not be undone.
+    pub fn advance_replica(&mut self, image: &Path) -> io::Result<Position> {
+        if !self.is_open_replica() {
+            return Err(invalid("advance_replica requires a writable replica"));
+        }
+        self.refuse_while_txn_poisoned().map_err(io::Error::other)?;
+        let (fork, history) = Self::open_image(image)?;
+        let here = self.shipping_history()?.position();
+        if history.classify(here) != Inclusion::Included {
+            return Err(invalid(format!(
+                "the image at {} does not include this replica's position {here}",
+                history.position()
+            )));
+        }
+        self.publish_staged_base_or_freeze(|_, dir, role| fork.save_unlocked(dir, role))?;
+        if self.shipping_history()? != history {
+            self.tree.poison();
             return Err(invalid("replica position differs from the image"));
         }
-        Ok(graph)
+        Ok(history.position())
+    }
+
+    fn is_open_replica(&self) -> bool {
+        self.tree.shipping.get().is_some_and(|s| {
+            s.role == Role::Replica && self.txn.as_ref().is_some_and(|j| j.dir == s.index)
+        })
     }
 
     /// Reopen a replica, recovering the durable prefix of any interrupted batch.
@@ -124,9 +164,7 @@ impl Graph {
     /// On durable failure, reopen and read the recovered position before retrying.
     /// A crash can leave a complete prefix of the frames applied.
     pub fn apply_shipped(&mut self, mut entries: &[u8]) -> io::Result<Position> {
-        if !self.tree.shipping.get().is_some_and(|s| {
-            s.role == Role::Replica && self.txn.as_ref().is_some_and(|j| j.dir == s.index)
-        }) {
+        if !self.is_open_replica() {
             return Err(invalid("apply_shipped requires a writable replica"));
         }
         if entries.is_empty() {

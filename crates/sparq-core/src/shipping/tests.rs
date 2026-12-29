@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+mod advance;
 mod apply;
 mod handover;
 mod log;
