@@ -117,10 +117,11 @@ impl Writer {
     }
 
     async fn feed(&self, request: Request) -> Response {
-        let Ok(Ok(bytes)) =
-            timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024)).await
-        else {
-            return StatusCode::BAD_REQUEST.into_response();
+        let bytes = match timeout(Duration::from_secs(2), to_bytes(request.into_body(), 1024)).await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+            Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
         };
         let Ok(cursor) = serde_json::from_slice::<Cursor>(&bytes) else {
             return StatusCode::BAD_REQUEST.into_response();

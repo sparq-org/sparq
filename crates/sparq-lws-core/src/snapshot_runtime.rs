@@ -39,6 +39,9 @@ impl StorageConfig {
     }
 
     pub(crate) async fn restore_snapshot(&self, id: &str) -> io::Result<()> {
+        if self.is_replica() {
+            return Err(invalid("a replica cannot restore a snapshot"));
+        }
         let data = self
             .data_dir
             .as_ref()

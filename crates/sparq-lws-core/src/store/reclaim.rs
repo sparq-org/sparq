@@ -58,6 +58,7 @@ pub(super) async fn claim<S: SparqClient + ?Sized, B: BlobStore + ?Sized>(
 }
 
 pub(super) async fn recover<S: SparqClient, B: BlobStore>(sparq: &S, blob: &B) -> ServerResult<()> {
+    sparq.lifecycle().require_writer().map_err(map_sparq)?;
     let mut failure = None;
     for key in sparq.reclaiming().await.map_err(map_sparq)? {
         sparq.lifecycle().check_stop()?;
@@ -229,6 +230,7 @@ mod delayed {
         /// [`Store::finish_reclaims`](crate::store::Store::finish_reclaims) and serving.
         /// The default (zero) finishes each claim inline without a task.
         pub fn delay_reclaims(&self, delay: Duration, drain: Drain) -> ServerResult<()> {
+            self.lifecycle.require_writer().map_err(super::map_sparq)?;
             if delay.is_zero() {
                 return Ok(());
             }

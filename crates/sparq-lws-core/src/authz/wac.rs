@@ -546,6 +546,11 @@ impl<'a, S: Store> WacAuthorizer<'a, S> {
         let resource = match self.store.read_at(acl, &meta).await {
             Ok(body) => crate::store::Resource { body, meta },
             Err(ServerError::NotFound) => return Ok(None),
+            // A replica retries the entire authorization. A failed fetch
+            // of an indexed ACL cannot justify consulting a parent instead.
+            Err(ServerError::ResourceChanged) if self.store.lifecycle().is_replica() => {
+                return Err(ServerError::ResourceChanged);
+            }
             Err(ServerError::ResourceChanged) => match self.store.read(acl).await {
                 Ok(r) => r,
                 Err(ServerError::NotFound) => return Ok(None),

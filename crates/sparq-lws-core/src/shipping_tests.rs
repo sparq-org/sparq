@@ -3,6 +3,11 @@
 
 #[path = "replay_test_db.rs"]
 mod replay_test_db;
+#[cfg(feature = "sparql-endpoint")]
+#[path = "replica_io.rs"]
+mod replica_io;
+#[path = "replica_tests.rs"]
+mod replicas;
 
 use super::*;
 use auth_fixture::{KeyKit, BASE_URL, ISSUER, WEBID};
@@ -50,6 +55,8 @@ struct Site {
     issuer: KeyKit,
     agent: KeyKit,
     replay: replay_test_db::Database,
+    #[cfg(feature = "sparql-endpoint")]
+    faults: replica_io::Faults,
     http: Client,
 }
 
@@ -89,10 +96,14 @@ struct Server {
 impl Server {
     async fn stop(self) {
         self.listener.stop().await;
+        Self::wait_for_index(self.index).await;
+    }
+
+    async fn wait_for_index(index: EmbeddedSparqClient) {
         // axum wakes the shutdown waiter before the connection tasks
         // necessarily finish dropping their last clone of the router.
-        let closed = Arc::downgrade(&self.index.lifecycle());
-        drop(self.index);
+        let closed = Arc::downgrade(&index.lifecycle());
+        drop(index);
         tokio::time::timeout(Duration::from_secs(3), async {
             while closed.strong_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -127,6 +138,8 @@ impl Site {
             issuer: KeyKit::generate(),
             agent: KeyKit::generate(),
             replay: replay_test_db::Database::new(),
+            #[cfg(feature = "sparql-endpoint")]
+            faults: replica_io::Faults::default(),
             http: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(8))
@@ -168,9 +181,19 @@ impl Site {
         seed: bool,
         wrap: impl FnOnce(Router) -> Router,
     ) -> Server {
+        self.try_boot(cfg, seed, wrap, None).await.unwrap()
+    }
+
+    async fn try_boot(
+        &self,
+        cfg: &StorageConfig,
+        seed: bool,
+        wrap: impl FnOnce(Router) -> Router,
+        reconcile: Option<Duration>,
+    ) -> Result<Server, Box<dyn std::error::Error>> {
         let backend = self.replay.connect();
-        cfg.bind_replay(&backend).unwrap();
-        let (index, blobs) = cfg.open_embedded().await.unwrap();
+        cfg.bind_replay(&backend)?;
+        let (index, blobs) = cfg.open_embedded().await?;
         if seed {
             let raw = cfg.native_blobs(None).unwrap();
             if cfg.crypt_enabled() {
@@ -180,6 +203,8 @@ impl Site {
                 seed_root(CompositeStore::new(index.clone(), raw)).await;
             }
         }
+        #[cfg(feature = "sparql-endpoint")]
+        let blobs = self.faults.wrap(blobs);
         let verifier = Verifier::new(
             verifier_config(),
             auth_fixture::jwks_provider(&self.issuer),
@@ -187,10 +212,10 @@ impl Site {
         )
         .unwrap();
         let drain = Drain::new(None).unwrap();
-        let (mut native, start) = crate::build_app_for_backend(
+        let (native, start) = crate::build_app_for_backend(
             index.clone(),
             blobs,
-            None,
+            reconcile,
             &drain,
             cfg,
             BASE_URL,
@@ -200,16 +225,13 @@ impl Site {
             OverloadConfig::new(64, None),
             None,
         )
-        .await
-        .unwrap();
-        native.app = cfg
-            .with_shipping_routes(native.app, &index, BASE_URL)
-            .unwrap();
-        native.app = cfg.with_snapshot_route(native.app, index.clone());
-        let app = native.behind(&drain);
+        .await?;
+        let app = cfg
+            .finish_embedded(native, index.clone(), BASE_URL, &drain)
+            .await?;
         drain.ready(start);
         let listener = Listener::start(wrap(app), drain).await;
-        Server { listener, index }
+        Ok(Server { listener, index })
     }
 
     fn signed(&self, server: &Server, method: Method, path: &str) -> RequestBuilder {

@@ -2,8 +2,8 @@
 //! All settings used on the request path are captured before binding the listener.
 
 use super::{
-    invalid, validate_format, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_SHIP_MAX_BYTES,
-    ENV_SHIP_TOKEN,
+    invalid, validate_format, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_REPLICA_CA_FILE,
+    ENV_REPLICA_OF, ENV_REPLICA_WAIT, ENV_SHIP_MAX_BYTES, ENV_SHIP_TOKEN,
 };
 use axum::Router;
 use sha2::{Digest, Sha256};
@@ -13,6 +13,12 @@ use sparq_lws_core::{
 };
 use std::{io, sync::OnceLock, time::Duration};
 
+#[path = "replica_client.rs"]
+mod client;
+#[path = "replica_config.rs"]
+pub(super) mod config;
+#[path = "replica_runtime.rs"]
+mod replica;
 #[path = "ship_routes.rs"]
 pub(super) mod wire;
 
@@ -22,6 +28,7 @@ pub(super) struct Shipping {
     delay: Duration,
     pub(super) log: ShipConfig,
     replay_id: OnceLock<String>,
+    replica: Option<config::ReplicaConfig>,
 }
 
 fn positive(key: &str, raw: Option<String>, default: u64) -> io::Result<u64> {
@@ -34,6 +41,10 @@ fn positive(key: &str, raw: Option<String>, default: u64) -> io::Result<u64> {
 }
 
 impl Shipping {
+    pub(super) fn is_replica(&self) -> bool {
+        self.replica.is_some()
+    }
+
     pub(super) fn read(
         var: &mut impl FnMut(&str) -> Option<String>,
         blob_url: Option<&str>,
@@ -41,8 +52,16 @@ impl Shipping {
     ) -> io::Result<Option<Self>> {
         let cap = var(ENV_SHIP_MAX_BYTES);
         let delay = var(ENV_RECLAIM_DELAY);
+        let origin = var(ENV_REPLICA_OF);
+        let wait = var(ENV_REPLICA_WAIT);
+        let ca = var(ENV_REPLICA_CA_FILE);
+        if ca.is_some() && origin.is_none() {
+            return Err(invalid(format!(
+                "{ENV_REPLICA_CA_FILE} requires {ENV_REPLICA_OF}"
+            )));
+        }
         let Some(token) = var(ENV_SHIP_TOKEN) else {
-            if cap.is_some() || delay.is_some() {
+            if cap.is_some() || delay.is_some() || origin.is_some() || wait.is_some() {
                 return Err(invalid(format!(
                     "shipping settings require {ENV_SHIP_TOKEN}"
                 )));
@@ -71,6 +90,37 @@ impl Shipping {
             Some(v) if v.eq_ignore_ascii_case("lws") => "lws",
             _ => return Err(invalid("expected a Solid or LWS protocol")),
         };
+        let replica = if let Some(origin) = origin {
+            use sparq_lws_core::pop::sk::ENV_DPOP_SK;
+            if matches!(
+                var(ENV_DPOP_SK).as_deref().map(str::trim),
+                Some("1" | "true")
+            ) {
+                return Err(invalid(format!(
+                    "{ENV_DPOP_SK} session keys are process-local. Use ordinary DPoP on replicas"
+                )));
+            }
+            if protocol != "solid" {
+                return Err(invalid("replicas require Solid protocol mode"));
+            }
+            if snapshot.is_some()
+                || var(crate::ENV_DRAIN_TOKEN).is_some()
+                || cap.is_some()
+                || delay.is_some()
+            {
+                return Err(invalid(
+                    "replicas cannot configure snapshots, admin drain, log retention or reclaim",
+                ));
+            }
+            Some(config::ReplicaConfig::read(origin, wait, ca)?)
+        } else {
+            if wait.is_some() {
+                return Err(invalid(format!(
+                    "{ENV_REPLICA_WAIT} requires {ENV_REPLICA_OF}"
+                )));
+            }
+            None
+        };
         let log = ShipConfig {
             max_bytes: positive(ENV_SHIP_MAX_BYTES, cap, ShipConfig::default().max_bytes)?,
             ..ShipConfig::default()
@@ -85,12 +135,16 @@ impl Shipping {
             delay,
             log,
             replay_id: OnceLock::new(),
+            replica,
         }))
     }
 }
 
 impl StorageConfig {
     pub(crate) fn bind_replay(&self, replay: &BackendReplay) -> io::Result<()> {
+        if self.is_replica() && !matches!(replay, BackendReplay::Redis(_)) {
+            return Err(invalid("replicas require SOLID_SERVER_REPLAY_REDIS_URL"));
+        }
         if let (Some(settings), BackendReplay::Redis(redis)) = (&self.shipping, replay) {
             let id = redis.shipping_identity().map_err(|e| invalid(e.0))?;
             settings

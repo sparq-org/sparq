@@ -51,9 +51,10 @@
   test: true
 
 # Journal publication, image restore and the native Solid replication protocol.
+# Include the optional policy gate and sync routes to exercise replica refusal.
 - name: "sparq-lws-core (log-shipping)"
   crate: "sparq-lws-core"
-  features: "log-shipping"
+  features: "log-shipping,odrl-authz,crdt-sync"
   test: true
 
 # The distributed Redis-backed DPoP-`jti` replay store (src/redis_replay.rs).

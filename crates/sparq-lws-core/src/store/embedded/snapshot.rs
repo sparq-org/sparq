@@ -141,7 +141,28 @@ impl EmbeddedSparqClient {
                 "snapshot format.json differs from the data directory",
             ));
         }
-        let keys = read_keys(&dir)?;
+        let (graph, keys) = Self::read_image(&dir)?;
+        Ok((without_ended_inserts(&graph)?, keys))
+    }
+
+    /// Verify a copied shipping snapshot, including its blob inventory and
+    /// position. Unlike a restore it keeps every record, because the writer's journal continues
+    /// from exactly this image. The offline installer also checks the object backend and
+    /// format before invoking the core's replica bootstrap.
+    #[cfg(feature = "log-shipping")]
+    pub fn open_shipping_image(dir: &Path) -> io::Result<(Graph, HashSet<String>)> {
+        check_dir(dir)?;
+        let (graph, keys) = Self::read_image(dir)?;
+        if graph.shipping_history()?.position().to_string()
+            != fs::read_to_string(dir.join("position"))?
+        {
+            return Err(invalid("image position does not match its index"));
+        }
+        Ok((graph, keys))
+    }
+
+    fn read_image(dir: &Path) -> io::Result<(Graph, HashSet<String>)> {
+        let keys = read_keys(dir)?;
         check_dir(&dir.join("index"))?;
         let graph = Graph::open_read_only(&dir.join("index"))?;
         // The whole image is restored, so a named graph that does not open fails here.
@@ -149,7 +170,7 @@ impl EmbeddedSparqClient {
         if image_blob_keys(&graph).map_err(io::Error::other)? != keys {
             return Err(invalid("snapshot blob keys do not match its index"));
         }
-        Ok((without_ended_inserts(&graph)?, keys))
+        Ok((graph, keys))
     }
 }
 
