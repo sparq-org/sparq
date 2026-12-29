@@ -835,7 +835,8 @@ jobs:
         run: cargo build -p sparq-vectors --target wasm32-unknown-unknown
       - name: Assert memmap2 is absent from the sparq-vectors wasm32 graph
         run: |
-          if cargo tree -p sparq-vectors --target wasm32-unknown-unknown -e normal | grep -q memmap2; then
+          tree="$(cargo tree -p sparq-vectors --target wasm32-unknown-unknown -e normal)"
+          if grep -q memmap2 <<< "$tree"; then
             echo "::error::memmap2 leaked into the sparq-vectors wasm32 dependency graph"
             exit 1
           fi
