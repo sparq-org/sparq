@@ -1,14 +1,20 @@
-//! VBS enclave for TEE attestation, platform `azure-vbs`, rung 1: the whole
-//! guest relation runs inside VTL1.
+//! VBS enclave for TEE attestation, platform `azure-vbs`: the whole guest
+//! relation runs inside VTL1.
 //!
 //! What runs here: parsing the holder's request and credentials, the same
 //! admission checks, credential verification and SPARQL evaluation as every
-//! other platform (`sparq_vcq_disclosed::present`, the relation of
-//! `protocol::evaluate`), the statement digest, the check that the Microsoft
-//! Azure Attestation request carries `rp_data` = BASE64URL(statement digest ||
-//! request nonce) for the statement this enclave computed, and the VBS
-//! attestation report over SHA-512 of that request. The host only moves bytes
-//! and talks to the TPM and MAA.
+//! other platform (`sparq_vcq_disclosed::evaluate_private`, as
+//! `protocol::evaluate`), the statement digest, the strict parse of the
+//! Microsoft Azure Attestation request, which must carry `rp_data` =
+//! BASE64URL(statement digest || request nonce) for the statement this enclave
+//! computed, and the VBS attestation report over SHA-512 of that request
+//! (`sparq_vcq_tee_vbs_request::report_data`). The host only moves bytes and
+//! talks to the TPM and MAA.
+//!
+//! Besides that report the enclave makes only the probe report, over a constant.
+//! It never reports over data the host chooses. Raise `security_version` with
+//! every change to this image or its dependencies that affects security, and
+//! `sparq_vcq_tee::azure_vbs::MIN_ENCLAVE_SVN` with it.
 //!
 //! This is a Rust `std` cdylib: the Windows API imports of the standard
 //! library are redirected to `vertdll.dll` by import libraries that
@@ -16,10 +22,13 @@
 //! supplied by [`shim`].
 //!
 //! Exports (each an `LPENCLAVE_ROUTINE` taking a pointer to a host-memory
-//! call record): `sparq_vbs_ping`, `sparq_vbs_report`, `sparq_vbs_evaluate`
-//! and `sparq_vbs_bind`.
+//! call record): `sparq_vbs_ping`, `sparq_vbs_probe_report`,
+//! `sparq_vbs_evaluate` and `sparq_vbs_bind`.
 
 #![cfg(windows)]
+// The exports take untrusted host addresses and touch them only through the
+// enclave copy functions, which check them and return an error.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod shim;
 
@@ -28,8 +37,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{Request, SignedCredential};
+use sparq_vcq_tee_vbs_request::{probe_report_data, report_data, rp_data};
 
 type Hresult = i32;
 
@@ -90,7 +100,8 @@ pub static __enclave_config: ImageEnclaveConfig64 = ImageEnclaveConfig64 {
     family_id: *b"sparq-vcq-tee\0\0\0",
     image_id: *b"vbs-rung1\0\0\0\0\0\0\0",
     image_version: 1,
-    security_version: 1,
+    // Keep in step with `sparq_vcq_tee::azure_vbs::MIN_ENCLAVE_SVN`.
+    security_version: 2,
     enclave_size: 0x1000_0000,
     number_of_threads: 4,
     // IMAGE_ENCLAVE_FLAG_PRIMARY_IMAGE
@@ -116,11 +127,10 @@ pub const ERR_REJECTED: u32 = 7;
 pub const ERR_STATE: u32 = 8;
 pub const ERR_BUSY: u32 = 9;
 
-/// Host-memory record for `sparq_vbs_report`.
+/// Host-memory record for `sparq_vbs_probe_report`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ReportCall {
-    pub data: [u8; 64],
     pub out: *mut u8,
     pub out_cap: u64,
     pub out_len: u64,
@@ -171,7 +181,7 @@ struct EnclaveRequest {
 /// evaluation at a time; `sparq_vbs_bind` consumes it.
 struct Pending {
     busy: AtomicBool,
-    rp_data: UnsafeCell<Option<Vec<u8>>>,
+    rp_data: UnsafeCell<Option<String>>,
 }
 unsafe impl Sync for Pending {}
 static PENDING: Pending = Pending {
@@ -179,7 +189,7 @@ static PENDING: Pending = Pending {
     rp_data: UnsafeCell::new(None),
 };
 
-fn with_pending<R>(f: impl FnOnce(&mut Option<Vec<u8>>) -> R) -> Result<R, u32> {
+fn with_pending<R>(f: impl FnOnce(&mut Option<String>) -> R) -> Result<R, u32> {
     if PENDING.busy.swap(true, Ordering::Acquire) {
         return Err(ERR_BUSY);
     }
@@ -277,13 +287,14 @@ pub extern "system" fn sparq_vbs_ping(context: *mut c_void) -> *mut c_void {
     context
 }
 
-/// A report over 64 bytes the host chooses (report-generation probe).
+/// A report over a constant ([`probe_report_data`]), to time report generation
+/// and to show the enclave's identity. It attests nothing else.
 #[unsafe(no_mangle)]
-pub extern "system" fn sparq_vbs_report(context: *mut c_void) -> *mut c_void {
+pub extern "system" fn sparq_vbs_probe_report(context: *mut c_void) -> *mut c_void {
     let Some(mut call) = (unsafe { copy_in::<ReportCall>(context) }) else {
         return ERR_COPY as usize as *mut c_void;
     };
-    match unsafe { report(&call.data, call.out, call.out_cap) } {
+    match unsafe { report(&probe_report_data(), call.out, call.out_cap) } {
         Ok(n) => {
             call.out_len = n;
             call.status = OK;
@@ -296,46 +307,6 @@ pub extern "system" fn sparq_vbs_report(context: *mut c_void) -> *mut c_void {
     }
     unsafe { copy_out(context, &call) };
     call.status as usize as *mut c_void
-}
-
-const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn base64url(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        let symbols = chunk.len() + 1;
-        for i in 0..symbols {
-            out.push(B64URL[((n >> (18 - 6 * i)) & 63) as usize]);
-        }
-    }
-    out
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-/// The bound `rp_data` member must occur exactly once and carry the value the
-/// enclave computed.
-fn binds_rp_data(request: &[u8], expected: &[u8]) -> bool {
-    const KEY: &[u8] = b"\"rp_data\":";
-    let Some(at) = find(request, KEY) else {
-        return false;
-    };
-    if find(&request[at + KEY.len()..], KEY).is_some() {
-        return false;
-    }
-    let rest = &request[at + KEY.len()..];
-    rest.len() >= expected.len() + 2
-        && rest[0] == b'"'
-        && &rest[1..1 + expected.len()] == expected
-        && rest[1 + expected.len()] == b'"'
 }
 
 fn copy_bytes_out(out: *mut u8, out_cap: u64, bytes: &[u8]) -> Result<u64, (u32, i32)> {
@@ -360,25 +331,25 @@ unsafe fn evaluate(call: &mut EvaluateCall) -> Result<u64, (u32, i32)> {
         unsafe { copy_buffer_in(call.input, call.input_len, MAX_INPUT) }.map_err(|s| (s, 0))?;
     let message: EnclaveRequest = serde_json::from_slice(&input).map_err(|_| (ERR_INPUT, 0))?;
     let nonce = message.request.nonce;
-    let statement =
-        match sparq_vcq_disclosed::present(&message.request, message.credentials, message.salt) {
-            Ok((statement, _)) => statement,
-            Err(rejected) => {
-                let n = copy_bytes_out(call.out, call.out_cap, rejected.0.as_bytes())?;
-                call.out_len = n;
-                return Err((ERR_REJECTED, 0));
-            }
-        };
+    let statement = match sparq_vcq_disclosed::evaluate_private(
+        &message.request,
+        message.credentials,
+        message.salt,
+    ) {
+        Ok(statement) => statement,
+        Err(rejected) => {
+            let n = copy_bytes_out(call.out, call.out_cap, rejected.0.as_bytes())?;
+            call.out_len = n;
+            return Err((ERR_REJECTED, 0));
+        }
+    };
     let json = serde_json::to_vec(&statement).map_err(|_| (ERR_INPUT, 0))?;
     let mut hash = Sha256::new();
     hash.update(STATEMENT_DOMAIN);
     hash.update(&json);
     let digest: [u8; 32] = hash.finalize().into();
     call.digest = digest;
-    let mut bound = [0u8; 64];
-    bound[..32].copy_from_slice(&digest);
-    bound[32..].copy_from_slice(&nonce);
-    with_pending(|pending| *pending = Some(base64url(&bound))).map_err(|s| (s, 0))?;
+    with_pending(|pending| *pending = Some(rp_data(&digest, &nonce))).map_err(|s| (s, 0))?;
     copy_bytes_out(call.out, call.out_cap, &json)
 }
 
@@ -411,10 +382,7 @@ unsafe fn bind(call: &mut BindCall) -> Result<u64, (u32, i32)> {
         .ok_or((ERR_STATE, 0))?;
     let request = unsafe { copy_buffer_in(call.request, call.request_len, MAX_REQUEST) }
         .map_err(|s| (s, 0))?;
-    if !binds_rp_data(&request, &expected) {
-        return Err((ERR_RP_DATA, 0));
-    }
-    let data: [u8; REPORT_DATA_LENGTH] = Sha512::digest(&request).into();
+    let data = report_data(&request, &expected).ok_or((ERR_RP_DATA, 0))?;
     unsafe { report(&data, call.out, call.out_cap) }
 }
 

@@ -11,6 +11,8 @@ use sparq_vcq_tee::http;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+// ring is the provider the rest of this binary uses.
+#[allow(deprecated)]
 pub fn tls_config() -> Arc<ClientConfig> {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

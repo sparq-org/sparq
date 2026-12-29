@@ -2649,6 +2649,7 @@ dependencies = [
  "p384",
  "rand_core 0.6.4",
  "ring",
+ "rsa",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -2668,7 +2669,6 @@ dependencies = [
  "base64 0.22.1",
  "der 0.7.10",
  "rand 0.8.8",
- "ring",
  "rsa",
  "rustls",
  "serde_json",
@@ -2676,6 +2676,7 @@ dependencies = [
  "sparq-proved-evaluator-model",
  "sparq-vcq-disclosed",
  "sparq-vcq-tee",
+ "sparq-vcq-tee-vbs-request",
  "webpki-roots",
  "windows-sys 0.61.2",
  "x509-cert",
@@ -2690,6 +2691,17 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-proved-evaluator-model",
  "sparq-vcq-disclosed",
+ "sparq-vcq-tee-vbs-request",
+]
+
+[[package]]
+name = "sparq-vcq-tee-vbs-request"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

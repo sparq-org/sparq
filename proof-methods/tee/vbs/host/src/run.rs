@@ -2,6 +2,10 @@
 
 use std::time::Instant;
 
+use sparq_proved_evaluator_model::DatasetAuthority;
+use sparq_vcq_disclosed::fixtures::{self, QUERIES};
+use sparq_vcq_tee::protocol::EnclaveRequest;
+
 use crate::enclave::{self, Enclave};
 use crate::tpm::{self, Tpm};
 
@@ -44,7 +48,7 @@ pub fn certificate_summary(der_bytes: &[u8]) -> serde_json::Value {
 }
 
 fn probe() -> Result<serde_json::Value, String> {
-    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave.dll".into());
+    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave_std.dll".into());
     let debug = flag("--debug");
     let mut out = serde_json::Map::new();
     out.insert(
@@ -61,7 +65,7 @@ fn probe() -> Result<serde_json::Value, String> {
             enclave.ping()?;
             out.insert("ping_ms".into(), ms(start).into());
             let start = Instant::now();
-            let report = enclave.report([0x11; 64])?;
+            let report = enclave.probe_report()?;
             out.insert("report_ms".into(), ms(start).into());
             out.insert("report_bytes".into(), report.len().into());
             let f = enclave::parse_report(&report)?;
@@ -168,21 +172,21 @@ pub fn jwt_parts(token: &str) -> Result<(serde_json::Value, serde_json::Value), 
 }
 
 fn attest_once() -> Result<serde_json::Value, String> {
-    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave.dll".into());
+    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave_std.dll".into());
     let instance = arg("--instance").ok_or("--instance is required")?;
     let out_dir = arg("--out").unwrap_or_else(|| "C:\\work\\out".into());
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let enclave = Enclave::load(&image, [0u8; 32], flag("--debug"))?;
     let mut attester = crate::maa::Attester::new(&instance)?;
-    let statement = br#"{"probe":true}"#;
-    let digest: [u8; 32] = {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
-        h.update(sparq_vcq_tee::STATEMENT_DIGEST_TAG);
-        h.update(statement);
-        h.finalize().into()
+    let nonce = [3u8; 32];
+    let input = EnclaveRequest {
+        request: fixtures::request(QUERIES[0].text, DatasetAuthority::HolderDeclared, nonce),
+        credentials: fixtures::credentials(1),
+        salt: [0xa5; 32],
     };
-    let (token, t) = attester.attest(&enclave, statement, [3u8; 32], &digest)?;
+    let input = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
+    let (_, digest) = enclave.evaluate(&input)?;
+    let (token, t) = attester.attest(&digest, nonce, |request| enclave.bind(request))?;
     std::fs::write(format!("{out_dir}\\token.jwt"), &token).map_err(|e| e.to_string())?;
     for (path, file) in [
         ("/certs", "certs.json"),
@@ -215,7 +219,7 @@ pub fn main() {
         "probe" => probe(),
         "attest-once" => attest_once(),
         "bench" => crate::bench::run(),
-        _ => Err("usage: sparq-vcq-tee-vbs probe|bench [options]".into()),
+        _ => Err("usage: sparq-vcq-tee-vbs probe|attest-once|bench [options]".into()),
     };
     match result {
         Ok(value) => println!("{value}"),

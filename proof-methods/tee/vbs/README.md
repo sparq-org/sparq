@@ -7,24 +7,36 @@ verifier is `sparq_vcq_tee::azure_vbs::verify`.
 
 | Path | What |
 |---|---|
-| `enclave-std/` | Rung-1 enclave: a Rust `std` cdylib that runs the whole guest relation (`sparq_vcq_disclosed::present`, the statement digest, the `rp_data` binding check) inside VTL1. Its standard-library imports are bound to `vertdll.dll`; `src/shim.rs` supplies the few functions `vertdll.dll` lacks. |
-| `enclave/` | Rung-2 enclave: `no_std`; recomputes the statement digest from the statement JSON the host evaluated, checks the binding, and reports. |
-| `host/` | `sparq-vcq-tee-vbs` (Windows only): loads either enclave, drives the vTPM through TBS and the MAA protocol, verifies tokens. Subcommands `probe`, `attest-once`, `bench`. |
+| `enclave-std/` | The enclave: a Rust `std` cdylib that runs the whole guest relation (`sparq_vcq_disclosed::evaluate_private`, the statement digest, the check of the attestation request) inside VTL1. Its standard-library imports are bound to `vertdll.dll`; `src/shim.rs` supplies the few functions `vertdll.dll` lacks. |
+| `request/` | The attestation request's `report_signed` member: the host builds it, the enclave accepts only its exact encoding. Tested on every platform. |
+| `host/` | `sparq-vcq-tee-vbs` (Windows only): loads the enclave, drives the vTPM through TBS and the MAA protocol, verifies tokens. Subcommands `probe`, `attest-once`, `bench`. |
 | `build.ps1`, `build-std.ps1` | Build, bind (`veiid`), test-sign and copy the enclaves and host on the Windows machine. |
 | `maa/` | The MAA attestation policy used and the script that sets it. |
 
 ## What each party trusts
 
 The verifier trusts MAA's signing keys (RS256; chain to Microsoft Root
-Certificate Authority 2011 — classical RSA throughout), the TPM and its
-attestation key, the Windows hypervisor and secure kernel that isolate VTL1,
-and the enclave image named by its author, image and family identifiers.
-Two claims are policy switches in `TrustPolicy`:
+Certificate Authority 2011, classical RSA throughout; `SigningKeys::from_certs`
+drops every key without such a chain), the TPM and its attestation key, the
+Windows hypervisor and secure kernel that isolate VTL1, and the holder of the
+enclave signing key.
 
-- `allow_unvalidated_aik`: MAA's `/attest/Tpm` endpoint reports
-  `aikValidated: false` for the Azure vTPM attestation key, so the TPM quote
-  (and through the measured boot log the VBS report's signing key) is vouched
-  for by a key MAA did not validate.
+The token names the enclave by author, image and family identifiers and a
+security version. It carries no measurement of the image. The signer therefore
+vouches that the image runs this relation, and raises `security_version` in
+`enclave-std/src/lib.rs` together with `azure_vbs::MIN_ENCLAVE_SVN` on every
+change that affects security.
+
+`verify` consumes nothing: a token verifies again until it is `max_age_ms` old.
+Accept each request nonce once where a presentation must be single use.
+
+Two fields of `TrustPolicy` depend on the machine:
+
+- `aik_pub_hashes`: MAA's `/attest/Tpm` endpoint reports `aikValidated: false`
+  for the Azure vTPM attestation key. The verifier then accepts only the keys it
+  lists here by `aikPubHash`, a value it obtains when it enrols the machine. The
+  TPM quote, and through the measured boot log the VBS report's signing key,
+  rest on that key.
 - `allow_no_secure_boot`: a test-signed enclave loads only with
   `bcdedit /set testsigning on`, which needs Secure Boot off. A production
   enclave needs Microsoft's Trusted Signing for VBS enclaves.
@@ -32,15 +44,20 @@ Two claims are policy switches in `TrustPolicy`:
 ## Running it (Windows, VBS enabled, test signing on)
 
 ```powershell
-powershell -File build.ps1 -Src <checkout> -Out C:\work\bin       # rung-2 enclave + host
-powershell -File build-std.ps1 -Src <checkout> -Out C:\work\bin   # rung-1 enclave
+powershell -File build.ps1 -Src <checkout> -Out C:\work\bin       # host
+powershell -File build-std.ps1 -Src <checkout> -Out C:\work\bin   # enclave
 powershell -File maa\set-policy.ps1 -Instance <MAA URL> -Policy maa\policy-tpm.txt
 C:\work\bin\sparq-vcq-tee-vbs.exe bench --enclave C:\work\bin\sparq_vcq_tee_vbs_enclave_std.dll `
   --instance <MAA URL> --policy-hash <x-ms-policy-hash> --out C:\work\out `
-  --allow-unvalidated-aik --allow-no-secure-boot
+  --aik-pub-hash <aikPubHash> --allow-no-secure-boot
 ```
 
+`attest-once` writes a token whose claims show the machine's `aikPubHash`.
 The host needs an Azure AD token for the MAA instance (from the VM's managed
 identity via IMDS); TPM attestation is not offered in every MAA region.
 MAA's documented example request uses `att_type` `vbs`; the service accepts
 `vsm`, which the host sends.
+
+The current sources have been type-checked for Windows but not yet run on a VBS
+machine. Earlier measurements used images with security version 1, which the
+verifier now refuses.

@@ -4,8 +4,6 @@
 
 #[cfg(windows)]
 mod bench;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod chain;
 #[cfg(windows)]
 mod enclave;
 #[cfg(windows)]

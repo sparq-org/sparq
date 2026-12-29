@@ -1,5 +1,4 @@
-//! Linker arguments for the rung-1 VBS enclave DLL: those of the rung-2
-//! enclave (/ENCLAVE, /INTEGRITYCHECK, /GUARD:MIXED, no default libraries,
+//! Linker arguments for the VBS enclave DLL: (/ENCLAVE, /INTEGRITYCHECK, /GUARD:MIXED, no default libraries,
 //! the enclave CRT, vertdll.lib, bcrypt.lib) plus `VBS_SHIM_LIBS`, a
 //! directory of import libraries named after the libraries the standard
 //! library links (kernel32.lib, ntdll.lib, ...) that resolve to vertdll.dll.

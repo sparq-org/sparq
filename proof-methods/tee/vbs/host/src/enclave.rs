@@ -60,7 +60,6 @@ struct EnclaveInitInfoVbs {
 /// Mirrors the enclave's `ReportCall`.
 #[repr(C)]
 pub struct ReportCall {
-    pub data: [u8; 64],
     pub out: *mut u8,
     pub out_cap: u64,
     pub out_len: u64,
@@ -68,23 +67,7 @@ pub struct ReportCall {
     pub hresult: i32,
 }
 
-/// Mirrors the enclave's `AttestCall`.
-#[repr(C)]
-pub struct AttestCall {
-    pub statement: *const u8,
-    pub statement_len: u64,
-    pub nonce: [u8; 32],
-    pub request: *const u8,
-    pub request_len: u64,
-    pub out: *mut u8,
-    pub out_cap: u64,
-    pub out_len: u64,
-    pub digest: [u8; 32],
-    pub status: u32,
-    pub hresult: i32,
-}
-
-/// Mirrors the rung-1 enclave's `EvaluateCall`.
+/// Mirrors the enclave's `EvaluateCall`.
 #[repr(C)]
 pub struct EvaluateCall {
     pub input: *const u8,
@@ -97,7 +80,7 @@ pub struct EvaluateCall {
     pub hresult: i32,
 }
 
-/// Mirrors the rung-1 enclave's `BindCall`.
+/// Mirrors the enclave's `BindCall`.
 #[repr(C)]
 pub struct BindCall {
     pub request: *const u8,
@@ -109,18 +92,15 @@ pub struct BindCall {
     pub hresult: i32,
 }
 
-/// Status the rung-1 enclave returns when the relation rejects the request.
+/// Status the enclave returns when the relation rejects the request.
 pub const STATUS_REJECTED: u32 = 7;
 
 pub struct Enclave {
     base: *mut c_void,
     ping: isize,
     report: isize,
-    /// Rung 2: `sparq_vbs_attest`.
-    attest: Option<isize>,
-    /// Rung 1: `sparq_vbs_evaluate` and `sparq_vbs_bind`.
-    evaluate: Option<isize>,
-    bind: Option<isize>,
+    evaluate: isize,
+    bind: isize,
 }
 
 impl Drop for Enclave {
@@ -162,7 +142,7 @@ fn last_error() -> String {
 fn routine(base: *mut c_void, name: &[u8]) -> Result<isize, String> {
     let address = unsafe { GetProcAddress(base as _, name.as_ptr()) };
     match address {
-        Some(f) => Ok(f as isize),
+        Some(f) => Ok(f as usize as isize),
         None => Err(format!(
             "enclave export {} missing: {}",
             String::from_utf8_lossy(&name[..name.len() - 1]),
@@ -225,10 +205,12 @@ impl Enclave {
         let routines = (|| {
             Ok::<_, String>((
                 routine(base, b"sparq_vbs_ping\0")?,
-                routine(base, b"sparq_vbs_report\0")?,
+                routine(base, b"sparq_vbs_probe_report\0")?,
+                routine(base, b"sparq_vbs_evaluate\0")?,
+                routine(base, b"sparq_vbs_bind\0")?,
             ))
         })();
-        let (ping, report) = match routines {
+        let (ping, report, evaluate, bind) = match routines {
             Ok(r) => r,
             Err(e) => {
                 unsafe { DeleteEnclave(base) };
@@ -239,9 +221,8 @@ impl Enclave {
             base,
             ping,
             report,
-            attest: routine(base, b"sparq_vbs_attest\0").ok(),
-            evaluate: routine(base, b"sparq_vbs_evaluate\0").ok(),
-            bind: routine(base, b"sparq_vbs_bind\0").ok(),
+            evaluate,
+            bind,
         })
     }
 
@@ -262,11 +243,10 @@ impl Enclave {
         }
     }
 
-    /// A VBS attestation report over `data`.
-    pub fn report(&self, data: [u8; 64]) -> Result<Vec<u8>, String> {
+    /// A VBS attestation report over the enclave's own constant.
+    pub fn probe_report(&self) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; 16 * 1024];
         let mut call = ReportCall {
-            data,
             out: out.as_mut_ptr(),
             out_cap: out.len() as u64,
             out_len: 0,
@@ -284,51 +264,7 @@ impl Enclave {
         Ok(out)
     }
 
-    /// The enclave hashes `statement` (its JSON), checks `request` (the
-    /// `report_signed` JSON) carries rp_data = digest || nonce, and reports
-    /// over SHA-512(`request`). Returns (report, digest).
-    pub fn attest(
-        &self,
-        statement: &[u8],
-        nonce: [u8; 32],
-        request: &[u8],
-    ) -> Result<(Vec<u8>, [u8; 32]), String> {
-        let mut out = vec![0u8; 16 * 1024];
-        let mut call = AttestCall {
-            statement: statement.as_ptr(),
-            statement_len: statement.len() as u64,
-            nonce,
-            request: request.as_ptr(),
-            request_len: request.len() as u64,
-            out: out.as_mut_ptr(),
-            out_cap: out.len() as u64,
-            out_len: 0,
-            digest: [0; 32],
-            status: u32::MAX,
-            hresult: 0,
-        };
-        self.call(
-            self.attest.ok_or("enclave has no sparq_vbs_attest")?,
-            &mut call as *mut _ as *mut c_void,
-        )?;
-        if call.status != 0 {
-            return Err(format!(
-                "enclave attest: status {} hresult 0x{:08x}",
-                call.status, call.hresult
-            ));
-        }
-        out.truncate(call.out_len as usize);
-        Ok((out, call.digest))
-    }
-}
-
-impl Enclave {
-    /// Whether this is the rung-1 image (evaluation inside the enclave).
-    pub fn evaluates(&self) -> bool {
-        self.evaluate.is_some() && self.bind.is_some()
-    }
-
-    /// Rung 1: the enclave evaluates `input` (the JSON of
+    /// The enclave evaluates `input` (the JSON of
     /// `protocol::EnclaveRequest`) and returns the statement's JSON and its
     /// digest; a rejection by the relation comes back as `Err` with its reason.
     pub fn evaluate(&self, input: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
@@ -343,10 +279,7 @@ impl Enclave {
             status: u32::MAX,
             hresult: 0,
         };
-        self.call(
-            self.evaluate.ok_or("enclave has no sparq_vbs_evaluate")?,
-            &mut call as *mut _ as *mut c_void,
-        )?;
+        self.call(self.evaluate, &mut call as *mut _ as *mut c_void)?;
         out.truncate(call.out_len as usize);
         match call.status {
             0 => Ok((out, call.digest)),
@@ -361,7 +294,7 @@ impl Enclave {
         }
     }
 
-    /// Rung 1: the enclave checks `request` (the `report_signed` JSON) binds
+    /// The enclave checks `request` (the `report_signed` JSON) binds
     /// the statement it last evaluated and reports over SHA-512(`request`).
     pub fn bind(&self, request: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = vec![0u8; 16 * 1024];
@@ -374,10 +307,7 @@ impl Enclave {
             status: u32::MAX,
             hresult: 0,
         };
-        self.call(
-            self.bind.ok_or("enclave has no sparq_vbs_bind")?,
-            &mut call as *mut _ as *mut c_void,
-        )?;
+        self.call(self.bind, &mut call as *mut _ as *mut c_void)?;
         if call.status != 0 {
             return Err(format!(
                 "enclave bind: status {} hresult 0x{:08x}",

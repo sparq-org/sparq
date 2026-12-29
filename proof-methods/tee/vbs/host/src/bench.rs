@@ -2,19 +2,15 @@
 //!
 //! Options: `--enclave <dll>`, `--instance <MAA URL>`, `--policy-hash <x-ms-policy-hash>`,
 //! `--out <dir>`, `--reps <n>` (default 21), `--lifecycle-reps <n>` (default 21),
-//! `--allow-unvalidated-aik`, `--allow-no-secure-boot`, `--debug` (load the
+//! `--aik-pub-hash <aikPubHash>` (accept this machine's TPM attestation key,
+//! which MAA does not validate), `--allow-no-secure-boot`, `--debug` (load the
 //! enclave debuggable; the verifier then has to allow it).
 //!
-//! What runs where depends on the enclave image. With the rung-2 image
-//! (`sparq_vcq_tee_vbs_enclave.dll`) credential verification and query
-//! evaluation run in this host process; the enclave recomputes the statement
-//! digest from the statement JSON, checks that the request's `rp_data` binds
-//! it and the nonce, and produces the VBS report over the request. With the
-//! rung-1 image (`sparq_vcq_tee_vbs_enclave_std.dll`) the enclave evaluates
-//! the request over the credentials itself, keeps the binding, and checks it
-//! before reporting; the host evaluates too, only as a cross-check and a
-//! reference timing. MAA verifies the TPM and VBS evidence and signs the
+//! The enclave evaluates the request over the credentials, keeps the binding,
+//! and checks it before reporting. The host evaluates too, only as a cross-check
+//! and a reference timing. MAA verifies the TPM and VBS evidence and signs the
 //! token. The verifier step runs in this process, against keys fetched once.
+//! A rejection the verifier fails to make ends the run with an error.
 //!
 //! Writes `bench-raw.jsonl` (one line per repetition), `bench.jsonl` (one
 //! summary line per query and credential count), `lifecycle.jsonl` and
@@ -26,11 +22,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::DatasetAuthority;
-use sparq_proved_evaluator_model::authenticated_rdf::{
-    self as auth, Phase, PrivateCredentials, Witness,
-};
 use sparq_vcq_disclosed::fixtures::{self, QUERIES};
-use sparq_vcq_tee::azure_vbs::{self, Jwks, TrustPolicy};
+use sparq_vcq_tee::azure_vbs::{self, MICROSOFT_ROOT_2011_SHA256, SigningKeys, TrustPolicy};
 use sparq_vcq_tee::protocol::EnclaveRequest;
 use sparq_vcq_tee::{METHOD_VERSION, Statement, TeeProof, protocol, statement_digest};
 
@@ -57,13 +50,6 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// An enclave identifier as MAA states it: the 16-byte field, base64url.
-fn id16(text: &str) -> String {
-    let mut field = [0u8; 16];
-    field[..text.len()].copy_from_slice(text.as_bytes());
-    b64url(&field)
-}
-
 fn write_line(file: &mut File, value: &serde_json::Value) -> Result<(), String> {
     writeln!(file, "{value}").map_err(|e| e.to_string())
 }
@@ -86,7 +72,7 @@ fn lifecycle(
         enclave.ping()?;
         ping.push(ms(start));
         let start = Instant::now();
-        enclave.report([0x5a; 64])?;
+        enclave.probe_report()?;
         report.push(ms(start));
         let start = Instant::now();
         enclave.close()?;
@@ -103,7 +89,7 @@ fn lifecycle(
     let mut warm_report = Vec::new();
     for _ in 0..reps {
         let start = Instant::now();
-        enclave.report([0x5a; 64])?;
+        enclave.probe_report()?;
         warm_report.push(ms(start));
     }
     let summary = serde_json::json!({
@@ -116,7 +102,7 @@ fn lifecycle(
 }
 
 pub fn run() -> Result<serde_json::Value, String> {
-    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave.dll".into());
+    let image = arg("--enclave").unwrap_or_else(|| "sparq_vcq_tee_vbs_enclave_std.dll".into());
     let instance = arg("--instance").ok_or("--instance is required")?;
     let policy_hash = arg("--policy-hash").ok_or("--policy-hash is required")?;
     let out_dir = arg("--out").unwrap_or_else(|| "C:\\work\\out".into());
@@ -159,7 +145,7 @@ pub fn run() -> Result<serde_json::Value, String> {
     let start = Instant::now();
     let enclave = Enclave::load(&image, [0u8; 32], debug)?;
     setup.insert("enclave_load_ms".into(), ms(start).into());
-    let fields = enclave::parse_report(&enclave.report([0u8; 64])?)?;
+    let fields = enclave::parse_report(&enclave.probe_report()?)?;
     setup.insert(
         "enclave_identity".into(),
         serde_json::json!({
@@ -170,16 +156,9 @@ pub fn run() -> Result<serde_json::Value, String> {
             "signing_level": fields.signing_level, "signature_scheme": fields.signature_scheme,
         }),
     );
-    let rung1 = enclave.evaluates();
-    setup.insert("rung".into(), (if rung1 { 1 } else { 2 }).into());
     setup.insert(
         "inside_enclave".into(),
-        if rung1 {
-            "request and credential parsing, admission, credential verification, SPARQL evaluation, statement digest, rp_data binding check, VBS report"
-        } else {
-            "statement digest, rp_data binding check, VBS report (evaluation in the host process)"
-        }
-        .into(),
+        "request and credential parsing, admission, credential verification, SPARQL evaluation, statement digest, strict parse and rp_data check of the attestation request, VBS report".into(),
     );
     let start = Instant::now();
     let mut attester = Attester::new(&instance)?;
@@ -189,53 +168,33 @@ pub fn run() -> Result<serde_json::Value, String> {
     let start = Instant::now();
     let certs = attester.get("/certs")?;
     setup.insert("jwks_fetch_ms".into(), ms(start).into());
-    let jwks = Jwks::from_json(&certs).map_err(|e| e.to_string())?;
-    let raw_keys: serde_json::Value = serde_json::from_slice(&certs).map_err(|e| e.to_string())?;
-    let mut chains = Vec::new();
-    for key in raw_keys["keys"].as_array().into_iter().flatten() {
-        let kid = key["kid"].as_str().unwrap_or_default();
-        let x5c: Vec<String> = key["x5c"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.as_str().map(str::to_owned))
-            .collect();
-        let (n, e) = jwks.rsa_key(kid).ok_or("JWKS key vanished")?;
-        let start = Instant::now();
-        let checked = crate::chain::check(&x5c, crate::chain::MICROSOFT_ROOT_2011_SHA256, n, e);
-        let elapsed = ms(start);
-        chains.push(match checked {
-            Ok(links) => serde_json::json!({
-                "kid": kid, "chains_to_microsoft_root_2011": true, "check_ms": elapsed,
-                "links": links.iter().map(|l| serde_json::json!({
-                    "subject": l.subject, "issuer": l.issuer, "signature_algorithm": l.signature_algorithm,
-                    "key_bits": l.key_bits, "not_after": l.not_after})).collect::<Vec<_>>(),
-            }),
-            Err(error) => serde_json::json!({"kid": kid, "chains_to_microsoft_root_2011": false, "error": error, "certificates": x5c.len()}),
-        });
-    }
-    setup.insert("jwks_chains".into(), chains.into());
+    let start = Instant::now();
+    let keys = SigningKeys::from_certs(&certs, &MICROSOFT_ROOT_2011_SHA256, now_ms())
+        .map_err(|e| e.to_string())?;
+    setup.insert("key_chains_check_ms".into(), ms(start).into());
+    setup.insert(
+        "keys_chained_to_microsoft_root_2011".into(),
+        keys.key_ids().collect::<Vec<_>>().into(),
+    );
 
     let policy = TrustPolicy {
-        jwks,
+        keys,
         issuer: instance.clone(),
         policy_hash: policy_hash.clone(),
         author_ids: vec![b64url(&fields.author_id)],
-        image_ids: vec![id16(if rung1 { "vbs-rung1" } else { "vbs-rung2" })],
-        family_ids: vec![id16("sparq-vcq-tee")],
-        min_enclave_svn: 1,
+        min_enclave_svn: azure_vbs::MIN_ENCLAVE_SVN,
         max_age_ms: 5 * 60 * 1000,
         allow_debug_enclave: debug,
-        allow_unvalidated_aik: flag("--allow-unvalidated-aik"),
+        aik_pub_hashes: arg("--aik-pub-hash").into_iter().collect(),
         allow_no_secure_boot: flag("--allow-no-secure-boot"),
     };
     setup.insert(
         "verifier_policy".into(),
         serde_json::json!({
             "issuer": policy.issuer, "policy_hash": policy.policy_hash, "author_ids": policy.author_ids,
-            "image_ids": policy.image_ids, "family_ids": policy.family_ids, "min_enclave_svn": policy.min_enclave_svn,
+            "min_enclave_svn": policy.min_enclave_svn,
             "max_age_ms": policy.max_age_ms, "allow_debug_enclave": policy.allow_debug_enclave,
-            "allow_unvalidated_aik": policy.allow_unvalidated_aik, "allow_no_secure_boot": policy.allow_no_secure_boot,
+            "aik_pub_hashes": policy.aik_pub_hashes, "allow_no_secure_boot": policy.allow_no_secure_boot,
         }),
     );
 
@@ -256,106 +215,47 @@ pub fn run() -> Result<serde_json::Value, String> {
                 let request = fixtures::request(q.text, DatasetAuthority::HolderDeclared, nonce);
                 let mut row: Vec<(&'static str, f64)> = Vec::new();
 
-                // The method's evaluation step in this host process: the
-                // measured evaluation on rung 2, a reference on rung 1.
+                // The same evaluation in this host process, for reference.
                 let start = Instant::now();
                 let host_statement = protocol::evaluate(&request, credentials.clone(), salt)
                     .map_err(|e| format!("{} n={n}: {e}", q.id))?;
                 let host_evaluation = ms(start);
 
-                let (statement, statement_json, digest, front) = if rung1 {
-                    // Rung 1: the enclave evaluates.
-                    let start = Instant::now();
-                    let input = serde_json::to_vec(&EnclaveRequest {
-                        request: request.clone(),
-                        credentials: credentials.clone(),
-                        salt,
-                    })
-                    .map_err(|e| e.to_string())?;
-                    let input_encode = ms(start);
-                    let start = Instant::now();
-                    let (statement_json, digest) = enclave
-                        .evaluate(&input)
-                        .map_err(|e| format!("{} n={n}: {e}", q.id))?;
-                    let enclave_evaluate = ms(start);
-                    let start = Instant::now();
-                    let statement: Statement = serde_json::from_slice(&statement_json)
-                        .map_err(|e| format!("statement JSON: {e}"))?;
-                    let statement_decode = ms(start);
-                    if statement != host_statement || statement_digest(&statement) != digest {
-                        return Err(format!(
-                            "{} n={n}: enclave and host statements differ",
-                            q.id
-                        ));
-                    }
-                    row.extend([
-                        ("input_encode", input_encode),
-                        ("enclave_evaluate", enclave_evaluate),
-                        ("statement_decode", statement_decode),
-                        ("host_evaluation_reference", host_evaluation),
-                    ]);
-                    (
-                        statement,
-                        statement_json,
-                        digest,
-                        input_encode + enclave_evaluate + statement_decode,
-                    )
-                } else {
-                    // Rung 2: the same evaluation again, observed, to split
-                    // credential verification from query evaluation.
-                    let witness = Witness {
-                        request: request.clone(),
-                        dataset: PrivateCredentials {
-                            credentials: credentials.clone(),
-                            salt,
-                        },
-                    };
-                    let (mut split_request, mut split_cred, mut split_query) = (0.0, 0.0, 0.0);
-                    let mut mark = Instant::now();
-                    let observed = auth::evaluate_observed(&witness, &mut |phase| {
-                        let t = ms(mark);
-                        match phase {
-                            Phase::Request => split_request += t,
-                            Phase::ProofConfig | Phase::Document | Phase::Signature => {
-                                split_cred += t
-                            }
-                            _ => split_query += t,
-                        }
-                        mark = Instant::now();
-                    })
-                    .map_err(|e| format!("{} n={n} observed: {e}", q.id))?;
-                    split_query += ms(mark);
-                    if observed != host_statement {
-                        return Err(format!("{} n={n}: observed run disagrees", q.id));
-                    }
-                    let start = Instant::now();
-                    let statement_json =
-                        serde_json::to_vec(&host_statement).map_err(|e| e.to_string())?;
-                    let digest = statement_digest(&host_statement);
-                    let encode = ms(start);
-                    row.extend([
-                        ("evaluation", host_evaluation),
-                        ("split_request", split_request),
-                        ("split_credential_verification", split_cred),
-                        ("split_query_evaluation", split_query),
-                        ("statement_encode", encode),
-                    ]);
-                    (
-                        host_statement,
-                        statement_json,
-                        digest,
-                        host_evaluation + encode,
-                    )
-                };
+                let start = Instant::now();
+                let input = serde_json::to_vec(&EnclaveRequest {
+                    request: request.clone(),
+                    credentials: credentials.clone(),
+                    salt,
+                })
+                .map_err(|e| e.to_string())?;
+                let input_encode = ms(start);
+                let start = Instant::now();
+                let (statement_json, digest) = enclave
+                    .evaluate(&input)
+                    .map_err(|e| format!("{} n={n}: {e}", q.id))?;
+                let enclave_evaluate = ms(start);
+                let start = Instant::now();
+                let statement: Statement = serde_json::from_slice(&statement_json)
+                    .map_err(|e| format!("statement JSON: {e}"))?;
+                let statement_decode = ms(start);
+                if statement != host_statement || statement_digest(&statement) != digest {
+                    return Err(format!(
+                        "{} n={n}: enclave and host statements differ",
+                        q.id
+                    ));
+                }
+                row.extend([
+                    ("input_encode", input_encode),
+                    ("enclave_evaluate", enclave_evaluate),
+                    ("statement_decode", statement_decode),
+                    ("host_evaluation_reference", host_evaluation),
+                ]);
+                let front = input_encode + enclave_evaluate + statement_decode;
 
                 let start = Instant::now();
-                let (token, t) = if rung1 {
-                    attester
-                        .attest_with(&digest, nonce, |report_signed| enclave.bind(report_signed))
-                } else {
-                    attester.attest(&enclave, &statement_json, nonce, &digest)
-                }
-                .map_err(|e| format!("{} n={n}: {e}", q.id))?;
+                let (token, t) = attester
+                    .attest(&digest, nonce, |report_signed| enclave.bind(report_signed))
+                    .map_err(|e| format!("{} n={n}: {e}", q.id))?;
                 let attest_total = ms(start);
                 let proof = TeeProof {
                     version: METHOD_VERSION,
@@ -368,7 +268,12 @@ pub fn run() -> Result<serde_json::Value, String> {
                     azure_vbs::verify(&request, &statement, &proof, &policy, now_ms())
                         .map_err(|e| format!("{} n={n} verify: {e}", q.id))?;
                 let verify = ms(start);
-                last = Some((request.clone(), statement.clone(), proof.clone()));
+                last = Some((
+                    request.clone(),
+                    statement.clone(),
+                    proof.clone(),
+                    verified.clone(),
+                ));
 
                 row.extend([
                     ("maa_init", t.maa_init),
@@ -466,7 +371,8 @@ pub fn run() -> Result<serde_json::Value, String> {
         }
     }
     // Rejections the verifier must make on the last real token.
-    if let Some((request, statement, proof)) = last {
+    let mut accepted_negative = false;
+    if let Some((request, statement, proof, verified)) = last {
         let mut negatives = Vec::new();
         let mut check = |case: &str, result: Result<_, sparq_vcq_tee::Rejected>| {
             negatives.push(
@@ -480,16 +386,26 @@ pub fn run() -> Result<serde_json::Value, String> {
             "other request nonce",
             azure_vbs::verify(&other, &statement, &proof, &policy, now_ms()).map(|_| ()),
         );
+        if !verified.aik_validated {
+            let mut strict = policy.clone();
+            strict.aik_pub_hashes.clear();
+            check(
+                "TPM key neither validated nor listed",
+                azure_vbs::verify(&request, &statement, &proof, &strict, now_ms()).map(|_| ()),
+            );
+        }
+        if !verified.secure_boot {
+            let mut strict = policy.clone();
+            strict.allow_no_secure_boot = false;
+            check(
+                "require Secure Boot",
+                azure_vbs::verify(&request, &statement, &proof, &strict, now_ms()).map(|_| ()),
+            );
+        }
         let mut strict = policy.clone();
-        strict.allow_unvalidated_aik = false;
+        strict.min_enclave_svn = verified.enclave_svn + 1;
         check(
-            "require aikValidated",
-            azure_vbs::verify(&request, &statement, &proof, &strict, now_ms()).map(|_| ()),
-        );
-        let mut strict = policy.clone();
-        strict.allow_no_secure_boot = false;
-        check(
-            "require Secure Boot",
+            "older enclave security version",
             azure_vbs::verify(&request, &statement, &proof, &strict, now_ms()).map(|_| ()),
         );
         let mut strict = policy.clone();
@@ -526,10 +442,14 @@ pub fn run() -> Result<serde_json::Value, String> {
             )
             .map(|_| ()),
         );
+        accepted_negative = negatives.iter().any(|case| case["rejected"] != true);
         setup.insert("verifier_negatives".into(), negatives.into());
     }
     let setup = serde_json::Value::from(setup);
     std::fs::write(format!("{out_dir}\\setup.json"), setup.to_string())
         .map_err(|e| e.to_string())?;
+    if accepted_negative {
+        return Err("the verifier accepted a case it must reject, see setup.json".into());
+    }
     Ok(serde_json::json!({"status": "ok", "out": out_dir}))
 }

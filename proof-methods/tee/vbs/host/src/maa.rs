@@ -7,7 +7,7 @@
 //! the TPM quotes all SHA-256 PCRs with qualifyingData =
 //! SHA-256(UTF8(request_key jwk) || 0x00 || challenge); the host assembles
 //! `report_signed` with `rp_data` = BASE64URL(statement digest || nonce);
-//! the enclave checks that binding and returns a VBS report over
+//! the enclave parses it strictly, checks that binding and returns a VBS report over
 //! SHA-512(`report_signed`); the request is a PS256 JWS by the request key;
 //! the response carries the attestation token (a JWT).
 
@@ -22,8 +22,11 @@ use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
 use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
+use sparq_vcq_tee_vbs_request::{
+    CurrentAttestation, Jwk, Log, PcrBank, PcrValue, ReportSigned, RequestKey, RequestKeyInfo,
+    TpmAttData, TpmQuote, rp_data,
+};
 
-use crate::enclave::Enclave;
 use crate::https;
 use crate::run::ms;
 use crate::tpm::{self, Tpm};
@@ -49,19 +52,19 @@ pub struct Attester {
     tls: Arc<ClientConfig>,
     bearer: String,
     tpm: Tpm,
-    ak_jwk: String,
+    ak_jwk: Jwk,
     ak_scheme: u16,
     ak_cert_b64: String,
     request_key: RsaPrivateKey,
-    request_jwk: String,
+    request_jwk: Jwk,
 }
 
-fn jwk(n: &[u8], e: &[u8]) -> String {
-    format!(
-        r#"{{"kty":"RSA","n":"{}","e":"{}"}}"#,
-        B64.encode(n),
-        B64.encode(e)
-    )
+fn jwk(n: &[u8], e: &[u8]) -> Jwk {
+    Jwk {
+        kty: "RSA".into(),
+        n: B64.encode(n),
+        e: B64.encode(e),
+    }
 }
 
 fn trim_exponent(e: u32) -> Vec<u8> {
@@ -129,27 +132,9 @@ impl Attester {
         serde_json::from_slice(&data).map_err(|e| format!("MAA data JSON: {e}"))
     }
 
-    /// Rung 2: one attestation of `statement_json` and `nonce`, the enclave
-    /// recomputing the digest; returns the token.
-    pub fn attest(
-        &mut self,
-        enclave: &Enclave,
-        statement_json: &[u8],
-        nonce: [u8; 32],
-        digest: &[u8; 32],
-    ) -> Result<(String, Timings), String> {
-        self.attest_with(digest, nonce, |report_signed| {
-            let (report, enclave_digest) = enclave.attest(statement_json, nonce, report_signed)?;
-            if &enclave_digest != digest {
-                return Err("enclave computed another statement digest".into());
-            }
-            Ok(report)
-        })
-    }
-
     /// One attestation with `rp_data` = BASE64URL(`digest` || `nonce`);
     /// `report` turns the `report_signed` JSON into the enclave's VBS report.
-    pub fn attest_with(
+    pub fn attest(
         &mut self,
         digest: &[u8; 32],
         nonce: [u8; 32],
@@ -170,7 +155,7 @@ impl Attester {
 
         let start = Instant::now();
         let mut qualifying = Sha256::new();
-        qualifying.update(self.request_jwk.as_bytes());
+        qualifying.update(serde_json::to_vec(&self.request_jwk).map_err(|e| e.to_string())?);
         qualifying.update([0u8]);
         qualifying.update(&challenge);
         let quote = self
@@ -178,34 +163,44 @@ impl Attester {
             .quote(tpm::AZURE_AK_HANDLE, self.ak_scheme, &qualifying.finalize())?;
         let pcrs = self.tpm.pcrs_sha256()?;
         let log = tpm::tcg_log()?;
-        let pcr_values: Vec<String> = pcrs
-            .iter()
-            .map(|(i, d)| format!(r#"{{"index":{i},"digest":"{}"}}"#, B64.encode(d)))
-            .collect();
-        let mut bound = [0u8; 64];
-        bound[..32].copy_from_slice(digest);
-        bound[32..].copy_from_slice(&nonce);
-        let report_signed = format!(
-            concat!(
-                r#"{{"rp_id":"{rp_id}","rp_data":"{rp_data}","challenge":"{challenge}","#,
-                r#""tpm_att_data":{{"current_attestation":{{"logs":[{{"type":"TCG","log":"{log}"}}],"#,
-                r#""aik_cert":"{aik_cert}","aik_pub":{aik_pub},"pcrs":[{{"algorithm":11,"values":[{pcrs}]}}],"#,
-                r#""quote":"{quote}","signature":"{signature}"}}}},"#,
-                r#""request_key":{{"jwk":{jwk},"info":{{"tpm_quote":{{"hash_alg":"sha-256"}}}}}},"#,
-                r#""custom_claims":[],"service_context":"{service_context}"}}"#
-            ),
-            rp_id = RP_ID,
-            rp_data = B64.encode(bound),
-            challenge = challenge_b64,
-            log = B64.encode(&log),
-            aik_cert = self.ak_cert_b64,
-            aik_pub = self.ak_jwk,
-            pcrs = pcr_values.join(","),
-            quote = B64.encode(&quote.attest),
-            signature = B64.encode(&quote.signature),
-            jwk = self.request_jwk,
-            service_context = service_context,
-        );
+        let report_signed = serde_json::to_string(&ReportSigned {
+            rp_id: RP_ID.into(),
+            rp_data: rp_data(digest, &nonce),
+            challenge: challenge_b64,
+            tpm_att_data: TpmAttData {
+                current_attestation: CurrentAttestation {
+                    logs: vec![Log {
+                        kind: "TCG".into(),
+                        log: B64.encode(&log),
+                    }],
+                    aik_cert: self.ak_cert_b64.clone(),
+                    aik_pub: self.ak_jwk.clone(),
+                    pcrs: vec![PcrBank {
+                        algorithm: 11,
+                        values: pcrs
+                            .iter()
+                            .map(|(index, digest)| PcrValue {
+                                index: *index,
+                                digest: B64.encode(digest),
+                            })
+                            .collect(),
+                    }],
+                    quote: B64.encode(&quote.attest),
+                    signature: B64.encode(&quote.signature),
+                },
+            },
+            request_key: RequestKey {
+                jwk: self.request_jwk.clone(),
+                info: RequestKeyInfo {
+                    tpm_quote: TpmQuote {
+                        hash_alg: "sha-256".into(),
+                    },
+                },
+            },
+            custom_claims: [],
+            service_context,
+        })
+        .map_err(|e| e.to_string())?;
         t.tpm_evidence = ms(start);
 
         let start = Instant::now();

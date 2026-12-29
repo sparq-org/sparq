@@ -99,7 +99,6 @@ pub struct RsaPublic {
     pub exponent: u32,
     pub scheme: u16,
     pub scheme_hash: u16,
-    pub tpmt_public: Vec<u8>,
 }
 
 /// A quote's TPMS_ATTEST and TPMT_SIGNATURE, as the TPM returned them.
@@ -160,8 +159,8 @@ impl Tpm {
             &handle.to_be_bytes(),
         ))?;
         let mut r = Reader(&response[10..]);
-        let tpmt_public = r.tpm2b()?.to_vec();
-        let mut p = Reader(&tpmt_public);
+        let public = r.tpm2b()?;
+        let mut p = Reader(public);
         if p.u16()? != ALG_RSA {
             return Err("AK is not an RSA key".into());
         }
@@ -186,7 +185,6 @@ impl Tpm {
             exponent,
             scheme,
             scheme_hash,
-            tpmt_public,
         })
     }
 

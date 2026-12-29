@@ -1,8 +1,12 @@
-# Builds the rung-1 azure-vbs enclave (the Rust std evaluator inside the VBS
+# Builds the azure-vbs enclave (the Rust std evaluator inside the VBS
 # enclave) on the Windows VM, checks its imports, binds them (veiid),
 # test-signs it and copies it to $Out.
 #
 #   powershell -File build-std.ps1 -Src C:\work\src -Out C:\work\bin [-Debuggable]
+#
+# Test signing: a self-signed certificate with the code-signing, enclave and a
+# test author EKU, as in the VBS enclave development guide. Such an enclave
+# loads only with `bcdedit /set testsigning on` (and so Secure Boot off).
 #
 # The standard library links kernel32.lib, ntdll.lib and synchronization.lib.
 # An enclave may import only from vertdll.dll, bcrypt.dll and
@@ -74,7 +78,11 @@ if ($extra) { $imports | Out-File "$Target\imports.txt"; throw "enclave imports 
 & "$bin\veiid.exe" $dll
 if ($LASTEXITCODE -ne 0) { throw "veiid failed" }
 $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=sparq-vbs-test-enclave' | Select-Object -First 1
-if (-not $cert) { throw "no test-signing certificate (run build.ps1 first)" }
+if (-not $cert) {
+    $cert = New-SelfSignedCertificate -CertStoreLocation Cert:\CurrentUser\My -Subject 'CN=sparq-vbs-test-enclave' `
+        -KeyUsage DigitalSignature -KeySpec Signature -KeyLength 2048 -KeyAlgorithm RSA -HashAlgorithm SHA256 `
+        -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.76.57.1.15,1.3.6.1.4.1.311.97.814040577.346743379.4783502.105532346'
+}
 & "$bin\signtool.exe" sign /ph /fd SHA256 /sha1 $cert.Thumbprint $dll
 if ($LASTEXITCODE -eq 1) { throw "signtool failed" }  # 2 = success with warnings
 Copy-Item $dll $Out -Force
