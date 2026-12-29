@@ -225,7 +225,11 @@ fn different_kinds_of_values_differ() {
     program.reads(&[&text("abc")], Some(false));
     // A literal without a value differs only from itself.
     program.reads(&[&typed("x", "integer")], None);
-    program.reads(&[&text("ab\u{fffe}")], None);
+    // No credential of this suite holds such a string, but a query can.
+    let program = Program::new(
+        r#"SELECT ?r { ?s <urn:p> ?x VALUES ?y { "ab\uFFFE" } BIND(?y != "abc" AS ?r) }"#,
+    );
+    program.reads(&[&text("a")], None);
     support::complete(gate);
 }
 
@@ -262,7 +266,10 @@ fn columns_compare_by_the_operator_table() {
     );
     program.reads(&[&text("b"), &text("a")], Some(false));
     program.reads(&[&typed("1", "integer"), &text("a")], None);
-    program.reads(&[&text("a"), &text("b\0")], None);
+    let program = Program::new(
+        r#"SELECT ?r { ?s <urn:p> ?x VALUES ?y { "b\u0000" } BIND(?x < ?y AS ?r) }"#,
+    );
+    program.reads(&[&text("a")], None);
     support::complete(gate);
 }
 
@@ -279,7 +286,6 @@ fn an_optional_condition_compares_by_the_operator_table() {
         "SELECT ?x ?y { <urn:s0> <urn:p> ?x OPTIONAL { <urn:s1> <urn:p> ?y FILTER(?x != \"b\") } }",
     );
     let y = text("y");
-    program.separates(&[&text("a\u{fffe}"), &y], &[&text("a"), &y]);
     program.separates(&[&typed("1", "integer"), &y], &[&typed("x", "integer"), &y]);
     support::complete(gate);
 }
@@ -294,9 +300,12 @@ fn only_some_literals_have_a_truth_value() {
     let program = Program::new("SELECT ?r { ?s <urn:p> ?x BIND(!(?x && true) AS ?r) }");
     program.reads(&[&text("a")], Some(false));
     program.reads(&[&typed("x", "boolean")], None);
-    program.reads(&[&text("\u{ffff}")], None);
     let small = typed("0.0000000000000000001", "decimal");
     program.reads(&[&small], Some(false));
+    let program = Program::new(
+        r#"SELECT ?r { ?s <urn:p> ?x VALUES ?y { "\uFFFF" } BIND(!(?y && true) AS ?r) }"#,
+    );
+    program.reads(&[&text("a")], None);
     // The condition of OPTIONAL reads the comparison key alone.
     let program = Program::new(
         "SELECT ?x ?y { <urn:s0> <urn:p> ?x OPTIONAL { <urn:s1> <urn:p> ?y FILTER(?x) } }",
@@ -550,9 +559,11 @@ fn string_functions_have_the_errors_of_sparql() {
         program.reads(&[&Literal::new_simple_literal("a").into()], Some(false));
     }
     // A string has a length even when XSD does not allow its characters.
-    let program = Program::new("SELECT ?n { ?s <urn:p> ?x BIND(STRLEN(?x) AS ?n) }");
+    let program = Program::new(
+        r#"SELECT ?n { ?s <urn:p> ?x VALUES ?y { "a\uFFFE" } BIND(STRLEN(?y) AS ?n) }"#,
+    );
     program.exact(
-        &[&Literal::new_simple_literal("a\u{fffe}").into()],
+        &[&text("a")],
         &typed("2", "integer"),
         &typed("1", "integer"),
     );
