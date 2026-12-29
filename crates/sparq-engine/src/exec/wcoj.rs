@@ -828,30 +828,37 @@ pub(super) fn hash_join_to(
             [(_, col)] => Some(*col),
             _ => None,
         };
-        let mut append = |row: &Row, mut hits: &[usize]| {
+        let limits = budget::snapshot();
+        let mut append = |blocks: &mut stream_pipeline::Blocks, row: &Row, mut hits: &[usize]| {
             while !hits.is_empty() {
                 let n = hits.len().min(blocks.room(rows.len())).min(1024);
                 let (part, rest) = hits.split_at(n);
                 sjoin::emit_matches(row, part, &build.rows, &keys.right_only, &mut rows);
-                if blocks.full(&mut rows) || (!rest.is_empty() && budget::exhausted(0)) {
+                if blocks.full(&mut rows) {
                     return true;
+                }
+                if !rest.is_empty() {
+                    if let Err(cause) = limits.worker_check(0) {
+                        budget::record_worker_failure(cause);
+                        return true;
+                    }
                 }
                 hits = rest;
             }
             false
         };
-        'probe: for chunk in probe.rows.chunks(PROBE_BATCH) {
-            if budget::exhausted(0) {
-                break;
-            }
+        let find = |chunk: &[Row], start: usize, found: &mut Vec<_>| {
+            let mut at = start;
             // Adjacent rows of an index scan often have the same posting.
             for run in chunk.chunk_by(|a, b| key.is_some_and(|k| a[k] == b[k])) {
                 let hits = sjoin::probe_matches(&run[0], &keys, &tables);
-                if !hits.is_empty() && run.iter().any(|row| append(row, hits)) {
-                    break 'probe;
+                if !hits.is_empty() {
+                    found.extend((at..at + run.len()).map(|i| (i, hits)));
                 }
+                at += run.len();
             }
-        }
+        };
+        blocks.probe(&probe.rows, find, &mut append);
         blocks.flush(&mut rows);
         return Bindings::unsorted(out_vars, rows);
     }
@@ -1566,6 +1573,16 @@ fn try_direct_join(
     wcoj_tests::DIRECT_SLOTS.set(heads.len());
     let (vars, _, cols) = join_layout(build, probe);
     let limits = budget::snapshot();
+    let first = |row: &Row| {
+        let key = row[pk];
+        if sparse {
+            by_id.get(&key).copied().unwrap_or(u32::MAX)
+        } else if (lo..=hi).contains(&key) {
+            heads[(key - lo) as usize]
+        } else {
+            u32::MAX
+        }
+    };
     // Poll by input position even on misses, without changing Rayon's
     // splits. Bound the copy per match by checking the actual build row
     // widths above and the probe columns appended by merge_rows.
@@ -1575,19 +1592,12 @@ fn try_direct_join(
             bind_join_run_grouping::observe_poll(0);
             limits.worker_check(0)?;
         }
-        let key = row[pk];
-        Ok(if sparse {
-            by_id.get(&key).copied().unwrap_or(u32::MAX)
-        } else if (lo..=hi).contains(&key) {
-            heads[(key - lo) as usize]
-        } else {
-            u32::MAX
-        })
+        Ok(first(row))
     };
     let append = |rows: &mut Vec<Row>,
-                  (pos, row): (usize, &Row),
+                  row: &Row,
+                  mut i: u32,
                   mut blocks: Option<&mut stream_pipeline::Blocks>| {
-        let mut i = lookup(pos, row)?;
         while i != u32::MAX {
             // One probe can match the entire build.
             if rows.len().is_multiple_of(PROBE_BATCH) {
@@ -1604,16 +1614,18 @@ fn try_direct_join(
     if let Some(sink) = sink.filter(|_| !budget::replanned()) {
         let mut blocks = sink.begin(stream_pipeline::Join::Hash, &vars);
         let mut rows = Vec::new();
-        for item in probe.rows.iter().enumerate() {
-            match append(&mut rows, item, Some(&mut blocks)) {
-                Ok(false) => {}
-                Ok(true) => break,
-                Err(cause) => {
-                    budget::record_worker_failure(cause);
-                    break;
-                }
-            }
-        }
+        let find = |chunk: &[Row], start: usize, found: &mut Vec<(usize, u32)>| {
+            found.extend(chunk.iter().enumerate().filter_map(|(i, row)| {
+                let head = first(row);
+                (head != u32::MAX).then_some((start + i, head))
+            }));
+        };
+        blocks.probe(&probe.rows, find, |blocks, row, head| {
+            append(&mut rows, row, head, Some(blocks)).unwrap_or_else(|cause| {
+                budget::record_worker_failure(cause);
+                true
+            })
+        });
         blocks.flush(&mut rows);
         return Some(Bindings::unsorted(vars, rows));
     }
@@ -1643,8 +1655,8 @@ fn try_direct_join(
             .par_iter()
             .with_min_len(2048)
             .enumerate()
-            .try_fold(Vec::new, |mut rows, item| {
-                append(&mut rows, item, None)?;
+            .try_fold(Vec::new, |mut rows, (pos, row)| {
+                append(&mut rows, row, lookup(pos, row)?, None)?;
                 Ok(rows)
             })
             .try_reduce(Vec::new, |mut a, mut b| {

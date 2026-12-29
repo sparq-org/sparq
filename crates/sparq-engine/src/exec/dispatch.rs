@@ -1743,7 +1743,7 @@ pub(super) fn eval_bgp_binary_capped(
     let mut done = vec![false; prepared.len()];
     let mut cur_card = prepared[seed].est as f64;
     let mut var_ndv = FxHashMap::default();
-    let mut output = sink.map(|s| JoinSink::new(s, graph, local, &residual));
+    let mut output = sink.map(|s| JoinSink::new(s, graph, local, patterns, &residual));
     let mut acc: Option<Bindings> = None;
     let mut start = 0usize;
     while start < seed_all.rows.len() {
@@ -3027,7 +3027,7 @@ fn eval_conjunctive_to(
         let seeded = None;
         let mut output = sink
             .filter(|_| patterns.len() >= 2)
-            .map(|s| JoinSink::new(s, graph, local, &residual));
+            .map(|s| JoinSink::new(s, graph, local, patterns, &residual));
         let bound = match (seeded, projection) {
             (Some(b), _) => b,
             #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]

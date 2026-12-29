@@ -819,6 +819,55 @@ fn large_slices_keep_the_driver_order_and_stop_at_the_limit() {
     }
 }
 
+/// Each block of the driver joins on its own, so only the whole result can exceed the cap.
+#[test]
+fn a_large_limit_under_a_cap_fails_before_delivery() {
+    let g = products(200, 12);
+    let query = "PREFIX : <http://e/> SELECT ?x ?n { ?x :left ?k . ?k :right ?n } LIMIT 18000";
+    let run = |max_rows| {
+        let budget = QueryBudget { max_rows, ..QueryBudget::unlimited() };
+        streaming::reset_stats();
+        let mut text = String::new();
+        let result = query_json_stream_with_budget(&g, query, &budget, |part| {
+            text.push_str(&part);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(result.map(|()| text.clone()), query_json_with_budget(&g, query, &budget));
+        (streaming::stats().0, text)
+    };
+    let _blocks = Blocks::of(128, 512);
+    assert_eq!(run(None).0, 1);
+    for cap in [6_000, 12_000, 17_000] {
+        assert_eq!(run(Some(cap)), (0, String::new()), "{cap}");
+    }
+}
+
+/// A large probe side is looked up in several steps. Most of its rows have no match.
+#[test]
+fn sparse_matches_keep_the_probe_order() {
+    // The smaller side decides between the hash table and direct slots.
+    for step in [2, 1] {
+        let mut ttl = String::from("@prefix : <http://e/> .\n");
+        for i in 0..60_000 {
+            writeln!(ttl, ":x{i} :left :k{} .", i * 7 % 60_000).unwrap();
+            if i % step == 0 {
+                writeln!(ttl, ":k{} :right {i} .", if i % 60 == 0 { i } else { i + 100_000 }).unwrap();
+            }
+        }
+        writeln!(ttl, ":k60 :right 1, 2, 3 .").unwrap();
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let query = "PREFIX : <http://e/> SELECT ?x ?n { ?x :left ?k . ?k :right ?n FILTER(?n >= 0) }";
+        let buffered = query_json(&g, query).unwrap();
+        assert_eq!(solutions(&buffered).len(), 1003);
+        serial_and_parallel(|mode| {
+            let _blocks = Blocks::of(64, 512);
+            streaming::reset_stats();
+            assert!(stream_concat(&g, query) == buffered, "{mode} {step}");
+            assert_eq!(streaming::joins(), [1, 0, 0], "{mode} {step}");
+        });
+    }
+}
+
 /// Everything outside the admitted class keeps its bytes, also with tiny blocks.
 #[test]
 fn other_shapes_keep_the_buffered_bytes() {

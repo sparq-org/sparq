@@ -35,9 +35,9 @@ regex = ["dep:regex"]
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]
 # NOW()/RAND()/UUID()/STRUUID() on wasm32. Native targets always have them (OS clock and
 # RNG); wasm32 has neither through std, so this feature reads the clock from js-sys `Date`
-# and entropy from getrandom's `wasm_js` backend (crypto.getRandomValues). Both crates are
-# already in the sparq-wasm dependency graph. No effect on native builds; off by default so
-# the lean wasm bundle is unchanged.
+# and turns on the functions that need entropy, which getrandom always provides below. Both
+# crates are already in the sparq-wasm dependency graph. No effect on native builds; off by
+# default so the lean wasm bundle is unchanged.
 wasm-volatile-builtins = ["dep:js-sys"]
 # Detached graph-result guest support: deterministic collision-free
 # template nodes and anonymous parser labels; this feature is off by default.
@@ -451,7 +451,7 @@ regex = { version = "1", optional = true, default-features = false, features = [
 regex = { version = "1", optional = true }
 
 # UUID()/STRUUID() use the uuid crate's OS RNG on native targets. On wasm32 they are
-# behind the `wasm-volatile-builtins` feature (js-sys clock + getrandom, below).
+# behind the `wasm-volatile-builtins` feature (js-sys clock, below).
 # [OPUS-4.8] (sq-6vshe.4) The SERVICE feature's blocking HTTP client (ureq) moved with
 # the `service` module to the `sparq-engine-service` sub-crate (seam A2), where it keeps
 # the same `cfg(not(wasm32))` gating so no HTTP/TLS stack ever enters the browser bundle.

@@ -56,6 +56,11 @@ fn documents(docs: usize) -> String {
                 (x >> 20).wrapping_mul(c + 3) % docs
             );
         }
+        for c in 0..6 {
+            let r = (x >> 12).wrapping_mul(2 * c + 1) % (docs * 60);
+            let _ = writeln!(nt, "<http://e/d{d}> <http://e/refers> <http://e/r{r}> .");
+        }
+        let _ = writeln!(nt, "<http://e/r{}> <http://e/known> \"{d}\"^^<http://www.w3.org/2001/XMLSchema#integer> .", d * 2 + d % 2);
     }
     nt
 }
@@ -123,6 +128,7 @@ fn measure(graph: &Graph, rounds: usize) {
         ("filters", "SELECT ?d ?e { ?t :in :f1 . ?d :topic ?t . ?d :cites ?e FILTER(?d != ?e && !regex(str(?e), '7$')) }"),
         ("many pairs", "SELECT DISTINCT ?t ?e { ?t :most :yes . ?d :topic ?t . ?d :cites ?e }"),
         ("few match", "SELECT ?t ?d ?e { ?t :most :yes . ?d :topic ?t . ?d :cites ?e FILTER(regex(str(?e), 'd99999$')) }"),
+        ("misses", "SELECT ?d ?n { ?d :refers ?r . ?r :known ?n FILTER(?n >= 0) }"),
         ("range seed", "SELECT ?d ?e { ?d :year ?y . ?d :cites ?e FILTER(?y > 2020) }"),
         ("union", "SELECT ?x ?y { { ?t :a :Topic . ?x :topic ?t } UNION { ?x :in :f1 . ?y :topic ?x } }"),
         ("limit", "SELECT ?d ?e { ?t :in :f1 . ?d :topic ?t . ?d :cites ?e } LIMIT 100000"),

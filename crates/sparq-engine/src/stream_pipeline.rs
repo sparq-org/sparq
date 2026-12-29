@@ -5,7 +5,8 @@ use std::ops::Range;
 
 /// Rows of the first block. Small, as the first solutions wait for it.
 const BLOCK_FIRST: usize = 1024;
-/// Grow subsequent blocks to amortize filtering and encoding.
+/// Grow subsequent blocks to amortize filtering and encoding. Also the most probe rows to look
+/// up before their solutions are joined.
 const BLOCK_MAX: usize = 262_144;
 /// Estimated solutions below which streaming cannot gain anything.
 const MIN_ROWS: usize = 16_384;
@@ -350,6 +351,11 @@ pub(super) struct JoinSink<'a, 's> {
     graph: &'a Graph,
     local: &'a LocalVocab<'a>,
     residual: &'a [Expression],
+    #[cfg(feature = "id-filter-fastpath")]
+    patterns: &'a [TriplePattern],
+    /// Variables of the join that no literal can bind.
+    #[cfg(feature = "id-filter-fastpath")]
+    nodes: Option<Vec<Variable>>,
     streamed: bool,
 }
 
@@ -358,6 +364,7 @@ impl<'a, 's> JoinSink<'a, 's> {
         sink: &'a mut Sink<'s>,
         graph: &'a Graph,
         local: &'a LocalVocab<'a>,
+        _patterns: &'a [TriplePattern],
         residual: &'a [Expression],
     ) -> Self {
         Self {
@@ -365,6 +372,10 @@ impl<'a, 's> JoinSink<'a, 's> {
             graph,
             local,
             residual,
+            #[cfg(feature = "id-filter-fastpath")]
+            patterns: _patterns,
+            #[cfg(feature = "id-filter-fastpath")]
+            nodes: None,
             streamed: false,
         }
     }
@@ -413,6 +424,10 @@ impl<'a, 's> JoinSink<'a, 's> {
             graph: self.graph,
             local: self.local,
             residual: self.residual,
+            #[cfg(feature = "id-filter-fastpath")]
+            patterns: self.patterns,
+            #[cfg(feature = "id-filter-fastpath")]
+            nodes: &mut self.nodes,
             layout: Layout::new(self.sink.vars, vars),
             batch: Bindings::unsorted(vars.to_vec(), vec![]),
             sink: self.sink,
@@ -428,6 +443,10 @@ pub(super) struct Blocks<'a, 's> {
     graph: &'a Graph,
     local: &'a LocalVocab<'a>,
     residual: &'a [Expression],
+    #[cfg(feature = "id-filter-fastpath")]
+    patterns: &'a [TriplePattern],
+    #[cfg(feature = "id-filter-fastpath")]
+    nodes: &'a mut Option<Vec<Variable>>,
     layout: Layout,
     batch: Bindings,
     sink: &'a mut Sink<'s>,
@@ -445,6 +464,42 @@ impl Blocks<'_, '_> {
 
     pub(super) fn room(&self, used: usize) -> usize {
         self.next - used
+    }
+
+    /// Look up the probe rows in steps, on the workers if they are free, and join the hits in
+    /// input order. `join` returns whether to stop.
+    pub(super) fn probe<T: Copy + Send>(
+        &mut self,
+        rows: &[Row],
+        find: impl Fn(&[Row], usize, &mut Vec<(usize, T)>) + Sync,
+        mut join: impl FnMut(&mut Self, &Row, T) -> bool,
+    ) {
+        let (mut start, mut step) = (0, self.next.min(BLOCK_MAX));
+        let mut parts = Vec::new();
+        while start < rows.len() {
+            let end = rows.len().min(start + step);
+            let work = |r: Range<usize>| {
+                let mut found = Vec::new();
+                find(&rows[r.clone()], r.start, &mut found);
+                found
+            };
+            let pool = &mut self.sink.doc.as_mut().unwrap().pool;
+            let looked_up = pool.run(start..end, work, |part| {
+                parts.push(part);
+                Ok(())
+            });
+            // The limits keep the cause.
+            if looked_up.is_err()
+                || parts
+                    .drain(..)
+                    .flatten()
+                    .any(|(i, hit)| join(self, &rows[i], hit))
+            {
+                return;
+            }
+            start = end;
+            step = step.saturating_mul(8).min(BLOCK_MAX);
+        }
     }
 
     pub(super) fn flush(&mut self, rows: &mut Vec<Row>) -> bool {
@@ -478,12 +533,32 @@ impl Blocks<'_, '_> {
         self.sink.stopped()
     }
 
+    /// The columns whose values compare by identity. Finding them can scan a whole predicate,
+    /// so the first block doesn't wait for it.
+    #[cfg(feature = "id-filter-fastpath")]
+    fn node_cols(&mut self) -> FxHashSet<usize> {
+        let vars = &self.batch.vars;
+        if self.nodes.is_none() && self.total > self.batch.rows.len() {
+            let cols = residual_filter_cols(self.graph, self.patterns, &self.batch, self.residual);
+            *self.nodes = Some(cols.into_iter().map(|c| vars[c].clone()).collect());
+        }
+        let nodes = self.nodes.iter().flatten();
+        nodes.filter_map(|v| self.batch.col(v)).collect()
+    }
+
     fn send(&mut self) -> Result<(), String> {
         budget::check_with_width(self.total, self.batch.vars.len())?;
+        #[cfg(feature = "id-filter-fastpath")]
+        let nodes = self.node_cols();
         for f in self.residual {
             if self.batch.rows.is_empty() {
                 break;
             }
+            #[cfg(feature = "id-filter-fastpath")]
+            with_idfast_nonlit_cols(nodes.clone(), || {
+                apply_filter(self.graph, self.local, &mut self.batch, f)
+            })?;
+            #[cfg(not(feature = "id-filter-fastpath"))]
             apply_filter(self.graph, self.local, &mut self.batch, f)?;
         }
         if let Some((count, width)) = &mut self.union {
@@ -712,49 +787,72 @@ mod tests {
     /// A cancellation that only one poll can see must end the stream, whichever poll that is.
     #[test]
     fn no_poll_of_a_streamed_join_loses_a_cancellation() {
-        let nt: String = (0..800)
-            .map(|d| {
-                format!(
-                    "<urn:t{0}> <urn:in> <urn:f> .\n<urn:d{d}> <urn:topic> <urn:t{0}> .\n",
-                    d % 40
-                )
-            })
-            .collect();
-        let query = "SELECT ?t ?d { ?t <urn:in> ?f . ?d <urn:topic> ?t }";
-        let raw = Graph::load_str(&nt, "ntriples").unwrap();
-        let compressed = Graph::load_str_compressed(&nt, "ntriples").unwrap();
+        let mut small = String::new();
+        for d in 0..800 {
+            let t = d % 40;
+            small.push_str(&format!("<urn:t{t}> <urn:in> <urn:f> .\n"));
+            small.push_str(&format!("<urn:d{d}> <urn:topic> <urn:t{t}> .\n"));
+        }
+        // One key has several parts of matches, and most probe rows have none.
+        let mut heavy = String::from("<urn:x> <urn:left> <urn:k> .\n");
+        for i in 0..2500 {
+            heavy.push_str(&format!("<urn:k> <urn:right> {i} .\n"));
+            heavy.push_str(&format!("<urn:o{i}> <urn:right> {i} .\n"));
+            heavy.push_str(&format!("<urn:x{i}> <urn:left> <urn:p{i}> .\n"));
+        }
+        let hash = "SELECT ?x ?n { ?x <urn:left> ?k . ?k <urn:right> ?n FILTER(?n >= 0) }";
+        let cases = [
+            (small, "SELECT ?t ?d { ?t <urn:in> ?f . ?d <urn:topic> ?t }", 8, 32),
+            (heavy, hash, 4096, 4096),
+        ];
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
             .unwrap();
         pool.install(|| {
-            testing::CONFIG.set(testing::Config {
-                enabled: true,
-                block_first: 8,
-                block_max: 32,
-                min_rows: 0,
-                parallel_rows: 1,
-            });
-            for graph in [&raw, &compressed] {
-                testing::STATS.take();
-                for after in 0..60 {
-                    budget::with_worker_pulse(after, |limits| {
+            for (nt, query, block_first, block_max) in cases {
+                let raw = Graph::load_str(&nt, "turtle").unwrap();
+                let compressed = Graph::load_str_compressed(&nt, "turtle").unwrap();
+                for (graph, parallel_rows) in [(&raw, 1), (&compressed, 1), (&raw, usize::MAX)] {
+                    testing::CONFIG.set(testing::Config {
+                        enabled: true,
+                        block_first,
+                        block_max,
+                        min_rows: 0,
+                        parallel_rows,
+                    });
+                    testing::STATS.take();
+                    let mut after = 0;
+                    while budget::with_poll_pulse(after, |limits| {
                         let mut text = String::new();
                         let result =
                             crate::query_json_stream_with_budget(graph, query, limits, |chunk| {
                                 text.push_str(&chunk);
                                 ControlFlow::Continue(())
                             });
-                        assert_eq!(
-                            result,
-                            Err("query budget exceeded (cancelled)".to_string()),
-                            "poll {after}"
-                        );
-                        assert!(!text.ends_with("]}}"));
-                    });
+                        match result {
+                            Ok(()) => assert!(text.ends_with("]}}")),
+                            Err(e) => {
+                                assert_eq!(e, "query budget exceeded (cancelled)", "poll {after}");
+                                assert!(!text.ends_with("]}}"));
+                            }
+                        }
+                        // Checked again below: only the last round may succeed.
+                        DONE.set(text.ends_with("]}}"));
+                    }) {
+                        assert!(!DONE.get(), "poll {after} lost the cancellation: {query}");
+                        after += 1;
+                    }
+                    assert!(DONE.get());
+                    let stats = testing::STATS.get();
+                    assert!(after > 20 && stats.streamed > 10, "{after} polls");
+                    assert_eq!(stats.parallel > 0, parallel_rows == 1);
                 }
-                assert!(testing::STATS.get().parallel > 100);
             }
         });
+    }
+
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }

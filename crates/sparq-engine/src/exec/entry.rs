@@ -107,7 +107,7 @@ fn select_bindings(
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
-                let mut output = sink.map(|s| JoinSink::new(s, graph, local, &[]));
+                let mut output = sink.map(|s| JoinSink::new(s, graph, local, patterns, &[]));
                 let b = eval_flat_select(
                     graph, patterns, &[], BgpOutput::PlainSelect(variables), output.as_mut(),
                 )?;
