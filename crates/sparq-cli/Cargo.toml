@@ -96,18 +96,15 @@ zlib-ng = ["flate2/zlib-ng", "sparq-hdt?/zlib-ng"]
 # the feature carries no terse code and the subcommand is absent. Enable with
 # `cargo build -p sparq-cli --features terse`.
 terse = ["dep:sparq-terse"]
+# (sq-lsp7k.2.3) `shacl` (default OFF) answers `SERVICE <urn:sparq:shacl:validate>` in
+# `query` and `query-mmap` with SHACL validation results, and adds `--shapes <file>`.
+shacl = ["dep:sparq-shacl", "sparq-shacl/validate-service", "sparq-engine/service-local"]
 # (sq-1ivw7) Forward sparq-engine's opt-in `id-filter-fastpath` — the id-level `=`/`!=`
 # FILTER fast path (subject/predicate-only + snapshot-aware predicate-range non-literal object
 # operands decided by dictionary-id (in)equality). OFF by default (the default CLI build carries
 # none of the fast-path machinery and is behaviour-identical). Enable to bench the fast path, e.g.
 # `cargo build --release -p sparq-cli --features id-filter-fastpath`.
 id-filter-fastpath = ["sparq-engine/id-filter-fastpath"]
-# (sq-jnb1e) Forward sparq-engine's opt-in `cs-anchor-incidence` — the
-# characteristic-set anchor-incidence prune for the DISTINCT predicate-projection semijoin
-# (SP2Bench q09). OFF by default (the default CLI build carries none of the incidence
-# machinery and is behaviour-identical). Enable to bench the prune, e.g.
-# `cargo build --release -p sparq-cli --features cs-anchor-incidence`.
-cs-anchor-incidence = ["sparq-engine/cs-anchor-incidence"]
 # (sq-7d3dj.30.21) Forward sparq-engine's opt-in `topk-lazy-strkey` — the lazy
 # string-literal collation key for the top-k ORDER BY selection path (an ORDER-BY on a plain
 # `xsd:string` column + LIMIT builds a zero-allocation id-carrying sort key instead of
@@ -223,6 +220,8 @@ sparq-hdt = { path = "../sparq-hdt", version = "0.1.10", optional = true }
 # `vectors` feature, so this is the LEAN build (depends only on `spargebra`, already in the CLI's
 # tree). OFF by default — a build without the `terse` feature carries no terse code.
 sparq-terse = { path = "../sparq-terse", version = "0.1.10", optional = true }
+# (sq-lsp7k.2.3) Behind the opt-in `shacl` feature only.
+sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
 oxttl.workspace = true
 oxrdf.workspace = true
 # Streaming decompression: gzip + bzip2, and zstd (the fast, parallel-friendly bulk

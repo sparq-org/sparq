@@ -81,10 +81,10 @@ honest answer is *yes* — cite that step.
 
 ### CycloneDX SBOM — `supply-chain.yml` `sbom` job
 `cargo cyclonedx --all --format json` emits one SBOM per workspace member plus an
-aggregate (`**/*.cdx.json`), uploaded as a CI **artifact**. Gaps the `sbom`/`cra`
-engineers must close (GX-2): there is **no checked-in / per-release SBOM** and
-**no VEX** yet. CRA/SBOM want a *published, per-release* SBOM with VEX to justify
-non-applicable advisories. Map the SBOM to the **NTIA minimum elements**
+aggregate (`**/*.cdx.json`), uploaded as a CI **artifact**. `scripts/gen-sbom-vex.sh`
+(`release.yml#sbom`) makes the per-release SBOMs and a version-stamped copy of the
+checked-in VEX, `supply-chain/vex.cdx.json` (GX-2, closed). The VEX has one statement
+for each `deny.toml` ignore; `scripts/check-vex-deny-drift.py` checks that. Map the SBOM to the **NTIA minimum elements**
 (supplier, component name, version, unique identifier/PURL, dependency
 relationship, author, timestamp) when scoring.
 
@@ -118,8 +118,8 @@ questionnaire isn't filled (GX-4), and there's no `.well-known/security.txt`
    the provenance attestation + the honest level statement; SSDF → map PO/PS/PW/RV
    to these tools; CRA → SBOM + coordinated-disclosure discoverability +
    security-update channel; OpenSSF → Scorecard score + Best-Practices badge.
-4. **Honesty contract.** Never let a control table launder a gap (the missing
-   per-release SBOM/VEX, the SLSA-L2-not-L3 reality) into a "done". Record each
+4. **Honesty contract.** Never let a control table launder a gap (release
+   evidence that has not run yet, the SLSA-L2-not-L3 reality) into a "done". Record each
    gap as a bead, not a silent pass.
 
 ## Local commands

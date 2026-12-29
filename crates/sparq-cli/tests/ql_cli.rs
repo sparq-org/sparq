@@ -175,3 +175,11 @@ fn outside_the_gate_exits_two_with_the_reason_even_if_plain_evaluation_would_mat
         );
     }
 }
+
+#[cfg(feature = "shacl")]
+#[test]
+fn shapes_do_not_combine_with_ql() {
+    let args = ["--reason", "ql", ASK, "--shapes", "shapes.ttl"];
+    let (_, err) = query("", &args, 2);
+    assert!(err.contains("--shapes has no effect with --reason ql"), "{err}");
+}

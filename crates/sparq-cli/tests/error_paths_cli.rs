@@ -212,3 +212,17 @@ fn query_ql_without_the_feature_exits_two() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// (sq-lsp7k.2.3) `--shapes` without a file is a usage error in both feature states.
+/// Without the opt-in `shacl` feature the flag is refused by name, not ignored.
+#[test]
+fn shapes_flag_misuse_exits_2() {
+    let dir = scratch("shapes-flag");
+    let data = write_nt(&dir);
+    let query = "ASK { ?s ?p ?o }";
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes"], 2, "needs a SHACL shapes file");
+    assert_contract(&["query-mmap", s(&dir), query, "--shapes"], 2, "needs a SHACL shapes file");
+    #[cfg(not(feature = "shacl"))]
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes", s(&data)], 2, "opt-in `shacl` cargo feature");
+    let _ = std::fs::remove_dir_all(dir);
+}

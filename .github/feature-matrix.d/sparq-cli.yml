@@ -129,6 +129,13 @@
   features: "datalog"
   test: true
 
+# sq-lsp7k.2.3: `--shapes` and the SHACL SERVICE in `query` / `query-mmap`.
+# tests/shacl_cli.rs compiles only with the feature.
+- name: "sparq-cli (shacl)"
+  crate: "sparq-cli"
+  features: "shacl"
+  test: true
+
 # Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.
 - name: "sparq-cli (spqcprm2 — v2 on-disk format)"
   crate: "sparq-cli"

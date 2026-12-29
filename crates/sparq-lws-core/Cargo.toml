@@ -14,6 +14,7 @@ publish = false
 
 [dependencies]
 sparq-lws-blob-key = { path = "../sparq-lws-blob-key" }
+sparq-control-name = { path = "../sparq-control-name" }
 futures-util = "0.3"
 # HTTP framework: axum on hyper 1.x + tokio (spike §4). The closest structural analogue to the
 # framework-agnostic LDP handler seam in prod-solid-server. The `ws` feature enables the
@@ -283,6 +284,7 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 pin-project-lite = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
+http-body = "1"
 http-body-util = "0.1"
 sha2 = "0.10"
 base64 = "0.22"

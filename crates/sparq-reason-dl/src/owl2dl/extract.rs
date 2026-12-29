@@ -441,15 +441,25 @@ impl<'a> Extractor<'a> {
         let mut implied: Vec<(Id, usize)> = Vec::new();
         for i in 0..self.triples.len() {
             let [s, p, o] = self.triples[i];
-            if p != v.ty || !is_iri(self.dict, s) {
+            if p != v.ty {
+                continue;
+            }
+            // Table 5 drops `rdfs:Class` only beside a typing that makes it redundant, on a
+            // name or a blank node; alone it is not read.
+            let redundant = o == v.rdfs_class
+                && [v.owl_class, v.rdfs_datatype, v.restriction]
+                    .iter()
+                    .any(|&class| self.has_type(s, class).is_some());
+            if !redundant && !is_iri(self.dict, s) {
+                // Only names are declared, but the approved W3C case
+                // `owl2-rl-anonymous-individual` has this on a blank node. It says nothing.
+                if o == v.named_individual {
+                    self.consume(i);
+                }
                 continue;
             }
             if o == v.rdfs_class {
-                // Table 5 drops `rdfs:Class` only beside an `owl:Class` or `rdfs:Datatype`
-                // typing that makes it redundant; alone it is not read.
-                if self.has_type(s, v.owl_class).is_none()
-                    && self.has_type(s, v.rdfs_datatype).is_none()
-                {
+                if !redundant {
                     return Err(self.err(
                         ExtractErrorKind::Unparsed,
                         "rdfs:Class without owl:Class or rdfs:Datatype is not an OWL 2 typing",
