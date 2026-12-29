@@ -4,6 +4,8 @@
 //!
 //! Integration-test crate roots resolve `mod foo;` relative to `tests/`, not
 //! relative to a subdirectory, so explicit `#[path]` attributes are required.
+#[path = "query_features/answer_parts.rs"]
+mod answer_parts;
 #[path = "query_features/dataset_view.rs"]
 mod dataset_view;
 #[path = "query_features/dp_planner_differential.rs"]

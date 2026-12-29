@@ -406,7 +406,40 @@ A worker that dies mid-result (an engine panic) is treated as a truncation, not 
 the completeness claim is only ever made when the engine itself returned success. **A
 well-formed, correctly-terminated SHORT `200` is a forbidden outcome** — `--max-results` remains
 an honest refusal, never a silent truncation, and hitting it mid-stream drops the closing `]}}`
-rather than emitting a clean short document.
+rather than emitting a clean short document. Only a client that asks for it gets part of an answer:
+
+**Partial answers (`partial=true`).** Add the parameter to a SELECT with JSON results, in the URL
+or the form body (the body wins). If the deadline, `--max-results`, `--max-query-rows` or
+`--max-query-bytes` stops the query after its first rows, the response is a `200` with a complete
+document. Its last member says why it stopped and how to go on:
+
+```sh
+curl -G http://127.0.0.1:3030/sparql --data-urlencode 'query=SELECT ?s ?o WHERE { ?s <http://ex/p> ?o }' \
+     --data-urlencode 'partial=true'
+# {"head":…,"results":{"bindings":[…]},"partial":{"reason":"max-rows","next":"1-…","rows":1000}}
+```
+
+- `reason` is `deadline`, `max-rows` or `max-bytes`, and `rows` counts the rows of this part. A
+  complete answer ends with `"partial":false`.
+- Send the same query with `partial=<next>` for the next part. The parts, joined in order, are the
+  complete answer. `LIMIT` and `OFFSET` apply to all of it together.
+- `next` is `null` if the rest can't follow: the query calls `RAND`, `UUID`, `STRUUID`, `NOW`,
+  `BNODE`, `SERVICE` or an extension function or aggregate, or a `DISTINCT` reached a row or byte
+  cap that also counts the rows it has seen.
+- A token holds for its query, dataset and store version. A malformed token, or one for another
+  query, is a `400`. Once the server no longer retains the version (see generation pins), and after a
+  restart or restore, it is a `410`: start again. A token grants nothing, as each request is
+  authorised on its own.
+- Every part evaluates the query again up to its last join, then passes over the rows that were
+  delivered. A part without rows is not an answer, so a query whose joins alone exceed a limit gets
+  the usual `503` or `413`, and so does a sorted or grouped answer that doesn't fit the caps.
+- `--max-results` is the size of a part. Without `--max-query-rows` it also limits the evaluation,
+  so set a larger `--max-query-rows` for sorted answers that are longer than a part.
+- The query stops shortly before the deadline, so that the document can be closed in time.
+- `X-Sparq-Truncated` still gives the reason: as a trailer, or as a header if the part fits one
+  chunk. `X-Sparq-Complete` is sent only for the last part. A cancelled or failed query, and a client
+  that stops reading, still cut the body off as described above.
+- `ASK`, `CONSTRUCT`, `DESCRIBE`, other result formats and EXPLAIN answer `400`.
 
 <!-- sq-0kq6k -->
 **CONSTRUCT / DESCRIBE bodies stream (TTFB).** The RDF-graph response body is written through a

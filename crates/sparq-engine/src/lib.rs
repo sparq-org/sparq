@@ -31,6 +31,7 @@ pub mod cs;
 mod cs_gate;
 mod dataset;
 mod exec;
+pub use exec::answer_part::{AnswerPart, PartEnd, Position};
 pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
@@ -1655,6 +1656,48 @@ pub fn query_json_stream_prepared_with_budget(
             }
             _ => Err("only SELECT and ASK queries are supported".into()),
         }
+    })
+}
+
+/// Passes one part of a SELECT answer in SPARQL JSON to `sink`: the rows after `after`, until the
+/// answer or the budget ends. `max_rows` limits the rows of the part, but not the evaluation.
+///
+/// Where [`query_json_stream_prepared_with_budget`] fails at a row, byte or time limit, a part that
+/// has rows ends there and says where the next one starts. `close` returns the text that follows
+/// the last row, such as `]}}`.
+///
+/// Each part evaluates the query again. The rows of earlier parts are passed over and compared, so
+/// that the parts together are the complete answer in its order.
+pub fn query_json_part_prepared_with_budget(
+    graph: &Graph,
+    prepared: &PreparedQuery,
+    budget: &QueryBudget,
+    after: Position,
+    max_rows: Option<usize>,
+    mut close: impl FnMut(&AnswerPart) -> String,
+    mut sink: impl FnMut(String) -> std::ops::ControlFlow<()>,
+) -> Result<AnswerPart, String> {
+    let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
+    let q = prepared.query_for_budget(budget);
+    let Query::Select { pattern, .. } = q else {
+        return Err("only SELECT queries can be answered in parts".into());
+    };
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
+    let _view_scope = view_scope(&active);
+    let repeatable = exec::budget::repeatable(budget, q);
+    exec::budget::with_query_budget(budget, semantics, repeatable, || {
+        let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
+        let max_rows = max_rows.into_iter().chain(budget.max_rows).min();
+        let mut part = exec::answer_part::Part::new(after, max_rows, pattern);
+        exec::answer_part::eval_select_json_part(
+            graph,
+            pattern,
+            JSON_CHUNK_BYTES,
+            &mut part,
+            &mut close,
+            &mut sink,
+        )
     })
 }
 

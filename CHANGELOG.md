@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-server:** `partial=true` on a SELECT with JSON results returns the rows found before a time,
+  row or byte limit in a complete document. Its last member, `partial`, gives the reason and a token
+  for the next part. The parts joined are the complete answer (#2709). In `sparq-engine`,
+  `query_json_part_prepared_with_budget` evaluates one part.
 - **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
   `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
   EL property chain restrictions. It reports violations with source triple indices,

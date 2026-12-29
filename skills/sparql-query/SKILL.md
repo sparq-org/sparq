@@ -298,6 +298,13 @@ SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` varia
   Returning `std::ops::ControlFlow::Break(())` stops delivery and further probe work.
   A budget failure returns `Err` and leaves any partial document unclosed. A plan
   that might be retried under a cap finishes evaluation before it sends a chunk.
+- `query_json_part_prepared_with_budget(&Graph, &PreparedQuery, &QueryBudget, after: Position,
+  max_rows: Option<usize>, close, sink) -> Result<AnswerPart, String>` — one part of a SELECT
+  answer. A budget that runs out after the first row ends the part with `PartEnd::Stopped { reason,
+  next }` instead of an error. Pass `next` as `after` for the next part, and `Position::default()`
+  for the first. `PartEnd::Moved` means that the earlier rows are not the same any more. `close`
+  returns the text after the last row, at least `]}}`. This is the engine side of the server's
+  `partial=true`.
 - `ask(&Graph, &str) -> Result<bool, String>` — requires an ASK query.
 - `count(&Graph, &str) -> Result<usize, String>` — solution count without materialising terms.
 
