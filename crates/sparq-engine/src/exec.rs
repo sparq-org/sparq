@@ -663,6 +663,8 @@ use self::antijoin::*;
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod restrict_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod path_walk;
 #[cfg(not(target_arch = "wasm32"))]

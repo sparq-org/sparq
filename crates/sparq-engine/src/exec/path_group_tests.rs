@@ -400,9 +400,10 @@ fn a_hub_exhausts_the_group_allowance_and_discards_partial_work() {
     assert!(predicted.contains("input order 2, 1"), "{predicted}");
     assert!(!actual.contains("path group"), "{actual}");
     assert_eq!(actual.matches("PropertyPath").count(), 1, "{actual}");
+    // The ordinary join evaluates inline data first.
     assert_eq!(actual.matches("Values").count(), 1, "{actual}");
     assert!(
-        actual.find("PropertyPath").unwrap() < actual.find("Values").unwrap(),
+        actual.find("Values").unwrap() < actual.find("PropertyPath").unwrap(),
         "{actual}"
     );
 }
