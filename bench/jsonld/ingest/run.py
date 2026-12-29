@@ -1,4 +1,4 @@
-"""Compare two builds of the same Graph and wasm exports. Print JSON to stdout only."""
+"""Compare JSON-LD loading in the working tree with a baseline commit. Print JSON to stdout only."""
 import argparse
 import json
 import os
@@ -14,25 +14,30 @@ ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 
 
-def replace(path, before, after):
-    source = path.read_text()
-    if source.count(before) != 1:
-        raise ValueError(f"parser wiring changed in {path}")
-    path.write_text(source.replace(before, after))
+def checkout(work, variant, ref):
+    """Copy the tracked files of `ref`, or the working tree if it is None."""
+    tree = work / f"src-{variant}"
+    tree.mkdir()
+    if ref is None:
+        # A commit of the tracked changes that no branch or stash entry points to. Empty if none.
+        command = ["git", "-C", ROOT, "stash", "create"]
+        ref = subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+    archive = subprocess.Popen(["git", "-C", ROOT, "archive", ref or "HEAD"], stdout=subprocess.PIPE)
+    subprocess.run(["tar", "-x", "-C", tree], stdin=archive.stdout, check=True)
+    if archive.wait():
+        raise ValueError(f"cannot archive {ref}")
+    examples = tree / "crates/sparq-core/examples"
+    examples.mkdir(exist_ok=True)
+    shutil.copy(HERE / "probe.rs", examples)
+    return tree
 
 
-def build(work, variant):
-    target = Path(os.environ.get("CARGO_TARGET_DIR", work / "target")).resolve()
-    core = work / "crates/sparq-core"
-    if variant == "native":
-        replace(core / "Cargo.toml", 'jsonld = ["dep:oxjsonld"]', 'jsonld = ["dep:sparq-jsonld"]')
-        replace(core / "Cargo.toml", 'oxjsonld = { workspace = true, optional = true }',
-                'sparq-jsonld = { path = "../sparq-jsonld", optional = true }')
-        replace(core / "src/lib.rs", "use oxjsonld::JsonLdParser;",
-                'mod native;\n#[cfg(feature = "jsonld")]\nuse native::JsonLdParser;')
-        shutil.copy(HERE / "native.rs", core / "src")
-        shutil.copy(work / "crates/sparq-conformance/tests/jsonld_suite/quad.rs", core / "src")
-    cargo = ["cargo", "build", "--manifest-path", work / "Cargo.toml", "--features", "jsonld"]
+def build(work, variant, ref):
+    tree = checkout(work, variant, ref)
+    # One for each tree: in a shared one, cargo can take the other tree's build for this one's.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", work / "target")).resolve() / variant
+    cargo = ["cargo", "build", "--manifest-path", tree / "Cargo.toml", "--target-dir", target,
+             "--features", "jsonld"]
     subprocess.run([*cargo, "--release", "-p", "sparq-core", "--example", "probe"], check=True)
     shutil.copy(target / "release/examples/probe", work / variant)
     subprocess.run([*cargo, "-p", "sparq-wasm", "--profile", "release-wasm",
@@ -68,17 +73,17 @@ def document(path, nodes):
 
 def interval(pairs):
     rng = random.Random(7342)
-    ratios = [row["native"]["ns_per_load"] / row["oxjsonld"]["ns_per_load"] for row in pairs]
+    ratios = [row["current"]["ns_per_load"] / row["baseline"]["ns_per_load"] for row in pairs]
     samples = sorted(median(rng.choices(ratios, k=len(ratios))) for _ in range(10000))
     return [samples[249], samples[9749]]
 
 
-def measure(work, nodes):
-    variants = ["oxjsonld", "native"]
+def measure(work, nodes, baseline):
+    variants = ["baseline", "current"]
     small, large = work / "small", work / "large"
     document(small, 1)
     document(large, nodes)
-    sizes = {v: build(work, v) for v in variants}
+    sizes = {v: build(work, v, baseline if v == "baseline" else None) for v in variants}
     pairs = []
     for i in range(40):
         order = variants if i % 2 == 0 else variants[::-1]
@@ -99,17 +104,10 @@ def measure(work, nodes):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", required=True, help="the commit to compare the working tree with")
     parser.add_argument("--nodes", type=int, default=100000)
     args = parser.parse_args()
     if args.nodes < 1:
         parser.error("expected positive --nodes")
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        for name in ("Cargo.toml", "Cargo.lock"):
-            shutil.copy(ROOT / name, work)
-        (work / "vendor").symlink_to(ROOT / "vendor")
-        shutil.copytree(ROOT / "crates", work / "crates", ignore=shutil.ignore_patterns("target"))
-        examples = work / "crates/sparq-core/examples"
-        examples.mkdir(exist_ok=True)
-        shutil.copy(HERE / "probe.rs", examples)
-        print(json.dumps(measure(work, args.nodes)))
+        print(json.dumps(measure(Path(tmp), args.nodes, args.baseline)))

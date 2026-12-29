@@ -46,10 +46,10 @@ mimalloc = ["dep:mimalloc"]
 spqcprm2 = ["sparq-core/spqcprm2"]
 # (sq-oy1f.4, epic sq-oy1f) `jsonld` — JSON-LD ingest + re-serialisation, DEFAULT ON
 # (maintainer-directed exception to opt-in-by-default; see `default` above). Forwards
-# `sparq-core/jsonld` (the `oxjsonld` parser `dump <file> jsonld …` / `load <file> jsonld` use to
+# `sparq-core/jsonld` (the JSON-LD parser `dump <file> jsonld …` / `load <file> jsonld` use to
 # READ a JSON-LD document) and implies `serialize-rdf` (the engine's hand-rolled JSON-LD WRITER, so
 # `dump … jsonld[-…]` EMITS one). Toggleable: drop it via `--no-default-features` to omit the
-# `oxjsonld` parser. Native-only; the lean wasm bundle keeps JSON-LD opt-in (sparq-wasm/jsonld).
+# JSON-LD parser. Native-only; the lean wasm bundle keeps JSON-LD opt-in (sparq-wasm/jsonld).
 jsonld = ["sparq-core/jsonld", "serialize-rdf"]
 # RDF/XML input (`rdfxml`, `.rdf` / `.owl` in `diff`), DEFAULT ON. Forwards the oxrdfxml parser of
 # `sparq-core/rdfxml`. Without it an RDF/XML format is an exit-2 usage error.
