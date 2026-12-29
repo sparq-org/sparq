@@ -9,7 +9,8 @@
 # WHEN: after merges, started by post-merge.yml (ci/post-merge.toml); nightly (05:11 UTC;
 # re-audits the unchanged graph for newly disclosed advisories); and manual dispatch. It
 # does not run on pull requests; the one required PR check is ci-fast
-# (docs/branch-protection.md). To check a dependency change before merging: `gh workflow run supply-chain.yml --ref <branch>`.
+# (docs/branch-protection.md). docs-quality.yml runs `vet` and `deny-integrity` on a pull request
+# that changes the dependencies, with the tools pinned here: change both together. To check a dependency change before merging: `gh workflow run supply-chain.yml --ref <branch>`.
 #
 #   deny  : cargo-deny over advisories + bans + sources + licenses. ALL GATING
 #           (advisories un-degraded — sq-toze.2/GX-1; CVSS-4.0 blocker sq-q8de resolved).

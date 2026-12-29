@@ -5,7 +5,12 @@
 #   - Weekly cadence, Monday off-peak (one batched sweep, not per-commit noise).
 #   - Routine minor/patch bumps are GROUPED into a single PR per ecosystem to
 #     keep review load low; SECURITY updates are deliberately left UNGROUPED so
-#     each advisory fix is its own reviewable, fast-mergeable PR.
+#     each advisory fix is its own reviewable, fast-mergeable PR. For GitHub Actions
+#     and the npm development dependencies the group takes breaking versions too.
+#   - A green PR merges by itself, unless ci/dependabot-hold.toml names what it
+#     changes (docs/branch-protection.md, "Dependabot").
+#   - A new version is proposed a week after its release, so that a malicious or broken
+#     one can be withdrawn first. Security updates do not wait.
 #   - GitHub Actions are version-pinned by SHA in the workflows; Dependabot
 #     still tracks them (it follows the trailing `# vX.Y.Z` comment) and will
 #     bump the pin + comment together.
@@ -20,11 +25,82 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
-    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+    # Each one that merges makes the lock of the others old, and their checks run again.
+    open-pull-requests-limit: 5
     labels:
       - "dependencies"
       - "rust"
     groups:
+      # What ci/dependabot-hold.toml leaves to a person. A dependency goes to the first group that
+      # matches, so these hold nothing else. scripts/tests/test_dependabot_hold.py compares the lists.
+      cargo-held:
+        applies-to: version-updates
+        patterns:
+          - "ark-*"
+          - "aws-lc-rs"
+          - "blake2"
+          - "blake3"
+          - "bls12_381"
+          - "bls12_381_plus"
+          - "blst"
+          - "blstrs"
+          - "chacha20"
+          - "crypto-bigint"
+          - "curve25519-dalek"
+          - "digest"
+          - "ecdsa"
+          - "ed25519"
+          - "ed25519-dalek"
+          - "elliptic-curve"
+          - "ff"
+          - "geo"
+          - "getrandom"
+          - "group"
+          - "hash2curve"
+          - "hashbrown"
+          - "hmac"
+          - "i_overlay"
+          - "jsonwebtoken"
+          - "keccak"
+          - "memchr"
+          - "memmap2"
+          - "merlin"
+          - "ml-dsa"
+          - "object_store"
+          - "oxiri"
+          - "oxjsonld"
+          - "oxrdf"
+          - "oxsdatatypes"
+          - "oxttl"
+          - "p256"
+          - "p384"
+          - "pairing"
+          - "primeorder"
+          - "proj4rs"
+          - "provekit-whir"
+          - "rand"
+          - "rand_chacha"
+          - "rand_core"
+          - "rdf-canon"
+          - "rfc6979"
+          - "ring"
+          - "risc0-bigint2"
+          - "rustls"
+          - "sha2"
+          - "sha3"
+          - "shake"
+          - "signature"
+          - "smallvec"
+          - "spongefish"
+          - "subtle"
+          - "tiny-keccak"
+          - "turboshake"
+          - "yrs"
+        update-types:
+          - minor
+          - patch
       cargo-minor-patch:
         applies-to: version-updates
         update-types:
@@ -44,6 +120,13 @@ updates:
       # object_store 0.14.3 pulls parking_lot 0.13, which requires Rust 1.95.
       - dependency-name: "object_store"
         versions: [">= 0.14.3"]
+      # The zkRDF guest replaces bls12_381 with an accelerated fork of 0.8, and
+      # bls12_381_plus still uses the field crates (ff, group, pairing) of 0.8.
+      # Drop this entry when both have moved. Security updates still come through.
+      - dependency-name: "bls12_381"
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
 
   # ---- GitHub Actions ----
   - package-ecosystem: github-actions
@@ -57,16 +140,51 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
       - "github-actions"
     groups:
-      actions-minor-patch:
+      # The actions of the jobs that publish or can change something, which
+      # ci/dependabot-hold.toml leaves to a person, and then all others. No `update-types`, so
+      # breaking versions are in them too.
+      actions-held:
         applies-to: version-updates
-        update-types:
-          - minor
-          - patch
+        patterns:
+          - "PyO3/maturin-action*"
+          - "Swatinem/rust-cache*"
+          - "actions/attest-build-provenance*"
+          - "actions/cache*"
+          - "actions/checkout*"
+          - "actions/create-github-app-token*"
+          - "actions/deploy-pages*"
+          - "actions/download-artifact*"
+          - "actions/setup-node*"
+          - "actions/setup-python*"
+          - "actions/upload-artifact*"
+          - "aquasecurity/trivy-action*"
+          - "aws-actions/configure-aws-credentials*"
+          - "benchmark-action/github-action-benchmark*"
+          - "docker/build-push-action*"
+          - "docker/login-action*"
+          - "docker/metadata-action*"
+          - "docker/setup-buildx-action*"
+          - "docker/setup-qemu-action*"
+          - "dtolnay/rust-toolchain*"
+          - "github/codeql-action*"
+          - "jetli/wasm-pack-action*"
+          - "ossf/scorecard-action*"
+          - "pypa/gh-action-pypi-publish*"
+          - "release-plz/action*"
+          - "slsa-framework/slsa-github-generator*"
+          - "softprops/action-gh-release*"
+          - "taiki-e/install-action*"
+      actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
     ignore:
       # sq-sski: do NOT let Dependabot version-bump dtolnay/rust-toolchain.
       # Its release tags are *Rust toolchain versions*, not action releases — the
@@ -76,7 +194,7 @@ updates:
       # Bumping that pin to e.g. 1.100 would raise the *tested* floor above the
       # *declared* floor, so the MSRV job would stop verifying the declared floor —
       # defeating its purpose. This pin must move only in lockstep with the root
-      # rust-version, by hand. Dependabot grouped PR #26 (actions-minor-patch) kept
+      # rust-version, by hand. Dependabot's grouped PR #26 kept
       # proposing 1.88->1.100; ignore minor/major version-updates here so it stops
       # re-opening. The action stays SHA-pinned and tracked: security-updates are NOT
       # ignored, and every other action in this ecosystem still gets its grouped
@@ -96,7 +214,7 @@ updates:
       # downstream verification policy is written against, so it is a TRUST decision taken
       # deliberately on a cadence — see compliance/slsa/trusted-builder-pin-policy.md and the
       # quarterly tick in .github/workflows/slsa-builder-pin-review.yml — not a batched bump
-      # swept into the `actions-minor-patch` group.
+      # swept into the `actions` group.
       #
       # The trailing `*` matters: Dependabot may surface a reusable-workflow reference under
       # either `owner/repo` or the full `owner/repo/.github/workflows/<file>.yml` name, and the
@@ -135,11 +253,18 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
       - "javascript"
     groups:
+      # A dependency goes to the first group that matches, so this one comes first. No
+      # `update-types`, so breaking versions are in it too.
+      npm-development:
+        applies-to: version-updates
+        dependency-type: development
       npm-minor-patch:
         applies-to: version-updates
         update-types:
@@ -202,6 +327,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -215,6 +342,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -254,6 +383,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -274,6 +405,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -287,6 +420,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -299,6 +434,8 @@ updates:
       day: monday
       time: "04:00"
       timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"

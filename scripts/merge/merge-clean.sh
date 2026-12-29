@@ -8,6 +8,7 @@
 # Use SIDE_CHECK_OK="<reason>" only for the same fault on main unrelated to this PR.
 # The reason stays with this head. FIXES_MAIN=1 skips only the wait for docs.
 #   merge_queue.py list        who is waiting, and for what
+#   merge_queue.py dependabot  which Dependabot PRs would join by themselves, changing nothing
 #   merge_queue.py leave <PR>  take a PR out
 # Also: FIXES_MAIN=1 for the fix of a broken main, BUILT_WITH=<main sha> when you built and tested
 # the affected crates with that main yourself.

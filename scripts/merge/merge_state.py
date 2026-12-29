@@ -37,12 +37,15 @@ class Busy(Exception):
 
 
 class State:
+    #: Seconds for one Git command.
+    timeout = 120
+
     def __init__(self) -> None:
         self.dir = os.environ.get("SPARQ_CLONE", ".")
 
     def run(self, *args: str, text: str | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", self.dir, *args], input=text, capture_output=True,
-                              text=True, timeout=120, check=False)
+                              text=True, timeout=self.timeout, check=False)
 
     def git(self, *args: str, text: str | None = None) -> str:
         result = self.run(*args, text=text)

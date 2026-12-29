@@ -60,6 +60,9 @@ SETS = {
     "site": ("site/**",),
     "deletions": (),
     "workflows": (".github/workflows/**", ".github/actions/**", ".github/actionlint.yaml"),
+    # What the audit, licence and source checks of the Rust dependencies read.
+    "dependencies": ("**/Cargo.lock", "**/Cargo.toml", "supply-chain/**", "deny.toml",
+                     "scripts/rust-dependency-graphs.py", "scripts/ci-new-failure.sh"),
 }
 #: Where a change runs only the checks that name it. Any other path runs everything.
 CONTENT = tuple(f"{top}/**" for top in (
@@ -67,7 +70,10 @@ CONTENT = tuple(f"{top}/**" for top in (
     "docs", "examples", "formal", "fuzz", "gui", "hwrun", "js", "metrics", "packages",
     "packaging", "proof-methods", "research", "site", "skills", "supply-chain", "vendor", "zk",
 )) + ("*.md", "Cargo.lock")
-KNOWN = CONTENT + tuple(p for patterns in SETS.values() for p in patterns)
+#: `dependencies` only adds steps. Other checks read the root Cargo.toml too, so a change to it
+#: still runs everything.
+KNOWN = CONTENT + tuple(p for name, patterns in SETS.items() if name != "dependencies"
+                        for p in patterns)
 #: The markdown whose web links are checked (reported only).
 LINKED = ("README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md",
           "skills/**/*.md", "docs/**/*.md", "crates/**/*.md")

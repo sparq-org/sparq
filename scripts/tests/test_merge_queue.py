@@ -44,6 +44,8 @@ def sha(n):
 class Memory:
     """The shared state without Git."""
 
+    timeout = shared.State.timeout
+
     def __init__(self):
         self.data = {}
 
@@ -66,7 +68,10 @@ class Fake:
     def __init__(self):
         self.prs, self.landed, self.reruns, self.stale, self.conflicts = {}, [], [], set(), set()
         self.codes, self.retest, self.main = {}, True, "main"
-        self.docs_reads = []
+        self.docs_reads, self.timeout = [], 60
+
+    def pages(self, path):
+        return iter(())  # No Dependabot pull request.
 
     def pr(self, n, files, check="success", **kw):
         if check == "rerun":
@@ -851,6 +856,8 @@ class Guard(unittest.TestCase):
         (cls.repo / "scripts/main_health.py").write_text(
             'SUITES = ("one.yml", "two.yml")\nraise SystemExit("never import this")\n'
         )
+        (cls.repo / "ci/dependabot-hold.toml").write_text(HOLD_LIST)
+        (cls.repo / "Dockerfile").write_text("FROM debian:13\n")
         manifest = cls.repo / "Cargo.toml"
         manifest.write_text('[workspace.package]\nversion = "0.1.0"\n')
         (cls.repo / "crates/a/old.rs").write_text("same source\n")
@@ -893,6 +900,9 @@ class Guard(unittest.TestCase):
         (cls.repo / "crates/a/mine.rs").write_text("reviewed")
         cls.names.write_text(names_test("old name", 'assert "old name" in NAMES'))
         cls.head = commit(25, "pull request")
+        git("checkout", "-qb", "dependabot/docker/debian-14", cls.tip)
+        (cls.repo / "Dockerfile").write_text("FROM debian:14\n")
+        cls.debian = commit(20, "Bump debian")
         git("update-ref", "refs/pull/7/head", cls.head)
         origin = "https://github.com/sparq-org/sparq"
         git("remote", "add", "origin", origin)
@@ -985,6 +995,45 @@ class Guard(unittest.TestCase):
         self.assertIn("already merged", self.invoke(0, "merge-clean.sh"))
         self.assertIn("not open", self.invoke(1, "merge-clean.sh", ["7", sha(95), "wrong"]))
         self.assertFalse(self.writes)
+
+    def dependabot(self):
+        """Pull request 7 as Dependabot opens one."""
+        bot = {"login": "dependabot[bot]", "type": "Bot"}
+        self.head = self.debian
+        self.pull.update(user=bot, commits=1, title="chore(deps): bump debian from 13 to 14", head={
+            "sha": self.head, "ref": "dependabot/docker/debian-14", "repo": {"full_name": "sparq-org/sparq"}})
+        for run in (self.run_info, self.docs):
+            run.update(head_sha=self.head, head_branch=self.pull["head"]["ref"], pull_requests=[
+                {"number": 7, "head": self.pull["head"], "base": self.pull["base"]}])
+        self.head_runs = f"actions/runs?head_sha={self.head}&event=pull_request&per_page=100&page=1"
+        self.data.update({
+            "pulls": [self.pull], FAST: listing(self.run_info), DOCS: listing(self.docs),
+            "pulls/7/files": [{"filename": "Dockerfile"}],
+            "pulls/7/commits": [{"sha": self.head, "author": bot, "committer": {"login": "web-flow"},
+                                 "commit": {"verification": {"verified": True}}}]})
+
+    def test_a_dependabot_update_merges_through_the_real_scripts(self):
+        self.dependabot()
+        out = self.invoke(0, "merge_queue.py", ["dependabot"])
+        self.assertEqual(out, "#7 chore(deps): bump debian from 13 to 14: eligible\n")
+        self.assertEqual(self.remote.read(), {}, "a trial writes nothing")
+        out = self.invoke(0, "merge_queue.py", ["drain"], put=True, SIDE_CHECK_OK="x", BUILT_WITH="y")
+        self.assertIn("#7 (Dependabot) joined the queue", out)
+        self.assertEqual(self.writes, [[MERGE_PR, "-X", "PUT", "-f", "merge_method=squash", "-f",
+                                        f"sha={self.head}", "-f",
+                                        "commit_title=chore(deps): bump debian from 13 to 14 (#7)", "-f",
+                                        "commit_message=This updates debian.\n"]])
+
+    def test_a_held_update_is_listed_and_the_checks_of_main_still_hold_the_rest(self):
+        self.dependabot()
+        self.data[MAIN] = listing(main_run("failure"))
+        self.assertIn("ci-main is red", self.invoke(0, "merge_queue.py", ["drain"]))
+        self.pull["draft"] = True
+        self.invoke(0, "merge_queue.py", ["drain"])
+        self.assertEqual(self.invoke(0, "merge_queue.py", ["list"]),
+                         "#7 (Dependabot) not queued: it is a draft\n")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(sorted(self.remote.read()), ["README.md", "dependabot.json"])
 
     def test_usage_and_invalid_inputs_do_not_merge(self):
         self.assertIn("Use merge-clean.sh", self.invoke(1, args=[]))
@@ -1737,6 +1786,778 @@ class Guard(unittest.TestCase):
         output = self.invoke(0, put=True)
         self.assertIn("WARNING", output)
         self.assertIn("3 HOURS", output)
+
+
+HOLD_LIST = """
+paths = [{path = "zk/", reason = "guest images"}]
+always = [{names = ["sha2", "@noir-lang/*"], reason = "proofs"}]
+breaking = [{names = ["smallvec", "rustls"], reason = "hot path"}]
+[pins]
+reason = "it publishes"
+jobs = {".github/workflows/release.yml" = ["publish"]}
+"""
+LOCKED = {"itertools": "0.15.0", "sha2": "0.10.9", "smallvec": "1.16.6", "rustls": "0.23.46",
+          "either": "1.15.0"}
+CI = """on: push
+jobs:
+  test:  # all of it
+    steps:
+      - uses: actions/checkout@{0} # v{1}
+      - name: Build
+        uses: owner/build@{0} # v{1}
+        with:
+          tool: {2}
+"""
+RELEASE = """jobs:
+  setup:
+    steps:
+      - uses: actions/checkout@{0} # v1
+  publish:
+    steps:
+      - uses: owner/publish@{1} # v1
+"""
+IMAGE = "FROM --platform=linux/amd64 rust:1.88-slim@sha256:{} AS build\nRUN {}\nFROM debian:{}\n"
+PACKAGE = '{{"devDependencies": {{"@types/node": "^{0}"}}, "name": "x"}}\n'
+
+
+def cargo_lock(uses="", **versions):
+    """`uses` is the version of smallvec that the crate `a` depends on, when there are two."""
+    rows = [("a", "0.1.0", f'dependencies = [\n "smallvec{uses and " " + uses}",\n]\n')]
+    for name, several in {**LOCKED, **versions}.items():
+        rows += [(name, v, 'source = "registry+x"\nchecksum = "c"\n') for v in several.split()]
+    return "version = 4\n" + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n{rest}' for name, version, rest in rows)
+
+
+def npm_lock(**versions):
+    packages = {"": {"name": "x"}, "site": {"version": "0.0.0"}, "node_modules/x": {"link": True},
+                **{f"site/node_modules/{name.replace('__', '/')}": {"version": v, "integrity": v}
+                   for name, v in versions.items()}}
+    return json.dumps({"packages": packages}, indent=1) + "\n"
+
+
+class Hub(q.GitHub):
+    """The real client over a local clone. REST answers come from `routes`."""
+
+    def __init__(self, repo):
+        super().__init__()
+        self.dir, self.routes = str(repo), {"pulls": []}
+        self.calls, self.writes, self.landed, self.on_land = [], [], [], lambda e: None
+
+    def api(self, path, *args):
+        key = path.split("?")[0]
+        if found := q.re.search(r"head_sha=(\w+)", path):
+            key += "@" + found[1]
+        if args:
+            self.writes.append([key, *args])
+            return None
+        self.calls.append(key)
+        answer = self.routes[key]
+        if isinstance(answer, Exception):
+            raise answer
+        return json.loads(json.dumps(answer))
+
+    def fetch(self, prs):
+        self.main = self.output("rev-parse", "refs/heads/main").strip()
+
+    def land(self, e):
+        self.on_land(e)
+        self.landed.append(e)
+        self.output("update-ref", "refs/heads/main", self.merge(self.main, e["sha"]))
+        self.routes[f"pulls/{e['pr']}"].update(state="closed", merged=True)
+        self.routes["pulls"] = [p for p in self.routes["pulls"] if p["number"] != e["pr"]]
+        return 0, f"merged #{e['pr']}"
+
+
+class Dependabot(unittest.TestCase):
+    """Which pull requests join by themselves, over real commits and with nothing on the network."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.template = Path(tmp.name, "template")
+        cls.template.mkdir()
+        cls.before = {
+            "Cargo.toml": '[workspace.dependencies]\nitertools = "0.15"\n',
+            "Cargo.lock": cargo_lock(),
+            "fuzz/Cargo.lock": cargo_lock(),
+            "zk/Cargo.lock": cargo_lock(),
+            "crates/a/Cargo.toml": '[dependencies]\nsmallvec = { version = "1.16", features = ["union"] }\n',
+            "crates/a/lib.rs": "".join(f"line {i}\n" for i in range(20)),
+            "package.json": PACKAGE.format("22.0.0"),
+            "package-lock.json": npm_lock(next="16.4.3", **{"@noir-lang__acvm_js": "1.0.0"}),
+            "crates/sparq-py/pyproject.toml": 'test = ["pytest>=8.4.2"]\nname = "sparq"\n',
+            ".github/workflows/ci.yml": CI.format("a" * 40, 1, "nextest"),
+            ".github/workflows/release.yml": RELEASE.format("a" * 40, "a" * 40),
+            ".github/actions/setup/action.yml": CI.format("a" * 40, 1, "nextest"),
+            "Dockerfile": IMAGE.format("a" * 64, "make", "13"),
+            "docs/a.md": "text\n",
+            "ci/dependabot-hold.toml": HOLD_LIST,
+        }
+        cls.git(cls.template, "init", "-qb", "main")
+        cls.commit(cls.template, cls.before)
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@invalid", "-c", "commit.gpgsign=false",
+             "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    @classmethod
+    def commit(cls, repo, changes):
+        for path, text in changes.items():
+            file = Path(repo, path)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.unlink() if text is None else file.write_text(text)
+        cls.git(repo, "add", "-A")
+        cls.git(repo, "commit", "-qm", "change")
+        return cls.git(repo, "rev-parse", "HEAD")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.state = Path(tmp.name, "repo"), Memory()
+        shutil.copytree(self.template, self.repo)
+        for item in (patch.object(q, "STATE", self.state),
+                     patch.dict(os.environ, {"BUILT_WITH": "", "FIXES_MAIN": ""})):
+            item.start()
+            self.addCleanup(item.stop)
+        os.environ.pop("SIDE_CHECK_OK", None)
+        self.gh = Hub(self.repo)
+
+    # ---- What GitHub has ----
+
+    def pull_request(self, n, changes, user, ref, hours=1):
+        self.git(self.repo, "checkout", "-qfB", f"pr-{n}", "main")
+        head = self.commit(self.repo, changes)
+        pull = {
+            "number": n, "state": "open", "draft": False, "merged": False, "title": f"chore(deps): bump {n}",
+            "body": "thread=cmsg_changelog", "user": user, "commits": 1, "changed_files": len(changes),
+            "head": {"ref": ref, "sha": head, "repo": {"full_name": "sparq-org/sparq"}},
+            "base": {"ref": "main"}, "mergeable_state": "clean",
+        }
+        self.gh.routes["pulls"] = [p for p in self.gh.routes["pulls"] if p["number"] != n] + [pull]
+        self.gh.routes[f"pulls/{n}"] = pull
+        self.gh.routes[f"pulls/{n}/files"] = [{"filename": path} for path in changes]
+        self.gh.routes[f"pulls/{n}/commits"] = [{
+            "sha": head, "author": dict(user), "committer": {"login": "web-flow", "type": "User"},
+            "commit": {"verification": {"verified": True, "reason": "valid"}}}]
+        for check in (q.FAST, q.DOCS):
+            self.run_of(n, check, hours=hours)
+        return pull
+
+    def update(self, n, changes, **options):
+        return self.pull_request(n, changes, {"login": "dependabot[bot]", "type": "Bot"},
+                                 f"dependabot/x/{n}", **options)
+
+    def thread(self, n, changes, at=0, **run):
+        pull = self.pull_request(n, changes, {"login": "someone", "type": "User"}, f"topic-{n}")
+        if run:
+            self.run_of(n, q.FAST, **run)
+        q.add(self.gh, n, pull["head"]["sha"], "t", "m", T0 + at * MIN)
+
+    def run_of(self, n, check, conclusion="success", status="completed", hours=1, attempt=1,
+               started=None, **steps):
+        """The newest run. `started` is when its last attempt began, and `hours` when the first did."""
+        pull = self.gh.routes[f"pulls/{n}"]
+        number = 10 * n + (check == q.DOCS)
+        when = [(T0 - dt.timedelta(hours=h)).isoformat() for h in (hours, hours if started is None else started)]
+        self.gh.routes[f"actions/workflows/{check}.yml/runs@{pull['head']['sha']}"] = listing({
+            "id": number, "run_number": 1, "run_attempt": attempt, "status": status,
+            "conclusion": conclusion if status == "completed" else None, "event": "pull_request",
+            "head_sha": pull["head"]["sha"], "head_branch": pull["head"]["ref"],
+            "pull_requests": [{"number": n, "head": pull["head"], "base": pull["base"]}],
+            "created_at": when[0], "run_started_at": when[1]})
+        results = {q.REFRESH: "skipped" if attempt == 1 else "success"}
+        if check == q.DOCS:
+            results |= dict.fromkeys(q.dependabot().GATES, "success")
+        results |= {name.replace("_", " "): value for name, value in steps.items()}
+        self.gh.routes[f"actions/runs/{number}/attempts/{attempt}/jobs"] = {"total_count": 1, "jobs": [{
+            "name": q.JOBS[check], "conclusion": conclusion, "run_attempt": attempt,
+            "steps": [{"name": name, "conclusion": value} for name, value in results.items() if value]}]}
+
+    # ---- What the queue does ----
+
+    def drain(self, hours=0):
+        """What it prints. `self.landed` has the pull requests that merged in this drain."""
+        before, out = len(self.gh.landed), io.StringIO()
+        queue = q.Queue(self.gh, T0 + dt.timedelta(hours=hours))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            queue.drain()
+        self.landed = [e["pr"] for e in self.gh.landed[before:]]
+        return out.getvalue() + " | ".join(queue.say)
+
+    @staticmethod
+    def waiting():
+        return {e["pr"] for e in q.read_queue()}
+
+    def shown(self):
+        calls, out = len(self.gh.calls), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            q.show()
+        self.assertEqual(len(self.gh.calls), calls, "the listing reads the shared state only")
+        return out.getvalue()
+
+    def refused(self, n, reason):
+        self.drain()
+        self.assertEqual((self.landed, q.read_queue(), self.gh.writes), ([], [], []))
+        [line] = self.shown().splitlines()
+        self.assertTrue(line.startswith(f"#{n} (Dependabot) not queued: "), line)
+        self.assertIn(reason, line)
+
+    def cases(self, cases):
+        for name, reason, *rest in cases:
+            with self.subTest(name):
+                self.setUp()
+                yield reason, *rest
+
+    ITERTOOLS = {"Cargo.lock": cargo_lock(itertools="0.16.0")}
+
+    # ---- Eligible ----
+
+    def test_a_green_update_of_each_kind_merges_by_itself(self):
+        for name, says, changes in (
+                ("cargo", "itertools", {**self.ITERTOOLS, "Cargo.toml": self.before["Cargo.toml"].replace("15", "16")}),
+                ("cargo, indirect", "either and itertools", {"Cargo.lock": cargo_lock(itertools="0.16.0", either="1.16.0")}),
+                ("a lock elsewhere", "smallvec", {"fuzz/Cargo.lock": cargo_lock(smallvec="1.16.7")}),
+                ("npm", "next and types/node", {"package.json": PACKAGE.format("25.0.0"), "package-lock.json": npm_lock(
+                    next="16.4.6", **{"@noir-lang__acvm_js": "1.0.0", "@types__node": "25.0.0"})}),
+                ("python", "pytest", {"crates/sparq-py/pyproject.toml": 'test = ["pytest>=9"]\nname = "sparq"\n'}),
+                ("actions", "actions/checkout and owner/build", {
+                    ".github/workflows/ci.yml": CI.format("b" * 40, 2, "nextest"),
+                    ".github/actions/setup/action.yml": CI.format("b" * 40, 2, "nextest")}),
+                ("a release job that publishes nothing", "actions/checkout", {
+                    ".github/workflows/release.yml": RELEASE.format("b" * 40, "a" * 40)}),
+                ("docker", "debian and rust", {"Dockerfile": IMAGE.format("b" * 64, "make", "14")})):
+            with self.subTest(name):
+                self.setUp()
+                self.update(7, changes)
+                self.assertIn("merged #7", self.drain())
+                [entry] = self.gh.landed
+                self.assertEqual((entry["title"], entry["message"]),
+                                 ("chore(deps): bump 7", f"This updates {says}.\n"))
+                self.assertEqual((self.gh.writes, self.shown()), ([], ""))
+
+    def test_what_the_caller_says_about_its_own_pull_request_is_not_used(self):
+        self.update(7, self.ITERTOOLS)
+        with patch.dict(os.environ, {"SIDE_CHECK_OK": "x", "BUILT_WITH": "y", "FIXES_MAIN": "1"}):
+            self.drain()
+        [entry] = self.gh.landed
+        self.assertEqual([entry[k] for k in ("side_check_ok", "built_with", "fixes_main", "thread")], [""] * 4)
+
+    # ---- Refused ----
+
+    def test_who_and_where(self):
+        for reason, change in self.cases((
+                ("person", "author is not Dependabot", lambda p: p["user"].update(login="someone")),
+                ("not a bot", "author is not Dependabot", lambda p: p["user"].update(type="User")),
+                ("fork", "another repository", lambda p: p["head"]["repo"].update(full_name="x/sparq")),
+                ("fork that is gone", "another repository", lambda p: p["head"].update(repo=None)),
+                ("branch", "does not start with", lambda p: p["head"].update(ref="topic")),
+                ("base", "does not target main", lambda p: p["base"].update(ref="topic")),
+                ("draft", "is a draft", lambda p: p.update(draft=True)),
+                ("title", "not a conventional commit", lambda p: p.update(title="Bump x")))):
+            change(self.update(7, self.ITERTOOLS))
+            self.refused(7, reason)
+
+    def test_every_commit_is_by_dependabot_and_signed(self):
+        for reason, change in self.cases((
+                ("another author", "not by Dependabot", lambda c: c["author"].update(login="someone")),
+                ("no account", "not by Dependabot", lambda c: c.update(author=None)),
+                ("somebody who writes its name", "not by Dependabot",
+                 lambda c: c["committer"].update(login="someone")),
+                ("no signature", "no verified signature",
+                 lambda c: c["commit"]["verification"].update(verified=False)))):
+            for index in (0, 1):
+                self.setUp()
+                pull = self.update(7, self.ITERTOOLS)
+                commits = self.gh.routes["pulls/7/commits"]
+                commits.insert(0, {**json.loads(json.dumps(commits[0])), "sha": sha(5)})
+                pull["commits"] = 2
+                change(commits[index])
+                self.refused(7, reason)
+        self.setUp()
+        self.update(7, self.ITERTOOLS)["commits"] = 2
+        self.refused(7, "incomplete commit list")
+
+    def test_only_versions_change_in_dependency_records(self):
+        ci, docker = ".github/workflows/ci.yml", "Dockerfile"
+        new = CI.format("b" * 40, 2, "nextest")
+        for reason, changes in self.cases((
+                ("another file", "docs/a.md is not a dependency record", {**self.ITERTOOLS, "docs/a.md": "x\n"}),
+                ("source", "is not a dependency record", {"crates/a/lib.rs": "x\n"}),
+                ("Python elsewhere", "is not a dependency record", {"requirements.txt": "x\n"}),
+                ("a new record", "is not just edited", {"crates/b/Cargo.toml": "[package]\n"}),
+                ("a record that is gone", "is not just edited", {"Cargo.toml": None}),
+                ("another line", "more than its pins", {ci: CI.format("b" * 40, 2, "other")}),
+                ("one more line", "more than its pins", {ci: new + "      - uses: owner/new@v1\n"}),
+                ("another action", "more than its pins", {ci: new.replace("owner/build", "other/build")}),
+                ("a composite action", "more than its pins",
+                 {".github/actions/setup/action.yml": CI.format("b" * 40, 2, "other")}),
+                ("another command", "more than its pins", {docker: IMAGE.format("b" * 64, "rm", "13")}),
+                ("another image", "more than its pins",
+                 {docker: IMAGE.format("b" * 64, "make", "13").replace("debian", "other")}),
+                ("another stage", "more than its pins",
+                 {docker: IMAGE.format("b" * 64, "make", "13").replace("AS build", "AS other")}))):
+            self.update(7, changes)
+            self.refused(7, reason)
+
+    def test_the_hold_list(self):
+        for reason, changes in self.cases((
+                ("path", "held for zk/ (guest images)", {"zk/Cargo.lock": cargo_lock(itertools="0.16.0")}),
+                ("publishing job", "held for release.yml#publish (it publishes)",
+                 {".github/workflows/release.yml": RELEASE.format("a" * 40, "b" * 40)}),
+                ("patch of a package", "held for sha2 (proofs)", {"Cargo.lock": cargo_lock(sha2="0.10.10")}),
+                ("in any lock", "held for sha2 (proofs)", {"fuzz/Cargo.lock": cargo_lock(sha2="0.10.10")}),
+                ("a second version", "held for sha2 (proofs)", {"Cargo.lock": cargo_lock(sha2="0.10.9 0.11.0")}),
+                ("a name with a star", "held for @noir-lang/acvm_js (proofs)",
+                 {"package-lock.json": npm_lock(next="16.4.3", **{"@noir-lang__acvm_js": "1.0.1"})}),
+                ("only the manifest", "held for sha2 (proofs)",
+                 {"Cargo.toml": self.before["Cargo.toml"] + 'hash = { package = "sha2", version = "0.10" }\n'}),
+                ("a breaking major", "held for smallvec (hot path)", {"Cargo.lock": cargo_lock(smallvec="2.0.0")}),
+                ("a breaking minor of 0.x", "held for rustls (hot path)", {"Cargo.lock": cargo_lock(rustls="0.24.0")}),
+                ("breaking in the manifest", "held for smallvec (hot path)",
+                 {"crates/a/Cargo.toml": self.before["crates/a/Cargo.toml"].replace("1.16", "2")}),
+                ("two reasons", "held for sha2 (proofs); held for smallvec (hot path)",
+                 {"Cargo.lock": cargo_lock(sha2="0.11.0", smallvec="2.0.0")}))):
+            self.update(7, changes)["title"] = "chore(deps): bump itertools from 0.15.0 to 0.16.0"
+            self.refused(7, reason)
+
+    def test_a_package_that_moves_between_two_known_versions_counts(self):
+        both = {"smallvec": "1.16.6 2.0.0"}
+        self.git(self.repo, "checkout", "-q", "main")
+        self.commit(self.repo, {"Cargo.lock": cargo_lock(uses="1.16.6", **both)})
+        self.update(7, {"Cargo.lock": cargo_lock(uses="2.0.0", **both)})
+        self.refused(7, "held for smallvec (hot path)")
+
+    def test_which_versions_are_compatible(self):
+        family = q.dependabot().family
+        for old, new, same in (("1.2.3", "1.9.0", True), ("1.2.3", "2.0.0", False), ("0.4.1", "0.4.9", True),
+                               ("0.4.1", "0.5.0", False), ("0.0.1", "0.0.2", False), ("0.4.1", "1.0.0", False),
+                               ("1.2.3+a", "1.2.4", True), ("2.0.0-alpha.1", "2.0.0-alpha.2", False),
+                               ("1.16", "1.17.2", True), ("10.0.0", "1.0.0", False)):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(family(old) == family(new), same)
+
+    def test_both_checks_must_have_succeeded_on_this_head(self):
+        audit, licences = (gate.replace(" ", "_") for gate in q.dependabot().GATES)
+        for reason, check, run in self.cases((
+                ("ci-fast", "ci-fast ended as failure", q.FAST, {"conclusion": "failure"}),
+                ("docs", "docs-quality ended as failure", q.DOCS, {"conclusion": "failure"}),
+                ("skipped", "docs-quality ended as skipped", q.DOCS, {"conclusion": "skipped"}),
+                ("audit", "needs an audit record", q.DOCS, {"conclusion": "failure", audit: "failure"}),
+                ("licence", "breaks a licence", q.DOCS, {"conclusion": "failure", licences: "failure"}),
+                ("green without the audit", "did not check the audit records", q.DOCS, {audit: ""}),
+                ("green with the audit left out", "did not check the audit records", q.DOCS, {audit: "skipped"}),
+                ("still running", "waiting for docs-quality", q.DOCS, {"status": "in_progress"}),
+                ("ci-fast running", "waiting for ci-fast", q.FAST, {"status": "queued"}))):
+            self.update(7, self.ITERTOOLS)
+            self.run_of(7, check, **run)
+            with patch.dict(os.environ, {"SIDE_CHECK_OK": "the same on main"}):
+                self.refused(7, reason)
+        for name in (q.FAST, q.DOCS):
+            self.setUp()
+            pull = self.update(7, self.ITERTOOLS)
+            self.gh.routes[f"actions/workflows/{name}.yml/runs@{pull['head']['sha']}"] = listing()
+            self.refused(7, f"there is no {name} run")
+
+    def test_an_update_of_the_actions_needs_no_audit(self):
+        self.update(7, {".github/workflows/ci.yml": CI.format("b" * 40, 2, "nextest")})
+        self.run_of(7, q.DOCS, **{gate.replace(" ", "_"): "skipped" for gate in q.dependabot().GATES})
+        self.drain()
+        self.assertEqual(self.landed, [7])
+
+    def test_a_conflict_with_main_is_left_to_dependabot(self):
+        self.update(7, self.ITERTOOLS)
+        self.git(self.repo, "checkout", "-qf", "main")
+        self.commit(self.repo, {"Cargo.lock": cargo_lock(itertools="0.15.1")})
+        self.refused(7, "conflicts with main")
+
+    # ---- Not readable ----
+
+    def test_whatever_cannot_be_read_is_not_eligible_and_stops_nothing_else(self):
+        self.update(7, self.ITERTOOLS)
+        for route in [r for r in self.gh.routes if "7" in r.split("@")[0] and "files" not in r] + [
+                r for r in self.gh.routes if "@" in r]:
+            with self.subTest(route.split("@")[0]):
+                self.setUp()
+                pull = self.update(7, self.ITERTOOLS)
+                route = f"{route.split('@')[0]}@{pull['head']['sha']}" if "@" in route else route
+                if "/70/" in route:
+                    continue  # The jobs of ci-fast are read for an old or a repeated run only.
+                self.update(8, {".github/workflows/ci.yml": CI.format("b" * 40, 2, "nextest")})
+                self.thread(9, {"docs/a.md": "new\n"})
+                answer = self.gh.routes[route]
+                self.gh.routes[route] = subprocess.TimeoutExpired("gh", 20)
+                self.assertIn("could not be read", self.drain())
+                self.assertEqual(self.landed, [9, 8])
+                self.assertIn("#7 (Dependabot) not queued: it could not be read", self.shown())
+                # It is read again, not remembered.
+                self.gh.routes[route] = answer
+                self.drain()
+                self.assertEqual(self.landed, [7])
+
+    def test_the_rest_of_the_queue_works_without_this_part(self):
+        change = self.state.change
+
+        def refuse(edit):
+            if q.UPDATES in edit(self.state.read()):
+                raise RuntimeError("cannot change the shared queue state")
+            change(edit)
+
+        for name, breaking in (
+                ("listing", lambda: self.gh.routes.update(pulls=RuntimeError("502"))),
+                ("half a listing", lambda: self.gh.routes.update(pulls={"message": "error"})),
+                ("no hold list", lambda: self.hold_list(None)),
+                ("a broken hold list", lambda: self.hold_list("paths = [")),
+                ("a hold list without a table", lambda: self.hold_list("paths = []\n")),
+                ("verdicts that cannot be saved", lambda: (
+                    self.hold_list(HOLD_LIST.replace("sha2", "itertools")),
+                    self.enterContext(patch.object(self.state, "change", refuse)))),
+                ("no rules in the copied queue", lambda: self.enterContext(
+                    patch.object(q, "dependabot", side_effect=ImportError("dependabot"))))):
+            with self.subTest(name):
+                self.setUp()
+                change = self.state.change
+                self.update(7, self.ITERTOOLS)
+                self.thread(9, {"docs/a.md": "new\n"})
+                breaking()
+                self.assertRegex(self.drain(), "Could not look for Dependabot|could not be read")
+                self.assertEqual(self.landed, [9])
+
+    def hold_list(self, text):
+        self.git(self.repo, "checkout", "-qf", "main")
+        self.commit(self.repo, {"ci/dependabot-hold.toml": text})
+
+    def test_looking_for_them_ends_after_a_while(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(9, {"docs/a.md": "new\n"})
+        clock, limits, read = iter([0, q.FINDING + 1]), [], self.state.read
+
+        def timed():
+            limits.append((self.gh.timeout, self.state.timeout))
+            return read()
+
+        with patch.object(q.time, "monotonic", lambda: next(clock)), patch.object(self.state, "read", timed):
+            self.assertIn("takes too long", self.drain())
+        self.assertEqual(self.landed, [9])
+        self.assertIn((q.ONE_REQUEST, q.ONE_REQUEST), limits)
+        self.assertEqual((self.gh.timeout, self.state.timeout), (60, 120))
+
+    def test_an_entry_from_an_earlier_drain_merges_only_after_a_new_look(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(9, {"Cargo.lock": cargo_lock(either="1.15.1")}, status="in_progress")
+        self.drain()
+        q.leave(9)
+        rows = self.gh.routes["pulls"]
+        self.gh.routes["pulls"] = RuntimeError("502")
+        self.assertIn("this drain could not check whether it may still merge", self.drain())
+        self.assertEqual((self.landed, self.waiting()), ([], {7}))
+        self.gh.routes["pulls"] = rows
+        self.drain()
+        self.assertEqual(self.landed, [7])
+
+    # ---- Order ----
+
+    def test_it_waits_for_every_thread_with_the_same_record_or_crate(self):
+        lock = {"Cargo.lock": cargo_lock(either="1.15.1")}
+        for name, changes, run in (
+                ("the same record, first check running", lock, {"status": "in_progress"}),
+                ("the same record, failed", lock, {"conclusion": "failure"}),
+                ("the same crate", {"crates/a/lib.rs": "new\n"}, {"status": "in_progress"})):
+            for at in (-60, 60):
+                with self.subTest(name, at=at):
+                    self.setUp()
+                    self.update(7, {"crates/a/Cargo.toml": self.before["crates/a/Cargo.toml"].replace("6", "7"),
+                                    "Cargo.lock": cargo_lock(smallvec="1.17.0")})
+                    self.thread(9, changes, at=at, **run)
+                    self.assertIn("waits for #9, which a thread queued", self.drain(2))
+                    self.assertEqual(self.landed, [])
+                    # Longer than an entry of a thread would hold another one.
+                    self.drain(4)
+                    self.assertEqual(self.landed, [])
+                    q.leave(9)
+                    self.drain(4)
+                    self.assertEqual(self.landed, [7])
+
+    def test_it_waits_for_a_conflict_with_a_thread(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(9, {"docs/a.md": "new\n"}, status="in_progress")
+        merge = self.gh.merge
+        head = self.gh.routes["pulls/9"]["head"]["sha"]
+        self.gh.merge = lambda a, b: None if b == head and a != self.gh.main else merge(a, b)
+        self.assertIn("waits for #9, which a thread queued: they conflict", self.drain())
+        self.assertEqual(self.landed, [])
+
+    def test_a_thread_that_cannot_be_compared_is_waited_for(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(9, {"docs/a.md": "new\n"}, status="in_progress")
+        self.gh.routes["pulls/9/files"] = RuntimeError("502")
+        self.assertIn("cannot compare them", self.drain())
+        self.assertEqual(self.landed, [])
+
+    def test_a_thread_never_waits_for_it(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(8, {"Cargo.lock": cargo_lock(either="1.15.1")}, status="in_progress")
+        self.drain()
+        self.assertEqual(self.waiting(), {7, 8})
+        self.thread(9, {"Cargo.lock": cargo_lock(smallvec="2.0.0")}, at=30)
+        q.leave(8)
+        self.drain(1)
+        self.assertEqual(self.landed, [9, 7])
+
+    def test_what_a_thread_queues_during_the_drain_comes_first(self):
+        for n, action in ((5, "ci"), (7, "release")):
+            self.update(n, {f".github/workflows/{action}.yml":
+                            self.before[f".github/workflows/{action}.yml"].replace("checkout@a", "checkout@b")})
+
+        def arrive(e):
+            if e["pr"] == 5:
+                self.thread(9, {".github/workflows/release.yml": RELEASE.format("a" * 40, "c" * 40)},
+                            status="in_progress")
+        self.gh.on_land = arrive
+        self.assertIn("waits for #9", self.drain())
+        self.assertEqual(self.landed, [5])
+
+    def test_one_cargo_update_lands_in_a_drain(self):
+        self.update(5, self.ITERTOOLS)
+        self.update(6, {"fuzz/Cargo.lock": cargo_lock(itertools="0.16.0")})
+        self.update(7, {"Dockerfile": IMAGE.format("b" * 64, "make", "13")})
+        self.assertIn("one cargo update lands in a drain", self.drain())
+        self.assertEqual(self.landed, [5, 7])
+        self.drain()
+        self.assertEqual(self.landed, [6])
+
+    # ---- Old checks ----
+
+    def test_a_check_of_an_old_main_is_repeated_once_a_day(self):
+        self.update(7, self.ITERTOOLS, hours=25)
+        both = [[f"actions/runs/{n}/rerun", "-X", "POST"] for n in (70, 71)]
+        self.drain()
+        self.assertEqual((self.landed, self.gh.writes), ([], both))
+        self.assertIn("more than a day old, so it was started again", self.shown())
+        # The listing can lag behind, and another drain can come before the runs start.
+        self.drain(1)
+        self.drain(23.9)
+        self.assertEqual((self.landed, self.gh.writes), ([], both))
+        for check in (q.FAST, q.DOCS):
+            self.run_of(7, check, hours=25, attempt=2, started=0)
+        self.drain(23)
+        self.assertEqual((self.landed, self.gh.writes), ([7], both))
+
+    def test_it_is_repeated_again_after_another_day(self):
+        self.update(7, self.ITERTOOLS, hours=25)
+        self.drain()
+        for check in (q.FAST, q.DOCS):
+            self.run_of(7, check, hours=25, attempt=2, started=0)
+        self.drain(24.5)
+        self.assertEqual((self.landed, len(self.gh.writes)), ([], 4))
+
+    def test_nothing_is_repeated_before_the_state_says_so(self):
+        self.update(7, self.ITERTOOLS, hours=25)
+        change = self.state.change
+
+        def refuse(edit):
+            if q.UPDATES in edit(self.state.read()):
+                raise RuntimeError("cannot change the shared queue state")
+            change(edit)
+
+        with patch.object(self.state, "change", refuse):
+            self.drain()
+        self.assertEqual(self.gh.writes, [])
+
+    def test_only_what_is_old_is_repeated_and_a_day_is_not_old(self):
+        self.update(7, self.ITERTOOLS, hours=24)
+        self.drain()
+        self.assertEqual((self.landed, self.gh.writes), ([7], []))
+        self.setUp()
+        self.update(7, self.ITERTOOLS)
+        self.run_of(7, q.DOCS, hours=30)
+        self.drain()
+        self.assertEqual((self.landed, self.gh.writes), ([], [["actions/runs/71/rerun", "-X", "POST"]]))
+
+    def test_a_repeat_that_did_not_refresh_is_as_old_as_its_first_run(self):
+        self.update(7, self.ITERTOOLS, hours=30)
+        self.run_of(7, q.FAST, hours=30, attempt=2, started=0, **{q.REFRESH.replace(" ", "_"): "skipped"})
+        self.refused(7, "cannot repeat it")
+
+    def test_a_check_that_gets_old_in_the_queue_is_repeated_before_it_merges(self):
+        self.update(7, self.ITERTOOLS, hours=20)
+        self.thread(9, {"Cargo.lock": cargo_lock(either="1.15.1")}, status="in_progress", at=300)
+        self.drain()
+        q.leave(9)
+        self.assertIn("left the queue: ci-fast and docs-quality tested a main", self.drain(5))
+        self.assertEqual((self.landed, self.gh.writes), ([], []))
+        self.drain(5)
+        self.assertEqual((self.landed, len(self.gh.writes)), ([], 2))
+
+    def test_no_check_is_repeated_for_an_update_that_is_held(self):
+        self.update(7, {"Cargo.lock": cargo_lock(sha2="0.11.0")}, hours=30)
+        self.refused(7, "held for sha2")
+
+    # ---- Memory ----
+
+    def test_a_verdict_is_remembered_for_the_head_and_the_rules(self):
+        self.update(7, {"Cargo.lock": cargo_lock(sha2="0.11.0")})
+        self.refused(7, "held for sha2")
+        self.gh.calls.clear()
+        self.refused(7, "held for sha2")
+        self.assertEqual(self.gh.calls, ["pulls"])
+        # A new head.
+        self.update(7, {"Cargo.lock": cargo_lock(smallvec="2.0.0")})
+        self.refused(7, "held for smallvec")
+        # A new hold list.
+        self.hold_list(HOLD_LIST.replace("smallvec", "either"))
+        self.drain()
+        self.assertEqual(self.landed, [7])
+
+    def test_all_verdicts_are_one_file_and_one_change(self):
+        for n in (5, 6, 7):
+            self.update(n, {"Cargo.lock": cargo_lock(sha2=f"0.11.{n}")})
+        change, changes = self.state.change, []
+
+        def count(edit):
+            before = self.state.read()
+            change(edit)
+            changes.append([n for n in self.state.data if self.state.data[n] != before.get(n)])
+
+        with patch.object(self.state, "change", count):
+            self.drain()
+            self.assertEqual(changes.count([q.UPDATES]), 1)
+            self.assertEqual(list(self.state.data), [q.UPDATES])
+            self.assertEqual(self.shown().count("held for sha2"), 3)
+            # Nothing is new.
+            self.drain()
+            self.assertEqual(changes.count([q.UPDATES]), 1)
+
+    def test_another_project_uses_the_same_verdicts(self):
+        self.update(7, self.ITERTOOLS)
+        self.run_of(7, q.FAST, status="in_progress")
+        self.refused(7, "waiting for ci-fast")
+        self.run_of(7, q.FAST)
+        other, gh = self.repo.parent / "other", self.gh
+        self.git(self.repo, "clone", "-q", "--single-branch", "-b", "main", self.repo.as_uri(), str(other))
+        self.gh = Hub(other)
+        self.gh.routes = gh.routes
+        fetched = []
+
+        def fetch(prs):
+            fetched.extend(prs)
+            for n in prs:
+                self.git(other, "fetch", "-q", "origin", f"pr-{n}")
+            Hub.fetch(self.gh, prs)
+
+        self.gh.fetch = fetch
+        self.drain()
+        self.assertEqual(self.landed, [7])
+        self.assertEqual(fetched[0], 7, "this clone did not have the head")
+        self.assertNotIn("pulls/7/commits", self.gh.calls)
+
+    def test_a_failure_is_looked_at_again_later(self):
+        self.update(7, self.ITERTOOLS)
+        self.run_of(7, q.FAST, "failure")
+        self.refused(7, "ci-fast ended as failure")
+        self.gh.calls.clear()
+        self.drain(0.9)
+        self.assertEqual(self.gh.calls, ["pulls"])
+        self.assertIn("ci-fast ended as failure", self.shown())
+        self.run_of(7, q.FAST, attempt=2)
+        self.drain(1)
+        self.assertEqual(self.landed, [7])
+
+    def test_a_memory_that_cannot_be_read_is_written_anew(self):
+        self.update(7, {"Cargo.lock": cargo_lock(sha2="0.11.0")})
+        for text in ("", "[]", '{"heads": {"7": {"sha": 5}}}', '{"left": []}', "{"):
+            with self.subTest(text):
+                self.state.data[q.UPDATES] = text
+                self.refused(7, "held for sha2")
+
+    def test_a_closed_one_is_forgotten(self):
+        pull = self.update(7, {"Cargo.lock": cargo_lock(sha2="0.11.0")})
+        self.drain()
+        heads = q.recall(self.state.data)[1]
+        self.state.change(lambda files: q.recorded({"7": pull["head"]["sha"]}, heads))
+        self.gh.routes["pulls"] = []
+        self.drain()
+        self.assertEqual((self.shown(), self.state.data), ("", {}))
+
+    def test_an_entry_goes_when_it_is_no_longer_eligible(self):
+        for name, change in (
+                ("a new head by somebody else", lambda: self.gh.routes["pulls/7/commits"][0].update(author=None)
+                 if self.update(7, self.ITERTOOLS | {"fuzz/Cargo.lock": cargo_lock(itertools="0.16.0")}) else None),
+                ("a new hold list", lambda: self.hold_list(HOLD_LIST.replace("sha2", "itertools"))),
+                ("a draft", lambda: self.gh.routes["pulls/7"].update(draft=True))):
+            with self.subTest(name):
+                self.setUp()
+                self.update(7, self.ITERTOOLS)
+                self.thread(9, {"Cargo.lock": cargo_lock(either="1.15.1")}, status="in_progress")
+                self.drain()
+                self.assertEqual(self.waiting(), {7, 9})
+                change()
+                self.drain()
+                self.assertEqual(self.waiting(), {9})
+
+    # ---- People ----
+
+    def test_a_thread_can_queue_what_is_held(self):
+        pull = self.update(7, {"zk/Cargo.lock": cargo_lock(sha2="0.11.0")}, hours=99)
+        self.refused(7, "held for zk/")
+        q.add(self.gh, 7, pull["head"]["sha"], "by hand", "m", T0)
+        self.assertNotIn("not queued", self.shown())
+        self.drain()
+        self.assertEqual([(e["pr"], e["title"]) for e in self.gh.landed], [(7, "by hand")])
+
+    def test_what_somebody_takes_out_stays_out_until_there_is_a_new_head(self):
+        self.update(7, self.ITERTOOLS)
+        self.thread(9, {"Cargo.lock": cargo_lock(either="1.15.1")}, status="in_progress")
+        self.drain()
+        q.leave(7)
+        q.leave(9)
+        self.refused(7, "took this head out")
+        self.update(7, {"Cargo.lock": cargo_lock(itertools="0.17.0")})
+        self.drain()
+        self.assertEqual(self.landed, [7])
+
+    def test_what_somebody_does_while_the_drain_looks_wins(self):
+        for name, act in (
+                ("queued by hand", lambda head: q.add(self.gh, 7, head, "by hand", "m", T0)),
+                ("taken out", lambda head: self.state.change(lambda files: q.recorded({"7": head}, {})))):
+            with self.subTest(name):
+                self.setUp()
+                head = self.update(7, self.ITERTOOLS)["head"]["sha"]
+                read = self.gh.docs_runs
+
+                def meanwhile(s, act=act, read=read):
+                    self.gh.docs_runs = read
+                    act(s)
+                    return read(s)
+
+                self.gh.docs_runs = meanwhile
+                self.assertNotIn("joined the queue", self.drain())
+                if name == "queued by hand":
+                    self.assertEqual([e["title"] for e in self.gh.landed], ["by hand"])
+                else:
+                    self.assertEqual((self.landed, q.recall(self.state.data)[0]), ([], {"7": head}))
+                    self.refused(7, "took this head out")
+
+    def test_a_trial_changes_nothing(self):
+        self.update(5, self.ITERTOOLS)
+        self.update(6, {"fuzz/Cargo.lock": cargo_lock(either="1.16.0")}, hours=30)
+        self.update(7, {"Dockerfile": IMAGE.format("b" * 64, "make", "13")})
+        self.hold_list(None)
+        hold = self.repo.parent / "hold.toml"
+        hold.write_text(HOLD_LIST.replace("either", "x").replace('"zk/"', '"Dockerfile"'))
+        out = io.StringIO()
+        with (patch.object(q, "GitHub", return_value=self.gh), patch.object(q, "now", return_value=T0),
+              patch.object(self.state, "change", side_effect=AssertionError("a trial writes")),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(q.main(["dependabot", str(hold)]), 0)
+        first, second, third = out.getvalue().splitlines()
+        self.assertEqual(first, "#5 chore(deps): bump 5: eligible")
+        self.assertIn("so a drain would repeat it", second)
+        self.assertIn("held for Dockerfile (guest images)", third)
+        self.assertEqual((self.gh.writes, self.gh.landed, self.state.data), ([], [], {}))
 
 
 if __name__ == "__main__":

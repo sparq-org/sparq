@@ -110,6 +110,49 @@ always need a person. Even fixes wait while an open PR carries `release:landing`
 or an untagged workspace version is missing suite starts on its version commit.
 Each release hold expires with a warning after three hours.
 
+**Dependabot.** At the start of each drain, the queue adds the Dependabot pull requests that may
+merge without a person ([`dependabot.py`](../scripts/merge/dependabot.py)). Nobody has to call it
+for them. All of this must hold, and whatever cannot be read counts as a no:
+
+- The author is Dependabot, the branch is a `dependabot/` branch of this repository, the base is
+  `main`, it is no draft, and the title is a conventional commit.
+- Dependabot made every commit, and each has a verified signature.
+- Only existing dependency records change: Cargo and npm manifests and locks, the `pyproject.toml`
+  of `crates/sparq-py`, workflows, composite actions and Dockerfiles. In the last three only the
+  version of a `uses:` or `FROM` line may differ.
+- [`ci/dependabot-hold.toml`](../ci/dependabot-hold.toml) on `main` holds nothing of it. That list
+  has the paths, publishing jobs and packages that need a person, each with a reason. The queue
+  compares the locks and manifests before and after, so an indirect package counts too.
+- It has no conflict with `main`, and `ci-fast` and `docs-quality` both succeeded on that head.
+  `SIDE_CHECK_OK` does not help here. For a Cargo update, `docs-quality` must have checked the audit
+  records and the licences.
+- The checks tested a `main` that is at most a day old. The queue repeats an older check first, once
+  per head and day.
+
+Such an entry then passes the same final checks as any other. It waits for every entry of a thread
+that conflicts with it or changes the same crate or dependency record, no matter which came first
+or whether that entry is stuck. At most one Cargo update lands in a drain, because it makes the lock
+of the next one old.
+
+The verdicts are in one file of the shared state, `dependabot.json`, so all projects use the same
+ones. The queue remembers the verdict for a head until the rules change, and reads a failed check
+again after an hour. If a drain cannot look at a Dependabot pull request, it prints why, leaves that
+pull request alone and goes on with the rest of the queue.
+
+`merge_queue.py list` also names the Dependabot pull requests that stay out, each with the reason
+that the last drain found. `merge_queue.py leave <PR>` keeps a head out, for every project. A thread
+can queue any of them with `merge-clean.sh`, whatever the hold list says. Then the usual rules apply.
+`merge_queue.py dependabot [hold list]` prints what a drain would say now. It writes nothing to
+GitHub or to the shared state.
+
+The queue never adds an audit record or an exemption. An update that needs one stays open for a
+thread, and `list` says so. The held crates and the held actions come in groups of their own, so
+they don't hold the others. What this gives up: a held package that moves only in the lock still
+holds the whole pull request that moves it.
+
+Dependabot proposes a new version a week after its release, so that a malicious or broken one can be
+withdrawn first. Security updates do not wait.
+
 **GitHub merge queue.** `ci-fast` runs on `merge_group` too, in the same one job, and there the
 plan takes the constant **everything** set unconditionally: the queued commit is what
 lands, its diff is not the first-parent shape the planner reads, and no narrowing from a
@@ -327,7 +370,10 @@ non-blocking lane:
 
 ### Workflows outside branch protection
 
-The local queue also checks `docs-quality`. The heavy suites run **on `main` and on demand**,
+The local queue also checks `docs-quality`. When a pull request changes a `Cargo.toml`, a
+`Cargo.lock`, `supply-chain/` or `deny.toml`, that job also runs the cargo-vet check and the licence
+and source checks of `supply-chain.yml`. A fault that `main` already has does not stop it. New
+advisories stay with `supply-chain.yml`, because no pull request causes them. The heavy suites run **on `main` and on demand**,
 not on pull requests. "Daily" below means at most once a day, and only when something they read
 was merged since their last run. A first failure does not wait for the next day when a path that the
 table names changed (see "Suites on `main` run once for several merges"):

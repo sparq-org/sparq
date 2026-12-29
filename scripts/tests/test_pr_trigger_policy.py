@@ -962,6 +962,9 @@ class OneSideJob(unittest.TestCase):
         "steps.scope.outputs.tools != 'false'",
         "${{ !cancelled() && steps.scope.outputs.docs != 'false' }}",
         "${{ !cancelled() && github.event_name == 'pull_request' }}",
+        # The checks of the Rust dependencies. On main, supply-chain.yml runs them.
+        "${{ !cancelled() && github.event_name != 'workflow_dispatch' && "
+        "steps.scope.outputs.dependencies != 'false' }}",
         # The refresh of the merge. test_ci_fast_scope.py holds the step to that of ci-fast.yml.
         "github.event_name == 'pull_request' && github.run_attempt > 1",
     }

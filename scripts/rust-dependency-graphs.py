@@ -13,6 +13,11 @@ it describes cannot be checked: run `cargo metadata` on that manifest and commit
 under crates/ also changes the lock of each workspace that uses the crate by path. ci-fast
 runs it when a Cargo.toml or Cargo.lock changes. It reads the crates.io index and the git
 dependencies and downloads no crate archive.
+
+`fetch`, `vet` and `deny-integrity` also run on a pull request that changes the dependencies
+(docs-quality.yml). They print an `::error` line for each fault, so that scripts/ci-new-failure.sh
+can tell a new one from one that main has already, and exit with 2 when they cannot name every
+fault.
 """
 from __future__ import annotations
 
@@ -20,6 +25,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tomllib
@@ -62,6 +68,9 @@ STANDALONE = (
 # Has its own gates (zk-native-composition.yml); only `locks` reads it here.
 NATIVE_COMPOSITION = Path("zk/native-composition/Cargo.toml")
 ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy", "locks")
+#: Their faults are named one by one.
+NAMED = ("fetch", "vet", "deny-integrity")
+STALE_LOCK = "cannot update the lock file"
 SDK_PATCHES = {
     "ark-crypto-primitives": "0.5.0", "ark-relations": "0.5.1",
     "risc0-build": "3.0.8", "risc0-zkos-v1compat": "2.2.3",
@@ -88,6 +97,33 @@ def command(action: str, manifest: Path, root: Path = ROOT) -> list[str]:
         return [cargo, "cyclonedx", "--manifest-path", path, "--all", "--all-features",
                 "--target", "all", "--format", "json", "--spec-version", "1.5"]
     raise ValueError(action)
+
+
+def faults(action: str, output: str) -> list[str]:
+    """Each fault that a failed command reports. Empty when some of it cannot be named: then
+    nothing shows that main has the same fault."""
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    if action == "fetch":
+        return ["its lock is out of date"] if STALE_LOCK in output else []
+    if action == "vet":
+        count = re.search(r"(?m)^(\d+) unvetted dependencies:$", output)
+        found = re.findall(r"(?m)^  (\S+:\S+) missing (\[.*\])$", output)
+        if not count or len(found) != int(count[1]) or re.search(r"(?m)^\s*(ERROR|error)\b", output):
+            return []
+        return [f"{crate} has no audit record for {criteria}" for crate, criteria in found]
+    # A diagnostic starts in the first column. Its tree of users starts with the crate itself.
+    if re.search(r"\bERROR\b", output):
+        return []
+    named = []
+    for block in re.split(r"(?m)^(?=[a-z]+(?:\[|:))", output):
+        if not block.startswith("error"):
+            continue
+        title = re.match(r"error\[([\w-]+)\]: (.*)", block)
+        crate = re.search(r"(?m)^\s*├ (\S+ v\d\S*)", block)
+        if not title or not crate:
+            return []
+        named.append(f"{crate[1]}: {title[2]} ({title[1]})")
+    return named
 
 
 def patch_policy(root: Path) -> None:
@@ -137,7 +173,8 @@ def sbom_paths(root: Path) -> list[Path]:
 
 def run_graphs(action: str, root: Path = ROOT) -> int:
     """0: every graph passed. 1: one did not. `locks` answers 1 only when Cargo refused a lock
-    that no longer fits, and 2 for any other failure, such as an index it could not reach."""
+    that no longer fits, and 2 for any other failure, such as an index it could not reach.
+    `fetch`, `vet` and `deny-integrity` answer 2 when a fault has no name."""
     failed = 0
     manifests = MANIFESTS
     if action in ("watch-advisories", "locks"):
@@ -156,13 +193,24 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
                 # and reject any lockfile change rather than publishing a new graph.
                 env["CARGO_NET_OFFLINE"] = "true"
             result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False,
-                                    stderr=subprocess.PIPE if action == "locks" else None, text=True)
+                                    stdout=subprocess.PIPE if action in NAMED else None,
+                                    stderr=subprocess.PIPE if action == "locks" else
+                                    subprocess.STDOUT if action in NAMED else None, text=True)
+            if action in NAMED:
+                print(result.stdout, end="", flush=True)
+                if result.returncode:
+                    found = faults(action, result.stdout)
+                    for fault in found:
+                        print(f"::error file={lock.relative_to(root)}::{fault}", flush=True)
+                    if not found:
+                        print(f"ERROR: {action} failed for {manifest}, its reason is above", flush=True)
+                    failed = max(failed, 1 if found else 2)
             if action == "locks":
                 print(result.stderr, end="", flush=True)
-            if result.returncode != 0:
+            if result.returncode != 0 and action not in NAMED:
                 stale = True
                 if action == "locks":
-                    stale = "cannot update the lock file" in result.stderr
+                    stale = STALE_LOCK in result.stderr
                     advice = ("This lock is out of date. Run "
                               f"`cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
                               "and commit it" if stale else "Cargo could not check this lock (its reason is above)")
@@ -172,6 +220,9 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
                 raise ValueError(f"dependency operation changed {lock.relative_to(root)}")
         except (OSError, ValueError) as error:
             print(f"ERROR: {error}", file=sys.stderr)
+            if action in NAMED:
+                # Without the folder, which is another one for the base.
+                print(f"::error::{manifest}: {str(error).replace(str(root), '')}", flush=True)
             failed = 2 if action == "locks" else max(failed, 1)
     return failed
 
