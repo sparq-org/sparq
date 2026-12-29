@@ -253,7 +253,7 @@ def main() -> int:
                       "guest_rustc_sha256": digest(guest_compilers[0].read_bytes())}
         if not ("1.97.1" in toolchains["host_rustc"]
                 and "1.97.0" in toolchains["guest_rustc"]
-                and toolchains["r0vm_version"].split()[-1] == "3.0.6"):
+                and toolchains["r0vm_version"].split()[-1] == "3.2.0"):
             raise ValueError("actual toolchain does not match the pinned profile")
         if env.get("RISC0_BUILD_LOCKED") != "1":
             raise ValueError("locked guest-build mode is required")

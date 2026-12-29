@@ -692,7 +692,7 @@ def apply_baseline(report: dict, series: list[dict], baseline_fn) -> None:
         pair = baseline_fn(sha, list(wanted))
         if not isinstance(pair, dict):
             raise ValueError("invalid baseline comparison (expected a JSON object)")
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:  # sticky-failure-allow: the rows stay in report["hard"], which fails the run
         failures.update(dict.fromkeys(wanted, str(exc)))
         return
 

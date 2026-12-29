@@ -1,0 +1,32 @@
+# The one place sparq opens or writes a possibly compressed file (gzip, bzip2, zstd). A crate
+# of its own because sparq-core carries no codec dependency and sparq-hdt is an optional
+# dependency of sparq-cli, so neither can host it. Native only: never in the sparq-wasm graph.
+[package]
+name = "sparq-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Streaming gzip, bzip2 and zstd readers (detected by content) and writers (chosen by file name) for sparq"
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+# (sq-i3xc, lever H5) Opt-in, native-only: inflate and deflate through the zlib-ng C library.
+# The default flate2 backend stays pure-Rust miniz_oxide.
+zlib-ng = ["flate2/zlib-ng"]
+
+[dependencies]
+flate2 = "1"
+bzip2 = "0.6"
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

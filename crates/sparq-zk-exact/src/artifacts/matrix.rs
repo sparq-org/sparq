@@ -7,7 +7,7 @@
 use super::{ConstraintSystem, ConstraintSystemRef, Fr, Matrix};
 use ark_ff::{One, Zero};
 use ark_relations::gr1cs::{LinearCombination as Lc, Variable, R1CS_PREDICATE_LABEL};
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +49,87 @@ fn uses(cs: &ConstraintSystem<Fr>, rows: &[Vec<Variable>]) -> (Vec<usize>, Vec<b
     (remaining, roots, nested)
 }
 
+type Term = (Fr, Variable);
+
+// Terms as consecutive runs, each strictly increasing in its variable. The
+// rows that make up an expression are sorted already and mostly name the
+// same variables, so merging them beats sorting their terms again.
+#[derive(Default)]
+struct Runs {
+    terms: Vec<Term>,
+    // Start of every run after the first.
+    starts: Vec<usize>,
+    scratch: Vec<Term>,
+}
+
+impl Runs {
+    fn clear(&mut self) {
+        self.terms.clear();
+        self.starts.clear();
+    }
+
+    // Append terms that are strictly increasing among themselves.
+    fn append(&mut self, run: impl IntoIterator<Item = Term>) {
+        let start = self.terms.len();
+        self.terms.extend(run);
+        if start > 0 && start < self.terms.len() && self.terms[start - 1].1 >= self.terms[start].1 {
+            self.starts.push(start);
+        }
+    }
+
+    // The result of `Lc::compactify` on the terms: sorted, with the
+    // coefficients of equal variables added, zero sums included.
+    fn compactify(&mut self) -> &[Term] {
+        while !self.starts.is_empty() {
+            self.scratch.clear();
+            self.scratch.reserve(self.terms.len());
+            let mut starts = Vec::with_capacity(self.starts.len() / 2);
+            let mut bounds = std::iter::once(0)
+                .chain(self.starts.iter().copied())
+                .chain([self.terms.len()])
+                .collect::<Vec<_>>();
+            if bounds.len() % 2 == 0 {
+                bounds.push(self.terms.len());
+            }
+            for w in bounds.windows(3).step_by(2) {
+                if w[0] > 0 {
+                    starts.push(self.scratch.len());
+                }
+                merge(
+                    &self.terms[w[0]..w[1]],
+                    &self.terms[w[1]..w[2]],
+                    &mut self.scratch,
+                );
+            }
+            std::mem::swap(&mut self.terms, &mut self.scratch);
+            self.starts = starts;
+        }
+        &self.terms
+    }
+}
+
+fn merge(mut a: &[Term], mut b: &[Term], out: &mut Vec<Term>) {
+    while let (Some(x), Some(y)) = (a.first(), b.first()) {
+        match x.1.cmp(&y.1) {
+            Ordering::Less => {
+                out.push(*x);
+                a = &a[1..];
+            }
+            Ordering::Greater => {
+                out.push(*y);
+                b = &b[1..];
+            }
+            Ordering::Equal => {
+                out.push((x.0 + y.0, x.1));
+                a = &a[1..];
+                b = &b[1..];
+            }
+        }
+    }
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+}
+
 fn expand(
     cs: &ConstraintSystem<Fr>,
     remaining: &mut [usize],
@@ -58,7 +139,7 @@ fn expand(
     let mut ready = vec![Lc::zero(); remaining.len()];
     let mut coefficients = BTreeMap::new();
     let mut free = Vec::new();
-    let mut buf = Lc::zero();
+    let mut buf = Runs::default();
     for i in 0..remaining.len() {
         if remaining[i] == 0 {
             continue;
@@ -93,13 +174,13 @@ fn expand(
                 k
             };
             let Some(j) = var.get_lc_index() else {
-                buf.push((k, var));
+                buf.append([(k, var)]);
                 continue;
             };
             if k.is_one() {
-                buf.0.extend_from_slice(&ready[j].0);
+                buf.append(ready[j].iter().copied());
             } else {
-                buf.extend(
+                buf.append(
                     ready[j]
                         .iter()
                         .filter(|(c, v)| !c.is_zero() && !v.is_zero())
@@ -115,14 +196,14 @@ fn expand(
                 }
             }
         }
-        buf.compactify();
+        let row = buf.compactify();
         // A root can outlive the conversion in a cached template. Keep
         // spare capacity from recycled intermediates out of those rows.
         ready[i] = if roots[i] {
-            buf.clone()
+            Lc(row.to_vec())
         } else {
             let mut slot = free.pop().unwrap_or_default();
-            slot.0.extend_from_slice(&buf.0);
+            slot.0.extend_from_slice(row);
             slot
         };
     }

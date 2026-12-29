@@ -1,22 +1,9 @@
-//! sq-6tykl.3 (epic sq-6tykl, RDFox-parity BIG ROCK) — **stratified Datalog
-//! rules** with negation-as-failure and aggregation, behind the opt-in `datalog` feature.
+//! Stratified Datalog with negation, aggregation and incremental maintenance.
 //!
-//! The stratified-Datalog program (design record
-//! `research/stratified-datalog-rules.md`): a small **native rule dialect** modelled on
-//! RDFox's Datalog surface (the maintainer's open question 4 — see the record §2 for the
-//! decision), a **stratification checker**, a **semi-naive per-stratum evaluator**
-//! (Phase 2, sq-8sve7 — delta-restricted positive joins; see `eval`) supporting `NOT`
-//! (store-scoped negation as failure), `AGGREGATE … BIND
-//! COUNT/SUM/MIN/MAX/AVG(?v) AS ?c` atoms (Phase 2b, sq-citho) and a minimal numeric
-//! `FILTER`, plus **incremental maintenance under insert/delete across strata**
-//! (Phase 3, sq-4foq0 — see [`MaterializedProgram`]: DRed for positive strata,
-//! rederivation at stratum boundaries for `NOT`/`AGGREGATE` strata).
-//! Phase 4 (sq-a7bmo) adds grouped `NOT`, projected `COUNT(DISTINCT ?v)`, the full
-//! numeric tower for `FILTER`, and conservative variable-predicate atoms. Surface
-//! wiring stays beaded from the design record; the external-engine differential arm
-//! (sq-xzb9p) has SHIPPED as the test-only `souffle` module — Soufflé stratifies the
-//! translated program itself, so that arm also checks our stratification. See its
-//! module docs for the relational fragment it covers and why it stops there.
+//! The opt-in `datalog` feature provides a native triple-pattern dialect,
+//! a stratification checker and a front end to the shared id-level rules kernel.
+//! [`MaterializedProgram`] uses DRed for positive strata and recomputes affected
+//! strata with negation or aggregation after inserts and deletes.
 //!
 //! # The dialect
 //!
@@ -68,27 +55,26 @@
 //! **non-monotonic** edges) and either assigns each rule a stratum or rejects the
 //! program with an error naming a predicate on a negation/aggregation cycle. [`eval`]
 //! then runs a fixpoint per stratum in order, so every negated or aggregated predicate
-//! is **complete** before it is read — the textbook perfect-model semantics, and the
-//! checked replacement for the caller-discipline stratification the N3 compiled path
-//! documents (`crate::n3::compiled`).
+//! is **complete** before it is read.
 //!
-//! # Join machinery
+//! # Evaluation
 //!
-//! Positive-atom and aggregate-table joins drive the SHARED [`sparq_substrate::join`]
-//! kernels ([`sparq_substrate::join::build_table`] +
-//! [`sparq_substrate::join::hash_probe_serial`] — the same monomorphic bodies the SPARQL
-//! engine, the RDFS materialiser and the N3 compiled path drive; deliberately **not**
-//! another join implementation, only this module's thin layout adapter over them).
-//! `FILTER` numerics delegate to the shared substrate `numeric` tower — the same
-//! `Dec` the engine's FILTER path uses, so the two can never diverge on exact-decimal
-//! comparison.
+//! The rules kernel shares the fact store, semi-naive rounds and joins with
+//! compiled N3. A positive atom can read just the previous round's new facts.
+//! A rule with negation reads the full store, and a rule without positive atoms
+//! fires only in the first round. For each distinct binding of the outer
+//! variables in a `NOT` group, the kernel searches depth first and stops at
+//! the first complete match. Aggregate tables are fixed at stratum entry.
+//!
+//! Positive joins use [`sparq_substrate::join`] and numeric filters use
+//! [`sparq_substrate::numeric`]. Evaluation has no closure limits.
 //!
 //! The correctness oracle is the in-module differential suite: an independent naive
 //! substitution-based evaluator (`oracle`, test-only — no substrate kernels, no
 //! indexes) must agree with the kernel-driven evaluator on every fixture and on
 //! seed-randomised graphs.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 
 mod eval;
@@ -306,28 +292,6 @@ pub(crate) fn bound_slots(rule: &Rule) -> FxHashSet<u32> {
         bound.insert(agg.out);
     }
     bound
-}
-
-/// Predicate-indexed fact store shared by the evaluator: the de-duplicating set,
-/// the append-only list (the closure in insertion order) and a per-predicate index.
-#[derive(Default)]
-pub(crate) struct FactStore {
-    pub(crate) all: FxHashSet<[Id; 3]>,
-    pub(crate) list: Vec<[Id; 3]>,
-    pub(crate) by_pred: FxHashMap<Id, Vec<[Id; 3]>>,
-}
-
-impl FactStore {
-    /// Insert a fact; returns `true` when new.
-    pub(crate) fn insert(&mut self, f: [Id; 3]) -> bool {
-        if self.all.insert(f) {
-            self.list.push(f);
-            self.by_pred.entry(f[1]).or_default().push(f);
-            true
-        } else {
-            false
-        }
-    }
 }
 
 #[cfg(test)]

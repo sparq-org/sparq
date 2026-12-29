@@ -62,7 +62,7 @@ mod eqjoin;
 #[cfg(all(feature = "value-join", feature = "dp-planner"))]
 mod filter_probe;
 #[cfg(feature = "value-join")]
-pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+pub(crate) use eqjoin::{component_join_plan, join_trace, literal_seed_plan};
 
 /// The first ordered read can sort all pending changes without polling.
 #[cfg(any(
@@ -83,7 +83,7 @@ fn filter_reordering_allowed() -> bool {
     if crate::zk::enabled() {
         return false;
     }
-    !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active() && !budget::canonical_answers()
 }
 
 #[path = "numeric_capacity.rs"]
@@ -683,6 +683,7 @@ mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
+pub(crate) use self::modifiers::cmp_exact_lex_f64;
 /// sq-7d3dj.30.12 — DIFFERENTIAL property test for the precomputed sort-collation
 /// keys. The `SortCell::Val` arm of `cmp_sort_cells` now hoists the SPARQL total-order class
 /// / literal-kind dispatch to cell-CONSTRUCTION time (`val_ranks`) and only falls back to the

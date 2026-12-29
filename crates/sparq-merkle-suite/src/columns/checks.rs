@@ -131,7 +131,7 @@ impl<'a> Node<'a> {
         }
     }
     // No unique usable method means bearer only. This matters for partial scope.
-    fn holder(&self) -> Result<sig::PublicKey, Error> {
+    fn holder(&self, parse: super::ParseHolder) -> Result<sig::PublicKey, Error> {
         let subject = self.at(self.one(VC, "credentialSubject")?)?;
         let method = self.at(subject.one(VC, "confidenceMethod")?)?;
         let Term::Literal(key) = method.one(SEC, "publicKeyMultibase")? else {
@@ -142,7 +142,7 @@ impl<'a> Node<'a> {
         {
             return Err(INVALID);
         }
-        parse_multikey(key.value())
+        parse(key.value())
     }
     fn entry(&self) -> Result<Entry, Error> {
         if !self.typed(STATUS, "BitstringStatusListEntry") {
@@ -186,6 +186,7 @@ pub(super) fn project(
     rows: &[Quad],
     id: &NamedOrBlankNode,
     times: ProofTimes,
+    holder: super::ParseHolder,
     o: &mut super::Opening,
 ) -> Result<(), Error> {
     let root = Node {
@@ -198,7 +199,7 @@ pub(super) fn project(
         times.created,
         times.expires,
     ];
-    o.holder = root.holder().ok();
+    o.holder = root.holder(holder).ok();
     let entries = root.values(VC, "credentialStatus");
     if entries.len() > MAX_ENTRIES {
         return Err(INVALID);
