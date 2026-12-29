@@ -881,6 +881,78 @@ fn an_update_changes_what_its_session_sees_and_nothing_else() {
     }
 }
 
+/// Rows without an `ORDER BY` come in the same order whatever is hidden, also after the
+/// session has added a value that a hidden triple may hold already.
+#[test]
+fn the_order_of_rows_depends_on_the_visible_triples_alone() {
+    let s = session(Some(ALICE), None);
+    let queries = [
+        format!("SELECT ?s ?o WHERE {{ GRAPH ?g {{ ?s <{NAME}> ?o }} }}"),
+        format!("SELECT ?s WHERE {{ GRAPH <{CONTACTS}> {{ ?s ?p ?o }} }} LIMIT 1"),
+        format!("SELECT (SAMPLE(?o) AS ?x) WHERE {{ GRAPH <{CONTACTS}> {{ ?s ?p ?o }} }}"),
+        format!("SELECT ?o WHERE {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#cy> <{NAME}> ?o }} }}"),
+    ];
+    let hide = |who: &str, o: &str| format!("<{CONTACTS}#{who}> <{PHONE}> \"{o}\" <{CONTACTS}> .\n");
+    let answers = ["", &hide("ada", "555-1"), &hide("bo", "555-1"), &hide("zed", "nonce")].map(|h| {
+        // The hidden triple first, so that its terms are the oldest of the store.
+        let mut b = AclBuilder::new();
+        b.access_to_and_default("https://pod.ex/", |a| {
+            a.agent(ALICE).mode(Mode::Read).mode(Mode::Write)
+        });
+        let mut data = h.to_owned();
+        for who in ["bo", "ada", "cy"] {
+            data += &format!("<{CONTACTS}#{who}> <{NAME}> \"{who}\" <{CONTACTS}> .\n");
+        }
+        let mut store = wac(&(data + &b.into_nquads()));
+        store
+            .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+            .unwrap();
+        for value in ["nonce", "555-1"] {
+            let q = format!("INSERT DATA {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#cy> <{NAME}> \"{value}\" }} }}");
+            store.update_as(&s, &q).unwrap();
+        }
+        queries.each_ref().map(|q| {
+            let rows = store.query_as(&s, Mode::Read, q).unwrap().rows;
+            assert!(!rows.is_empty(), "{q}");
+            format!("{rows:?}")
+        })
+    });
+    for other in &answers[1..] {
+        assert_eq!(&answers[0], other);
+    }
+}
+
+/// A session without access to a graph gets the same refusal whether or not the graph is
+/// stored and has a pattern rule.
+#[test]
+fn an_update_of_an_inaccessible_graph_is_refused_in_the_same_words() {
+    let s = session(Some(BOB), None);
+    let refusals = |q: &str| {
+        [true, false].map(|stored| {
+            let mut b = AclBuilder::new();
+            b.access_to_and_default("https://pod.ex/", |a| a.agent(ALICE).mode(Mode::Write));
+            b.access_to_and_default(NOTES, |a| a.agent(BOB).mode(Mode::Read).mode(Mode::Write));
+            let data = quads(true);
+            let data = data.lines().filter(|l| stored || !l.contains(CONTACTS));
+            let data: String = data.map(|l| format!("{l}\n")).collect();
+            let mut store = wac(&(data + &b.into_nquads()));
+            store
+                .attach_odrl_policy_graph(&on_phones("prohibition", "read"))
+                .unwrap();
+            store.update_as(&s, q).expect_err(q)
+        })
+    };
+    for q in [
+        format!("INSERT DATA {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#ada> <{PHONE}> \"1\" }} }}"),
+        format!("DELETE DATA {{ GRAPH <{CONTACTS}> {{ <{CONTACTS}#ada> <{NAME}> \"ada\" }} }}"),
+        format!("INSERT {{ GRAPH ?g {{ ?g <{NAME}> \"x\" }} }} WHERE {{ BIND(<{CONTACTS}> AS ?g) }}"),
+        format!("DELETE {{ GRAPH ?g {{ ?g <{NAME}> \"x\" }} }} WHERE {{ BIND(<{CONTACTS}> AS ?g) }}"),
+    ] {
+        let [stored, absent] = refusals(&q);
+        assert_eq!(stored, absent, "{q}");
+    }
+}
+
 /// A permission to change part of a graph changes that part, and lets nothing else be read
 /// or changed.
 #[test]

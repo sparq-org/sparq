@@ -163,7 +163,12 @@ A graph whose mask evaluates to the empty sub-graph is **omitted from the assemb
 dataset entirely** (not included as an empty named graph): `GRAPH <g> {}`'s unit-row
 semantics and `GRAPH ?g` enumeration must not reveal that a name *exists but is fully
 masked* — the same property the graph-level view pins ("a non-visible graph is
-indistinguishable from an absent one").
+indistinguishable from an absent one"). This is about queries: the `WHERE` of an update may
+read such a graph, and finds it empty (§8.4).
+
+Rows without an `ORDER BY` come out in the order of the dictionary's ids. A replica therefore
+numbers its terms in their own order, so that this order, and what `LIMIT` or `SAMPLE` picks,
+depends on the visible triples alone.
 
 ### 2.4 Updates
 

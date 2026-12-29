@@ -56,6 +56,7 @@ use rustc_hash::FxHashMap;
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use sparq_engine::{DatasetView, DefaultGraphMode, FxHashSet, QueryResult};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// One triple pattern of a scope: each component is a concrete [`Term`] or a wildcard
@@ -173,20 +174,25 @@ impl GraphScope {
 /// Filter → rebuild: the sub-graph of `base` visible under `scope`, as a fresh [`Graph`]
 /// (own dictionary + indexes). Triples failing [`GraphScope::visible`] are **physically
 /// absent** from the result, and so are the terms only they used.
+///
+/// The result depends on the visible triples alone. Its ids follow the order of the terms,
+/// not that of `base`, because rows without an `ORDER BY` come out in id order.
 pub fn masked_graph(base: &Graph, scope: &GraphScope) -> Graph {
     let resolve = |ps: &[ScopePattern]| ps.iter().filter_map(|p| p.ids(base)).collect::<Vec<_>>();
     let (allow, deny) = (resolve(&scope.allow), resolve(&scope.deny));
     let matches = |ps: &[[Option<Id>; 3]], t: &[Id; 3]| {
         ps.iter().any(|p| p.iter().zip(t).all(|(want, got)| want.is_none_or(|w| w == *got)))
     };
+    let visible: Vec<[Id; 3]> =
+        base.iter_ids().filter(|t| matches(&allow, t) && !matches(&deny, t)).collect();
+    let used: BTreeSet<Id> = visible.iter().flatten().copied().collect();
+    let mut terms: Vec<(Id, Term)> =
+        used.into_iter().map(|id| (id, base.dict().term(id))).collect();
+    terms.sort_by_cached_key(|(_, term)| term.to_string());
     let mut dict = Dict::new();
-    let mut ids = Vec::new();
-    for t in base.iter_ids() {
-        if matches(&allow, &t) && !matches(&deny, &t) {
-            ids.push(t.map(|id| dict.intern(&base.dict().term(id))));
-        }
-    }
-    Graph::from_parts(dict, ids)
+    let ids: FxHashMap<Id, Id> =
+        terms.iter().map(|(old, term)| (*old, dict.intern(term))).collect();
+    Graph::from_parts(dict, visible.into_iter().map(|t| t.map(|id| ids[&id])).collect())
 }
 
 /// Assemble a dataset from **explicit, complete visibility decisions**: the result
@@ -541,10 +547,15 @@ impl PodStore {
             sparq_engine::data_update_effects(sparql, budget)?
         };
         let Some(effects) = effects else { return Ok(false) };
+        // What the session may not do to a graph as a whole is refused first, in the words used
+        // for any graph, stored or not.
+        if update::check_effects(&self.graph, &auth, s, &effects, self.group_docs(), &gate)? {
+            return Ok(false);
+        }
         for effect in &effects {
             let sparq_engine::UpdateEffect::Delta { slot: Some(name), inserts, deletes } = effect
             else {
-                continue; // the default graph, refused below
+                continue; // the default graph, refused above
             };
             let Some(scope) = writes.get(name) else { continue };
             if !inserts.iter().all(|t| scope.insert.visible(t))
@@ -555,9 +566,6 @@ impl PodStore {
                      changes a triple outside it"
                 ));
             }
-        }
-        if update::check_effects(&self.graph, &auth, s, &effects, self.group_docs(), &gate)? {
-            return Ok(false);
         }
         let staged = self.staged_provenance(&effects)?;
         let rebuild = self.provenance_rebuilds(&staged);
