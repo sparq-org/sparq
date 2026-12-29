@@ -21,7 +21,7 @@ remains is exactly the epic's items (a) and (c), plus one evaluation:
    literal-object role atoms, and non-recursive property-path desugaring — **plus one
    deliberate narrowing**, the intensional-atom guard (§5 B6), without which the current
    rewriter silently *under-answers* schema-vocabulary queries instead of abstaining.
-2. **De-experimentalise the `pr:QL` entailment arm only for the provably-sound subset**, via a
+2. **De-experimentalise the `pr:QL` entailment arm only for the subset with a proof of soundness**, via a
    conjunctive graduation predicate (§6). Two previously-undocumented traps make a naive
    graduation unsound: the **TBox-capture accounting hole** (§3) and the **certain-answer vs
    entailment-regime semantics divergence** (§4). Both get explicit guards. Intensional cases,

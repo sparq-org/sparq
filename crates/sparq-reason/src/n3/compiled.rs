@@ -1,27 +1,17 @@
-//! sq-zgbso.3 (epic sq-zgbso, issue #1582) — **id-level compiled-rule
-//! evaluation** for the scoped N3 subset the Solid access-control rules use, behind the
-//! opt-in `compiled-rules` feature.
+//! Compile the N3 subset used by Solid access control (`compiled-rules`).
 //!
-//! The text engine ([`crate::reason_n3`]) runs its semi-naive fixpoint at the **string
-//! term level**: every `materialize_*`-class caller serializes its id-level facts to N3
-//! text, re-parses them, joins on `String` terms, and interns the closure back to ids —
-//! per call (3× for the stratified ACP pipeline). This module removes that round-trip:
+//! The compiler and binder let callers evaluate directly over dictionary ids.
 //!
 //! 1. **Compile once** ([`compile`]): parse rule text with the existing [`super::parser`]
 //!    (the same parse, premise ordering and atom classification the text engine uses)
 //!    and lower each rule to an IR whose constants live in a **symbol table** of ground
-//!    terms — the maintainer's "URIs pre-indexed with ids attached" representation.
+//!    terms.
 //! 2. **Bind per dictionary** ([`CompiledRuleSet::bind`]): intern the symbol table into
 //!    the caller's [`Dict`], so every rule constant is a `u32` id in the SAME id space as
 //!    the caller's facts.
 //! 3. **Evaluate at the id level** ([`BoundRuleSet::eval`] / the [`eval`] convenience):
-//!    a semi-naive forward fixpoint over `[Id; 3]` facts whose join atoms drive the
-//!    SHARED [`sparq_substrate::join`] kernels ([`sparq_substrate::join::build_table`] +
-//!    [`sparq_substrate::join::hash_probe_serial`], the same monomorphic bodies the
-//!    SPARQL engine and the RDFS materialiser drive — deliberately **not** a third join
-//!    implementation; this module only reshapes each combined row back into its
-//!    variable-slot layout, the thin layout-adapter pattern of
-//!    `crate::substrate_join`). Builtins evaluate per surviving row, converting ids to
+//!    the shared rules kernel runs one semi-naive fixpoint per stratum over `[Id; 3]`
+//!    facts using [`sparq_substrate::join`]. Builtins convert ids to
 //!    terms only at the builtin boundary and interning any minted term back into the
 //!    caller's `Dict` — facts never pass through text.
 //!
@@ -34,19 +24,11 @@
 //!   predicate). A premise-local universal cannot match a ground id. A single
 //!   quantified implication with a ground head can match the fixed rule set
 //!   at compile time.
-//! * **RDF 1.2 / RDF-star quoted triples** (`<< s p o >>` / `<<( s p o )>>`) in any
-//!   PREMISE position and as a ground constant anywhere. A ground quoted triple is an
-//!   ordinary symbol-table constant — [`Dict`] content-addresses a triple term by its
-//!   component ids, so it binds to the SAME id a store-loaded `<<( s p o )>>` has. A
-//!   quoted triple that still contains variables compiles to a component-indexed
-//!   `UnpackTriple` step: the enclosing join binds the candidate's term id, then the
-//!   unpack step reads its three component ids straight out of the dictionary record
-//!   (no term reconstruction, no allocation) and binds/filters each — the id-level
-//!   analogue of the text engine's structural quoted-triple unification. Nesting is
-//!   admitted through the OBJECT, which is the only nesting a dictionary triple term
-//!   has: RDF 1.2 gives a triple term an IRI-or-blank subject and an IRI predicate, so a
-//!   pattern quoting a nested triple in SUBJECT position (which the term-level engine
-//!   does match) is a loud compile error here rather than a rule that never fires;
+//! * **RDF 1.2 triple terms** (`<< s p o >>` / `<<( s p o )>>`) in premises
+//!   and as ground constants anywhere. Ground terms use their dictionary ids.
+//!   An `UnpackTriple` step matches components of a triple term containing
+//!   variables after the enclosing join has bound its id. Nested triple terms
+//!   are supported in object position. A nested subject is a compile error.
 //! * **store-scoped `log:includes` and `log:notIncludes`** over plain patterns.
 //!   The former binds variables and the latter checks for absence. A pattern's own
 //!   universal is rigid and cannot match a ground id. [`compile`] stratifies the rule
@@ -66,15 +48,9 @@
 //! (`<=`) rules, conclusion existentials (blank nodes), `log:supports`,
 //! list builtins/generators, `math:`/`time:` builtins, the remaining `string:` builtins,
 //! formula- or list-valued facts, and rules whose builtin inputs no premise can bind.
-//! Two quoted-triple shapes are deliberately out too, each for a stated reason:
-//!
-//! * a quoted triple with variables inside a **`log:notIncludes` body** — the anti-join
-//!   runs a flat list of plain patterns, with no place to interleave an unpack step;
-//! * a quoted triple with variables in a **conclusion** — minting a triple term from
-//!   bound components can violate RDF 1.2's structural constraints (a component may
-//!   bind to a literal subject or a non-IRI predicate) at derivation time, and
-//!   [`BoundRuleSet::eval`] has no channel to report that failure, so it would have to
-//!   choose between a panic and a silent drop. The text engine derives those heads.
+//! Triple terms containing variables are rejected in `log:notIncludes` bodies,
+//! which match plain patterns, and in conclusions, where substitutions may
+//! violate the subject or predicate constraints on dictionary triple terms.
 //!
 //! Full-N3 conformance stays with the text engine.
 //!
@@ -105,133 +81,11 @@
 //! set** over the same rules + facts.
 
 use super::bounded::{self, ClosureLimits, Truncation};
+use super::kernel::{CTerm, CompiledRule, Kernel, Output, PatternStep, RuleCtx, Step};
 use super::model::Term;
-use super::{refused_term, Derived, Func};
-use rustc_hash::{FxHashMap, FxHashSet};
-use sparq_core::dict::{is_inline, Dict, Id, TermParts};
+use rustc_hash::FxHashMap;
+use sparq_core::dict::{Dict, Id};
 use sparq_core::meter::{Dim, Exceeded, Ledger};
-use sparq_substrate::join::{self as sjoin, JoinKeys};
-use sparq_substrate::rows::{Row, NO_ID};
-
-const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
-
-/// A term slot in a compiled atom: a pre-interned constant (index into the rule set's
-/// symbol table) or a rule-local variable slot.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CTerm {
-    /// Index into [`CompiledRuleSet::symbols`] (resolved to an [`Id`] by `bind`).
-    Const(u32),
-    /// Rule-local variable slot (a column of the binding [`Row`]).
-    Var(u32),
-}
-
-/// One triple pattern, pre-analysed at compile time into the exact layout the shared
-/// hash-join kernels need: equi-join key column pairs for the already-bound variables,
-/// write-back slots for the new ones, and constant filters per position.
-#[derive(Clone, Debug)]
-struct PatternStep {
-    /// `(binding column = var slot, candidate column 0..3)` for every position holding a
-    /// variable that is already bound when this step runs — the [`JoinKeys::key_cols`].
-    key_cols: Vec<(usize, usize)>,
-    /// `(var slot, candidate column)` for every position holding a NOT-yet-bound
-    /// variable. A repeated new variable within one atom appears twice; the second
-    /// occurrence becomes an equality check when the combined row is reshaped.
-    new_writes: Vec<(usize, usize)>,
-    /// Per-position constant (symbol index) — a candidate pre-filter.
-    consts: [Option<u32>; 3],
-    /// A rigid formula binder has no dictionary id.
-    impossible: bool,
-}
-
-/// One component position of a [`Step::UnpackTriple`]: bind the component id into a
-/// slot the quotation is the FIRST premise occurrence of, or match it against an
-/// already-bound variable / a constant.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TripleSlot {
-    Bind(u32),
-    Check(CTerm),
-}
-
-/// One ordered premise step of a compiled rule.
-#[derive(Clone, Debug)]
-enum Step {
-    /// A join atom over the fact store (semi-naive delta restriction applies here).
-    Pattern(PatternStep),
-    /// Store-scoped `log:notIncludes`: drop every binding row for which the inner
-    /// pattern has at least one match in the CURRENT store (no retraction — see the
-    /// module docs for the stratum-completeness requirement). `wildcards` are the
-    /// inner pattern's free-variable slots, reset after the check so match bindings
-    /// never leak outward (engine parity: a `notIncludes` match binds nothing).
-    NotIncludes {
-        pats: Vec<PatternStep>,
-        wildcards: Vec<usize>,
-    },
-    /// Component-indexed match through an RDF 1.2 quoted triple that still contains
-    /// variables. The enclosing [`Step::Pattern`] (or an outer `UnpackTriple`) writes
-    /// the candidate term's id into `src`; this step keeps the row only if that id is
-    /// really a triple term and each of its three component ids binds or matches per
-    /// `comps`. Components apply LEFT TO RIGHT, so `<< ?x :p ?x >>` binds on the
-    /// subject and filters on the object — the text engine's unification order.
-    /// Nested quotation emits a further `UnpackTriple` over a component slot.
-    UnpackTriple { src: u32, comps: [TripleSlot; 3] },
-    /// `log:equalTo` / `log:notEqualTo` — exact term (id) comparison.
-    IdCompare { a: CTerm, b: CTerm, negate: bool },
-    /// `string:notGreaterThan` — LEXICAL `a <= b` over two literals' lexical forms.
-    StrNotGreaterThan { a: CTerm, b: CTerm },
-    /// `log:uri`, forward: an IRI subject's text as an `xsd:string` object.
-    UriToText {
-        iri: CTerm,
-        out: CTerm,
-        out_bound: bool,
-    },
-    /// `log:uri`, reverse: a literal object's lexical form as the subject IRI.
-    TextToUri {
-        text: CTerm,
-        out: CTerm,
-        out_bound: bool,
-    },
-    /// `string:encodeForUri` — RFC 3986 percent-encoding ([`super::encode_for_uri`]).
-    EncodeForUri {
-        arg: CTerm,
-        out: CTerm,
-        out_bound: bool,
-    },
-    /// `string:concatenation` over a `( … )` subject list, with the text engine's
-    /// typed-literal value coercion.
-    Concat {
-        args: Vec<CTerm>,
-        out: CTerm,
-        out_bound: bool,
-    },
-    /// `string:scrape` — `( str regex )`: the first capture group of the first match.
-    /// The regex is a compile-time constant, pre-compiled into
-    /// [`CompiledRuleSet::regexes`]; a pattern the regex engine refuses (syntax or a
-    /// resource limit) makes [`compile`] an error instead of a step that never matches.
-    Scrape {
-        arg: CTerm,
-        regex: usize,
-        /// The [`bounded::term_bytes`] of the regex literal (sizes the argument list).
-        pat_bytes: usize,
-        out: CTerm,
-        out_bound: bool,
-    },
-}
-
-/// One compiled forward rule.
-#[derive(Clone, Debug)]
-struct CompiledRule {
-    /// Ordered premise steps (the engine's own `order_premise` ordering).
-    steps: Vec<Step>,
-    /// Conclusion triples (every variable provably bound by the premise).
-    conclusion: Vec<[CTerm; 3]>,
-    /// Indices of the [`Step::Pattern`] steps — the semi-naive delta positions.
-    join_steps: Vec<usize>,
-    /// Whether the rule carries scoped negation: non-monotonic, so it re-evaluates
-    /// against the FULL store every round (the engine's `needs_full` discipline).
-    needs_full: bool,
-    /// Binding-row width: variable slots incl. per-negation wildcard slots.
-    n_slots: usize,
-}
 
 /// A compiled, dictionary-independent N3 rule set: the [`compile`] output.
 ///
@@ -594,31 +448,6 @@ struct Compiler {
     rules: Vec<CompiledRule>,
 }
 
-/// Rule-local lowering state: variable-name → slot, plus which slots are bound so far.
-#[derive(Default)]
-struct RuleCtx {
-    slots: FxHashMap<String, u32>,
-    bound: FxHashSet<u32>,
-    n_slots: usize,
-}
-
-impl RuleCtx {
-    fn slot(&mut self, name: &str) -> u32 {
-        if let Some(&s) = self.slots.get(name) {
-            return s;
-        }
-        let s = self.n_slots as u32;
-        self.slots.insert(name.to_string(), s);
-        self.n_slots += 1;
-        s
-    }
-    fn fresh(&mut self) -> u32 {
-        let s = self.n_slots as u32;
-        self.n_slots += 1;
-        s
-    }
-}
-
 impl Compiler {
     fn sym(&mut self, t: &Term) -> Result<u32, String> {
         match t {
@@ -669,94 +498,45 @@ impl Compiler {
         }
     }
 
-    /// A builtin OUTPUT position: a fresh variable binds the result; a bound variable
-    /// or a constant turns the step into an equality filter.
-    fn output(&mut self, t: &Term, ctx: &mut RuleCtx) -> Result<(CTerm, bool), String> {
-        match t {
-            Term::Var(v) => {
-                let s = ctx.slot(v);
-                if ctx.bound.contains(&s) {
-                    Ok((CTerm::Var(s), true))
-                } else {
-                    ctx.bound.insert(s);
-                    Ok((CTerm::Var(s), false))
-                }
-            }
-            other => Ok((CTerm::Const(self.sym(other)?), true)),
+    /// Builtin results and triple components both bind or check a slot.
+    fn output(&mut self, t: &Term, ctx: &mut RuleCtx) -> Result<Output, String> {
+        if let Term::Var(v) = t {
+            let s = ctx.slot(v);
+            return Ok(if ctx.bound.insert(s) {
+                Output::Bind(s)
+            } else {
+                Output::Check(CTerm::Var(s))
+            });
         }
+        Ok(Output::Check(CTerm::Const(self.sym(t)?)))
     }
 
-    /// Lower one join atom. In a `log:notIncludes` body (`naf` = the outer bound set +
-    /// this negation's wildcard rename map), variables that the OUTER premise has bound
-    /// are correlated columns; everything else is a per-negation wildcard slot whose
-    /// binding is discarded after the existence check.
-    ///
-    /// A quoted-triple position that still contains variables cannot be a candidate
-    /// pre-filter, so it binds the candidate's TERM id into a fresh anonymous slot and
-    /// defers the component match to a [`Step::UnpackTriple`] appended to `pending`
-    /// (which the caller pushes AFTER this pattern's join step — the component ids only
-    /// exist once the join has chosen a candidate).
-    #[allow(clippy::type_complexity)]
+    /// Defer component matching until the join binds the triple term's id.
+    /// Negated groups admit only plain patterns and have no deferred steps.
     fn lower_pattern(
         &mut self,
         atom: &[Term; 3],
         ctx: &mut RuleCtx,
-        naf: Option<(
-            &FxHashSet<u32>,
-            &mut FxHashMap<String, u32>,
-            &mut Vec<usize>,
-        )>,
-        pending: &mut Vec<Step>,
+        pending: Option<&mut Vec<Step>>,
     ) -> Result<PatternStep, String> {
-        let mut key_cols = Vec::new();
-        let mut new_writes = Vec::new();
-        let mut consts = [None, None, None];
+        let mut terms = [CTerm::Const(0); 3];
         let mut impossible = false;
         let mut quoted: Vec<(u32, &[Term; 3])> = Vec::new();
-        // Wildcard/local bound-tracking for a negation body lives in `ctx.bound` too:
-        // the caller snapshots and restores it around the whole body.
-        let mut naf = naf;
         for (i, t) in atom.iter().enumerate() {
             // A rigid binder has no id. Still lower positive triple terms so
             // their other components bind variables and undergo shape checks.
             if super::mentions_var(t, &super::quoted_universal) {
                 impossible = true;
-                if naf.is_some() || !matches!(t, Term::Triple(_)) {
+                if pending.is_none() || !matches!(t, Term::Triple(_)) {
                     continue;
                 }
             }
             match t {
-                Term::Var(v) => {
-                    let slot = match &mut naf {
-                        Some((outer_bound, rename, wildcards)) => {
-                            let outer = ctx.slots.get(v).copied();
-                            match outer {
-                                Some(s) if outer_bound.contains(&s) => s,
-                                _ => match rename.get(v) {
-                                    Some(&w) => w,
-                                    None => {
-                                        let w = ctx.fresh();
-                                        rename.insert(v.clone(), w);
-                                        wildcards.push(w as usize);
-                                        w
-                                    }
-                                },
-                            }
-                        }
-                        None => ctx.slot(v),
-                    };
-                    if ctx.bound.contains(&slot) {
-                        key_cols.push((slot as usize, i));
-                    } else {
-                        new_writes.push((slot as usize, i));
-                    }
-                }
-                Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => consts[i] = Some(self.sym(t)?),
-                // A GROUND quoted triple is just a constant id — an ordinary candidate
-                // pre-filter, no unpacking needed.
-                Term::Triple(_) if t.is_ground() => consts[i] = Some(self.sym(t)?),
+                Term::Var(v) => terms[i] = CTerm::Var(ctx.slot(v)),
+                Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => terms[i] = CTerm::Const(self.sym(t)?),
+                Term::Triple(_) if t.is_ground() => terms[i] = CTerm::Const(self.sym(t)?),
                 Term::Triple(tr) => {
-                    if naf.is_some() {
+                    if pending.is_none() {
                         return Err(format!(
                             "compiled-rules: quoted triple {} with variables inside a log:notIncludes body is not in the compiled subset (the anti-join runs a flat list of plain patterns, with no place for a component-unpack step)",
                             super::serialize::display_lossy(t)
@@ -765,7 +545,7 @@ impl Compiler {
                     // Bind the candidate's TERM id into a fresh anonymous slot; the
                     // deferred unpack step decomposes it after the join.
                     let dst = ctx.fresh();
-                    new_writes.push((dst as usize, i));
+                    terms[i] = CTerm::Var(dst);
                     quoted.push((dst, tr.as_ref()));
                 }
                 other => {
@@ -776,29 +556,18 @@ impl Compiler {
                 }
             }
         }
-        // Bind every new variable only AFTER the whole atom is analysed, so a variable
-        // that also occurs in a plain position of this same atom binds from the join
-        // (which runs first) and the unpack merely CHECKS it.
-        for &(s, _) in &new_writes {
-            ctx.bound.insert(s as u32);
+        // Bind plain positions first, so the unpack checks any shared variable.
+        let mut pattern = PatternStep::new(terms, &mut ctx.bound);
+        pattern.impossible = impossible;
+        if let Some(pending) = pending {
+            for (dst, tr) in quoted {
+                self.lower_quoted(tr, dst, ctx, pending)?;
+            }
         }
-        for (dst, tr) in quoted {
-            self.lower_quoted(tr, dst, ctx, pending)?;
-        }
-        Ok(PatternStep {
-            key_cols,
-            new_writes,
-            consts,
-            impossible,
-        })
+        Ok(pattern)
     }
 
-    /// Lower a quoted-triple PATTERN that still contains variables. The term id lands in
-    /// `src` (written by the enclosing pattern join, or by an outer unpack) and this
-    /// emits the [`Step::UnpackTriple`] that decomposes it: a first-occurrence variable
-    /// binds, an already-bound variable or a constant filters, and a nested quotation
-    /// takes a fresh slot plus its own (later) unpack step. Components are lowered
-    /// left-to-right and evaluated in that same order.
+    /// Match components left to right, deferring nested triple terms.
     fn lower_quoted(
         &mut self,
         tr: &[Term; 3],
@@ -806,16 +575,10 @@ impl Compiler {
         ctx: &mut RuleCtx,
         pending: &mut Vec<Step>,
     ) -> Result<(), String> {
-        let mut comps = [TripleSlot::Bind(0); 3];
+        let mut comps = [Output::Bind(0); 3];
         let mut nested: Vec<(u32, &[Term; 3])> = Vec::new();
         for (i, t) in tr.iter().enumerate() {
-            // RDF 1.2's structural constraints, checked STATICALLY — the same ones
-            // `super::n3_term_to_oxrdf` enforces when interning a ground quotation. A
-            // dictionary triple term's subject is an IRI or blank node and its predicate
-            // an IRI, so a pattern quoting anything else (a literal, or — the one that
-            // bites — a NESTED quotation in subject position, which the id-level
-            // representation nests only through the OBJECT) could never match any id.
-            // Loud here, rather than a rule that silently never fires.
+            // A dictionary triple term can nest only in object position.
             match (i, t) {
                 (0, Term::Lit(..) | Term::Triple(_)) => {
                     return Err(format!(
@@ -834,24 +597,13 @@ impl Compiler {
             comps[i] = match t {
                 // The enclosing pattern is impossible. No unpack will run.
                 Term::Var(v) if super::quoted_universal(v) => continue,
-                Term::Var(v) => {
-                    let s = ctx.slot(v);
-                    if ctx.bound.contains(&s) {
-                        TripleSlot::Check(CTerm::Var(s))
-                    } else {
-                        ctx.bound.insert(s);
-                        TripleSlot::Bind(s)
-                    }
-                }
                 Term::Triple(inner) if !t.is_ground() => {
                     let s = ctx.fresh();
                     ctx.bound.insert(s);
                     nested.push((s, inner.as_ref()));
-                    TripleSlot::Bind(s)
+                    Output::Bind(s)
                 }
-                // Ground terms (incl. a ground nested quotation) are constants; a
-                // formula / list component is `sym`'s loud error.
-                other => TripleSlot::Check(CTerm::Const(self.sym(other)?)),
+                other => self.output(other, ctx)?,
             };
         }
         pending.push(Step::UnpackTriple { src, comps });
@@ -874,8 +626,7 @@ impl Compiler {
         steps.push(Step::Pattern(self.lower_pattern(
             atom,
             ctx,
-            None,
-            &mut pending,
+            Some(&mut pending),
         )?));
         steps.append(&mut pending);
         Ok(())
@@ -961,29 +712,15 @@ impl Compiler {
                     }
                     continue;
                 }
-                // Lower the body against a SNAPSHOT of the outer bound set: wildcards
-                // become fresh slots bound only within the body, and the outer bound
-                // set is restored afterwards (match bindings never leak — engine parity).
-                let outer_bound = ctx.bound.clone();
-                let mut rename: FxHashMap<String, u32> = FxHashMap::default();
-                let mut wildcards: Vec<usize> = Vec::new();
-                let mut pats = Vec::with_capacity(inner.len());
-                // The anti-join runs plain patterns only; `lower_pattern` rejects the
-                // one shape that would want a deferred step, so this stays empty.
-                let mut naf_pending: Vec<Step> = Vec::new();
-                for ia in inner {
-                    pats.push(self.lower_pattern(
-                        ia,
-                        &mut ctx,
-                        Some((&outer_bound, &mut rename, &mut wildcards)),
-                        &mut naf_pending,
-                    )?);
-                }
-                debug_assert!(
-                    naf_pending.is_empty(),
-                    "a log:notIncludes body must not produce deferred steps"
-                );
-                ctx.bound = outer_bound;
+                // Keep the outer bindings, but scope new names to this group.
+                // Reserve their slots in the row without exporting the names.
+                let mut local = ctx.clone();
+                let pats = inner
+                    .iter()
+                    .map(|ia| self.lower_pattern(ia, &mut local, None))
+                    .collect::<Result<_, _>>()?;
+                let wildcards = (ctx.n_slots..local.n_slots).collect();
+                ctx.n_slots = local.n_slots;
                 steps.push(Step::NotIncludes { pats, wildcards });
                 continue;
             }
@@ -1010,12 +747,8 @@ impl Compiler {
                         for m in members {
                             args.push(self.input(m, &ctx, "string:concatenation")?);
                         }
-                        let (out, out_bound) = self.output(&atom[2], &mut ctx)?;
-                        steps.push(Step::Concat {
-                            args,
-                            out,
-                            out_bound,
-                        });
+                        let out = self.output(&atom[2], &mut ctx)?;
+                        steps.push(Step::Concat(args, out));
                     }
                     super::Func::Scrape => {
                         let Term::List(members) = &atom[0] else {
@@ -1038,13 +771,12 @@ impl Compiler {
                         let regex = self.regexes.len();
                         self.regexes.push(super::bounded::regex_or_refuse(pat)?);
                         let pat_bytes = bounded::term_bytes(&members[1]);
-                        let (out, out_bound) = self.output(&atom[2], &mut ctx)?;
+                        let out = self.output(&atom[2], &mut ctx)?;
                         steps.push(Step::Scrape {
                             arg,
                             regex,
                             pat_bytes,
                             out,
-                            out_bound,
                         });
                     }
                     super::Func::EncodeForUri => {
@@ -1054,12 +786,8 @@ impl Compiler {
                             );
                         }
                         let arg = self.input(&atom[0], &ctx, "string:encodeForUri")?;
-                        let (out, out_bound) = self.output(&atom[2], &mut ctx)?;
-                        steps.push(Step::EncodeForUri {
-                            arg,
-                            out,
-                            out_bound,
-                        });
+                        let out = self.output(&atom[2], &mut ctx)?;
+                        steps.push(Step::EncodeForUri(arg, out));
                     }
                     _ => {
                         return Err(format!(
@@ -1070,35 +798,20 @@ impl Compiler {
                 continue;
             }
             if super::binder_builtin(p).is_some() {
-                // log:uri — direction resolved at COMPILE time from which side is bound
-                // (the engine resolves it at eval time; after order_premise the two
-                // agree for every rule this subset admits).
-                let subj_avail = match &atom[0] {
+                // Resolve log:uri direction after premise ordering.
+                let available = |term: &Term| match term {
                     Term::Var(v) => ctx.slots.get(v).is_some_and(|s| ctx.bound.contains(s)),
                     Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => true,
                     _ => false,
                 };
-                let obj_avail = match &atom[2] {
-                    Term::Var(v) => ctx.slots.get(v).is_some_and(|s| ctx.bound.contains(s)),
-                    Term::Iri(_) | Term::Lit(..) | Term::Blank(_) => true,
-                    _ => false,
-                };
-                if subj_avail {
+                if available(&atom[0]) {
                     let iri = self.input(&atom[0], &ctx, "log:uri")?;
-                    let (out, out_bound) = self.output(&atom[2], &mut ctx)?;
-                    steps.push(Step::UriToText {
-                        iri,
-                        out,
-                        out_bound,
-                    });
-                } else if obj_avail {
+                    let out = self.output(&atom[2], &mut ctx)?;
+                    steps.push(Step::UriToText(iri, out));
+                } else if available(&atom[2]) {
                     let text = self.input(&atom[2], &ctx, "log:uri")?;
-                    let (out, out_bound) = self.output(&atom[0], &mut ctx)?;
-                    steps.push(Step::TextToUri {
-                        text,
-                        out,
-                        out_bound,
-                    });
+                    let out = self.output(&atom[0], &mut ctx)?;
+                    steps.push(Step::TextToUri(text, out));
                 } else {
                     return Err("compiled-rules: log:uri needs one bound side (no preceding pattern binds either)".into());
                 }
@@ -1215,46 +928,6 @@ fn intern_ground_checked(dict: &mut Dict, t: &Term) -> Result<Id, String> {
     }
 }
 
-/// The component ids of an RDF 1.2 quoted-triple id, or `None` for any other term kind.
-///
-/// [`Dict`] stores a triple term STRUCTURALLY — as the ids of its three already-interned
-/// components — so this is a record read, with no term reconstruction and no allocation:
-/// exactly the id-level accessor a component-indexed quoted-triple match needs. Inline
-/// integer ids and [`NO_ID`] carry no record, so they answer `None` rather than probing.
-fn triple_components(dict: &Dict, id: Id) -> Option<[Id; 3]> {
-    if id == NO_ID || is_inline(id) {
-        return None;
-    }
-    match dict.term_parts(id) {
-        TermParts::Triple(ids) => Some(ids),
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Id-level evaluation
-// ---------------------------------------------------------------------------
-
-/// The id-level fact store: the closure set plus a predicate index (the analogue of the
-/// text engine's `FactIndex`, over `u32` ids instead of `String` terms).
-#[derive(Default)]
-struct FactStore {
-    all: FxHashSet<[Id; 3]>,
-    by_pred: FxHashMap<Id, Vec<[Id; 3]>>,
-    list: Vec<[Id; 3]>,
-}
-
-impl FactStore {
-    fn insert(&mut self, t: [Id; 3]) -> bool {
-        if !self.all.insert(t) {
-            return false;
-        }
-        self.by_pred.entry(t[1]).or_default().push(t);
-        self.list.push(t);
-        true
-    }
-}
-
 impl BoundRuleSet<'_> {
     /// Run the semi-naive forward fixpoint over `facts` (ids in the dictionary this set
     /// was [bound](CompiledRuleSet::bind) to) and return the full ground closure —
@@ -1329,115 +1002,24 @@ impl BoundRuleSet<'_> {
         run: &Truncation,
     ) -> Result<(Vec<[Id; 3]>, ClosureCharge), ClosureRefusal> {
         let result = (|| {
-            let strata = &self.compiled.strata;
-            // The closure's round and fact allowance (the text engine's `ClosureRounds`).
-            let mut allowance = bounded::ClosureRounds::forward(run);
-            let mut store = FactStore::default();
-            // The fact allowance is charged while the input is READ, not after: a caller can
-            // hand over any number of facts, and the store plus the round-0 delta copied from
-            // it below hold two of each. Checking each newly-held fact stops at the allowance
-            // (plus the one fact whose insertion crossed it) instead of holding the whole set.
-            for f in facts {
-                if store.insert(*f) {
-                    allowance.hold(store.all.len(), run).inspect_err(|e| {
-                        run.classify(bounded::CutKind::Facts, e);
-                    })?;
-                }
-            }
-            for f in &self.compiled.facts {
-                if store.insert([
-                    self.syms[f[0] as usize],
-                    self.syms[f[1] as usize],
-                    self.syms[f[2] as usize],
-                ]) {
-                    allowance.hold(store.all.len(), run).inspect_err(|e| {
-                        run.classify(bounded::CutKind::Facts, e);
-                    })?;
-                }
-            }
-            // Round 0: every fact is "new". Rules with scoped negation re-evaluate fully
-            // each round (needs_full); pure-constant rules fire in round 0 only — the text
-            // engine's exact round discipline.
-            let mut delta: Vec<[Id; 3]> = store.list.clone();
-            // One semi-naive fixpoint per stratum (the text engine's automatic stratification,
-            // GH #6201): a single-stratum set runs exactly one loop; at each later stratum
-            // boundary the whole store is the delta and round-0 handling restarts.
             let cs = self.compiled;
-            // Each round's join rows and firings (the text engine's `JoinWork`).
-            let work = bounded::JoinWork::forward(run);
-            let mut rounds = 0usize;
-            for stratum in 0..strata.n_strata {
-                if stratum > 0 {
-                    delta = store.list.clone();
-                }
-                let mut first_round = true;
-                loop {
-                    bounded::ClosureRounds::round(&mut allowance, store.all.len(), run)
-                        .inspect_err(|e| {
-                            run.classify_round(rounds, e);
-                        })?;
-                    rounds = rounds.saturating_add(1);
-                    work.round();
-                    let mut produced: Vec<[Id; 3]> = Vec::new();
-                    for (ri, rule) in cs.rules.iter().enumerate() {
-                        if strata
-                            .rule_stratum
-                            .as_ref()
-                            .is_some_and(|rs| rs[ri] != stratum)
-                        {
-                            continue;
-                        }
-                        // A stratum's first round is NAIVE, as in the text engine: every rule
-                        // once over the whole store (its delta is the whole store, so seeding
-                        // each join position with it would find the same rows once per position).
-                        if first_round || rule.needs_full || rule.join_steps.is_empty() {
-                            if rule.needs_full || first_round {
-                                self.run_rule(
-                                    rule,
-                                    &store,
-                                    None,
-                                    dict,
-                                    (run, &work),
-                                    &mut produced,
-                                );
-                            }
-                        } else {
-                            // Semi-naive: once per join position, with that pattern restricted
-                            // to the delta (dedup happens at store insertion).
-                            for &k in &rule.join_steps {
-                                self.run_rule(
-                                    rule,
-                                    &store,
-                                    Some((&delta, k)),
-                                    dict,
-                                    (run, &work),
-                                    &mut produced,
-                                );
-                            }
-                        }
-                    }
-                    // A builtin refused a term past the term-size allowance, or the round
-                    // passed its join-work allowance: the round's derivations are incomplete,
-                    // so the closure fails (the text engine's run refusal).
-                    if let Some(e) = run.refusal() {
-                        return Err(e);
-                    }
-                    let mut new_delta: Vec<[Id; 3]> = Vec::new();
-                    for f in produced {
-                        if store.insert(f) {
-                            new_delta.push(f);
-                        }
-                    }
-                    first_round = false;
-                    if new_delta.is_empty() {
-                        break;
-                    }
-                    delta = new_delta;
-                }
+            let mut kernel = Kernel::new(&self.syms, run);
+            kernel.regexes = &cs.regexes;
+            let given = cs.facts.iter().map(|f| f.map(|i| self.syms[i as usize]));
+            let mut store = kernel.load(facts.iter().copied().chain(given))?;
+            for stratum in 0..cs.strata.n_strata {
+                let rules = cs.rules.iter().enumerate().filter_map(|(i, rule)| {
+                    cs.strata
+                        .rule_stratum
+                        .as_ref()
+                        .is_none_or(|rs| rs[i] == stratum)
+                        .then_some(rule)
+                });
+                kernel.run_stratum(dict, &mut store, rules)?;
             }
             let charge = ClosureCharge {
-                join_rows: work.charged(),
-                facts: store.all.len(),
+                join_rows: kernel.work.charged(),
+                facts: store.list.len(),
             };
             Ok((store.list, charge))
         })();
@@ -1520,469 +1102,15 @@ impl BoundRuleSet<'_> {
         *ledger = charged;
         Ok((closure, charge))
     }
-
-    fn resolve(&self, t: CTerm, row: &Row) -> Id {
-        match t {
-            CTerm::Const(ix) => self.syms[ix as usize],
-            CTerm::Var(v) => row[v as usize],
-        }
-    }
-
-    /// Bind-or-filter a builtin's output position (compile-time static mode).
-    fn unify_out(&self, row: &mut Row, out: CTerm, out_bound: bool, val: Id) -> bool {
-        match out {
-            CTerm::Const(ix) => self.syms[ix as usize] == val,
-            CTerm::Var(v) => {
-                if out_bound {
-                    row[v as usize] == val
-                } else {
-                    row[v as usize] = val;
-                    true
-                }
-            }
-        }
-    }
-
-    /// Candidate facts for one pattern step: the delta (when this is the restricted
-    /// position) or the store, narrowed by the predicate index and the constant
-    /// pre-filters. Returned as substrate probe rows `[s, p, o]`.
-    fn candidates(
-        &self,
-        p: &PatternStep,
-        store: &FactStore,
-        delta: Option<&[[Id; 3]]>,
-    ) -> Vec<Row> {
-        if p.impossible {
-            return Vec::new();
-        }
-        let pc = p.consts[1].map(|ix| self.syms[ix as usize]);
-        let sc = p.consts[0].map(|ix| self.syms[ix as usize]);
-        let oc = p.consts[2].map(|ix| self.syms[ix as usize]);
-        let keep = |t: &[Id; 3]| {
-            sc.is_none_or(|c| t[0] == c)
-                && pc.is_none_or(|c| t[1] == c)
-                && oc.is_none_or(|c| t[2] == c)
-        };
-        let source: &[[Id; 3]] = match (delta, pc) {
-            (Some(d), _) => d,
-            (None, Some(pid)) => store.by_pred.get(&pid).map_or(&[][..], |v| v.as_slice()),
-            (None, None) => &store.list,
-        };
-        source
-            .iter()
-            .filter(|t| keep(t))
-            .map(|t| Row::from_slice(t))
-            .collect()
-    }
-
-    fn run_rule(
-        &self,
-        rule: &CompiledRule,
-        store: &FactStore,
-        delta_at: Option<(&[[Id; 3]], usize)>,
-        dict: &mut Dict,
-        (run, work): (&Truncation, &bounded::JoinWork),
-        out: &mut Vec<[Id; 3]>,
-    ) {
-        let empty: Row = std::iter::repeat_n(NO_ID, rule.n_slots).collect();
-        let mut rows: Vec<Row> = vec![empty];
-        for (si, step) in rule.steps.iter().enumerate() {
-            match step {
-                Step::Pattern(p) => {
-                    let delta = delta_at.and_then(|(d, k)| (k == si).then_some(d));
-                    let cands = self.candidates(p, store, delta);
-                    rows = join_pattern(&rows, p, &cands, rule.n_slots, (run, work));
-                }
-                Step::NotIncludes { pats, wildcards } => {
-                    rows = self.anti_join(rows, pats, wildcards, store, rule.n_slots, (run, work));
-                }
-                Step::UnpackTriple { src, comps } => {
-                    let mut next = Vec::with_capacity(rows.len());
-                    'unpack: for mut row in rows {
-                        // Not a triple term (or unbound): the quotation cannot match.
-                        let Some(ids) = triple_components(dict, row[*src as usize]) else {
-                            continue;
-                        };
-                        for (c, id) in comps.iter().zip(ids) {
-                            match c {
-                                TripleSlot::Bind(s) => row[*s as usize] = id,
-                                TripleSlot::Check(t) => {
-                                    if self.resolve(*t, &row) != id {
-                                        continue 'unpack;
-                                    }
-                                }
-                            }
-                        }
-                        next.push(row);
-                    }
-                    rows = next;
-                }
-                Step::IdCompare { a, b, negate } => {
-                    rows.retain(|r| {
-                        let eq = self.resolve(*a, r) == self.resolve(*b, r);
-                        if *negate {
-                            !eq
-                        } else {
-                            eq
-                        }
-                    });
-                }
-                Step::StrNotGreaterThan { a, b } => {
-                    rows.retain(|r| {
-                        let (x, y) = (self.resolve(*a, r), self.resolve(*b, r));
-                        match (dict.term(x), dict.term(y)) {
-                            (oxrdf::Term::Literal(lx), oxrdf::Term::Literal(ly)) => {
-                                lx.value() <= ly.value()
-                            }
-                            _ => false, // non-literal operand: the premise fails (engine `lex()` parity)
-                        }
-                    });
-                }
-                Step::UriToText {
-                    iri,
-                    out: o,
-                    out_bound,
-                } => {
-                    let mut next = Vec::with_capacity(rows.len());
-                    for mut row in rows {
-                        let id = self.resolve(*iri, &row);
-                        let oxrdf::Term::NamedNode(n) = dict.term(id) else {
-                            continue;
-                        };
-                        if super::uri_refused(run, run, n.as_str(), true) {
-                            continue;
-                        }
-                        let lit = dict.intern_lit(n.as_str(), XSD_STRING, None);
-                        if self.unify_out(&mut row, *o, *out_bound, lit) {
-                            next.push(row);
-                        }
-                    }
-                    rows = next;
-                }
-                Step::TextToUri {
-                    text,
-                    out: o,
-                    out_bound,
-                } => {
-                    let mut next = Vec::with_capacity(rows.len());
-                    for mut row in rows {
-                        let id = self.resolve(*text, &row);
-                        let oxrdf::Term::Literal(l) = dict.term(id) else {
-                            continue;
-                        };
-                        if super::uri_refused(run, run, l.value(), false) {
-                            continue;
-                        }
-                        let iri = dict.intern_iri(l.value());
-                        if self.unify_out(&mut row, *o, *out_bound, iri) {
-                            next.push(row);
-                        }
-                    }
-                    rows = next;
-                }
-                Step::EncodeForUri {
-                    arg,
-                    out: o,
-                    out_bound,
-                } => {
-                    let mut next = Vec::with_capacity(rows.len());
-                    for mut row in rows {
-                        let id = self.resolve(*arg, &row);
-                        let oxrdf::Term::Literal(l) = dict.term(id) else {
-                            continue;
-                        };
-                        let v = l.value();
-                        if refused_term(
-                            run,
-                            run,
-                            Derived::Result(Func::EncodeForUri),
-                            bounded::string_term_bytes(v.len().saturating_mul(3)),
-                            || bounded::string_term_bytes(super::encode_for_uri_len(v)),
-                        ) {
-                            continue;
-                        }
-                        let enc = super::encode_for_uri(v);
-                        let lit = dict.intern_lit(&enc, XSD_STRING, None);
-                        if self.unify_out(&mut row, *o, *out_bound, lit) {
-                            next.push(row);
-                        }
-                    }
-                    rows = next;
-                }
-                Step::Concat {
-                    args,
-                    out: o,
-                    out_bound,
-                } => {
-                    let mut next = Vec::with_capacity(rows.len());
-                    'row: for mut row in rows {
-                        // Sized before it is built, as the text engine sizes it: the
-                        // argument list, then the result.
-                        if concat_refused(dict, args, |a| self.resolve(a, &row), run) {
-                            continue;
-                        }
-                        let mut s = String::new();
-                        for a in args {
-                            let id = self.resolve(*a, &row);
-                            if !concat_push(dict, id, &mut s) {
-                                continue 'row;
-                            }
-                        }
-                        let lit = dict.intern_lit(&s, XSD_STRING, None);
-                        if self.unify_out(&mut row, *o, *out_bound, lit) {
-                            next.push(row);
-                        }
-                    }
-                    rows = next;
-                }
-                Step::Scrape {
-                    arg,
-                    regex,
-                    pat_bytes,
-                    out: o,
-                    out_bound,
-                } => {
-                    let re = &self.compiled.regexes[*regex];
-                    let mut next = Vec::with_capacity(rows.len());
-                    for mut row in rows {
-                        let id = self.resolve(*arg, &row);
-                        // The `( str regex )` argument list, sized as the text engine
-                        // builds it.
-                        let list = bounded::TERM_NODE_BYTES
-                            .saturating_add(bounded::dict_term_bytes(dict, id))
-                            .saturating_add(*pat_bytes);
-                        if bounded::substituted_refused(run, list) {
-                            continue;
-                        }
-                        let oxrdf::Term::Literal(l) = dict.term(id) else {
-                            continue;
-                        };
-                        let Some(cap) = re.captures(l.value()).and_then(|c| c.get(1)) else {
-                            continue;
-                        };
-                        if refused_term(
-                            run,
-                            run,
-                            Derived::Result(Func::Scrape),
-                            bounded::string_term_bytes(l.value().len()),
-                            || bounded::string_term_bytes(cap.len()),
-                        ) {
-                            continue;
-                        }
-                        let lit = dict.intern_lit(cap.as_str(), XSD_STRING, None);
-                        if self.unify_out(&mut row, *o, *out_bound, lit) {
-                            next.push(row);
-                        }
-                    }
-                    rows = next;
-                }
-            }
-            if rows.is_empty() {
-                return;
-            }
-        }
-        // The rule's firings, charged before any conclusion is instantiated.
-        if !work.charge(rows.len().saturating_mul(rule.conclusion.len()), run) {
-            return;
-        }
-        for r in &rows {
-            for c in &rule.conclusion {
-                let g = [
-                    self.resolve(c[0], r),
-                    self.resolve(c[1], r),
-                    self.resolve(c[2], r),
-                ];
-                if !store.all.contains(&g) {
-                    out.push(g);
-                }
-            }
-        }
-    }
-
-    /// Store-scoped negation as an ANTI-join: run the inner pattern seeded from the
-    /// current rows through the SAME join machinery (full store, never the delta),
-    /// reset this negation's wildcard slots on every surviving sub-row so it projects
-    /// back onto the outer row it came from, and drop the outer rows that matched.
-    fn anti_join(
-        &self,
-        rows: Vec<Row>,
-        pats: &[PatternStep],
-        wildcards: &[usize],
-        store: &FactStore,
-        width: usize,
-        work: (&Truncation, &bounded::JoinWork),
-    ) -> Vec<Row> {
-        if rows.is_empty() {
-            return rows;
-        }
-        let mut sub = rows.clone();
-        for p in pats {
-            let cands = self.candidates(p, store, None);
-            sub = join_pattern(&sub, p, &cands, width, work);
-            if sub.is_empty() {
-                return rows; // nothing matches anywhere: notIncludes holds for every row
-            }
-        }
-        let mut matched: FxHashSet<Row> = FxHashSet::default();
-        for mut r in sub {
-            for &w in wildcards {
-                r[w] = NO_ID;
-            }
-            matched.insert(r);
-        }
-        rows.into_iter().filter(|r| !matched.contains(r)).collect()
-    }
-}
-
-/// One pattern join: drive the SHARED substrate hash-join kernels — the binding rows are
-/// the build side, the candidate facts the probe side — then reshape each combined row
-/// (`bindings ++ [s, p, o]`) back into the full-width slot layout by writing the new
-/// variables' columns (a repeated new variable within the atom becomes an equality
-/// check). This is the reasoner's thin layout adapter over the generic kernels, the same
-/// pattern as `crate::substrate_join` — no third join implementation.
-///
-/// Every row the kernel emits is charged to the round's join-work allowance
-/// ([`bounded::JoinWork`]). The kernel checks the rows left once per candidate fact it
-/// probes ([`bounded::RowsLeft`]), so it stops at most one candidate's matches past the
-/// allowance; the rows are then charged in one batch, which refuses the run exactly when
-/// they pass it.
-fn join_pattern(
-    rows: &[Row],
-    p: &PatternStep,
-    cands: &[Row],
-    width: usize,
-    (run, work): (&Truncation, &bounded::JoinWork),
-) -> Vec<Row> {
-    if rows.is_empty() || cands.is_empty() {
-        return Vec::new();
-    }
-    let keys = JoinKeys {
-        key_cols: p.key_cols.clone(),
-        right_only: Vec::new(),
-    };
-    let tables = vec![sjoin::build_table(rows, &keys)];
-    let probe_only: Vec<usize> = vec![0, 1, 2];
-    let mut combined: Vec<Row> = Vec::new();
-    sjoin::hash_probe_serial(
-        cands,
-        &keys,
-        rows,
-        &tables,
-        &probe_only,
-        &work.kernel_view(),
-        &mut combined,
-    );
-    if !work.charge(combined.len(), run) {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(combined.len());
-    'row: for c in &combined {
-        let (b, f) = c.split_at(width);
-        let mut row = Row::from_slice(b);
-        for &(v, i) in &p.new_writes {
-            if row[v] != NO_ID && row[v] != f[i] {
-                continue 'row; // repeated new variable in one atom must agree
-            }
-            row[v] = f[i];
-        }
-        out.push(row);
-    }
-    out
-}
-
-/// Whether `string:concatenation` over `args` (resolved to ids by `resolve`) is
-/// refused for its size, sized from the dictionary's borrowed records before anything is
-/// built and in the text engine's order: the `( … )` argument list it would substitute,
-/// then the result ([`super::concat_piece_bound`], and only past the limit the exact
-/// [`super::concat_piece_len`]). The refusal is recorded on `run`.
-fn concat_refused(
-    dict: &Dict,
-    args: &[CTerm],
-    resolve: impl Fn(CTerm) -> Id,
-    run: &Truncation,
-) -> bool {
-    let ids = || args.iter().map(|a| resolve(*a));
-    let list = ids()
-        .map(|id| bounded::dict_term_bytes(dict, id))
-        .fold(bounded::TERM_NODE_BYTES, usize::saturating_add);
-    if bounded::substituted_refused(run, list) {
-        return true;
-    }
-    let bound = ids()
-        .map(|id| {
-            if is_inline(id) {
-                return super::concat_piece_bound("", Some(super::parser::XSD_INTEGER));
-            }
-            match dict.term_parts(id) {
-                TermParts::Iri { prefix, suffix } => {
-                    prefix.len().saturating_add(super::concat_piece_bound(suffix, None))
-                }
-                TermParts::Lit {
-                    value, datatype, ..
-                } => super::concat_piece_bound(value, Some(datatype)),
-                TermParts::Blank(_) | TermParts::Triple(_) => 0,
-            }
-        })
-        .fold(0usize, usize::saturating_add);
-    let exact = || {
-        ids()
-            .map(|id| model_term(dict, id).and_then(|t| super::concat_piece_len(&t)).unwrap_or(0))
-            .fold(0usize, usize::saturating_add)
-    };
-    refused_term(
-        run,
-        run,
-        Derived::Result(Func::Concat),
-        bounded::string_term_bytes(bound),
-        || bounded::string_term_bytes(exact()),
-    )
-}
-
-/// The text engine's term for an IRI or literal `id` (`None` for any other term).
-fn model_term(dict: &Dict, id: Id) -> Option<Term> {
-    match dict.term(id) {
-        oxrdf::Term::NamedNode(n) => Some(Term::Iri(n.into_string())),
-        oxrdf::Term::Literal(l) => Some(Term::Lit(
-            l.value().to_owned(),
-            l.datatype().as_str().to_owned(),
-            l.language().map(str::to_owned),
-        )),
-        _ => None,
-    }
-}
-
-/// `string:concatenation` argument coercion: IRIs coerce to their text, typed literals
-/// to their canonical VALUE string (`"0"^^xsd:boolean` → `"false"`, `"07"^^xsd:integer`
-/// → `"7"`) through the text engine's own [`super::concat_piece`], everything else to its
-/// lexical form; a blank-node argument fails the premise.
-fn concat_push(dict: &Dict, id: Id, s: &mut String) -> bool {
-    match dict.term(id) {
-        oxrdf::Term::NamedNode(n) => {
-            s.push_str(n.as_str());
-            true
-        }
-        oxrdf::Term::Literal(l) => {
-            let dt = l.datatype().as_str();
-            match dt.strip_prefix("http://www.w3.org/2001/XMLSchema#") {
-                Some("boolean" | "integer" | "decimal" | "float" | "double") => {
-                    let t = Term::Lit(l.value().to_string(), dt.to_string(), None);
-                    match super::concat_piece(&t) {
-                        Some(piece) => s.push_str(&piece),
-                        None => return false,
-                    }
-                }
-                _ => s.push_str(l.value()),
-            }
-            true
-        }
-        _ => false, // blank node / triple term argument: the premise fails (engine parity)
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::kernel::triple_components;
     use super::*;
     use oxrdf::NamedNode;
+    use rustc_hash::FxHashSet;
+    use sparq_core::dict::NO_ID;
 
     /// The closure of `facts_src` + `rules_src` through BOTH engines, as sets of
     /// N-Triples-formatted strings (dictionary-independent), asserted EQUAL.

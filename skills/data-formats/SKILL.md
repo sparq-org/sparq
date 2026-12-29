@@ -61,6 +61,9 @@ in the same microsecond still need the full comparison. Legacy `Timeline`/`Tempo
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
+For a parsed `ExactTemporal` value `t`, use `(t.kind as u8, t.timeline.equality_key())`
+as a hash key for equality. It includes timezone presence, whole seconds adjusted for
+any offset, and fractional digits with trailing zeros removed.
 Malformed Unicode returns `None` without slicing panics. `dateTimeStamp` requires a timezone.
 Raw RDF temporal literals undergo no XML preprocessing; string casts are separate constructors.
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
@@ -186,6 +189,7 @@ Add the dependency (HDT is a separate, native-only crate):
 # Cargo.toml
 [dependencies]
 sparq-core = "0.1"            # default features include `parallel` (native)
+sparq-codec = "0.1"           # OPTIONAL — only if you load .gz / .bz2 / .zst files
 sparq-hdt  = "0.1"            # OPTIONAL — only if you load .hdt archives
 # To filter an HDT during its SPO decode instead of building the full Graph:
 # sparq-hdt = { version = "0.1", features = ["load-filter"] }
@@ -486,6 +490,25 @@ pub fn graph_from_reader_timed<R: BufRead>(reader: R, t: &mut StageTimings) -> R
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 ```
 
+`sparq-codec`, compressed files for any loader that takes a reader:
+
+```rust
+#[non_exhaustive] pub enum Codec { Gzip, Bzip2, Zstd }
+impl Codec { pub fn from_path(path: impl AsRef<Path>) -> Option<Codec> }  // .gz .bz2 .zst .zstd, any case
+pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.nt.gz" -> ("a.nt", Gzip)
+
+// READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
+// an empty or cut-off file as truncated when its name says it is compressed.
+pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
+
+// WRITE: `None` passes bytes through. `finish` writes the trailer.
+impl<W: Write> Writer<W> {
+    pub fn new(inner: W, codec: Option<Codec>) -> io::Result<Self>;
+    pub fn finish(self) -> io::Result<W>;
+}
+```
+
 ## Common recipes
 
 **1. Load a compressed N-Triples dump with the fast parallel streaming path.**
@@ -493,9 +516,7 @@ Decompress on the fly and parse in parallel without ever holding the full text:
 
 ```rust
 use sparq_core::Graph;
-let file = std::fs::File::open("dump.nt.gz")?;
-let reader = flate2::read::MultiGzDecoder::new(file);     // .bz2 -> bzip2::read::MultiBzDecoder
-                                                          // .zst -> zstd::stream::read::Decoder::new
+let reader = sparq_codec::open("dump.nt.gz")?;            // gzip, bzip2, zstd or plain, by content
 let g = Graph::load_reader_parallel(reader, "ntriples")?; // N-Triples gets the pipelined parser
 ```
 
@@ -539,7 +560,7 @@ assert_eq!(label_stats.triples, labels.len());
 
 ```rust
 use std::path::Path;
-let reader = flate2::read::MultiGzDecoder::new(std::fs::File::open("huge.nt.gz")?);
+let reader = sparq_codec::open("huge.nt.gz")?;
 // stream-parse + external-sort the six permutations onto disk; ~16M triples per spill run:
 sparq_core::Graph::build_external(reader, "ntriples", Path::new("/data/idx"), 16_000_000)?;
 let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexes memory-mapped

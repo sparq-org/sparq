@@ -631,6 +631,12 @@ jobs:
         run: cargo build -p sparq-dl-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-dl-wasm, deny warnings)
         run: cargo clippy -p sparq-dl-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      # The post-quantum answer bindings. Not in wasm-deps-guard.sh: the proof stack
+      # links rayon, which runs on the calling thread on wasm32.
+      - name: Build sparq-zk-exact-wasm for the browser target
+        run: cargo build -p sparq-zk-exact-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-zk-exact-wasm, deny warnings)
+        run: cargo clippy -p sparq-zk-exact-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # The ODRL evaluator bundle behind the site's usage-control demo. One feature state.
       - name: Build sparq-policy-wasm for the browser target
         run: cargo build -p sparq-policy-wasm --target wasm32-unknown-unknown

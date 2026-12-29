@@ -1221,6 +1221,17 @@ class RealMetadataShapeTests(unittest.TestCase):
                 self.assertIn(seed, ws.members,
                               f"{lane} seed {seed!r} is not a workspace member")
 
+    def test_exact_bindings_select_wasm_directly_and_through_whir(self):
+        import tomllib
+        seeds = cs._LANE_SEEDS["wasm"]
+        self.assertEqual(tomllib.loads(MAP_FILE.read_text())["lanes"]["wasm"], seeds)
+        for crate in ("sparq-zk-exact-wasm", "sparq-zk-exact", "sparq-whir"):
+            with self.subTest(crate=crate):
+                sel = cs.select([f"crates/{crate}/src/lib.rs"], self.meta)
+                self.assertEqual(sel.mode, "selected")
+                self.assertIn("sparq-zk-exact-wasm", sel.affected)
+                self.assertTrue(cs.lane_runs(sel, seeds))
+
     def test_policy_bundle_runs_wasm(self):
         for crate in ("sparq-policy-wasm", "sparq-policy"):
             with self.subTest(crate=crate):
