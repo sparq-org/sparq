@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile as execFileCallback, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+
+const execFile = promisify(execFileCallback);
 
 export function equalArtifacts(wasm, native) {
   assert.deepEqual(wasm.abi, native.abi, 'compiler ABI differs');
@@ -57,58 +60,72 @@ export function agreementCacheInputs(nargo, bb, crsPins) {
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
 
-export function checkPrograms(claims, { directory, prepare, check, cache }) {
-  const results = [], failures = [], programs = new Map();
+export async function checkPrograms(claims, { directory, prepare, check, cache, jobs = 1 }) {
+  const programs = new Map(), outcomes = [];
   for (const claim of claims) {
     let generated;
-    const step = (name, fn) => {
-      try { return fn(); } catch (error) {
+    const step = async (name, fn) => {
+      try { return await fn(); } catch (error) {
         const tail = String(error?.stderr || '').trim().split('\n').slice(-3).join(' | ');
         const message = tail || (error?.message ?? String(error));
         throw new Error(`compiler agreement ${claim.id} (${generated?.name ?? 'unknown program'}): ${name}: ${message}`, { cause: error });
       }
     };
     try {
-      const sourceHash = step('generate program', () => {
+      const sourceHash = await step('generate program', () => {
         generated = prepare(claim);
         return hash('sha256', JSON.stringify(generated.files));
       });
       const previous = programs.get(generated.name);
       if (previous) {
-        step('plan source identity', () => assert.equal(previous.sourceHash, sourceHash, 'one plan hash generated different programs'));
-        if (previous.result) results.push({ case: claim.id, ...previous.result });
+        await step('plan source identity', () => assert.equal(previous.sourceHash, sourceHash, 'one plan hash generated different programs'));
+        outcomes.push({ claim, program: previous });
         continue;
       }
-      const program = { sourceHash };
+      const program = { sourceHash, generated, step };
       programs.set(generated.name, program);
-      const cached = step('read agreement cache', () => cache?.read(sourceHash));
-      const work = step('prepare evidence directory', () => {
-        mkdirSync(directory, { recursive: true });
-        return mkdtempSync(join(directory, '.compiler-agreement-'));
-      });
-      try {
-        const result = cached ?? check(work, generated, sourceHash, step);
-        step('write agreement evidence', () => {
-          writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result));
-          const evidence = join(directory, generated.name);
-          rmSync(evidence, { recursive: true, force: true });
-          renameSync(work, evidence);
-        });
-        if (!cached) step('write agreement cache', () => cache?.write(result));
-        program.result = result;
-        results.push({ case: claim.id, ...result });
-      } finally {
-        step('clean evidence directory', () => rmSync(work, { recursive: true, force: true }));
-      }
+      outcomes.push({ claim, program, owner: true });
     } catch (error) {
-      failures.push(error.message);
+      outcomes.push({ failure: error.message });
     }
+  }
+  const run = async ({ sourceHash, generated, step }) => {
+    const cached = await step('read agreement cache', () => cache?.read(sourceHash));
+    const work = await step('prepare evidence directory', () => {
+      mkdirSync(directory, { recursive: true });
+      return mkdtempSync(join(directory, '.compiler-agreement-'));
+    });
+    try {
+      const result = cached ?? await check(work, generated, sourceHash, step);
+      await step('write agreement evidence', () => {
+        writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result));
+        const evidence = join(directory, generated.name);
+        rmSync(evidence, { recursive: true, force: true });
+        renameSync(work, evidence);
+      });
+      if (!cached) await step('write agreement cache', () => cache?.write(result));
+      return result;
+    } finally {
+      await step('clean evidence directory', () => rmSync(work, { recursive: true, force: true }));
+    }
+  };
+  // Programs are independent of each other: each has its own directory and processes.
+  const queue = programs.values();
+  await Promise.all(Array.from({ length: jobs }, async () => {
+    for (const program of queue) {
+      try { program.result = await run(program); } catch (error) { program.failure = error.message; }
+    }
+  }));
+  const results = [], failures = [];
+  for (const { claim, program, owner, failure } of outcomes) {
+    if (program?.result) results.push({ case: claim.id, ...program.result });
+    else if (failure || owner) failures.push(failure ?? program.failure);
   }
   if (failures.length) throw new Error(`compiler agreement failures:\n${failures.join('\n')}`);
   return results;
 }
 
-export async function agreement({ root, directory, nargo, bb }) {
+export async function agreement({ root, directory, nargo, bb, jobs }) {
   const summaryPath = join(directory, 'compiler-agreement.json');
   rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
@@ -134,8 +151,8 @@ export async function agreement({ root, directory, nargo, bb }) {
   };
   const cacheDir = process.env.SPARQ_QUERY_AGREEMENT_CACHE;
   const cache = cacheDir ? agreementCache(cacheDir, agreementCacheInputs(nargo, bb, crsPins), expectedStatus) : undefined;
-  const check = (work, generated, sourceHash, step) => {
-    step('stage sources', () => {
+  const check = async (work, generated, sourceHash, step) => {
+    await step('stage sources', () => {
       for (const [name, text] of Object.entries(generated.files)) {
         const path = join(work, name);
         mkdirSync(dirname(path), { recursive: true });
@@ -144,33 +161,33 @@ export async function agreement({ root, directory, nargo, bb }) {
     });
     const artifactPath = join(work, 'target', generated.name + '.json');
     const crs = new URL('../assets/crs/', import.meta.url).pathname;
-    step('native compile', () => execFileSync(nargo, ['compile'], { cwd: work, stdio: 'pipe', env: { ...process.env, RAYON_NUM_THREADS: '1' } }));
-    const circuitSize = step('native gate count', () => { const out = execFileSync(bb, ['gates', '-b', artifactPath, '-s', 'ultra_honk', '-t', 'noir-recursive'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); return JSON.parse(out.slice(out.indexOf('{'))).functions[0].circuit_size; });
+    await step('native compile', () => execFile(nargo, ['compile'], { cwd: work, env: { ...process.env, RAYON_NUM_THREADS: '1' } }));
+    const circuitSize = await step('native gate count', async () => { const { stdout: out } = await execFile(bb, ['gates', '-b', artifactPath, '-s', 'ultra_honk', '-t', 'noir-recursive']); return JSON.parse(out.slice(out.indexOf('{'))).functions[0].circuit_size; });
     const status = expectedStatus(circuitSize);
     const result = status => ({ status, sourceHash, circuitSize });
     // A program larger than the bundled CRS is beyond this package's capacity: the
     // prover refuses it, so no agreement is claimed and the summary counts it.
     if (status === 'exceeds-package-crs') return result(status);
-    step('native verification key', () => execFileSync(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { stdio: 'pipe', env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
+    await step('native verification key', () => execFile(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
     // Key agreement is claimed up to the WebAssembly prover bound; larger programs
     // (which that backend refuses) need ABI and bytecode agreement and a native key.
     const keyed = status === 'agreement';
-    const compile = () => execFileSync(process.execPath, [new URL('./compiler-agreement-case.mjs', import.meta.url).pathname, work, generated.name, join(work, 'vk'), work, ...(keyed ? [] : ['compile-only'])], { stdio: 'pipe' });
-    if (keyed) step('WebAssembly compile and key', compile);
+    const compile = () => execFile(process.execPath, [new URL('./compiler-agreement-case.mjs', import.meta.url).pathname, work, generated.name, join(work, 'vk'), work, ...(keyed ? [] : ['compile-only'])]);
+    if (keyed) await step('WebAssembly compile and key', compile);
     else {
       // Above the prover bound the WebAssembly compiler can run out of its 32-bit
       // memory. Only that trap is tolerated, and the program keeps its native key
       // with no agreement claim; any other failure still fails the ratchet.
       let trapped = false;
-      step('WebAssembly compile', () => { try { compile(); } catch (error) { if (/^WebAssembly compile: RuntimeError: (unreachable|memory access out of bounds|Out of memory)/m.test(String(error.stderr || ''))) trapped = true; else throw error; } });
+      await step('WebAssembly compile', async () => { try { await compile(); } catch (error) { if (/^WebAssembly compile: RuntimeError: (unreachable|memory access out of bounds|Out of memory)/m.test(String(error.stderr || ''))) trapped = true; else throw error; } });
       if (trapped) return result('native-key-wasm-compiler-trap');
     }
-    step('bytecode and ABI agreement', () => equalArtifacts(JSON.parse(readFileSync(join(work, 'wasm-program.json'))), JSON.parse(readFileSync(artifactPath))));
-    if (keyed) step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
+    await step('bytecode and ABI agreement', () => equalArtifacts(JSON.parse(readFileSync(join(work, 'wasm-program.json'))), JSON.parse(readFileSync(artifactPath))));
+    if (keyed) await step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
     return result(status);
   };
   const claims = manifest.cases.filter(c => c.status === 'passing');
-  const results = checkPrograms(claims, {
+  const results = await checkPrograms(claims, {
     directory,
     prepare(claim) {
       const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
@@ -179,6 +196,7 @@ export async function agreement({ root, directory, nargo, bb }) {
     },
     check,
     cache,
+    jobs,
   });
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;

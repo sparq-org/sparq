@@ -3,12 +3,13 @@
 // This is the runner-state-helper demo the bead's acceptance calls out: it must pass
 // `--repeat-each=5 --retries=0` (npm run test:e2e:stress). It exercises the whole foundation on a
 // WASM-FREE, deterministic surface (the home hero runner's server-rendered idle-preview state), so
-// it runs on the light site-e2e CI lane with no wasm bundle and is inherently repeatable:
+// it needs no wasm bundle and is inherently repeatable:
 //   * the runner-state waiter reaches "idle-preview" via a stable, role/text anchor (no sleep);
 //   * the hermetic layer recorded ZERO external requests (the zero-network invariant, in miniature);
-//   * the frozen clock pins Date across a reload; the seeded PRNG is reproducible across a reload.
+//   * the frozen clock pins Date across a reload; the seeded PRNG is reproducible across a reload;
+//   * app-ready never means the document that the coi-serviceworker is about to reload.
 // Design of record: research/web-gui-test-program.md §1.
-import { test, expect, BasePage, FROZEN_TIME } from "./index";
+import { test, expect, BasePage, FROZEN_TIME, waitForAppReady } from "./index";
 
 test.describe("E2E foundation (determinism harness + hermetic network)", () => {
   test("home reaches the idle-preview runner state with zero external network", async ({
@@ -61,5 +62,24 @@ test.describe("E2E foundation (determinism harness + hermetic network)", () => {
     expect(second).toEqual(first);
     // And it is actually the PRNG, not a constant: the three draws differ.
     expect(new Set(first).size).toBe(3);
+  });
+
+  test("app-ready waits out a reload that is pending on a claimed document", async ({ page }) => {
+    // Hold the shim's reload, so that the outgoing document stays claimed for as long as we look.
+    await page.addInitScript("window.coi = { doReload: () => {} };");
+    await page.goto("", { waitUntil: "domcontentloaded" });
+    let ready = false;
+    const barrier = waitForAppReady(page).then(() => (ready = true));
+    await page.waitForFunction(() => navigator.serviceWorker.controller != null);
+    await expect(page.locator("[data-app-ready]").first()).toBeAttached();
+    // Two frames on, a barrier that is content with a controller has returned.
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    expect(ready).toBe(false);
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await barrier;
+    expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
   });
 });

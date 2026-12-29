@@ -60,9 +60,11 @@ class CiTests(unittest.TestCase):
         self.assertIn('cargo check --locked -p sparq-conformance --example proof_corpus', workflow)
         self.assertIn('cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator-model --features evaluate --example proof_bindings', workflow)
         self.assertIn('timeout-minutes: 20', workflow)
-        self.assertEqual(workflow.count('- "bench/zk-bindings/**"'), 2)
-        self.assertEqual(workflow.count('- "zk/sparql-evaluator/model/**"'), 2)
-        self.assertEqual(workflow.count('- "crates/sparq-conformance/examples/proof_corpus.rs"'), 2)
+        # The push to main keeps the full input set; the pull_request filter is narrower.
+        push = workflow.split('\n  push:\n', 1)[1].split('\npermissions:', 1)[0]
+        for path in ('bench/zk-bindings/**', 'zk/sparql-evaluator/model/**',
+                     'crates/sparq-conformance/examples/proof_corpus.rs'):
+            self.assertIn(f'- "{path}"', push)
         self.assertIn('if-no-files-found: error', workflow)
         self.assertIn('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9', workflow)
 
