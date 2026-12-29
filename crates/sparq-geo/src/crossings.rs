@@ -32,11 +32,11 @@ const MAX_WORK: usize = 500_000_000;
 const NEAR_PAIR_WORK: usize = 100;
 /// The most parts that the columns of a large overlay may cut the segments into, and the
 /// most pairs of parts of one column that overlap along y.
-const MAX_COLUMN_PARTS: usize = 5_000_000;
-const MAX_COLUMN_PAIRS: usize = 2_000_000_000;
+const MAX_COLUMN_PARTS: u64 = 5_000_000;
+const MAX_COLUMN_PAIRS: u64 = 2_000_000_000;
 /// `i_overlay` compares all pairs again, up to about this often, while it has to round
 /// the crossings.
-const ROUNDS: usize = 10;
+const ROUNDS: u64 = 10;
 /// The work for a polygon that a line is clipped to: for each segment, for each pair with
 /// touching bounding boxes, and for each crossing, which costs more if there are many.
 /// Every line repeats it.
@@ -237,7 +237,7 @@ fn overlay_sweep(
 
 /// Checks the parts of `lines` in each column, also those that the sweep does not visit:
 /// `i_overlay` compares the ones that overlap along y.
-fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
+fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<u64, GeoError> {
     if columns == 0.0 {
         return Ok(0);
     }
@@ -250,7 +250,7 @@ fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
     let step = width / columns.floor();
     let column = |x: f64| ((x - left) / step) as usize;
     let range = |l: &Line<f64>| column(l.start.x.min(l.end.x))..=column(l.start.x.max(l.end.x));
-    let parts: usize = lines.iter().map(|l| range(l).count()).sum();
+    let parts: u64 = lines.iter().map(|l| range(l).count() as u64).sum();
     if parts > MAX_COLUMN_PARTS {
         return Err(too_complex());
     }
@@ -274,11 +274,11 @@ fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
             spans[i].push((y.min(z), y.max(z)));
         }
     }
-    let mut pairs = 0;
+    let mut pairs = 0_u64;
     for spans in &mut spans {
         spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         for (i, span) in spans.iter().enumerate() {
-            pairs += spans[i + 1..].partition_point(|s| s.0 <= span.1);
+            pairs += spans[i + 1..].partition_point(|s| s.0 <= span.1) as u64;
         }
     }
     if pairs > MAX_COLUMN_PAIRS {

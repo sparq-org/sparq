@@ -96,3 +96,29 @@ fn browser_location_examples_match_the_native_index() {
         assert_eq!(sample["index"][i]["hits"], json!(hits));
     }
 }
+
+#[wasm_bindgen_test]
+fn an_overlay_over_the_limit_is_refused() {
+    // Tall, narrow teeth that all fall in one column of the work estimate.
+    let teeth = 25_500;
+    let mut ring = String::from("0 -1");
+    for i in 0..teeth {
+        let (a, b) = (
+            (f64::from(i) + 0.25) / f64::from(teeth),
+            (f64::from(i) + 0.75) / f64::from(teeth),
+        );
+        ring.push_str(&format!(",{a} 0,{a} 0.0002,{b} 0.0002,{b} 0"));
+    }
+    let data = GeoDataset::new(
+        &format!("<urn:a> <urn:wkt> \"POLYGON(({ring},400 0,400 -1,0 -1))\"^^<{WKT_LITERAL}> ."),
+        "turtle",
+    )
+    .ok()
+    .unwrap();
+    let query = format!(
+        "PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
+         SELECT ?u {{ ?s ?p ?g BIND(geof:union(?g, \"POLYGON((500 0,501 0,500 1,500 0))\"^^<{WKT_LITERAL}>) AS ?u) }}"
+    );
+    let result: Value = serde_json::from_str(&data.query(&query, false).ok().unwrap()).unwrap();
+    assert_eq!(result["results"]["bindings"], json!([{}]));
+}
