@@ -1,6 +1,7 @@
 import { GEO_QUERIES } from "../src/lib/geosparql";
 import { checkDataset, liveExamples } from "./support/dataset-demo";
-import { expect, expectRows, requiresBundle, test } from "./support/surface-demo";
+import { test as networkTest } from "./support/fixtures";
+import { expect, expectRows, openDemo, requiresBundle, test } from "./support/surface-demo";
 
 requiresBundle("geo/sparq_geo_wasm_bg.wasm");
 test.use({ serviceWorkers: "block" });
@@ -26,4 +27,20 @@ test("GeoSPARQL runs the samples and highlights only features returned by an edi
 
 test("GeoSPARQL recovers from errors and fits on a phone", async ({ page }) => {
   await checkDataset(page, "geosparql");
+});
+
+// The deliberate 404 logs a resource error in the browser.
+networkTest("Retry loads the live demo after a missing glue module", async ({ page }) => {
+  const urls: string[] = [];
+  await page.route(/\/wasm\/geo\/[^/]+\.js(?:\?.*)?$/, (route) => {
+    urls.push(route.request().url());
+    return urls.length === 1 ? route.fulfill({ status: 404 }) : route.continue();
+  });
+  const demo = await openDemo(page, "geosparql");
+  await expect(demo.locator('[data-dataset-state="captured"]')).toBeVisible();
+  await demo.getByRole("button", { name: "Retry" }).click();
+  await expect(demo.locator('[data-dataset-state="live"]')).toBeVisible();
+  expect(urls).toEqual([urls[0], urls[0] + "?retry=1"]);
+  await demo.getByRole("button", { name: "Run", exact: true }).click();
+  await expectRows(demo.locator("[data-geo-result]"), GEO_QUERIES[0].rows);
 });

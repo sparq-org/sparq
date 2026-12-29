@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use sparq_geo::{
     gml::parse_gml_for_drawing,
     parse_geometry_literal,
-    reproject::to_crs84,
+    reproject::to_crs84_for_drawing,
     vocab::{GML_LITERAL, WKT_LITERAL},
 };
 
@@ -35,15 +35,7 @@ pub(super) fn geojson(value: &str, datatype: &str) -> Result<Value, String> {
     if datatype == WKT_LITERAL {
         check_wkt(value, points)?;
     }
-    let geo = to_crs84(&parsed).map_err(|e| e.to_string())?;
-    for c in geo.geometry.coords_iter() {
-        if !(-180.0..=180.0).contains(&c.x) || !(-90.0..=90.0).contains(&c.y) {
-            return Err(format!(
-                "Longitude or latitude out of range ({}, {})",
-                c.x, c.y
-            ));
-        }
-    }
+    let geo = to_crs84_for_drawing(&parsed).map_err(|e| e.to_string())?;
     geometry(&geo.geometry)
 }
 
@@ -161,6 +153,68 @@ mod tests {
         .unwrap();
         assert!((mercator["coordinates"][0].as_f64().unwrap() - 1.0).abs() < 1e-8);
         assert!(mercator["coordinates"][1].as_f64().unwrap().abs() < 1e-8);
+    }
+
+    #[test]
+    fn geographic_source_must_not_wrap() {
+        for point in ["2 480", "98 2"] {
+            let value = format!("<http://www.opengis.net/def/crs/EPSG/0/4258> POINT({point})");
+            assert!(geojson(&value, WKT_LITERAL).is_err(), "{point}");
+        }
+    }
+
+    #[test]
+    fn mercator_source_must_be_inside_the_world_square() {
+        for point in ["1e9 0", "0 -20037509", "-20037509 0", "0 20037509"] {
+            let value = format!("<http://www.opengis.net/def/crs/EPSG/0/3857> POINT({point})");
+            assert!(geojson(&value, WKT_LITERAL).is_err(), "{point}");
+        }
+        assert!(geojson(
+            "<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(20037508.342789244 0)",
+            WKT_LITERAL
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn projected_points_must_round_trip() {
+        for (code, point) in [
+            (32631, "500000 5300000"),
+            (27700, "530000 180000"),
+            (2154, "700000 6600000"),
+        ] {
+            let value = format!("<http://www.opengis.net/def/crs/EPSG/0/{code}> POINT({point})");
+            geojson(&value, WKT_LITERAL).unwrap();
+        }
+        assert!(geojson(
+            "<http://www.opengis.net/def/crs/EPSG/0/32631> POINT(500000 40000000)",
+            WKT_LITERAL
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gml_epsg_aliases_keep_query_axis_order() {
+        for name in [
+            "urn:ogc:def:crs:EPSG:6.6:4326",
+            "http://www.opengis.net/gml/srs/epsg.xml#4326",
+        ] {
+            let value = format!(r#"<Point srsName="{name}"><pos>48 2</pos></Point>"#);
+            let parsed = sparq_geo::parse_gml_literal(&value).unwrap();
+            assert_eq!(
+                geojson(&value, GML_LITERAL).unwrap(),
+                geometry(&parsed.geometry).unwrap()
+            );
+        }
+        for name in [
+            "urn:ogc:def:crs:EPSG:6.6:3857",
+            "http://www.opengis.net/gml/srs/epsg.xml#3857",
+        ] {
+            let value =
+                format!(r#"<Point srsName="{name}"><pos>111319.49079327357 0</pos></Point>"#);
+            let point = geojson(&value, GML_LITERAL).unwrap();
+            assert!((point["coordinates"][0].as_f64().unwrap() - 1.0).abs() < 1e-8);
+        }
     }
 
     #[test]

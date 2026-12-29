@@ -24,8 +24,10 @@ invalid shapes, ambiguous or unsupported coordinate systems, and literals over
 1 MiB or 10,000 points throw errors. Call `dataset.free()` when finished.
 
 In Rust, `sparq_geo::gml::parse_gml_for_drawing(lex)` adds checks for conflicting
-positions, mixed CRSs and open linear rings. Use `reproject::to_crs84` on the
-returned geometry before plotting. Ordinary queries still use `parse_gml_literal`.
+positions, mixed CRSs and open linear rings. It reads GML 2 comma groups as
+tuples and drops extra ordinates. Ordinary queries keep the legacy pair grouping.
+Use `reproject::to_crs84_for_drawing` before plotting to check geographic and
+Web Mercator bounds and reject other projections that fail a round trip.
 
 Query entry points and structural rewrites retain VERSION announcements;
 see the [version-pinned EBV rules](../sparql-query/ebv-dialects.md). Unsupported

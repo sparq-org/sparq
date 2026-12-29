@@ -24,6 +24,9 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
 - The runtime loader: `loadSparq(opts?)` / `prewarmSparq(opts?)` — single cold-start, with a
   configurable `basePath` (defaulted from `NEXT_PUBLIC_BASE_PATH` ?? `"/sparq"` so the site is
   unchanged; a desktop GUI passes its own `tauri://` / `file://` origin).
+- `initWasm(glue, wasm)` initializes a runtime bundle. Retrying a failed load
+  changes the glue URL and keeps the explicit wasm URL. After a dataset traps,
+  discard its handles and call the dataset loader again for a fresh instance.
 - The framework-agnostic query helpers: `matchQuads`, `countQuads`, `streamQueryRows`,
   `sparqShaclValidate`, `formatTerm`.
 - `await loadGeoDataset(basePath)` and `await loadVectorDataset(basePath)` load the

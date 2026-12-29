@@ -43,6 +43,9 @@
 // surface cannot drift from the engine binding. A `.js` specifier resolves to the sibling
 // `.d.ts` under `moduleResolution: "bundler"`; this is a type-only import (nothing emitted).
 
+import { initWasm } from "./wasm-glue.js";
+export { initWasm };
+
 import type {
   Store as GeneratedStore,
   SolutionCursor as GeneratedSolutionCursor,
@@ -448,15 +451,9 @@ export async function loadSparq(opts: LoadSparqOptions = {}): Promise<WasmStoreC
       // site always fetches the content-addressed glue+wasm pair.
       const gluePath = await resolveWasmAsset("sparq_wasm.js", base);
       const wasmPath = await resolveWasmAsset("sparq_wasm_bg.wasm", base);
-      // webpackIgnore keeps the glue out of the bundle: it's fetched as a plain ESM
-      // module from the static asset root at runtime.
-      const mod = (await import(/* webpackIgnore: true */ gluePath)) as WasmModule;
       const origin =
         typeof window !== "undefined" ? window.location.origin : undefined;
-      await mod.default({
-        module_or_path: origin ? new URL(wasmPath, origin) : wasmPath,
-      });
-      return mod;
+      return initWasm<WasmModule>(gluePath, origin ? new URL(wasmPath, origin) : wasmPath);
     })();
     modulePromise.catch(() => {
       modulePromise = null; // allow retry on transient failure

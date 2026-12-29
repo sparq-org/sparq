@@ -30,13 +30,18 @@ test("dataset loaders resolve both assets, retry failures and share only initial
     manifest[`${stem}_bg.wasm`] = `${name}-test.wasm`;
     await mkdir(join(dir, "wasm", name));
     await writeFile(join(dir, "wasm", name, `${name}-test.js`), `
-      let calls = 0;
+      window.${name} ??= 0;
       export class ${key} {
-        constructor() { this.calls = calls; }
+        constructor() { this.calls = window.${name}; this.url = import.meta.url; }
+        query(text) {
+          if (text === "trap") throw new WebAssembly.RuntimeError();
+          throw new Error("invalid query");
+        }
+        free() { throw Error("called broken instance"); }
       }
       export default ({ module_or_path }) => {
         if (module_or_path.href !== "${base}/wasm/${name}/${name}-test.wasm") throw Error("wrong URL");
-        if (++calls === 1) throw Error("unavailable");
+        if (++window.${name} === 1) throw Error("unavailable");
       };
     `);
     await assert.rejects(load(base), /unavailable/);
@@ -45,5 +50,32 @@ test("dataset loaders resolve both assets, retry failures and share only initial
     assert.equal(first.name, key);
     assert.notEqual(new first(), new second());
     assert.equal(new first().calls, 2);
+    const dataset = new first();
+    assert.equal(dataset.url, `${base}/wasm/${name}/${name}-test.js?retry=1`);
+    assert.throws(() => dataset.query("bad"), /invalid query/);
+    assert.equal(await load(base), first);
+    assert.throws(() => dataset.query("trap"), /reload the page/i);
+    dataset.free();
+    const fresh = await load(base);
+    assert.notEqual(fresh, first);
+    assert.equal(new fresh().url, `${base}/wasm/${name}/${name}-test.js?retry=2`);
   }
+});
+
+test("a failed glue evaluation is retried with a fresh URL and the original wasm", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "glue-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "hashed-abc123.mjs");
+  const url = pathToFileURL(path).href;
+  await writeFile(path, `
+    if (!import.meta.url.includes("?retry=")) throw Error("404");
+    export let wasm;
+    export default ({ module_or_path }) => { wasm = module_or_path; };
+    export const source = import.meta.url;
+  `);
+  const { initWasm } = await import("../src/index.ts");
+  await assert.rejects(initWasm(url, "fixed.wasm"), /404/);
+  const mod = await initWasm(url, "fixed.wasm");
+  assert.equal(mod.source, url + "?retry=1");
+  assert.equal(mod.wasm, "fixed.wasm");
 });

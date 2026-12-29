@@ -85,6 +85,7 @@ for (const [dir, tool] of [
     console.warn(
       `[sync-wasm] ${tool} unavailable. Build it with (cd ../../js && npm run build:${dir}-wasm)`,
     );
+    if (process.env.SPARQ_REQUIRE_ALL_BUNDLES === "1") process.exit(1);
     continue;
   }
   await mkdir(out, { recursive: true });

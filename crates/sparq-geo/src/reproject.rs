@@ -116,7 +116,7 @@
 
 use crate::literal::{Crs, GeoGeometry};
 use crate::GeoError;
-use geo::MapCoords;
+use geo::{CoordsIter, MapCoords};
 use geo_types::Coord;
 use proj4rs::Proj;
 
@@ -318,6 +318,28 @@ pub fn epsg_code(crs: &Crs) -> Option<u32> {
 /// ([`geographic_axis_order`]) and then datum-shifted. Anything else is
 /// [`GeoError::Unsupported`].
 pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
+    project(g, false)
+}
+
+/// Like [`to_crs84`], but refuse out-of-range or wrapped coordinates before plotting.
+pub fn to_crs84_for_drawing(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
+    let projected = project(g, true)?;
+    for c in projected.geometry.coords_iter() {
+        check_degrees(c.x, c.y)?;
+    }
+    Ok(projected)
+}
+
+fn check_degrees(lon: f64, lat: f64) -> Result<(), GeoError> {
+    if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        return Err(GeoError::Parse(format!(
+            "Longitude or latitude out of range ({lon}, {lat})"
+        )));
+    }
+    Ok(())
+}
+
+fn project(g: &GeoGeometry, drawing: bool) -> Result<GeoGeometry, GeoError> {
     if g.crs.is_geographic() {
         return Ok(GeoGeometry { crs: Crs::Crs84, geometry: g.geometry.clone() });
     }
@@ -357,10 +379,35 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
             Some(AxisOrder::LongLat) => (c.x.to_radians(), c.y.to_radians()),
             None => (c.x, c.y),
         };
+        if drawing {
+            // A transform can wrap an invalid longitude into a plausible one.
+            match src_axis {
+                Some(AxisOrder::LatLong) => check_degrees(c.y, c.x)?,
+                Some(AxisOrder::LongLat) => check_degrees(c.x, c.y)?,
+                None if epsg == 3857 => {
+                    const HALF_WORLD: f64 = 20_037_508.342_789_244;
+                    if x.abs() > HALF_WORLD || y.abs() > HALF_WORLD {
+                        return Err(GeoError::Parse("Web Mercator coordinate out of range".into()));
+                    }
+                }
+                None => {}
+            }
+        }
         let mut p = (x, y, 0.0);
         proj4rs::transform::transform(&src, &dst, &mut p).map_err(|e| {
             GeoError::Unsupported(format!("EPSG:{epsg} -> CRS84 transform failed: {e}"))
         })?;
+        if drawing && src_axis.is_none() && epsg != 3857 {
+            const TOLERANCE_METRES: f64 = 0.01;
+            let mut back = p;
+            proj4rs::transform::transform(&dst, &src, &mut back).map_err(|e| {
+                GeoError::Unsupported(format!("CRS84 -> EPSG:{epsg} transform failed: {e}"))
+            })?;
+            let error = (back.0 - x).hypot(back.1 - y);
+            if !error.is_finite() || error > TOLERANCE_METRES {
+                return Err(GeoError::Parse(format!("EPSG:{epsg} coordinate fails round trip")));
+            }
+        }
         // Geographic outputs are radians in proj convention.
         Ok(Coord { x: p.0.to_degrees(), y: p.1.to_degrees() })
     })?;

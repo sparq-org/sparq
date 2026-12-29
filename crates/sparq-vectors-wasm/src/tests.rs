@@ -251,3 +251,20 @@ fn tied_prefix_iris_keep_the_same_order_as_k_grows() {
         assert_eq!(first[0], both[0]);
     }
 }
+
+#[test]
+fn label_limit_counts_all_distinct_subjects_and_offers_alternatives() {
+    let data = format!(r#"{DATA} <urn:a> rdfs:label "Another" . <urn:b> rdfs:label "Beta" ."#);
+    let mut dataset = VectorDataset::load(&data, "turtle").unwrap();
+    let dimension = MAX_VECTOR_COMPONENTS / 2 + 1;
+    let error = dataset.embed(dimension as f64).unwrap_err();
+    for detail in [
+        "3 labels",
+        "1 label fits",
+        &dimension.to_string(),
+        "predicate",
+        "file",
+    ] {
+        assert!(error.contains(detail), "{error}");
+    }
+}

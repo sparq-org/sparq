@@ -378,9 +378,15 @@ fn drawing_crs(name: &str) -> Crs {
         "CRS84" | "OGC:CRS84" | "urn:ogc:def:crs:OGC::CRS84" | "urn:ogc:def:crs:OGC:1.3:CRS84" => {
             Crs::Crs84
         }
+        // The legacy URL uses x/y, unlike the latitude-first EPSG URN.
+        "http://www.opengis.net/gml/srs/epsg.xml#4326" => Crs::Crs84,
         _ => match name
             .strip_prefix("EPSG:")
-            .or_else(|| name.strip_prefix("urn:ogc:def:crs:EPSG::"))
+            .or_else(|| name.strip_prefix("http://www.opengis.net/gml/srs/epsg.xml#"))
+            .or_else(|| {
+                let rest = name.strip_prefix("urn:ogc:def:crs:EPSG:")?;
+                rest.split_once(':').map(|(_, code)| code)
+            })
         {
             Some(code) => Crs::from_iri(&format!("http://www.opengis.net/def/crs/EPSG/0/{code}")),
             None => Crs::from_iri(name),
@@ -400,6 +406,7 @@ fn read_element(
     let mut has_unchecked_attributes = parent.is_some_and(|node| node.has_unchecked_attributes);
     let mut position_count = None;
     let mut declared_crs = false;
+    let element = local_name(e.name().as_ref());
     for attr in e.attributes() {
         let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
         let name = attr
@@ -408,6 +415,16 @@ fn read_element(
             .is_none()
             .then(|| local_name(attr.key.as_ref()));
         match name.as_deref() {
+            Some(key @ ("cs" | "ts" | "decimal")) if drawing && element == "coordinates" => {
+                let default = match key {
+                    "cs" => ",",
+                    "ts" => " ",
+                    _ => ".",
+                };
+                if unescape_attr_value(&attr.value)? != default {
+                    return Err(GeoError::Parse(format!("Unsupported GML coordinates {key}")));
+                }
+            }
             Some("srsname") if drawing => {
                 let name = unescape_attr_value(&attr.value)?;
                 let declared = drawing_crs(name.trim());
@@ -441,7 +458,7 @@ fn read_element(
     }
     Ok(Node {
         drawing,
-        name: local_name(e.name().as_ref()),
+        name: element,
         crs,
         dim,
         text: String::new(),
@@ -847,8 +864,21 @@ fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
         return parse_coords(pl, pl.dim);
     }
     if let Some(c) = node.child("coordinates") {
-        // The GML 2 gml:coordinates element predates srsDimension; it is 2-D.
-        return parse_coords(c, 2);
+        // GML 2 separates tuples with whitespace. Keep the legacy query reader's pairs.
+        let mut width = 2;
+        if node.drawing {
+            for (i, tuple) in c.resolved_text()?.split_ascii_whitespace().enumerate() {
+                let mut fields = tuple.split(',');
+                let count = fields.clone().count();
+                if i == 0 {
+                    width = count;
+                }
+                if count != width || fields.any(str::is_empty) {
+                    return Err(GeoError::Parse("Inconsistent GML coordinate tuples".into()));
+                }
+            }
+        }
+        return parse_coords(c, width);
     }
     let pos: Vec<&Node> = node.children_named("pos").collect();
     if !pos.is_empty() {
@@ -909,14 +939,21 @@ fn build_ring(node: &Node) -> Result<LineString<f64>, GeoError> {
     Ok(LineString::new(coords))
 }
 
+fn exterior(node: &Node) -> Result<&Node, GeoError> {
+    let mut rings = node
+        .children_named("exterior")
+        .chain(node.children_named("outerboundaryis"));
+    let ring = rings
+        .next()
+        .ok_or_else(|| GeoError::Parse(format!("GML <{}> missing gml:exterior ring", node.name)))?;
+    if node.drawing && rings.next().is_some() {
+        return Err(GeoError::Parse("Multiple GML exterior rings".into()));
+    }
+    Ok(ring)
+}
+
 fn build_polygon(node: &Node) -> Result<Polygon<f64>, GeoError> {
-    // Exterior: gml:exterior (GML 3) or gml:outerBoundaryIs (GML 2).
-    let ext_wrap = node
-        .child("exterior")
-        .or_else(|| node.child("outerboundaryis"))
-        .ok_or_else(|| {
-            GeoError::Parse("GML gml:Polygon missing gml:exterior ring".to_string())
-        })?;
+    let ext_wrap = exterior(node)?;
     let exterior = build_ring(ext_wrap)?;
 
     // Interiors: gml:interior (GML 3) or gml:innerBoundaryIs (GML 2).
@@ -1286,12 +1323,7 @@ fn build_surface(node: &Node) -> Result<Polygon<f64>, GeoError> {
                 "GML gml:Surface: only gml:PolygonPatch patches supported".to_string(),
             )
         })?;
-    let ext_wrap = patch
-        .child("exterior")
-        .or_else(|| patch.child("outerboundaryis"))
-        .ok_or_else(|| {
-            GeoError::Parse("GML gml:PolygonPatch missing gml:exterior".to_string())
-        })?;
+    let ext_wrap = exterior(patch)?;
     let exterior = build_surface_ring(ext_wrap)?;
     let mut interiors = Vec::new();
     for wrap in patch

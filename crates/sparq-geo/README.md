@@ -10,7 +10,7 @@ geometry-literal parsing and serialisation, `geof:` functions, and an R-tree `Ge
 
 The optional [`sparq-geo-wasm`](../sparq-geo-wasm/README.md) bundle runs `geof:` queries and
 topology rewrites in the browser and converts WKT and GML to GeoJSON for drawing.
-`gml::parse_gml_for_drawing` rejects mixed CRSs, conflicting coordinates and open rings.
+Use `gml::parse_gml_for_drawing` then `reproject::to_crs84_for_drawing` to plot GML.
 Geometry wraps the [`wkt`](https://crates.io/crates/wkt) / [`geo`](https://crates.io/crates/geo)
 stack; the index wraps [`rstar`](https://crates.io/crates/rstar). GML has no maintained
 pure-Rust geometry parser, so this crate ships a focused GML-SF parser

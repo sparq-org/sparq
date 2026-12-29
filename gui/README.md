@@ -30,6 +30,9 @@ The desktop bundle is wired via `gui/src-tauri/tauri.conf.json` — `frontendDis
 and `beforeBuildCommand: cd ../app && npm run build:tauri`. **`frontendDist` is no longer
 `site/out`** (the core of `sq-ixc3.8`): the GUI never embeds the marketing site.
 
+Desktop releases set `SPARQ_REQUIRE_ALL_BUNDLES=1` for `build:tauri` so missing
+tool bundles fail the build. Local builds warn and omit missing tools by default.
+
 ## Forms
 
 For the hosted web build, run `npm run build:wasm` and `npm run build:forms-wasm`

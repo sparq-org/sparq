@@ -878,3 +878,52 @@ mod sparql {
         assert_eq!(hit, vec!["<http://ex/london>", "<http://ex/paris>"]);
     }
 }
+
+#[test]
+fn drawing_respects_gml2_tuples_without_changing_query_results() {
+    use sparq_geo::gml::parse_gml_for_drawing;
+
+    let line = r#"<LineString><coordinates cs="," ts=" " decimal=".">1,2,3 4,5,6</coordinates></LineString>"#;
+    assert_eq!(
+        parse_gml_literal(line).unwrap().geometry,
+        Geometry::LineString(LineString::from(vec![(1., 2.), (3., 4.), (5., 6.)]))
+    );
+    assert_eq!(
+        parse_gml_for_drawing(line).unwrap().geometry,
+        Geometry::LineString(LineString::from(vec![(1., 2.), (4., 5.)]))
+    );
+    let planar = "<LineString><coordinates>1,2 4,5</coordinates></LineString>";
+    assert_eq!(
+        parse_gml_for_drawing(planar).unwrap(),
+        parse_gml_literal(planar).unwrap()
+    );
+}
+
+#[test]
+fn drawing_refuses_ambiguous_gml2_coordinates() {
+    for attrs in [r#"cs=";" "#, r#"ts=";" "#, r#"decimal="," "#] {
+        let line = format!("<LineString><coordinates {attrs}>1,2 3,4</coordinates></LineString>");
+        assert!(
+            sparq_geo::gml::parse_gml_for_drawing(&line).is_err(),
+            "{attrs}"
+        );
+    }
+    for coords in ["1,2 3,4,5,6", "1,,2 3,4", "1 2 3 4"] {
+        let line = format!("<LineString><coordinates>{coords}</coordinates></LineString>");
+        assert!(
+            sparq_geo::gml::parse_gml_for_drawing(&line).is_err(),
+            "{coords}"
+        );
+    }
+}
+
+#[test]
+fn drawing_needs_exactly_one_exterior() {
+    let ring = "<LinearRing><posList>0 0 1 0 1 1 0 0</posList></LinearRing>";
+    for tag in ["exterior", "outerBoundaryIs"] {
+        let polygon =
+            format!("<Polygon><exterior>{ring}</exterior><{tag}>{ring}</{tag}></Polygon>");
+        assert!(parse_gml_literal(&polygon).is_ok());
+        assert!(sparq_geo::gml::parse_gml_for_drawing(&polygon).is_err());
+    }
+}

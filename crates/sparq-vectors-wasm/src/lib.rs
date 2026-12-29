@@ -67,13 +67,17 @@ impl VectorDataset {
                 if matches!(self.graph.dict().term(o), Term::Literal(l) if !l.value().trim().is_empty())
                 {
                     subjects.insert(s);
-                    if subjects.len() > MAX_VECTOR_COMPONENTS / dimension {
-                        return Err(format!(
-                            "Labels would exceed {MAX_VECTOR_COMPONENTS} vector components"
-                        ));
-                    }
                 }
             }
+        }
+        let limit = MAX_VECTOR_COMPONENTS / dimension;
+        if subjects.len() > limit {
+            let capacity = if limit == 1 { "label fits" } else { "labels fit" };
+            return Err(format!(
+                "Found {} labels. At {dimension} components per vector, {limit} {capacity}. \
+                 Use a workspace predicate or a JSON file instead.",
+                subjects.len()
+            ));
         }
         let mut store = VectorStore::create("", dimension)?;
         embed_labels(&self.graph, &mut store, &HashEmbedder::new(dimension))?;

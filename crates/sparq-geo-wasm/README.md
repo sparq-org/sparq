@@ -36,10 +36,13 @@ try {
   With `false`, that pattern matches asserted triples. Graph queries throw an error.
 - `shape(value, datatype)` takes the lexical form and full datatype IRI of a WKT or
   GML literal. It returns a GeoJSON geometry object in longitude, latitude order.
-  The curated `reproject` transforms include Web Mercator and WGS84 UTM. Unknown
-  coordinate systems, empty or malformed geometries and out-of-range coordinates
-  throw an error. A literal may use up to 1 MiB and 10,000 points, counting all
-  rings and collection members.
+  It checks geographic and Web Mercator bounds and verifies a round trip for
+  other supported projections, including WGS84 UTM. This does not check each
+  projection’s area of use. Unknown CRSs and empty geometries throw an error.
+  GML 2 `coordinates` needs the default separators and a consistent tuple width.
+  Drawing uses the first two ordinates. EPSG:4326 URNs are latitude first,
+  while the legacy `epsg.xml#4326` URL uses longitude first.
+  A literal may use up to 1 MiB and 10,000 points across all rings and members.
 - `free()` releases the dataset. Create a fresh instance when the RDF changes.
 
 ## 📚 Learn more

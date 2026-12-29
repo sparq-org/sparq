@@ -9,6 +9,7 @@ import { Play } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WorkbenchSparqlEditor } from "@/components/workbench/sparql-editor";
+import { PanelVisible } from "@/components/workbench/workbench-context";
 import { basePath } from "@/lib/base-path";
 import { useEngine } from "@/lib/engine-context";
 import { useWorkspace } from "@/lib/workspace-context";
@@ -27,11 +28,18 @@ export function useWorkspaceDataset<D extends { free(): void }, T>(
 ) {
   const { status, storeEpoch, serializeStore } = useEngine();
   const { workspace } = useWorkspace();
+  const visible = React.useContext(PanelVisible);
+  const snapshot = React.useRef<D | null>(null);
   const [attempt, setAttempt] = React.useState(0);
   const [loaded, setLoaded] = React.useState<Loaded<T>>();
   const key = status.kind === "ready" && workspace ? `${workspace.id}:${storeEpoch}:${attempt}` : null;
+  // Keep a current snapshot across tab switches, but release it on an edit or close.
+  React.useEffect(() => () => {
+    snapshot.current?.free();
+    snapshot.current = null;
+  }, [key]);
   React.useEffect(() => {
-    if (!key) return;
+    if (!visible || !key || snapshot.current) return;
     let closed = false;
     let dataset: D | undefined;
     load(basePath()).then((Dataset) => {
@@ -39,18 +47,16 @@ export function useWorkspaceDataset<D extends { free(): void }, T>(
       const text = serializeStore();
       if (text === null) throw new Error("Could not read the workspace as TriG.");
       dataset = new Dataset(text, "trig");
-      setLoaded({ key, data: inspect(dataset) });
+      const data = inspect(dataset);
+      snapshot.current = dataset;
+      setLoaded({ key, data });
     }).catch((e) => {
       if (closed) return;
       dataset?.free();
-      dataset = undefined;
       setLoaded({ key, error: message(e) });
     });
-    return () => {
-      closed = true;
-      dataset?.free();
-    };
-  }, [key, load, inspect, serializeStore]);
+    return () => { closed = true; };
+  }, [visible, key, load, inspect, serializeStore]);
   const current = loaded?.key === key ? loaded : undefined;
   return {
     data: current?.data,
