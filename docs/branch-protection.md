@@ -58,8 +58,11 @@ alone and prints it at merge, even when someone else drains the queue.
 `FIXES_MAIN=1` skips the wait for pending docs checks. A known failure still
 needs a reason.
 
-An older PR reserves overlapping crates and conflicting changes for up to 100 minutes
-per reviewed head or automatic rerun. Repeating the command keeps the original deadline.
+A ready PR can pass an older PR in the same crate while the older PR's first
+`ci-fast` check is queued or running. Conflicts still block it. The older PR
+holds its crates if the queue cannot read or refresh the run. Once `ci-fast`
+passes, that head keeps its hold through reruns. Only a new reviewed head or
+an automatic rerun resets the deadline.
 Failed checks, drafts, moved heads and conflicts with main release their turns.
 Entries expire after 12 hours without a new reviewed head or automatic rerun.
 A stale green can trigger up to three reruns on that head. Each rerun builds a fresh
