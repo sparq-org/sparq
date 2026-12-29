@@ -292,6 +292,52 @@ fn an_unread_blank_column_survives_a_public_projection() {
 }
 
 #[test]
+fn computed_columns_take_part_in_the_canonical_row_order() {
+    let source = licence(1, &[], false)
+        .document
+        .replace("Alex Example", "aaa")
+        + "_:x <https://schema.org/name> \"bb\" .\n_:y <https://schema.org/name> \"c\" .\n";
+    let key = keypair_from_seed(&[1; 32]);
+    let doc = columns::issue(&source, &issuer(1).method, &key, [3; 32]).unwrap();
+    let wallet = Imported::import(&doc).unwrap();
+    for (columns, first) in [
+        ("(STRLEN(?v) AS ?n) ?v ?s", ["1", "2", "3"]),
+        ("?v (STRLEN(?v) AS ?n) ?s", ["aaa", "bb", "c"]),
+    ] {
+        let q = format!("SELECT {columns} {{ ?s schema:name ?v }}");
+        let r = request_for(&q, 1, columns::SCHEMA);
+        assert!(r.explain().public_tail);
+        let p = evaluate(&r, &[&wallet]);
+        let release = &p.statement.release;
+        let answer = release.select.clone().unwrap();
+        let cell = |t: &Option<Term>| match t {
+            Some(Term::Literal(l)) => l.value().to_owned(),
+            t => panic!("{t:?}"),
+        };
+        let order: Vec<_> = answer.rows.iter().map(|row| cell(&row[0])).collect();
+        assert_eq!(order, first, "{q}");
+        // Blank labels number the rows of the answer, not those of the core.
+        let labels: Vec<_> = answer
+            .rows
+            .iter()
+            .filter_map(|row| match &row[2] {
+                Some(Term::BlankNode(b)) => Some(b.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["b0", "b1"], "{q}");
+        // The verifier reaches the same core, and takes no other row order.
+        let program = p.statement.shape.program.as_ref().unwrap();
+        let words = program.release(Some(answer.clone())).unwrap().words;
+        assert_eq!(words, release.words);
+        let mut other = answer;
+        other.rows.reverse();
+        assert_eq!(program.release(Some(other)).err(), Some(Error::Encoding));
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+}
+
+#[test]
 fn the_tail_charges_the_length_of_a_typed_constant() {
     let work = |len: usize| {
         let constant = "x".repeat(len);

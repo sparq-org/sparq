@@ -330,7 +330,14 @@ impl Program {
         let mut release = self.pack(Some(core), None)?;
         if let Some(tail) = &self.tail {
             let core = release.select.as_ref().expect("packed SELECT");
-            release.select = Some(tail.run(core)?);
+            let mut answer = tail.run(core)?;
+            // Without ORDER BY the answer has the canonical row order over
+            // all its columns, so a computed one counts as well.
+            if !tail.ordered() {
+                let ranks = vec![Fr::from(0); answer.rows.len()];
+                answer = answer.canonical(&ranks, Tie::Spelling)?.0;
+            }
+            release.select = Some(answer);
         }
         Ok(release)
     }
