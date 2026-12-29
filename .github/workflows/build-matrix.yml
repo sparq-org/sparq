@@ -252,6 +252,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.mode == 'archive'
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           # NOT `pkg-*`: release.yml downloads `pattern: pkg-*` wholesale into the release
           # assets, and the digest list is an internal hand-off, not a published asset.
           name: archive-hashes-${{ matrix.tier }}
@@ -260,6 +261,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.mode == 'archive'
         with:
+          overwrite: ${{ github.run_attempt != '1' }}
           name: pkg-${{ matrix.tier }}
           path: |
             pkg/*.tar.gz
