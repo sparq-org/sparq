@@ -39,7 +39,10 @@
 //! `MINUS` on the left spine tests absence in a register block or a merged triple.
 //! Its left side must include the fact and share at least one variable with the
 //! right. All shared variables must be in the fact. A variable shared only with
-//! later inputs is refused. Register limits follow the order in the query text.
+//! later inputs is refused.
+//!
+//! Registers are numbered in text order, but those of EXISTS and NOT EXISTS come after
+//! all others, because a FILTER applies to its whole group. [`SumQuery::table`] shows them.
 
 use std::collections::{HashMap, HashSet};
 
@@ -109,7 +112,7 @@ pub struct Table {
 pub struct Limits {
     /// Most solutions of the fact table for each holder. A 0 means that the holder has no part.
     pub fact_rows: Vec<usize>,
-    /// One list per explicit register in source order, including EXISTS and MINUS.
+    /// One list per explicit register, in the order of [`SumQuery::table`].
     /// The identity register reuses the fact limits.
     pub register_rows: Vec<Vec<usize>>,
     /// The largest number that is summed. Not used for a count.
@@ -202,7 +205,7 @@ impl SumQuery {
             }
         };
 
-        let pattern = Pattern::read(&body, text, &projected)?;
+        let pattern = Pattern::read(&body, &projected)?;
         let (at, fact, registers) = pattern.tables(&whole, group.iter().chain(&value))?;
         Ok(SumQuery {
             text: text.to_owned(),
@@ -219,7 +222,8 @@ impl SumQuery {
         })
     }
 
-    /// The input queries in source order, registers first and the fact table last.
+    /// The input queries: the registers in text order, with those of EXISTS and NOT EXISTS
+    /// after all others, and then the fact table.
     /// With distinct facts the last key of the fact table also describes the
     /// identity register. It takes no separate input or row limits.
     pub fn table(&self, number: usize) -> Option<Table> {

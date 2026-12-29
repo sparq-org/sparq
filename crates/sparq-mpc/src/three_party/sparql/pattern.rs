@@ -27,15 +27,12 @@ pub(super) struct Pattern {
 }
 
 impl Pattern {
-    pub(super) fn read(body: &G, text: &str, projected: &[Variable]) -> Result<Self, MpcError> {
+    pub(super) fn read(body: &G, projected: &[Variable]) -> Result<Self, MpcError> {
         let mut result = Self::default();
         if let G::Filter { expr, inner } = body {
             result.split(inner, true)?;
-            let at = result.blocks.len();
+            // A FILTER applies to the whole group, so its registers follow all others.
             result.conjunct(expr)?;
-            if at < result.blocks.len() && at > 1 {
-                result.source_order(text, at)?;
-            }
         } else {
             result.split(body, true)?;
         }
@@ -49,22 +46,6 @@ impl Pattern {
             return refuse("a graph variable is used a second time");
         }
         Ok(result)
-    }
-
-    /// The parser lifts FILTERs and preserves the order within each of the
-    /// two lists. Interleave them at their group openings in the source.
-    fn source_order(&mut self, text: &str, at: usize) -> Result<(), MpcError> {
-        let mut exists = self.blocks.split_off(at).into_iter();
-        let mut inputs = std::mem::take(&mut self.blocks).into_iter();
-        let bad = || MpcError::Protocol("cannot determine the source order of registers".into());
-        for filter in openings(text) {
-            let block = if filter { exists.next() } else { inputs.next() };
-            self.blocks.push(block.ok_or_else(bad)?);
-        }
-        if inputs.next().is_some() || exists.next().is_some() {
-            return Err(bad());
-        }
-        Ok(())
     }
 
     fn split(&mut self, pattern: &G, spine: bool) -> Result<(), MpcError> {
@@ -521,80 +502,4 @@ fn inspect(
         }
         E::FunctionCall(_, list) => list.iter().try_for_each(visit),
     }
-}
-
-/// Only the order of already validated blocks matters here. Ignore comments,
-/// strings and IRIs. Ignore everything inside a block, including local EXISTS.
-fn openings(text: &str) -> Vec<bool> {
-    let mut order = vec![];
-    let mut depth = 0usize;
-    let mut skip = None;
-    let mut prefix = String::new();
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
-        match c {
-            '#' => rest = rest.trim_start_matches(|c| !matches!(c, '\n' | '\r')),
-            '\\' => {
-                if let Some(c) = rest.chars().next() {
-                    rest = &rest[c.len_utf8()..];
-                }
-            }
-            '"' | '\'' => {
-                let long = if c == '"' { "\"\"" } else { "''" };
-                let end = if let Some(after) = rest.strip_prefix(long) {
-                    rest = after;
-                    long
-                } else {
-                    ""
-                };
-                while let Some(at) = rest.find([c, '\\']) {
-                    let escape = rest.as_bytes()[at] == b'\\';
-                    rest = &rest[at + 1..];
-                    if escape {
-                        if let Some(c) = rest.chars().next() {
-                            rest = &rest[c.len_utf8()..];
-                        }
-                    } else if let Some(after) = rest.strip_prefix(end) {
-                        rest = after;
-                        break;
-                    }
-                }
-            }
-            '<' => {
-                // A comparison has no matching IRI delimiter.
-                if let Some(i) = rest.find(|c: char| c <= ' ' || "<>\"{}|^".contains(c)) {
-                    if rest.as_bytes()[i] == b'>' {
-                        rest = &rest[i + 1..];
-                    }
-                }
-            }
-            '{' => {
-                depth += 1;
-                if depth > 1 && skip.is_none() {
-                    let p = prefix.trim();
-                    // A wrapper around a join has no keyword of its own.
-                    let graph = p.rsplit_once(['?', '$']).is_some_and(|(before, name)| {
-                        before.trim_end().ends_with("GRAPH") && !name.contains(['(', ')'])
-                    });
-                    let subquery = p.starts_with("SELECT");
-                    if graph || subquery || p.ends_with("MINUS") || p.ends_with("EXISTS") {
-                        order.push(!graph && !subquery && p.ends_with("EXISTS"));
-                        skip = Some(depth);
-                    }
-                }
-                prefix.clear();
-            }
-            '}' => {
-                if skip == Some(depth) {
-                    skip = None;
-                }
-                depth = depth.saturating_sub(1);
-                prefix.clear();
-            }
-            _ if skip.is_none() => prefix.push(c.to_ascii_uppercase()),
-            _ => {}
-        }
-    }
-    order
 }

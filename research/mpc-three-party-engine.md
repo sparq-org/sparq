@@ -456,9 +456,9 @@ requires it to be a graph node.
 MINUS on the left spine supplies an `Absent` register. Its right side is one register
 block or one merged triple. The fact block must be on the left and contain every
 shared variable. Without a shared variable MINUS removes nothing. The planner refuses
-that case and variables shared only with later blocks. Register limits follow source
-order, including EXISTS, NOT EXISTS and MINUS. The identity register takes no extra
-input. `SumQuery::table` describes its key last on the fact table.
+that case and variables shared only with later blocks. Registers are numbered in text
+order, with those of EXISTS and NOT EXISTS after all others. The identity register takes
+no extra input. `SumQuery::table` describes its key last on the fact table.
 
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in

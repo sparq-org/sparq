@@ -125,7 +125,7 @@ fn identical_blank_labels_belong_to_different_holders() {
 }
 
 #[test]
-fn registers_follow_the_text_and_the_fact_gets_first_choice_of_filters() {
+fn exists_registers_come_last_and_the_fact_gets_first_choice_of_filters() {
     let text = sum(r###"
        # FILTER NOT EXISTS { } GRAPH ?f { }
        FILTER NOT EXISTS { ?u :stop :x }
@@ -144,11 +144,11 @@ fn registers_follow_the_text_and_the_fact_gets_first_choice_of_filters() {
     lim.register_rows = (1..=6).map(|i| vec![i, i + 1]).collect();
     let plan = query.plan(&lim, [0; 32]).unwrap();
     for (i, (var, weight)) in [
-        ("u", Weight::Absent),
         ("p", Weight::Pairs { max_amount: 1 }),
-        ("k", Weight::Once),
         ("m", Weight::Absent),
         ("l", Weight::Once),
+        ("u", Weight::Absent),
+        ("k", Weight::Once),
         ("z", Weight::Absent),
     ]
     .into_iter()
@@ -165,7 +165,7 @@ fn registers_follow_the_text_and_the_fact_gets_first_choice_of_filters() {
         .query
         .to_string()
         .contains("?p = <urn:x:p>"));
-    let register = query.table(1).unwrap().query.to_string();
+    let register = query.table(0).unwrap().query.to_string();
     assert!(!register.contains("?p = <urn:x:p>"));
     assert!(register.contains("?status !=") || register.contains("?status ="));
 }
@@ -472,21 +472,6 @@ fn local_expressions_can_be_projected_and_filtered() {
         compare(&sum(body), &data(), 7).unwrap(),
         Answer::Totals(vec![Some(8)])
     );
-}
-
-#[test]
-fn source_order_ignores_strings_comments_and_nested_patterns() {
-    let text = sum(r###"
-        GRAPH $name { ?p :pay ?v ; :alias ?exists
-            FILTER(CONTAINS("a\"}# {" , "}")) }
-        FILTER EXISTS { ?v :marker :x\#marker }
-        { SELECT DISTINCT ?exists { ?exists :a :b } }
-        { GRAPH ?other { ?p :x :y FILTER EXISTS { ?p :j :k } } }
-    "###);
-    let query = SumQuery::parse(&text).unwrap();
-    for (i, k) in ["v", "exists", "p"].into_iter().enumerate() {
-        assert_eq!(query.table(i).unwrap().keys, [[k]]);
-    }
 }
 
 #[test]

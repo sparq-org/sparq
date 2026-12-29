@@ -31,7 +31,7 @@
 //! and `DATA` is a file with the N-Quads of one holder. `LIMITS` has lines like those of a plan:
 //! `fact 10 10`, one line `register 5 5` for each other table, `max-value 1000`, and for a query with
 //! groups one line `group TERM` for each group, with an IRI or a string in N-Triples.
-//! Use one register per explicit block in source order, including EXISTS and MINUS.
+//! Use one register line per explicit block in text order, then one per EXISTS or NOT EXISTS.
 //! The identity step takes no extra register limits or file.
 //! One optional line `layout columns` or `layout rows` forces the layout.
 //! Holders and parties compare the query and the ordered group list through the plan.
