@@ -18,7 +18,7 @@ use sparq_lws_core::auth::AuthContext;
 use sparq_lws_core::authz::AccessControl;
 use sparq_lws_core::error::{ServerError, ServerResult};
 use sparq_lws_core::ldp::handler::LdpState;
-use sparq_lws_core::store::history::HistoryConfig;
+use sparq_lws_core::store::history::{HistoryConfig, TrashEntry, TrashFields};
 use sparq_lws_core::store::{
     CompositeStore, DeleteOutcome, InMemoryBlobStore, InMemorySparqClient, Lifecycle, Resource,
     ResourceMeta, Store, ValidatedChildIri,
@@ -101,12 +101,17 @@ impl World {
     }
 
     fn over<S: Store + 'static>(store: S) -> Self {
+        Self::with(store, |_| ())
+    }
+
+    fn with<S: Store + 'static>(store: S, configure: impl FnOnce(&mut LdpState<S>)) -> Self {
         let issuer = KeyKit::generate();
         let config = VerifierConfig::new(vec![ISSUER.to_string()], BASE_URL);
         let replay = InMemoryReplayStore::with_window(config.replay_ttl());
         let verifier = Verifier::new(config, jwks_provider(&issuer), replay).unwrap();
         let mut ldp = LdpState::new(store, BASE_URL);
         ldp.set_access_control(AccessControl::from_setting("acp", 64, 300).unwrap());
+        configure(&mut ldp);
         Self {
             app: build_router(AppState::new(AuthContext::new(verifier, BASE_URL), ldp)),
             issuer,
@@ -458,6 +463,15 @@ async fn what_cannot_be_evaluated_grants_nothing() {
     let bob = reads(BOB);
     let matcher = format!("<#reads-matcher> acp:agent <{BOB}>");
     assert!(bob.contains(&matcher));
+    // The container grants Bob the same: what one ACR withholds, no other gives back.
+    let below = policy(
+        "below",
+        "memberAccessControl",
+        "acl:Read",
+        &format!("acp:agent <{BOB}>"),
+    );
+    store_acr("/room/.acr", below).await;
+    store_acr("/room/note", String::new()).await;
     for (why, body) in [
         ("not RDF", "this is not Turtle".to_string()),
         (
@@ -491,9 +505,17 @@ async fn what_cannot_be_evaluated_grants_nothing() {
         store_acr("/note.acr", body.clone()).await;
         assert_eq!(world.status(Some(BOB), "GET", "/note").await, 403, "{why}");
         assert_eq!(world.status(None, "GET", "/note").await, 401, "{why}");
+        store_acr("/room/note.acr", bob.clone()).await;
+        assert_eq!(world.status(Some(BOB), "GET", "/room/note").await, 200);
+        store_acr("/room/note.acr", body.clone()).await;
+        let inherited = world.status(Some(BOB), "GET", "/room/note").await;
+        // A matcher that says nothing is a valid one that matches nobody, so only it withholds
+        // nothing that the container grants.
+        let valid = why == "a matcher that says nothing";
+        assert_eq!(inherited, if valid { 200 } else { 403 }, "{why}");
         // The owner still gets at the documents above it, and a request is told before it stores
         // such a document (which would lock its own writer out).
-        if why != "a matcher that says nothing" {
+        if !valid {
             let body = format!("{PREFIXES}{body}");
             let (status, ..) = world
                 .call(Some(OWNER), "PUT", "/other.acr", &[TURTLE], &body)
@@ -515,6 +537,30 @@ async fn what_cannot_be_evaluated_grants_nothing() {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_patch_that_would_leave_an_unusable_acr_is_refused() {
+    let world = World::new().await;
+    world.put("/note", "").await;
+    world.put("/note.acr", &reads(BOB)).await;
+    let patch = |inserted: &str| {
+        format!("{PREFIXES}@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n<> a solid:InsertDeletePatch; solid:inserts {{ {inserted} }}.")
+    };
+    let n3 = [("content-type", "text/n3")];
+    let matcher = format!("<{BASE_URL}/note.acr#reads-matcher> acp:agent");
+    for (agent, expected) in [
+        ("acp:NeighbourAgent".to_string(), 422),
+        (format!("<{CAROL}>"), 204),
+    ] {
+        let body = patch(&format!("{matcher} {agent}."));
+        let (status, _, answer) = world
+            .call(Some(OWNER), "PATCH", "/note.acr", &n3, &body)
+            .await;
+        assert_eq!(status, expected, "{agent}: {answer}");
+        assert_eq!(world.status(Some(BOB), "GET", "/note").await, 200);
+    }
+    assert_eq!(world.status(Some(CAROL), "GET", "/note").await, 200);
 }
 
 #[tokio::test]
@@ -615,6 +661,128 @@ async fn versions_are_listed_to_readers_only() {
     assert_ne!(world.status(None, "GET", &versions).await, 200);
 }
 
+/// What the deleter could read may have depended on the client, which the entry does not record.
+#[tokio::test]
+async fn trash_is_open_to_the_storage_controllers_only() {
+    let history = HistoryConfig {
+        trash: true,
+        ..Default::default()
+    };
+    let store = Arc::new(seeded(memory().with_history(history).unwrap()).await);
+    let down = Arc::new(AtomicBool::new(false));
+    let world = World::over(Shared(store, down.clone()));
+    world.put("/room/note", "<#a> <#b> 1.").await;
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>");
+    let modes = "acl:Read, acl:Write";
+    let acr = policy("own", "accessControl", modes, &matcher)
+        + &policy("below", "memberAccessControl", modes, &matcher);
+    world.put("/room/.acr", &acr).await;
+    assert_eq!(world.status(Some(BOB), "DELETE", "/room/note").await, 204);
+
+    let entries = |who| {
+        let world = &world;
+        async move {
+            let (status, _, body) = world.call(Some(who), "GET", "/.trash/", &[], "").await;
+            assert_eq!(status, StatusCode::OK);
+            let entry = body.split(['<', '>']).find(|iri| {
+                iri.strip_prefix(BASE_URL)
+                    .is_some_and(|path| path.starts_with("/.trash/") && path != "/.trash/")
+            });
+            entry.map(|iri| iri.strip_prefix(BASE_URL).unwrap().to_string())
+        }
+    };
+    let entry = entries(OWNER).await.expect("the owner sees the entry");
+    assert_eq!(entries(BOB).await, None);
+    assert_eq!(world.status(Some(OWNER), "GET", &entry).await, 200);
+    for client in [APP, OTHER_APP] {
+        let (status, ..) = world
+            .call_through(client, Some(BOB), "GET", &entry, &[], "")
+            .await;
+        assert!(status == 403 || status == 404, "{client}: {status}");
+    }
+
+    down.store(true, Ordering::SeqCst);
+    for path in ["/.trash/", entry.as_str()] {
+        let status = world.status(Some(OWNER), "GET", path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+}
+
+/// An attached ODRL policy takes access away, on every path, and gives none that the ACRs refuse.
+#[cfg(feature = "odrl-authz")]
+#[tokio::test]
+async fn an_attached_policy_only_narrows() {
+    use sparq_lws_core::authz::odrl::PolicyOdrlGate;
+    let permits = |name: &str| {
+        format!(
+            "odrl:permission [ odrl:action odrl:read; odrl:target <{BASE_URL}{name}>; \
+             odrl:assignee <{BOB}> ]"
+        )
+    };
+    let odrl = format!(
+        "@prefix odrl: <http://www.w3.org/ns/odrl/2/>.\n<urn:p> a odrl:Set; {}; {}; {}; \
+         odrl:prohibition [ odrl:action odrl:read; odrl:target <{BASE_URL}/barred>; \
+         odrl:assignee <{BOB}> ].",
+        permits("/open/"),
+        permits("/denied/"),
+        permits("/broken/"),
+    );
+    let store = Arc::new(seeded(memory()).await);
+    let gate = Arc::new(PolicyOdrlGate::from_turtle(&odrl).unwrap());
+    let shared = Shared(store.clone(), Default::default());
+    let world = World::with(shared, |ldp| ldp.set_odrl_gate(gate));
+    for container in ["/open/", "/denied/", "/broken/", "/barred"] {
+        world.put(container, "<#s> <#p> 1.").await;
+        world.put(&format!("{container}.acr"), &reads(BOB)).await;
+    }
+    let denied = reads(BOB).replace("acp:allow acl:Read", "acp:allow acl:Read; acp:deny acl:Read");
+    world.put("/denied/.acr", &denied).await;
+    let broken = Bytes::from("this is not Turtle");
+    let iri = format!("{BASE_URL}/broken/.acr");
+    store.write(&iri, broken, "text/turtle").await.unwrap();
+
+    let json = ("content-type", "application/json");
+    for (path, open) in [
+        ("/open/", true),
+        ("/denied/", false),
+        ("/broken/", false),
+        ("/barred", false),
+    ] {
+        let status = world.status(Some(BOB), "GET", path).await;
+        assert_eq!(status == 200, open, "GET {path}: {status}");
+        let topic = format!(
+            r#"{{"type":"http://www.w3.org/ns/solid/notifications#WebSocketChannel2023","topic":"{BASE_URL}{path}"}}"#
+        );
+        let subscribe = "/.notifications/WebSocketChannel2023/";
+        let (status, ..) = world
+            .call(Some(BOB), "POST", subscribe, &[json], &topic)
+            .await;
+        assert_eq!(status == 200, open, "subscribe {path}: {status}");
+        if cfg!(feature = "crdt-sync") && path.ends_with('/') {
+            let room = format!(r#"{{"room":"{BASE_URL}{path}"}}"#);
+            let (status, ..) = world
+                .call(Some(BOB), "POST", "/.crdt/tickets", &[json], &room)
+                .await;
+            assert_eq!(status.is_success(), open, "join {path}: {status}");
+        }
+    }
+    if cfg!(feature = "sparql-endpoint") {
+        let headers = [
+            ("content-type", "application/sparql-query"),
+            ("accept", "application/sparql-results+json"),
+        ];
+        let query = "SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }";
+        let (status, _, body) = world
+            .call(Some(BOB), "POST", "/sparql", &headers, query)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (name, open) in [("open/", true), ("denied/", false), ("broken/", false), ("barred", false)] {
+            let graph = format!("\"{BASE_URL}/{name}\"");
+            assert_eq!(body.contains(&graph), open, "{name}: {body}");
+        }
+    }
+}
+
 #[cfg(feature = "sparql-endpoint")]
 #[tokio::test]
 async fn a_query_sees_what_its_requester_may_read() {
@@ -644,6 +812,17 @@ async fn a_query_sees_what_its_requester_may_read() {
     };
     assert_eq!(graphs(ask(Some(BOB)).await), ["/open"]);
     assert_eq!(graphs(ask(Some(CAROL)).await), [""; 0]);
+    // So does one for the client and issuer of the token.
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>; acp:issuer <{ISSUER}>");
+    for (matcher, seen) in [
+        (matcher.clone(), true),
+        (matcher.replace(APP, OTHER_APP), false),
+        (matcher.replace(ISSUER, "https://other.example/"), false),
+    ] {
+        let acr = policy("app", "accessControl", "acl:Read", &matcher);
+        world.put("/open.acr", &acr).await;
+        assert_eq!(graphs(ask(Some(BOB)).await).is_empty(), !seen, "{matcher}");
+    }
     // Control over an ACR is what it takes to query it.
     let all = graphs(ask(Some(OWNER)).await);
     assert_eq!(all, ["/.acr", "/open", "/open.acr", "/shut"]);
@@ -654,7 +833,7 @@ async fn a_query_sees_what_its_requester_may_read() {
 async fn a_room_is_joined_by_its_readers() {
     let world = World::new().await;
     world.put("/room/", "").await;
-    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>");
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>; acp:issuer <{ISSUER}>");
     let acr = policy("app", "accessControl", "acl:Read", &matcher);
     world.put("/room/.acr", &acr).await;
     let ticket = |client: &'static str, who| {
@@ -770,6 +949,20 @@ impl Store for Shared {
     }
     async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
         self.0.delete(iri, parent).await
+    }
+    fn history_config(&self) -> HistoryConfig {
+        self.0.history_config()
+    }
+    async fn trash_entries(&self) -> ServerResult<Vec<TrashEntry>> {
+        self.0.trash_entries().await
+    }
+    async fn trash_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        fields: TrashFields,
+    ) -> ServerResult<String> {
+        self.0.trash_resource(iri, parent, fields).await
     }
     async fn delete_container_if_empty(
         &self,

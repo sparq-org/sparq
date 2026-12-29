@@ -45,7 +45,10 @@ Write it with `PUT` or `PATCH`, holding Control on the resource:
   one for each test user; the bench and demo seeds need `wac`.
 
 `WAC-Allow`, the `401`/`403` rules, `/sparql`, notifications, collaboration and version history all
-follow the ACRs. Every successful response about a resource names its ACR (`Link: <…>; rel="acl"`).
+follow the ACRs. The trash is open to whoever holds Control over the
+storage root only. Under WAC a deleter sees their own entries too; here they do not, because an
+entry does not record the client and issuer that were used. An ODRL policy attached to the server (`odrl-authz`) can take
+Read away but not add it: nothing overrides an `acp:deny`. Every successful response about a resource names its ACR (`Link: <…>; rel="acl"`).
 A response about an ACR also carries `rel="type"` `acp:AccessControlResource`, and `OPTIONS` on one
 lists the modes and matcher attributes it may use (`rel` `acp:grant` and `acp:attribute`).
 
@@ -54,9 +57,9 @@ lists the modes and matcher attributes it may use (`rel` `acp:grant` and `acp:at
 An ACR that this server cannot evaluate withholds the resource it governs and everything below: a
 deny it may have held is never dropped. That is an ACR that is not RDF, names a policy or matcher
 in a document that is missing, on another origin or not an ACR, or uses a matcher attribute or a
-special value this server does not know. Annotations such as `dcterms:title` are ignored. A `PUT` or `PATCH` that would store such a document is
-refused with `422` (`400` when its syntax is wrong). Deleting an ACR that others take policies
-from withholds those.
+special value this server does not know. Annotations such as `dcterms:title` are ignored. A `PUT`
+or `PATCH` that would store such a document is refused with `422` (`400` when its syntax is wrong).
+Deleting an ACR that others take policies from withholds those.
 
 - `acp:vc` matches nobody: requests carry no credentials to this server.
 - `acp:CreatorAgent` and `acp:OwnerAgent` are not resolved: an allow that needs one does not apply,
@@ -65,14 +68,18 @@ from withholds those.
   denial or a grant.
 
 `.acr` and `.acl` documents both need Control to read, write or delete, and a `POST` whose `Slug`
-names one is refused.
+names one is refused. Whether a document an ACR refers to exists as an ACR of this storage shows in
+the answer (`422` if not) to whoever may write some ACR there.
 
 ## Change systems
 
-Nothing is converted. Write the `.acr`s before switching a storage that has `.acl`s, and look first
-for resources that were created under names ending in `.acr` while WAC was in force: they are
-ordinary resources there, writable without Control, and become ACRs with the switch.
+Nothing is converted. Write the `.acr`s before switching a storage that has `.acl`s. Look first for
+resources that already have names ending in `.acr`: they become ACRs with the switch. Under WAC,
+creating or overwriting one needs Control, but reading and deleting it does not, and one stored by
+an earlier version may have needed no Control at all.
 
 `SOLID_SERVER_ACL_CACHE_CAPACITY` also bounds the evaluated ACRs kept in memory, in number and, in
 proportion, in total size. Each is used only while the store reports the same version of every
-document behind it.
+document behind it. ACRs that changed are evaluated during the
+request that needs them, within the engine's time limit; for a write that is while other writes
+wait.

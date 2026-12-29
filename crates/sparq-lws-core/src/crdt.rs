@@ -159,13 +159,7 @@ async fn solid_allows<S: Store>(
         Decision::Allow(_)
     );
     #[cfg(feature = "odrl-authz")]
-    let allowed = crate::authz::odrl::compose(
-        state.odrl_gate.as_deref(),
-        room,
-        Some(&agent.subject),
-        mode,
-        allowed,
-    );
+    let allowed = state.compose_odrl(room, Some(&agent.subject), mode, allowed);
     Ok(allowed)
 }
 

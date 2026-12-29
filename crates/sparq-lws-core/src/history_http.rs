@@ -554,8 +554,15 @@ impl<S: Store> Context for Solid<'_, S> {
             Err(e @ ServerError::AuthorizationUnavailable(_)) => return Err(e),
             Err(_) => false,
         };
+        // What a deleter could read depended on the client under ACP, and the entry records the
+        // WebID alone.
+        let deleters = matches!(
+            self.state.access_control(),
+            crate::authz::AccessControl::Wac
+        );
         Ok(controls
-            || (entry.fields.deleter_could_read
+            || (deleters
+                && entry.fields.deleter_could_read
                 && self.token.web_id.is_some()
                 && entry.fields.deleted_by == self.token.web_id))
     }

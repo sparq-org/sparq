@@ -195,17 +195,7 @@ async fn authorized_document<S: Store>(
     // (permit-extends; never the Control-gated access control documents). Compiled out entirely
     // when the `odrl-authz` feature is off; an unattached gate changes nothing.
     #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
-    let admitted = match state.odrl_gate.as_deref() {
-        Some(gate) => {
-            use crate::authz::odrl::OdrlVerdict;
-            match gate.decide_read(resource, caller.web_id) {
-                OdrlVerdict::Deny => false,
-                OdrlVerdict::Permit if required == AccessMode::Read => true,
-                OdrlVerdict::Permit | OdrlVerdict::NotApplicable => admitted,
-            }
-        }
-        None => admitted,
-    };
+    let admitted = state.compose_odrl(resource, caller.web_id, required, admitted);
     let Some(meta) = planned.plan.target.filter(|_| admitted) else {
         return Ok(None);
     };

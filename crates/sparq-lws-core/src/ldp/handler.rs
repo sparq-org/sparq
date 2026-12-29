@@ -594,6 +594,27 @@ impl<S: Store> LdpState<S> {
         }
     }
 
+    /// Whether access is granted once the attached ODRL gate has had its say on `target`, where
+    /// access control says `allowed`. Every path that consults the gate does it here. A gate's
+    /// deny always holds. Its permit adds to WAC, which can only grant; under ACP it adds nothing,
+    /// since a refusal there may be an `acp:deny`, or a document that could not be evaluated.
+    #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
+    pub(crate) fn compose_odrl(
+        &self,
+        target: &str,
+        web_id: Option<&str>,
+        required: AccessMode,
+        allowed: bool,
+    ) -> bool {
+        let gate = self.odrl_gate.as_deref();
+        let composed = crate::authz::odrl::compose(gate, target, web_id, required, allowed);
+        match &self.access_control {
+            AccessControl::Wac => composed,
+            #[cfg(feature = "acp")]
+            AccessControl::Acp(_) => composed && allowed,
+        }
+    }
+
     /// [SONNET-4.6] sq-elg47: compose the attached ODRL gate's verdict with the WAC read decision
     /// for `target_iri` — deny-overrides (a [`OdrlVerdict::Deny`](crate::authz::odrl::OdrlVerdict)
     /// beats any static WAC grant, keeping the 401-vs-403 split on `web_id`), permit-extends (a
@@ -610,8 +631,7 @@ impl<S: Store> LdpState<S> {
         web_id: Option<&str>,
         wac: ReadDecision,
     ) -> ReadDecision {
-        let allowed = crate::authz::odrl::compose(
-            self.odrl_gate.as_deref(),
+        let allowed = self.compose_odrl(
             target_iri,
             web_id,
             required,

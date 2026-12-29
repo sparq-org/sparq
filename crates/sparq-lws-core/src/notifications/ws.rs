@@ -318,13 +318,9 @@ impl<S: Store> NotifyState<S> {
         // permit-extends only for a plain Read), so watching a resource is never allowed where a
         // GET of it is refused.
         #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
-        let allowed = crate::authz::odrl::compose(
-            self.ldp.odrl_gate.as_deref(),
-            topic,
-            caller.web_id,
-            required,
-            allowed,
-        );
+        let allowed = self
+            .ldp
+            .compose_odrl(topic, caller.web_id, required, allowed);
         match allowed {
             true => ReadAccess::Allowed,
             false => ReadAccess::Denied,
