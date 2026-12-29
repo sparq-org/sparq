@@ -86,7 +86,7 @@ The pod server omits this tool because form edits lack per-resource permission c
 - Invalid terms, ambiguous blank nodes, read-only fields and excessive edits are tool
   errors. The request byte limit covers all inputs. Shapes have RDF expansion and
   nesting checks. `changes` and `based_on` allow 64 levels of JSON nesting and check
-  embedded triple terms separately. One edit can change at most 10,000 triples.
+  the triple terms in them separately. One edit can change at most 10,000 triples.
 
 ### Named templates + full-text search (features `templates` / `text`, OFF by default) — sq-lsp7k.10
 
