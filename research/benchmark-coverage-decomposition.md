@@ -54,7 +54,7 @@ gaps". Verified against the actual tree (origin/main `3d99ef29`):
 The only machine-detected drift is **5 `dashboard-row` families** whose registered
 bench has no `FEATURED_SUITES` row in `bench/dashboard/dashboard.js`. Each is a
 single-family *disposition* decision (mirror sq-5o5.2): either add a forward-looking
-capability row, or mark the bench `featured = false` in `bench/benchmarks.toml`.
+capability row, or mark the bench `featured = false` in `bench/benchmarks.d/`.
 Each touches one family only, so all five are parallel-safe. All are
 **LOCALLY-DRAINABLE**: the work is a config/doc edit verified by re-running
 `drift-scan.py` to exit 0; it needs no wall-clock, no quiet box, and no canonical

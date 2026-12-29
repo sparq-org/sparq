@@ -267,6 +267,7 @@ jobs:
 
           # needs: tools bench/** book/** crates/** skills/** vendor/** zk/**
           python3 scripts/tests/test_gates.py
+          python3 scripts/tests/test_bench_registry.py
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py
           python3 scripts/tests/test_yaml_seam.py

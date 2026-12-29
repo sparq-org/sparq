@@ -38,7 +38,7 @@ The epic description ("built chunk.rs kernels are unreferenced in exec.rs") was 
 - The Phase-1 differential byte-identity harness exists
   (`crates/sparq-engine/tests/differentials/vectorized_byte_identity.rs`, plus the older
   multiset harness `vectorized_exec_differential.rs`), and the bench catalog carries the
-  kernel micro row `vectorized-eval-micro` (`bench/benchmarks.toml`, gated behind the
+  kernel micro row `vectorized-eval-micro` (`bench/benchmarks.d/`, gated behind the
   `vectorized` required-feature example `bench_vectorized`).
 - The Phase-8 feature-OFF gate is live CI:
   `.github/workflows/vectorized-feature-off.yml` (feature-resolution guard +
@@ -223,7 +223,7 @@ join then *inherits* the emission code instead of duplicating it. Dependency edg
 |---|---|---|---|---|---|
 | 1 | `sq-pntvh.5` — `columnar_eligible` dispatcher + I5 probe counters + `VEC_MIN_BATCH`/`VEC_MORSEL` + morsel/budget wiring in `apply_filter` | sparq-engine | sonnet | — (Phase 3/4 merged) | new `src/vec_dispatch.rs` + the two existing seam sites in `exec.rs` + harness extension |
 | 2 | `sq-y5ew5` — hybrid tri-mask general-column FILTER (completion record §3 verbatim) | sparq-engine | sonnet | `sq-pntvh.5` | new `src/chunk_select.rs` + one dispatcher gate-line + own test file |
-| 3 | `sq-pntvh.9` (new) — EC2 Seam-A measurement + end-to-end catalog row; verdict comment gates the pipeline | bench/ (catalog + adapter script; no engine code) | sonnet | `sq-pntvh.5` | `bench/benchmarks.toml` + `bench/scripts/` only |
+| 3 | `sq-pntvh.9` (new) — EC2 Seam-A measurement + end-to-end catalog row; verdict comment gates the pipeline | bench/ (catalog + adapter script; no engine code) | sonnet | `sq-pntvh.5` | `bench/benchmarks.d/` + `bench/scripts/` only |
 | 4 | `sq-pntvh.6` — morsel pull-pipeline (§4): VecOp + scan-to-chunk + PROJECT/selection threading + boundary | sparq-engine | opus | `sq-pntvh.5`, `sq-y5ew5`, `sq-pntvh.9` verdict | new `src/pipeline.rs` + one seam call site in `exec.rs` + harness extension |
 | 5 | `sq-pntvh.7` — skip-aware merge-JOIN in the pipeline, order-identical eligibility (§5) | sparq-engine | opus | `sq-pntvh.6`, `sq-7d3dj.19` | `src/pipeline.rs` join op + `sparq-substrate/src/join.rs` merge extension + own test file |
 

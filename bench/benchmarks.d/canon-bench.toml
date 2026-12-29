@@ -1,0 +1,14 @@
+# sq-hmd7l.16 — RDFC-1.0 canonicalization comparison
+[[benchmark]]
+id          = "canon-bench"
+name        = "RDFC-1.0 canonicalization (vs rdf-canonize JS / rdf-canon Rust)"
+category    = "conformance"
+measures    = "byte-identical canonical N-Quads parity on the non-pathological W3C eval fixtures (HARD gate, before any timing) + poison-graph DoS-resistance outcomes (ok/guard/capped/wrong/accepted) under a hard per-graph wall-clock cap + advisory min-of-iters sane-set timing (process wall + engine-reported in-process canon_us)"
+invoke      = "bash bench/canon/run.sh --smoke (sparq-only acceptance) | bash bench/canon/run.sh (full panel; peer columns via CANON_NODE_MODULES / CANON_RDF_CANON_BIN=auto)"
+source      = "bench/canon/{run.sh,README.md}; crates/sparq-canon/examples/canon_bench.rs (public-API runner + gen-clique poison generator); scripts/bench-adapters/canon_adapter.{mjs,sh}; first read research/gap-canon-2026-07.md"
+dataset     = "vendored W3C rdf-canon suite snapshot (crates/sparq-canon/tests/rdf-canon-testdata/, PROVENANCE.md): sane evals + poison evals + the negative clique; full mode adds deterministic generated blank-node n-cliques (gen-clique, never committed)"
+quiet_box_sensitive = true  # timing arms are wall-clock; the parity + DoS-outcome arms are deterministic
+pinning     = "vendored suite snapshot (PROVENANCE.md) + CANON_CAP_S (default 10s) + engine versions recorded per run (rdf-canonize npm version; rdf-canon crate version — default = sparq's own pin, making that column a bridge-overhead measure, see bench/canon/README.md honesty notes; rdf-canonize parity posture maxWorkFactor=3, poison rows record @default AND @wfN)"
+records_to  = "stdout (PHASE A/B/C lines) + optional CANON_JSON_OUT envelope, suggest bench/competitor-results/canon-<UTC>.json (git-ignored)"
+featured    = false  # comparative gather panel; conformance itself is CI-gated by the sparq-canon crate suite
+status      = "active"  # sq-hmd7l.16
