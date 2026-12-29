@@ -519,6 +519,20 @@ fn only_the_operator_of_a_shipping_writer_can_hand_it_over() {
                 .body(ask.to_owned());
             assert_eq!(ask.send().await.unwrap().status(), StatusCode::BAD_REQUEST);
         }
+        // The feed records no name that a handover could not ask for.
+        for (name, status) in [
+            ("b", StatusCode::NO_CONTENT),
+            ("b c", StatusCode::BAD_REQUEST),
+            (&*long, StatusCode::BAD_REQUEST),
+        ] {
+            let asked = site
+                .http
+                .post(format!("{}{FEED}", writer.listener.url))
+                .bearer_auth(SECRET)
+                .header("x-sparq-replica", name)
+                .json(&Cursor::from(site.position(&writer).await));
+            assert_eq!(asked.send().await.unwrap().status(), status, "{name}");
+        }
         // Any other method belongs to the resource of that name.
         assert_eq!(
             site.read(&writer, ROUTE).await.status(),

@@ -121,22 +121,29 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
     let replica = following(&a, "b");
 
     let writer = a.boot_with(&WRITER).await;
-    a.put("/item.txt", "moved".into(), "text/plain").await;
+    a.put("/item.txt", "first".into(), "text/plain").await;
     bootstrap(&a, &[&b]).await;
+    a.put("/item.txt", "moved".into(), "text/plain").await;
 
-    // Ask in the replica's name, from the position that it has.
-    let head = operator(&a, "/admin/ship/head", FEED, Value::Null).await;
-    let position = head["position"].as_str().unwrap();
-    assert_eq!(head["latest_image"]["position"], position);
-    let (timeline, after) = position.split_once('.').unwrap();
-    let after: u64 = after.parse().unwrap();
-    let asked = a
-        .client
-        .post(format!("{}/admin/ship", a.endpoint))
-        .bearer_auth(FEED)
-        .header("x-sparq-replica", "b")
-        .json(&json!({"timeline": timeline, "after": after}));
-    assert_eq!(asked.send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    // Follow in the replica's name: apply what is new, then ask from there.
+    let mut graph = sparq_core::Graph::open_replica(&b.data().join("index")).unwrap();
+    let position = loop {
+        let position = graph.shipping_history().unwrap().position().to_string();
+        let (timeline, after) = position.split_once('.').unwrap();
+        let asked = a
+            .client
+            .post(format!("{}/admin/ship", a.endpoint))
+            .bearer_auth(FEED)
+            .header("x-sparq-replica", "b")
+            .json(&json!({"timeline": timeline, "after": after.parse::<u64>().unwrap()}));
+        let reply = asked.send().await.unwrap();
+        if reply.status() == StatusCode::NO_CONTENT {
+            break position;
+        }
+        let entries = success(reply, "feed").await.bytes().await.unwrap();
+        graph.apply_shipped(&entries).unwrap();
+    };
+    drop(graph);
     let before = inode(&a);
     let done = operator(&a, "/admin/handover", DRAINER, json!({"wait_for": ["b"]})).await;
     let token = done["token"].as_str().unwrap();
@@ -162,7 +169,8 @@ async fn the_server_ends_and_the_commands_move_the_writer() {
     let refused = a.start_with(&WRITER).finish();
     assert_eq!(refused.status.code(), Some(1));
 
-    let other = token.replacen(&format!(".{after}."), &format!(".{}.", after + 1), 1);
+    let digest = token.rsplit_once('.').unwrap().1;
+    let other = format!("{position}1.{digest}");
     for args in [
         &["promote"][..],
         &["promote", "--at"],
