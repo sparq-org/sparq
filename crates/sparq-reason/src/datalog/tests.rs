@@ -2384,3 +2384,136 @@ fn aggregate_table_wider_than_a_triple() {
     );
     assert_eq!(got, FxHashSet::from_iter([[a, count, int(&mut d, 2)]]));
 }
+
+#[test]
+fn negation_projects_before_multiplying_witnesses() {
+    use crate::n3::kernel::JOINED_ROWS;
+    let mut d = Dict::new();
+    let [p, q, s, t, hub] = ["p", "q", "s", "t", "hub"].map(|v| iri(&mut d, v));
+    let mut facts = Vec::new();
+    let n = 64;
+    for i in 0..n {
+        let x = iri(&mut d, &format!("x{i}"));
+        let b = iri(&mut d, &format!("b{i}"));
+        facts.extend([[x, p, hub], [x, q, b], [hub, s, b], [b, t, x]]);
+    }
+    // All seeds have witnesses. One round suffices, including n positive rows.
+    for (group, witnesses) in [
+        ("[?a, ex:q, ?b]", 1),
+        ("[?x, ex:q, ?b]", n),
+        ("[?y, ex:s, ?b]", 1),
+        ("[?x, ex:q, ?b], [?c, ex:q, ?d]", 2 * n),
+        // Start at the bound end of the chain.
+        ("[?b, ex:t, ?a], [?x, ex:q, ?b]", 2 * n),
+        // The n distinct values of ?a die before the third join.
+        ("[?y, ex:s, ?a], [?a, ex:t, ?b], [?y, ex:s, ?c]", 2 * n + 1),
+    ] {
+        let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?y], NOT {{ {group} }} .");
+        let program = parse_program(&mut d, &src).unwrap();
+        JOINED_ROWS.set(0);
+        let closure = eval(&mut d, &facts, &program).unwrap();
+        assert_eq!(closure, facts, "{group}");
+        assert_eq!(JOINED_ROWS.get(), n + witnesses, "{group}");
+    }
+}
+
+#[test]
+fn negation_truth_tables_match_substitution() {
+    let mut d = Dict::new();
+    let [a, b, c, p, q, r, s, hub] =
+        ["a", "b", "c", "p", "q", "r", "s", "hub"].map(|v| iri(&mut d, v));
+    let facts = [
+        [a, p, hub],
+        [a, p, c],
+        [b, p, hub],
+        [c, p, c],
+        [a, q, a],
+        [a, q, b],
+        [b, q, p],
+        [hub, s, b],
+        [b, s, a],
+    ];
+    // Each bit selects one of the four p facts. Both rows for a must survive
+    // or fail together when the only shared slot is x.
+    for (group, mask) in [
+        ("[?u, ex:q, ?v]", 0),
+        ("[?u, ex:missing, ?v]", 0b1111),
+        ("[?x, ex:q, ?v]", 0b1000),
+        ("[?y, ex:s, ?v]", 0b1010),
+        ("[?x, ex:q, ?v], [?a, ex:q, ?b]", 0b1000),
+        ("[?x, ex:q, ?v], [?a, ex:missing, ?b]", 0b1111),
+        ("[?u, ex:s, ?u]", 0b1111),
+        ("[?u, ex:q, ?u]", 0),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?w]", 0b1100),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?x]", 0b1100),
+        ("[?x, ex:q, ?v], [?y, ex:s, ?v]", 0b1110),
+        ("[?v, ex:q, ?v], [?x, ex:q, ?v]", 0b1100),
+        ("[?x, ex:q, ?v], [?v, ex:s, ?w], [?w, ex:p, ?y]", 0b1100),
+        ("[ex:a, ex:q, ex:b]", 0),
+        ("[ex:b, ex:q, ex:a]", 0b1111),
+        ("[?x, ex:q, ?pred]", 0b1011),
+    ] {
+        let src = format!(
+            "{P}[?x, ex:r, ?y] :- [ex:config, ex:read, ?pred], [?x, ?pred, ?y],
+                NOT {{ {group} }} ."
+        );
+        let mut input = facts.to_vec();
+        input.push([iri(&mut d, "config"), iri(&mut d, "read"), p]);
+        let program = parse_program(&mut d, &src).unwrap();
+        let strata = stratify(&d, &program).unwrap();
+        let mut expected: FxHashSet<_> = input.iter().copied().collect();
+        for (i, &[x, _, y]) in input[..4].iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                expected.insert([x, r, y]);
+            }
+        }
+        let reference = oracle::eval_naive(&mut d, &input, &program, &strata);
+        assert_eq!(reference, expected, "{group}");
+        let actual: FxHashSet<_> = eval(&mut d, &input, &program)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(actual, reference, "{group}");
+    }
+}
+
+#[test]
+fn negation_variable_predicate_on_a_fixed_store() {
+    let mut d = Dict::new();
+    let [a, b, p, q, r, s] = ["a", "b", "p", "q", "r", "s"].map(|v| iri(&mut d, v));
+    let facts = [[a, p, q], [b, p, s], [a, q, b], [b, q, b]];
+    let src = format!("{P}[?x, ex:r, ?x] :- [?x, ex:p, ?pred], NOT [?x, ?pred, ?v] .");
+    let program = parse_program(&mut d, &src).unwrap();
+    // On arbitrary inputs ?pred could be ex:r, a cycle through negation.
+    assert!(eval(&mut d, &facts, &program).is_err());
+
+    // Exercise the kernel below the checker. On this fixed input only q
+    // and s can bind ?pred, and neither is derived.
+    let fixed = super::Stratification {
+        rule_stratum: vec![0],
+        n_strata: 1,
+    };
+    let actual = super::eval::eval_stratified(&mut d, &facts, &program, &fixed);
+    let reference = oracle::eval_naive(&mut d, &facts, &program, &fixed);
+    let mut expected = FxHashSet::from_iter(facts);
+    expected.insert([b, r, b]);
+    assert_eq!(reference, expected);
+    assert_eq!(FxHashSet::from_iter(actual), reference);
+}
+
+#[test]
+fn differential_negation_projections() {
+    for group in [
+        "[?a, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?b, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?b, ex:edge, ?c], [?c, ex:edge, ?a]",
+        "[?a, ex:edge, ?b], [?x, ex:edge, ?a]",
+        "[?b, ex:edge, ?x], [?a, ex:edge, ?b], [?x, ex:edge, ?a]",
+        "[?a, ex:edge, ?a], [?x, ex:edge, ?b], [?c, ex:edge, ?c]",
+    ] {
+        assert_differential(
+            &format!("{P}[?x, a, ex:Open] :- [?x, a, ex:Node], NOT {{ {group} }} ."),
+            0..32,
+        );
+    }
+}

@@ -111,6 +111,76 @@ impl PatternStep {
     }
 }
 
+/// Datalog needs only the existence of a witness for each correlated binding.
+/// Compiled N3 charges every intermediate row and keeps its original plan.
+#[cfg(feature = "datalog")]
+#[derive(Clone, Debug)]
+pub(crate) struct NotGroup {
+    outer: Vec<usize>,
+    pats: Vec<NotPattern>,
+}
+
+#[cfg(feature = "datalog")]
+#[derive(Clone, Debug)]
+struct NotPattern {
+    scan: PatternStep,
+    equal: Vec<(usize, usize)>,
+    keep: [bool; 3],
+    retire: Vec<usize>,
+}
+
+#[cfg(feature = "datalog")]
+impl NotGroup {
+    pub(crate) fn new(mut atoms: Vec<[CTerm; 3]>, outer: &FxHashSet<u32>) -> Self {
+        let mut bound = outer.clone();
+        let mut pats = Vec::with_capacity(atoms.len());
+        while !atoms.is_empty() {
+            // Follow a bound variable before starting a disconnected component.
+            let next = atoms
+                .iter()
+                .position(|a| {
+                    a.iter()
+                        .any(|t| matches!(t, CTerm::Var(v) if bound.contains(v)))
+                })
+                .unwrap_or(0);
+            let terms = atoms.remove(next);
+            let mut equal = Vec::new();
+            for (i, t) in terms.iter().enumerate() {
+                if let Some(j) = terms[..i].iter().position(|other| other == t) {
+                    equal.push((i, j));
+                }
+            }
+            pats.push(NotPattern {
+                scan: PatternStep::new(terms, &mut bound),
+                equal,
+                keep: [false; 3],
+                retire: Vec::new(),
+            });
+        }
+
+        // Walk backwards. A local slot dies at its last read. At the
+        // start only the outer slots read by this group are live.
+        let mut live = FxHashSet::default();
+        for p in pats.iter_mut().rev() {
+            let layout = &mut p.scan.layout;
+            layout.new_writes.retain(|&(v, i)| {
+                p.keep[i] = live.remove(&v);
+                p.keep[i]
+            });
+            for &(v, i) in &layout.keys.key_cols {
+                p.keep[i] = true;
+                if live.insert(v) && !outer.contains(&(v as u32)) {
+                    p.retire.push(v);
+                }
+            }
+        }
+        Self {
+            outer: live.into_iter().collect(),
+            pats,
+        }
+    }
+}
+
 #[cfg(feature = "compiled-rules")]
 /// Bind a fresh slot or check the id of an existing term.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,7 +197,9 @@ pub(crate) enum Step {
     /// Resolve just this atom's variables in the N3 term model.
     #[cfg(feature = "rif-core")]
     Builtin(Box<TermStep>),
-    #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
+    #[cfg(feature = "datalog")]
+    NotExists(NotGroup),
+    #[cfg(feature = "compiled-rules")]
     /// Store-scoped negation. Project the inner matches back onto their
     /// outer rows by discarding bindings local to this group.
     NotIncludes {
@@ -479,7 +551,11 @@ impl<'a> Kernel<'a> {
                     let terms = self.terms.as_deref_mut().expect("term builtin context");
                     rows = terms.match_builtin(call, rows);
                 }
-                #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
+                #[cfg(feature = "datalog")]
+                Step::NotExists(group) => {
+                    rows = self.not_exists(rows, group, store, rule.n_slots);
+                }
+                #[cfg(feature = "compiled-rules")]
                 Step::NotIncludes { pats, wildcards } => {
                     rows = self.anti_join(rows, pats, wildcards, store, rule.n_slots);
                 }
@@ -664,7 +740,7 @@ impl<'a> Kernel<'a> {
     }
 
     #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
-    /// Shared by negated groups and aggregate bodies. Both read the full store.
+    /// Shared by compiled N3 negation and Datalog aggregate bodies. Both read the full store.
     pub(crate) fn matches(
         &self,
         mut rows: Vec<Row>,
@@ -682,7 +758,60 @@ impl<'a> Kernel<'a> {
         rows
     }
 
-    #[cfg(any(feature = "compiled-rules", feature = "datalog"))]
+    #[cfg(feature = "datalog")]
+    fn not_exists(
+        &self,
+        mut rows: Vec<Row>,
+        group: &NotGroup,
+        store: &FactStore,
+        width: usize,
+    ) -> Vec<Row> {
+        let seed = |row: &Row| {
+            let mut key: Row = std::iter::repeat_n(NO_ID, width).collect();
+            for &v in &group.outer {
+                key[v] = row[v];
+            }
+            key
+        };
+        let mut matched: FxHashSet<Row> = rows.iter().map(seed).collect();
+        for p in &group.pats {
+            let mut candidates = self.candidates(&p.scan, store, None);
+            let mut seen = FxHashSet::default();
+            candidates.retain_mut(|r| {
+                // Check the original triple before discarding local columns.
+                if p.equal.iter().any(|&(i, j)| r[i] != r[j]) {
+                    return false;
+                }
+                for (id, keep) in r.iter_mut().zip(p.keep) {
+                    if !keep {
+                        *id = NO_ID;
+                    }
+                }
+                seen.insert([r[0], r[1], r[2]])
+            });
+            let seeds: Vec<_> = matched.drain().collect();
+            let joined = join_rows(
+                &seeds,
+                &p.scan.layout,
+                &candidates,
+                width,
+                (self.run, &self.work),
+            );
+            if joined.is_empty() {
+                return rows;
+            }
+            for mut row in joined {
+                for &v in &p.retire {
+                    row[v] = NO_ID;
+                }
+                matched.insert(row);
+            }
+        }
+        rows.retain(|row| !matched.contains(&seed(row)));
+        rows
+    }
+
+    #[cfg(feature = "compiled-rules")]
     fn anti_join(
         &self,
         rows: Vec<Row>,
@@ -704,6 +833,11 @@ impl<'a> Kernel<'a> {
         }
         rows.into_iter().filter(|r| !matched.contains(r)).collect()
     }
+}
+
+#[cfg(all(test, feature = "datalog"))]
+thread_local! {
+    pub(crate) static JOINED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The substrate probes candidates against the bindings. Charge every combined
@@ -729,6 +863,8 @@ fn join_rows(
         &work.kernel_view(),
         &mut combined,
     );
+    #[cfg(all(test, feature = "datalog"))]
+    JOINED_ROWS.set(JOINED_ROWS.get() + combined.len());
     if !work.charge(combined.len(), run) {
         return Vec::new();
     }

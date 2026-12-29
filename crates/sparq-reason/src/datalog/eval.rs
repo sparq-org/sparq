@@ -5,7 +5,9 @@
 use super::{AggAtom, AggFunc, DTerm, Program, Rule, Stratification};
 use crate::n3::bounded::Truncation;
 pub(crate) use crate::n3::kernel::EvalStats;
-use crate::n3::kernel::{CTerm, CompiledRule, FactStore, Kernel, Layout, PatternStep, Step};
+use crate::n3::kernel::{
+    CTerm, CompiledRule, FactStore, Kernel, Layout, NotGroup, PatternStep, Step,
+};
 use crate::ClosureLimits;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{Dict, Id};
@@ -138,13 +140,11 @@ pub(super) fn lower(
             });
         }
         for group in &r.negated {
-            let mut local = bound.clone();
-            let pats = group
+            let atoms = group
                 .iter()
-                .map(|a| PatternStep::new(a.t.map(|t| term(&mut syms, t)), &mut local))
+                .map(|a| a.t.map(|t| term(&mut syms, t)))
                 .collect();
-            let wildcards = local.difference(&bound).map(|&v| v as usize).collect();
-            steps.push(Step::NotIncludes { pats, wildcards });
+            steps.push(Step::NotExists(NotGroup::new(atoms, &bound)));
         }
         for f in &r.filters {
             steps.push(Step::Filter {
