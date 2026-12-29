@@ -56,6 +56,7 @@ use crate::compare::{check_party_count, KEY_BITS};
 use crate::field::{Fp, P};
 use crate::metrics::CommCounter;
 use crate::oblivious::{SecretColumn, SortingNetwork};
+use crate::oblivious_join::MAX_SLOT_WORK;
 use crate::partial::MpcError;
 use crate::randomness::{
     checked_oblivious_shuffle, checked_shared_nonzero_mask, checked_vss_own_input,
@@ -861,6 +862,12 @@ impl<'a> TableCircuit<'a> {
                 .collect::<Result<Vec<Sharing>, MpcError>>()?;
             rows.push(bits);
         }
+        self.all_of(rows)
+    }
+
+    /// The AND of each non-empty list of shared bits, for lists of one length.
+    pub(crate) fn all_of(&mut self, lists: Vec<Vec<Sharing>>) -> Result<Vec<Sharing>, MpcError> {
+        let mut rows = lists;
         while rows.iter().any(|bits| bits.len() > 1) {
             let factors: Vec<(&[Share], &[Share])> = rows
                 .iter()
@@ -1104,6 +1111,16 @@ impl<'a> TableCircuit<'a> {
         checked_vss_own_input(self.source, self.n, value)
     }
 
+    /// Share a holder's own values as one lane.
+    pub(crate) fn share_lane(&mut self, values: &[Fp]) -> Result<Lane, MpcError> {
+        let lane = values
+            .iter()
+            .map(|&v| self.share_input(v))
+            .collect::<Result<_, _>>()?;
+        self.record(CircuitStep::Share(values.len()));
+        Ok(lane)
+    }
+
     /// Steps of size 0 communicate nothing and are left out.
     fn record(&mut self, step: CircuitStep) {
         if !matches!(
@@ -1130,12 +1147,16 @@ impl<'a> TableCircuit<'a> {
     pub(crate) fn check_size(&self, rows: usize, cells: usize) -> Result<(), MpcError> {
         check_rows(rows)?;
         check_cells(cells)?;
-        // The two caps keep the product of the last two factors small.
-        let shares = self.n.saturating_mul(rows * (KEY_BITS + 2 + cells));
+        self.check_shares(rows, KEY_BITS + 2 + cells)
+    }
+
+    /// Refuse rows of `width` shared elements that together exceed the memory budget.
+    pub(crate) fn check_shares(&self, rows: usize, width: usize) -> Result<(), MpcError> {
+        let shares = self.n.saturating_mul(rows).saturating_mul(width);
         if shares > MAX_TABLE_SHARES {
             return Err(MpcError::Protocol(format!(
-                "shared table: {rows} rows of {cells} cells for {} parties exceed the memory \
-                 budget of {MAX_TABLE_SHARES} shares",
+                "shared table: {rows} rows of {width} shared elements for {} parties exceed the \
+                 memory budget of {MAX_TABLE_SHARES} shares",
                 self.n
             )));
         }
@@ -1260,7 +1281,7 @@ fn as_bit(v: Fp) -> Result<bool, MpcError> {
     }
 }
 
-fn check_rows(rows: usize) -> Result<(), MpcError> {
+pub(crate) fn check_rows(rows: usize) -> Result<(), MpcError> {
     if rows > MAX_TABLE_ROWS {
         return Err(MpcError::Protocol(format!(
             "shared table: {rows} rows exceed MAX_TABLE_ROWS = {MAX_TABLE_ROWS}"
@@ -1269,7 +1290,31 @@ fn check_rows(rows: usize) -> Result<(), MpcError> {
     Ok(())
 }
 
-fn check_cells(cells: usize) -> Result<(), MpcError> {
+/// Refuse a sort that would move more shared elements than [`MAX_SLOT_WORK`], counting the
+/// re-sharings of each multiplication. `width` is the number of elements per row.
+pub(crate) fn check_sort_work(
+    rows: usize,
+    width: usize,
+    parties: usize,
+    threshold: usize,
+) -> Result<(), MpcError> {
+    let compare_exchanges = SortingNetwork::try_new(rows)?.gate_count();
+    let work = [width, parties, 2 * threshold + 1]
+        .iter()
+        .try_fold(compare_exchanges as u64, |work, &factor| {
+            work.checked_mul(factor as u64)
+        });
+    match work {
+        Some(work) if work <= MAX_SLOT_WORK => Ok(()),
+        _ => Err(MpcError::Protocol(format!(
+            "shared table: sorting {rows} rows of {width} shared elements among {parties} \
+             parties exceeds the MAX_SLOT_WORK budget of {MAX_SLOT_WORK} — refusing before \
+             any sharing"
+        ))),
+    }
+}
+
+pub(crate) fn check_cells(cells: usize) -> Result<(), MpcError> {
     if cells > MAX_TABLE_CELLS {
         return Err(MpcError::Protocol(format!(
             "shared table: {cells} cells per row exceed MAX_TABLE_CELLS = {MAX_TABLE_CELLS}"

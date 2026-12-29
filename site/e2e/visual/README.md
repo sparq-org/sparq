@@ -15,10 +15,12 @@ policy** — there is no per-OS baseline zoo. The `visual-*` projects exist only
 `SPARQ_VR=1` (set by `vr.sh`), and the config refuses `SPARQ_VR=1` outside the container.
 
 ```sh
-# prereqs: repo-root `npm ci`; the lean wasm bundle in site/public/wasm
-#   (cd ../js && npm run build:wasm:lean) && npm run sync-wasm
+# prereqs: repo-root `npm ci`; the wasm bundles in site/public/wasm; the spec + paper fragments
+#   (cd ../js && npm run build:wasm && npm run build:reason-wasm) && npm run sync-wasm
+#   npm run build-specs && npm run build-papers
 npm run vr           # compare against the committed baselines
 npm run vr:update    # regenerate every baseline (forces a rewrite)
+SPARQ_NIGHTLY_VR=1 npm run vr   # include the nightly full-surface captures
 ```
 
 ## Updating baselines (the reviewed-artifact workflow)

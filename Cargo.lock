@@ -5279,18 +5279,22 @@ dependencies = [
  "flate2",
  "memmap2",
  "mimalloc",
+ "oxiri",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "rayon",
  "serde_json",
  "sparq-core",
  "sparq-engine",
+ "sparq-engine-service",
  "sparq-hdt",
  "sparq-reason",
  "sparq-reason-el",
  "sparq-server",
+ "sparq-shacl",
  "sparq-spargebra",
  "sparq-terse",
+ "ureq",
  "zstd",
 ]
 
@@ -5323,6 +5327,10 @@ dependencies = [
 [[package]]
 name = "sparq-conformance-floors"
 version = "0.1.10"
+
+[[package]]
+name = "sparq-control-name"
+version = "0.1.0"
 
 [[package]]
 name = "sparq-core"
@@ -5715,7 +5723,6 @@ dependencies = [
 name = "sparq-lws-core"
 version = "0.1.0"
 dependencies = [
- "async-lock",
  "async-trait",
  "aws-lc-rs",
  "axum",
@@ -5730,6 +5737,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5752,6 +5760,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "solid-oidc-verifier",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-http3",
@@ -5896,6 +5905,8 @@ dependencies = [
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "rayon",
+ "regex",
+ "regex-syntax",
  "sha2 0.11.0",
  "sparq-core",
  "sparq-engine",
@@ -5977,6 +5988,7 @@ dependencies = [
  "sparq-arrow",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-reason",
  "sparq-spargebra",
  "sparq-text",
@@ -6167,6 +6179,7 @@ version = "0.1.10"
 dependencies = [
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "rayon",
  "regex",
  "rustc-hash 2.1.5",
  "serde",
@@ -6220,6 +6233,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde_json",
  "sparq-conformance-floors",
+ "sparq-control-name",
  "sparq-core",
  "sparq-engine",
  "sparq-policy",
@@ -6306,7 +6320,6 @@ dependencies = [
  "getrandom 0.4.2",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
- "serde_json",
  "sparq-canon",
  "sparq-core",
  "sparq-engine",
@@ -6314,6 +6327,7 @@ dependencies = [
  "sparq-secprop-vocab",
  "sparq-shacl",
  "sparq-spargebra",
+ "sparq-vc",
  "sparq-zk",
 ]
 
@@ -6349,6 +6363,7 @@ dependencies = [
 name = "sparq-vectors"
 version = "0.1.10"
 dependencies = [
+ "blake3",
  "getrandom 0.3.4",
  "instant-distance",
  "memmap2",
@@ -6386,6 +6401,7 @@ dependencies = [
  "js-sys",
  "oxjsonld",
  "oxrdf 0.3.3",
+ "oxttl 0.2.3",
  "serde_json",
  "sparq-canon",
  "sparq-core",

@@ -541,10 +541,9 @@ the routed grant derived from `age 25` when `age 17` also produces that conflict
 rule is monotone: adding an attestation can add a conflict, never retract one.
 
 A superficially similar encoding — **grant only if no derived conflict exists** — does require
-NAF over a derived predicate. It is not accepted by the incremental counting profile
-(`incremental.rs` rejects a guard predicate derived by any rule), but it is expressible by
-the full evaluator's explicit `reason_n3_stratified` API when conflict reaches a fixpoint in
-an earlier stratum and the later stratum negates it. It is **not sound in one `reason_n3`
+NAF over a derived predicate. The incremental profile maintains it when it is stratified
+(`incremental.rs`, GH #2895), and it is expressible by the full evaluator's explicit
+`reason_n3_stratified` API when conflict reaches a fixpoint in an earlier stratum and the later stratum negates it. It is **not sound in one `reason_n3`
 fixpoint**, whose no-retraction semantics cannot withdraw a grant after a conflict appears.
 The solid ACP materialiser already uses a three-stratum `reason_n3_stratified` pipeline
 (`crates/sparq-solid/src/materialize.rs`), so such a conflict stratum could be added to that
