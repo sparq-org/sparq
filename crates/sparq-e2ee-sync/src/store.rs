@@ -5,7 +5,9 @@
 //! query, but the records of the client's own commits say which ones they are.
 
 use std::collections::BTreeMap;
+use std::future::{ready, Future};
 use std::io;
+use std::pin::Pin;
 
 /// Named records. The names a client uses are short and consist of ASCII letters,
 /// digits and `-`.
@@ -21,6 +23,14 @@ pub trait Store {
     /// return. Without it a crash may damage the record, and the client then
     /// fetches it again.
     fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()>;
+
+    /// For a store that cannot wait in [`Self::write`], such as a database in a browser.
+    /// It has to read back what it was told to write, write to the disk in the same order,
+    /// and be done here once all `durable` writes so far are on disk. When one fails, this
+    /// and all later writes have to fail, too.
+    fn persisted(&self) -> Pin<Box<dyn Future<Output = io::Result<()>>>> {
+        Box::pin(ready(Ok(())))
+    }
 }
 
 impl<S: Store + ?Sized> Store for &mut S {
@@ -32,6 +42,9 @@ impl<S: Store + ?Sized> Store for &mut S {
     }
     fn write(&mut self, name: &str, bytes: &[u8], durable: bool) -> io::Result<()> {
         (**self).write(name, bytes, durable)
+    }
+    fn persisted(&self) -> Pin<Box<dyn Future<Output = io::Result<()>>>> {
+        (**self).persisted()
     }
 }
 
