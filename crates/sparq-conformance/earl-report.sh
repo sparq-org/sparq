@@ -56,7 +56,7 @@ fi
 if [[ "${3:-}" == --fetch-only ]]; then exit 0; fi
 cd "$root"
 revision="$(git rev-parse HEAD)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 name="sparq $version (commit ${revision:0:7})"
 profile="${SPARQ_EARL_PROFILE:-dev}"
 

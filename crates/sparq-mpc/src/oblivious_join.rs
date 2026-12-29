@@ -1145,11 +1145,10 @@ pub fn oblivious_set_output(
 ///
 /// Because the shuffled column is degree `t`, it also meets the precondition of a
 /// source that shuffles by RECOMBINING, as a dealer-less one must
-/// ([`crate::prss::PrssRandomness`] refuses an element above degree `t`). That
-/// path stays unreachable today for a different reason: the only dealer-less
-/// source refuses `vss_own_input`, so this function fails closed on the selector
-/// sharing long before the shuffle, and the dealer-less VSS step (#6117) is not
-/// work this stage can do on its own.
+/// (both dealer-less sources refuse an element above degree `t`). With
+/// [`crate::prss::PrssRandomness`] this function fails closed on the selector sharing,
+/// because that source refuses `vss_own_input`. With
+/// [`crate::coin_toss::CoinTossRandomness`] it runs without a dealer.
 pub(crate) fn oblivious_set_output_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,

@@ -80,6 +80,49 @@ class QueryProfiles(unittest.TestCase):
             self.assertIn("--include-ignored", cmd)
             self.assertIn("--test-threads=1", cmd)
 
+    def test_single_cpu_tests_each_run_once_and_a_failure_is_raised(self):
+        import contextlib
+        import io
+        import os
+        import subprocess
+        live = [cmd for cmd, _ in profile.steps(ROOT, "hosted") if "--exact" in cmd]
+        self.assertEqual([cmd for cmd in live if not profile.single_cpu(cmd)],
+                         [cmd for cmd in live if "compiler_agreement_for_every_passing_plan" in cmd])
+        self.assertFalse(any(profile.single_cpu(cmd) for cmd, _ in profile.steps(ROOT, "hosted") if cmd not in live))
+        self.assertFalse(any(profile.single_cpu(cmd) for cmd, _ in profile.steps(ROOT, "full")))
+        with tempfile.TemporaryDirectory() as tmp:
+            script = "import os, sys; open(sys.argv[1], 'a').write(f'{len(os.sched_getaffinity(0))}\\n'); sys.exit(int(sys.argv[2]))"
+            for failing in (None, 0, 5):
+                with self.subTest(failing=failing), contextlib.redirect_stdout(io.StringIO()):
+                    outputs = [Path(tmp) / f"{failing}-{i}" for i in range(6)]
+                    commands = [([sys.executable, "-c", script, str(path), str(int(i == failing))], ROOT)
+                                for i, path in enumerate(outputs)]
+                    before = os.sched_getaffinity(0)
+                    if failing is None:
+                        profile.run_pinned(commands, dict(os.environ), ROOT)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            profile.run_pinned(commands, dict(os.environ), ROOT)
+                    self.assertEqual([path.read_text() for path in outputs], ["1\n"] * 6)
+                    self.assertEqual(os.sched_getaffinity(0), before)
+
+    def test_single_cpu_tests_are_named_before_they_start(self):
+        import contextlib
+        import io
+        import subprocess
+        from unittest import mock
+        log, before = io.StringIO(), []
+
+        def start(command, **_):
+            before.append(f"Running . {command[0]}\n" in log.getvalue())
+            return subprocess.CompletedProcess(command, 0, f"{command[0]} said this\n")
+
+        with contextlib.redirect_stdout(log), mock.patch.object(subprocess, "run", start):
+            profile.run_pinned([(["one"], ROOT), (["two"], ROOT)], {}, ROOT)
+        self.assertEqual(before, [True, True])
+        for name in ("one", "two"):
+            self.assertIn(f"Running . {name}\n{name} said this\n", log.getvalue())
+
     def test_hosted_checks_program_wiring_and_ground_ask(self):
         self.assertIn((["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], ROOT),
                       profile.steps(ROOT, "hosted"))

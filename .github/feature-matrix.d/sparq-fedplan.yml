@@ -31,3 +31,9 @@
   crate: "sparq-fedplan"
   features: "adaptive-replan"
   test: true
+
+# Executor for the map-equivalence test in src/descriptor.rs.
+- name: "sparq-fedplan (foldhash-maps)"
+  crate: "sparq-fedplan"
+  features: "foldhash-maps"
+  test: true

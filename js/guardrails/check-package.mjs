@@ -103,9 +103,17 @@ if (pkg.exports?.['./wasm-dl/*'] !== './wasm-dl/*') {
 // list WITHOUT writing a tarball or touching the network. Those lifecycle scripts
 // share this stdout, so read only the TRAILING JSON value (see pack-json.mjs): a
 // stray progress line must not be reported here as "not packable".
+//
+// SPARQ_PACK_BUILT=1 (js.yml, which has just built dist/ and the bundles) packs that tree and runs
+// only the part of `prepack` that is not the build, so the build half is checked by its wiring.
+const packBuilt = process.env.SPARQ_PACK_BUILT === '1';
+if (packBuilt && scripts.prepack !== 'npm run build && npm run prepack:skills') {
+  fail(`\`scripts.prepack\` ("${scripts.prepack}") is not the build followed by \`prepack:skills\``);
+}
 let packed;
 try {
-  const out = execFileSync('npm', ['pack', '--dry-run', '--json'], {
+  if (packBuilt) execFileSync('npm', ['run', 'prepack:skills'], { cwd: pkgDir, stdio: 'ignore' });
+  const out = execFileSync('npm', ['pack', '--dry-run', '--json', ...(packBuilt ? ['--ignore-scripts'] : [])], {
     cwd: pkgDir,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
