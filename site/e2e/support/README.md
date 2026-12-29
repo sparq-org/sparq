@@ -54,7 +54,8 @@ Importing this `test` gives you, with no boilerplate:
 5. **Anti-flake bar.** Every new spec must pass `npm run test:e2e:stress` (`--repeat-each=5
    --retries=0`). CI keeps `retries=1` + trace-on-first-retry as telemetry — a pass-on-retry is a
    defect to fix, not a success.
-6. **Parallel by default.** `fullyParallel` is on; serialize only genuinely shared state.
+6. **Parallel in CI.** `fullyParallel` is on for the static export (`SPARQ_E2E_EXPORT=1`);
+   serialize only genuinely shared state.
 7. **Never assert a timing value.** Latency/size/version strings are presence-checked or masked.
 
 ## What's here
@@ -75,8 +76,9 @@ Importing this `test` gives you, with no boilerplate:
 ## CI, gating & flake-quarantine
 
 `.github/workflows/site-e2e.yml` runs the determinism grep gate, then the whole chromium project,
-including this foundation smoke and the axe a11y ratchet, as one **hard** job. The journey and
-visual lanes that need the wasm engine (`site-e2e-hero.yml`, `site-visual.yml`) are advisory.
+including this foundation smoke and the axe a11y ratchet, against the static export, as one
+**hard** job. The home-runner journeys (`site-e2e-hero.yml`) and the visual lane
+(`site-visual.yml`) are advisory.
 
 Promotion of any of these deterministic lanes to a **required** check is governed by the
 checked-in policy **[`.github/E2E-GATING-POLICY.md`](../../../.github/E2E-GATING-POLICY.md)**

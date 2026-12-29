@@ -3,7 +3,7 @@
 // This is the runner-state-helper demo the bead's acceptance calls out: it must pass
 // `--repeat-each=5 --retries=0` (npm run test:e2e:stress). It exercises the whole foundation on a
 // WASM-FREE, deterministic surface (the home hero runner's server-rendered idle-preview state), so
-// it runs on the light site-e2e CI lane with no wasm bundle and is inherently repeatable:
+// it needs no wasm bundle and is inherently repeatable:
 //   * the runner-state waiter reaches "idle-preview" via a stable, role/text anchor (no sleep);
 //   * the hermetic layer recorded ZERO external requests (the zero-network invariant, in miniature);
 //   * the frozen clock pins Date across a reload; the seeded PRNG is reproducible across a reload.

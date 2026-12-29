@@ -43,6 +43,8 @@ SELECTION = {
     "site": [
         'testDir: "./e2e",',
         r"testIgnore: [/e2e[\\/]visual[\\/]/, /e2e[\\/]nightly[\\/]/],",
+        # The second project of the export run: these specs once more, on development React.
+        "testMatch: CONSOLE_SPECS,",
     ],
     "gui/e2e-playwright": [
         'testDir: "./specs",',

@@ -5,7 +5,7 @@
 //
 // NO WASM NEEDED. The /specs index and each per-spec page are fully server-rendered static
 // content (the ReSpec HTML fragment is injected at build time — no engine, no client JS), so
-// this spec runs on EVERY lane, including the light site-e2e CI lane that builds no wasm
+// this spec runs on EVERY lane, and locally without a wasm
 // bundle. It is a CORRECTNESS smoke test (DOM + console), never a wall-clock threshold.
 //
 // EMPIRICAL HONESTY. The load-bearing assertion is that the per-spec page states plainly it is
@@ -20,7 +20,7 @@ function trackConsoleErrors(page: Page): string[] {
   page.on("console", (msg: ConsoleMessage) => {
     if (msg.type() !== "error") return;
     const text = msg.text();
-    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent on the light lane
+    if (BENIGN_RESOURCE_404.test(text)) return; // optional wasm bundle absent locally
     errors.push(text);
   });
   page.on("pageerror", (err) => errors.push(String(err)));

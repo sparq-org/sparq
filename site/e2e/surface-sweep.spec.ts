@@ -25,8 +25,8 @@
 //
 // CONSOLE ERROR POLICY.  Every route must produce zero console.error / pageerror. The one
 // allowlisted pattern is the benign "Failed to load resource: 404" that arises when the
-// optional wasm bundle is absent on the light CI lane (the repo's documented posture for
-// this lane — see home-smoke.spec.ts). Everything else fails the test. If a pre-existing
+// optional wasm bundle is absent in a local run (the repo's documented posture —
+// see home-smoke.spec.ts). Everything else fails the test. If a pre-existing
 // console error is found on main, file a bug bead; do NOT silently widen the allow-list.
 //
 // NON-VACUITY. A dedicated test injects a synthetic console.error into a live page and
@@ -132,8 +132,8 @@ const SHOWCASE_SLUGS = [
 
 // ── Console error tracking ─────────────────────────────────────────────────────────────
 
-// Allow the benign resource 404 that appears when the optional wasm bundle is absent on
-// the light CI lane (the repo's documented "optional wasm — warn and skip" posture; see
+// Allow the benign resource 404 that appears when the optional wasm bundle is absent in
+// a local run (the repo's documented "optional wasm — warn and skip" posture; see
 // home-smoke.spec.ts). All other errors fail the sweep immediately.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 

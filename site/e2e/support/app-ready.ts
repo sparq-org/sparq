@@ -7,8 +7,9 @@
 //
 //   1. The coi-serviceworker one-time reload is absorbed by waiting for the SW to CONTROL the page
 //      (`navigator.serviceWorker.controller != null`) — that flips only AFTER the single reload,
-//      so the subsequent interaction lands on the live document, never a torn-down one. Wrapped so
-//      a spec that blocks the SW, or a browser without SW support, proceeds immediately.
+//      so the subsequent interaction lands on the live document, never a torn-down one. A spec
+//      that blocks the SW, or a browser without SW support, never gets a controller, so the
+//      wait ends at once there instead of running out its timeout.
 //   2. A hydration barrier: the app shell exposes `[data-app-ready]` from its client snapshot (see
 //      src/components/layout/app-shell.tsx), so its appearance means React has hydrated the shell
 //      AND the wrapping <CommandPalette>'s global ⌘K keydown effect is armed (the attribute is
@@ -29,9 +30,16 @@ const HYDRATION_TIMEOUT = 15_000;
 export async function waitForAppReady(page: Page): Promise<void> {
   await page.waitForLoadState("domcontentloaded");
   await page
-    .waitForFunction(() => navigator.serviceWorker?.controller != null, undefined, {
-      timeout: SW_CONTROLLER_TIMEOUT,
-    })
+    .waitForFunction(
+      () => {
+        const sw = navigator.serviceWorker;
+        // `serviceWorkers: "block"` puts its own `register` stub on the container; the native
+        // method lives on the prototype.
+        return !sw || Object.hasOwn(sw, "register") || sw.controller != null;
+      },
+      undefined,
+      { timeout: SW_CONTROLLER_TIMEOUT },
+    )
     .catch(() => {});
   await page
     .locator("[data-app-ready]")
