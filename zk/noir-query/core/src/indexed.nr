@@ -390,6 +390,14 @@ fn wrong_issuer() {
 }
 #[test(should_fail_with="indexed position")]
 fn position_at_count() { path(3,4,1,[0],1,crate::suite::leaf(3,4,1)); }
+#[test(should_fail_with="indexed header padding")]
+fn an_empty_slot_has_no_header() { check_header_padding(signed_header()); }
+#[test(should_fail_with="indexed header padding")]
+fn an_empty_slot_has_no_creation_time() {
+    let mut header=Header{root:0,pos:0,issuer:0,created:[0;32],created_len:0};
+    header.created[31]=1;
+    check_header_padding(header);
+}
 #[test(should_fail_with="indexed path padding")]
 fn nonzero_unused_sibling() { path(3,4,0,[1],1,crate::suite::leaf(3,4,0)); }
 fn two_leaves() -> Field {
@@ -501,6 +509,23 @@ fn interval_excludes_a_greater_key() { between(3,7,true).inside(leaf_row(10,key_
 fn interval_excludes_an_exclusive_bound() { between(3,7,false).inside(leaf_row(10,key_bound(4,7),5,5)); }
 #[test(should_fail_with="indexed range side")]
 fn interval_excludes_another_predicate() { between(3,7,true).inside(leaf_row(11,key_bound(4,5),5,5)); }
+fn above(payload:Field,include:bool) -> Query {
+    let mut query=interval_query(interval_bound(4,key_bound(4,payload)),crate::table::unbound());
+    query.include_lo=include;
+    query
+}
+#[test(should_fail_with="indexed range side")]
+fn a_missing_bound_excludes_the_next_class() { above(3,true).inside(leaf_row(10,key_bound(5,0),5,5)); }
+#[test]
+fn an_exclusive_last_key_leaves_an_empty_run() {
+    let query=above(CLASS_UNIT-1,false);
+    query.before(leaf_row(10,key_bound(5,0)-1,9,9));
+    query.after(leaf_row(10,key_bound(5,0),0,0));
+}
+#[test(should_fail_with="indexed range side")]
+fn an_exclusive_last_key_is_outside() { above(CLASS_UNIT-1,false).inside(leaf_row(10,key_bound(5,0)-1,9,9)); }
+#[test(should_fail_with="indexed range side")]
+fn an_exclusive_last_key_does_not_admit_the_next_class() { above(CLASS_UNIT-1,false).inside(leaf_row(10,key_bound(5,0),0,0)); }
 #[test(should_fail_with="indexed range side")]
 fn interval_neighbour_inside_the_run() { between(3,7,true).before(leaf_row(10,key_bound(4,3),5,5)); }
 fn object_query(subject:bool) -> Query {

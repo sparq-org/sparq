@@ -3536,7 +3536,8 @@
         "noir:indexed::occupied_slots_carry_one_credential_per_issuer",
         "noir:indexed::interval_sides_follow_the_bounds",
         "noir:indexed::object_patterns_break_equal_keys_by_identity",
-        "noir:indexed::key_checks_read_the_bytes_of_a_literal"
+        "noir:indexed::key_checks_read_the_bytes_of_a_literal",
+        "noir:indexed::an_exclusive_last_key_leaves_an_empty_run"
       ],
       "rejection_cases": [
         "noir:indexed::count_above_public_bound",
@@ -3577,7 +3578,12 @@
         "noir:indexed::key_checks_refuse_another_spelling",
         "noir:indexed::key_checks_refuse_a_claimed_class",
         "noir:indexed::key_checks_recompute_the_key",
-        "noir:indexed::key_checks_refuse_bytes_for_a_resource"
+        "noir:indexed::key_checks_refuse_bytes_for_a_resource",
+        "noir:indexed::a_missing_bound_excludes_the_next_class",
+        "noir:indexed::an_exclusive_last_key_is_outside",
+        "noir:indexed::an_exclusive_last_key_does_not_admit_the_next_class",
+        "noir:indexed::an_empty_slot_has_no_header",
+        "noir:indexed::an_empty_slot_has_no_creation_time"
       ],
       "evidence": {
         "layer": "isolated_gadget_execution",
