@@ -55,10 +55,10 @@ CORE_CRATES = [
     "sparq-lws-core", "sparq-lws-authn", "sparq-lws-authn-saml",
     "sparq-lws-authn-openid", "sparq-lws-authn-ssi", "sparq-solid",
 ]
-#: Everything this check runs under nextest today: the core crates plus sparq-reason.
+#: The shared nextest leg covers the core crates plus sparq-reason.
 NEXTEST_TODAY = {*CORE_CRATES, "sparq-reason"}
-#: Crates this check tests through a command line of their OWN, never under nextest.
-DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf"}
+#: These crates have their own commands outside the shared nextest and doctest legs.
+DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf", "sparq-zk-exact"}
 #: EVERY crate this check can run anything for. The whole set, as a CONSTANT: every
 #: fallback needs an affected set without asking cargo for the dependency graph — either
 #: because the graph is what failed, or because the change is exactly the case where the
@@ -74,7 +74,8 @@ NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
 #: they are what stands between a mistake in the tables here and a check that narrows
 #: itself. On the full tier they always run.
 GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
-                "scripts.tests.test_ci_exact_evaluator_paths")
+                "scripts.tests.test_ci_exact_evaluator_paths",
+                "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
@@ -108,6 +109,7 @@ _EVERYTHING_PATHS: list[tuple[str, str]] = [
     # The scripts this job's own steps run, whose legs are keyed on a crate rather than
     # on the script: a change to one of them is not visible in any closure either.
     ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
+    ("scripts/check-exact-tests.py", "the exact proof tests the required job selects"),
     ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
     ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
 ]
@@ -146,6 +148,9 @@ _FULL_TIER: list[tuple[str, str]] = [
     # surface and the room relay. Every one of them is auth, crypto, storage or network.
     ("crates/sparq-lws-*/**", "the Linked Web Storage estate: authn, blob storage, keys"),
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
+    ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
+    ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
+    ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
@@ -343,6 +348,7 @@ class Plan:
     affected: list[str] = field(default_factory=list)  # their reverse closure
     #: The diff, or None when there is no trustworthy one (then every step runs).
     paths: list[str] | None = None
+    fallback: bool = False  # everything(), as distinct from an ordinary full tier
 
     @property
     def scope(self) -> list[str]:
@@ -389,7 +395,7 @@ def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
     def keep(crates: set[str] | list[str]) -> list[str]:
         return sorted((set(crates) & names if names else set(crates)) | touched)
 
-    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING))
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING), fallback=True)
 
 
 def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
@@ -558,10 +564,13 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
     zkrdf = "sparq-zkrdf" in scope
+    # Dependency changes reach the full proof suites after the merge. A fallback
+    # uses the whole set, which also accounts for a removed or renamed crate.
+    zk_exact = "sparq-zk-exact" in (p.affected if p.fallback else p.changed)
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
-    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or conformance):
+    if p.tier == "full" and not (clippy or packages or merkle or zkrdf or zk_exact or conformance):
         raise ci_select.SelectorError(
             f"full tier with nothing to run (changed={p.changed}, affected={p.affected}): "
             f"a full tier means a narrow set could not be proven enough, so an empty "
@@ -589,6 +598,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "durable": str(p.tier == "full" and "sparq-lws-core" in scope).lower(),
         "merkle": str(merkle).lower(),
         "zkrdf": str(zkrdf).lower(),
+        "zk_exact": str(zk_exact).lower(),
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
@@ -597,14 +607,15 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
         # audit reads crate sources and the ownership map, and a change to either has
-        # rust=true. (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
+        # rust=true. (`ci-main.yml`'s `lint` job runs it after merges regardless.)
         "audit": str(p.rust).lower(),
     }
 
 
 #: What to run locally for a tier, printed by `--base`. One line per step the job runs.
 def _local_commands(values: dict[str, str]) -> list[str]:
-    out = []
+    out = ["python3 scripts/verify-paper-evidence.py",
+           "python3 scripts/rust-dependency-graphs.py locks  # if a Cargo.toml or Cargo.lock changed"]
     if values["clippy_any"] == "true":
         out.append(f"cargo clippy {values['clippy']} --all-targets -- -D warnings")
     if values["lws_saml"] == "true":
@@ -612,13 +623,16 @@ def _local_commands(values: dict[str, str]) -> list[str]:
     if values["tests_any"] == "true":
         out.append(f"cargo nextest run {values['packages']} --profile {values['profile']} "
                    f"--no-fail-fast -E \"{values['filterset']}\"")
+    if values["zk_exact"] == "true":
+        out.append("filterset=$(python3 scripts/check-exact-tests.py pr-filter) && "
+                   'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"')
     if values["doc_packages"]:
         out.append(f"cargo test {values['doc_packages']} --doc")
     if values["lws_saml_tests"] == "true":
         out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
                    f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore"
+        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
                    " --no-fail-fast -- --test-threads=1")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")
@@ -667,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"affected: {' '.join(p.affected) or 'none'}")
     if args.base:
         print("\nrun locally:")
-        print("\n".join(f"  {line}" for line in _local_commands(values)) or "  nothing")
+        print("\n".join(f"  {line}" for line in _local_commands(values)))
         return 0
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
         fh.writelines(f"{key}={value}\n" for key, value in values.items())

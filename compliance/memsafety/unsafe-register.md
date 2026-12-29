@@ -72,7 +72,7 @@ Recurring invariant shorthands used below:
   borrow's duration and is not mutated by us; external concurrent mutation is explicitly
   out of contract (documented stance, same as the rest of the mmap surface).
 
-### `sparq-core` — 49 sites (the unsafe core: mmap loaders, zero-copy dict, parallel build, N-Triples span decode)
+### `sparq-core` — 50 sites (the unsafe core: mmap loaders, zero-copy dict, parallel build, N-Triples span decode)
 
 | Site | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
@@ -95,6 +95,7 @@ Recurring invariant shorthands used below:
 | `src/lib.rs compress_perm_file_in_place from_raw_parts` | slice reinterpret (read) | page-align; whole `[u32;3]` rows; map outlives the slice | `compress_perm_file_in_place` (sq-vkz7). `extsort::map_perm` returns `(Mmap, n)` with `n = len/12`, so the `n` `[u32;3]` rows are fully in-bounds and the base is ≥ 4-byte u32-aligned (page-aligned mmap). The raw SPO perm was written by this build (whole rows, sorted+deduped) and is read-only here — the `Mmap` (`map`) is held for the whole row-streaming loop and is not mutated through any other alias for the slice's lifetime; it is `drop`ped only *after* the slice's last use, before the file is renamed. `n==0` (empty perm) returns early without forming the slice. |
 | `src/lib.rs tests::build_external_quads_bounded_open_writers set_var` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
 | `src/lib.rs tests::build_external_quads_bounded_open_writers remove_var` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
+| `src/staged_sync.rs sync_file_range sync_file_range` | FFI call (Linux `sync_file_range`) | the descriptor is open for the whole call | it is borrowed from a live `File` for the call; the other arguments are integers and the kernel is given no pointer, so the call can touch no memory of the process. The return value is checked, and a nonzero one reads `std::io::Error::last_os_error()`. |
 | `src/store.rs PermData::as_slice from_raw_parts` | slice reinterpret (read) | page-align; whole `[u32;3]` triples | `n = len/12`; mmap base ≥ 4-byte u32 align. |
 | `src/store.rs TripleStore::save_with from_raw_parts` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
 | `src/backing.rs Backing::from_file new` | `MmapOptions::map` | own-for-lifetime | Shared read-only map site for dictionary, cache and permutation files above the internal threshold; existing directory pins retain ownership. Small files are decoded into owned typed vectors. |

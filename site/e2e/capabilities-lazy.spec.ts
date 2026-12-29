@@ -132,3 +132,38 @@ test("re-collapsing then re-expanding a demo does not re-fetch its chunk", async
   // No request fired during the re-collapse/re-expand cycle — the demo chunk was not re-fetched.
   expect(jsRequests.slice(afterFirstExpand)).toEqual([]);
 });
+
+test("the CLI and Python rows expand into their recorded sessions", async ({ page }) => {
+  await gotoSettled(page, "capabilities/");
+
+  await page.getByRole("button", { name: /sparq-cli/ }).click();
+  const cli = page.locator('[data-demo-body="cli"]');
+  await expect(cli.getByRole("group", { name: "Contents of people.ttl" })).toContainText(
+    "ex:alice a ex:Researcher",
+  );
+  await expect(cli.getByRole("group", { name: "query-mmap session" })).toContainText(
+    "$ sparq-cli query-mmap people-index",
+  );
+
+  await page.getByRole("button", { name: /import sparq/ }).click();
+  const python = page.locator('[data-demo-body="python"]');
+  await expect(python.getByRole("group", { name: "load session" })).toContainText(
+    '>>> g = sparq.Graph.load("people.ttl")',
+  );
+});
+
+test("the sticky lane heading does not cover an open demo while scrolling", async ({ page }) => {
+  await gotoSettled(page, "capabilities/");
+  await page.getByRole("button", { name: /sparq-cli/ }).click();
+  const body = page.locator('[data-demo-body="cli"]');
+  const lastStep = body.getByRole("group", { name: "query-mmap session" });
+  await expect(lastStep).toBeVisible();
+  await lastStep.scrollIntoViewIfNeeded();
+
+  const spine = page.locator("#serve-embed").getByText("05 / 05");
+  const gap = async () => {
+    const [heading, demo] = [await spine.boundingBox(), await body.boundingBox()];
+    return demo!.y - (heading!.y + heading!.height);
+  };
+  await expect.poll(gap, { timeout: 5_000 }).toBeGreaterThanOrEqual(0);
+});

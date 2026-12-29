@@ -183,7 +183,7 @@ function MpcResultPanels({
         </CardHeader>
         <CardContent>
           <div className="overflow-x-auto rounded-xl ring-1 ring-foreground/10">
-            <table className="w-full text-left text-sm">
+            <table className="w-full text-left text-sm" data-mpc-shares>
               <caption className="sr-only">
                 Share distribution matrix: row = the party producing shares,
                 column = the party receiving them.
@@ -257,6 +257,7 @@ function MpcResultPanels({
             {result.localSums.map((s, j) => (
               <div
                 key={j}
+                data-mpc-local-sum={result.parties[j].name}
                 className="rounded-lg bg-muted px-3 py-2 text-center"
               >
                 <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
@@ -296,6 +297,7 @@ function MpcResultPanels({
                 ? "bg-[color-mix(in_oklch,var(--success)_10%,transparent)] ring-[var(--success)]/30"
                 : "bg-destructive/10 ring-destructive/30",
             )}
+            data-mpc-verdict={result.verdict}
             role="status"
             aria-live="polite"
           >
@@ -402,6 +404,7 @@ function ReceivedViewPanel({
           {result.received.map((column, j) => (
             <div
               key={j}
+              data-mpc-view={result.parties[j].name}
               className="space-y-2 rounded-xl bg-muted/40 p-3 ring-1 ring-foreground/10"
             >
               <div className="flex items-center gap-1.5 text-sm font-medium">

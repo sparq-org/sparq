@@ -16,7 +16,7 @@ use crate::partial::MpcError;
 pub const FAILURE_BITS: u32 = 45;
 
 /// Maximum sum over joins of bins per fact table times tested pairs of a fact table and a register.
-/// A holder skips its own register only if the join has another register holder.
+/// Explicit joins skip a local pair only with multiple register holders. The distinct step tests earlier holders.
 /// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
 /// This is not a memory limit. A plan below it can need more memory than one machine has.
 pub const MAX_TESTS: u64 = 1 << 31;
@@ -41,6 +41,8 @@ const MAX_GROUPS: usize = 1 << 24;
 pub enum Weight {
     /// Once if any register row has its key.
     Once,
+    /// Once if no register row has its key.
+    Absent,
     /// Once for each register row with its key, times the amount of that row.
     Pairs {
         /// The largest amount of one register row.
@@ -86,6 +88,9 @@ pub struct Query {
     pub fact_rows: Vec<usize>,
     /// The register tables, in the order of the keys of a fact row.
     pub joins: Vec<Join>,
+    /// Count the first copy of each fact identity across holders. Each holder must
+    /// supply a unique identity per row, after the join keys, even with one holder.
+    pub distinct: bool,
     /// How many groups there are. 1 means that the query has no groups.
     pub groups: usize,
     /// Requested layout. Use [`Layout::Cheapest`] to let the planner choose.
@@ -119,13 +124,15 @@ impl Sizes {
     }
 }
 
-/// A test vector over the fact tables in order, possibly leaving out those of one holder.
+/// A test vector over the fact tables in order, omitting a prefix or one holder.
 /// Positions in the full list determine the dealers even after an omission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Batch {
     /// Fact holders, each with `parts` tables. Part 0 of every holder comes first.
     holders: usize,
     parts: usize,
+    /// First position included in each part.
+    from: usize,
     /// A position in the list of fact holders.
     skip: Option<usize>,
 }
@@ -137,18 +144,18 @@ impl Batch {
 
     /// Tables of each part.
     fn per_part(self) -> usize {
-        self.holders - usize::from(self.skip.is_some())
+        self.holders - self.from - usize::from(self.skip.is_some())
     }
 
     /// Whether the table at position `f` in the full list takes part.
     pub(crate) fn includes(self, f: usize) -> bool {
-        self.skip != Some(f % self.holders)
+        f % self.holders >= self.from && self.skip != Some(f % self.holders)
     }
 
     /// The position in the full list of a table in this batch.
     pub(crate) fn fact(self, index: usize) -> usize {
         let (part, i) = (index / self.per_part(), index % self.per_part());
-        part * self.holders + i + usize::from(self.skip.is_some_and(|f| i >= f))
+        part * self.holders + self.from + i + usize::from(self.skip.is_some_and(|f| i >= f))
     }
 
     /// The position in this batch of table `f` of the full list, if it takes part.
@@ -156,7 +163,7 @@ impl Batch {
         let (part, i) = (f / self.holders, f % self.holders);
         let before = usize::from(self.skip.is_some_and(|s| s < i));
         self.includes(f)
-            .then(|| part * self.per_part() + i - before)
+            .then(|| part * self.per_part() + i - self.from - before)
     }
 
     pub(crate) fn ranges(self, bins: usize, rows: bool, join: usize) -> [Range<usize>; 3] {
@@ -184,57 +191,74 @@ pub(crate) struct Class {
 /// register locally if another register still supplies a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tests {
-    pub(crate) all: Batch,
-    /// For each holder number, its position in the list of fact holders if its tables are omitted.
-    own: Vec<Option<usize>>,
+    /// The tables that need a zero test. A table with no factors has constant weight one.
+    pub(crate) active: Batch,
+    batches: Vec<Batch>,
     pub(crate) classes: Vec<Class>,
 }
 
 impl Tests {
-    fn new(join: &Join, fact_holders: &[usize], parts: usize) -> Tests {
+    fn new(join: &Join, fact_holders: &[usize], parts: usize, distinct: bool) -> Tests {
         let count = join.register_rows.iter().filter(|&&n| n > 0).count();
-        let all = Batch {
+        let mut active = Batch {
             holders: fact_holders.len(),
             parts,
+            from: 0,
             skip: None,
         };
-        let mut own = vec![None; join.register_rows.len()];
-        let mut classes = [count - 1, count].map(|factors| Class {
-            factors,
-            facts: vec![],
-        });
-        for f in 0..all.len() {
+        let mut batches = vec![active; join.register_rows.len()];
+        let mut classes: Vec<_> = (0..=count)
+            .map(|factors| Class {
+                factors,
+                facts: vec![],
+            })
+            .collect();
+        for f in 0..active.len() {
             let position = f % fact_holders.len();
             let h = fact_holders[position];
-            let local = count > 1 && join.register_rows[h] > 0;
-            if local {
-                own[h] = Some(position);
-            }
-            classes[usize::from(!local)].facts.push(f);
+            let factors = if distinct {
+                // Store h is used by the holders after h. Holder h tests all earlier stores.
+                batches[h].from = position + 1;
+                position
+            } else if count > 1 && join.register_rows[h] > 0 {
+                batches[h].skip = Some(position);
+                count - 1
+            } else {
+                count
+            };
+            classes[factors].facts.push(f);
         }
+        // Zero-factor tables form a prefix of every part.
+        active.from = classes[0].facts.len() / parts;
         let classes = classes
             .into_iter()
+            .skip(1)
             .filter(|c| !c.facts.is_empty())
             .collect();
-        Tests { all, own, classes }
+        Tests {
+            active,
+            batches,
+            classes,
+        }
     }
 
     pub(crate) fn local(&self, holder: usize) -> bool {
-        self.own[holder].is_some()
+        self.batches[holder].skip.is_some()
     }
 
     pub(crate) fn batch(&self, holder: usize) -> Batch {
-        Batch {
-            skip: self.own[holder],
-            ..self.all
-        }
+        self.batches[holder]
     }
 }
 
 impl Join {
+    pub(crate) fn pairs(&self) -> bool {
+        matches!(self.weight, Weight::Pairs { .. })
+    }
+
     pub(crate) fn bits(&self, holder: usize) -> Option<usize> {
         match self.weight {
-            Weight::Once => None,
+            Weight::Once | Weight::Absent => None,
             Weight::Pairs { max_amount } => {
                 let max = self.register_rows[holder] as u64 * max_amount;
                 Some((64 - max.leading_zeros() as usize).max(1))
@@ -261,19 +285,25 @@ struct Shape {
 
 impl Shape {
     /// The sizes for a number of tables per fact holder and of value columns, and their cost.
-    fn new(query: &Query, fact_holders: &[usize], parts: usize, columns: usize) -> (Shape, u128) {
+    fn new(
+        query: &Query,
+        steps: &[Join],
+        fact_holders: &[usize],
+        parts: usize,
+        columns: usize,
+    ) -> (Shape, u128) {
         let rows = rows_per_part(query, parts);
-        let tests: Vec<_> = query
-            .joins
+        let tests: Vec<_> = steps
             .iter()
-            .map(|j| Tests::new(j, fact_holders, parts))
+            .enumerate()
+            .map(|(i, j)| Tests::new(j, fact_holders, parts, i == query.joins.len()))
             .collect();
         // Placement depends only on the common fact limit. Evaluate the
         // two starting sizes once for all joins.
         let starts = [8, 4].map(|bucket| (bucket, buckets_for(rows, bucket)));
         let mut words = 0;
         let mut sizes = vec![];
-        for (join, tests) in query.joins.iter().zip(&tests) {
+        for (join, tests) in steps.iter().zip(&tests) {
             let (size, cost) = starts
                 .into_iter()
                 .map(|(bucket, buckets)| {
@@ -287,7 +317,7 @@ impl Shape {
         let mut cost = words;
         if columns == 0 {
             let facts = parts * fact_holders.len();
-            words += row_extra(query, facts, rows) as u128;
+            words += row_extra(query, &tests, rows) as u128;
             // With single rows a party deals for whole tables, and the busiest sets the time.
             cost = words * 3 * facts.div_ceil(3) as u128 / facts as u128 + 4 * ROUND as u128;
         }
@@ -313,9 +343,9 @@ impl Shape {
     }
 
     /// The same with only as many bins as rows.
-    fn fewest_tests(query: &Query, fact_holders: &[usize]) -> u128 {
-        let joins = query.joins.iter().map(|join| {
-            let tests = Tests::new(join, fact_holders, 1);
+    fn fewest_tests(query: &Query, steps: &[Join], fact_holders: &[usize]) -> u128 {
+        let joins = steps.iter().enumerate().map(|(i, join)| {
+            let tests = Tests::new(join, fact_holders, 1, i == query.joins.len());
             let registers = (0..join.register_rows.len()).filter(|&h| join.register_rows[h] > 0);
             registers.map(|h| tests.batch(h).len()).sum::<usize>()
         });
@@ -335,6 +365,8 @@ fn rows_per_part(query: &Query, parts: usize) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub(crate) query: Query,
+    /// All joins in execution order, including the identity register when needed.
+    pub(crate) steps: Vec<Join>,
     pub(crate) sizes: Vec<Sizes>,
     // Zero means weights go to individual rows.
     columns: usize,
@@ -363,6 +395,7 @@ fn refuse_tests<T>() -> Result<T, MpcError> {
 impl Plan {
     /// Plans `query` for `run` without a source. See [`Plan::with_source`].
     /// Refuses plans with more than [`MAX_TESTS`] bin and register holder comparisons.
+    /// Count a distinct step as a join when several holders have positive fact limits.
     /// Multiple joins require rows. One join without groups requires columns.
     /// With one grouped join [`Layout::Cheapest`] compares both layouts.
     /// For rows it also compares one and three tables per fact holder.
@@ -376,20 +409,27 @@ impl Plan {
         if holders == 0 || holders > MAX_HOLDERS {
             return refuse(format!("a query has 1 to {MAX_HOLDERS} holders"));
         }
-        if query.joins.is_empty() || query.joins.len() > MAX_JOINS {
+        let fact_holders: Vec<usize> = (0..holders).filter(|&h| query.fact_rows[h] > 0).collect();
+        let mut steps = query.joins.clone();
+        if query.distinct && fact_holders.len() > 1 {
+            steps.push(Join {
+                register_rows: query.fact_rows.clone(),
+                weight: Weight::Absent,
+            });
+        }
+        if steps.is_empty() || steps.len() > MAX_JOINS {
             return refuse(format!("a query has 1 to {MAX_JOINS} joins"));
         }
         if query.groups == 0 || query.groups > MAX_GROUPS {
             return refuse(format!("a query has 1 to {MAX_GROUPS} groups"));
         }
-        if query.layout == Layout::Columns && query.joins.len() > 1 {
+        if query.layout == Layout::Columns && steps.len() > 1 {
             return refuse("layout columns requires one join");
         }
-        if query.layout == Layout::Rows && query.joins.len() == 1 && query.groups == 1 {
+        if query.layout == Layout::Rows && steps.len() == 1 && query.groups == 1 {
             return refuse("layout rows requires several joins or groups");
         }
-        let limits = query
-            .joins
+        let limits = steps
             .iter()
             .map(|j| &j.register_rows)
             .chain([&query.fact_rows]);
@@ -404,29 +444,28 @@ impl Plan {
                 return refuse(format!("a holder has at most {MAX_ROWS} rows"));
             }
         }
-        let most = largest_total(&query);
+        let most = largest_total(&query, &steps);
         if most.is_none_or(|most| most >= u128::from(P)) {
             return refuse("the limits allow a total that is too large for the arithmetic");
         }
         if matches!(query.output, Output::Above(limit) if limit >= P) {
             return refuse("the threshold is too large");
         }
-        let fact_holders: Vec<usize> = (0..holders).filter(|&h| query.fact_rows[h] > 0).collect();
         let columns = query.groups * query.sums();
         let grouped = query.groups > 1;
         let by_row = [(1, 0), (3, 0)];
-        let layouts = match (query.joins.len(), query.layout) {
+        let layouts = match (steps.len(), query.layout) {
             (1, Layout::Cheapest) if grouped => &[(1, columns), by_row[0], by_row[1]][..],
             (1, Layout::Cheapest | Layout::Columns) => &[(1, columns)],
             _ => &by_row,
         };
         // A table never has fewer bins than rows, so refuse some plans before the long sums.
-        if Shape::fewest_tests(&query, &fact_holders) > u128::from(MAX_TESTS) {
+        if Shape::fewest_tests(&query, &steps, &fact_holders) > u128::from(MAX_TESTS) {
             return refuse_tests();
         }
         let shape = layouts
             .iter()
-            .map(|&(parts, columns)| Shape::new(&query, &fact_holders, parts, columns))
+            .map(|&(parts, columns)| Shape::new(&query, &steps, &fact_holders, parts, columns))
             .filter(|(shape, _)| shape.comparisons() <= u128::from(MAX_TESTS))
             // The first of the cheapest.
             .min_by_key(|(_, cost)| *cost);
@@ -435,6 +474,7 @@ impl Plan {
         };
         Ok(Plan {
             query,
+            steps,
             sizes: shape.sizes,
             columns: shape.columns,
             tests: shape.tests,
@@ -464,18 +504,21 @@ impl Plan {
         Ok(())
     }
 
-    /// The query.
+    /// The original query. Its joins exclude the derived identity register.
     pub fn query(&self) -> &Query {
         &self.query
     }
 
-    /// The sizes of each join, which follow from the query.
+    /// The sizes in execution order. With distinct facts and several fact holders
+    /// the last entry is the identity register. The same numbering applies to
+    /// [Plan::tested] and [Plan::shares_register].
     pub fn sizes(&self) -> &[Sizes] {
         &self.sizes
     }
 
     /// The tested `(fact holder, register holder)` pairs for a zero-based join.
     /// Uses plan numbers in fact holder order, then register holder order.
+    /// For the final distinct step each fact holder pairs only with earlier ones.
     /// An unknown join gives an empty list.
     pub fn tested(&self, join: usize) -> Vec<(usize, usize)> {
         let mut pairs = vec![];
@@ -521,7 +564,7 @@ impl Plan {
         !self.needs_rows()
             && cost(
                 &self.sizes[0],
-                &self.query.joins[0],
+                &self.steps[0],
                 &self.tests[0],
                 self.columns,
                 0,
@@ -598,7 +641,7 @@ impl Plan {
     }
 
     pub(crate) fn own_amounts(&self, holder: usize, join: usize) -> bool {
-        self.tests[join].local(holder) && self.query.joins[join].weight != Weight::Once
+        self.tests[join].local(holder) && self.steps[join].pairs()
     }
 
     /// Programs compare this SHA-256 digest before they start. It covers the version tag,
@@ -624,14 +667,19 @@ impl Plan {
     }
 
     /// The plan as text, which [`Plan::from_text`] reads.
+    /// The optional `distinct facts` line follows the fact limits.
     /// A forced layout follows the group count. Automatic selection omits this line.
     /// If present, the source is the last line, after the run identifier.
     pub fn to_text(&self) -> String {
         let list = |l: &[usize]| l.iter().map(|n| format!(" {n}")).collect::<String>();
         let mut out = format!("fact{}\n", list(&self.query.fact_rows));
+        if self.query.distinct {
+            out += "distinct facts\n";
+        }
         for join in &self.query.joins {
             let weight = match join.weight {
                 Weight::Once => "once".to_string(),
+                Weight::Absent => "absent".to_string(),
                 Weight::Pairs { max_amount } => format!("pairs:{max_amount}"),
             };
             out += &format!("register {weight}{}\n", list(&join.register_rows));
@@ -659,16 +707,17 @@ impl Plan {
     ///
     /// ```text
     /// fact 1000 1000 1000        most fact rows of each holder
-    /// register once 500 500 0    a register table: `once` or `pairs:LARGEST_AMOUNT`, row limits
+    /// distinct facts             optional, each fact row has an identity key
+    /// register once 500 500 0    once, absent or pairs:LARGEST_AMOUNT, then row limits
     /// groups 1
-    /// layout columns             optional, `columns` or `rows`, otherwise choose by cost
+    /// layout rows                optional, `columns` or `rows`, otherwise choose by cost
     /// max-value 1000000
     /// output above:100000        or `output total`
     /// run 00ff…                  the run identifier, 64 hexadecimal digits
     /// source ffee…               optional source hash, 64 hexadecimal digits
     /// ```
     ///
-    /// The `source` and `layout` lines may each occur anywhere, at most once.
+    /// The `source`, `distinct` and `layout` lines may each occur anywhere, at most once.
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     ///
     /// The text has no version. A text from an older build is read and gets the sizes of this
@@ -676,6 +725,7 @@ impl Plan {
     /// programs have different digests and do not start.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let mut layout = None;
+        let mut distinct = false;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
         let (mut max_value, mut output, mut run, mut source) = (None, None, None, None);
         for line in text.lines().map(str::trim) {
@@ -694,10 +744,12 @@ impl Plan {
                     .collect::<Result<Vec<usize>, _>>()
             };
             let repeated = match (name, &values[..]) {
+                ("distinct", ["facts"]) => std::mem::replace(&mut distinct, true),
                 ("fact", limits) => fact.replace(sizes(limits)?).is_some(),
                 ("register", [weight, limits @ ..]) => {
                     let weight = match (*weight, weight.strip_prefix("pairs:")) {
                         ("once", _) => Weight::Once,
+                        ("absent", _) => Weight::Absent,
                         (_, Some(most)) => Weight::Pairs {
                             max_amount: number(most)?,
                         },
@@ -740,6 +792,7 @@ impl Plan {
             Query {
                 fact_rows: fact.ok_or_else(|| missing("fact"))?,
                 joins,
+                distinct,
                 groups: groups.unwrap_or(1),
                 layout: layout.unwrap_or_default(),
                 max_value: max_value.ok_or_else(|| missing("max-value"))?,
@@ -767,11 +820,11 @@ pub(crate) fn words(digest: &[u8]) -> [u64; 4] {
 }
 
 /// The largest total that the limits allow, or `None` if it does not fit in 128 bits.
-fn largest_total(query: &Query) -> Option<u128> {
+fn largest_total(query: &Query, steps: &[Join]) -> Option<u128> {
     let sum = |limits: &[usize]| limits.iter().map(|&l| l as u128).sum::<u128>();
     // No factor counts as 0: the sums inside one table must also stay below `p`.
     let mut most = sum(&query.fact_rows).checked_mul(query.max_value.max(1).into())?;
-    for join in &query.joins {
+    for join in steps {
         if let Weight::Pairs { max_amount } = join.weight {
             let weight = sum(&join.register_rows).checked_mul(max_amount.into())?;
             most = most.checked_mul(weight.max(1))?;
@@ -817,7 +870,7 @@ pub(super) fn cost(
     columns: usize,
     spread: usize,
 ) -> (u128, bool) {
-    let facts = tests.all.len();
+    let facts = tests.active.len();
     let n = sizes.bins * facts;
     // Rotation by the join number leaves the sum of the packed lengths unchanged.
     let packed = |batch: Batch, per: usize| {
@@ -849,7 +902,7 @@ pub(super) fn cost(
             with += rows as u128 * 3 * columns as u128;
         }
     }
-    if join.weight == Weight::Once {
+    if !join.pairs() {
         for class in &tests.classes {
             let rows = class.facts.len() * sizes.bins;
             let mut count = class.factors;
@@ -862,17 +915,19 @@ pub(super) fn cost(
                 count = count.div_ceil(4);
             }
         }
-        words += zero(tests.all);
+        words += zero(tests.active);
         with = n as u128 * columns as u128;
     } else {
         // Count the local columns even for a holder with no store.
-        let local = tests.all.parts * tests.own.iter().flatten().count();
+        let local = tests.active.parts * tests.batches.iter().filter(|b| b.skip.is_some()).count();
         words += 2 * local * if columns == 0 { sizes.bins } else { columns };
     }
     if columns == 0 {
         return (words as u128, false);
     }
-    let words = words as u128 + 2 * n as u128 * columns as u128;
+    // Untested tables still supply values and indicators.
+    let values = tests.active.parts * tests.active.holders * sizes.bins;
+    let words = words as u128 + 2 * values as u128 * columns as u128;
     let without = (3 * n + ROUND) as u128;
     let together = with <= without;
     (words + if together { with } else { without }, together)
@@ -880,11 +935,12 @@ pub(super) fn cost(
 
 /// Words for single rows that do not depend on the bin count: values, last maps, products and
 /// marker selection. With more than three joins, products that come before the last are left out.
-pub(super) fn row_extra(query: &Query, facts: usize, rows: usize) -> usize {
-    let (g, h, joins) = (query.groups, query.sums(), query.joins.len());
+pub(super) fn row_extra(query: &Query, tests: &[Tests], rows: usize) -> usize {
+    let facts = tests[0].active.parts * tests[0].active.holders;
+    let (g, h, joins) = (query.groups, query.sums(), tests.len());
     let weights = if joins > 3 { joins.div_ceil(4) } else { joins };
     let w = rows + if g > 1 { g } else { 0 };
-    let input = 2 * h * w + joins * 2 * w.div_ceil(2);
+    let maps = tests.iter().map(|t| t.active.len()).sum::<usize>() * 2 * w.div_ceil(2);
     // Shares for each set of at least two factors, with at most one last factor.
     let sets = (1 << weights) - 1 - weights + h * ((1 << weights) - 1);
     // Without groups the share of the full product is one number for all rows.
@@ -894,7 +950,7 @@ pub(super) fn row_extra(query: &Query, facts: usize, rows: usize) -> usize {
     } else {
         0
     };
-    facts * (input + products + markers)
+    maps + facts * (2 * h * w + products + markers)
 }
 
 fn join_sizes(
@@ -1148,6 +1204,7 @@ mod tests {
 
     fn query() -> Query {
         Query {
+            distinct: false,
             fact_rows: vec![100, 0, 80],
             joins: vec![
                 Join {
@@ -1405,6 +1462,7 @@ mod tests {
             };
             let q = Query {
                 layout: Layout::Cheapest,
+                distinct: false,
                 fact_rows: vec![rows; holders],
                 joins: vec![join; joins],
                 groups,
@@ -1449,6 +1507,7 @@ mod tests {
                     let batch = Batch {
                         holders,
                         parts,
+                        from: 0,
                         skip,
                     };
                     let kept: Vec<_> = (0..parts * holders)
@@ -1569,7 +1628,7 @@ mod tests {
         q.groups = 88;
         let p = Plan::new(q.clone(), [0; 32]).unwrap();
         let price = |columns| cost(&p.sizes[0], &q.joins[0], &p.tests[0], columns, p.spread(0)).0;
-        let by_row = price(0) + (row_extra(&q, 12, 64) + 4 * ROUND) as u128;
+        let by_row = price(0) + (row_extra(&q, &p.tests, 64) + 4 * ROUND) as u128;
         assert_eq!(price(176), by_row);
         assert!(!p.needs_rows());
         q.groups += 1;
@@ -1608,7 +1667,7 @@ mod tests {
             register_rows: vec![1; MAX_HOLDERS],
             weight: Weight::Pairs { max_amount: 1 },
         };
-        let tests = Tests::new(&j, &(0..MAX_HOLDERS).collect::<Vec<_>>(), 1);
+        let tests = Tests::new(&j, &(0..MAX_HOLDERS).collect::<Vec<_>>(), 1, false);
         let sizes = Sizes {
             bins: MAX_ROWS,
             bucket: 8,

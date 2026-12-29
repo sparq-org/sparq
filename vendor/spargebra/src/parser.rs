@@ -1,6 +1,7 @@
 #![allow(clippy::ignored_unit_patterns)]
 
 use crate::algebra::*;
+use crate::iri_resolution::has_scheme;
 use crate::query::*;
 use crate::term::*;
 use crate::update::*;
@@ -929,14 +930,11 @@ struct Selection {
     pub variables: SelectionVariables,
 }
 
-/// The variables of a GROUP BY, and the expressions among its conditions.
-type GroupBy = (Vec<Variable>, Vec<(Expression, Variable)>);
-
 #[expect(clippy::too_many_arguments)]
 fn build_select(
     select: Selection,
     r#where: GraphPattern,
-    mut group: Option<GroupBy>,
+    mut group: Option<Vec<(Expression, Option<Variable>)>>,
     having: Option<Expression>,
     order_by: Option<Vec<OrderExpression>>,
     offset_limit: Option<(usize, Option<usize>)>,
@@ -947,7 +945,7 @@ fn build_select(
     let mut with_aggregate = false;
 
     // Each GROUP BY and SELECT expression adds a level.
-    let group_expressions = group.as_ref().map_or(0, |(_, binds)| binds.len());
+    let group_expressions = group.iter().flatten().filter(|condition| !matches!(condition, (Expression::Variable(_), None))).count();
     let select_expressions = match &select.variables {
         SelectionVariables::Explicit(members) => {
             members.iter().filter(|m| matches!(m, SelectionMember::Expression(..))).count()
@@ -959,14 +957,33 @@ fn build_select(
     // GROUP BY
     let aggregates = state.aggregates.pop().unwrap_or_default().into_list();
     if group.is_none() && !aggregates.is_empty() {
-        group = Some((vec![], vec![]));
+        group = Some(vec![]);
     }
 
-    if let Some((clauses, binds)) = group {
-        for (expression, variable) in binds {
+    if let Some(conditions) = group {
+        // Apply the BIND scope rule in source order. An earlier bare key
+        // reserves its name, but a later read of a fresh alias is legal.
+        let mut visible = HashSet::new();
+        if conditions.iter().any(|(_, alias)| alias.is_some()) {
+            p.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
+        let mut clauses = Vec::with_capacity(conditions.len());
+        for (expression, alias) in conditions {
+            if let (Expression::Variable(v), None) = (&expression, &alias) {
+                visible.insert(v.clone());
+                clauses.push(v.clone());
+                continue;
+            }
+            let key = alias.unwrap_or_else(variable);
+            if !visible.insert(key.clone()) {
+                return Err("GROUP BY is overriding an existing variable");
+            }
+            clauses.push(key.clone());
             p = GraphPattern::Extend {
                 inner: Box::new(p),
-                variable,
+                variable: key,
                 expression,
             };
         }
@@ -1257,22 +1274,16 @@ fn defines_any(pattern: &GraphPattern, variables: &HashSet<&Variable>) -> bool {
     }
 }
 
+/// The insert that `ADD`, `COPY` and `MOVE` are rewritten to. Its variable names let
+/// [`GraphUpdateOperation::is_graph_copy`] tell it from an insert that the request wrote.
 fn copy_graph(from: impl Into<GraphName>, to: impl Into<GraphNamePattern>) -> GraphUpdateOperation {
+    let [s, p, o] = GRAPH_COPY_VARIABLES.map(Variable::new_unchecked);
     let bgp = GraphPattern::Bgp {
-        patterns: vec![TriplePattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-        )],
+        patterns: vec![TriplePattern::new(s.clone(), p.clone(), o.clone())],
     };
     GraphUpdateOperation::DeleteInsert {
         delete: Vec::new(),
-        insert: vec![QuadPattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-            to,
-        )],
+        insert: vec![QuadPattern::new(s, p, o, to)],
         using: None,
         pattern: Box::new(match from.into() {
             GraphName::NamedNode(from) => GraphPattern::Graph {
@@ -1783,11 +1794,19 @@ impl ParserState {
         content.ok_or("nested content")
     }
 
-    fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
+    /// The length of the base IRI if `reference` is resolved against it, else zero.
+    fn base_length(&self, reference: &str) -> usize {
+        match &self.base_iri {
+            Some(base) if !has_scheme(reference) => base.as_str().len(),
+            _ => 0,
+        }
+    }
+
+    fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
-            base_iri.resolve(&iri)
+            crate::resolve_iri_reference(base_iri, &iri)
         } else {
-            Iri::parse(iri)
+            Iri::parse(iri).ok()
         }
     }
 
@@ -2134,19 +2153,7 @@ parser! {
             p
         }
 
-        rule GroupClause() -> GroupBy = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
-            let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|(e, vo)| {
-                if let Expression::Variable(v) = e {
-                    v
-                } else {
-                    let v = vo.unwrap_or_else(variable);
-                    projections.push((e, v.clone()));
-                    v
-                }
-            }).collect();
-            (clauses, projections)
-        }
+        rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
         rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =
@@ -2187,7 +2194,10 @@ parser! {
             i("VALUES") _ p:DataBlock() { Some(p) } /
             { None }
 
-        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:(Update_item() ** (";" _))  ( ";" _)? { u.into_iter().flatten().collect() }
+        rule Update() -> Vec<GraphUpdateOperation> = _ Prologue() _ u:Update_element()* { u.into_iter().flatten().collect() }
+        rule Update_element() -> Vec<GraphUpdateOperation> = u:Update_item() (Update_separator() / ![_]) { u }
+        // VERSION stays an error here: the engine reads labels from the first prologue only.
+        rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
         rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
         rule Update_clear() = {
             state.used_bnodes.clear();
@@ -2218,7 +2228,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![copy_graph(from, to)]
             }
         }
@@ -2228,7 +2237,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from.clone(), to), GraphUpdateOperation::Drop { silent, graph: from.into() }]
             }
         }
@@ -2238,7 +2246,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from, to)]
             }
         }
@@ -3519,8 +3526,13 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            let iri = state.parse_iri(unescape_iriref(i)?).map_err(|_| "IRI parsing failed")?;
-            state.charge(iri.as_str().len().saturating_sub(i.len()))?;
+            let raw = unescape_iriref(i)?;
+            // A relative reference reads the whole base, even if dot segments or a path of its
+            // own leave little of it in the result.
+            let read = i.len().max(state.base_length(&raw));
+            state.charge(read - i.len())?;
+            let iri = state.parse_iri(raw).ok_or("IRI parsing failed")?;
+            state.charge(iri.as_str().len().saturating_sub(read))?;
             Ok(iri)
         }
 

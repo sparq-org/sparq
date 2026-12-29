@@ -11,12 +11,15 @@ use spargebra::{Query, SparqlParser};
 use sparq_mpc::three_party::sparql::{self, Limits, SumQuery};
 use sparq_mpc::three_party::{Layout, Opening as EngineOpening, Output, Plan, Weight};
 use sparq_mpc_input::{Opening, Own, Rejected, Shape, Statement, Table, check_sizes};
-use sparq_proved_evaluator_model::{DatasetAuthority, ProofContract, v3};
+use sparq_proved_evaluator_model::{
+    DatasetAuthority, ProofContract, authenticated_rdf as auth, v3,
+};
 
 /// The graph that the credential relation adds to name the issuers.
 const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 /// How the parser starts the label of a node between two steps of a property path.
 const PATH_MARK: &str = "#sparq-path#";
+const ABSENT: Rejected = Rejected("the input proof does not cover absent weights");
 
 /// Converts one private opening from [`sparq_mpc::three_party::share_rows_with_openings`].
 /// For the fact table, keep just the bins of join zero in the engine's key order.
@@ -53,6 +56,20 @@ pub fn statement(
     plan: &Plan,
     holder: usize,
 ) -> Result<Statement, Rejected> {
+    if plan.query().distinct {
+        return Err(Rejected("the input proof does not cover distinct facts"));
+    }
+    if plan
+        .query()
+        .joins
+        .iter()
+        .any(|join| join.weight == Weight::Absent)
+    {
+        return Err(ABSENT);
+    }
+    if query.has_outer_filter() {
+        return Err(Rejected("the input proof does not cover top-level FILTER"));
+    }
     let expected = query
         .plan(limits, *plan.run())
         .map_err(|_| Rejected("the limits do not fit the query"))?;
@@ -123,6 +140,8 @@ pub fn statement(
         branches.join(" UNION ")
     );
     let query = with_numbered_blank_nodes(&query);
+    let uncovered = |_| Rejected("the evaluator in the proof does not cover the query");
+    auth::check_dataset_query(&query).map_err(uncovered)?;
     v3::admit(&v3::Request {
         version: v3::VERSION,
         contract: ProofContract::ExactDataset,
@@ -132,7 +151,7 @@ pub fn statement(
         policy: v3::Policy::default(),
         nonce: [1; 32],
     })
-    .map_err(|_| Rejected("the evaluator in the proof does not cover the query"))?;
+    .map_err(uncovered)?;
     Ok(Statement {
         plan: plan.digest(),
         run: *plan.run(),
@@ -305,6 +324,7 @@ fn shape(
             return Ok(None);
         }
         let max_amount = match join.weight {
+            Weight::Absent => return Err(ABSENT),
             Weight::Once => None,
             Weight::Pairs { max_amount } => Some(max_amount),
         };
@@ -335,6 +355,7 @@ fn shape(
     let join = &inner.joins[0];
     let own = (join.register_rows[holder] > 0 && !plan.tested(0).contains(&(holder, holder)))
         .then_some(match join.weight {
+            Weight::Absent => return Err(ABSENT),
             Weight::Once => Own::ZeroRows,
             Weight::Pairs { .. } => Own::Sums,
         });

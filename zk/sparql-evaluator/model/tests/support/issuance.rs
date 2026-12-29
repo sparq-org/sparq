@@ -135,6 +135,7 @@ pub fn cases() -> Vec<Witness> {
     cases
 }
 
+#[allow(dead_code)] // Only some of the including tests use it.
 pub fn controls(valid: &Witness) -> [Witness; 3] {
     let suite = valid.request.policy.cryptosuite;
     let mut changed = valid.clone();

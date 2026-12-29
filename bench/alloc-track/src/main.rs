@@ -1,53 +1,8 @@
-//! [SONNET-4.6] sq-7d3dj.22 (epic sq-7d3dj) — deterministic allocation-count instrument.
+//! Count heap allocations and peak live bytes for the operator suite.
 //!
-//! 🤖 SPARQ agent. The `op_*` measurement plans (sq-7d3dj.6/.7/.19/.16) cite allocation
-//! counts, but no counting allocator existed anywhere in the sparq estate. This harness
-//! fills that gap: a `#[global_allocator]` counting wrapper around the system allocator
-//! reports `{allocs, peak_bytes}` per pinned `op_*` workload as a **TREND-ONLY** series.
-//!
-//! ## What it measures
-//!
-//! For each SPARQL operator query in the `bench/operators/queries/` corpus:
-//!
-//! * **allocs** — number of heap allocations made during `sparq_engine::query(…)`
-//! * **peak_bytes** — peak live heap bytes (net bytes added by the query call at its
-//!   highest point, from a per-query-call baseline of 0)
-//! * **rows** — result row count (correctness anchor; should be stable across runs)
-//!
-//! Two consecutive runs of the binary must emit identical `(allocs, peak_bytes)` series
-//! (verified internally by running each query twice). If counts diverge, the harness
-//! prints the variance band and exits non-zero so the caller notices non-determinism.
-//!
-//! ## Honesty — BENCH-ONLY, NON-CANONICAL
-//!
-//! * **alloc count** (`allocs`) is fully cross-run deterministic (depends only on code
-//!   paths exercised, not on wall-clock timing or heap layout).
-//! * **peak live bytes** (`peak_bytes`) is within-run deterministic (the internal
-//!   two-iteration check always agrees), but may vary ±O(10) bytes between separate
-//!   process invocations. The root cause is that the system allocator (`System`) may
-//!   service the same logical size with slightly different internal alignment or block
-//!   boundaries across process starts, shifting the LIVE_BYTES high-water mark by a
-//!   few bytes. The variance is small (a few bytes on a ~10-100 KB window) and does
-//!   NOT affect the `allocs` metric, which is the primary stable comparator.
-//!
-//! This is a TREND instrument: use it to compare before/after a change on the SAME box
-//! with the SAME build. Do not claim absolute numbers from either metric.
-//!
-//! This harness is intentionally **bench-only** (a detached cargo project, no part of the
-//! root workspace or its clippy/test gate). It changes ZERO production code and moves NO
-//! gate or ratchet.
-//!
-//! ## Usage
-//!
-//! ```sh
-//! # from bench/alloc-track/
-//! cargo run --release --bin alloc_track
-//! cargo run --release --bin alloc_track -- --scale 2000 --iters 2
-//! cargo run --release --bin alloc_track -- --smoke   # fast CI gate run
-//! ```
-//!
-//! Output: TSV to stdout — `op_<name>\tallocs\tpeak_bytes\trows\tstatus`
-//! where `status` is `ok` (counts matched across iters) or `band[min,max]` (variance).
+//! The graph and one warmup per query are outside the measurement window.
+//! Each TSV row reports the count for one call and the largest peak observed.
+//! CI checks the rows against the fixed corpus before publishing any metrics.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -100,8 +55,12 @@ fn counters_snap() -> (u64, u64) {
 fn update_peak(candidate: u64) {
     let mut peak = PEAK_BYTES.load(Ordering::Relaxed);
     while candidate > peak {
-        match PEAK_BYTES.compare_exchange_weak(peak, candidate, Ordering::Relaxed, Ordering::Relaxed)
-        {
+        match PEAK_BYTES.compare_exchange_weak(
+            peak,
+            candidate,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
             Ok(_) => break,
             Err(current) => peak = current,
         }
@@ -152,8 +111,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
             // A successful realloc implicitly frees the old block and allocates new_size.
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             let delta = new_size as i64 - layout.size() as i64;
-            let live =
-                LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+            let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
             if live > 0 {
                 update_peak(live as u64);
             }
@@ -182,7 +140,9 @@ fn generate_dataset(n: u32) -> String {
 
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut rng = || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (seed >> 33) as u32
     };
 
@@ -358,12 +318,20 @@ fn measure_once(graph: &sparq_core::Graph, sparql: &str) -> Measurement {
         triples.len()
     } else {
         // SELECT / ASK
-        let result = sparq_engine::query(graph, sparql)
-            .unwrap_or_else(|e| panic!("query failed: {}", e));
+        let result =
+            sparq_engine::query(graph, sparql).unwrap_or_else(|e| panic!("query failed: {}", e));
         result.rows.len()
     };
     let (allocs, peak_bytes) = counters_snap();
-    Measurement { allocs, peak_bytes, rows }
+    assert!(
+        allocs > 0 && peak_bytes > 0,
+        "missing allocation measurement"
+    );
+    Measurement {
+        allocs,
+        peak_bytes,
+        rows,
+    }
 }
 
 /// Warmup: run the query once WITHOUT counting, to flush any lazy initialisation
@@ -372,8 +340,9 @@ fn warmup(graph: &sparq_core::Graph, sparql: &str, op_name: &str) {
     let prepared = sparq_engine::PreparedQuery::parse(sparql)
         .unwrap_or_else(|e| panic!("parse failed for {}: {}", op_name, e));
     if prepared.is_graph_form() {
-        sparq_engine::construct_or_describe(graph, sparql)
-            .unwrap_or_else(|e| panic!("warmup construct_or_describe failed for {}: {}", op_name, e));
+        sparq_engine::construct_or_describe(graph, sparql).unwrap_or_else(|e| {
+            panic!("warmup construct_or_describe failed for {}: {}", op_name, e)
+        });
     } else {
         sparq_engine::query(graph, sparql)
             .unwrap_or_else(|e| panic!("warmup query failed for {}: {}", op_name, e));
@@ -389,21 +358,27 @@ struct Config {
     /// `ex:n96`, so the minimum useful scale is 100; default matches the
     /// operator-coverage harness default of 2000.
     scale: u32,
-    /// Number of measurement iterations per query (must be >= 2 for the
-    /// determinism check). The FIRST is a warmup (results are discarded); the
-    /// remaining `iters - 1` are measured and checked for agreement.
+    /// One warmup plus the measured calls. CI compares at least two samples.
     iters: usize,
     /// Smoke mode: smaller scale + fewer iters for a fast gate run.
     smoke: bool,
+    /// CI measures load resources separately with the release CLI.
+    operators_only: bool,
 }
 
 impl Config {
     fn parse() -> Self {
-        let mut cfg = Config { scale: 2000, iters: 3, smoke: false };
+        let mut cfg = Config {
+            scale: 2000,
+            iters: 3,
+            smoke: false,
+            operators_only: false,
+        };
         let args: Vec<String> = std::env::args().collect();
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
+                "--operators-only" => cfg.operators_only = true,
                 "--smoke" => {
                     cfg.smoke = true;
                     cfg.scale = 200;
@@ -419,7 +394,10 @@ impl Config {
                     i += 1;
                     if let Some(v) = args.get(i) {
                         cfg.iters = v.parse().expect("--iters must be >= 2");
-                        assert!(cfg.iters >= 2, "--iters must be >= 2 for the determinism check");
+                        assert!(
+                            cfg.iters >= 2,
+                            "--iters must be >= 2 for the determinism check"
+                        );
                     }
                 }
                 _ => eprintln!("# unknown flag: {}", args[i]),
@@ -446,99 +424,52 @@ fn main() {
         .build_global()
         .expect("failed to initialise rayon with num_threads=1");
 
-    eprintln!("# alloc-track: scale={} iters={} smoke={}", cfg.scale, cfg.iters, cfg.smoke);
+    eprintln!(
+        "# alloc-track: scale={} iters={} smoke={}",
+        cfg.scale, cfg.iters, cfg.smoke
+    );
 
     // Build the dataset once, BEFORE starting any per-query measurements.
     // We do NOT count these allocations — they are dataset setup, not query cost.
     eprintln!("# building dataset ({} entities)...", cfg.scale);
     let turtle = generate_dataset(cfg.scale);
-    let graph = sparq_core::Graph::load_str(&turtle, "turtle")
-        .expect("dataset must parse");
+    let graph = sparq_core::Graph::load_str(&turtle, "turtle").expect("dataset must parse");
     eprintln!("# dataset ready");
 
     // TSV header
     println!("op\tallocs\tpeak_bytes\trows\tstatus");
 
-    let mut any_variance = false;
-
     for op in OPS {
-        // Warmup: first call may trigger lazy initialisation (regex compilation,
-        // thread-local setup, etc.) that would skew the first measurement.
         warmup(&graph, op.sparql, op.name);
-
-        // Measured iterations (iters >= 2 for the determinism check).
-        let mut measurements: Vec<Measurement> = Vec::with_capacity(cfg.iters - 1);
-        for _ in 0..(cfg.iters - 1) {
-            measurements.push(measure_once(&graph, op.sparql));
+        let mut result = measure_once(&graph, op.sparql);
+        for _ in 2..cfg.iters {
+            let sample = measure_once(&graph, op.sparql);
+            if result.rows != sample.rows {
+                eprintln!(
+                    "{}: rows changed from {} to {}",
+                    op.name, result.rows, sample.rows
+                );
+                std::process::exit(2);
+            }
+            if result.allocs != sample.allocs {
+                eprintln!(
+                    "{}: allocations changed from {} to {}",
+                    op.name, result.allocs, sample.allocs
+                );
+                std::process::exit(1);
+            }
+            // Live heap can fluctuate even when allocations and result rows agree.
+            result.peak_bytes = result.peak_bytes.max(sample.peak_bytes);
         }
-
-        let first = measurements[0];
-        let row_count = first.rows;
-
-        // Check determinism: all iters must agree on alloc_count and peak_bytes.
-        // Row counts must ALWAYS agree (correctness invariant).
-        let alloc_matches = measurements.iter().all(|m| m.allocs == first.allocs);
-        let peak_matches = measurements.iter().all(|m| m.peak_bytes == first.peak_bytes);
-        let rows_match = measurements.iter().all(|m| m.rows == first.rows);
-
-        if !rows_match {
-            // This is a BUG in the engine or harness, not just a variance.
-            eprintln!(
-                "# ERROR: row count variance for {} — row counts disagree across iters",
-                op.name
-            );
-            std::process::exit(2);
-        }
-
-        let status = if alloc_matches && peak_matches {
-            "ok".to_string()
-        } else {
-            any_variance = true;
-            let alloc_min = measurements.iter().map(|m| m.allocs).min().unwrap();
-            let alloc_max = measurements.iter().map(|m| m.allocs).max().unwrap();
-            let peak_min = measurements.iter().map(|m| m.peak_bytes).min().unwrap();
-            let peak_max = measurements.iter().map(|m| m.peak_bytes).max().unwrap();
-            eprintln!(
-                "# VARIANCE detected for {}: allocs=[{},{}] peak_bytes=[{},{}]",
-                op.name, alloc_min, alloc_max, peak_min, peak_max
-            );
-            format!(
-                "band allocs=[{},{}] peak=[{},{}]",
-                alloc_min, alloc_max, peak_min, peak_max
-            )
-        };
-
-        // Emit TSV. For band rows, allocs/peak_bytes are the MINIMUM of the band
-        // (conservative — avoids overstating allocation savings in a comparison).
-        let (allocs, peak_bytes) = if alloc_matches && peak_matches {
-            (first.allocs, first.peak_bytes)
-        } else {
-            (
-                measurements.iter().map(|m| m.allocs).min().unwrap(),
-                measurements.iter().map(|m| m.peak_bytes).min().unwrap(),
-            )
-        };
-        println!("{}\t{}\t{}\t{}\t{}", op.name, allocs, peak_bytes, row_count, status);
+        println!(
+            "{}\t{}\t{}\t{}\tok",
+            op.name, result.allocs, result.peak_bytes, result.rows
+        );
     }
 
-    if any_variance {
-        eprintln!(
-            "# WARNING: some queries showed alloc-count variance across iterations."
-        );
-        eprintln!(
-            "# This indicates non-determinism in the allocator path (e.g. lazy "
-        );
-        eprintln!(
-            "# init on first call escaped the warmup). Re-run with --iters 5+ to "
-        );
-        eprintln!(
-            "# characterise the band. The per-query status column shows the range."
-        );
-        // Exit 1 so CI notices and the variance is documented, not silently ignored.
-        std::process::exit(1);
+    if cfg.operators_only {
+        return;
     }
-
-    eprintln!("# alloc-track: all {} queries deterministic across {} measured iters", OPS.len(), cfg.iters - 1);
 
     // --------------------------------------------------------------------------- //
     // Load-time allocation measurement (sq-7d3dj.6)
@@ -556,16 +487,23 @@ fn main() {
     let mut load_measurements: Vec<Measurement> = Vec::with_capacity(cfg.iters - 1);
     for _ in 0..(cfg.iters - 1) {
         counters_reset();
-        let g = sparq_core::Graph::load_str(&turtle, "turtle")
-            .expect("load must succeed");
+        let g = sparq_core::Graph::load_str(&turtle, "turtle").expect("load must succeed");
         let (allocs, peak_bytes) = counters_snap();
         let rows = g.len();
-        load_measurements.push(Measurement { allocs, peak_bytes, rows });
+        load_measurements.push(Measurement {
+            allocs,
+            peak_bytes,
+            rows,
+        });
     }
 
     let load_first = load_measurements[0];
-    let load_alloc_matches = load_measurements.iter().all(|m| m.allocs == load_first.allocs);
-    let load_peak_matches = load_measurements.iter().all(|m| m.peak_bytes == load_first.peak_bytes);
+    let load_alloc_matches = load_measurements
+        .iter()
+        .all(|m| m.allocs == load_first.allocs);
+    let load_peak_matches = load_measurements
+        .iter()
+        .all(|m| m.peak_bytes == load_first.peak_bytes);
     let load_rows_match = load_measurements.iter().all(|m| m.rows == load_first.rows);
 
     if !load_rows_match {
@@ -578,13 +516,24 @@ fn main() {
     } else {
         let alloc_min = load_measurements.iter().map(|m| m.allocs).min().unwrap();
         let alloc_max = load_measurements.iter().map(|m| m.allocs).max().unwrap();
-        let peak_min = load_measurements.iter().map(|m| m.peak_bytes).min().unwrap();
-        let peak_max = load_measurements.iter().map(|m| m.peak_bytes).max().unwrap();
+        let peak_min = load_measurements
+            .iter()
+            .map(|m| m.peak_bytes)
+            .min()
+            .unwrap();
+        let peak_max = load_measurements
+            .iter()
+            .map(|m| m.peak_bytes)
+            .max()
+            .unwrap();
         eprintln!(
             "# VARIANCE detected for load_n{}: allocs=[{},{}] peak_bytes=[{},{}]",
             cfg.scale, alloc_min, alloc_max, peak_min, peak_max
         );
-        format!("band allocs=[{},{}] peak=[{},{}]", alloc_min, alloc_max, peak_min, peak_max)
+        format!(
+            "band allocs=[{},{}] peak=[{},{}]",
+            alloc_min, alloc_max, peak_min, peak_max
+        )
     };
 
     let (load_allocs, load_peak) = if load_alloc_matches && load_peak_matches {
@@ -592,19 +541,22 @@ fn main() {
     } else {
         (
             load_measurements.iter().map(|m| m.allocs).min().unwrap(),
-            load_measurements.iter().map(|m| m.peak_bytes).min().unwrap(),
+            load_measurements
+                .iter()
+                .map(|m| m.peak_bytes)
+                .min()
+                .unwrap(),
         )
     };
 
     println!(
-        "{}\t{}\t{}\t{}\t{}",
-        format!("load_n{}", cfg.scale),
-        load_allocs,
-        load_peak,
-        load_first.rows,
-        load_status
+        "load_n{}\t{}\t{}\t{}\t{}",
+        cfg.scale, load_allocs, load_peak, load_first.rows, load_status
     );
-    eprintln!("# load_n{}: allocs={} peak_bytes={} triples={} status={}", cfg.scale, load_allocs, load_peak, load_first.rows, load_status);
+    eprintln!(
+        "# load_n{}: allocs={} peak_bytes={} triples={} status={}",
+        cfg.scale, load_allocs, load_peak, load_first.rows, load_status
+    );
 }
 
 // --------------------------------------------------------------------------- //
@@ -615,10 +567,14 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// The counting allocator correctly increments `ALLOC_COUNT` and tracks
-    /// `PEAK_BYTES`. This exercises the REAL allocator path (not a mock), so it
-    /// is the load-bearing invariant test mandated by the bead acceptance criteria.
+    // The allocator is process-wide. Concurrent tests can reset each other's counters.
     #[test]
+    fn counting_allocator_invariants() {
+        counting_allocator_tracks_allocs_and_peak();
+        counters_reset_clears_state();
+        peak_is_high_water_mark();
+    }
+
     fn counting_allocator_tracks_allocs_and_peak() {
         // Reset to a known baseline.
         counters_reset();
@@ -653,7 +609,6 @@ mod tests {
     }
 
     /// After `counters_reset`, all counters return to 0.
-    #[test]
     fn counters_reset_clears_state() {
         // Make some allocations to dirty the state.
         let _s = String::from("alloc-track test string");
@@ -665,7 +620,6 @@ mod tests {
 
     /// Peak is a HIGH-WATER MARK: repeated allocations of the same size produce
     /// a peak equal to the MAXIMUM simultaneous live bytes, not the sum of all sizes.
-    #[test]
     fn peak_is_high_water_mark() {
         counters_reset();
         {

@@ -14,12 +14,15 @@
 //! so if the recipient's long-term private key is later compromised an attacker
 //! can recompute `X25519(recipient_sk, ephemeral_pub)`, re-derive the wrap key,
 //! and decrypt the historical ciphertext.
+//! A wrap also stores a commitment to its key
+//! ([`crate::keyschedule::wrap_key_commitment`]), so it opens for one recipient
+//! key only.
 //! Both seal and open reject a non-contributory (low-order-point) exchange
 //! before key derivation, so the wrap key always depends on both keys.
 
 use crate::cbor::{enc_bytes, enc_map, enc_uint, read_struct_map, Limits, Reader};
 use crate::error::{Error, Result};
-use crate::keyschedule::wrap_key;
+use crate::keyschedule::{check_key_commitment, wrap_key, wrap_key_commitment};
 use crate::suite::{aead_open, aead_seal, AEAD_NONCE_LEN};
 use rand_core::{OsRng, RngCore};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -73,6 +76,9 @@ pub struct WrappedSecret {
     pub nonce: [u8; AEAD_NONCE_LEN],
     /// AEAD ciphertext-and-tag over the wrapped secret.
     pub ciphertext: Vec<u8>,
+    /// Commitment to the wrap key
+    /// ([`wrap_key_commitment`]).
+    pub key_commitment: [u8; 32],
 }
 
 impl WrappedSecret {
@@ -81,6 +87,7 @@ impl WrappedSecret {
     const K_EPH: u64 = 2;
     const K_NONCE: u64 = 3;
     const K_CT: u64 = 4;
+    const K_COMMITMENT: u64 = 5;
     const VERSION: u64 = 0;
 
     /// Canonical CBOR encoding.
@@ -90,6 +97,7 @@ impl WrappedSecret {
             (Self::K_EPH, enc_bytes(&self.ephemeral_pub)),
             (Self::K_NONCE, enc_bytes(&self.nonce)),
             (Self::K_CT, enc_bytes(&self.ciphertext)),
+            (Self::K_COMMITMENT, enc_bytes(&self.key_commitment)),
         ])
     }
 
@@ -100,6 +108,7 @@ impl WrappedSecret {
         let mut eph: Option<[u8; 32]> = None;
         let mut nonce: Option<[u8; AEAD_NONCE_LEN]> = None;
         let mut ct: Option<Vec<u8>> = None;
+        let mut commitment = None;
         read_struct_map(&mut r, |r, key| match key {
             Self::K_VERSION => {
                 version = Some(r.uint()?);
@@ -117,6 +126,10 @@ impl WrappedSecret {
                 ct = Some(r.bytes()?.to_vec());
                 Ok(true)
             }
+            Self::K_COMMITMENT => {
+                commitment = Some(r.bytes_fixed::<32>()?);
+                Ok(true)
+            }
             _ => Ok(false),
         })?;
         r.finish()?;
@@ -127,6 +140,7 @@ impl WrappedSecret {
             ephemeral_pub: eph.ok_or(Error::Schema("missing ephemeral_pub"))?,
             nonce: nonce.ok_or(Error::Schema("missing nonce"))?,
             ciphertext: ct.ok_or(Error::Schema("missing ciphertext"))?,
+            key_commitment: commitment.ok_or(Error::Schema("missing key commitment"))?,
         })
     }
 }
@@ -170,11 +184,13 @@ pub fn wrap_with(
         ephemeral_pub: eph_pub.to_bytes(),
         nonce,
         ciphertext: ct,
+        key_commitment: wrap_key_commitment(shared.as_bytes(), &recipient.0, eph_pub.as_bytes()),
     })
 }
 
 /// Unwrap a [`WrappedSecret`] with the recipient's private key. Fails closed on
-/// a wrong key, tampered ciphertext, wrong `aad`, or a low-order ephemeral key
+/// a wrong key (checked against the key commitment before decrypting), tampered
+/// ciphertext, wrong `aad`, or a low-order ephemeral key
 /// (a non-contributory exchange would derive the wrap key from public context
 /// alone, so it is rejected before any key derivation).
 pub fn unwrap(sk: &RecipientSecretKey, wrapped: &WrappedSecret, aad: &[u8]) -> Result<Vec<u8>> {
@@ -184,6 +200,9 @@ pub fn unwrap(sk: &RecipientSecretKey, wrapped: &WrappedSecret, aad: &[u8]) -> R
     if !shared.was_contributory() {
         return Err(Error::Decrypt);
     }
+    let commitment =
+        wrap_key_commitment(shared.as_bytes(), &recipient_pub.0, &wrapped.ephemeral_pub);
+    check_key_commitment(&wrapped.key_commitment, &commitment)?;
     let wk = wrap_key(shared.as_bytes(), &recipient_pub.0, &wrapped.ephemeral_pub);
     aead_open(&wk, &wrapped.nonce, aad, &wrapped.ciphertext)
 }
