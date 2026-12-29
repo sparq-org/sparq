@@ -199,6 +199,8 @@ paths = [
   "package.json",
   "package-lock.json",
   ".github/workflows/site-e2e.yml",
+  # site/test/e2e-bundle-lanes.test.mjs checks which bundles this workflow builds.
+  ".github/workflows/nightly-full-sweep.yml",
 ]
 
 [[suite]]

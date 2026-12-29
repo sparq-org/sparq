@@ -1,6 +1,9 @@
 use oxrdf::{Literal, NamedNode, Quad};
-use sparq_merkle_suite::{comparison_key, key_class as k, poseidon as p, sha256 as s, Fr};
-use sparq_zk::{field::field_to_hex, sig};
+use sha2::{Digest, Sha256};
+use sparq_merkle_suite::{
+    comparison_key, key_class as k, metadata, poseidon as p, sha256 as s, Fr,
+};
+use sparq_zk::{field::field_to_hex, poseidon2, sig};
 
 // The frozen source is read, never rewritten or added to the detached graph.
 pub use sparq_merkle_suite::Error as Rejected;
@@ -25,8 +28,13 @@ fn quad(text: &str) -> Quad {
         .unwrap()
 }
 const DOC: &str = "_:b <http://ex/balance> \"1250.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:vc:1> <http://ex/name> \"Alice\"@en .\n";
-const CONFIG: &str =
-    "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
+fn config(suite: &str) -> String {
+    sparq_merkle_suite::configuration(suite, &NamedNode::new_unchecked("urn:method"), None)
+}
+fn issue(key: &sig::SecretKey) -> p::Credential {
+    let config = config(p::SCHNORR_POSEIDON2_MERKLE_2026);
+    p::issue(DOC, &config, key, Fr::from(7u64)).unwrap()
+}
 
 #[test]
 fn poseidon_verifies_existing_datetime_timezone_vector() {
@@ -35,40 +43,36 @@ fn poseidon_verifies_existing_datetime_timezone_vector() {
         k::UNREPRESENTABLE
     );
     let signer = p::keypair_from_seed(&[7; 32]);
-    // Root and signature from the original Poseidon2 encoding.
-    let credential = p::Credential {
-        document: concat!(
-            "<urn:s> <urn:p> \"2000-02-29T00:00:00Z05:30\"",
-            "^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
-        )
-        .into(),
-        proof_config: concat!(
-            "<urn:p> <https://w3id.org/security#cryptosuite> ",
-            "\"schnorr-poseidon2-merkle-2026\" .\n",
-        )
-        .into(),
-        salt: Fr::from(9u64),
-        count: 1,
-        root: sparq_zk::field::field_from_hex_str_strict(
-            "0x056f1ac0b2a1ce4fb74cd9487159db1699432046eeaf833cd515e990c17a2076",
-        )
-        .unwrap(),
-        signature: sig::signature_from_hex(concat!(
-            "687a8e2c3a75bdac8009349befe6c67035f5d0cea7f4298a941f114ffcca300c",
-            "e2d82986ca79a37902f57dbf8469a227f4c468941304307e7218fb17991f4a05",
-        ))
-        .unwrap(),
-    };
-    assert!(p::verify(&credential, &signer.public_key()));
-    let issued = p::issue(
-        &credential.document,
-        &credential.proof_config,
-        &signer,
-        credential.salt,
+    // Root and signature from the original Poseidon2 encoding. The signature covers
+    // a one-line configuration text and no verification method.
+    let document = concat!(
+        "<urn:s> <urn:p> \"2000-02-29T00:00:00Z05:30\"",
+        "^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
+    );
+    let line = concat!(
+        "<urn:p> <https://w3id.org/security#cryptosuite> ",
+        "\"schnorr-poseidon2-merkle-2026\" .\n",
+    );
+    let salt = Fr::from(9u64);
+    let root = sparq_zk::field::field_from_hex_str_strict(
+        "0x056f1ac0b2a1ce4fb74cd9487159db1699432046eeaf833cd515e990c17a2076",
     )
     .unwrap();
-    assert_eq!(issued.root, credential.root);
-    assert_eq!(issued.signature, credential.signature);
+    let signature = sig::signature_from_hex(concat!(
+        "687a8e2c3a75bdac8009349befe6c67035f5d0cea7f4298a941f114ffcca300c",
+        "e2d82986ca79a37902f57dbf8469a227f4c468941304307e7218fb17991f4a05",
+    ))
+    .unwrap();
+    let zero = Fr::from(0u64);
+    let key = metadata::key_cell(&signer.public_key()).unwrap().enc;
+    let metadata = poseidon2::hash(&[Fr::from(metadata::METADATA_DOMAIN), zero, key, zero]);
+    let digest = Sha256::digest(line.as_bytes()).into();
+    let message = p::signed_message(salt, 1, root, &digest, metadata);
+    assert!(sig::verify(&signer.public_key(), &message, &signature));
+    let config = config(p::SCHNORR_POSEIDON2_MERKLE_2026);
+    let issued = p::issue(document, &config, &signer, salt).unwrap();
+    assert_eq!(issued.root, root);
+    assert!(p::verify(&issued, &signer.public_key()));
 }
 
 #[test]
@@ -135,7 +139,12 @@ fn issuer_signed_keys_do_not_change_term_identity() {
     assert_ne!(a.enc, b.enc);
     let signer = p::keypair_from_seed(&[7; 32]);
     for cell in [a, b] {
-        let q = p::hash_quad([Fr::from(1u64), Fr::from(2u64), cell.enc, p::default_graph().enc]);
+        let q = p::hash_quad([
+            Fr::from(1u64),
+            Fr::from(2u64),
+            cell.enc,
+            p::default_graph().enc,
+        ]);
         let root = p::root(&[q], Fr::from(7u64)).unwrap();
         let message = p::signed_message(Fr::from(7u64), 1, root, &[9; 32], Fr::from(0u64));
         let signature = sig::sign_deterministic(&signer, &message);
@@ -304,32 +313,15 @@ fn poseidon_vector_and_length_binding() {
 #[test]
 fn both_members_issue_and_verify() {
     let sk = sig::SecretKey::from_seed(19);
-    let c = p::issue(DOC, CONFIG, &sk, Fr::from(7u64)).unwrap();
+    let c = issue(&sk);
     assert!(p::verify(&c, &sk.public_key()));
     assert!(p::verify_and_open(&c, &sk.public_key()).is_ok());
     assert!(p::verify_and_open(&c, &sig::SecretKey::from_seed(20).public_key()).is_err());
     let sk = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-    let c = s::issue(
-        DOC,
-        &CONFIG.replace(
-            p::SCHNORR_POSEIDON2_MERKLE_2026,
-            s::EDDSA_SHA256_MERKLE_2026,
-        ),
-        &sk,
-        [7; 32],
-    )
-    .unwrap();
+    let c = s::issue(DOC, &config(s::EDDSA_SHA256_MERKLE_2026), &sk, [7; 32]).unwrap();
     assert!(s::verify(&c, &sk.verifying_key()));
-    let frozen = frozen_sha256::issue(
-        DOC,
-        &CONFIG.replace(
-            p::SCHNORR_POSEIDON2_MERKLE_2026,
-            s::EDDSA_SHA256_MERKLE_2026,
-        ),
-        &sk,
-        [7; 32],
-    )
-    .unwrap();
+    let frozen =
+        frozen_sha256::issue(DOC, &config(s::EDDSA_SHA256_MERKLE_2026), &sk, [7; 32]).unwrap();
     assert_eq!(c, frozen);
 }
 
@@ -344,20 +336,20 @@ fn out_of_order_quads_are_rejected() {
 #[test]
 fn wrong_count_is_rejected() {
     let sk = sig::SecretKey::from_seed(19);
-    let mut c = p::issue(DOC, CONFIG, &sk, Fr::from(7u64)).unwrap();
+    let mut c = issue(&sk);
     c.count += 1;
     assert!(!p::verify(&c, &sk.public_key()));
 }
 #[test]
 fn signature_under_another_key_is_rejected() {
     let sk = sig::SecretKey::from_seed(19);
-    let c = p::issue(DOC, CONFIG, &sk, Fr::from(7u64)).unwrap();
+    let c = issue(&sk);
     assert!(!p::verify(&c, &sig::SecretKey::from_seed(20).public_key()));
 }
 #[test]
 fn message_for_another_suite_is_rejected() {
     let sk = sig::SecretKey::from_seed(19);
-    let c = p::issue(DOC, CONFIG, &sk, Fr::from(7u64)).unwrap();
+    let c = issue(&sk);
     assert!(!sig::verify(
         &sk.public_key(),
         &p::message_for_suite(
@@ -374,10 +366,8 @@ fn message_for_another_suite_is_rejected() {
 #[test]
 fn message_for_another_configuration_is_rejected() {
     let sk = sig::SecretKey::from_seed(19);
-    let mut c = p::issue(DOC, CONFIG, &sk, Fr::from(7u64)).unwrap();
-    c.proof_config =
-        sparq_canon::canonicalize_nquads(&format!("{}<urn:p> <urn:p> <urn:p> .\n", c.proof_config))
-            .unwrap();
+    let mut c = issue(&sk);
+    c.proof_config = c.proof_config.replace("urn:method", "urn:other");
     assert!(!p::verify(&c, &sk.public_key()));
 }
 #[test]

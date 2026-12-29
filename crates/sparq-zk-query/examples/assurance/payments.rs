@@ -35,17 +35,11 @@ fn trust(issuer: &str, method: &str, key: &sig::SecretKey) -> TrustMember {
 }
 
 fn proof_config(method: &str) -> String {
-    let mut config = format!(
-        "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\
-         <urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n"
-    );
-    config += &typed(
-        "urn:proof",
-        "http://purl.org/dc/terms/created",
-        BANK_CREATED,
-        "dateTime",
-    );
-    config
+    sparq_merkle_suite::configuration(
+        poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        &NamedNode::new_unchecked(method),
+        Some(BANK_CREATED),
+    )
 }
 
 fn issued(credential: poseidon::Credential, key: &sig::SecretKey) -> Credential {

@@ -267,6 +267,11 @@ jobs:
       - name: Self-test the typos allow-list (both directions)
         run: bash scripts/tests/test_typos_allowlist.sh
 
+      # The site's unit tests only run on site changes, but renaming a skill or a crate is what
+      # breaks these links. Needs no npm install.
+      - name: Site links to files in this repository
+        run: node --test site/test/repo-links.test.mjs
+
       # ---- former job: internal-links (lychee --offline) ----
       - name: "internal-links (lychee --offline: relative links + anchors)"
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
