@@ -35,7 +35,9 @@
 //! argument, since every L1-extracted ontology is inside the ALCH fragment by construction; a
 //! branch that DECIDED is never preempted, and an abstaining tableau returns the branch's own
 //! reason unchanged. Punned input falls through too (#4588): OWL 2 DL allows it, and the tableau
-//! keeps the uses of an IRI apart as the Direct Semantics does.
+//! keeps the uses of an IRI apart as the Direct Semantics does. A graph with a pun OWL 2 DL
+//! forbids, with reserved vocabulary as an entity, or with triples the RDF mapping does not read
+//! is no OWL 2 DL ontology and gets no verdict from any branch (#7691).
 //!
 //! What all of these abstain on, L1 refusals included, is asked of the OWL 2 DL hypertableau
 //! ([`owl2dl`], branch `OwlDlHypertableau`) under the same budget times ten; its own abstention
