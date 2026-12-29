@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
+  `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
+  SELECT and ASK queries, including unions. The CLI checks consistency and runs the
+  rewriting over the asserted graph. Rust callers can use `rewrite_with_data` and
+  `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
+  QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
+  domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
+  that limit separately to each violation query.
+
 - **sparq-server:** a CONSTRUCT or DESCRIBE result and a Graph Store read follow the
   `profile` of an `Accept: application/ld+json` range (`expanded`, `flattened`,
   `compacted`, `framed`). `--jsonld-document IRI PATH` gives the contexts and frames
@@ -59,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-reason-ql** now returns answers that require two projected variables to
+  agree or a projected variable to equal a constant. Branch filters and VALUES see
+  the restored bindings. SELECT counts each projected tuple once. Inverse and range
+  rewrites preserve the RDF subject restriction on literals.
 - **sparq-server, sparq-cli:** XML and TSV results keep the base direction of a literal
   (`its:dir` and `@en--rtl`). They dropped it.
 

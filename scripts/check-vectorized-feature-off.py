@@ -554,10 +554,20 @@ def _child_module_decls(repo_root: str, rel: str, lines: list[str]):
                 problem = ("unparseable attribute before the `mod` declaration: " + prev)
                 break
             if prev.endswith("]"):
-                # The tail of an attribute that spans several lines: its content
-                # (cfg, path, cfg_attr) cannot be read line by line.
-                problem = ("multi-line attribute before the `mod` declaration is "
-                           "unsupported: " + prev)
+                # The tail of an attribute that spans several lines. Read it as one line
+                # from the nearest line above that starts with `#`.
+                start = i - 1
+                while start >= 0 and not lines[start].lstrip().startswith("#"):
+                    start -= 1
+                whole = " ".join(
+                    _strip_line_comment(part).strip() for part in lines[max(start, 0):i + 1])
+                more, tail = _split_leading_attrs(whole)
+                if more and not tail.strip() and "/*" not in whole and "*/" not in whole:
+                    attrs.extend(more)
+                    i = start - 1
+                    continue
+                problem = ("unparseable multi-line attribute before the `mod` "
+                           "declaration: " + prev)
             break
         is_gated = any(_attr_gates_vectorized(a) for a in attrs)
         test_only = any(_cfg_requires_test(_parse_cfg(m.group(1)))
@@ -611,8 +621,8 @@ def check_leg3(repo_root: str = ".") -> int:
     3. Tripwire: every `mod x;` declared by exec.rs (or by a scanned child) resolves
        to a file in that scanned set; otherwise the audit fails. A declaration
        carrying any `path` attribute other than `#[path = "plain.rs"]` (raw or
-       escaped strings, cfg_attr(..., path = ...), ...) or a multi-line attribute
-       is unsupported and also fails.
+       escaped strings, cfg_attr(..., path = ...), ...) is unsupported and also
+       fails. An attribute may span several lines.
     """
     violations: list[str] = []
     findings: list[str] = []
@@ -833,6 +843,10 @@ _LEG3_TREES_NON_GATING_CFG = [
     _leg3_tree_child('#[cfg(any(feature = "vectorized", test))]\nmod child;\n'),
     _leg3_tree_child('#[cfg(all(test, not(all(feature = "vectorized"))))]\nmod child;\n'),
     _leg3_tree_child('#[cfg(feature = "vectorized-lite")]\nmod child;\n'),
+    _leg3_tree_child('#[cfg(any(\n    test,\n    feature = "vectorized"\n))]\nmod child;\n'),
+    # Code above the declaration that ends in `]` is not an attribute.
+    _leg3_tree_child('#[cfg(feature = "vectorized")]\nconst A: [u8; 1] = [\n    1\n]\nmod child;\n'),
+    _leg3_tree_child('#[cfg(all( /* a */\n    feature = "vectorized"\n))]\nmod child;\n'),
 ]
 # A `mod x;` whose file cannot be resolved must fail closed.
 _LEG3_TREE_UNRESOLVABLE = {_EXEC_RS: "mod nothere;\n"}
@@ -864,6 +878,7 @@ _LEG3_TREES_PATH_UNSUPPORTED = [
     _leg3_tree_cfg_attr('#[path = b"elsewhere.rs"]\nmod child;\n'),
     _leg3_tree_cfg_attr('#[path = concat!("else", "where.rs")]\nmod child;\n'),
     _leg3_tree_cfg_attr('#[path = "elsewhere.rs"]\n#[path = "child.rs"]\nmod child;\n'),
+    _leg3_tree_cfg_attr('#[path =\n    r"elsewhere.rs"\n]\nmod child;\n'),
 ]
 # Raw-identifier names and `mod` split across lines: each must be resolved (and so
 # rejected as an unscanned child) or fail as unparseable, never skipped.
@@ -921,6 +936,9 @@ _LEG3_TREES_GATING_CFG = [
     _leg3_tree_child('#[cfg( feature  =  "vectorized" )] pub(crate) mod child;\n'),
     _leg3_tree_child('#[cfg(any(feature="vectorized", all(feature="vectorized", test)))]\n'
                      '#[allow(dead_code)]\nmod child;\n'),
+    _leg3_tree_child('#[allow(\n    dead_code\n)]\n#[cfg(all(\n    test, // only tests\n'
+                     '    feature = "vectorized",\n    not(target_arch = "wasm32")\n))]\n'
+                     '// why\nmod child;\n'),
 ]
 
 
