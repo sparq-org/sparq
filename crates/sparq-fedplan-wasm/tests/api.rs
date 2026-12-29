@@ -299,6 +299,7 @@ fn a_pattern_no_source_can_answer_still_plans() {
     let got = explain(&request).unwrap();
     assert_eq!(got["selection"][0]["retained"], json!([]));
     assert_eq!(got["selection"][0]["pruned"], json!([0]));
+    assert_eq!(got["selection"][0]["total"].as_f64().unwrap().to_bits(), 0);
     assert_eq!(got["plan"]["rootCardinality"], json!(0.0));
     assert_eq!(got["plan"]["steps"], json!([]));
 }
