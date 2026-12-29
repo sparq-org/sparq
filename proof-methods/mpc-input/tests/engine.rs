@@ -157,6 +157,17 @@ fn cases() -> Vec<Case> {
         limits: many_groups,
         claims: with_groups.clone(),
     });
+    // Only the plain string has the boolean value true in SPARQL 1.2.
+    let notes = "<urn:ann> <urn:note> \"ok\" .\n<urn:bob> <urn:note> \"ok\"@en .\n";
+    let blank = "<urn:ann> <urn:seen> _:b .\n_:b <urn:pay> _:c .\n";
+    let paid = pay("ann", "10") + &pay("bob", "12") + notes + blank;
+    out.push(Case {
+        query: format!(
+            "{above} WHERE {{ {once} GRAPH ?w {{ ?p <urn:pay> ?v ; <urn:note> ?n FILTER(?n) }} }}"
+        ),
+        limits: limits(4, &[]),
+        claims: vec![applies("ann") + &applies("bob"), paid],
+    });
     // The plan of a list with one group has two.
     out.push(Case {
         query: format!("SELECT ?g (SUM(?v) AS ?t) WHERE {{ {once} {grouped} }} GROUP BY ?g"),

@@ -411,7 +411,8 @@ whose pattern joins blocks that a holder can evaluate alone:
 
 One `GRAPH` block is the fact table and shares a variable with every other block. The others are
 register tables. Each holder runs one SELECT query for each table on its own graphs. The module's
-documentation has the full class, and it refuses everything else, with the reason.
+documentation has the full class, and it refuses everything else, with the reason. Filters take the
+effective boolean value of SPARQL 1.2, and a `VERSION` other than "1.2" is refused.
 
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in

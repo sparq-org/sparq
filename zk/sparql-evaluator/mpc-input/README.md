@@ -115,6 +115,7 @@ branch and table in the statement. It has no store, opening or commitment.
 - `statement` refuses `EXISTS` and `NOT EXISTS`, because every table reads a `GRAPH`
   block. `MINUS` is covered.
 - Each credential needs a `credentialSubject`.
+- `ecdsa-sd-2023` credentials are not covered, because that suite answers only `ASK`.
 
 The statement builder cannot see the holder's data. The guest checks the limits
 on credentials, rows and terms. The host also limits witness size and guest cycles.
