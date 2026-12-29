@@ -934,9 +934,11 @@ This section describes the sparq repository on 29 December 2026.
   [Strict and extended writer], [`write` in `crates/sparq-shaclc`],
     [covered by the tests below],
   [Strict parser], [feature `scs` of `crates/sparq-shacl`],
-    [covers only the W3C surface, with differences in detail; for example, it states a
-      negative minimum count, which SCE-MAP-12 omits],
+    [deprecated; covers only the W3C surface, with differences in detail; for example, it
+      states a negative minimum count, which SCE-MAP-12 omits],
 )
+
+The WebAssembly build of sparq uses `parse_strict` for its method `parseShaclCompact`.
 
 In `sparq-shaclc`, `MAX_NESTING` is 64. The parsers count entries to recursive productions,
 so some documents with more than 64 open brackets also parse. The `base` argument is

@@ -129,6 +129,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
 
+- **sparq-wasm, @sparq-org/sparq:** `Store.parseShaclCompact` uses the strict parser of
+  `sparq-shaclc`, which is generated from a grammar. It also reads the RDF 1.2 additions
+  (triple terms, `@en--ltr`, `TripleTerm`, `reifierShape`) and predeclares `owl:`. Names
+  that the grammar does not allow, such as `ex:-a` or `ex:%2`, are now errors, and so is a
+  `base` that is not an absolute IRI. Blank nodes are labelled `b0`, `b1`, … in every result,
+  so the text of two results can no longer be joined into one document. A minimum count below
+  zero, or a zero written `+0` or `00`, states no `sh:minCount`. The point directly after an
+  integer ends the constraint and is no longer read as part of a decimal. An ill-formed language tag
+  such as `@e` is refused only when the returned Turtle is loaded. Error messages differ and
+  still name the line. (#3709)
+
+### Deprecated
+
+- **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
+  `scs::parse_to_graph`; feature `scs`). Use `parse_strict` of `sparq-shaclc` and
+  `graph_from_triples`. They stay for one more release. (#3709)
+
 ### Fixed
 
 - **sparq-reason (N3):** `log:notEqualTo` no longer holds between a universal variable of

@@ -75,10 +75,10 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `shacl` + `serialize-rdf`) exposes `Store.parseShaclCompact(text, base?)` — parses a
   [SHACL Compact Syntax](https://www.w3.org/TR/shacl12-compact-syntax/) document into the
   equivalent SHACL **shapes graph** and returns it as a pretty **Turtle** string (the SCS
-  *input* direction for the playground's "Compact → shapes" mode). It REUSES the
-  `Store.serialize` engine writer above (no second serialiser), so the bytes match
-  `serialize("turtle", true, "  ", true)`; the parsed shapes validate data identically to
-  the equivalent Turtle shapes. A malformed document throws a `JsError` with the source line.
+  *input* direction for the playground's "Compact → shapes" mode). It uses the strict parser
+  of [`sparq-shaclc`](../sparq-shaclc/README.md) and the `Store.serialize` writer above:
+  the bytes match `serialize("turtle", true, "  ", true)`. A malformed document throws a
+  `JsError` with the source line; a `base` that is not an absolute IRI throws too.
 - **Opt-in ODRL policy probe** (`policy`, OFF by default; EXPERIMENTAL, unpublished): exposes
   `policyEvaluate` / `policyConflicts` over `sparq-policy`'s fail-closed evaluator (sq-586sh).
 - **Persistence is native-only** — the native `Graph::save` / `open` /
