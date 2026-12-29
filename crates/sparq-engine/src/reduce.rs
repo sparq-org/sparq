@@ -3,7 +3,9 @@
 //! These operate over gathered per-group id slices (all-inline-integer gate):
 //! exact integer arithmetic, gather-free value decoding via the inline encoding.
 //! Byte-identity with the scalar `eval_aggregate` path is proven per-reducer — see
-//! the per-function doc comments. Used only under the `vectorized` feature.
+//! the per-function doc comments.
+//!
+//! Only compiled with the `vectorized` feature.
 
 use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID};
 
