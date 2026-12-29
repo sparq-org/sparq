@@ -896,7 +896,7 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8506,
+    "conformance_floor_total": 8507,
     "conformance_suites": 47,
     "extension_assertion_total": 20009,
     "extension_suites": 11
