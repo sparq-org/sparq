@@ -187,7 +187,12 @@ jobs:
 
           # needs: tools bench/pss-update-set/**
           python3 scripts/tests/test_same_box.py
+
+          # needs: tools bench/sp2b/**
           python3 scripts/tests/test_resource_paper.py
+
+          # needs: tools crates/*/Cargo.toml
+          python3 scripts/tests/test_mutation_sweep.py
 
           # needs: tools crates/sparq-shacl/**
           python3 scripts/tests/test_shacl_earl_runner.py
@@ -273,8 +278,9 @@ jobs:
           python3 zk/native-composition/vendor-support/wasmer/test_hosted.py
           cd zk/sparql-evaluator/scripts && python3 -m unittest test_guest_determinism.GuestDeterminismTests.test_evidence_workflow_requires_the_executor_gate
 
-          # It compares the table in ci/post-merge.toml with the files there are.
-          # needs: tools deletions
+          # It compares the table in ci/post-merge.toml with the files there are, and with those
+          # that the steps of the daily checks name.
+          # needs: tools deletions crates/sparq-jsonld/tests/pyld/**
           python3 scripts/tests/test_pr_trigger_policy.py
 
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
@@ -344,7 +350,6 @@ jobs:
           python3 scripts/tests/test_site_preview_publish.py
           python3 scripts/tests/test_inference_corpus_cache.py
           python3 scripts/tests/test_nightly_runner_reservation.py
-          python3 scripts/tests/test_mutation_sweep.py
           python3 scripts/tests/test_feature_matrix_tiers.py
           python3 scripts/check-advisory-registry.py --self-test
           shellcheck scripts/tests/test_reason_dl_same_box_keys.sh
