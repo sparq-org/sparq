@@ -62,7 +62,7 @@ done
 suite="$(cd "$suite" && pwd -P)"
 suite_commit="$(git -C "$suite" rev-parse HEAD)"
 sparq_commit="$(git -C "$root" rev-parse HEAD)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)"
 revision="$sparq_commit"
 short_revision="${sparq_commit:0:7}"
 build="commit $sparq_commit"
