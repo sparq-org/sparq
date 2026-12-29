@@ -716,9 +716,9 @@ crates = ["sparq-conformance"]
 pattern = "scripts/fetch-odrl-suite.sh"
 crates = ["sparq-policy"]
 
-# The generator behind sparq-shaclc's vendored parser artefacts and the SHA pin its
-# provenance-drift test asserts against: a change to the generator is a change to what
-# that test would expect after a regeneration.
+# The generator behind the vendored parser artefacts of sparq-shaclc and sparq-reason, and
+# the SHA pin their provenance tests assert against: a change to the generator is a change
+# to what those tests would expect after a regeneration.
 [[map]]
 pattern = "scripts/regen-shuttle-parsers.sh"
-crates = ["sparq-shaclc"]
+crates = ["sparq-shaclc", "sparq-reason"]
