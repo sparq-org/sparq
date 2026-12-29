@@ -4,7 +4,8 @@
 //! run-once rules before iterating rules. Inputs are immutable. Failures are
 //! returned rather than converted into empty inferences.
 
-use crate::model::{sh, ShapesModel};
+use crate::model::{sh, ComponentDef, ShapesModel};
+use crate::parameters::local_name;
 use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
 use crate::view::GraphView;
@@ -248,12 +249,7 @@ fn sparql_kind(
             else {
                 return Err("Parameter path must be an IRI".into());
             };
-            let name = path
-                .as_str()
-                .rsplit(['#', '/'])
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let name = local_name(path.as_str()).to_string();
             names.push(name.clone());
             let values = g.objects(node, path.as_str());
             if values.is_empty() {
@@ -290,6 +286,14 @@ fn sparql_kind(
     Ok(Kind::Sparql { query, params })
 }
 
+/// Whether two of the values that a component's validator pre-binds share a variable.
+fn is_ambiguous(component: &ComponentDef) -> bool {
+    let mut names = vec!["this", "value"];
+    names.extend(component.parameters.iter().map(|p| p.var.as_str()));
+    names.sort_unstable();
+    names.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 pub(crate) fn execute(
     data: &Graph,
     shapes: &Graph,
@@ -300,7 +304,7 @@ pub(crate) fn execute(
     let g = GraphView::new(shapes);
     check_processors(&g)?;
     let mut rules = parse(shapes, &mut model, selected(&g, sets, all)?)?;
-    if !model.pre_binding_failures().is_empty() || !model.ill_formed().is_empty() {
+    if model.has_unreliable_shapes() || model.components.iter().any(is_ambiguous) {
         return Err("Ill-formed rule shapes or condition query".into());
     }
     if rules
@@ -388,6 +392,7 @@ fn iteration(
         );
         let view = GraphView::new(&snapshot);
         let (output, failures) = crate::functions::with_validation(&snapshot, shapes, severity, || {
+            let limits = crate::functions::limits();
             let mut output = Vec::new();
             let mut sparql_dataset = None;
             for rule in &rules[start..end] {
@@ -408,6 +413,9 @@ fn iteration(
                     .collect()
                 };
                 for focus in foci {
+                    if limits.stopped(output.len()) {
+                        return Err("Rule evaluation stopped".into());
+                    }
                     if focus.as_ref().is_some_and(|focus| {
                         !crate::eval::conditions_met(
                             &snapshot,
@@ -513,6 +521,7 @@ fn derive(
         .iter()
         .flat_map(|r| r.expected.iter().cloned())
         .collect();
+    let limits = crate::functions::limits();
     let parents = crate::rules::property_parents(model);
     let mut out = FxHashSet::default();
     for (sid, shape) in model.shapes.iter().enumerate() {
@@ -527,6 +536,9 @@ fn derive(
         }
         let foci = property_foci(&snapshot, shapes, model, &parents, sid)?;
         for focus in crate::view::dedup(foci) {
+            if limits.stopped(out.len()) {
+                return Err("Rule evaluation stopped".into());
+            }
             let Ok(subject) = NamedOrBlankNode::try_from(focus.clone()) else {
                 continue;
             };
@@ -572,6 +584,7 @@ fn property_foci(
 ) -> Result<Vec<Term>, String> {
     let view = GraphView::new(data);
     let g = GraphView::new(shapes);
+    let limits = crate::functions::limits();
     // The foci of each shape are kept until its last child in `order` has used them.
     let order = ancestors_first(model, parents, sid)?;
     let mut uses: FxHashMap<usize, usize> = FxHashMap::default();
@@ -579,6 +592,7 @@ fn property_foci(
         *uses.entry(parent).or_default() += 1;
     }
     let mut found: FxHashMap<usize, Vec<Term>> = FxHashMap::default();
+    let mut walked = 0;
     for shape in order {
         let mut out = target_nodes(&view, model, shape);
         for parent_id in active(model, &parents[shape]) {
@@ -586,6 +600,9 @@ fn property_foci(
             let parent = &model.shapes[parent_id];
             if let Some(path) = &parent.path {
                 for focus in foci {
+                    if limits.stopped(walked) {
+                        return Err("Rule evaluation stopped".into());
+                    }
                     let mut values = path.values(&view, focus);
                     for expr in g.objects(&parent.node, &sh("values")) {
                         values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
@@ -595,6 +612,7 @@ fn property_foci(
                             values.extend(expression(data, shapes, &expr, Some(focus), 0)?);
                         }
                     }
+                    walked += values.len();
                     out.extend(values);
                 }
             } else {
