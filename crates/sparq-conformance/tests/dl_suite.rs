@@ -86,21 +86,21 @@ mod gated {
     use std::path::PathBuf;
 
     /// Positive tags with a confirmed OWL 2 DL and profile verdict.
-    pub const DL_PROFILE_FLOOR: usize = 93;
+    pub const DL_PROFILE_FLOOR: usize = 193;
 
     /// Explicit negations confirmed by a definite DL or profile violation.
-    pub const DL_PROFILE_NEGATIVE_REFUTED: usize = 134;
+    pub const DL_PROFILE_NEGATIVE_REFUTED: usize = 761;
 
     /// Explicit negations contradicted by membership, plus pipeline errors.
     /// Most come from a tag that also covers the conclusion, or from a graph without an
     /// `owl:Ontology` header, which the extractor reads as an ontology without an IRI.
-    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 181;
+    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 117;
 
     /// Explicit negations left undecided by extraction or the DL checks.
-    pub const DL_PROFILE_NEGATIVE_ABSTAINED: usize = 619;
+    pub const DL_PROFILE_NEGATIVE_ABSTAINED: usize = 48;
 
     /// Explicit negations excluded for imports or lack of an RDF/XML input.
-    pub const DL_PROFILE_NEGATIVE_OUT_OF_SCOPE: usize = 74;
+    pub const DL_PROFILE_NEGATIVE_OUT_OF_SCOPE: usize = 71;
 
     /// DIRECT consistency/entailment lane pass count through the L4 `DirectChecker` —
     /// the MEASURED value at the pinned export snapshot, EXACT-pinned (module docs).
@@ -219,10 +219,12 @@ mod gated {
     /// right by luck. `WebOnt-Restriction-005-direct` (species DL) gains one consistency and one
     /// positive-entailment pass, from the `rdfs:Class` typing beside `owl:Restriction` that
     /// Table 5 of the RDF mapping drops. M3 leaves the fail set.
-    pub const DL_DIRECT_FLOOR: usize = 530;
+    /// Re-pinned by #3099: +2 (530 → 532), the consistency and the positive-entailment row of
+    /// `WebOnt-oneOf-004`, whose `owl:DataRange` enumeration the extractor now reads.
+    pub const DL_DIRECT_FLOOR: usize = 532;
 
     /// Positive tags left undecided by extraction or the DL checks.
-    pub const DL_PROFILE_ABSTAINED: usize = 119;
+    pub const DL_PROFILE_ABSTAINED: usize = 5;
 
     /// Abstentions across the four Direct reasoning lanes.
     /// Re-pinned by sq-pbz04.4.11: +4 from the 4 consistency cases that shifted from
@@ -268,7 +270,8 @@ mod gated {
     /// Re-pinned by #7691: +3 (124 → 127), the wrong verdicts of M3; the two rows lost and the
     /// two gained in [`DL_DIRECT_FLOOR`] cancel out. 62 consistency + 17 inconsistency + 41
     /// positive- + 7 negative-entailment remain.
-    pub const DL_DIRECT_ABSTAINED: usize = 127;
+    /// Re-pinned by #3099: −2 (127 → 125), the rows gained in [`DL_DIRECT_FLOOR`].
+    pub const DL_DIRECT_ABSTAINED: usize = 125;
 
     /// Audited, PINNED divergence rows (module docs — mechanisms M5/M6): every row
     /// where a checker verdict contradicts the export expectation, keyed by the

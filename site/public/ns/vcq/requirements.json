@@ -340,6 +340,7 @@
     {"id": "EXACT-12", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-13", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-14", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
+    {"id": "EXACT-53", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-15", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-16", "document": "zksparql-exact-method", "section": "sec-exact-compile", "classes": ["H", "V"], "level": "MUST"},
     {"id": "EXACT-46", "document": "zksparql-exact-method", "section": "sec-exact-order", "classes": ["H", "V"], "level": "MUST"},

@@ -1,53 +1,13 @@
-// [OPUS-4.8] sq-dwdm — pure, framework-free data + helpers for the /surface/vector
-// (Vector / ANN) showcase. sparq-vectors is an OPT-IN native crate: nothing in the
-// workspace (or the lean wasm bundle) depends on it, the default engine build does not
-// even compile it, and the `vec:` magic-predicate integration sits behind the non-default
-// `vec-predicate` feature. The static GitHub-Pages site has no backend, so this surface is
-// the honest tier-e "captured-output walkthrough" fallback the feature-showcase design
-// names (research/feature-showcase-site-design.md §0, surface (e)).
-//
-// =====================================================================================
-// HONESTY CONTRACT — read before editing. A sibling page (sq-rnwc) was caught fabricating
-// "captured" output (dropped datatypes, invented rows); the fix on the next page (sq-3was)
-// pinned the serialization in a test so drift is impossible. We do the SAME here. Every
-// payload on this page is split into two clearly-labelled halves, and the test
-// (site/test/vector.test.mjs) pins the serialization of the live-captured half:
-//
-//   (A) GENUINELY LIVE-CAPTURED — `BOLT` (the embed_labels + nearest_term_exact run) and
-//       every `VecQuery` (the `vec:nearest` / `vec:search` SPARQL results). These were
-//       produced by RUNNING THE REAL sparq-vectors binary
-//       (crates/sparq-vectors/examples/capture_surface_vector.rs, built with
-//       `--features vec-predicate`) over a tiny DECLARED in-memory fixture, with the
-//       answer-EXACT backend (`nearest_exact` brute-force — no index build, no model), and
-//       PASTED VERBATIM. The result cells are the engine's exact `oxrdf::Term::Display`
-//       (N-Triples) serialization: an IRI is `<…>`, a plain literal is `"…"`, a typed
-//       literal is `"…"^^<datatype-iri>`. The `vec:search` cosine score is bound by the
-//       engine as an `xsd:double` literal, datatype INTACT. The Bolt cosines are the
-//       engine's exact f32 (the page rounds them for display but the captured value is
-//       pinned). Re-CAPTURE (do not hand-edit) if the fixture or pipeline changes — run the
-//       example again and paste. Everything in (A) is DETERMINISTIC: the HashEmbedder is a
-//       fixed lexical hash, the exact backend is answer-exact, ties break on ascending id —
-//       so the same binary over the same fixture yields byte-identical output (verified by
-//       re-running the harness).
-//
-//   (B) HONESTLY ILLUSTRATIVE / NON-CANONICAL — the ANN recall and latency characteristics
-//       (HNSW / DiskANN / PQ) are NOT captured here and are NOT canonical. They are the
-//       crate's own `cargo test` gates (tests/recall.rs, tests/diskann.rs, tests/quant.rs,
-//       tests/throughput.rs) — run them yourself for the figures. We cite a couple of the
-//       crate's documented recall FLOORS as representative, clearly labelled "measured by
-//       the crate's tests, recall < 1.0, not a canonical guarantee", and we present NO
-//       latency number. Approximate search is APPROXIMATE: recall < 1.0; only the exact
-//       scan (`nearest_exact`) and the captured runs above are answer-exact. `HashEmbedder`
-//       is TEST-ONLY (lexical n-gram hashing, no semantics — "car" and "automobile" are
-//       unrelated); a real deployment supplies its own `Embedder`. We do NOT claim semantic
-//       quality from these captures — they demonstrate the PIPELINE and the exact geometry,
-//       not embedding quality.
-//
-// Grounded in crates/sparq-vectors (README + SKILL.md + src/rewrite.rs + tests/labels.rs +
-// tests/vec_predicate.rs) and the capture harness examples/capture_surface_vector.rs.
+// The wasm crate checks the same samples and captured fallback against the engine.
+export const LABEL_TTL = `@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix ex: <http://example.org/> .
+ex:bolt rdfs:label "Usain Bolt" ; a ex:Athlete .
+ex:bolt2 rdfs:label "Usain Bolt Junior" ; a ex:Athlete .
+ex:blake rdfs:label "Yohan Blake" ; a ex:Athlete .
+ex:powell rdfs:label "Asafa Powell" ; a ex:Athlete .
+ex:coubertin skos:prefLabel "Pierre de Coubertin" ; a ex:Founder .`;
 
-/** Whether the embeddings on this page come from a REAL semantic model. They do NOT —
- *  the captures use the deterministic, test-only `HashEmbedder` (lexical, no semantics). */
 export const IS_SEMANTIC_EMBEDDER = false as const;
 
 /** Whether the captured search used the answer-EXACT backend (vs an approximate index). */
@@ -138,7 +98,7 @@ export const VEC_QUERIES: VecQuery[] = [
     id: "nearest-by-vector",
     caption: "Nearest neighbours of a query vector",
     sparql:
-      'PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?node WHERE { ?node vec:nearest ( "1,0" 2 ) }',
+      'PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?node WHERE { ?node vec:nearest ( "1,0" 2 ) } ORDER BY ?node',
     vars: ["node"],
     // "1,0" → the two most +x-aligned entities: a (exact +x) then c (near +x).
     rows: [["<http://ex/a>"], ["<http://ex/c>"]],
@@ -156,7 +116,7 @@ export const VEC_QUERIES: VecQuery[] = [
     id: "nearest-joined",
     caption: "Neighbours joined to ordinary triples (their labels)",
     sparql:
-      'PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?label WHERE {\n  ?node vec:nearest ( "0,1" 2 ) .\n  ?node <http://ex/label> ?label .\n}',
+      'PREFIX vec: <http://sparq.dev/vec#>\nSELECT ?label WHERE {\n  ?node vec:nearest ( "0,1" 2 ) .\n  ?node <http://ex/label> ?label .\n} ORDER BY DESC(?label)',
     vars: ["label"],
     // "0,1" → b (+y) and e (near +y); their labels, joined through the plain triple
     // pattern. Plain string literals — verbatim, no invented datatype.
@@ -215,3 +175,8 @@ export const RECALL_NOTES: { backend: string; note: string; test: string }[] = [
 export function vecQueryById(id: string): VecQuery | undefined {
   return VEC_QUERIES.find((q) => q.id === id);
 }
+
+export const VECTOR_DATA = UNIT_CIRCLE.map(({ iri, label }) =>
+  `<${iri}> <http://ex/label> "${label}" .`,
+).join("\n");
+export const VECTORS = Object.fromEntries(UNIT_CIRCLE.map(({ iri, vec }) => [iri, vec]));

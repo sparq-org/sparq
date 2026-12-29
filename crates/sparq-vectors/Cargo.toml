@@ -26,8 +26,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # This is a SEPARATE crate so the core engine carries zero vector code; it consumes only
 # sparq-core's PUBLIC read API (dict lookups, permutation-index scans). Embeddings are
 # produced OUTSIDE the engine (research decision: "embeddings out-of-process") and keyed
-# by the store's dictionary term ids — no side join tables. Nothing in the workspace
-# depends on this crate; the default build does not even compile it.
+# by the store's dictionary term ids. The default engine build stays independent
+# of this crate. The browser workbench loads sparq-vectors-wasm separately.
 
 [features]
 default = []
@@ -151,7 +151,7 @@ approx-ann = ["dep:instant-distance"]
 # `sparq-core`/`sparq-engine` base query path — carry ZERO `vec:`-predicate code and
 # gain no new required deps. Like `text:`, the rewrite runs entirely at the
 # spargebra-algebra level through the engine's prepared-query seam, so the engine —
-# planner, executor, wasm bundle — is completely unaware of vector search.
+# planner, executor, lean wasm bundle — is completely unaware of vector search.
 vec-predicate = ["dep:sparq-engine", "dep:spargebra"]
 # API shape for a live OpenAI-compatible `/v1/embeddings` provider. The HTTP transport
 # is supplied by the CALLER (a `Transport` impl over their HTTP client of choice);
@@ -168,7 +168,7 @@ embeddings = ["provider", "dep:reqwest"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.10" }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
 oxrdf.workspace = true
 rustc-hash.workspace = true
 # HNSW (pure Rust, minimal deps, maintained). Evaluated against hnsw_rs 0.3 (heavier
@@ -187,7 +187,7 @@ blake3 = { version = "1", optional = true }
 # that does not opt in) never compiles the engine, so `sparq-core`/`sparq-engine` stay
 # lean and this crate stays a pure storage+ANN crate by default. `spargebra` walks/edits
 # the parsed algebra; it is already in the workspace tree via sparq-engine.
-sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true }
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true, default-features = false }
 spargebra = { workspace = true, optional = true }
 # Concrete HTTP transport for the non-default `embeddings` feature only.
 # Blocking by design (the embed call is synchronous and this crate must not drag an
@@ -218,6 +218,9 @@ sparq-shacl = { path = "../sparq-shacl", version = "0.1.10", optional = true }
 # the same validated owned-bytes backing `open_from_bytes` uses; native is unchanged (mmap).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2.workspace = true
+# Keep the core and engine defaults (including Rayon) on native targets only.
+sparq-core = { path = "../sparq-core", version = "0.1.10" }
+sparq-engine = { path = "../sparq-engine", version = "0.1.10", optional = true }
 
 # oxrdf pulls `rand`/getrandom (blank-node ids). On wasm there is no OS RNG, so select
 # getrandom's browser backend (crypto.getRandomValues). The matching

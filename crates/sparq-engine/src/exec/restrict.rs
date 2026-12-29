@@ -34,6 +34,13 @@ pub(super) fn eval_restricted(
     outer: &Bindings,
     projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
+    // A bound walk records the path and its direction as a single operator.
+    if matches!(p, GraphPattern::Path { .. }) {
+        if let Some(b) = path_group::try_group(graph, local, p, Some(outer))? {
+            budget::check_with_width(b.rows.len(), b.vars.len())?;
+            return Ok(b);
+        }
+    }
     eval_operator(graph, p, &[], || restricted(graph, local, p, outer, projection))
 }
 
@@ -76,6 +83,10 @@ fn restricted(
             filter_solutions(graph, local, inner, &mut b, expr)?;
             Ok(b)
         }
+        G::Join { .. } => match path_group::try_group(graph, local, p, Some(outer))? {
+            Some(b) => Ok(b),
+            None => eval_graph_pattern_unsubstituted(graph, local, p, projection),
+        },
         _ => eval_graph_pattern_unsubstituted(graph, local, p, projection),
     }
 }

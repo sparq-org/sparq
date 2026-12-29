@@ -449,7 +449,7 @@ jobs:
           done
 
   wasm:
-    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-forms-wasm + sparq-shacl-wasm + sparq-solid)
+    name: wasm build (sparq-wasm + sparq-reason-wasm + sparq-rsp-wasm + sparq-text-wasm + sparq-fedplan-wasm + sparq-forms-wasm + sparq-geo-wasm + sparq-vectors-wasm + sparq-shacl-wasm + sparq-solid)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-wasm', github.run_id) }}
@@ -599,6 +599,14 @@ jobs:
         run: cargo build -p sparq-fedplan-wasm --target wasm32-unknown-unknown
       - name: clippy (wasm32 target, sparq-fedplan-wasm, deny warnings)
         run: cargo clippy -p sparq-fedplan-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-geo-wasm for the browser target
+        run: cargo build -p sparq-geo-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-geo-wasm, deny warnings)
+        run: cargo clippy -p sparq-geo-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build sparq-vectors-wasm for the browser target
+        run: cargo build -p sparq-vectors-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-vectors-wasm, deny warnings)
+        run: cargo clippy -p sparq-vectors-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       # sq-lfmf (W-shacl): the tier-b SHACL validation bundle. Build + clippy it
       # on wasm32 in EVERY feature state (default SHACL Core + SHACL-SPARQL, the opt-in
       # `shacl-af` sh:rule feature, the opt-in `stateful` pre-parsed-handle feature, and the
@@ -757,6 +765,12 @@ jobs:
       # tests cannot build.
       - name: Headless wasm tests (sparq-fedplan-wasm, wasm-pack test --node)
         working-directory: crates/sparq-fedplan-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-geo-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-geo-wasm
+        run: wasm-pack test --node
+      - name: Headless wasm tests (sparq-vectors-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-vectors-wasm
         run: wasm-pack test --node
       # sq-lfmf (W-shacl): drive the REAL #[wasm_bindgen] Validator exports
       # (crates/sparq-shacl-wasm/tests/web.rs) in a genuine wasm runtime — SHACL validation +
@@ -1541,7 +1555,9 @@ jobs:
     # (WAC_SCENARIO_FLOOR / ACP_SCENARIO_FLOOR) that may only RISE. This job runs
     # both runners with --nocapture and re-checks the printed
     # `<WAC|ACP> scenarios pass N / fail M (floor F)` line as the same
-    # belt-and-braces `>= floor` gate the SHACL/geo jobs use. Never lower the floor
+    # belt-and-braces `>= floor` gate the SHACL/geo jobs use. The job also runs the
+    # upstream Solid cases (conformance_solid_specification_tests.rs +
+    # conformance_solid_acp.rs), which assert exact counts themselves. Never lower the floor
     # (raise WAC_SCENARIO_FLOOR / ACP_SCENARIO_FLOOR as the corpus grows).
     # The job also runs the vendored Solid SPARQL query suite, which asserts its own floor.
     name: Solid WAC/ACP conformance (ratchet — wac >= 13, acp >= 13)
@@ -1583,7 +1599,10 @@ jobs:
           while true; do
             echo "::group::Solid WAC/ACP conformance — attempt $attempt/$MAX_ATTEMPTS"
             rc=0
-            cargo test -p sparq-solid --test conformance_wac --test conformance_acp --test conformance_solid_sparql_query -- --nocapture \
+            cargo test -p sparq-solid --test conformance_wac --test conformance_acp \
+              --test conformance_solid_specification_tests --test conformance_solid_acp \
+              --test conformance_solid_sparql_query \
+              -- --nocapture \
               | tee solid-conformance.out
             rc=${PIPESTATUS[0]}
             echo "::endgroup::"
@@ -2251,15 +2270,15 @@ jobs:
     # sparql11/entailment — run against sparq-reason — PLUS the W3C rdf-turtle
     # suite run through the sparq Turtle parser (parse_to_triples, the B4
     # rejection oracle) — all by the sparq-inference-conformance binary. Current
-    # snapshot (2026-06): rdf-mt 48/48; OWL 2 RL 78 pass + 13 documented
-    # divergences / 0 fail; N3 1464 pass + 4 divergences / 0 fail;
+    # snapshot (2026-12): rdf-mt 48/48; OWL 2 RL 79 pass + 14 documented
+    # divergences / 0 fail; N3 1463 pass + 5 divergences / 1 fail (a typo in the
+    # upstream manifest: one entry joins two test names);
     # sparql11/entailment 47 pass / 0 fail; W3C rdf-turtle 313 pass / 0 fail —
-    # overall 1950 pass + 17 documented divergences = 1967, 0 fail (100.0% of
-    # run). Every divergence carries its rationale in the report;
+    # overall 1950 pass + 19 documented divergences = 1969. Every divergence carries its rationale in the report;
     # research/inference-completeness-audit.md is the per-gap map. This job
     # GATES exactly like the SPARQL ratchet above: a drop below the count is a
     # conformance regression and fails CI. Never lower the ratchet.
-    name: Inference conformance (ratchet >= 1967 pass+divergence)
+    name: Inference conformance (ratchet >= 1969 pass+divergence)
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-inference-conformance', github.run_id) }}
@@ -2282,10 +2301,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # #4935 — AVAILABILITY DECOUPLING for the only two corpora in this
       # GATING lane that come from a non-GitHub third party: the OWL 2 test-case
-      # export (an Internet Archive snapshot, fetched over HTTPS) and the
-      # W3C RIF WG Core_v1.22 archive. Both are FIXED, sha256-pinned exports, yet
-      # they were re-downloaded live on every run — so a bad few minutes at
-      # web.archive.org concluded this leg `failure` with nothing measured (2026-07-28:
+      # export and the RIF WG Core_v1.22 archive (both on www.w3.org). Both are FIXED, sha256-pinned exports, yet
+      # they were re-downloaded live on every run — so a bad few minutes at the
+      # host concluded this leg `failure` with nothing measured (2026-07-28:
       # six 30s connect timeouts, no assertion failed). Restoring them from the Actions cache
       # makes the network a CACHE-MISS-ONLY path: fetch-inference-suites.sh
       # short-circuits on the pinned digest (`fetch_pinned_file` / the RIF stamp),
@@ -2326,7 +2344,7 @@ jobs:
         # effect; a transient crates.io download hiccup aborts the build BEFORE the
         # report is written, leaving it missing/empty, and the "Enforce ratchet" step
         # then greps an absent report → PASS='' → TOTAL=0 and mis-reports a phantom
-        # "inference conformance regressed below the ratchet (0 < 1967)". Re-running
+        # "inference conformance regressed below the ratchet (0 < 1969)". Re-running
         # lets such a transient self-heal. A GENUINE regression still produces a real
         # report and trips the floor honestly — the ratchet is never weakened. Not
         # piped, so the run's own exit code ($?) is authoritative (no PIPESTATUS).
@@ -2354,12 +2372,12 @@ jobs:
         run: cat inference-conformance-report.md >> "$GITHUB_STEP_SUMMARY"
       - name: Enforce ratchet (pass+divergence count must not regress)
         run: |
-          RATCHET=1967
+          RATCHET=1969
           # sq-shacl-flake (generalized from #1236): distinguish "report
           # never produced" (an infra/build flake aborted the run before the report was
           # written) from a GENUINE regression, so a missing/empty report is never
           # mis-reported as "inference conformance regressed below the ratchet
-          # (0 < 1967)". With the step-level retry above this should not happen, but if
+          # (0 < 1969)". With the step-level retry above this should not happen, but if
           # it does we fail with an HONEST, distinct diagnostic.
           if [ ! -s inference-conformance-report.md ] || ! grep -qE '^## Overall \(all inference suites\)' inference-conformance-report.md; then
             echo "::error::Inference conformance report is missing/empty — the run produced no '## Overall (all inference suites)' section. This is an INFRA/build failure (e.g. a transient crates.io download aborting the run), NOT a conformance regression. Re-run the job; inspect the 'Run inference suites' step output above."

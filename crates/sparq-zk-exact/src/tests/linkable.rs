@@ -274,6 +274,7 @@ fn canonical_pair_order_and_all_slot_checks() {
         let agreement = Agreement::create(&[&wallet[hi], &wallet[1 - hi]]).unwrap();
         req.input_commitment = Some(agreement.commitment);
         let inputs = Inputs {
+            allow_conditions: false,
             allow_linkable: true,
             keys: &keys,
             snapshots: std::slice::from_ref(&snapshot),
@@ -364,4 +365,58 @@ fn canonical_pair_order_and_all_slot_checks() {
             )
             .is_err());
     }
+}
+
+#[test]
+fn linkability_and_conditions_require_separate_permissions() {
+    let key = SigningKey::ed25519([7; 32]);
+    let mut r = template(&key);
+    r.query = "SELECT ?s { ?s <urn:payments:account> ?a } ORDER BY ?s".into();
+    r.max_results = 8;
+    r.max_bytes = 1 << 18;
+    r.checks.conditions = vec![Condition::NoBlankKey];
+    let setup = Setup::generate_for(&r).unwrap();
+    let v = setup.verifier().unwrap();
+    let approved = HolderCache::default()
+        .prefetch(v.digest(), &setup.encode())
+        .unwrap();
+    let stored = StoredRequest::create(r, &v, [3; 32]).unwrap();
+    let r = stored.request();
+    let wallet = [Imported::import_linkable(&native(&key, 1, &[])).unwrap()];
+    for (allow_linkable, allow_conditions) in [(false, false), (true, false), (false, true)] {
+        let inputs = Inputs {
+            allow_linkable,
+            allow_conditions,
+            ..Default::default()
+        };
+        assert_eq!(
+            approved
+                .prove_many(
+                    r,
+                    &r.domain,
+                    &wallet,
+                    &inputs,
+                    |_| panic!("selection without opt-in"),
+                    |_, _| panic!("consent without opt-in")
+                )
+                .err(),
+            Some(Error::Refused)
+        );
+    }
+    let inputs = Inputs {
+        allow_linkable: true,
+        allow_conditions: true,
+        ..Default::default()
+    };
+    let evidence = approved
+        .prove_many(
+            r,
+            &r.domain,
+            &wallet,
+            &inputs,
+            |_| Some(vec![0]),
+            |_, e| e.conditions == [Condition::NoBlankKey],
+        )
+        .unwrap();
+    v.verify(r, &evidence).unwrap();
 }

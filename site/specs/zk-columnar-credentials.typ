@@ -739,7 +739,7 @@ Computed results satisfy `B`. A comparison can test `x<y` as
 
 #tab((1.5fr,2.3fr,2.8fr),[Permitted operations],([Operation],[Value families],[Identity alone]),
   [Term equality, joins, `DISTINCT`],[None],[Always],
-  [`=`, `!=`],[Within `{3,4,10}`, `{5}`, `{6}`, `{7}`, `{12,13}` or one packed language family. At Create step 8, #exact("EXACT-39") treats comparisons between families 12 and 13 as query exclusions.],[IRIs, blank nodes, different term kinds, pairs of `xsd:string` or language-tagged literals. For unrecognized datatypes, identical terms compare equal and other comparisons yield an error.],
+  [`=`, `!=`],[Within `{3,4,10}`, `{5}`, `{6}`, `{7}` or `{12,13}`],[IRIs, blank nodes, different term kinds, recognized literals of different kinds, pairs of `xsd:string` or language-tagged literals. For unrecognized datatypes, identical terms compare equal and other comparisons yield an error.],
   [`<,>,<=,>=`],[As for `=`],[Never],
   [Exact `ORDER BY`],[`(3,4,10)<6<(12,13)<5<7`, then packed language families. At equal keys a family 13 value precedes a family 12 value.],[Ties follow #exact("EXACT-46").],
   [Arithmetic],[3, 4 and 10],[Never],
@@ -1179,11 +1179,11 @@ key halves      16e9b30888bc33301c2f6ecbdd17e566 1dcd2ddca6a7c11ba82477962b1e5b8
 m               05878319fd82ff0b595b39a978b8852adcf36084f7756e05cb334d3cf326160c
 signature       5e286099a85bcf67f48cca186c4fed962e31224b4afc99214bcad2fc88d1eb57
                 9601edd013ffe4caf25d5c26b9da77814f90fdea3c6671505ac952ad3588ca03
-Ctx             62bfe799e980a3ead4a5f75f215985e07ab44301656bdef4715fa54fd2bb5600
-replaced Ctx    99a069eb652656258122bf71a129e8d23b4bccafdb463aeb951179f5dcebaeb4
+Ctx             04ee413e51584250cf57c243734cdb5f62febc74dbdf9b99d69f9fae7bd60a1e
+replaced Ctx    26e42060e37c90dedf64fde1f396e16fc30df0f44d1437775feb52e0d8594376
 auth_0          2d2aa9308c5d9007c4ab752119ea9865ae3f9285088bb5a1bf7c1dcda1bdb690
 k               385b7865580fd09f3080ede6d2699166d88adfcc80cf52472c3042bf69a16711
-b               07ebef378cf9e481f3114a27666cdbc1d6b921d4d8c613654faebbf56dfe6a2c
+b               29a6f10dcffd11848dee6ff63ea1dd69e16a4eb343c95887c29c2fc87a93ee01
 ```
 
 #cite("ZKSPARQL-IMPL") tracks repository tests and planned vectors.

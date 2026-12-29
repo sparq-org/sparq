@@ -122,7 +122,7 @@ pub struct Suite {
 /// FLOORS — keep each in lock-step with its enforcer (the guard test checks the
 /// crate-test ones against source):
 /// * SPARQL  1229  — `ci.yml` job `conformance` (`RATCHET=1229`).
-/// * inference 1967 — `ci.yml` job `inference-conformance` (`RATCHET=1967`).
+/// * inference 1969 — `ci.yml` job `inference-conformance` (`RATCHET=1969`).
 ///
 /// sq-z1xv8 — every floor whose ENFORCING runner lives in another crate
 /// (SHACL core/SPARQL, both OGC GeoSPARQL lanes, Solid WAC/ACP parity + the two
@@ -441,7 +441,7 @@ pub const SUITES: &[Suite] = &[
         family: "W3C RDF Semantics + OWL + N3",
         runner: Runner::InferenceBinary,
         ci_job: "inference-conformance",
-        ratchet_floor: 1967,
+        ratchet_floor: 1969,
         floor_basis: "pass + documented divergence",
         note: "reasoning suites run against sparq-reason, plus the Turtle oracle",
     },
@@ -553,6 +553,43 @@ pub const SUITES: &[Suite] = &[
         ratchet_floor: sparq_conformance_floors::solid::ACP_SCENARIO_FLOOR,
         floor_basis: "scenario",
         note: "library-level allow/deny parity over minimal per-construct ACP ACR scenarios",
+    },
+    // Issue #5581: the upstream Solid test material at the decision level. The floors are
+    // exact counts of the cases an access decision can answer; each runner also asserts the
+    // exact count, with a reason, of the cases that need an HTTP server.
+    Suite {
+        label: "Solid WAC upstream tests",
+        family: "Solid WAC",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_specification_tests",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_WAC_FLOOR,
+        floor_basis: "case",
+        note: "access decisions under the requests of the upstream Solid WAC suites; not an \
+               HTTP conformance run",
+    },
+    Suite {
+        label: "Solid WAC upstream tests, as ACP",
+        family: "Solid ACP",
+        runner: Runner::CrateTest {
+            krate: "sparq-solid",
+            target: "conformance_solid_specification_tests",
+        },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_WAC_AS_ACP_FLOOR,
+        floor_basis: "case",
+        note: "the same requests against the ACRs the upstream harness writes for an ACP server",
+    },
+    Suite {
+        label: "Solid ACP upstream examples",
+        family: "Solid ACP",
+        runner: Runner::CrateTest { krate: "sparq-solid", target: "conformance_solid_acp" },
+        ci_job: "solid-conformance",
+        ratchet_floor: sparq_conformance_floors::solid::UPSTREAM_ACP_FLOOR,
+        floor_basis: "case",
+        note: "the reference implementation's unit tests and the ACP draft's examples",
     },
     // sq-t58w.8 — the Solid WAC + ACP DIFFERENTIAL ORACLE (harness landed
     // under sq-t58w.7, `crates/sparq-solid/tests/differential_oracle.rs`). It runs the
@@ -1301,8 +1338,9 @@ pub const SUITES: &[Suite] = &[
         ci_job: "inference-conformance",
         // sq-pbz04.2.10 — RAISED 51 → 67: ABox graduation (16 tests pass
         // via realize_graph + augment_equivalent_properties); rbox + cdomain + abox now
-        // all on in the el-suite CI lane (full shipped feature set).
-        ratchet_floor: 67,
+        // all on in the el-suite CI lane (full shipped feature set). 67 → 72 with the move
+        // to the W3C-hosted export, which selects more rows (no classifier change).
+        ratchet_floor: 72,
         floor_basis: "pass — classifier + ABox realiser compute the expected outcome (sparq \
                       EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance \
                       claim)",
@@ -1312,9 +1350,10 @@ pub const SUITES: &[Suite] = &[
                each premise classified through classify_graph (TBox closure) then realize_graph \
                (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- \
                / negative-entailment via the shared bnode-homomorphism check (output-vocabulary \
-               completions: datatypes + equivalentClass + equivalentProperty); the 11 audited \
+               completions: datatypes + equivalentClass + equivalentProperty); the 15 audited \
                permanent divergences (property-chain ABox / reflexive property / annotation \
-               propagation / equivalentProperty extraction / unionOf / bottomDataProperty / \
+               propagation / equivalentProperty extraction / unionOf / anonymous individuals / \
+               bottomDataProperty / \
                FunctionalProperty) are reported separately, never faked as passes",
     },
     // Both Direct-arm rows are sparq extensions. The profile row counts positive tags.
@@ -1329,7 +1368,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 93,
+        ratchet_floor: 193,
         floor_basis: "confirmed positive EL, QL and RL tags on the input or premise, exact count",
         note: "Profile identification uses the OWL 2 structural model, DL restrictions, \
                profile grammars and EL chain range rule. The runner records positive \
@@ -1345,7 +1384,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 530,
+        ratchet_floor: 532,
         floor_basis: "definitive expected verdicts through the L4 dispatch, EXACT-pinned \
                       (sparq EXTENSION over the scoped fragment — NOT full OWL 2 DL); \
                       re-pinned by sq-pbz04.4.11 (M1 named-composite fix, net +8); \
@@ -1376,7 +1415,8 @@ pub const SUITES: &[Suite] = &[
                       unchanged at 5); re-pinned by #7172 (at-most joins: +1 consistency row, \
                       529 -> 530); unchanged at 530 by #7691 (no verdict on graphs outside \
                       OWL 2 DL: composition 269+96+156+9 -> 268+96+157+9; fail set 5 -> 2, \
-                      M3 abstains)",
+                      M3 abstains); re-pinned by #3099 (owl:DataRange enumerations: +2, \
+                      530 -> 532)",
         note: "EXTENSION ratchet — the DIRECT-arm consistency / inconsistency / positive- / \
                negative-entailment tests decided by the REAL sparq-reason-dl L4 dispatch \
                (RL guarded / EL guarded / QL deferred / ALCH tableau / OWL 2 DL hypertableau) under a pinned \

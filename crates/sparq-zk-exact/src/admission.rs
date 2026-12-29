@@ -1,5 +1,5 @@
 use crate::plan::{ExactQuery, Program, ResourceReport};
-use crate::{Digest, Error, Result};
+use crate::{Condition, ConditionSet, Digest, Error, Result};
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
@@ -219,6 +219,8 @@ pub struct StatusPolicy {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
+    /// Exactly [Plan::conditions], in increasing wire-name order, without duplicates.
+    pub conditions: Vec<Condition>,
     /// Unix milliseconds. Independent of the service's seconds-based replay window.
     pub validity_time: Option<i64>,
     pub earliest_created: Option<i64>,
@@ -318,7 +320,7 @@ impl Shape {
             && self
                 .program
                 .as_ref()
-                .is_none_or(|p| p.profile == self.schema)
+                .is_none_or(|p| p.profile == self.schema && !(self.pq && !p.conditions.is_empty()))
             && (!self.subject
                 || (self.program.is_none()
                     && (self.holder || self.pseudonym)
@@ -348,6 +350,11 @@ pub(crate) enum View {
     Issuers(Option<String>),
 }
 impl Plan {
+    /// Conditions required by this plan. Preview before requesting consent.
+    pub fn conditions(&self) -> &[Condition] {
+        self.program.as_ref().map_or(&[], |p| &p.conditions)
+    }
+
     pub(crate) fn accepts(&self, iri: &str) -> bool {
         match &self.view {
             View::Empty => false,
@@ -413,7 +420,12 @@ impl Plan {
         }
         Ok(Self {
             program: Some(Arc::new(Program::compile_parsed(
-                parsed, slots, max, schema, report,
+                parsed,
+                slots,
+                max,
+                schema,
+                request.is_some_and(Request::is_pq),
+                report,
             )?)),
             cutoff: 10101,
             view: View::Default,
@@ -922,9 +934,11 @@ impl Request {
         if let Some(policy) = &self.checks.pseudonym {
             policy.check(self)?;
         }
-        // The post-quantum method defines neither of these checks.
-        if self.is_pq() && (self.checks.pseudonym.is_some() || self.checks.signed_status.is_some())
-        {
+        // The post-quantum method defines none of these checks.
+        let extra = self.checks.pseudonym.is_some()
+            || self.checks.signed_status.is_some()
+            || !self.checks.conditions.is_empty();
+        if self.is_pq() && extra {
             return Err(Error::UnsupportedChecks);
         }
         // Signature testing identifies the key and the number of live slots.
@@ -947,6 +961,11 @@ impl Request {
             Some(self),
             report,
         )?;
+        if self.checks.conditions != plan.conditions() {
+            return Err(Error::NeededConditions(ConditionSet::new(
+                plan.conditions(),
+            )));
+        }
         if matches!(plan.view, View::Subject)
             && (self.min_credentials != 1
                 || self.max_credentials != 1

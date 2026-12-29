@@ -367,6 +367,15 @@ impl Statement {
             frame(&mut h, &t.url);
             h.update(t.digest)
         }
+        // Local callers may supply the same request digest for different
+        // checks. Preserve the original context byte for byte when empty.
+        if !req.checks.conditions.is_empty() {
+            h.update(b"EXACTDC1");
+            h.update([req.checks.conditions.len() as u8]);
+            for condition in &req.checks.conditions {
+                frame(&mut h, condition.as_str());
+            }
+        }
         if let Some(scope) = &req.checks.holder_binding {
             for iri in scope {
                 frame(&mut h, iri)

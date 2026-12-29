@@ -1159,9 +1159,9 @@ mod kani_proofs {
     /// turned out EMPTY (or collapsed to fewer than four regions) would be vacuously true. This
     /// self-check pins that every region is genuinely NON-EMPTY and the boundaries are sharp —
     /// concrete arithmetic over the partition constants (no loop, no unwind, so nothing here
-    /// can itself be pruned) — plus two `kani::cover!`s proving the `inline_id_round_trip`
-    /// assume-domain (`v <= INLINE_MAX`) actually REACHES both its adversarial boundary
-    /// (`INLINE_MAX`) and zero. Runs in BOTH feature states (no `mmap`). sq-og8u8
+    /// can itself be pruned). Both ends of the `inline_id_round_trip` assume-domain
+    /// (`v <= INLINE_MAX`) are asserted here too: an unsatisfied `kani::cover!` would only be
+    /// reported. Runs in BOTH feature states (no `mmap`). sq-og8u8
     #[kani::proof]
     fn domain_id_partition_regions_are_all_nonempty() {
         // Every one of the four regions has at least one member — else a "four-region"
@@ -1184,12 +1184,12 @@ mod kani_proofs {
             "the first local-vocab id must not be classed inline"
         );
 
-        // The `inline_id_round_trip` assume-domain reaches BOTH ends — its adversarial
-        // boundary `INLINE_MAX` is not silently excluded by the `assume`.
-        let v: u32 = kani::any();
-        kani::assume(v <= INLINE_MAX);
-        kani::cover!(v == INLINE_MAX, "the round-trip domain reaches its inline boundary");
-        kani::cover!(v == 0, "the round-trip domain reaches zero");
+        // Both ends of the `inline_id_round_trip` assume-domain encode to the region's ends.
+        assert_eq!(inline_id_of_int(0), Some(INLINE_BASE));
+        assert_eq!(
+            inline_id_of_int(INLINE_MAX as i64),
+            Some(INLINE_BASE + INLINE_MAX)
+        );
     }
 
     // ---- sq-ueuk — mmap dict validator bounded proofs ----
@@ -2262,6 +2262,7 @@ impl Dict {
     pub(crate) fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
+        crate::empty_derived_caches(dir)?;
         // ALL ids — the blob/mmap'd base plus any APPENDED (delta-overlay) terms — so a
         // grown dictionary persists totally (the compaction path relies on this).
         let n = self.len();
@@ -2500,6 +2501,11 @@ impl Dict {
             base: n,
             frozen: Some(std::sync::Arc::new(flat)),
         }
+    }
+
+    /// Every datatype a stored literal has (possibly more: entries are never removed).
+    pub(crate) fn datatypes(&self) -> &[NamedNode] {
+        &self.datatypes
     }
 
     pub fn len(&self) -> usize {
