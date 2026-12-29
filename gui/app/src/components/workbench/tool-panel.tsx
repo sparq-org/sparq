@@ -79,6 +79,9 @@ const StreamingTool = lazyPanel(() =>
 const ServerTool = lazyPanel(() =>
   import("@/components/workbench/server-tool").then((m) => ({ default: m.ServerTool })),
 );
+const ZkTool = lazyPanel(() =>
+  import("@/components/workbench/zk-tool").then((m) => ({ default: m.ZkTool })),
+);
 const LineageTool = lazyPanel(() =>
   import("@/components/workbench/lineage-tool").then((m) => ({ default: m.LineageTool })),
 );
@@ -129,6 +132,7 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   streaming: { Component: StreamingTool, override: STREAMING_TOOL_OVERRIDE },
   server: { Component: ServerTool, override: SERVER_TOOL_OVERRIDE },
   lineage: { Component: LineageTool },
+  zk: { Component: ZkTool },
   odrl: { Component: OdrlTool, override: ODRL_TOOL_OVERRIDE },
   // [FABLE-5] sq-ixc3.19 — the visual query-plan explorer (EXPLAIN/ANALYZE operator tree +
   // q-error heat + the this-workbench query monitor with endpoint Kill).

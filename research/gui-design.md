@@ -545,7 +545,7 @@ SPARQL engine and ~20 showcase surfaces, and the MVP workbench + server-connect 
 | Vector kNN (`vec:nearest`) | Ranked neighbours and SPARQL results | **`live-new-wasm`** — `sparq-vectors-wasm` scans supplied vectors or label hashes. Label hashing compares spelling, not meaning. |
 | GeoSPARQL (`geof:`, topology) | Plain grid and spatial-join results | **`live-new-wasm`** — `sparq-geo-wasm` runs spatial queries and converts WKT and GML for drawing. |
 | GenAI / NLQ (schema-card / VoID → NL→SPARQL) | Schema card + NL prompt → generated SPARQL | **`walkthrough`** — `sparq-nlq` / `sparq-introspect` native, needs a model backend |
-| ZK query proofs (BGP+FILTER, attestation, revocation) | Commit → prove → verify, in-tab | **`live-bbjs`** — `zk-car-hire.tsx`, `zk-prover.ts` via `@noir-lang/noir_js` + `@aztec/bb.js` UltraHonk. **Not externally audited** |
+| ZK query proofs (BGP+FILTER, attestation, revocation) | Commit → prove → verify, in-tab | **`live-bbjs`** — `zk-car-hire.tsx`, `zk-prover.ts` via `@noir-lang/noir_js` + `@aztec/bb.js` UltraHonk. The workbench instead signs facts from the workspace and proves answers with `sparq-zk-exact-wasm` (`research`). **Neither is externally audited** |
 | MPC federation (additive sharing) | Multi-party threshold demo | **`live-sim`** — `mpc-demo.tsx`, `mpc-sim.ts` — a faithful JS illustration, **not** the native `sparq-mpc` protocol, no CSPRNG, **not** live MPC |
 | Access control (Solid WAC/ACP) FROM NAMED restriction | (user, app)-pair → different result sets | **`live`** (engine restriction) — `solid-pairs-demo.tsx`; ACP decision materialized at build time |
 | HTTP server: SPARQL Protocol, GSP, `/metrics`, WS+SSE subscriptions, VoID/Service Description | Connect-to-endpoint mode + live subscription stream + health panel | **`live` (against the user's own server)** — SHIPPED in the GUI/site as endpoint mode (`sq-2mke`, `connect-panel.tsx`), subscriptions (`sq-9ij6`, `subscriptions-view.tsx`), health (`sq-he72`). The static Pages demo of these stays a `walkthrough`; the app drives a real endpoint |
@@ -572,7 +572,7 @@ tier. All of it has **shipped**:
    picker, upload, URL, merge, dataset viewer, **and a named-graph list with per-graph
    triple counts**. HDT upload stays out of scope (native-only).
 4. **Keep the showcase surfaces exactly as tiered (ongoing honesty discipline).** SHACL /
-   inference / full-text / RSP stay `live` / `live-new-wasm`; ZK stays `live-bbjs`; MPC /
+   inference / full-text / RSP stay `live` / `live-new-wasm`; ZK stays `live-bbjs` on the site; MPC /
    Solid stay `live-sim` / `live`. **Never silently upgrade a `walkthrough` to look live.**
 5. **The Tauri desktop shell itself (SHIPPED scaffold, `sq-2e93`).** The frontend is wrapped
    in a Tauri 2 webview with the env-switched `basePath` (`sq-9zjy` made the COOP/COEP
@@ -646,7 +646,7 @@ e. **Credentials** supports import and query on both hosts (§2b).
 ### Explicitly out of scope / stays caveated
 
 - **ZK and MPC are not externally audited** — the GUI keeps the existing caveats. ZK
-  proving is real (`live-bbjs`, in-tab UltraHonk) but circuits/soundness are not
+  proving is real (`live-bbjs` on the site, `research` in the workbench) but circuits/soundness are not
   third-party audited; MPC on the site is a **JS simulation** (`live-sim`), not the native
   protocol. Never present either as production-grade.
 - **No hard-coded performance numbers** in any GUI copy. A live in-tab `performance.now()`

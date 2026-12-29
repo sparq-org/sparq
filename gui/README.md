@@ -206,12 +206,23 @@ It shows kept and pruned sources, estimated rows and costs, and the requests and
 placement for each source. **No statistics** marks missing counts and any estimates that
 depend on them. It never executes the query.
 
+**ZK proofs** answers a SPARQL question with a proof instead of the data. The tab plays all
+three parts: it signs up to 60 facts from the workspace with a throwaway key, proves the
+answer, and checks the proof from what a verifier would receive. It shows what was sent, what
+stayed behind, and that an altered or repeated answer is refused. Facts that the credential
+cannot hold, such as doubles and geometries, are listed and left out. The method is the
+[post-quantum one](../crates/sparq-zk-exact-wasm/README.md). It supports part of SPARQL, and
+says when a question is unsupported or needs a proof that is too big. A worker does the
+computing, so **Stop** ends it at once. This is on the research track: it has had no
+external audit, and the zero knowledge of its proofs has no published proof.
+
 Build these tools' optional bundles from `js/` before building the GUI.
 
 ```sh
 npm run build:policy-wasm
 npm run build:prov-wasm
 npm run build:fedclient-wasm
+npm run build:zk-exact-wasm
 ```
 
 For **graph exploration**, the Graph view tool has two sides. *One query* draws a CONSTRUCT / DESCRIBE
@@ -355,8 +366,7 @@ loaders, and the result-shaping helpers — the **same package the site uses** �
 
 No performance number is baked in — the status bar shows the **measured** latency of the query you
 just ran, labelled as such (this work box / CI runner is non-canonical). The ZK/MPC tools are
-**research-grade and not externally audited** (the v1 ZK verifier is internally re-audited only,
-external accredited-cryptographer sign-off is pending; `sparq-mpc` is honest-majority semi-honest
-only, and the site's MPC demo is an in-tab JS simulation, not live MPC) — the tool stubs carry
-those caveats verbatim and never present either as a settled cryptographic guarantee. A
+**research-grade and not externally audited** (`sparq-mpc` is honest-majority semi-honest
+only, and the site's MPC demo is an in-tab JS simulation, not live MPC) — the ZK tool and the MPC
+stub carry those caveats and never present either as a settled cryptographic guarantee. A
 `walkthrough`/`soon` tool is never silently dressed up as `live`.

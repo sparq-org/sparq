@@ -474,6 +474,7 @@ jobs:
           npm run build:policy-wasm
           npm run build:prov-wasm
           npm run build:fedclient-wasm
+          npm run build:zk-exact-wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-tool-bundles
@@ -489,6 +490,7 @@ jobs:
             crates/sparq-policy-wasm/pkg
             crates/sparq-prov-wasm/pkg
             crates/sparq-fedclient-wasm/pkg
+            crates/sparq-zk-exact-wasm/pkg
 
   # ---- 1d. Tauri desktop GUI bundles (UNSIGNED) ----
   # sq-8n1c: build the cross-platform Tauri 2 desktop INSTALLERS — .dmg (+ .app)

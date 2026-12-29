@@ -9,6 +9,7 @@
 
 import { VECTOR_TOOL_OVERRIDE } from "@/components/workbench/vector-tool.meta";
 import { LINEAGE_TOOL_OVERRIDE } from "@/components/workbench/lineage-tool.meta";
+import { ZK_TOOL_OVERRIDE } from "@/components/workbench/zk-tool.meta";
 import { GEOSPARQL_TOOL_OVERRIDE } from "@/components/workbench/geosparql-tool.meta";
 import type { LucideIcon } from "lucide-react";
 import {
@@ -40,7 +41,7 @@ import {
  *   live-new-wasm  — a separate bundle loaded on demand
  *   live-native    — LIVE on the desktop app's native engine; honestly unavailable in the
  *                    hosted web build (the capability is not in the wasm bundle)
- *   live-bbjs      — 3rd-party WASM (bb.js UltraHonk proving); NOT externally audited
+ *   research       — runs for real, but on the research track: NOT externally audited
  *   live-sim       — faithful in-tab JS simulation; NOT the native protocol
  *   walkthrough    — captured-I/O replay (native-only / different host)
  *   soon           — not yet built; honest placeholder
@@ -49,7 +50,7 @@ export type Tier =
   | "live"
   | "live-new-wasm"
   | "live-native"
-  | "live-bbjs"
+  | "research"
   | "live-sim"
   | "walkthrough"
   | "soon";
@@ -229,12 +230,8 @@ export const TOOLS: ToolDef[] = [
   {
     id: "zk",
     label: "ZK proofs",
-    blurb:
-      "Commit → prove → verify a query result in-tab (UltraHonk). Research-grade; NOT externally audited.",
-    tier: "live-bbjs",
     icon: Lock,
-    built: false,
-    group: "coming-soon",
+    ...ZK_TOOL_OVERRIDE,
   },
   {
     id: "mpc",
@@ -279,7 +276,7 @@ export const TIER_META: Record<Tier, { dot: string; label: string }> = {
   live: { dot: "bg-[var(--success)]", label: "Live in-tab" },
   "live-new-wasm": { dot: "bg-[var(--success)]", label: "Live (new wasm)" },
   "live-native": { dot: "bg-primary", label: "Live (desktop native only)" },
-  "live-bbjs": { dot: "bg-primary", label: "Live (bb.js); not audited" },
+  research: { dot: "bg-primary", label: "Research track, not audited" },
   "live-sim": { dot: "bg-[var(--warning)]", label: "In-tab simulation" },
   walkthrough: { dot: "bg-muted-foreground", label: "Walkthrough (native-only)" },
   soon: { dot: "bg-muted-foreground", label: "Not yet built" },

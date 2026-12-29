@@ -16,23 +16,20 @@ import { applyToolOverride, toolById, TIER_META, type ToolOverride } from "@/dat
 /**
  * Which bead lands each remaining stub (so the stub is self-documenting, not a dead
  * placeholder). The `live-new-wasm` tools (full-text/streaming) need a NEW wasm bundle the lean
- * GUI engine does not yet carry — that portability spike is sq-zeai's lane; the ZK/MPC tools
- * need the bb.js / in-tab-sim bundles, also not in this engine. (Inference is now a WORKING tool,
+ * GUI engine does not yet carry — that portability spike is sq-zeai's lane; the MPC
+ * tool needs an in-tab bundle, also not in this engine. (Inference is now a WORKING tool,
  * sq-tp1m — it loads the separate W-reason bundle itself — so it is no longer listed here.)
  */
 const TOOL_BEAD: Record<string, string> = {
   "graph-view": "sq-lyp8",
   "full-text": "sq-zeai",
   streaming: "sq-zeai",
-  zk: "sq-99dd",
   mpc: "sq-99dd",
   server: "sq-2mke",
 };
 
 /** Tier → the not-yet-audited / not-live caveat the privacy + honesty gates require. */
 const TIER_CAVEAT: Record<string, string> = {
-  "live-bbjs":
-    "In-tab UltraHonk proving is real, but the ZK estate is research-grade — the v1 verifier is internally re-audited only, external accredited-cryptographer sign-off is pending — so it is NOT an audited cryptographic guarantee.",
   "live-sim":
     "This will be a faithful in-tab JS illustration of the protocol shape, NOT the native sparq-mpc crate and NOT live MPC; sparq-mpc itself is honest-majority semi-honest only.",
   walkthrough:

@@ -170,6 +170,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: fedclient
+      - name: Provide the zk-exact wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: zk-exact
       - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
         uses: ./.github/actions/wasm-bundle
         with:
@@ -576,6 +580,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: fedclient
+      - name: Provide the zk-exact wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: zk-exact
 
       - name: Build the GUI frontend static export (root-relative)
         run: |
