@@ -21,7 +21,8 @@ SPEC = importlib.util.spec_from_file_location(
 selector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(selector)
 BASE, HEAD = "a" * 40, "b" * 40
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+import side_checks  # noqa: E402
 from _workflow_trigger_paths import classifier_globs, suite_paths, trigger_paths  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
@@ -382,9 +383,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
                                     "pull_request"), suite_paths("zk-exact-evaluator.yml")):
             self.assertIn(".github/actions/zk-exact-setup/**", paths)
         self.assertTrue(selector.relevant_path(".github/actions/zk-exact-setup/action.yml"))
-        for paths in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
-                      suite_paths("actionlint.yml")):
-            self.assertIn(".github/actions/**", paths)
+        self.assertIn(".github/actions/**", side_checks.SETS["workflows"])  # actionlint's inputs
 
     def test_workflow_always_creates_the_gate_and_checks_classification(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/zk-exact-evaluator.yml").read_text()

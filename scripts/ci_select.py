@@ -125,7 +125,6 @@ _ORCHESTRATION_SAFE: list[str] = [
     ".beads/",              # the bead task DB (never read by any build/test)
     # Orchestration-only workflow files (PR/issue/bead/merge automation — none run
     # cargo build/test/clippy/coverage/bench/fuzz/CodeQL).
-    ".github/workflows/pr-title.yml",
     ".github/workflows/differential-update.yml",
     ".github/workflows/kb-dump.yml",
     ".github/workflows/pkg-ingest.yml",

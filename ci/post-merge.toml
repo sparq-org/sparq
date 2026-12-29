@@ -368,15 +368,6 @@ paths = [
 ]
 
 [[suite]]
-workflow = "actionlint.yml"
-hours = 3
-paths = [
-  ".github/workflows/**",
-  ".github/actions/**",
-  ".github/actionlint.yaml",
-]
-
-[[suite]]
 workflow = "pkg-ingest.yml"
 hours = 3
 paths = [

@@ -271,11 +271,13 @@ run. The heavy suites (`ci.yml`, `feature-matrix.yml`, `fuzz.yml` and
 runs, where configured. None of these jobs is required, so skipped runs cannot
 shadow the required `ci-fast` check.
 
-On a pull request only `ci-fast`, `docs-quality`, `actionlint`, `pr-title` and `site-preview`
-run, plus `bench` when the pull request carries the `bench` label, `zk-toolchain`'s forge
+On a pull request only `ci-fast`, `docs-quality` and `site-preview` run, plus `bench` when the
+pull request carries the `bench` label, `zk-toolchain`'s forge
 suite for a change to the ZK verifier or circuits, `zk-exact-evaluator`'s harness guards and
 receipt verifier tests, `js`'s ZK package tests for a change to those packages, and
-`proof-methods` for a change to its own workspace. (`codeql` and `lws-container` also still carry the trigger: see
+`proof-methods` for a change to its own workspace. `docs-quality` is one job: the markdown tools,
+the gates over the tree, the suites of the CI scripts, `actionlint` and the title check, each
+only when the change has a path it reads (`scripts/side_checks.py`). (`codeql` and `lws-container` also still carry the trigger: see
 `scripts/tests/test_pr_trigger_policy.py`, which holds the complete list with the reason for
 each entry and fails if any other workflow gains one.) Every other informational suite runs after
 merges to `main` and on `workflow_dispatch`, so an author can run one on a branch before

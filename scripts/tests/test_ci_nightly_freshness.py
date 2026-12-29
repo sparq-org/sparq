@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 # #5820: local runs without PyYAML skip this module instead of erroring; CI still
 # hard-fails on a missing PyYAML (see scripts/tests/_yaml_seam.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
@@ -574,8 +575,8 @@ class ProductionWiring(unittest.TestCase):
         self.assertEqual(marker["if"], "${{ !cancelled() && steps.run_mutants.outputs.measurement_completed == 'true' }}")
         self.assertNotIn("continue-on-error", marker)
         docs = yaml.safe_load((ROOT / ".github/workflows/docs-quality.yml").read_text())
-        self.assertTrue(any(s.get("run") == "python3 scripts/tests/test_ci_nightly_freshness.py"
-                            for s in docs["jobs"]["quick-gates"]["steps"]))
+        self.assertIn("tools", _side_checks.needs_of(
+            "python3 scripts/tests/test_ci_nightly_freshness.py", docs))
 
     def producer_result(self, cargo_exit=0, ratchet_exit=0, outcomes=True, planned=3):
         # Execute the actual YAML shell under GitHub's bash -e mode.
