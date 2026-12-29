@@ -589,7 +589,7 @@ fn closed_arithmetic_witness_controls() {
             .execute(&honest, "honest")
             .unwrap_or_else(|e| panic!("{query}: {e}"));
         if matches!(body, SUBTYPE | INEQUALITY | BAD_SIGN | SUBTRACTION) {
-            fixtures::assert_filter_controls(&driver, &plan, &trace, &honest, render);
+            fixtures::assert_filter_controls(&driver, &plan, &trace, render);
         }
     }
     for operand in PUBLIC_FLOATS {

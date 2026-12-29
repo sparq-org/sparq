@@ -89,7 +89,7 @@ pub(super) fn check_ask() {
     assert!(check(&original, &presentation).is_err());
 
     // Exercise the same generated relation and credential with the native
-    // witness controls. Recompute the public binding on the changed answer.
+    // witness controls.
     let plan = &prepared.plan;
     let policy = canonical_policy();
     let digest = original.digest();
@@ -125,5 +125,4 @@ pub(super) fn check_ask() {
         "scan completeness or capacity",
     );
     fixture_support::assert_result_refused(&driver, &trace, |t| render(t, digest));
-    fixture_support::assert_digest_refused(&driver, &honest, &render(&trace, other.digest()));
 }

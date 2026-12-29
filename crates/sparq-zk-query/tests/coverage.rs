@@ -107,7 +107,7 @@ fn optional_exists_package_witness_controls() {
         };
         let honest = render(&trace, 7);
         driver.execute(&honest, "honest").unwrap();
-        fixture_support::assert_filter_controls(&driver, &plan, &trace, &honest, render);
+        fixture_support::assert_filter_controls(&driver, &plan, &trace, render);
     }
     support::complete(gate);
 }

@@ -237,7 +237,6 @@ pub fn assert_filter_controls(
     prover: &sparq_zk_compose::driver::ProgramProver,
     plan: &sparq_zk_query::plan::Plan,
     trace: &sparq_zk_query::interp::Trace,
-    honest: &str,
     render: impl Fn(&sparq_zk_query::interp::Trace, u8) -> String,
 ) {
     use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};

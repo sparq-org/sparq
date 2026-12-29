@@ -14,7 +14,7 @@ use sparq_zk_query::{
 use std::{path::Path, sync::Mutex};
 
 #[test]
-fn witness_is_independent_of_program_and_checks_four_controls() {
+fn witness_is_independent_of_program_and_checks_three_controls() {
     for name in ["authenticated-smoke", "bgp", "integer-range", "date-range"] {
         let f = Fixture::new(&catalogue(name)).unwrap();
         let compiled = emit(&f.plan, None).unwrap();
@@ -257,7 +257,7 @@ fn campaign_checks_released_columns_and_their_statement() {
 }
 
 #[test]
-fn result_controls_rebind_only_the_answer_including_empty_selects() {
+fn result_controls_change_only_the_answer_including_empty_selects() {
     for query in [
         "SELECT ?x { VALUES ?x { 1 2 } }",
         "SELECT ?x { ?s <urn:absent> ?x }",
@@ -275,7 +275,7 @@ fn result_controls_rebind_only_the_answer_including_empty_selects() {
             .map(|(a, _)| a.split_once(" = ").unwrap().0)
             .collect();
         fields.sort_unstable();
-        assert_eq!(fields, ["result", "statement_binding"]);
+        assert_eq!(fields, ["result"]);
         emit(&f.plan, Some(f.input())).unwrap();
         f.controls();
     }
@@ -341,20 +341,23 @@ fn value_reads_name_out_of_profile_numeric_and_temporal_spellings() {
 
 #[test]
 fn numeric_aggregates_name_a_bound_nonnumeric_operand() {
-    // Graph labels reach both extrema through the interpreter's order check.
-    for query in [
-        "SELECT (SUM(?x) AS ?v) WHERE { ?s <urn:p> ?x }",
-        "ASK { SELECT (MIN(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
-        "ASK { SELECT (MAX(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
-    ] {
-        let f = with_object(query, r#""abc""#);
-        assert_eq!(
-            emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Unsupported(
-                "ACIR nonnumeric aggregate operand".into()
-            )),
-            "{query}"
-        );
+    let f = with_object("SELECT (SUM(?x) AS ?v) WHERE { ?s <urn:p> ?x }", r#""abc""#);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR nonnumeric aggregate operand".into()
+        ))
+    );
+    // The shared planner refuses an extremum over graph labels.
+    for op in ["MIN", "MAX"] {
+        let mut x = catalogue("bgp");
+        x["query"] =
+            format!("ASK {{ SELECT ({op}(?g) AS ?v) WHERE {{ GRAPH ?g {{ ?s <urn:p> ?x }} }} }}")
+                .into();
+        assert!(matches!(
+            fixture::plan(&x),
+            Err(Error::Unsupported(reason)) if reason == "graph name as lexical operand"
+        ));
     }
 }
 
@@ -457,12 +460,11 @@ fn only_live_graph_labels_and_enabled_comparison_literals_are_excluded() {
 
 #[test]
 fn filter_admission_distinguishes_boolean_and_ordering_profiles() {
+    // The truth value of a term is a computed column, which only Noir supports.
     let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x) }", r#""abc""#);
     assert_eq!(
         emit(&f.plan, Some(f.input())).err(),
-        Some(Error::Unsupported(
-            "ACIR effective boolean value of a non-boolean term".into()
-        ))
+        Some(Error::Unsupported("ACIR closed operator".into()))
     );
     // Equality uses identity, even when only a prefix fits in the string key.
     let long = format!(r#""{}""#, "a".repeat(31));
@@ -478,22 +480,9 @@ fn filter_admission_distinguishes_boolean_and_ordering_profiles() {
     );
 }
 
-fn rebind(result: &mut [u8]) {
-    let last = result.len() - 32;
-    let binding = sparq_zk_query::statement::binding(
-        &result[..last]
-            .chunks_exact(32)
-            .map(|b| b.try_into().unwrap())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    result[last..].copy_from_slice(&binding);
-}
-
-fn rejects_rebound_word(f: &Fixture, word: usize, value: u8, section: &str) {
+fn rejects_word(f: &Fixture, word: usize, value: u8, section: &str) {
     let mut public = f.public.clone();
     public[word * 32 + 31] = value;
-    rebind(&mut public);
     let input = BackendWitness {
         public: &public,
         ..f.input()
@@ -506,7 +495,7 @@ fn rejects_rebound_word(f: &Fixture, word: usize, value: u8, section: &str) {
 }
 
 #[test]
-fn rebound_public_limits_and_padding_are_checked() {
+fn altered_public_limits_and_padding_are_checked() {
     let mut f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
     assert!(f.plan.parameters().is_empty());
     f.credentials.clear();
@@ -514,26 +503,25 @@ fn rebound_public_limits_and_padding_are_checked() {
     for (i, byte) in digest.into_iter().enumerate() {
         f.public[(32 + i) * 32 + 31] = byte;
     }
-    rebind(&mut f.public);
     emit(&f.plan, Some(f.input())).unwrap();
     for bound in [0, 2] {
-        rejects_rebound_word(&f, 65, bound, "statement");
+        rejects_word(&f, 65, bound, "statement");
     }
     // The two empty parameter arrays occupy one cell and one index in the ABI.
     for word in 68..77 {
-        rejects_rebound_word(&f, word, 1, "parameters");
+        rejects_word(&f, word, 1, "parameters");
     }
     let two = Fixture::new(&catalogue("join-two-credentials")).unwrap();
     assert_eq!(two.credentials.len(), 2);
-    rejects_rebound_word(&two, 65, 1, "statement");
+    rejects_word(&two, 65, 1, "statement");
 }
 
 #[test]
-fn rebound_constant_requires_a_valid_term_kind_even_when_the_scan_is_empty() {
+fn altered_constant_requires_a_valid_term_kind_even_when_the_scan_is_empty() {
     let f = with_object("ASK { ?s <urn:absent> ?x }", r#""abc""#);
     emit(&f.plan, Some(f.input())).unwrap();
     for kind in [0, 4] {
-        rejects_rebound_word(&f, 69, kind, "parameters");
+        rejects_word(&f, 69, kind, "parameters");
     }
 }
 
@@ -847,12 +835,6 @@ fn creation_profile_distinguishes_absence_and_signed_literal_types() {
         assert_ne!(f.public, timed.public);
         assert_ne!(f.public, absent.public);
         assert_eq!(emit(&f.plan, Some(f.input())).err(), unsupported);
-        f.public[31] ^= 1;
-        assert_eq!(
-            emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Invalid("ACIR constraint in statement".into()))
-        );
-        f.public[31] ^= 1;
         f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
         assert_both_refuse(
             &f,
@@ -1074,7 +1056,7 @@ fn graph_pair_case(sources: &[&str], issuers: &[&str]) -> serde_json::Value {
 // The result digest bytes precede the policy words (CIRC-25 item 7).
 fn digest_words(f: &Fixture) -> std::ops::Range<usize> {
     let cap = f.plan.capacity().credentials as usize;
-    let policy = f.public.len() / 32 - (17 + cap + 1 + 4 * cap + 1);
+    let policy = f.public.len() / 32 - (17 + cap + 1 + 4 * cap);
     policy - 32..policy
 }
 
@@ -1237,13 +1219,12 @@ fn graph_pair_requires_distinct_issuer_or_content() {
     }
 }
 
-/// Replace one public word, recompute the binding and return the refusal.
-fn rebound(f: &Fixture, change: impl FnOnce(&mut [[u8; 32]])) -> Option<Error> {
+/// Replace public words and return the refusal.
+fn altered_words(f: &Fixture, change: impl FnOnce(&mut [[u8; 32]])) -> Option<Error> {
     let (words, _) = f.public.as_chunks::<32>();
     let mut words = words.to_vec();
     change(&mut words);
-    let mut public = words.concat();
-    rebind(&mut public);
+    let public = words.concat();
     let input = BackendWitness {
         public: &public,
         ..f.input()
@@ -1256,7 +1237,7 @@ fn constraint(refusal: Option<Error>) -> bool {
 }
 
 #[test]
-fn result_digest_bytes_enter_the_statement_binding() {
+fn result_digest_is_public_and_its_words_are_bytes() {
     let mut f = Fixture::new(&catalogue("released-bindings")).unwrap();
     let digest = digest_words(&f);
     let bytes: Vec<u8> = f.public[digest.start * 32..digest.end * 32]
@@ -1290,19 +1271,13 @@ fn result_digest_bytes_enter_the_statement_binding() {
     f.reconstruct().unwrap();
     assert_eq!(honest[..digest.start * 32], f.public[..digest.start * 32]);
     assert_ne!(honest, f.public);
-    // The honest binding does not open the changed statement.
-    let last = honest.len() - 32;
-    let mut public = f.public.clone();
-    public[last..].copy_from_slice(&honest[last..]);
-    let input = BackendWitness {
-        public: &public,
-        ..f.input()
-    };
+    // No constraint of this program relates the digest to a table. The digest
+    // is a public input, and the verifier derives it from the released answer.
+    emit(&f.plan, Some(f.input())).unwrap();
     let refused = Some(Error::Invalid("ACIR constraint in statement".into()));
-    assert_eq!(emit(&f.plan, Some(input)).err(), refused);
     for word in digest {
         assert_eq!(
-            rebound(&f, |w| w[word][30] = 1),
+            altered_words(&f, |w| w[word][30] = 1),
             refused,
             "digest word {word}"
         );
@@ -1318,21 +1293,24 @@ fn every_revealed_block_matches_its_own_opening() {
     emit(&pair.plan, Some(pair.input())).unwrap();
     let cap = pair.plan.capacity().credentials as usize;
     assert_eq!(cap, 2);
-    let start = |f: &Fixture| f.public.len() / 32 - 1 - 4 * cap;
+    let start = |f: &Fixture| f.public.len() / 32 - 4 * cap;
     let s = start(&pair);
     for (name, block) in [("message", 0), ("method", 2), ("issuer", 3)] {
         let at = s + block * cap;
         assert!(
-            constraint(rebound(&pair, |w| w.swap(at, at + 1))),
+            constraint(altered_words(&pair, |w| w.swap(at, at + 1))),
             "exchanged {name}"
         );
     }
-    assert!(constraint(rebound(&pair, |w| {
+    assert!(constraint(altered_words(&pair, |w| {
         w.swap(s + 2 * cap, s + 2 * cap + 1);
         w.swap(s + 3 * cap, s + 3 * cap + 1);
     })));
     for word in s..s + 4 * cap {
-        assert!(constraint(rebound(&pair, |w| w[word][31] ^= 1)), "{word}");
+        assert!(
+            constraint(altered_words(&pair, |w| w[word][31] ^= 1)),
+            "{word}"
+        );
     }
 
     // Entries from the credential count onward are zero.
@@ -1342,10 +1320,10 @@ fn every_revealed_block_matches_its_own_opening() {
     let s = start(&single);
     for block in 0..4 {
         let slot = s + block * cap;
-        assert!(constraint(rebound(&single, |w| w[slot + 1] = w[slot])));
+        assert!(constraint(altered_words(&single, |w| w[slot + 1] = w[slot])));
     }
-    assert!(constraint(rebound(&single, |w| w[s - 1][31] = 0)));
-    assert!(constraint(rebound(&single, |w| w[s - 1][31] = 2)));
+    assert!(constraint(altered_words(&single, |w| w[s - 1][31] = 0)));
+    assert!(constraint(altered_words(&single, |w| w[s - 1][31] = 2)));
 
     // Hidden mode has only zeros.
     let hidden = graph_claims(&[CLAIM, OTHER], &["urn:issuer:a", "urn:issuer:b"]);
@@ -1353,7 +1331,10 @@ fn every_revealed_block_matches_its_own_opening() {
     emit(&hidden.plan, Some(hidden.input())).unwrap();
     for word in s - 1..s + 4 * cap {
         assert_eq!(hidden.public[word * 32..][..32], [0; 32]);
-        assert!(constraint(rebound(&hidden, |w| w[word][31] = 1)), "{word}");
+        assert!(
+            constraint(altered_words(&hidden, |w| w[word][31] = 1)),
+            "{word}"
+        );
     }
 }
 
@@ -1658,6 +1639,175 @@ fn both_compilers_refuse_duplicate_credentials_before_proving() {
     }
 }
 
+/// The public witness indices of a compiled program, in program order.
+fn public_witnesses(artifact: &serde_json::Value) -> Vec<usize> {
+    use base64::Engine;
+    use std::io::Read;
+    struct Reader(std::vec::IntoIter<u8>);
+    impl Reader {
+        fn number(&mut self, bytes: usize) -> usize {
+            (0..bytes).fold(0, |n, _| n << 8 | usize::from(self.0.next().unwrap()))
+        }
+        fn array(&mut self) -> usize {
+            match self.number(1) {
+                n @ 0x90..=0x9f => n - 0x90,
+                0xdc => self.number(2),
+                0xdd => self.number(4),
+                n => panic!("MessagePack array {n:x}"),
+            }
+        }
+        fn uint(&mut self) -> usize {
+            match self.number(1) {
+                n @ 0..=0x7f => n,
+                n @ 0xcc..=0xcf => self.number(1 << (n - 0xcc)),
+                n => panic!("MessagePack integer {n:x}"),
+            }
+        }
+        /// Read past one value of any type.
+        fn skip(&mut self) {
+            let tag = self.number(1);
+            let (bytes, values) = match tag {
+                0..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => (0, 0),
+                0x80..=0x8f => (0, 2 * (tag - 0x80)),
+                0x90..=0x9f => (0, tag - 0x90),
+                0xa0..=0xbf => (tag - 0xa0, 0),
+                0xc4..=0xc6 => (self.number(1 << (tag - 0xc4)), 0),
+                0xcc..=0xcf => (1 << (tag - 0xcc), 0),
+                0xd0..=0xd3 => (1 << (tag - 0xd0), 0),
+                0xd9..=0xdb => (self.number(1 << (tag - 0xd9)), 0),
+                0xdc | 0xdd => (0, self.number(2 << (tag - 0xdc))),
+                0xde | 0xdf => (0, 2 * self.number(2 << (tag - 0xde))),
+                _ => panic!("MessagePack value {tag:x}"),
+            };
+            self.advance(bytes);
+            (0..values).for_each(|_| self.skip());
+        }
+        fn advance(&mut self, bytes: usize) {
+            assert_eq!(self.0.by_ref().take(bytes).count(), bytes);
+        }
+    }
+    let encoded = base64::engine::general_purpose::STANDARD
+        .decode(artifact["bytecode"].as_str().unwrap())
+        .unwrap();
+    let mut bytes = vec![];
+    flate2::read::GzDecoder::new(&encoded[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let mut r = Reader(bytes.into_iter());
+    assert_eq!(r.number(1), 3);
+    r.array();
+    assert_eq!(r.array(), 1, "one circuit");
+    assert_eq!(r.array(), 7, "circuit fields");
+    // The name, the last witness index, the opcodes and the private inputs.
+    (0..4).for_each(|_| r.skip());
+    let public = (0..r.array()).map(|_| r.uint()).collect();
+    assert_eq!(r.array(), 0, "return values");
+    public
+}
+
+/// The witness indices that the program interface gives to its public words.
+/// The compiler numbers the flattened parameters from zero in order.
+fn interface_witnesses(artifact: &serde_json::Value) -> Vec<usize> {
+    fn width(ty: &serde_json::Value) -> usize {
+        match ty["kind"].as_str().unwrap() {
+            "field" | "integer" | "boolean" => 1,
+            "array" => ty["length"].as_u64().unwrap() as usize * width(&ty["type"]),
+            "struct" => ty["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| width(&f["type"]))
+                .sum(),
+            kind => panic!("ABI type {kind}"),
+        }
+    }
+    let mut next = 0;
+    let mut public = vec![];
+    for parameter in artifact["abi"]["parameters"].as_array().unwrap() {
+        let end = next + width(&parameter["type"]);
+        if parameter["visibility"] == "public" {
+            public.extend(next..end);
+        }
+        next = end;
+    }
+    public
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn every_public_word_is_bound_by_the_proof() {
+    use sparq_zk_query::statement::{public_input_bytes, Layout, Statement};
+    let root = tempfile::tempdir().unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let crs = "/tmp/sparq_noir_query_crs";
+    let now = 1_794_576_000;
+    let x = catalogue("released-bindings");
+    let f = Fixture::new(&x).unwrap();
+    let query = x["query"].as_str().unwrap();
+    let verifier = sparq_zk_compose::driver::CircuitProver::new(root.path()).with_crs_path(crs);
+    for (native, backend) in [
+        (true, compiler(root.path(), crs).unwrap()),
+        (
+            false,
+            Compiler::new(root.path(), tree).unwrap().with_crs_path(crs),
+        ),
+    ] {
+        let prepared = backend.prepare(query, f.plan.bounds()).unwrap();
+        let (artifact, key) = (prepared.artifact.clone(), prepared.verification_key.clone());
+        let request = live_request(&f, prepared, query, IssuerPolicy::Listed, now);
+        let presentation = backend
+            .prove(&request, &f.credentials, &[], &SuiteEncoder, SALT, || now)
+            .unwrap();
+        // The verifier derives every word from its own request and the answer.
+        let statement = Statement::for_answer(
+            &f.plan,
+            request.digest(),
+            presentation.input_commitment,
+            presentation.signature_mode,
+            &presentation.result,
+        )
+        .unwrap();
+        let words = Layout::new(&f.plan)
+            .reconstruct_authenticated_with_envelope(
+                &f.plan,
+                &statement,
+                &request.envelope_inputs().unwrap(),
+            )
+            .unwrap();
+        // The program has one public input for each word, in the same order,
+        // also for a word that no constraint reads.
+        let expected = if native {
+            (0..words.len()).collect()
+        } else {
+            Layout::new(&f.plan)
+                .audit_authenticated_artifact(&artifact)
+                .unwrap();
+            interface_witnesses(&artifact)
+        };
+        assert_eq!(expected.len(), words.len());
+        assert_eq!(public_witnesses(&artifact), expected);
+        let verify = |words: &[[u8; 32]]| {
+            verifier
+                .verify_with(
+                    &presentation.proof,
+                    &public_input_bytes(words),
+                    &key,
+                    root.path(),
+                )
+                .unwrap()
+        };
+        assert!(verify(&words));
+        assert!(!verify(&words[1..]), "missing first word");
+        assert!(!verify(&words[..words.len() - 1]), "missing last word");
+        assert!(!verify(&[&words[..], &[[0; 32]]].concat()), "extra word");
+        for i in 0..words.len() {
+            let mut altered = words.clone();
+            altered[i][31] ^= 1;
+            assert!(!verify(&altered), "public word {i}");
+        }
+    }
+}
+
 fn live_request(
     f: &Fixture,
     prepared: sparq_zk_query::method::Prepared,
@@ -1840,7 +1990,7 @@ fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
 }
 
 #[test]
-fn changed_salt_and_rebound_issuer_root_are_rejected() {
+fn changed_salt_and_issuer_root_are_rejected() {
     let f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
     let changed = BackendWitness {
         salt: [4; 32],
@@ -1855,7 +2005,6 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
     let root = digest_words(&f).end;
     assert_eq!(root, 68 + layout.parameters * 8 + layout.indices + 1 + 32);
     public[root * 32 + 31] ^= 1;
-    rebind(&mut public);
     let changed = BackendWitness {
         public: &public,
         ..f.input()
@@ -1866,20 +2015,12 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
 }
 
 #[test]
-fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
-    let mut f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
+fn computed_average_is_released_as_its_canonical_decimal() {
+    let f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
     emit(&f.plan, Some(f.input())).unwrap();
-    assert_eq!(f.trace.result_digest, [0; 32]);
-    let (raw, plan) = (f.trace.result.clone(), f.plan.clone());
-    let release = |terms: &[oxrdf::Term]| Answer::release(&raw, &plan, terms, &SuiteEncoder);
-    assert_eq!(
-        release(&[]),
-        Err(Error::Invalid("missing RDF result term".into()))
-    );
     let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
-    f.release(std::slice::from_ref(&value)).unwrap();
-    f.check_release(std::slice::from_ref(&value)).unwrap();
-    let answer = release(std::slice::from_ref(&value)).unwrap();
+    // The release derives the computed term without a vocabulary entry.
+    let answer = Answer::release(&f.trace.result, &f.plan, &[], &SuiteEncoder).unwrap();
     assert_eq!(
         answer,
         Answer::Select {
@@ -1916,12 +2057,15 @@ fn exact_average_and_canonical_sample_match_the_shared_trace() {
             assert!(f.trace.tables[0].rows.iter().any(|r| r.contains(&other)));
         }
     }
-    let mut x = catalogue("bgp");
-    x["query"] = "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }".into();
-    assert!(matches!(
-        Fixture::new(&x),
-        Err(Error::Capacity(_) | Error::EvaluationCapacity)
-    ));
+    // Noir rounds this quotient. The direct backend proves only exact ones.
+    let f = with_object(
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }",
+        "<urn:o>",
+    );
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Capacity("ACIR average precision".into()))
+    );
 }
 
 #[test]
@@ -1961,14 +2105,14 @@ fn poseidon2_commitment_is_a_separate_configuration() {
         let (sha, p2) = poseidon2_case(name);
         assert_eq!(p2.plan.commitment_hash(), CommitmentHash::Poseidon2);
         assert_ne!(sha.plan.hash(), p2.plan.hash());
-        // Only the commitment, result digest and binding words differ.
+        // Only the commitment and result digest words differ.
         let digest = digest_words(&sha);
         let words = |f: &Fixture| f.public.chunks(32).map(<[u8]>::to_vec).collect::<Vec<_>>();
         let (a, b) = (words(&sha), words(&p2));
         let differ: Vec<_> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
         assert!(differ
             .iter()
-            .all(|&i| (32..64).contains(&i) || digest.contains(&i) || i == a.len() - 1));
+            .all(|&i| (32..64).contains(&i) || digest.contains(&i)));
         assert!(differ.iter().any(|i| digest.contains(i)));
         assert!(differ.len() > 1);
         let program = emit(&p2.plan, Some(p2.input())).unwrap();

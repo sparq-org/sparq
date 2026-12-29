@@ -2083,7 +2083,7 @@ mod post_quantum {
     }
 
     pub fn change_release(case: &Case, input: &str, block: &str) -> String {
-        use sparq_zk_query::statement::{binding, hex, Layout, Statement};
+        use sparq_zk_query::statement::{hex, Layout, Statement};
         let plan = &case.plan;
         let envelope =
             sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
@@ -2103,10 +2103,8 @@ mod post_quantum {
             .reconstruct_revealed(plan, &statement, &envelope, &revealed)
             .unwrap();
         // In a one-slot statement the final words are the message, key, method
-        // and issuer, then the binding. Rebind the altered public input so only
-        // the opening check can reject it.
+        // and issuer. Only the opening check can reject the altered one.
         let blocks = ["messages", "keys", "methods", "issuers"];
-        let old_binding = words.pop().unwrap();
         let i = words.len() - blocks.len() + blocks.iter().position(|b| *b == block).unwrap();
         let old = words[i];
         words[i][31] ^= 1;
@@ -2115,9 +2113,7 @@ mod post_quantum {
             .find(|line| line.starts_with(&format!("revealed_{block} = ")))
             .unwrap();
         assert_eq!(line.matches(&hex(old)).count(), 1);
-        input
-            .replace(line, &line.replace(&hex(old), &hex(words[i])))
-            .replace(&hex(old_binding), &hex(binding(&words).unwrap()))
+        input.replace(line, &line.replace(&hex(old), &hex(words[i])))
     }
 
     pub fn change_holder(_: &Case, input: &str) -> String {

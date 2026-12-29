@@ -416,12 +416,6 @@ impl Fixture {
             credentials: &creds,
             ..self.input()
         });
-        let mut digest = self.public.clone();
-        digest[31] ^= 1;
-        check(BackendWitness {
-            public: &digest,
-            ..self.input()
-        });
         let result = self.public_for(&self.altered_result()).unwrap();
         let input = BackendWitness {
             public: &result,
