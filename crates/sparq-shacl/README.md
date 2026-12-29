@@ -67,8 +67,8 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
-  *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), pinned
-  by the W3C `sparql/*` sub-suites.
+  *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), with their syntax
+  rules and the constraints parameters declare on their values. Pinned by the W3C `sparql/*` suites.
 - **SHACL 1.2 node expressions** — in both feature states,
   `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
   from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.

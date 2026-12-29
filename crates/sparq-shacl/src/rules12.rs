@@ -4,7 +4,8 @@
 //! run-once rules before iterating rules. Inputs are immutable. Failures are
 //! returned rather than converted into empty inferences.
 
-use crate::model::{sh, ShapesModel};
+use crate::model::{sh, ComponentDef, ShapesModel};
+use crate::parameters::local_name;
 use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
 use crate::view::GraphView;
@@ -248,12 +249,7 @@ fn sparql_kind(
             else {
                 return Err("Parameter path must be an IRI".into());
             };
-            let name = path
-                .as_str()
-                .rsplit(['#', '/'])
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let name = local_name(path.as_str()).to_string();
             names.push(name.clone());
             let values = g.objects(node, path.as_str());
             if values.is_empty() {
@@ -290,6 +286,14 @@ fn sparql_kind(
     Ok(Kind::Sparql { query, params })
 }
 
+/// Whether two of the values that a component's validator pre-binds share a variable.
+fn is_ambiguous(component: &ComponentDef) -> bool {
+    let mut names = vec!["this", "value"];
+    names.extend(component.parameters.iter().map(|p| p.var.as_str()));
+    names.sort_unstable();
+    names.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 pub(crate) fn execute(
     data: &Graph,
     shapes: &Graph,
@@ -300,7 +304,7 @@ pub(crate) fn execute(
     let g = GraphView::new(shapes);
     check_processors(&g)?;
     let mut rules = parse(shapes, &mut model, selected(&g, sets, all)?)?;
-    if !model.pre_binding_failures().is_empty() || !model.ill_formed().is_empty() {
+    if model.has_unreliable_shapes() || model.components.iter().any(is_ambiguous) {
         return Err("Ill-formed rule shapes or condition query".into());
     }
     if rules

@@ -146,7 +146,8 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
 // case), ANY sh:entailment declaration (no entailment regime is supported — the
 // SHACL §3.4 unsupported-regime failure), and (feature `shacl-af`) an
 // sh:expression / sh:nodeByExpression structural node expression that does not
-// build. Construct-local checks, NOT a full SHACL-of-SHACL pass;
+// build. Broken constraint-component declarations and uses are listed under
+// "Custom SPARQL-based constraint component" below. Construct-local checks, NOT a full SHACL-of-SHACL pass;
 // ShaclFailure.ill_formed / ShapesModel::ill_formed() carry (node, predicate,
 // message). `validate` instead SKIPS all of the above unchanged (its never-fails
 // contract) and (sq-c1v3e) surfaces each record as a ShapeDiagnostic in
@@ -534,6 +535,38 @@ shape is a property shape, the chosen validator references `$PATH`, and the
 substituted query re-parses — otherwise `None` and the component's shared
 (path-free) validator is used as-is. Each `$paramName` variable is the LOCAL
 NAME of the parameter's `sh:path` IRI (not its `sh:name` display label, §6.2.1).
+
+A component with one parameter applies once per value: `ex:maxLen 3, 5` is two
+constraints. With several parameters, a shape may have one value for each. Every
+component needs at least one parameter without `sh:optional true`. When components
+share a parameter, the constraints from its further values are limited in number, and a
+shape beyond the limit is ill-formed. So is a declaration beyond the limit on list members
+that all declarations together may name.
+
+A parameter declaration is also a property shape over its values. With
+`sh:parameter [ sh:path ex:maxLen ; sh:datatype xsd:integer ; sh:minInclusive 1 ]`, a
+shape that says `ex:maxLen 0` is ill-formed. The check uses only the built-in constraints
+that a value decides alone (type, range, length, `sh:pattern`, `sh:languageIn`,
+`sh:singleLine`, `sh:hasValue`, `sh:in`), never counts, classes, other shapes, SPARQL or
+custom components. It skips declarations of built-in parameters such as `sh:nodeKind`. A
+declaration takes no parameters from other components or superclasses.
+
+`validate_strict` rejects these, and `validate` reports each as a diagnostic:
+
+- a component that is not an IRI or has no mandatory parameter
+- a parameter without exactly one IRI `sh:path`, or an `sh:optional` that is not one
+  `xsd:boolean`
+- a parameter name that is no SPARQL variable name, is reserved, or is used twice. SHACL
+  1.2 reserves `this`, `path`, `PATH`, `value`, `message` and `failure`.
+  `validate_strict_shacl10` reserves `shapesGraph` and `currentShape` instead of the last two
+- a shape with two values for a parameter of a component that has several, or with a
+  value that breaks its declaration
+- an `sh:labelTemplate` that is not a string or language-tagged string. Templates are
+  for display, so reports never use them
+
+`validate` still applies such a component as far as it can be read. When two parameters share a
+name, or one is named `this` or `value`, a variable has two values: do not rely on the results.
+Inference rules (`rules12`) refuse a shapes graph with such a component.
 
 **Relative-IRI test files / a base IRI** — `Graph::load_str` exposes no base, so use:
 

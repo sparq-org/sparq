@@ -15,6 +15,7 @@ mod functions;
 pub mod imports;
 pub mod model;
 mod node_expr;
+mod parameters;
 pub mod path;
 mod report;
 #[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
@@ -273,7 +274,7 @@ pub fn validate_strict_shacl10(
     data: &Graph,
     shapes: &Graph,
 ) -> Result<ValidationReport, ShaclFailure> {
-    let mut model = ShapesModel::parse(shapes);
+    let mut model = ShapesModel::parse_as(shapes, report::SeverityPolicy::Shacl10);
     model
         .pre_binding_failures
         .extend(sparql::legacy_failures(&model));
