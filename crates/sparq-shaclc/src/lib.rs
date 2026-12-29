@@ -2,7 +2,7 @@
 //! (1.2 + extended) parser for sparq — **rdf-shuttle-generated**.
 //!
 //! Two checked-in parsers generated from ONE Shuttle grammar
-//! (`grammar/shaclc12ext.shuttle`, vendored; provenance in [`provenance`]):
+//! (`grammar/shaclc12ext.shuttle`; provenance in [`provenance`]):
 //!
 //! * **strict** ([`Profile::Strict`], `src/raw/shaclc12.rs`): the W3C CG
 //!   SHACL Compact Syntax surface plus the RDF 1.2 layer (triple terms in
@@ -14,6 +14,11 @@
 //!   plus the shaclc-js extensions (turtle-style node-shape annotation
 //!   lists, `% … %` property-shape escapes, trailing arbitrary Turtle
 //!   statements, the `a` keyword).
+//!
+//! The language is specified in `site/specs/shacl-compact-extended.typ`;
+//! `tests/spec_examples.rs` runs every example of that document.
+//! Both profiles accept valid documents with up to 64 open brackets
+//! ([`MAX_NESTING`]). Deeper input can fail with `MAXDEPTH`.
 //!
 //! The crate-root API converts the generated term model into
 //! [`oxrdf::Triple`] shapes triples — the same model `sparq-shacl` consumes
@@ -45,14 +50,14 @@ use oxrdf::{NamedOrBlankNode, Term, Triple};
 /// `scs::DEFAULT_BASE`).
 pub const DEFAULT_BASE: &str = "urn:x-base:default";
 
-/// The bracket nesting every parse accepts: `{`, `(`, `[` and `<<(`, open at one
-/// point of a document. Deeper input can end in a [`ShaclcError`] with code
-/// `"MAXDEPTH"`, and [`write()`] refuses a graph that would need more: a shape
-/// body and what the printer opens in it.
+/// Both parsers accept 64 open brackets in a valid document. Each `{`, `(`,
+/// `[` or `<<(` token counts once. Deeper input can end in a [`ShaclcError`]
+/// with code `"MAXDEPTH"` because the parsers count recursive productions.
+/// [`write()`] reserves one level for the shape body. It does not count an array
+/// around triple terms, so its documents have at most 65 open brackets.
 pub const MAX_NESTING: usize = 1 + raw::shaclc12ext::MAX_PRINT_DEPTH;
 
-/// Triple terms nested deeper than this are not copied into a residual: copying
-/// one recurses.
+/// At this depth copying a triple term into a residual would recurse too far.
 const MAX_COPIED_NESTING: usize = 1000;
 
 /// Which generated parser to use. See the crate docs for the exact split.
@@ -66,7 +71,8 @@ pub enum Profile {
 
 /// A SHACL Compact Syntax parse error (1-based source position, plus the
 /// generated parser's stable machine-readable code, e.g.
-/// `"UNDECLARED_PREFIX"` or `"UNEXPECTED_TOKEN"`).
+/// `"UNDECLARED_PREFIX"` or `"UNEXPECTED_TOKEN"`). An invalid `base` argument
+/// has no source position and sets both coordinates to zero.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaclcError {
     /// 1-based line of the offending token.
@@ -255,8 +261,9 @@ oxrdf_bridge!(crate::raw::shaclc12ext, bridge_ext);
 /// Parses a SHACL Compact Syntax document into `oxrdf` shapes triples with
 /// the chosen [`Profile`]. Relative IRIs resolve against `base` (pass
 /// [`DEFAULT_BASE`] to mirror the no-`BASE` convention); a document-level
-/// `BASE` directive overrides it for subsequent IRIs. `base` must be an
-/// absolute IRI; only its characters are checked.
+/// `BASE` directive overrides it for subsequent IRIs. Supply an absolute IRI
+/// for `base`. The parser checks only that its characters are allowed in an
+/// `IRIREF`. Resolution removes dot segments from reference paths.
 pub fn parse(text: &str, base: &str, profile: Profile) -> Result<(Vec<Triple>, Outcome), ShaclcError> {
     if base.contains(excluded_from_iris) {
         return Err(ShaclcError {
@@ -290,8 +297,10 @@ pub fn parse_extended(text: &str, base: &str) -> Result<(Vec<Triple>, Outcome), 
 pub struct ShaclcWriteError {
     /// Human-readable verdict.
     pub message: String,
-    /// The triples no printable construct could consume. A triple term nested
-    /// deeper than 1,000 is counted in the message only.
+    /// The triples no printable construct could consume. Triples containing
+    /// 1,000 or more nested triple terms are too deep to copy. The refusal
+    /// counts them in the message or identifies the entire graph as unwritable
+    /// when [`Self::missing_ontology`] is true.
     pub residual: Vec<Triple>,
     /// True when no IRI without a fragment is typed `owl:Ontology` (the
     /// document clause re-emits that triple from the base IRI, so no
@@ -316,9 +325,10 @@ impl std::error::Error for ShaclcWriteError {}
 /// lossy document. A returned document re-parses to a graph isomorphic to
 /// `triples`.
 ///
-/// Refused in both profiles, besides what the profile's syntax lacks: an IRI
-/// that would not parse back unchanged (`http://e/a/../b`), and blank nodes
-/// or triple terms nested deeper than [`MAX_NESTING`].
+/// Both profiles refuse IRIs that would change on parsing (`http://e/a/../b`).
+/// The writer may refuse a graph at triple depth 64 ([`MAX_NESTING`]) or
+/// greater. Count blank nodes on the path from an IRI to the triple's subject
+/// (one per list), then add the nested triple terms in its object.
 pub fn write(
     triples: &[Triple],
     base_iri: Option<&str>,

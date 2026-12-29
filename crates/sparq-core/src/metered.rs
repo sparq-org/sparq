@@ -136,7 +136,7 @@ fn load(
     load_counted(text, format, base, dataset, ledger, budget)
 }
 
-#[cfg(any(test, feature = "parallel"))]
+#[cfg(feature = "parallel")]
 fn load_serial(
     text: &str,
     format: &str,

@@ -6,7 +6,8 @@
 # covers several merges. The hourly run, which GitHub may start late or skip,
 # starts what was not due yet at the last merge.
 #
-# Start every suite that has not run on main's newest commit, whatever changed:
+# Start every suite that has not run on main's newest commit, whatever changed. This leaves out
+# the daily checks that no release needs:
 #   gh workflow run post-merge.yml --ref main -f all=true
 # See what the script would do: python3 scripts/post_merge_batch.py --dry-run
 name: post-merge
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       all:
-        description: Start every suite that has not run on main's newest commit
+        description: Start every suite that has not run on main's newest commit (not the daily checks)
         type: boolean
         default: false
 
@@ -63,13 +64,17 @@ jobs:
           ALL: ${{ inputs.all && 'yes' || '' }}
         run: python3 scripts/post_merge_batch.py ${ALL:+--all}
 
-  # GitHub's documentation does not say whether nightly-alerts.yml starts when a suite that this
-  # workflow's token started has finished. This job records what that workflow missed.
+  # nightly-alerts.yml does not start when a suite that this workflow's token started has finished.
+  # This job records those, also after a merge, because GitHub's hourly clock can stay away for long.
   alerts:
     name: record the failures no alert has recorded
-    if: github.ref == 'refs/heads/main' && github.event_name != 'push'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # One at a time, so that no two open the same issue. A newer one may replace one that waits.
+    concurrency:
+      group: post-merge-alerts-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read # the script
       actions: read # the runs and their jobs

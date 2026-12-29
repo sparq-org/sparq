@@ -330,7 +330,7 @@ fn long_members_reach_the_deadline_check() {
     ] {
         assert_eq!(ids.len(), 40);
         assert!(run(fold, ids));
-        budget::with_query_budget(&cancelled, Default::default(), || {
+        budget::with_query_budget(&cancelled, Default::default(), true, || {
             assert!(run(fold, &ids[..2]));
             assert!(!run(fold, ids));
         });
@@ -347,7 +347,7 @@ fn reading_rows_reaches_the_deadline_check() {
     let run = || try_group_rows(&graph, &mut LocalVocab::for_dataset(&graph), &b, &vars, &aggs);
     assert_eq!(run().unwrap().unwrap().len(), 1);
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
-    budget::with_query_budget(&cancelled, Default::default(), || {
+    budget::with_query_budget(&cancelled, Default::default(), true, || {
         assert!(run().unwrap_err().contains("cancelled"));
     });
 }
@@ -407,14 +407,14 @@ fn unsupported_shapes_decline() {
     check(count, "?s <urn:absent> ?o", true, false);
 }
 
-/// Strict capacity limits inspect each member. Limits on rows or bytes charge the solutions,
-/// so they keep a pattern from being folded in its index, but not the rows it gave.
+/// Strict capacity limits inspect each member. A row or byte limit permits
+/// index folding only while the query can start over.
 #[test]
 fn limits_choose_the_path() {
     let graph = Graph::load_str("<urn:a> <urn:b> 1, 2, 3 .", "turtle").unwrap();
     let (inner, vars, aggs) = group("SELECT (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s");
     let run = |budget: &crate::QueryBudget| {
-        budget::with_query_budget(budget, Default::default(), || {
+        budget::with_query_budget(budget, Default::default(), true, || {
             let mut local = LocalVocab::for_dataset(&graph);
             let scan = try_group_scan(&graph, &mut local, &inner, &vars, &aggs)?.is_some();
             let b = eval_graph_pattern(&graph, &mut local, &inner)?;
@@ -426,7 +426,18 @@ fn limits_choose_the_path() {
     let strict = crate::QueryBudget { strict_numeric_capacity: true, ..Default::default() };
     assert_eq!(run(&strict), Ok((false, false)));
     let capped = crate::QueryBudget { max_rows: Some(100), ..Default::default() };
-    assert_eq!(run(&capped), Ok((false, true)));
+    assert_eq!(crate::with_ordinary_plans(|| run(&capped)), Ok((false, true)));
+    assert_eq!(run(&capped), Ok((true, true)));
+    // Observe the check after the aggregate values have been interned.
+    bind_join_run_grouping::cancel_at(1..2, 1, |budget| {
+        let mut limit = budget.clone();
+        limit.max_rows = Some(100);
+        budget::with_query_budget(&limit, Default::default(), true, || {
+            let mut local = LocalVocab::for_dataset(&graph);
+            let result = try_group_scan(&graph, &mut local, &inner, &vars, &aggs);
+            assert!(matches!(result, Err(e) if e.contains("cancelled")));
+        });
+    });
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
     assert!(run(&cancelled).is_err());
 }

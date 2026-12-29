@@ -195,11 +195,11 @@ fn expressions_small_inputs_and_strict_limits_decline() {
     let once = reads(&[(true, var())]);
     assert_eq!(reads(&[(false, CompiledExpr::Var(None)), (true, var()), (false, var())]), once);
     let strict = crate::QueryBudget { strict_numeric_capacity: true, ..Default::default() };
-    budget::with_query_budget(&strict, Default::default(), || {
+    budget::with_query_budget(&strict, Default::default(), true, || {
         assert!(!run(&mut rows(300), &[(false, var())], None));
     });
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
-    budget::with_query_budget(&cancelled, Default::default(), || {
+    budget::with_query_budget(&cancelled, Default::default(), true, || {
         assert!(try_order_ids(&graph, &local, &mut rows(300), &[(false, var())], None).is_err());
     });
 }
@@ -210,7 +210,8 @@ fn long_sorts_look_at_the_deadline() {
     let cancelled = crate::QueryBudget::cancelled_by(std::sync::Arc::new(true.into()));
     for n in [1000, 40_000, 60_000] {
         let mut items: Vec<u32> = (0..n).rev().collect();
-        let limits = budget::with_query_budget(&cancelled, Default::default(), budget::snapshot);
+        let limits =
+            budget::with_query_budget(&cancelled, Default::default(), true, budget::snapshot);
         assert_eq!(sort_polled(&mut items, u32::cmp, &limits).is_err(), n > 1000);
         let limits = budget::snapshot();
         assert!(sort_polled(&mut items, u32::cmp, &limits).is_ok());
