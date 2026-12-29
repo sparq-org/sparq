@@ -2279,6 +2279,27 @@
       "query": "materialize the RDFS closure (rdfs:subClassOf)",
       "unit": "s"
     },
+    "serve_publish_ns": {
+      "label": "Publish a snapshot",
+      "suite": "Server core",
+      "dataset": "Eight prebuilt graph snapshots, one writer",
+      "query": "Publish and advance one pod epoch",
+      "unit": "ns/publish"
+    },
+    "serve_ring_rebuild_ns": {
+      "label": "Rebuild the generation ring",
+      "suite": "Server core",
+      "dataset": "Eight prebuilt graph snapshots, one writer",
+      "query": "Replay 16 publications with four retained predecessors",
+      "unit": "ns/rebuild"
+    },
+    "server_count_us_per_request": {
+      "label": "Warm COUNT request",
+      "suite": "Server core",
+      "dataset": "40,000 triples, one in-process client",
+      "query": "POST a full-graph COUNT and read the response body",
+      "unit": "µs/request"
+    },
     "shacl_cardinality_validate": {
       "label": "SHACL cardinality — sh:minCount/sh:maxCount over ub:FullProfessor (focus enumeration + path counting), validate",
       "suite": "SHACL validation",
@@ -2948,12 +2969,40 @@
       "query": "compiled sparq-wasm browser bundle size",
       "unit": "bytes"
     },
+    "wasm_load_ntriples_ns_per_triple": {
+      "label": "WebAssembly load — N-Triples",
+      "suite": "WebAssembly",
+      "dataset": "35,000 synthetic N-Triples triples",
+      "query": "Store.load under Node, release-wasm",
+      "unit": "ns/triple"
+    },
+    "wasm_load_turtle_ns_per_triple": {
+      "label": "WebAssembly load — Turtle",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.load under Node, release-wasm",
+      "unit": "ns/triple"
+    },
     "wasm_opt_bundle_bytes": {
       "label": "WASM shipped size (wasm-opt -Oz)",
       "suite": "Memory / Size",
       "dataset": "n/a (build artifact, post wasm-opt -Oz; binaryen — version logged per CI run)",
       "query": "sparq-wasm bundle size after wasm-opt -Oz (trend-only; raw gate is wasm_bundle_bytes)",
       "unit": "bytes"
+    },
+    "wasm_query_filter_age": {
+      "label": "WebAssembly query — age filter",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.query under Node, release-wasm, age filter",
+      "unit": "µs"
+    },
+    "wasm_query_star_3": {
+      "label": "WebAssembly query — three-pattern star",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.query under Node, release-wasm, three-pattern star",
+      "unit": "µs"
     },
     "watdiv_sf1000_C1_count": {
       "label": "WatDiv C1 (SF=1000) — complex query, count",
@@ -3434,6 +3483,132 @@
       "query": "star query",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "write_construct_jsonld_ns_per_triple": {
+      "label": "Write CONSTRUCT JSON-LD",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as JSON-LD",
+      "unit": "ns/triple"
+    },
+    "write_construct_nquads_ns_per_triple": {
+      "label": "Write CONSTRUCT N-Quads",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as N-Quads",
+      "unit": "ns/triple"
+    },
+    "write_construct_ntriples_ns_per_triple": {
+      "label": "Write CONSTRUCT N-Triples",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as N-Triples",
+      "unit": "ns/triple"
+    },
+    "write_construct_rdfxml_ns_per_triple": {
+      "label": "Write CONSTRUCT RDF/XML",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as RDF/XML",
+      "unit": "ns/triple"
+    },
+    "write_construct_trig_ns_per_triple": {
+      "label": "Write CONSTRUCT TriG",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as TriG",
+      "unit": "ns/triple"
+    },
+    "write_construct_turtle_ns_per_triple": {
+      "label": "Write CONSTRUCT Turtle",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as Turtle",
+      "unit": "ns/triple"
+    },
+    "write_select_escaped_csv_ns_per_row": {
+      "label": "Write SELECT CSV — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_json_ns_per_row": {
+      "label": "Write SELECT JSON — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_xml_ns_per_row": {
+      "label": "Write SELECT XML — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_csv_ns_per_row": {
+      "label": "Write SELECT CSV — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_json_ns_per_row": {
+      "label": "Write SELECT JSON — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_xml_ns_per_row": {
+      "label": "Write SELECT XML — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_csv_ns_per_row": {
+      "label": "Write SELECT CSV — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_json_ns_per_row": {
+      "label": "Write SELECT JSON — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_xml_ns_per_row": {
+      "label": "Write SELECT XML — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
     },
     "zk_canon_bnode_1024": {
       "label": "sparq-zk RDFC10 canon — bnode graph, 1024 triples",

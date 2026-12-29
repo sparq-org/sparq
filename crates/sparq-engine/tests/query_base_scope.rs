@@ -119,3 +119,128 @@ fn base_reaches_parallel_bind_workers() {
              WHERE { ?s ?p ?o BIND(IRI(\"rel\") AS ?r) }";
     assert_eq!(sparq_engine::construct_or_describe(&g, c).unwrap().len(), n);
 }
+
+#[test]
+fn iri_and_uri_resolve_only_relative_paths() {
+    let g = graph();
+    for function in ["IRI", "URI"] {
+        let q = format!(
+            r#"BASE <https://h/a/../b/c>
+               SELECT ({function}(?ref) AS ?iri) WHERE {{
+                   VALUES ?ref {{ "//other/a/../b" "//other/b" "x" "%2e/x"
+                                 "//other/./c?q/../d#f/." "https://other/a/../b" }}
+               }}"#
+        );
+        let mut actual: Vec<_> = query(&g, &q)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| match &row[0] {
+                Some(Term::NamedNode(iri)) => iri.as_str().to_owned(),
+                other => panic!("expected IRI, got {other:?}"),
+            })
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                "https://h/b/%2e/x",
+                "https://h/b/x",
+                "https://other/a/../b",
+                "https://other/b",
+                "https://other/b",
+                "https://other/c?q/../d#f/.",
+            ]
+        );
+    }
+}
+
+#[test]
+fn parser_and_functions_resolve_against_the_same_base() {
+    let g = graph();
+    for (q, terms) in [
+        (
+            r#"BASE <https://h/a/b>
+               SELECT (sameTerm(IRI("//other/a/../b"), <//other/a/../b>) AS ?same)
+                      (<//other/a/../b> AS ?iri) {}"#,
+            vec![Literal::from(true).into(), iri("https://other/b")],
+        ),
+        (
+            r##"BASE <https://h/a/b> BASE <//other/a/../b>
+                SELECT (<> AS ?a) (IRI("") AS ?b) (URI("?q") AS ?c)
+                       (IRI("#frag") AS ?d) (<x> AS ?e) {}"##,
+            vec![
+                iri("https://other/b"),
+                iri("https://other/b"),
+                iri("https://other/b?q"),
+                iri("https://other/b#frag"),
+                iri("https://other/x"),
+            ],
+        ),
+        (
+            r#"BASE <https://h/a/b> PREFIX p: <//other/a/../dir/>
+               SELECT (p:x AS ?a) (IRI("//other/dir/x") AS ?b) {}"#,
+            vec![iri("https://other/dir/x"); 2],
+        ),
+        (
+            r#"BASE <https://h/a/../b/c>
+               SELECT (IRI("x") AS ?a) (<x> AS ?b) (<https://h/a/../b/c> AS ?c) {}"#,
+            vec![
+                iri("https://h/b/x"),
+                iri("https://h/b/x"),
+                iri("https://h/a/../b/c"),
+            ],
+        ),
+    ] {
+        let expected = terms.into_iter().map(Some).collect::<Vec<_>>();
+        assert_eq!(query(&g, q).unwrap().rows, vec![expected], "{q}");
+    }
+}
+
+fn iri(s: &str) -> Term {
+    oxrdf::NamedNode::new(s).unwrap().into()
+}
+
+#[test]
+fn merging_a_path_cannot_turn_it_into_an_authority() {
+    let g = graph();
+    let result = query(
+        &g,
+        r#"BASE <urn:/x>
+           SELECT (IRI(".//y") AS ?a) (URI(".//y") AS ?b)
+                  (<//y> AS ?c) (IRI("urn://y") AS ?d)
+                  (URI("./a:b") AS ?e) (IRI("1:bad") AS ?f) {}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            None,
+            None,
+            Some(iri("urn://y")),
+            Some(iri("urn://y")),
+            Some(iri("urn:/a:b")),
+            None,
+        ]]
+    );
+    assert!(query(&g, "BASE <urn:/x> SELECT (<.//y> AS ?v) {}").is_err());
+}
+
+#[test]
+fn parsed_update_terms_preserve_explicit_absolute_paths() {
+    let g = sparq_engine::update(
+        &Graph::new(),
+        r#"BASE <https://h/a/b> INSERT DATA {
+            <//other/a/../b> <urn:p> <https://other/a/../b>
+        }"#,
+    )
+    .unwrap();
+    let results = query(&g, "SELECT ?s ?o { ?s <urn:p> ?o }").unwrap();
+    assert_eq!(
+        results.rows,
+        vec![vec![
+            Some(iri("https://other/b")),
+            Some(iri("https://other/a/../b")),
+        ]]
+    );
+}
