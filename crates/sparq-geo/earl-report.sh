@@ -12,7 +12,7 @@ rm -f "$out/outcomes.tsv" "$out/earl-input.tsv" "$out/results.md" "$out/sparq-ge
 suite="$(GEOSPARQL_BENCHMARK_PIN="${GEOSPARQL_BENCHMARK_PIN:-HEAD}" bash "$root/crates/sparq-geo/fetch-geosparql-benchmark.sh")"
 suite_commit="$(git -C "$suite" rev-parse HEAD)"
 sparq_commit="$(git -C "$root" rev-parse HEAD)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)"
 cd "$root"
 args=(-p sparq-geo --features geosparql_rewrite,geof_accessors --test geosparql_benchmark)
 cargo test "${args[@]}" --no-run
