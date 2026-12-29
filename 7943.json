@@ -1,0 +1,14 @@
+{
+ "pr": 7943,
+ "sha": "9b1e8643050ca800a7248af1598db1592b8735ba",
+ "title": "fix(shacl): apply the pre-binding rules to every SHACL-SPARQL query",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-29T21:53:56.785873+00:00",
+ "hold_from": "2026-12-29T21:53:56.785873+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
