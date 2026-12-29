@@ -1264,7 +1264,10 @@ pub(crate) mod tests {
         let check = |values: &[Fp]| {
             play(source(3, 15), &[], |s| {
                 let shared = s.share_inputs(None, values)?;
-                s.require_owned_bits(&shared)
+                let result = s.require_owned_bits(&shared);
+                // A wrong bit ends the session.
+                assert_eq!(s.share_inputs(None, &[Fp::one()]).is_err(), result.is_err());
+                result
             })
             .0
         };

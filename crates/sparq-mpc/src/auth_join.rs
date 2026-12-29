@@ -569,7 +569,8 @@ fn joint_work(bound: usize, limbs: usize, parties: usize, threshold: usize) -> O
         .checked_add(matches)?
         .checked_add(shuffles)?
         .checked_mul(2 * (2 * t + 1))?
-        .checked_mul(n * n)
+        // A checked sharing sends n rows of t + 1 coefficients and n (n - 1) check values.
+        .checked_mul(n * (n + t))
 }
 
 /// One holder's shared rows: a key and the packed payload for each row of [`SidePlan::rows`].
@@ -824,8 +825,9 @@ mod tests {
                                 Event::Coin => 0,
                             })
                             .sum();
-                        let actual = (values * n * n) as u64;
-                        let work = joint_work(bound, width, n, (n - 1) / 2).unwrap();
+                        let t = (n - 1) / 2;
+                        let actual = (values * n * (n + t)) as u64;
+                        let work = joint_work(bound, width, n, t).unwrap();
                         assert!(
                             work >= actual,
                             "{mode:?} n={n} bound={bound} width={width}: {work} < {actual}"
