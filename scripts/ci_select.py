@@ -404,9 +404,8 @@ _LANE_SEEDS: dict[str, list[str]] = {
         # sq-98c: not a bundle crate — the wasm job build+clippy-gates that
         # sparq-vectors keeps compiling on wasm32 with memmap2 target-gated out.
         "sparq-vectors",
-        # Not a bundle crate either: the wasm job checks that the encrypted
-        # repository client keeps compiling for the browser.
-        "sparq-e2ee-sync",
+        # The encrypted sync client. The wasm job compiles it; js.yml runs it in a browser.
+        "sparq-e2ee-wasm",
     ],
     # sq-mel85: perf-gate bench closure (see the `bench` bullet above).
     "bench": [

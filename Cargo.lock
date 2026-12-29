@@ -6095,6 +6095,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-e2ee-wasm"
+version = "0.1.10"
+dependencies = [
+ "js-sys",
+ "serde_json",
+ "sparq-crdt",
+ "sparq-e2ee-ng",
+ "sparq-e2ee-ng-broker",
+ "sparq-e2ee-sync",
+ "sparq-engine",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
 name = "sparq-engine"
 version = "0.1.10"
 dependencies = [

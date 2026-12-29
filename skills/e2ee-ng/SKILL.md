@@ -1,6 +1,6 @@
 ---
 name: e2ee-ng
-description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. Also covers the client crate sparq-e2ee-sync, which syncs a replica through an untrusted broker, edits it with SPARQL Update and queries it. It does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
+description: Build the low-level primitives of the NextGraph-style E2EE-queryable profile for sparq with the opt-in sparq-e2ee-ng crate — deterministic capability encoding with strict read/publish/admin separation, recipient-wrapped secrets (X25519 sealed-box), randomized padded block/commit envelopes (XChaCha20-Poly1305) under a domain-separated HKDF-SHA-256 key schedule, an object chunker that splits a large object into Merkle-linked multi-block sets, Ed25519 author/publisher/admin signatures, signed epoch transitions (the revocation mechanism), a fail-closed deterministic-CBOR codec with explicit parser limits, and golden test vectors. Use when constructing/parsing capabilities, sealing/opening encrypted blocks or chunked multi-block objects, minting commit ids, authoring epoch transitions, or admitting, replaying and snapshotting the signed commits of a branch for the E2EE-NG profile. RESEARCH-GRADE, NOT externally audited — every confidentiality/integrity/authorization/revocation property is designed/intended, not proven; production use is gated by sq-qhy4. Also covers the client/broker protocol (broker_protocol module) and the opaque broker crate sparq-e2ee-ng-broker with its daemon sparq-e2ee-ng-brokerd. Also covers the client crate sparq-e2ee-sync, which syncs a replica through an untrusted broker, edits it with SPARQL Update and queries it, and its JavaScript package for browsers, packages/e2ee-sync. It does NOT make SPARQL run over ciphertext (querying stays local over decrypted, materialized state).
 ---
 
 # sparq-e2ee-ng — E2EE-NG profile primitives (capability / envelope / epoch)
@@ -344,6 +344,43 @@ println!("at {:?}, missing {:?}", answer.at, answer.gaps);
   Removals name every dot the add has had, but shared dots only where live for the same quad.
   The client checks all replacements against a copy of the local dataset before storing any.
 
+## In a browser
+
+`packages/e2ee-sync` (opt-in, not on npm) is `sparq-e2ee-sync` for a page or a worker, with a store in
+IndexedDB and a WebSocket to the broker. The bundle is `crates/sparq-e2ee-wasm`; build it with
+`npm run build:wasm` there. The [README](../../packages/e2ee-sync/README.md) lists the limits,
+[`src/index.d.ts`](../../packages/e2ee-sync/src/index.d.ts) every method.
+
+```js
+import { BranchKeys, Replica, init } from "@sparq-org/e2ee-sync";
+await init();
+
+const keys = new BranchKeys(["bob"], new Date("2030-01-01"));     // the admin
+const [own, bobs] = [keys.admin(), keys.writer("bob")];           // Uint8Arrays, and secrets
+
+const replica = await Replica.open({ store: "notes", invitations: [own] });
+await replica.update('INSERT DATA { <urn:a> <urn:name> "Alice" }');     // resolves once on disk
+const { results, epoch, gaps } = replica.query("SELECT * { ?s ?p ?o }"); // SPARQL JSON results
+replica.follow("wss://broker.example/", { signal, onSync, onError });   // until `signal` aborts
+```
+
+- Start the broker with `--listen-ws` and `--allow-origin <origin of the page>`
+  ([above](#talk-to-a-broker)). A page on `https:` needs `wss:`, so a TLS proxy.
+- The page decides where keys and invitations are kept: the IndexedDB database holds none, and
+  `Replica.open` wants all invitations again each time. JavaScript cannot erase them from memory,
+  and every script of the origin can get at them. Never put them in a URL that a server sees.
+- One tab or worker at a time can open a store; the others get an error. Share it from a
+  `SharedWorker`, or give each tab a store of its own, which is another replica.
+- Ask for `navigator.storage.persist()`. Otherwise the browser may delete the database, and with it
+  edits that were not sent.
+- `onSync` runs after each sync: query again if `report.accepted` or `report.superseded` is not empty,
+  and show `report.refused` and `report.gaps`. `follow` rejects only if the store failed. Then open
+  the replica again.
+- Errors have a `code`: `epoch-closed` means to ask the admin for an invitation to the next epoch and to
+  `import` it, `read-only` that this member cannot write.
+- To remove Bob, as the admin: `await replica.sync(url)`, `next = keys.nextEpoch([], until)`, keep
+  `next.encode()`, `await replica.beginEpoch(next)`, `await replica.sync(url)`, then invite those who stay.
+
 ## Replicating a branch
 
 This is what `sparq-e2ee-sync` does for you.
@@ -538,6 +575,7 @@ let sealed = draft.seal(&k_read, &publisher)?;
 
 - Design record: [`research/e2ee-nextgraph-variant-gpt56-2026-07.md`](../../research/e2ee-nextgraph-variant-gpt56-2026-07.md)
 - Broker crate: [`crates/sparq-e2ee-ng-broker`](../../crates/sparq-e2ee-ng-broker/README.md).
+- The JavaScript package: [`packages/e2ee-sync`](../../packages/e2ee-sync/README.md).
 - Complementary simpler baseline (Profile CS) + threat-model handoff: design §3, §9.
 - The vetted-crypto, standards-interop sibling for *signing* RDF (not confidentiality):
   [`verifiable-credentials`](../verifiable-credentials/SKILL.md).

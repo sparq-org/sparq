@@ -24,6 +24,7 @@ const BUNDLES = [
   ["sparq-vectors-wasm", "sparq_vectors_wasm_bg.wasm"],
   ["sparq-reason-wasm", "sparq_reason_wasm_bg.wasm"],
   ["sparq-shacl-wasm", "sparq_shacl_wasm_bg.wasm"],
+  ["sparq-e2ee-wasm", "sparq_e2ee_wasm_bg.wasm"],
   ["sparq-policy-wasm", "sparq_policy_wasm_bg.wasm"],
 ];
 

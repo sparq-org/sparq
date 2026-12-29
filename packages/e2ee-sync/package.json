@@ -1,0 +1,27 @@
+{
+  "name": "@sparq-org/e2ee-sync",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Research-grade client for the browser: syncs an encrypted RDF branch through an untrusted broker and answers SPARQL locally. Not externally audited.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "sideEffects": false,
+  "devDependencies": {
+    "@playwright/test": "^1.61.0",
+    "typescript": "^6.0.3"
+  },
+  "scripts": {
+    "_copy:wasm": "rm -rf wasm && mkdir wasm && cp ../../crates/sparq-e2ee-wasm/pkg/sparq_e2ee_wasm.js ../../crates/sparq-e2ee-wasm/pkg/sparq_e2ee_wasm.d.ts ../../crates/sparq-e2ee-wasm/pkg/sparq_e2ee_wasm_bg.wasm ../../crates/sparq-e2ee-wasm/pkg/sparq_e2ee_wasm_bg.wasm.d.ts wasm/",
+    "build:wasm": "wasm-pack build ../../crates/sparq-e2ee-wasm --target web --profile release-wasm --config profile.release-wasm.strip=false && npm run _copy:wasm",
+    "build:broker": "cargo build --locked -p sparq-e2ee-ng-broker --features websocket",
+    "test": "tsc -p test && node --test --test-timeout=60000 test/*.test.mjs"
+  }
+}

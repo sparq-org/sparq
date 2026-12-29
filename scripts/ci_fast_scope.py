@@ -173,6 +173,8 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-e2ee-ng/**", "the opt-in end-to-end-encryption profile's primitives"),
     ("crates/sparq-e2ee-ng-broker/**", "the encrypted-block broker: its network protocol and store"),
     ("crates/sparq-e2ee-sync/**", "the encrypted sync client: keys, stored bytes and its broker link"),
+    ("crates/sparq-e2ee-wasm/**", "the encrypted sync client as a browser module"),
+    ("packages/e2ee-sync/**", "the encrypted sync client's storage and transport in a browser"),
     ("crates/sparq-crdt/**", "the replication journal and the decoder of peers' envelopes"),
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-policy-wasm/**", "the policy engine as a browser module"),

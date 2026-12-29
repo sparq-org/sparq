@@ -73,7 +73,11 @@
     },
     "sparq-e2ee-sync": {
       "had_integration_dir": true,
-      "min_tests": 67
+      "min_tests": 75
+    },
+    "sparq-e2ee-wasm": {
+      "had_integration_dir": false,
+      "min_tests": 4
     },
     "sparq-engine": {
       "had_integration_dir": true,

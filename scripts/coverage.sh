@@ -247,6 +247,7 @@ PER_COMMIT_CRATES=(
   sparq-e2ee-ng
   sparq-e2ee-ng-broker
   sparq-e2ee-sync
+  sparq-e2ee-wasm
   sparq-fedclient-wasm
   sparq-fedplan-mpc
   sparq-fedplan-wasm
@@ -399,6 +400,7 @@ SHARD_GROUPS=(
     sparq-e2ee-ng
     sparq-e2ee-ng-broker
     sparq-e2ee-sync
+    sparq-e2ee-wasm
     sparq-engine-serialize
     sparq-engine-service
     sparq-forms
