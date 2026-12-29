@@ -568,11 +568,17 @@ fn graph_fanout_distinguishes_issuer_padding() {
     ] {
         r.query = format!("{PREFIX}SELECT ?x ?y {{ GRAPH ?g {{ {body} }} }}");
         r.max_results = 15;
-        assert_eq!(
-            r.explain().first_failure.as_deref(),
-            Some("result rows 16 > 15")
-        );
-        assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+        let bounded = r.admit(r.verification_key).unwrap();
+        assert_eq!(r.explain().result_rows, 15);
+        assert!(matches!(
+            Relation::select(
+                &r,
+                &bounded,
+                &wallet.iter().collect::<Vec<_>>(),
+                &Inputs::default()
+            ),
+            Err(Error::TooManyRows)
+        ));
         for limit in [16, 64] {
             r.max_results = limit;
             let report = r.explain();

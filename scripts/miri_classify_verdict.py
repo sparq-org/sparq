@@ -8,9 +8,10 @@
 #   * FAILURE: undefined behaviour, or a failed assertion.
 #   * TIMEOUT: the test was terminated, so it gave no verdict. Its input is too large for the
 #     interpreter; scale it with `miri_or` (crates/sparq-core/src/lib.rs).
-# Both fail the shard. A stream with no test outcome fails it too: nextest did not run.
+# Both fail the shard. So does a run that nextest did not finish: a stream with no test outcome, a
+# test or suite that started and did not end, or an exit code that the outcomes do not explain.
 #
-# Usage: scripts/miri_classify_verdict.py --shard <k>/<N> --events FILE   (default: stdin)
+# Usage: scripts/miri_classify_verdict.py --shard <k>/<N> --events FILE --exit-code N
 # Self-test: scripts/miri_classify_verdict.py --self-test
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from pathlib import Path
 import sys
 
 TIMEOUT_REASON = "time limit exceeded"
+TESTS_FAILED = 100  # nextest's exit code when tests ran and at least one did not pass
 
 
 def classify(lines: list[str]) -> tuple[list[str], list[str], int]:
@@ -52,6 +54,30 @@ def classify(lines: list[str]) -> tuple[list[str], list[str], int]:
             else:
                 failed.append(name)
     return timed_out, failed, n_ok
+
+
+def cut_off(lines: list[str], exit_code: int, passed: bool) -> str:
+    """Why this run gives no verdict on every test, or "" when nextest finished it."""
+    running: dict[tuple[str, str], int] = {}
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            e = json.loads(raw)
+            kind, event = e["type"], e["event"]
+        except (ValueError, TypeError, KeyError):
+            return f"the event stream holds a line that is no event: {raw.strip()[:80]!r}"
+        if kind not in ("suite", "test"):
+            continue
+        # A suite event has no name, and one suite can start before another ends.
+        key = (kind, e.get("name", "") if kind == "test" else "")
+        running[key] = running.get(key, 0) + (1 if event == "started" else -1)
+    left = [name or kind for (kind, name), n in running.items() if n > 0]
+    if left:
+        return "started and did not end: " + ", ".join(sorted(left))
+    if exit_code != (0 if passed else TESTS_FAILED):
+        return f"nextest exited with {exit_code}, which the test outcomes do not explain"
+    return ""
 
 
 def _emit(shard: str, timed_out: list[str], failed: list[str], n_ok: int) -> int:
@@ -102,12 +128,15 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Classify one Miri nextest shard's verdict.")
     p.add_argument("--shard", default="?", help="shard label for annotations/summary")
     p.add_argument("--events", help="read the JSON event stream from FILE instead of stdin")
+    p.add_argument("--exit-code", type=int, help="nextest's exit code")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args(argv)
 
     if args.self_test:
         return _self_test()
 
+    if args.exit_code is None:
+        p.error("--exit-code is required")
     if args.events:
         with open(args.events, encoding="utf-8") as fh:
             lines = fh.readlines()
@@ -132,7 +161,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(msg)
         return 1
-    return _emit(args.shard, timed_out, failed, n_ok)
+    verdict = _emit(args.shard, timed_out, failed, n_ok)
+    if reason := cut_off(lines, args.exit_code, passed=verdict == 0):
+        print(f"::error title=Miri shard was cut off (shard {args.shard})::{reason}. "
+              "A test without an end gave no verdict, whatever the summary counts.")
+        return 1
+    return verdict
 
 
 # --------------------------------------------------------------------------- #
@@ -182,19 +216,30 @@ def _self_test() -> int:
     t, f, ok = classify(["not json", json.dumps({"type": "suite", "event": "started"}), ""])
     ck((t, f, ok) == ([], [], 0), "non-test lines ignored")
 
-    # 6. empty / no-test-outcome stream via main() => FATAL (silence != green).
+    # 6. whole runs through main(): only one that nextest finished cleanly passes.
     import tempfile
+    suite = [json.dumps({"type": "suite", "event": e}) for e in ("started", "ok", "failed")]
+
+    def test(event, **more):
+        return json.dumps({"type": "test", "event": event, "name": "a::x", **more})
+
+    skipped = [test(e, name="a::skipped") for e in ("started", "ignored")]  # as nextest reports it
+    whole = [suite[0], *skipped, test("started"), test("ok"), suite[1]]
+    red = [suite[0], test("started"), test("failed", stdout="UB"), suite[2]]
     with tempfile.TemporaryDirectory() as td:
-        empty = os.path.join(td, "empty.jsonl")
-        with open(empty, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"type": "suite", "event": "started"}) + "\n")
-        ck(main(["--shard", "Z", "--events", empty]) == 1,
-           "no test outcomes => fatal exit 1")
-        # a stream WITH a passing test via main() => exit 0.
-        good = os.path.join(td, "good.jsonl")
-        with open(good, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"type": "test", "event": "ok", "name": "a::x"}) + "\n")
-        ck(main(["--shard", "Z", "--events", good]) == 0, "a real pass via main => exit 0")
+        for label, lines, code, want in [
+            ("a finished run", whole, 0, 0),
+            ("no test outcome", [suite[0]], 0, 1),
+            ("a failed test", red, 100, 1),
+            ("a test that did not end", whole[:-1] + [test("started", name="a::y")] + whole[-1:], 0, 1),
+            ("a suite that did not end", whole[:-1], 0, 1),
+            ("a killed nextest", whole, 137, 1),
+            ("a failure that the stream does not hold", whole, 100, 1),
+            ("a line cut in half", whole + [suite[1][:9]], 0, 1),
+        ]:
+            path = os.path.join(td, "events.jsonl")
+            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            ck(main(["--shard", "Z", "--events", path, "--exit-code", str(code)]) == want, label)
 
     # 7. The workflow must use one shard count everywhere: matrix, labels, partition, verdict.
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/miri.yml").read_text(

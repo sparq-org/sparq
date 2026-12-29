@@ -415,14 +415,13 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
         assert!(valid(&t, b.clone()));
         let mut changed = b.clone();
         let program = b.statement.shape.program.as_ref().unwrap();
-        let mut release = if let Some(mut select) = b.statement.release.select.clone() {
+        let release = if let Some(mut select) = b.statement.release.select.clone() {
             select.rows[0][0] = Some(oxrdf::Literal::new_simple_literal("b").into());
             program.release(Some(select)).unwrap()
         } else {
             let graph = Construct::from_nquads("<urn:out> <urn:payments:copy> \"b\" .\n").unwrap();
             program.checked(None, Some(graph)).unwrap()
         };
-        release.positions = b.statement.release.positions.clone();
         changed.statement.release = release;
         assert!(!valid(&t, changed), "{query}");
     }
@@ -717,12 +716,13 @@ fn admission_precedes_selection() {
     assert_expected_prover();
     let mut r = req("SELECT ?v { ?s :amount ?v }", 1);
     r.max_results = 1;
-    assert_eq!(
-        r.explain().first_failure.as_deref(),
-        Some("result rows 8 > 1")
-    );
-    assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+    let one = r.explain();
+    assert_eq!(one.first_failure, None);
+    assert_eq!(one.result_rows, 1);
+    assert_eq!(one.steps.last().unwrap().live_rows, 8);
+    let bounded = r.shape().unwrap();
     r.max_results = 8;
+    assert_ne!(bounded, r.shape().unwrap());
     let report = r.explain();
     assert!(report.first_failure.is_none());
     assert_eq!(report.steps.last().unwrap().live_rows, 8);
@@ -1011,7 +1011,8 @@ fn numeric_schema_is_signed_and_bounded() {
         if q.contains("OPTIONAL") {
             assert_eq!(r.explain().result_rows, 64);
             r.max_results = 63;
-            assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+            assert_eq!(r.explain().result_rows, 63);
+            r.admit(r.verification_key).unwrap();
         }
     }
 }

@@ -12049,6 +12049,7 @@ mod tests {
                  :s{i} ex:m \"\"\"l1 . still\nl2.\"\"\" ; :p <http://x.y/a.b.{i}> . # trailing . c\n",
             ));
         }
+        // Under Miri, which reports one CPU, the public entry point stays serial.
         assert!(cfg!(miri) || ttl.len() > 8192);
         assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "blank-node-free doc should fan out");
         let (pd, pt) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
@@ -12473,6 +12474,7 @@ mod tests {
             ));
         }
         ttl.push_str("_:shared :ends :here .\n");
+        // Under Miri, which reports one CPU, the public entry point stays serial.
         assert!(cfg!(miri) || ttl.len() > 8192);
 
         let target = 32;
@@ -13074,7 +13076,8 @@ mod tests {
     /// (sq-ev37) The public `Graph::load_dataset("…","trig")` entry point (which under
     /// the `parallel` feature dispatches to `load_trig_parallel`) must agree with the serial
     /// reference on a dataset large enough to genuinely fan out — the end-to-end witness that the
-    /// dispatch + per-graph build are wired correctly, not just the internals.
+    /// dispatch + per-graph build are wired correctly, not just the internals. Miri reports one
+    /// CPU, so there the entry point stays serial; the tests that name a chunk count split.
     #[cfg(feature = "parallel")]
     #[test]
     fn load_dataset_trig_public_entry_matches_serial() {

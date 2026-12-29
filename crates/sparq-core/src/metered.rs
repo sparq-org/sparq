@@ -121,13 +121,17 @@ fn load(
             .count();
         if source_rows >= crate::store::SERIAL_PERM_ROWS {
             let threads = rayon::current_num_threads().max(1);
-            let target = (threads * 4).min(text.len() / 4096 + 1).max(1);
+            let target = (threads * 4).min(text.len() / BULK_CHUNK_BYTES + 1).max(1);
             let chunks = Graph::parse_nquads_chunks_report(text.as_bytes(), target);
             return finish_parallel(text, chunks, ledger);
         }
     }
     load_counted(text, format, base, dataset, ledger, budget)
 }
+
+/// The bulk path cuts one more chunk per this many bytes, up to four a thread.
+#[cfg(feature = "parallel")]
+const BULK_CHUNK_BYTES: usize = crate::miri_or(128, 4096);
 
 #[cfg(feature = "parallel")]
 fn load_serial(
@@ -726,6 +730,9 @@ mod tests {
     /// Enough rows for the bulk path.
     #[cfg(feature = "parallel")]
     const BULK_ROWS: usize = crate::miri_or(SERIAL_PERM_ROWS + 4, 3200);
+    /// The rows of these tests take at least 35 bytes, so the bulk path gets several chunks to join.
+    #[cfg(feature = "parallel")]
+    const _: () = assert!(BULK_ROWS * 35 >= 3 * BULK_CHUNK_BYTES);
 
     #[cfg(feature = "jsonld")]
     #[test]
@@ -1013,7 +1020,7 @@ mod tests {
         }
     }
 
-    /// Every ordered pair of these lines, under each line ending, loads or fails as the
+    /// Every ordered pair (a sample under Miri) of these lines, under each line ending, loads or fails as the
     /// ordinary loader does and yields the same graph, whichever admission path runs and
     /// wherever the parser chunks fall.
     #[cfg(feature = "parallel")]

@@ -127,24 +127,27 @@ jobs:
       # Default features (= `parallel`); see the header for why `mmap` / `dict-spill` stay off.
       # nextest selects its `default-miri` profile by itself. `--no-fail-fast`: a shard reports
       # the verdict of every test. nextest exits with the same code for a terminated test and a
-      # failed one, so its exit code is dropped and the next step reads the event stream.
+      # failed one, so the next step reads the event stream and the exit code.
       - name: cargo miri nextest run (shard ${{ matrix.shard }}/2)
+        id: tests
         env:
           NEXTEST_EXPERIMENTAL_LIBTEST_JSON: "1"
         run: |
-          # swallow-ok: the next step's classifier turns the event stream into the verdict.
+          # swallow-ok: the next step's classifier turns the stream and the code into the verdict.
+          code=0
           cargo +nightly-2026-06-11 miri nextest run -p sparq-core \
             --partition count:${{ matrix.shard }}/2 --no-fail-fast \
             --message-format libtest-json-plus --message-format-version 0.1 \
             > "miri-shard-${{ matrix.shard }}.jsonl" 2> "miri-shard-${{ matrix.shard }}.stderr" \
-            || true
+            || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
       # This step's exit code is the shard verdict.
       - name: Classify shard verdict
         run: |
           cat "miri-shard-${{ matrix.shard }}.stderr" || true
           python3 scripts/miri_classify_verdict.py \
             --shard "${{ matrix.shard }}/2" \
-            --events "miri-shard-${{ matrix.shard }}.jsonl"
+            --events "miri-shard-${{ matrix.shard }}.jsonl" --exit-code "${{ steps.tests.outputs.code }}"
 
   # nextest does not run doctests.
   miri-doctests:

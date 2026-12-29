@@ -49,6 +49,7 @@ import sys
 # #5820: local runs without PyYAML skip this module instead of erroring; CI still
 # hard-fails on a missing PyYAML (see scripts/tests/_yaml_seam.py).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
 
 yaml = yaml_or_local_skip()
@@ -59,7 +60,6 @@ BENCH_YML = REPO_ROOT / ".github" / "workflows" / "bench.yml"
 DOCS_QUALITY_YML = REPO_ROOT / ".github" / "workflows" / "docs-quality.yml"
 
 SELF_TEST_CALL = re.compile(r"python3\s+scripts/bench_hardzone\.py\s+--self-test")
-WIRING_TEST_CALL = re.compile(r"python3\s+scripts/tests/test_bench_hardzone_wiring\.py")
 
 
 def _load(path: Path) -> dict:
@@ -98,15 +98,10 @@ class TestSelfTestRunsOnPullRequests(unittest.TestCase):
             "only be found by reddening main after merge (issue #4559).",
         )
 
-    def test_step_is_not_conditioned_away(self):
-        """MUTANT: add an `if:` to the step so it silently never runs => RED."""
-        for step in self.steps:
-            if isinstance(step.get("run"), str) and SELF_TEST_CALL.search(step["run"]):
-                self.assertNotIn(
-                    "if", step,
-                    "the hard-zone self-test step must run unconditionally in quick-gates — "
-                    "a step-level `if:` is how a gate becomes a no-op without going red",
-                )
+    def test_it_runs_whenever_a_ci_script_or_workflow_changes(self):
+        """MUTANT: an `if:` on the step, or a `# needs:` without the scripts => RED."""
+        self.assertIn("tools", _side_checks.needs_of(
+            "python3 scripts/bench_hardzone.py --self-test", self.doc))
 
     def test_job_is_not_conditioned_away(self):
         """MUTANT: add a job-level `if:` that skips quick-gates => RED."""
@@ -132,12 +127,9 @@ class TestSelfAnchoring(unittest.TestCase):
     """A wiring test that is not itself wired just moves the vacuity up one level."""
 
     def test_this_test_runs_in_quick_gates(self):
-        """MUTANT: delete THIS test's own step from docs-quality => RED."""
-        self.assertRegex(
-            _runs(_steps(_load(DOCS_QUALITY_YML), "quick-gates")), WIRING_TEST_CALL,
-            "docs-quality `quick-gates` must also run this wiring test itself, otherwise the "
-            "wiring assertions never execute and the seam is unguarded again",
-        )
+        """MUTANT: delete THIS test's own command from docs-quality => RED."""
+        self.assertIn("tools", _side_checks.needs_of(
+            "python3 scripts/tests/test_bench_hardzone_wiring.py", _load(DOCS_QUALITY_YML)))
 
 
 class TestBenchLaneNotSilenced(unittest.TestCase):
