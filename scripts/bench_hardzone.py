@@ -1013,10 +1013,7 @@ def emit_report(report: dict) -> None:
                # [#4559] a zero-boundary move never fails the run any more, so the SUMMARY is
                # the only place it stays visible — it must make the run "notable".
                or report.get("improved_to_zero") or report.get("zero_crossing")
-               or report.get("resolution_exempt")
-               # A row relieved by re-measurement stops failing the run, so — exactly like the
-               # zero-boundary case above — the step summary becomes the place it stays visible.
-               or report.get("remeasure_relieved"))
+               or report.get("resolution_exempt"))
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if notable and summary_path:
         with open(summary_path, "a", encoding="utf-8") as f:
@@ -1215,6 +1212,8 @@ def _quiet(fn, *a, **kw):
 
 
 def self_test() -> int:
+    from unittest.mock import patch
+
     failures: list[str] = []
     checks = 0
 
@@ -1993,16 +1992,31 @@ def self_test() -> int:
             {"entries": {"sparq engine": _series([[("q_us", 1000.0)]] * 5)}}) + ";",
             encoding="utf-8")
         trail19 = Path(td19) / "report.json"
-        rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", str(trail19),
-                         lambda: [{"name": "q_us", "value": 1010.0, "unit": "us"}], 1)
+        summary19 = Path(td19) / "summary.md"
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary19)):
+            rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", str(trail19),
+                             lambda: [{"name": "q_us", "value": 1010.0, "unit": "us"}], 1)
+        summary = summary19.read_text(encoding="utf-8") if summary19.exists() else ""
         payload19 = json.loads(trail19.read_text(encoding="utf-8"))
-        check(rc == 0 and "::error" not in out
-              and "did NOT reproduce" in out
+        check(rc == 0
               and [r["name"] for r in payload19["floor_exempt_hard"]] == ["q_us"]
               and "NOT REPRODUCED" in payload19["floor_exempt_hard"][0]["note"]
               and payload19["floor_exempt_hard"][0]["current"] == 2400.0,
-              "end-to-end: an unreproduced breach exits 0, is ::warning'd not ::error'd, and "
-              "rides the durable trail carrying its ORIGINAL reading")
+              "an unreproduced breach exits 0 and keeps its original reading in the JSON trail")
+        # The annotation and report used to mask each other's deletion (#5057).
+        check("::error" not in out and any(line.startswith(
+              "::warning title=bench hard zone — breach did NOT reproduce, watch only::"
+              "q_us (first 2.40x, re-measured 1.01x) ") for line in out.splitlines()),
+              "the workflow warning names the relieved metric and both ratios")
+        check("first 2400 (2.40x) -> best-of-1 1010 (1.01x) vs median 1000" in out
+              and "**Re-measured — breach did NOT reproduce (watch-only):**\n"
+                  "| `q_us` | first read 2400 (2.40x) | best of 1 re-measurement(s) "
+                  "1010 (1.01x) | median 1000 |" in summary,
+              "the relieved block shows both readings in stdout and the step summary")
+        header = ("1 gated >= 2.0x median (1 of them NOT REPRODUCED on re-measurement, "
+                  "0 confirmed).")
+        check(header in out and header in summary,
+              "the header counts relieved rows in the originally measured hard band")
         # ...and the same fixture with a REPRODUCING re-measure still exits 1 and ::error::s.
         rc, out = _quiet(run_gate, str(res19), str(prev19), "sparq engine", None,
                          lambda: [{"name": "q_us", "value": 2300.0, "unit": "us"}], 1)
