@@ -29,24 +29,24 @@ INTERVAL = guard.MIN_RELEASE_INTERVAL
 CONTROL = "ci/release-train.toml"
 ATTEMPTS = 3
 ADVANCED = "main advanced, the next run continues"
+VETO = "The release maintainer requested changes on this PR. The scheduled release is on hold."
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True)
 class Settings:
     train: str = ""
-    approval: str = ""
     maintainer: str = "jeswr"
 
     @classmethod
     def read(cls, values: dict):
-        for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER", "RELEASE_APPROVAL"):
+        for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER"):
             if not isinstance(values.get(key, ""), str):
                 raise TypeError(f"unreadable {key}")
         login = values.get("RELEASE_MAINTAINER") or "jeswr"
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login):
             raise ValueError("invalid RELEASE_MAINTAINER")
-        return cls(values.get("RELEASE_TRAIN", ""), values.get("RELEASE_APPROVAL", ""), login)
+        return cls(values.get("RELEASE_TRAIN", ""), login)
 
 
 def enabled(repo, main):
@@ -75,10 +75,9 @@ class Pull:
     current: bool
     checks_passed: bool
     mergeable: bool
-    requested: bool
     labelled: bool
     reviews: tuple[github.Review, ...] | None
-    # Newest first. Every entry is an individually regenerated train commit.
+    # The regenerated train commit must match both the observed head and version.
     history: tuple[tuple[str, str], ...]
 
 
@@ -109,28 +108,6 @@ class Decision:
     issue: str = ""
 
 
-def approved(pr: Pull, settings: Settings, version: str) -> bool:
-    if (
-        pr.reviews is None
-        or pr.version != version
-        or not pr.history
-        or pr.history[0] != (pr.head, version)
-        or pr.author != branch.APP
-    ):
-        return False
-    if settings.approval == "auto":
-        return True
-    review = github.latest_review(pr.reviews, settings.maintainer)
-    if not review or review.state != "APPROVED":
-        return False
-    for head, generated_version in pr.history:
-        if generated_version != version:
-            return False
-        if head == review.commit:
-            return True
-    return False
-
-
 def decide(state: State) -> Decision:
     """Pure policy. Unknown inputs never authorize a side effect."""
     if state.settings is None:
@@ -154,42 +131,39 @@ def decide(state: State) -> Decision:
     paused = config.train not in ("", "on")
     if not pr:
         return Decision("REFRESH", f"Prepare v{state.target} from main.")
-    if pr.author.casefold() == config.maintainer.casefold():
-        return Decision("NOTHING", "The maintainer cannot approve their own PR.")
     if pr.author != branch.APP or not pr.history or pr.history[0] != (pr.head, pr.version):
         return Decision("NOTHING", "No verified App proposal at the exact head.")
     if pr.reviews is None or state.last_tag_at is None:
         return Decision("NOTHING", "Cannot read the reviews or release date.")
     slot = state.now - state.last_tag_at >= INTERVAL
-    approved_head = approved(pr, config, pr.version)
-    ready = approved_head and not paused and (slot or config.approval != "auto")
+    veto = github.vetoed(pr.reviews, config.maintainer)
+    # Red main cannot release, so its fix must not wait behind the queue label.
+    red = state.health == main_health.RED
+    due = slot and not paused and not veto and not red
     if not pr.current or pr.version != state.target:
-        if ready or state.immediate or state.now - pr.generated_at >= INTERVAL:
+        if due or state.immediate or state.now - pr.generated_at >= INTERVAL:
             return Decision(
                 "REFRESH",
-                "Regenerate the proposal on current main.",
-                landing=ready and pr.version == state.target,
+                "Regenerate the proposal on current main." + (f" {VETO}" if veto else ""),
+                landing=due and pr.version == state.target,
             )
-        if not paused:
+        if not paused and not veto and not red:
             return Decision("NOTHING", "Accumulating changes until the next daily refresh.")
+    if veto:
+        return Decision("NOTHING", VETO)
     if paused:
         return Decision("PAUSED", "The release train configuration holds the scheduled release.")
     if not slot:
-        return Decision("NOTHING", "Waiting for the daily release interval.", landing=ready)
+        return Decision("NOTHING", "Waiting for the daily release interval.")
     if state.health != main_health.PASSED:
-        return Decision("NOTHING", f"Waiting for green main. {state.details}", landing=ready)
+        return Decision("NOTHING", f"Waiting for green main. {state.details}", landing=due)
     if not pr.checks_passed:
-        return Decision("NOTHING", "Waiting for ci-fast on the exact PR head.", landing=ready)
-    if not approved_head:
-        if pr.requested:
-            return Decision("NOTHING", f"Waiting for the requested review of v{state.target}.")
-        window = "An immediate release was requested" if state.immediate else "The daily release is due"
-        return Decision("ASK", f"{window}. Main and ci-fast are green for v{state.target}.")
+        return Decision("NOTHING", "Waiting for ci-fast on the exact PR head.", landing=True)
     if not pr.mergeable:
         return Decision("NOTHING", "Waiting for GitHub to confirm a conflict-free merge.", landing=True)
     if not state.interval_ok:
         return Decision("NOTHING", "The 24-hour release interval guard has not passed.", landing=True)
-    return Decision("MERGE", "Approval, regenerated content, checks and cadence verified.", landing=True)
+    return Decision("MERGE", "Regenerated content, checks and cadence verified.", landing=True)
 
 
 def local_ref(repo, name):
@@ -247,41 +221,25 @@ def read_commit(repo, sha):
         )
 
 
-def verified(repo, head, main, reviewed=""):
-    history = []
-    cursor = head
-    while cursor:
-        read_commit(repo, cursor)
-        generation = branch.generation(repo, cursor)
-        if history and generation.version != history[0][1]:
-            break  # a review of an earlier version cannot carry over
-        if prepare.git(repo, "merge-base", generation.base, main) != generation.base:
-            raise branch.Foreign("release branch is not based on main")
-        tree = prepare.git(repo, "rev-parse", cursor + "^{tree}")
-        github.build_evidence(repo, generation, tree)
-        plan = prepare.prepare(repo, generation.base, generation.version, generation.when.date())
-        branch.verify_tree(repo, plan, tree)
-        if not history:
-            latest, original = generation, plan
-        history.append((cursor, generation.version))
-        if not reviewed or cursor == reviewed:
-            break
-        cursor = generation.previous
-        github.require(cursor not in {h for h, _ in history}, "cyclic release history")
-    return latest, original, tuple(history)
+def verified(repo, head, main):
+    read_commit(repo, head)
+    info = branch.generation(repo, head)
+    if prepare.git(repo, "merge-base", info.base, main) != info.base:
+        raise branch.Foreign("release branch is not based on main")
+    tree = prepare.git(repo, "rev-parse", head + "^{tree}")
+    github.build_evidence(repo, info, tree)
+    plan = prepare.prepare(repo, info.base, info.version, info.when.date())
+    branch.verify_tree(repo, plan, tree)
+    return info, plan, ((head, info.version),)
 
 
 def inspect_pr(repo, pr, head, main, plan, settings):
     number = pr["number"]
     author = pr["user"]["login"]
-    if author.casefold() == settings.maintainer.casefold():
-        raise branch.Foreign("The maintainer cannot approve their own PR. Refusing to overwrite it.")
     if author != branch.APP or pr["user"]["type"] != "Bot":
         raise branch.Foreign("Release PR was not opened by the orchestrator App.")
     reviews = github.reviews(number)
-    review = github.latest_review(reviews, settings.maintainer)
-    reviewed = review.commit if review and review.state == "APPROVED" else ""
-    info, original, history = verified(repo, head, main, reviewed)
+    info, original, history = verified(repo, head, main)
     if pr["title"] != branch.title(info.version):
         raise branch.Foreign("Unexpected version PR title.")
     current = branch.current(repo, head, original, main, plan)
@@ -294,7 +252,6 @@ def inspect_pr(repo, pr, head, main, plan, settings):
         current,
         current and settings.train in ("", "on") and github.ci_fast(number, head),
         pr["mergeable"] is True,
-        github.requested(pr, info.version),
         any(x["name"] == github.LABEL for x in pr["labels"]),
         reviews,
         history,
@@ -360,29 +317,22 @@ def observe(repo, now, settings, version=None, immediate=False, *, main=None):
     if proposal and version is None and prepare.semver(proposal.version) > prepare.semver(target):
         target = proposal.version  # retain an explicit override on subsequent scheduled ticks
     github.require(not tag_exists(repo, target), "proposed version is already tagged")
-    # Avoid a fan-out over every suite on ticks that cannot ask or merge.
+    # Avoid a fan-out over every suite while no release is due.
     health, note = main_health.UNKNOWN, ""
-    if (
-        proposal
-        and proposal.current
-        and proposal.version == target
-        and settings.train in ("", "on")
-        and now - last >= INTERVAL
-    ):
-        health, note = github.health()
     ok = False
     if (
         proposal
-        and proposal.current
-        and proposal.mergeable
-        and proposal.checks_passed
-        and health == main_health.PASSED
+        and proposal.version == target
         and settings.train in ("", "on")
-        and approved(proposal, settings, target)
+        and now - last >= INTERVAL
+        and proposal.reviews is not None
+        and not github.vetoed(proposal.reviews, settings.maintainer)
     ):
-        if target != plan.version:
-            plan = prepare.prepare(repo, main, target, now.date())
-        ok = interval(repo, plan, now)
+        health, note = github.health()
+        if proposal.current and proposal.mergeable and proposal.checks_passed and health == main_health.PASSED:
+            if target != plan.version:
+                plan = prepare.prepare(repo, main, target, now.date())
+            ok = interval(repo, plan, now)
     return State(
         now,
         current,
@@ -402,7 +352,7 @@ class Advanced(Exception):
 
 
 class Held(ValueError):
-    """The checked-in switch no longer permits the proposed action."""
+    """A live control or maintainer review holds the release."""
 
 
 def tip():
@@ -443,7 +393,7 @@ def act(repo, main, state, decision, *, label_only=False):
         github.retry_tag()
     if not pr:
         return
-    if decision.action not in ("ASK", "MERGE") and pr.labelled == decision.landing:
+    if decision.action != "MERGE" and pr.labelled == decision.landing:
         return
     github.require(tag_exists(repo, state.current), "another version is pending")
     current = github.pull(pr.number, pr.head)
@@ -453,33 +403,36 @@ def act(repo, main, state, decision, *, label_only=False):
         and current["title"] == branch.title(pr.version),
         "PR identity changed",
     )
-    github.require(github.reviews(pr.number) == pr.reviews, "reviews changed before write")
-    if decision.action in ("ASK", "MERGE") and not label_only:
+    github.require(pr.reviews is not None, "unreadable reviews")
+    merging = decision.action == "MERGE" and not label_only
+    if merging:
         github.require(github.ci_fast(pr.number, pr.head), "ci-fast changed before write")
         github.require(not tag_exists(repo, state.target), "target tag appeared")
-        if decision.action == "MERGE":
-            github.require(current["mergeable"] is True, "no longer mergeable")
-        else:
-            github.require(not github.requested(current, pr.version), "already requested")
+        github.require(current["mergeable"] is True, "no longer mergeable")
     if pr.labelled != decision.landing:
-        if decision.landing and (label_only or decision.action != "MERGE"):
-            # The queue hold belongs to the approved PR and version. Take its
-            # own short snapshot after regeneration. Never use it for a merge.
+        if decision.landing and not merging:
+            # A queue hold can follow main briefly. Never use this snapshot for a merge.
             main = live_main(repo, main)
             if workspace_version(repo, main) != state.current:
                 raise Advanced
+        veto = github.vetoed(github.reviews(pr.number), state.settings.maintainer)
+        if veto and decision.landing:
+            raise Held(VETO)
         fresh(repo, main, require_enabled=decision.landing)
         with github.app_token():
             github.landing(pr.number, decision.landing)
-    if label_only or decision.action not in ("ASK", "MERGE"):
+    if not merging:
         return
     github.require(tag_exists(repo, state.current), "another version is pending")
+    # A change request can arrive while the queue label is being applied.
+    if github.vetoed(github.reviews(pr.number), state.settings.maintainer):
+        fresh(repo, main)
+        with github.app_token():
+            github.landing(pr.number, False)
+        raise Held(VETO)
     fresh(repo, main, require_enabled=True)
     with github.app_token():
-        if decision.action == "ASK":
-            github.ask(current, state.target, state.settings.maintainer, decision.reason)
-        else:
-            github.merge(pr)
+        github.merge(pr)
 
 
 def propose(repo, info, patch, artifact):
@@ -496,14 +449,10 @@ def propose(repo, info, patch, artifact):
     head = github.ref(f"heads/{branch.BRANCH}")
     pr = github.proposal(head)
     if head:
-        try:
-            verified(repo, head, info.base)
-            if pr and pr["user"]["login"] != branch.APP:
-                raise branch.Foreign("the PR author is not the release App")
-        except branch.Foreign as error:
-            fresh(repo, main)
-            github.report(f"Refusing to overwrite {branch.BRANCH} ({head}). {error}")
-            raise
+        # The decision job detects foreign proposals. Only the merge job files issues.
+        verified(repo, head, info.base)
+        if pr and pr["user"]["login"] != branch.APP:
+            raise branch.Foreign("the PR author is not the release App")
     github.require(head == info.previous, "release branch changed during the build")
     github.require(tag_exists(repo, plan.current), "another version is pending")
     github.require(not tag_exists(repo, plan.version), "target tag appeared")
@@ -548,7 +497,7 @@ def record(env, main, state, previous, decision):
     act_needed = (
         decision.retry_tag
         or decision.issue
-        or decision.action in ("ASK", "MERGE")
+        or decision.action == "MERGE"
         or (
             state.pr
             and state.pr.labelled != decision.landing
@@ -587,8 +536,8 @@ def run(job, env, repo):
         execute(job, env, repo, base)
     except Advanced:
         print(f"WAIT — {ADVANCED}")
-    except Held:
-        print("PAUSED — The release train configuration holds the scheduled release.")
+    except Held as error:
+        print(f"PAUSED — {error}")
 
 
 def execute(job, env, repo, base):
@@ -631,7 +580,7 @@ def execute(job, env, repo, base):
             if attempt < ATTEMPTS:
                 return restart(repo, attempt + 1)
             # A busy queue must not prevent its own hold. Only an independently
-            # rechecked approval can request the label on a WAIT tick.
+            # rechecked due release can get the label on a WAIT tick.
             decision = Decision(
                 "WAIT",
                 f"main advanced during {ATTEMPTS} attempts. The next run continues.",
@@ -641,12 +590,19 @@ def execute(job, env, repo, base):
         return
 
     same_pr = previous == env["PREVIOUS"] and (state.target or "") == env["VERSION"]
-    if same_pr and decision.action == env["EXPECTED"]:
+    # If a veto arrived while the writer waited, release any existing queue hold.
+    held = (
+        env["EXPECTED"] == "MERGE"
+        and state.pr
+        and state.pr.reviews is not None
+        and github.vetoed(state.pr.reviews, state.settings.maintainer)
+    )
+    if same_pr and (decision.action == env["EXPECTED"] or held):
         print(f"{decision.action} — {decision.reason}")
         act(repo, main, state, decision)
     elif main != base or env["EXPECTED"] == "WAIT":
         # No stale action may run. If e.g. MERGE became REFRESH during
-        # runner wait, reserve the queue now for the same approved version.
+        # runner wait, reserve the queue now for the same due version.
         if same_pr and env["EXPECTED"] != "WAIT_PENDING":
             act(repo, main, state, decision, label_only=True)
         raise Advanced

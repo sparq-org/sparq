@@ -19,7 +19,6 @@ from release_train import (
     Pull,
     Settings,
     State,
-    approved,
     branch,
     decide,
     github,
@@ -52,7 +51,7 @@ def tearDownModule():
 NOW = datetime(2024, 3, 2, 3, 30, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
 MAIN, HEAD, OLD, TAG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
-REVIEW = github.Review("jeswr", "APPROVED", HEAD, NOW - HOUR, 51)
+VETO = github.Review("jeswr", "CHANGES_REQUESTED", NOW - HOUR, 51)
 PR = Pull(
     28,
     HEAD,
@@ -63,14 +62,13 @@ PR = Pull(
     True,
     True,
     False,
-    False,
     (),
     ((HEAD, "0.4.9"),),
 )
 DUE = State(
     NOW, "0.4.8", Settings(), NOW - 24 * HOUR, target="0.4.9", pr=PR, health="passed", interval_ok=True
 )
-READY = replace(DUE, pr=replace(PR, reviews=(REVIEW,)))
+HELD = replace(DUE, pr=replace(PR, reviews=(VETO,)))
 
 
 def pull_json():
@@ -82,7 +80,6 @@ def pull_json():
         "title": "chore(release): prepare v0.4.9",
         "body": "",
         "labels": [],
-        "requested_reviewers": [],
         "base": {"ref": "main", "repo": {"full_name": "sparq-org/sparq"}},
         "head": {"ref": "release-plz-main", "sha": HEAD, "repo": {"full_name": "sparq-org/sparq"}},
         "user": {"login": "sparq-orchestrator[bot]", "type": "Bot"},
@@ -105,124 +102,104 @@ class Decisions(unittest.TestCase):
     def test_daily_interval_on_every_day_exact_boundary_even_with_now(self):
         for offset in range(7):
             now = NOW + offset * 24 * HOUR
-            self.assertEqual(decide(replace(DUE, now=now, last_tag_at=now - 24 * HOUR)).action, "ASK")
-        for state in (DUE, READY, replace(DUE, settings=Settings(approval="auto"))):
+            due = replace(DUE, now=now, last_tag_at=now - 24 * HOUR)
+            self.assertEqual(decide(due).action, "MERGE")
             for immediate in (True, False):
-                early = replace(
-                    state, last_tag_at=NOW - 24 * HOUR + timedelta(seconds=1), immediate=immediate
-                )
+                early = replace(due, now=now - timedelta(seconds=1), immediate=immediate)
                 self.assertEqual(decide(early).action, "NOTHING")
+                self.assertFalse(decide(early).landing)
         self.assertEqual(decide(replace(DUE, last_tag_at=None)).action, "NOTHING")
 
-    def test_daily_refresh_and_approved_stale_refresh(self):
+    def test_daily_refresh_and_due_stale_refresh(self):
         stale = replace(PR, current=False)
-        self.assertEqual(decide(replace(DUE, pr=stale)).action, "NOTHING")
-        self.assertEqual(decide(replace(DUE, pr=stale, immediate=True)).action, "REFRESH")
-        self.assertEqual(
-            decide(replace(DUE, pr=replace(stale, generated_at=NOW - 24 * HOUR))).action, "REFRESH"
-        )
-        approved_stale = replace(stale, reviews=(REVIEW,))
-        d = decide(replace(DUE, pr=approved_stale, health="red"))
-        self.assertEqual((d.action, d.landing), ("REFRESH", True))
-        changed_version = decide(replace(DUE, target="0.5.0", pr=approved_stale))
-        self.assertEqual((changed_version.action, changed_version.landing), ("REFRESH", False))
-        self.assertEqual(decide(replace(DUE, pr=replace(stale, requested=True))).action, "NOTHING")
-
-    def test_only_request_once_when_both_checks_green_and_app_authored(self):
-        self.assertEqual(decide(DUE).action, "ASK")
-        self.assertIn("v0.4.9", decide(DUE).reason)
+        early = replace(DUE, pr=stale, last_tag_at=NOW - HOUR)
+        self.assertEqual(decide(early).action, "NOTHING")
         for state in (
-            replace(DUE, health="red"),
-            replace(DUE, health="unknown"),
-            replace(DUE, pr=replace(PR, checks_passed=False)),
-            replace(DUE, pr=replace(PR, requested=True)),
-            replace(DUE, pr=replace(PR, author="other")),
-            replace(DUE, pr=replace(PR, reviews=None)),
+            replace(early, immediate=True),
+            replace(early, pr=replace(stale, generated_at=NOW - 24 * HOUR)),
+            replace(DUE, target="0.5.0"),
+            replace(HELD, pr=replace(HELD.pr, current=False), immediate=True),
+            replace(DUE, pr=stale, immediate=True, settings=Settings("paused")),
         ):
-            self.assertEqual(decide(state).action, "NOTHING")
-        refusal = decide(replace(DUE, pr=replace(PR, author="Jeswr")))
-        self.assertIn("cannot approve", refusal.reason)
-        self.assertEqual(refusal.action, "NOTHING")
+            d = decide(state)
+            self.assertEqual((d.action, d.landing), ("REFRESH", False))
+        d = decide(replace(DUE, pr=stale, health="unknown"))
+        self.assertEqual((d.action, d.landing), ("REFRESH", True))
+
+    def test_red_main_never_holds_the_merge_queue(self):
+        stale = replace(PR, current=False)
+        for pr, action in (
+            (PR, "NOTHING"),
+            (stale, "NOTHING"),
+            (replace(stale, generated_at=NOW - 24 * HOUR), "REFRESH"),
+        ):
+            d = decide(replace(DUE, pr=pr, health="red"))
+            self.assertEqual((d.action, d.landing), (action, False))
+
+    def test_merge_without_review_requires_verified_app_head_and_readable_reviews(self):
+        self.assertEqual(PR.reviews, ())
+        self.assertEqual(decide(DUE).action, "MERGE")
+        for pr in (
+            replace(PR, author="other"),
+            replace(PR, author="Jeswr"),
+            replace(PR, history=()),
+            replace(PR, history=((OLD, "0.4.9"),)),
+            replace(PR, history=((HEAD, "0.5.0"),)),
+            replace(PR, reviews=None),
+        ):
+            d = decide(replace(DUE, pr=pr))
+            self.assertEqual((d.action, d.landing), ("NOTHING", False))
 
     def test_pause_and_unknown_settings_never_land(self):
-        self.assertEqual(decide(replace(READY, settings=None)).action, "PAUSED")
+        self.assertEqual(decide(replace(DUE, settings=None)).action, "PAUSED")
         for value in ("paused", "Paused", "ON", "off", "false", "on ", "pausd"):
-            settings = Settings(value, "auto")
-            for state in (DUE, READY):
-                result = decide(replace(state, settings=settings))
-                self.assertEqual(result.action, "PAUSED")
-                self.assertFalse(result.landing)
-                self.assertIn("holds the scheduled release", result.reason)
+            result = decide(replace(DUE, settings=Settings(value)))
+            self.assertEqual(result.action, "PAUSED")
+            self.assertFalse(result.landing)
+            self.assertIn("holds the scheduled release", result.reason)
         for values in ({}, {"RELEASE_TRAIN": ""}, {"RELEASE_TRAIN": "on"}):
-            self.assertEqual(decide(replace(READY, settings=Settings.read(values))).action, "MERGE")
-        for key in ("RELEASE_TRAIN", "RELEASE_APPROVAL", "RELEASE_MAINTAINER"):
+            self.assertEqual(decide(replace(DUE, settings=Settings.read(values))).action, "MERGE")
+        for key in ("RELEASE_TRAIN", "RELEASE_MAINTAINER"):
             with self.assertRaises(TypeError):
                 Settings.read({key: None})
         with self.assertRaises(ValueError):
             Settings.read({"RELEASE_MAINTAINER": "a\nb"})
 
-    def test_exact_auto_and_default_require_human(self):
-        for values in (
-            {},
-            {"RELEASE_APPROVAL": "Auto"},
-            {"RELEASE_APPROVAL": "auto "},
-            {"RELEASE_APPROVAL": "aut0"},
-            {"RELEASE_APROVAL": "auto"},
-        ):
-            self.assertEqual(decide(replace(DUE, settings=Settings.read(values))).action, "ASK")
-        auto = Settings.read({"RELEASE_APPROVAL": "auto"})
-        self.assertEqual(decide(replace(DUE, settings=auto)).action, "MERGE")
-        self.assertFalse(approved(replace(PR, reviews=None), auto, "0.4.9"))
-        self.assertFalse(approved(replace(PR, history=()), auto, "0.4.9"))
-        self.assertFalse(approved(replace(PR, author="jeswr"), auto, "0.4.9"))
-
-    def test_only_latest_non_dismissed_review_by_the_configured_login(self):
+    def test_only_the_configured_maintainer_can_veto_or_lift_the_hold(self):
+        other = replace(VETO, login="someone", id=52)
+        approval = replace(VETO, state="APPROVED", id=53)
         for reviews in (
-            (),
-            (replace(REVIEW, login="someone"),),
-            (replace(REVIEW, state="DISMISSED"),),
-            (REVIEW, replace(REVIEW, state="CHANGES_REQUESTED", id=52)),
-            (replace(REVIEW, state="COMMENTED", submitted=NOW), REVIEW),
-            (replace(REVIEW, commit=OLD),),
+            (VETO,),
+            (VETO, replace(approval, login="someone")),
+            (replace(approval, submitted=NOW - 2 * HOUR), VETO),
+            (replace(approval, id=50), VETO),
+            (VETO, replace(approval, state="COMMENTED")),
+            (VETO, replace(approval, state="DISMISSED")),
         ):
-            self.assertFalse(approved(replace(PR, reviews=reviews), Settings(), "0.4.9"))
-        mixed = (
-            replace(REVIEW, login="someone", state="CHANGES_REQUESTED", id=58),
-            replace(REVIEW, state="DISMISSED", id=71),
-            REVIEW,
-        )
-        self.assertTrue(approved(replace(PR, reviews=mixed), Settings(), "0.4.9"))
-        config = Settings.read({"RELEASE_MAINTAINER": "Owner"})
-        self.assertFalse(approved(READY.pr, config, "0.4.9"))
-        self.assertTrue(approved(replace(PR, reviews=(replace(REVIEW, login="owner"),)), config, "0.4.9"))
-
-    def test_review_chain_cannot_cross_a_change_of_version_or_a_gap(self):
-        previous = replace(REVIEW, commit=OLD)
-        p = replace(PR, reviews=(previous,), history=((HEAD, "0.4.9"), (OLD, "0.4.9")))
-        self.assertTrue(approved(p, Settings(), "0.4.9"))
-        self.assertFalse(approved(p, Settings(), "0.5.0"))
-        for history in (
-            ((OLD, "0.4.9"),),
-            ((HEAD, "0.4.9"), (OLD, "0.4.7")),
-            ((HEAD, "0.4.9"), (TAG, "0.5.0"), (OLD, "0.4.9")),
-            (),
-        ):
-            self.assertFalse(approved(replace(p, history=history), Settings(), "0.4.9"))
+            result = decide(replace(DUE, pr=replace(PR, reviews=reviews)))
+            self.assertEqual((result.action, result.landing), ("NOTHING", False))
+            self.assertIn("requested changes", result.reason)
+        for reviews in ((other,), (approval, VETO), (replace(VETO, state="DISMISSED"),)):
+            self.assertEqual(decide(replace(DUE, pr=replace(PR, reviews=reviews))).action, "MERGE")
+        config = Settings.read({"RELEASE_MAINTAINER": "Someone"})
+        self.assertEqual(decide(replace(HELD, settings=config)).action, "MERGE")
+        held = replace(DUE, settings=config, pr=replace(PR, reviews=(other,)))
+        self.assertFalse(decide(held).landing)
+        self.assertEqual(decide(held).action, "NOTHING")
 
     def test_all_safety_conditions_and_label_while_waiting(self):
-        self.assertEqual(decide(READY).action, "MERGE")
+        self.assertEqual(decide(DUE).action, "MERGE")
         for state in (
-            replace(READY, health="red"),
-            replace(READY, interval_ok=False),
-            replace(READY, pr=replace(READY.pr, checks_passed=False)),
-            replace(READY, pr=replace(READY.pr, mergeable=False)),
+            replace(DUE, health="unknown"),
+            replace(DUE, interval_ok=False),
+            replace(DUE, pr=replace(PR, checks_passed=False)),
+            replace(DUE, pr=replace(PR, mergeable=False)),
         ):
             d = decide(state)
             self.assertEqual((d.action, d.landing), ("NOTHING", True))
-        self.assertFalse(decide(replace(DUE, pr=replace(PR, labelled=True))).landing)
 
     def test_pending_takes_priority_and_only_retries_for_passed_suites(self):
-        pending = replace(READY, pending_at=NOW - HOUR, details="Waiting for CI", health="unknown")
+        pending = replace(DUE, pending_at=NOW - HOUR, details="Waiting for CI", health="unknown")
         d = decide(pending)
         self.assertEqual((d.action, d.issue, d.retry_tag), ("WAIT_PENDING", "", False))
         self.assertIn("Waiting for CI", d.reason)
@@ -252,12 +229,11 @@ class Actions(unittest.TestCase):
         )
         for name, result in (
             ("pull", pull_json()),
-            ("reviews", (REVIEW,)),
+            ("reviews", ()),
             ("ci_fast", True),
             ("ref", MAIN),
             ("merge", None),
             ("landing", None),
-            ("ask", None),
             ("report", None),
             ("retry_tag", None),
         ):
@@ -269,7 +245,7 @@ class Actions(unittest.TestCase):
             mock.patch.object(train, "tag_exists", side_effect=lambda _repo, version: version == "0.4.8")
         )
 
-    def act(self, state=READY):
+    def act(self, state=DUE):
         train.act(Path("."), MAIN, state, decide(state))
 
     def test_app_is_used_for_label_and_merge_and_token_is_restored(self):
@@ -279,20 +255,43 @@ class Actions(unittest.TestCase):
         self.act()
         self.assertEqual(tokens, ["installation", "installation"])
         self.assertEqual(os.environ["GH_TOKEN"], "read-only")
-        self.merge.assert_called_once_with(READY.pr)
+        self.merge.assert_called_once_with(PR)
         self.landing.assert_called_once_with(28, True)
 
-    def test_label_leaves_on_withdrawal_and_arrives_during_refresh(self):
-        self.reviews.return_value = ()
-        self.act(replace(DUE, pr=replace(PR, requested=True, labelled=True)))
-        self.landing.assert_called_once_with(28, False)
-        self.reviews.return_value = (REVIEW,)
+    def test_label_leaves_on_veto_pause_or_early_tick_and_arrives_during_refresh(self):
+        for state in (HELD, replace(DUE, settings=Settings("paused")), replace(DUE, last_tag_at=NOW - HOUR)):
+            self.reviews.return_value = state.pr.reviews
+            self.act(replace(state, pr=replace(state.pr, labelled=True)))
+            self.landing.assert_called_once_with(28, False)
+            self.landing.reset_mock()
         with mock.patch.object(train, "workspace_version", return_value="0.4.8"):
-            self.act(replace(READY, pr=replace(READY.pr, current=False)))
-        self.landing.assert_called_with(28, True)
+            self.act(replace(DUE, pr=replace(PR, current=False)))
+        self.landing.assert_called_once_with(28, True)
         self.merge.assert_not_called()
 
-    def test_pause_between_approval_and_merge_and_failures_stop_the_write(self):
+    def test_veto_before_label_or_immediately_before_merge(self):
+        self.reviews.return_value = (VETO,)
+        with self.assertRaisesRegex(train.Held, "requested changes"):
+            self.act()
+        self.landing.assert_not_called()
+        self.reviews.side_effect = [(), (VETO,)]
+        with self.assertRaisesRegex(train.Held, "requested changes"):
+            self.act()
+        self.assertEqual(self.landing.call_args_list, [mock.call(28, True), mock.call(28, False)])
+        self.merge.assert_not_called()
+
+    def test_unreadable_reviews_stop_writes_and_other_reviewers_do_not(self):
+        self.reviews.side_effect = OSError("reviews unavailable")
+        for labelled in (True, False):
+            with self.assertRaises(OSError):
+                self.act(replace(DUE, pr=replace(PR, labelled=labelled)))
+        self.landing.assert_not_called()
+        self.merge.assert_not_called()
+        self.reviews.side_effect = [(), (replace(VETO, login="other"),)]
+        self.act()
+        self.merge.assert_called_once_with(PR)
+
+    def test_pause_between_label_and_merge_and_failures_stop_the_write(self):
         self.enabled.side_effect = [True, False]
         with self.assertRaisesRegex(ValueError, "release settings changed"):
             self.act()
@@ -304,7 +303,7 @@ class Actions(unittest.TestCase):
 
     def test_freshness_races_stop_writes(self):
         for runner, answer in (
-            (self.reviews, ()),
+            (self.reviews, None),
             (self.ci_fast, False),
             (self.pull, pull_json() | {"mergeable": False}),
             (self.pull, pull_json() | {"title": "foreign"}),
@@ -326,15 +325,13 @@ class Actions(unittest.TestCase):
         self.merge.assert_not_called()
         self.landing.assert_not_called()
 
-    def test_ask_and_no_op(self):
-        self.reviews.return_value = ()
-        self.act(DUE)
-        self.ask.assert_called_once_with(pull_json(), "0.4.9", "jeswr", decide(DUE).reason)
+    def test_no_op_and_unauthorized_merge(self):
+        self.act(HELD)
         self.act(replace(DUE, target=None, pr=None))
         self.report.assert_not_called()
         self.landing.assert_not_called()
         with self.assertRaisesRegex(ValueError, "does not authorize"):
-            train.act(Path("."), MAIN, DUE, decide(READY))
+            train.act(Path("."), MAIN, HELD, decide(DUE))
 
     def test_retry_idempotence_and_alert(self):
         pending = replace(DUE, pr=None, pending_at=NOW - 25 * HOUR)
@@ -359,7 +356,7 @@ class Actions(unittest.TestCase):
             "GITHUB_STEP_SUMMARY": os.devnull,
         }
         checkout = main = MAIN
-        state = replace(READY, pr=replace(READY.pr, current=False))
+        state = replace(DUE, pr=replace(PR, current=False))
         time = NOW
         outputs = {}
 
@@ -429,20 +426,18 @@ class Actions(unittest.TestCase):
             self.assertEqual(outputs["base"], main)
             advance(30)
             self.assertEqual(outputs["base"], main)
-            # Same-version refresh whose verified chain still reaches the review.
-            state = replace(
-                state, pr=replace(state.pr, current=True, head=TAG, history=((TAG, "0.4.9"), (HEAD, "0.4.9")))
-            )
+            # A new, independently verified head.
+            state = replace(state, pr=replace(state.pr, current=True, head=TAG, history=((TAG, "0.4.9"),)))
             advance(30)
             self.assertEqual(step(), "MERGE")
             self.merge.assert_called_once_with(state.pr)
             self.assertLess(time - start, 3 * HOUR)
 
-    def test_live_drift_halts_review_merge_label_issue_and_retry(self):
+    def test_live_drift_halts_merge_label_issue_and_retry(self):
         for state in (
+            replace(HELD, pr=replace(HELD.pr, labelled=True)),
             DUE,
-            READY,
-            replace(READY, pr=replace(READY.pr, labelled=True)),
+            replace(DUE, pr=replace(PR, labelled=True)),
             replace(DUE, pr=None, pending_at=NOW - 25 * HOUR),
             replace(DUE, pr=None, pending_at=NOW - HOUR),
         ):
@@ -451,27 +446,27 @@ class Actions(unittest.TestCase):
             self.tag.side_effect = lambda _, v, pr=state.pr: pr is not None and v == "0.4.8"
             with self.assertRaises(train.Advanced):
                 self.act(state)
-        for write in (self.ask, self.merge, self.landing, self.report, self.retry_tag):
+        for write in (self.merge, self.landing, self.report, self.retry_tag):
             write.assert_not_called()
 
     def test_queue_hold_cannot_authorize_another_action_or_cross_a_pause(self):
         for state in (
-            DUE,
-            replace(READY, settings=Settings("paused")),
-            replace(READY, pr=replace(READY.pr, labelled=True)),
-            replace(READY, pr=None, pending_at=NOW - 25 * HOUR),
+            HELD,
+            replace(DUE, settings=Settings("paused")),
+            replace(DUE, pr=replace(PR, labelled=True)),
+            replace(DUE, pr=None, pending_at=NOW - 25 * HOUR),
         ):
             train.act(Path("."), MAIN, state, decide(state), label_only=True)
         with (
             mock.patch.object(train, "workspace_version", return_value="0.4.9"),
             self.assertRaises(train.Advanced),
         ):
-            train.act(Path("."), MAIN, READY, decide(READY), label_only=True)
+            train.act(Path("."), MAIN, DUE, decide(DUE), label_only=True)
         self.landing.assert_not_called()
         with mock.patch.object(train, "workspace_version", return_value="0.4.8"):
-            train.act(Path("."), MAIN, READY, decide(READY), label_only=True)
+            train.act(Path("."), MAIN, DUE, decide(DUE), label_only=True)
         self.landing.assert_called_once_with(28, True)
-        for write in (self.ask, self.merge, self.report, self.retry_tag):
+        for write in (self.merge, self.report, self.retry_tag):
             write.assert_not_called()
 
     def test_merge_rechecks_main_and_settings_when_the_runner_starts_and_before_writing(self):
@@ -490,7 +485,7 @@ class Actions(unittest.TestCase):
         with (
             mock.patch.object(prepare, "git", return_value=MAIN),
             mock.patch.object(github, "check_app"),
-            mock.patch.object(train, "observe", return_value=(READY, HEAD)) as observe,
+            mock.patch.object(train, "observe", return_value=(DUE, HEAD)) as observe,
             mock.patch.object(train, "live_main", return_value=TAG) as live,
             mock.patch.object(train, "workspace_version", side_effect=["0.4.9", "0.4.8"]),
             redirect_stdout(io.StringIO()) as log,
@@ -503,11 +498,18 @@ class Actions(unittest.TestCase):
             train.run("merge", env, Path("."))
             self.assertIn("PAUSED", log.getvalue())
             self.enabled.side_effect = None
+            observe.return_value = (replace(HELD, pr=replace(HELD.pr, labelled=True)), HEAD)
+            self.reviews.return_value = (VETO,)
+            train.run("merge", env, Path("."))
+            self.assertIn("requested changes", log.getvalue())
+            self.landing.assert_called_once_with(28, False)
+            self.landing.reset_mock()
+            self.reviews.return_value = ()
             self.ref.return_value = TAG
             observe.return_value = (DUE, HEAD)
             train.run("merge", env, Path("."))
             self.assertEqual(log.getvalue().count("main advanced, the next run continues"), 2)
-        for write in (self.ask, self.landing, self.merge):
+        for write in (self.landing, self.merge):
             write.assert_not_called()
 
     def test_never_use_the_workflow_token_as_fallback(self):
@@ -641,13 +643,13 @@ class GitHubBoundary(unittest.TestCase):
     def test_review_reader_uses_real_author_state_and_commit(self):
         row = {
             "id": 51,
-            "submitted_at": REVIEW.submitted.isoformat(),
+            "submitted_at": VETO.submitted.isoformat(),
             "user": {"login": "jeswr"},
-            "state": "APPROVED",
-            "commit_id": HEAD,
+            "state": "CHANGES_REQUESTED",
+            "commit_id": OLD,
         }
         with mock.patch.object(github, "listing", return_value=[row, {"state": "PENDING"}]) as read:
-            self.assertEqual(github.reviews(28), (REVIEW,))
+            self.assertEqual(github.reviews(28), (VETO,))
             read.assert_called_once_with("pulls/28/reviews")
         for edit in (
             {"state": "??? "},
@@ -669,7 +671,7 @@ class GitHubBoundary(unittest.TestCase):
 
     def test_exact_merge_write_and_rejection(self):
         with mock.patch.object(github.bot_issues, "api", return_value={"merged": True}) as api:
-            github.merge(READY.pr)
+            github.merge(PR)
             api.assert_called_once_with(
                 "pulls/28/merge",
                 "PUT",
@@ -681,28 +683,31 @@ class GitHubBoundary(unittest.TestCase):
             mock.patch.object(github.bot_issues, "api", return_value={"merged": False}),
             self.assertRaises(ValueError),
         ):
-            github.merge(READY.pr)
+            github.merge(PR)
 
-    def test_ask_once_per_version_stays_in_body_on_refresh(self):
-        response = {"requested_reviewers": [{"login": "jeswr"}]}
-        with mock.patch.object(github.bot_issues, "api", return_value=response) as api:
-            github.ask(pull_json(), "0.4.9", "jeswr", "The release is due.")
-            api.assert_any_call("pulls/28/requested_reviewers", "POST", reviewers=["jeswr"])
+    def test_proposal_explains_automatic_merge_and_holds_on_every_refresh(self):
+        with mock.patch.object(github.bot_issues, "api", return_value=pull_json()) as api:
+            github.propose(None, "0.4.9")
             body = api.call_args.kwargs["body"]
-            self.assertIn("The release is due.", body)
-            refreshed = pull_json() | {"body": body}
-            self.assertTrue(github.requested(refreshed, "0.4.9"))
-            self.assertFalse(github.requested(refreshed, "0.5.0"))
+            for text in (
+                "24 hours",
+                "checks pass",
+                "request changes",
+                "ci/release-train.toml",
+                "RELEASE_TRAIN",
+            ):
+                self.assertIn(text, body)
             api.reset_mock()
+            refreshed = pull_json() | {"body": body}
             github.propose(refreshed, "0.4.9")
             api.assert_not_called()
             github.propose(refreshed, "0.5.0")
-            self.assertEqual(api.call_args.kwargs["title"], "chore(release): prepare v0.5.0")
-            self.assertNotIn("requested-v0.4.9", api.call_args.kwargs["body"])
-            api.reset_mock()
-            github.ask(pull_json() | response, "0.4.9", "jeswr", "Record outstanding request")
-            self.assertEqual(api.call_count, 1)
-            self.assertEqual(api.call_args.args, ("pulls/28", "PATCH"))
+            api.assert_called_once_with(
+                "pulls/28",
+                "PATCH",
+                title="chore(release): prepare v0.5.0",
+                body=body.replace("0.4.9", "0.5.0"),
+            )
 
     def test_opened_pr_and_queue_label(self):
         with mock.patch.object(github.bot_issues, "api", return_value=pull_json()) as api:
@@ -948,7 +953,7 @@ class GitBoundary(Repository):
             ref="",
             proposal=pr,
             pull=pr,
-            reviews=(replace(REVIEW, commit=head),),
+            reviews=(),
             failure="",
             build_evidence=None,
             ci_fast=True,
@@ -990,7 +995,7 @@ class GitBoundary(Repository):
             calls["landing"].assert_called_once_with(28, True)
             calls["merge"].assert_called_once_with(state.pr)
             calls["merge"].reset_mock()
-            for difference in ({"PREVIOUS": OLD}, {"VERSION": "0.5.0"}, {"EXPECTED": "ASK"}):
+            for difference in ({"PREVIOUS": OLD}, {"VERSION": "0.5.0"}, {"EXPECTED": "REFRESH"}):
                 with self.assertRaisesRegex(ValueError, "decision changed"):
                     train.run("merge", env | difference, self.repo)
             with self.assertRaisesRegex(ValueError, "decision changed"):
@@ -1019,8 +1024,11 @@ class GitBoundary(Repository):
         state, _ = train.observe(self.repo, now, Settings())
         self.assertFalse(state.pr.current)
         self.assertEqual(decide(state).action, "REFRESH")
+        # A stale but due PR reads the suites too: red main keeps the queue label off.
+        calls["health"].return_value = ("red", "a suite failed")
+        state, _ = train.observe(self.repo, now, Settings())
+        self.assertEqual((decide(state).action, decide(state).landing), ("NOTHING", False))
         calls["merge"].assert_not_called()
-        calls["health"].assert_not_called()
         calls["ci_fast"].assert_not_called()
 
     def test_foreign_proposal_and_orphan_branch_stop_the_train(self):
@@ -1028,7 +1036,7 @@ class GitBoundary(Repository):
         pr = calls["proposal"].return_value
         now = datetime.now(timezone.utc) + 25 * HOUR
         for fields, reason in (
-            ({"user": {"login": "jeswr", "type": "User"}}, "own PR"),
+            ({"user": {"login": "jeswr", "type": "User"}}, "not opened"),
             ({"user": {"login": "other", "type": "User"}}, "not opened"),
             ({"title": "another title"}, "title"),
         ):
@@ -1183,7 +1191,7 @@ class GitBoundary(Repository):
             branch.patch_for_build(self.repo, self.info, self.patch)
         self.assertEqual(plan.base, self.main)
 
-    def test_review_survives_regenerated_train_refresh_only(self):
+    def test_veto_survives_regenerated_head_and_new_version_on_same_pr(self):
         first, tree, _ = self.stage()
         old = branch.create_commit(self.repo, self.info, tree)
         self.git("restore", "--", *first.files, PIN)
@@ -1192,26 +1200,35 @@ class GitBoundary(Repository):
         plan, new_tree, _ = self.stage(info)
         head = branch.create_commit(self.repo, info, new_tree)
         self.git("restore", "--", *plan.files, PIN)
-        with mock.patch.object(github, "build_evidence", side_effect=self.evidence) as proof:
-            latest, _, history = train.verified(self.repo, head, next_base, old)
-            self.assertEqual(latest, info)
-            self.assertEqual(history, ((head, "0.4.9"), (old, "0.4.9")))
-            self.assertEqual(proof.call_count, 2)
-            pr = replace(PR, head=head, history=history, reviews=(replace(REVIEW, commit=old),))
-            self.assertTrue(approved(pr, Settings(), "0.4.9"))
+        newer = replace(info, version="0.5.0", previous=head, run=199)
+        updated, updated_tree, _ = self.stage(newer)
+        bumped = branch.create_commit(self.repo, newer, updated_tree)
+        self.git("restore", "--", *updated.files, PIN)
+        with (
+            mock.patch.object(github, "build_evidence", side_effect=self.evidence) as proof,
+            mock.patch.object(github, "reviews", return_value=(VETO,)) as reviews,
+            mock.patch.object(github, "ci_fast", return_value=True),
+        ):
+            for sha, version in ((old, "0.4.9"), (head, "0.4.9"), (bumped, "0.5.0")):
+                pr = pull_json() | {"title": f"chore(release): prepare v{version}"}
+                proposal = train.inspect_pr(self.repo, pr, sha, next_base, None, Settings())
+                reviews.assert_called_with(28)
+                self.assertEqual(proposal.history, ((sha, version),))
+                d = decide(replace(DUE, pr=proposal, target=version))
+                self.assertIn("requested changes", d.reason)
+                self.assertFalse(d.landing)
+                self.assertNotEqual(d.action, "MERGE")
+            self.assertEqual(proof.call_count, 3)
             imposter = self.git("commit-tree", tree, "-p", self.main, "-m", self.info.message())
-            forged = replace(info, previous=imposter)
-            self.runs[198] = (forged, forged.artifact(new_tree))
             with self.assertRaisesRegex(branch.Foreign, "author"):
-                train.verified(self.repo, branch.create_commit(self.repo, forged, new_tree), next_base, old)
-            self.runs[198] = (info, info.artifact(new_tree))
+                train.verified(self.repo, imposter, next_base)
             # A canonical author alone cannot substitute an arbitrary tree.
             altered = branch.create_commit(self.repo, info, tree)
             self.runs[198] = (info, info.artifact(tree))
             with self.assertRaises(branch.Foreign):
-                train.verified(self.repo, altered, next_base, old)
+                train.verified(self.repo, altered, next_base)
             with self.assertRaisesRegex(branch.Foreign, "unattested"):
-                train.verified(self.repo, head, next_base, old)
+                train.verified(self.repo, head, next_base)
 
     def test_bad_history_is_distinct_from_unreadable_git(self):
         self.assertFalse(branch.ancestor(self.repo, "not-a-sha", self.main))
@@ -1286,7 +1303,7 @@ class GitBoundary(Repository):
             calls["ref"].return_value = self.main  # ordinary commit on the proposal branch
             with self.assertRaises(branch.Foreign):
                 train.propose(self.repo, self.info, self.patch, name)
-            self.assertIn("Refusing to overwrite", calls["report"].call_args.args[0])
+            calls["report"].assert_not_called()
             with self.assertRaisesRegex(ValueError, "downloaded patch"):
                 train.propose(self.repo, self.info, self.patch, "wrong-artifact")
             with mock.patch.object(train, "verified"), self.assertRaisesRegex(ValueError, "branch changed"):
@@ -1341,22 +1358,20 @@ class GitBoundary(Repository):
             'state = "paused"',
             'state = "ON"',
             "state = true",
-            'state = "on"\napproval = "auto"',
+            'state = "on"\nextra = "unknown"',
             "bad",
             b"\xff",
         ):
             sha = self.commit("settings", **{path: value})
-            config = train.settings_at(self.repo, sha, {"RELEASE_TRAIN": "on", "RELEASE_APPROVAL": "auto"})
-            self.assertEqual(decide(replace(READY, settings=config)).action, "PAUSED")
+            config = train.settings_at(self.repo, sha, {"RELEASE_TRAIN": "on"})
+            self.assertEqual(decide(replace(DUE, settings=config)).action, "PAUSED")
             self.assertEqual(decide(replace(DUE, settings=config, pr=None)).action, "REFRESH")
         with mock.patch.object(prepare, "git", side_effect=OSError):
             self.assertFalse(train.enabled(self.repo, self.main))
         self.assertEqual(train.settings_at(self.repo, self.main, {"RELEASE_TRAIN": "paused"}).train, "paused")
         self.assertEqual(
-            train.settings_at(
-                self.repo, self.main, {"RELEASE_APPROVAL": "auto", "RELEASE_MAINTAINER": "alice"}
-            ),
-            Settings("", "auto", "alice"),
+            train.settings_at(self.repo, self.main, {"RELEASE_MAINTAINER": "alice"}),
+            Settings("", "alice"),
         )
 
     def test_decide_restarts_with_new_code_and_base_then_stops_after_three_attempts(self):
@@ -1387,7 +1402,7 @@ class GitBoundary(Repository):
             train.run("decide", env, self.repo)
             self.assertEqual([c.kwargs["main"] for c in observe.call_args_list], [self.main, third])
             self.assertEqual(seen, ["2"])
-            self.assertEqual(output.read_text().splitlines()[0], "action=ASK")
+            self.assertEqual(output.read_text().splitlines()[0], "action=MERGE")
             self.assertIn("base=" + third, output.read_text())
         output.unlink()
         seen.clear()
@@ -1400,7 +1415,7 @@ class GitBoundary(Repository):
             train.run("decide", env, self.repo)
             self.assertEqual(seen, ["2", "3"])
             self.assertEqual(output.read_text().splitlines()[0], "action=WAIT")
-            self.assertIn("act=false", output.read_text())
+            self.assertIn("act=true", output.read_text())
             self.assertIn("main advanced", summary.read_text())
 
     def test_newer_main_merge_preserves_unrelated_prose_and_checks_exact_head(self):
@@ -1425,7 +1440,7 @@ class GitBoundary(Repository):
             self.git("checkout", "--quiet", "main")
             self.main = self.commit("hold", **{"ci/release-train.toml": 'state = "paused"'})
             self.git("checkout", "--quiet", "--detach", plan.base)
-            train.run("merge", env | {"RELEASE_APPROVAL": "auto"}, self.repo)
+            train.run("merge", env, self.repo)
             calls["merge"].assert_not_called()
             calls["landing"].assert_not_called()
             calls["health"].assert_called_once()
@@ -1466,7 +1481,7 @@ class GitBoundary(Repository):
             mock.patch.dict(os.environ, env),
             mock.patch.object(train, "ROOT", self.repo),
             mock.patch.object(train, "tip", return_value=self.main),
-            mock.patch.object(train, "observe", return_value=(READY, HEAD)),
+            mock.patch.object(train, "observe", return_value=(DUE, HEAD)),
             mock.patch.object(train, "act") as write,
             redirect_stdout(io.StringIO()),
             redirect_stderr(io.StringIO()),
