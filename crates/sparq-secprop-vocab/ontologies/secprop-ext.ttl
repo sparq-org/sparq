@@ -115,6 +115,11 @@ secx:assumption a owl:ObjectProperty ;
   rdfs:domain secx:PropertyAssertion ;
   rdfs:range secx:Assumption .
 
+secx:doesNotAssume a owl:ObjectProperty ;
+  rdfs:label "does not assume"@en-GB ;
+  rdfs:comment "Stated on a method IRI: no property of the method rests on this assumption. A missing secx:assumption says nothing either way, so an ODRL secx:forbidsAssumption constraint is discharged only by this statement. It is a recorded claim about the method, not a proof, and it must not name an assumption that one of the method's assertions records with secx:assumption."@en-GB ;
+  rdfs:range secx:Assumption .
+
 secx:auditEvidence a owl:AnnotationProperty ;
   rdfs:subPropertyOf rdfs:seeAlso ;
   rdfs:label "audit evidence"@en-GB ;
@@ -195,11 +200,11 @@ secx:RandomOracle a secx:Assumption ; rdfs:label "Random-oracle model"@en-GB .
 # secx:CorruptionThreshold dimensions minted below (issue #6186), so they are typed
 # `skos:Concept` as well as `secx:Assumption` — ONE IRI with two roles, deliberately
 # not a duplicate term: "semi-honest" is both a precondition a claim rests on
-# (`secx:assumption`, human-facing provenance) and the adversary model a protocol
-# holds (`secx:level`, what the admissibility reasoner discharges). Nothing here
+# (`secx:assumption`, matched by a `secx:forbidsAssumption` constraint) and the
+# adversary model a protocol holds (`secx:level`, matched by a `gteq` constraint). Nothing here
 # declares `secx:Assumption` and `skos:Concept` disjoint, so the dual typing is
 # consistent; minting separate `…Level` twins would leave two IRIs meaning the same
-# thing and every existing `secx:assumption` annotation permanently inert.
+# thing.
 secx:HonestMajority a secx:Assumption, skos:Concept ; rdfs:label "Honest majority (MPC)"@en-GB .
 secx:SemiHonest a secx:Assumption, skos:Concept ; rdfs:label "Semi-honest adversary (MPC)"@en-GB .
 
@@ -372,8 +377,8 @@ secx:Replayable a skos:Concept ; rdfs:label "Replayable"@en-GB .
 # ─── [new] MPC adversary model + corruption threshold (§5c; issue #6186) ──────
 # The two MPC trust-model axes as ORDERED dimensions, so an ODRL preference
 # (`secx:requiresAdversaryModel gteq secx:Malicious`) is discharged by the SHARED
-# admissibility reasoner's one `(dimension, level)` rule instead of resting on the
-# inert `secx:assumption` annotation. Each axis reuses an EXISTING assumption
+# admissibility reasoner's `(dimension, level)` rule; `secx:assumption` has no order,
+# so it cannot express "at least". Each axis reuses an EXISTING assumption
 # individual as one of its levels rather than duplicating it: `secx:SemiHonest` is the
 # WEAKEST AdversaryModel level and `secx:HonestMajority` is the MIDDLE
 # CorruptionThreshold level (see the assumptions block above).
