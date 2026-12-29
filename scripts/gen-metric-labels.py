@@ -91,6 +91,26 @@ FIXED = {
         "label": "Release CLI binary size",
         "suite": "Memory / Size", "dataset": "native release build",
         "query": "file size of the measured sparq-cli executable", "unit": "bytes"},
+    "introspect_build_allocs": {
+        "label": "Schema discovery — allocations",
+        "suite": "Introspection", "dataset": "fixed person graph",
+        "query": "build the class and predicate profiles", "unit": "count"},
+    "sim_most_similar_allocs": {
+        "label": "Most similar entities — allocations",
+        "suite": "Similarity", "dataset": "fixed person graph",
+        "query": "rank neighbours by unweighted Jaccard similarity", "unit": "count"},
+    "nlq_ask_allocs": {
+        "label": "Offline question answering — allocations",
+        "suite": "NLQ", "dataset": "fixed person graph",
+        "query": "generate, repair and execute a query with fixed replies", "unit": "count"},
+    "vectors_diskann_build_allocs": {
+        "label": "DiskANN build — allocations",
+        "suite": "Vectors", "dataset": "seeded four-dimensional vectors",
+        "query": "construct and open the Vamana graph", "unit": "count"},
+    "vectors_diskann_query_allocs": {
+        "label": "DiskANN search — allocations",
+        "suite": "Vectors", "dataset": "seeded four-dimensional vectors",
+        "query": "three top-eight searches checked against exhaustive search", "unit": "count"},
     "op_allocs_total": {
         "label": "Operator suite — total allocations",
         "suite": "Operators", "dataset": ALLOC_CORPUS,
@@ -697,10 +717,8 @@ def build():
     # synthetic typed schema (no external data, no network, offline fixed-completion stub LLM), so
     # byte-stable across machines (NOT wall-clock). These are the gate (run.sh self-assertion vs
     # bench/nlq/expected.tsv) and the dashboard's GenAI family card data. The `nlq` token / "NL→SPARQL"
-    # suite both route the metrics to the dashboard's `genai` FAMILY (familyOf). HONESTY: offline
-    # deterministic core only — LIVE exec-accuracy on a canonical host is a SEPARATE concern (sq-qidj/
-    # sq-g0lw, EC2-blocked) and the sibling sim/introspect GenAI suites need the gitignored olympics.nt
-    # (NOT in CI); both are EC2/dataset-gathered, not in this feed.
+    # suite both route the metrics to the dashboard's `genai` family. The fixed
+    # retrieval allocation counts above use a separate graph.
     NLQ_DATASET = ("synthetic typed graph generated in-example at N=2000 entities "
                    "(rdf:type/rdfs:label/ex:age per entity); deterministic, no external data, "
                    "offline stub LLM (no `live` feature, no network)")

@@ -36,9 +36,8 @@ i_overlay = { path = "../vendor/i_overlay" }
 libfuzzer-sys = "0.4"
 # The crates under test. sparq-core needs `mmap` (for `Graph::open` over an on-disk
 # store) and `parallel` (for `load_reader_parallel`'s pipelined N-Triples path).
-# The `jsonld` feature wires in oxjsonld so Graph::load_str("jsonld") exercises the
-# real oxjsonld toRdf parser path — the same path attacker-controlled GSP PUT bodies
-# reach in sparq-server. [SONNET-4.6] (sq-oy1f.46)
+# The `jsonld` feature makes Graph::load_str("jsonld") exercise the native toRdf path —
+# the same path attacker-controlled GSP PUT bodies reach in sparq-server. [SONNET-4.6] (sq-oy1f.46)
 sparq-core = { path = "../crates/sparq-core", features = ["mmap", "parallel", "jsonld"] }
 sparq-engine = { path = "../crates/sparq-engine" }
 # SHACL validation under test (bead sq-o4pi). Opt-in crate (the sparq-reason isolation
@@ -146,8 +145,8 @@ bench = false
 # bead sq-oy1f.46 (security: attacker-reachable application/ld+json ingest, default-on
 # in sparq-server/sparq-py/sparq-cli). Exercises:
 #   - sparq-jsonld: Json::parse → expand() → flatten_expanded() — the native pipeline
-#   - oxjsonld leg: sparq_core::Graph::load_str(text, "jsonld") → the Oxigraph
-#     JSON-LD-to-RDF parser that GSP PUT/POST bodies reach in production
+#   - load leg: sparq_core::Graph::load_str(text, "jsonld") → the native toRdf
+#     conversion into a Graph that GSP PUT/POST bodies reach in production
 # Auto-discovered by CI `cargo fuzz list`; no workflow edit needed. [SONNET-4.6]
 [[bin]]
 name = "jsonld_pipeline"

@@ -136,6 +136,31 @@
       "threshold": 0.01,
       "mode": "auto"
     },
+    "introspect_build_allocs": {
+      "floor": 12283,
+      "threshold": 0.02,
+      "mode": "auto"
+    },
+    "sim_most_similar_allocs": {
+      "floor": 144,
+      "threshold": 0.02,
+      "mode": "auto"
+    },
+    "nlq_ask_allocs": {
+      "floor": 142,
+      "threshold": 0.02,
+      "mode": "auto"
+    },
+    "vectors_diskann_build_allocs": {
+      "floor": 13381,
+      "threshold": 0.02,
+      "mode": "auto"
+    },
+    "vectors_diskann_query_allocs": {
+      "floor": 115,
+      "threshold": 0.02,
+      "mode": "auto"
+    },
     "wasm_bundle_bytes": {
       "floor": 1680545,
       "threshold": 0.02,

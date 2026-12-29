@@ -879,6 +879,13 @@
       "mode": "ratio",
       "unit": "ratio"
     },
+    "introspect_build_allocs": {
+      "label": "Schema discovery — allocations",
+      "suite": "Introspection",
+      "dataset": "fixed person graph",
+      "query": "build the class and predicate profiles",
+      "unit": "count"
+    },
     "load_peak_rss_bytes": {
       "label": "Load — peak resident memory",
       "suite": "Memory / Size",
@@ -1018,6 +1025,13 @@
       "mode": "count",
       "regime": "extensional",
       "unit": "µs"
+    },
+    "nlq_ask_allocs": {
+      "label": "Offline question answering — allocations",
+      "suite": "NLQ",
+      "dataset": "fixed person graph",
+      "query": "generate, repair and execute a query with fixed replies",
+      "unit": "count"
     },
     "nlq_ask_repairs": {
       "label": "NL→SPARQL ask loop — repair rounds",
@@ -2348,6 +2362,13 @@
       "mode": "validate",
       "unit": "µs"
     },
+    "sim_most_similar_allocs": {
+      "label": "Most similar entities — allocations",
+      "suite": "Similarity",
+      "dataset": "fixed person graph",
+      "query": "rank neighbours by unweighted Jaccard similarity",
+      "unit": "count"
+    },
     "snikmeta_direct_eq_upstream": {
       "label": "HDT direct_eq_upstream — load-and-decode gate",
       "suite": "HDT",
@@ -2922,6 +2943,13 @@
       "mode": "build",
       "unit": "s"
     },
+    "vectors_diskann_build_allocs": {
+      "label": "DiskANN build — allocations",
+      "suite": "Vectors",
+      "dataset": "seeded four-dimensional vectors",
+      "query": "construct and open the Vamana graph",
+      "unit": "count"
+    },
     "vectors_diskann_query": {
       "label": "Vector / ANN diskann — query latency",
       "suite": "Vector / ANN",
@@ -2929,6 +2957,13 @@
       "query": "on-disk Vamana (DiskANN) kNN",
       "mode": "query",
       "unit": "µs"
+    },
+    "vectors_diskann_query_allocs": {
+      "label": "DiskANN search — allocations",
+      "suite": "Vectors",
+      "dataset": "seeded four-dimensional vectors",
+      "query": "three top-eight searches checked against exhaustive search",
+      "unit": "count"
     },
     "vectors_diskann_recall_at10": {
       "label": "Vector / ANN diskann — recall@10 deficit, gate",

@@ -243,6 +243,8 @@ paths = [
   "js/scripts/**",
   "js/package.json",
   "crates/sparq-wasm/npm.toml",
+  "crates/sparq-policy-wasm/**",
+  "crates/sparq-policy/**",
   "scripts/wasm_bundle.py",
   ".github/actions/wasm-bundle/**",
   # `npm ci` resolves the site from the lock file at the root (sq-5f1s4).
