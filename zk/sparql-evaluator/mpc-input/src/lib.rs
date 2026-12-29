@@ -17,7 +17,7 @@
 //! issuers. It is no credential, so the query leaves it out.
 //!
 //! The encoding is the relation `Enc` in `research/mpc-three-party-engine.md` for plan digest
-//! `/5`. It covers one join with the columns layout.
+//! `/6`. It covers one join with the columns layout, so a holder shares one fact table.
 //!
 //! # Not established
 //!

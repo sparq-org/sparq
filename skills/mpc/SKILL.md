@@ -363,11 +363,11 @@ Interpret an opened answer with `query.solutions(&plan, &answer, &limits)?`, whi
 `digest_hex(&outcome.plan)` gives the lowercase hex in hash order used by the example's JSON `plan` field. Rows supplied directly must have the same source, including `None`. The example copies the plan source for hand-written tables without checking a query.
 
 The parties test every pair except a holder against itself when the join has several register holders. For a skipped pair the holder shares a zero row on a local `Once` match. For `Pairs` it shares local totals or per-bin amounts. The parties evaluate XOR shares locally. Zero tests take three rounds including amount conversion. Individual rows use two one-round maps, then one product round for up to three joins. Groups add one marker round.
-Set `Query::layout` or `sparql::Limits::layout` to `Layout::Cheapest` by default. Multiple joins use rows. One join without groups uses columns. For one grouped join the engine supports both layouts. Plan text and the example's limits file accept one optional `layout columns` or `layout rows` line. Omit it to choose by cost. The plan digest covers the selected layout and each bucket size.
+Set `Query::layout` or `sparql::Limits::layout` to `Layout::Cheapest` by default. Multiple joins require `Layout::Rows`. One join without groups requires `Layout::Columns`. For one grouped join both work. With rows each fact holder shares one or three tables. The planner takes three when this evens out the work of the computing parties. The digest covers this number. A proof for columns can request them explicitly. Plan text and the example's limits file accept one optional `layout columns` or `layout rows` line. Omit it to choose by cost. The plan digest covers the selected layout and each bucket size.
 `Plan::sizes()` gives `Sizes { bins, bucket, steps }` per join. Each of the `bins / bucket` buckets contains four or eight bins. `StoreKey::buckets` gives the two candidates. Only tested registers have a `(holder, step)`.
 `plan.tested(join)` lists pairs of plan numbers in fact holder order, then register holder order.
 `plan.shares_register(join, holder)` says whether that holder sends a register store and commitment for the join.
-`placement_bound(keys, bins, bucket)` and `store_bound(keys, buckets, bucket, step, fact_holders)` return base-two logarithms. Count the fact holders tested against that register. Keep `Opening::placement` private. A fact opening lists the sorted distinct keys and their bins for each join, including local matches with zero rows. A register opening has no placement.
+`placement_bound(keys, bins, bucket)` and `store_bound(keys, buckets, bucket, step, fact_tables)` return base-two logarithms. Count the fact tables tested against that register. Keep `Opening::placement` private. The opening of a fact table lists its sorted distinct keys and their bins for each join, including local matches with zero rows. A register opening has no placement.
 Sum bins times tested pairs across joins for `MAX_TESTS` (2^31). A wrong match can affect the answer without an error.
 
 For a proof program, merge the register rows by key first. This example encodes one distinct key for a pair-counting join. The stored amounts are unpacked here.
@@ -391,7 +391,7 @@ fn register(plan: &Plan, join: usize, holder: usize, key: JoinKey, amount: u64)
 Use `false` and zero amounts for `Weight::Once`. Check the plan limits before encoding.
 Dependent rows and steps outside 1 through 1,024 return `None`. `encode_store` also requires the equation count (two per distinct key) to fit in `u32`. Use the same build at every party and holder. For SPARQL, generate the plan with its source line.
 The [credential-backed input proof](../../zk/sparql-evaluator/mpc-input/README.md)
-covers one join with the columns layout and plan digest `/5`.
+covers one join with the columns layout and plan digest `/6`.
 For grouped queries set `Limits::layout` to `Layout::Columns` (`layout columns`) before planning.
 The word limits bound the number of groups. Build the statement with
 `sparq_mpc_proved_input::statement`. Pass each shared table's opening from

@@ -15,7 +15,7 @@ use crate::partial::MpcError;
 /// Each of the two failure probabilities of a table is at most `2^-FAILURE_BITS`.
 pub const FAILURE_BITS: u32 = 45;
 
-/// Maximum sum over joins of bins per fact holder times tested holder pairs.
+/// Maximum sum over joins of bins per fact table times tested pairs of a fact table and a register.
 /// A holder skips its own register only if the join has another register holder.
 /// With 63-bit match words this bounds accidental matches outside the span by `2^-32`.
 /// This is not a memory limit. A plan below it can need more memory than one machine has.
@@ -67,7 +67,7 @@ pub struct Join {
     pub weight: Weight,
 }
 
-/// How to bring join weights to the values of a fact holder.
+/// How to bring join weights to the values of a fact table.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// Choose by cost, preferring columns on a tie.
@@ -99,7 +99,7 @@ pub struct Query {
 /// The sizes of one join.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sizes {
-    /// Bins of one fact holder.
+    /// Bins of one fact table.
     pub bins: usize,
     /// Consecutive bins in each bucket, either four or eight.
     pub bucket: usize,
@@ -119,27 +119,44 @@ impl Sizes {
     }
 }
 
-/// A test vector in fact holder order, possibly leaving out one holder.
+/// A test vector over the fact tables in order, possibly leaving out those of one holder.
 /// Positions in the full list determine the dealers even after an omission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Batch {
-    facts: usize,
-    pub(crate) skip: Option<usize>,
+    /// Fact holders, each with `parts` tables. Part 0 of every holder comes first.
+    holders: usize,
+    parts: usize,
+    /// A position in the list of fact holders.
+    skip: Option<usize>,
 }
 
 impl Batch {
     pub(crate) fn len(self) -> usize {
-        self.facts - usize::from(self.skip.is_some())
+        self.parts * self.per_part()
     }
 
-    /// Whether the holder at position `f` in the full list takes part.
+    /// Tables of each part.
+    fn per_part(self) -> usize {
+        self.holders - usize::from(self.skip.is_some())
+    }
+
+    /// Whether the table at position `f` in the full list takes part.
     pub(crate) fn includes(self, f: usize) -> bool {
-        self.skip != Some(f)
+        self.skip != Some(f % self.holders)
     }
 
-    /// The position in the full list of a holder in this batch.
+    /// The position in the full list of a table in this batch.
     pub(crate) fn fact(self, index: usize) -> usize {
-        index + usize::from(self.skip.is_some_and(|f| index >= f))
+        let (part, i) = (index / self.per_part(), index % self.per_part());
+        part * self.holders + i + usize::from(self.skip.is_some_and(|f| i >= f))
+    }
+
+    /// The position in this batch of table `f` of the full list, if it takes part.
+    pub(crate) fn index(self, f: usize) -> Option<usize> {
+        let (part, i) = (f / self.holders, f % self.holders);
+        let before = usize::from(self.skip.is_some_and(|s| s < i));
+        self.includes(f)
+            .then(|| part * self.per_part() + i - before)
     }
 
     pub(crate) fn ranges(self, bins: usize, rows: bool, join: usize) -> [Range<usize>; 3] {
@@ -147,8 +164,8 @@ impl Batch {
             return super::party::thirds(self.len() * bins);
         }
         let start = |t: usize| {
-            let end = (t * self.facts).div_ceil(3);
-            (end - usize::from(self.skip.is_some_and(|f| f < end))) * bins
+            let end = (t * self.parts * self.holders).div_ceil(3);
+            (0..end).filter(|&f| self.includes(f)).count() * bins
         };
         let mut ranges = std::array::from_fn(|t| start(t)..start(t + 1));
         ranges.rotate_right(join % 3);
@@ -156,7 +173,7 @@ impl Batch {
     }
 }
 
-/// Fact holders with the same number of factors in a binary product.
+/// Fact tables with the same number of factors in a binary product.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Class {
     pub(crate) factors: usize,
@@ -168,16 +185,17 @@ pub(crate) struct Class {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tests {
     pub(crate) all: Batch,
-    /// For each holder number, the position of its omitted fact table.
+    /// For each holder number, its position in the list of fact holders if its tables are omitted.
     own: Vec<Option<usize>>,
     pub(crate) classes: Vec<Class>,
 }
 
 impl Tests {
-    fn new(join: &Join, facts: &[usize]) -> Tests {
+    fn new(join: &Join, fact_holders: &[usize], parts: usize) -> Tests {
         let count = join.register_rows.iter().filter(|&&n| n > 0).count();
         let all = Batch {
-            facts: facts.len(),
+            holders: fact_holders.len(),
+            parts,
             skip: None,
         };
         let mut own = vec![None; join.register_rows.len()];
@@ -185,10 +203,12 @@ impl Tests {
             factors,
             facts: vec![],
         });
-        for (f, &h) in facts.iter().enumerate() {
+        for f in 0..all.len() {
+            let position = f % fact_holders.len();
+            let h = fact_holders[position];
             let local = count > 1 && join.register_rows[h] > 0;
             if local {
-                own[h] = Some(f);
+                own[h] = Some(position);
             }
             classes[usize::from(!local)].facts.push(f);
         }
@@ -229,6 +249,86 @@ impl Query {
     }
 }
 
+/// Everything that the planner chooses for a query.
+struct Shape {
+    parts: usize,
+    rows: usize,
+    // Zero means weights go to individual rows.
+    columns: usize,
+    tests: Vec<Tests>,
+    sizes: Vec<Sizes>,
+}
+
+impl Shape {
+    /// The sizes for a number of tables per fact holder and of value columns, and their cost.
+    fn new(query: &Query, fact_holders: &[usize], parts: usize, columns: usize) -> (Shape, u128) {
+        let rows = rows_per_part(query, parts);
+        let tests: Vec<_> = query
+            .joins
+            .iter()
+            .map(|j| Tests::new(j, fact_holders, parts))
+            .collect();
+        // Placement depends only on the common fact limit. Evaluate the
+        // two starting sizes once for all joins.
+        let starts = [8, 4].map(|bucket| (bucket, buckets_for(rows, bucket)));
+        let mut words = 0;
+        let mut sizes = vec![];
+        for (join, tests) in query.joins.iter().zip(&tests) {
+            let (size, cost) = starts
+                .into_iter()
+                .map(|(bucket, buckets)| {
+                    join_sizes(join, rows, tests, columns, query.groups, bucket, buckets)
+                })
+                .min_by_key(|(_, cost)| *cost)
+                .expect("two bucket sizes");
+            sizes.push(size);
+            words += cost;
+        }
+        let mut cost = words;
+        if columns == 0 {
+            let facts = parts * fact_holders.len();
+            words += row_extra(query, facts, rows) as u128;
+            // With single rows a party deals for whole tables, and the busiest sets the time.
+            cost = words * 3 * facts.div_ceil(3) as u128 / facts as u128 + 4 * ROUND as u128;
+        }
+        let shape = Shape {
+            parts,
+            rows,
+            columns,
+            tests,
+            sizes,
+        };
+        (shape, cost)
+    }
+
+    /// Bins times tested register holders, summed over the fact tables and joins.
+    fn comparisons(&self) -> u128 {
+        let joins = self.sizes.iter().zip(&self.tests);
+        joins
+            .map(|(size, tests)| {
+                let pairs = size.steps.iter().map(|&(h, _)| tests.batch(h).len());
+                pairs.sum::<usize>() as u128 * size.bins as u128
+            })
+            .sum()
+    }
+
+    /// The same with only as many bins as rows.
+    fn fewest_tests(query: &Query, fact_holders: &[usize]) -> u128 {
+        let joins = query.joins.iter().map(|join| {
+            let tests = Tests::new(join, fact_holders, 1);
+            let registers = (0..join.register_rows.len()).filter(|&h| join.register_rows[h] > 0);
+            registers.map(|h| tests.batch(h).len()).sum::<usize>()
+        });
+        joins.sum::<usize>() as u128 * rows_per_part(query, 1) as u128
+    }
+}
+
+/// The largest row limit, divided over the tables of a holder.
+fn rows_per_part(query: &Query, parts: usize) -> usize {
+    let largest = query.fact_rows.iter().max().expect("there are holders");
+    largest.div_ceil(parts)
+}
+
 /// The public query, table sizes and run identifier agreed by all programs.
 /// An optional source hash also identifies what the rows were computed from.
 /// SPARQL plans include the exact query text and ordered group terms through this hash.
@@ -241,7 +341,10 @@ pub struct Plan {
     pub(crate) tests: Vec<Tests>,
     /// The holders with fact rows.
     pub(crate) fact_holders: Vec<usize>,
-    /// The largest row limit of a fact holder. All of them send this many rows.
+    /// How many fact tables each of them shares, one or three. With three, each computing party
+    /// deals for one table of each holder.
+    pub(crate) parts: usize,
+    /// Rows of one fact table, from the largest row limit. All of them have this size.
     pub(crate) rows: usize,
     pub(crate) run: [u8; 32],
     source: Option<[u8; 32]>,
@@ -262,6 +365,7 @@ impl Plan {
     /// Refuses plans with more than [`MAX_TESTS`] bin and register holder comparisons.
     /// Multiple joins require rows. One join without groups requires columns.
     /// With one grouped join [`Layout::Cheapest`] compares both layouts.
+    /// For rows it also compares one and three tables per fact holder.
     ///
     /// The run identifier picks the hash functions and is part of the digest that every message,
     /// commitment and seed is bound to. It must be random, used once, and unknown until all holders
@@ -300,7 +404,6 @@ impl Plan {
                 return refuse(format!("a holder has at most {MAX_ROWS} rows"));
             }
         }
-        let rows = *query.fact_rows.iter().max().expect("there are holders");
         let most = largest_total(&query);
         if most.is_none_or(|most| most >= u128::from(P)) {
             return refuse("the limits allow a total that is too large for the arithmetic");
@@ -309,80 +412,35 @@ impl Plan {
             return refuse("the threshold is too large");
         }
         let fact_holders: Vec<usize> = (0..holders).filter(|&h| query.fact_rows[h] > 0).collect();
-        let tests: Vec<_> = query
-            .joins
-            .iter()
-            .map(|j| Tests::new(j, &fact_holders))
-            .collect();
-        // Placement depends only on the common fact limit. Evaluate the
-        // two starting sizes once, even when comparing both layouts.
+        let columns = query.groups * query.sums();
+        let grouped = query.groups > 1;
+        let by_row = [(1, 0), (3, 0)];
+        let layouts = match (query.joins.len(), query.layout) {
+            (1, Layout::Cheapest) if grouped => &[(1, columns), by_row[0], by_row[1]][..],
+            (1, Layout::Cheapest | Layout::Columns) => &[(1, columns)],
+            _ => &by_row,
+        };
         // A table never has fewer bins than rows, so refuse some plans before the long sums.
-        let pairs: usize = query
-            .joins
-            .iter()
-            .zip(&tests)
-            .flat_map(|(join, tests)| {
-                let holders = 0..join.register_rows.len();
-                holders
-                    .filter(|&h| join.register_rows[h] > 0)
-                    .map(|h| tests.batch(h).len())
-            })
-            .sum();
-        if pairs as u64 * rows as u64 > MAX_TESTS {
+        if Shape::fewest_tests(&query, &fact_holders) > u128::from(MAX_TESTS) {
             return refuse_tests();
         }
-        let starts = [8, 4].map(|bucket| (bucket, buckets_for(rows, bucket)));
-        let best = |join: &Join, tests: &Tests, columns| {
-            starts
-                .into_iter()
-                .map(|(bucket, buckets)| {
-                    join_sizes(join, rows, tests, columns, query.groups, bucket, buckets)
-                })
-                .min_by_key(|(_, cost)| *cost)
-                .expect("two bucket sizes")
-        };
-        let (sizes, columns) = if query.joins.len() > 1 || query.layout == Layout::Rows {
-            let sizes = query
-                .joins
-                .iter()
-                .zip(&tests)
-                .map(|(join, tests)| best(join, tests, 0).0)
-                .collect();
-            (sizes, 0)
-        } else {
-            let columns = query.groups * query.sums();
-            let single = |columns| best(&query.joins[0], &tests[0], columns);
-            let (by_bin, words) = single(columns);
-            if query.groups > 1 && query.layout == Layout::Cheapest {
-                let (by_row, cost) = single(0);
-                if cost + (row_extra(&query, fact_holders.len(), rows) as u128) < words {
-                    (vec![by_row], 0)
-                } else {
-                    (vec![by_bin], columns)
-                }
-            } else {
-                (vec![by_bin], columns)
-            }
-        };
-        let comparisons = sizes
+        let shape = layouts
             .iter()
-            .zip(&tests)
-            .try_fold(0u64, |total, (size, tests)| {
-                let pairs = size.steps.iter().try_fold(0u64, |pairs, &(h, _)| {
-                    pairs.checked_add(tests.batch(h).len() as u64)
-                })?;
-                total.checked_add(pairs.checked_mul(size.bins as u64)?)
-            });
-        if comparisons.is_none_or(|n| n > MAX_TESTS) {
+            .map(|&(parts, columns)| Shape::new(&query, &fact_holders, parts, columns))
+            .filter(|(shape, _)| shape.comparisons() <= u128::from(MAX_TESTS))
+            // The first of the cheapest.
+            .min_by_key(|(_, cost)| *cost);
+        let Some((shape, _)) = shape else {
             return refuse_tests();
-        }
+        };
         Ok(Plan {
             query,
-            sizes,
-            columns,
-            tests,
+            sizes: shape.sizes,
+            columns: shape.columns,
+            tests: shape.tests,
             fact_holders,
-            rows,
+            parts: shape.parts,
+            rows: shape.rows,
             run,
             source: None,
         })
@@ -422,6 +480,7 @@ impl Plan {
     pub fn tested(&self, join: usize) -> Vec<(usize, usize)> {
         let mut pairs = vec![];
         if let Some(size) = self.sizes.get(join) {
+            // The tables of one holder are tested with the same registers.
             for (f, &fact) in self.fact_holders.iter().enumerate() {
                 for &(holder, _) in &size.steps {
                     if self.tests[join].batch(holder).includes(f) {
@@ -499,9 +558,22 @@ impl Plan {
         spread_len(self.rows, self.query.groups, self.sizes[join].bins)
     }
 
-    /// The party missing the row weights of fact holder number f.
+    /// The number of fact tables. Table `f` is part `f / n` of fact holder `f % n`, if there
+    /// are `n` fact holders.
+    pub(crate) fn facts(&self) -> usize {
+        self.parts * self.fact_holders.len()
+    }
+
+    /// The positions of the fact tables of a holder, part by part.
+    pub(crate) fn facts_of(&self, holder: usize) -> Vec<usize> {
+        let position = self.fact_holders.binary_search(&holder);
+        let count = self.fact_holders.len();
+        position.map_or(vec![], |i| (i..self.facts()).step_by(count).collect())
+    }
+
+    /// The party missing the row weights of fact table number f.
     pub(crate) fn block(&self, f: usize) -> usize {
-        3 * f / self.fact_holders.len()
+        3 * f / self.facts()
     }
 
     /// The roles A, B, C for spreading and then bringing the rows into their last order.
@@ -535,7 +607,7 @@ impl Plan {
     /// A final line gives the selected layout even when the choice was automatic.
     /// Use [`digest_hex`] for the bytes in hash order.
     pub fn digest(&self) -> [u64; 4] {
-        let mut text = format!("sparq-mpc/three-party-plan/5\0{}", self.to_text());
+        let mut text = format!("sparq-mpc/three-party-plan/6\0{}", self.to_text());
         for sizes in &self.sizes {
             text += &format!("sizes {} {}", sizes.bins, sizes.bucket);
             for (holder, step) in &sizes.steps {
@@ -543,10 +615,10 @@ impl Plan {
             }
             text += "\n";
         }
-        text += if self.needs_rows() {
-            "layout rows\n"
+        text += &if self.needs_rows() {
+            format!("layout rows {}\n", self.parts)
         } else {
-            "layout columns\n"
+            "layout columns\n".to_string()
         };
         words(&Sha256::digest(text))
     }
@@ -600,7 +672,8 @@ impl Plan {
     /// Empty lines and lines that start with `#` are skipped. `groups` is 1 if it is left out.
     ///
     /// The text has no version. A text from an older build is read and gets the sizes of this
-    /// build. Programs of different builds then have different digests and do not start.
+    /// build. If two builds pick other sizes or use another version of the digest, their
+    /// programs have different digests and do not start.
     pub fn from_text(text: &str) -> Result<Plan, MpcError> {
         let mut layout = None;
         let (mut fact, mut joins, mut groups) = (None, vec![], None);
@@ -793,7 +866,7 @@ pub(super) fn cost(
         with = n as u128 * columns as u128;
     } else {
         // Count the local columns even for a holder with no store.
-        let local = tests.own.iter().flatten().count();
+        let local = tests.all.parts * tests.own.iter().flatten().count();
         words += 2 * local * if columns == 0 { sizes.bins } else { columns };
     }
     if columns == 0 {
@@ -805,14 +878,23 @@ pub(super) fn cost(
     (words + if together { with } else { without }, together)
 }
 
-/// Costs independent of bin count when comparing layouts for one
-/// grouped join. Include both maps, the product and marker selection.
+/// Words for single rows that do not depend on the bin count: values, last maps, products and
+/// marker selection. With more than three joins, products that come before the last are left out.
 pub(super) fn row_extra(query: &Query, facts: usize, rows: usize) -> usize {
-    let (g, h) = (query.groups, query.sums());
-    let w = rows + g;
-    let input = 2 * h * w + 2 * w.div_ceil(2) + 2 * g.div_ceil(2);
-    let products = w * (2 * (1 + h) + h);
-    facts * (input + products + 3 * h * w) + 4 * ROUND
+    let (g, h, joins) = (query.groups, query.sums(), query.joins.len());
+    let weights = if joins > 3 { joins.div_ceil(4) } else { joins };
+    let w = rows + if g > 1 { g } else { 0 };
+    let input = 2 * h * w + joins * 2 * w.div_ceil(2);
+    // Shares for each set of at least two factors, with at most one last factor.
+    let sets = (1 << weights) - 1 - weights + h * ((1 << weights) - 1);
+    // Without groups the share of the full product is one number for all rows.
+    let products = w * (2 * (weights + h) + sets - usize::from(g == 1));
+    let markers = if g > 1 {
+        2 * g.div_ceil(2) + 3 * h * w
+    } else {
+        0
+    };
+    facts * (input + products + markers)
 }
 
 fn join_sizes(
@@ -960,7 +1042,7 @@ fn ln_sum(range: Range<usize>, term: impl Fn(usize) -> f64 + Sync) -> f64 {
 /// Log base two of a bound on dependent register rows or a placed row of a
 /// nonmember in their span. Assume uniform distinct candidates and independent
 /// random rows. Placement uses only the candidates. Count only the fact
-/// holders tested against this store. A row set to zero for a local match
+/// tables tested against this store. A row set to zero for a local match
 /// needs no nonmember bound.
 ///
 /// Cut a nonempty zero sum at every gap in its windows. The sides share no
@@ -975,7 +1057,7 @@ fn ln_sum(range: Range<usize>, term: impl Fn(usize) -> f64 + Sync) -> f64 {
 /// For 0 < θ ≤ ln 2, min(1,2^(N−v)) ≤ exp(θ(N−v)). Sampling two different
 /// buckets per key gives E exp(θN) ≤ exp(λn(exp(θ)−1)), λ = 2 keys / M.
 /// Write g = cθ−λ(exp(θ)−1) > 0. Sum over at most M = buckets starts and
-/// n ≥ 1 to get M exp(−θ(124−c))/(exp(g)−1). Each of F tested fact holders
+/// n ≥ 1 to get M exp(−θ(124−c))/(exp(g)−1). Each of F tested fact tables
 /// has at most l = bucket rows per bucket. The extra row has F l n possible
 /// places, giving F l M exp(−θ(124−c)) exp(g)/(exp(g)−1)^2. Minimise the sum.
 pub fn store_bound(
@@ -983,9 +1065,9 @@ pub fn store_bound(
     buckets: usize,
     bucket: usize,
     step: usize,
-    fact_holders: usize,
+    fact_tables: usize,
 ) -> f64 {
-    window_bound(keys, buckets, bucket, step, fact_holders, 128)
+    window_bound(keys, buckets, bucket, step, fact_tables, 128)
 }
 
 fn window_bound(
@@ -1127,7 +1209,7 @@ mod tests {
         let plan = Plan::new(q, [1; 32]).unwrap();
         assert!(plan.needs_rows());
         assert!(plan.query.groups > plan.sizes()[0].bins);
-        assert_eq!(plan.spread(0), 3 + plan.query.groups);
+        assert_eq!(plan.spread(0), plan.rows + plan.query.groups);
         assert_eq!(plan.spread(0), plan.wide_rows());
     }
 
@@ -1315,6 +1397,76 @@ mod tests {
     }
 
     #[test]
+    fn three_tables_per_holder_only_where_they_even_out_the_load() {
+        let plan = |holders: usize, rows, groups, joins| {
+            let join = Join {
+                register_rows: vec![rows; holders],
+                weight: Weight::Once,
+            };
+            let q = Query {
+                layout: Layout::Cheapest,
+                fact_rows: vec![rows; holders],
+                joins: vec![join; joins],
+                groups,
+                max_value: 100,
+                output: Output::Above(5),
+            };
+            Plan::new(q, [0; 32]).unwrap()
+        };
+        for (holders, parts) in [(1, 3), (2, 3), (3, 1), (4, 3), (6, 1)] {
+            for (groups, joins) in [(16, 1), (1, 2), (16, 2)] {
+                let p = plan(holders, 1 << 16, groups, joins);
+                assert!(p.needs_rows());
+                assert_eq!(p.parts, parts, "{holders} holders, {groups} groups");
+                assert_eq!(p.rows, (1usize << 16).div_ceil(parts));
+                assert_eq!(p.facts(), parts * holders);
+                // Every party deals for as many tables as the others.
+                let mut dealt = [0; 3];
+                (0..p.facts()).for_each(|f| dealt[p.block(f)] += 1);
+                assert_eq!(dealt, [p.facts() / 3; 3]);
+                // Every store is safe for all tables tested against it, with the smallest step.
+                let tested = parts * if holders == 1 { 1 } else { holders - 1 };
+                for size in p.sizes() {
+                    assert_eq!(size.steps.len(), holders);
+                    for &(_, step) in &size.steps {
+                        let bound =
+                            |q| store_bound(1 << 16, size.buckets(), size.bucket, q, tested);
+                        assert!(bound(step) <= MAX_LOG_FAILURE);
+                        assert!(bound(step - 1) > MAX_LOG_FAILURE);
+                    }
+                }
+            }
+        }
+        // Summing by bin divides every table evenly already.
+        assert_eq!(plan(2, 1 << 16, 1, 1).parts, 1);
+    }
+
+    #[test]
+    fn a_batch_numbers_the_tables_of_the_other_holders() {
+        for holders in 1..5 {
+            for parts in [1, 3] {
+                for skip in (0..holders).map(Some).chain([None]) {
+                    let batch = Batch {
+                        holders,
+                        parts,
+                        skip,
+                    };
+                    let kept: Vec<_> = (0..parts * holders)
+                        .filter(|f| skip != Some(f % holders))
+                        .collect();
+                    assert_eq!(batch.len(), kept.len());
+                    for (i, &f) in kept.iter().enumerate() {
+                        assert_eq!((batch.fact(i), batch.index(f)), (f, Some(i)));
+                    }
+                    for f in (0..parts * holders).filter(|f| !kept.contains(f)) {
+                        assert!(!batch.includes(f) && batch.index(f).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn placement_matches_the_direct_sum() {
         let choose =
             |n: usize, k: usize| (1..=k).fold(1.0, |x, i| x * (n + 1 - i) as f64 / i as f64);
@@ -1417,7 +1569,8 @@ mod tests {
         q.groups = 88;
         let p = Plan::new(q.clone(), [0; 32]).unwrap();
         let price = |columns| cost(&p.sizes[0], &q.joins[0], &p.tests[0], columns, p.spread(0)).0;
-        assert_eq!(price(176), price(0) + row_extra(&q, 12, 64) as u128);
+        let by_row = price(0) + (row_extra(&q, 12, 64) + 4 * ROUND) as u128;
+        assert_eq!(price(176), by_row);
         assert!(!p.needs_rows());
         q.groups += 1;
         assert!(Plan::new(q, [0; 32]).unwrap().needs_rows());
@@ -1455,7 +1608,7 @@ mod tests {
             register_rows: vec![1; MAX_HOLDERS],
             weight: Weight::Pairs { max_amount: 1 },
         };
-        let tests = Tests::new(&j, &(0..MAX_HOLDERS).collect::<Vec<_>>());
+        let tests = Tests::new(&j, &(0..MAX_HOLDERS).collect::<Vec<_>>(), 1);
         let sizes = Sizes {
             bins: MAX_ROWS,
             bucket: 8,

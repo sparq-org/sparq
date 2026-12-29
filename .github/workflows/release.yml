@@ -495,7 +495,7 @@ jobs:
           - { os: ubuntu-latest, label: x64-linux, soft: true }
           - { os: ubuntu-24.04-arm, label: arm64-linux, soft: true }
           # macOS/Windows: native bundlers documented-untested this pass -> SOFT (non-fatal).
-          - { os: macos-14, label: arm64-darwin, soft: true }
+          - { os: macos-15, label: arm64-darwin, soft: true }
           - { os: macos-15-intel, label: x64-darwin, soft: true }
           - { os: windows-latest, label: win-x64, soft: true }
     steps:

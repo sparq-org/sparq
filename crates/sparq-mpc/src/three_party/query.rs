@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use super::holder::{pack, unpack, Commit, TableCommitment};
 use super::math::{add, cross_sum, sub, Stream, CHUNK, MASK, P};
-use super::net::Link;
+use super::net::{at_the_same_time, Link};
 use super::party::{finish_open, finish_reshare, thirds, Field, Party, Round, Traffic};
 use super::plan::{stage_parts, Batch, Output, Plan, Weight};
 use super::reorder::{validate, SplitMap};
@@ -43,13 +43,13 @@ pub struct Phase {
 }
 
 /// XOR parts of one register store.
-struct Register {
+pub(super) struct Register {
     matches: Field,
     amounts: Option<(usize, Field)>,
 }
 
-/// The shares of one fact holder.
-struct Fact {
+/// The shares of one fact table.
+pub(super) struct Fact {
     /// For each join, two XOR words per bin.
     rows: Vec<Field>,
     values: Field,
@@ -75,6 +75,14 @@ pub struct Outcome {
 }
 
 /// Runs the plan. `holders[h]` leads to holder `h`.
+///
+/// All links are read at the same time. So an error of one holder is returned only after all others
+/// have sent their inputs or closed their links, and a holder that stays silent keeps the party
+/// waiting. Set a time limit outside if this matters.
+///
+/// Call this from an ordinary thread. The work then uses the global thread pool of rayon. On a
+/// worker thread of rayon, also inside `ThreadPool::install`, the result is the same but the links are
+/// read one after another, which is slower.
 pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outcome, MpcError> {
     if holders.len() != plan.holders() {
         return Err(MpcError::Protocol(
@@ -259,86 +267,29 @@ impl Receiver<'_> {
 
 type Inputs = (Vec<Vec<Register>>, Vec<Fact>, Vec<Vec<TableCommitment>>);
 
-fn receive_inputs(
+/// Receives the inputs of all holders. Their links are read at the same time, so an error of one
+/// holder is returned only after all others have sent their inputs or closed their links.
+pub(super) fn receive_inputs(
     party: &mut Party,
     plan: &Plan,
     holders: &mut [Link],
 ) -> Result<Inputs, MpcError> {
-    let query = plan.query();
-    let mut registers: Vec<Vec<Register>> = query.joins.iter().map(|_| vec![]).collect();
-    let mut facts = vec![];
+    let (id, digest) = (party.id, plan.digest());
+    let inputs = at_the_same_time(holders.iter_mut().enumerate(), |(holder, link)| {
+        receive_holder(id, plan, digest, holder, link)
+    })?;
+    let mut registers: Vec<Vec<Register>> = plan.query().joins.iter().map(|_| vec![]).collect();
+    let mut facts: Vec<_> = (0..plan.facts()).map(|_| None).collect();
     let mut commitments = vec![];
-    let digest = plan.digest();
-    for (holder, link) in holders.iter_mut().enumerate() {
-        let before = link.received_bytes();
-        let head = link.receive(13)?;
-        if head[..4] != digest || head[4] != holder as u64 {
-            return Err(MpcError::Protocol(
-                "a holder has another plan or the wrong number".into(),
-            ));
+    for input in inputs {
+        for (join, register) in input.registers {
+            registers[join].push(register);
         }
-        let seed =
-            |at: usize| Stream::new(head[at..at + 4].try_into().expect("four words"), &digest);
-        let id = party.id;
-        let mut from = Receiver {
-            id,
-            link,
-            own: seed(5),
-            after: seed(9),
-            commits: None,
-        };
-        let mut mine = vec![];
-        let mut begin = |from: &mut Receiver, table: Option<usize>| {
-            let next = table.map(|table| {
-                let own = Commit::new(&digest, holder, table, id, &from.own.bits(4));
-                [
-                    own,
-                    Commit::new(&digest, holder, table, (id + 1) % 3, &from.after.bits(4)),
-                ]
-            });
-            mine.extend(std::mem::replace(&mut from.commits, next).map(|c| c.map(Commit::finish)));
-        };
-        for (join, sizes) in plan.sizes.iter().enumerate() {
-            let Some(step) = sizes.step(holder) else {
-                continue;
-            };
-            begin(&mut from, Some(join));
-            let len = store::length(sizes.buckets(), step);
-            let matches = from.column(len, true)?;
-            let amounts = if let Some(bits) = query.joins[join].bits(holder) {
-                let packed = from.column(len.div_ceil(64 / bits), true)?;
-                Some((
-                    bits,
-                    packed.map_parts(|words| {
-                        (0..len).map(|i| store::unpack(words, i, bits)).collect()
-                    }),
-                ))
-            } else {
-                None
-            };
-            registers[join].push(Register { matches, amounts });
+        for (f, fact) in input.facts {
+            facts[f] = Some(fact);
         }
-        if query.fact_rows[holder] > 0 {
-            begin(&mut from, Some(query.joins.len()));
-            facts.push(receive_fact(plan, facts.len(), &mut from)?);
-        }
-        begin(&mut from, None);
-        let list = link.receive(12 * mine.len())?;
-        let list: Vec<TableCommitment> = list
-            .chunks_exact(12)
-            .map(|c| std::array::from_fn(|part| std::array::from_fn(|i| c[4 * part + i])))
-            .collect();
-        if !list
-            .iter()
-            .zip(&mine)
-            .all(|(all, two)| all[id] == two[0] && all[(id + 1) % 3] == two[1])
-        {
-            return Err(MpcError::Protocol(
-                "the shares of a holder do not match its commitments".into(),
-            ));
-        }
-        commitments.push(list);
-        party.input_bytes += link.received_bytes() - before;
+        commitments.push(input.commitments);
+        party.input_bytes += input.bytes;
     }
     let all: Vec<u64> = commitments
         .iter()
@@ -348,10 +299,109 @@ fn receive_inputs(
     // The first messages that depend on the shares look random whatever the shares are, so the
     // comparison can go with them. Nothing is opened before it.
     party.compare_next(&all, "the holders gave the parties different commitments");
-    Ok((registers, facts, commitments))
+    let facts = facts
+        .into_iter()
+        .map(|f| f.expect("each table has a holder"));
+    Ok((registers, facts.collect(), commitments))
 }
 
-fn receive_fact(plan: &Plan, f: usize, from: &mut Receiver) -> Result<Fact, MpcError> {
+/// What one holder shares with this party.
+struct HolderInput {
+    /// Its parts of the registers, with the join of each.
+    registers: Vec<(usize, Register)>,
+    /// Its fact tables, with the number of each.
+    facts: Vec<(usize, Fact)>,
+    commitments: Vec<TableCommitment>,
+    bytes: u64,
+}
+
+fn receive_holder(
+    id: usize,
+    plan: &Plan,
+    digest: [u64; 4],
+    holder: usize,
+    link: &mut Link,
+) -> Result<HolderInput, MpcError> {
+    let query = plan.query();
+    let before = link.received_bytes();
+    let head = link.receive(13)?;
+    if head[..4] != digest || head[4] != holder as u64 {
+        return Err(MpcError::Protocol(
+            "a holder has another plan or the wrong number".into(),
+        ));
+    }
+    let seed = |at: usize| Stream::new(head[at..at + 4].try_into().expect("four words"), &digest);
+    let mut from = Receiver {
+        id,
+        link,
+        own: seed(5),
+        after: seed(9),
+        commits: None,
+    };
+    let mut mine = vec![];
+    let mut begin = |from: &mut Receiver, table: Option<usize>| {
+        let next = table.map(|table| {
+            let own = Commit::new(&digest, holder, table, id, &from.own.bits(4));
+            [
+                own,
+                Commit::new(&digest, holder, table, (id + 1) % 3, &from.after.bits(4)),
+            ]
+        });
+        mine.extend(std::mem::replace(&mut from.commits, next).map(|c| c.map(Commit::finish)));
+    };
+    let mut registers = vec![];
+    for (join, sizes) in plan.sizes.iter().enumerate() {
+        let Some(step) = sizes.step(holder) else {
+            continue;
+        };
+        begin(&mut from, Some(join));
+        let len = store::length(sizes.buckets(), step);
+        let matches = from.column(len, true)?;
+        let amounts = if let Some(bits) = query.joins[join].bits(holder) {
+            let packed = from.column(len.div_ceil(64 / bits), true)?;
+            Some((
+                bits,
+                packed.map_parts(|words| (0..len).map(|i| store::unpack(words, i, bits)).collect()),
+            ))
+        } else {
+            None
+        };
+        registers.push((join, Register { matches, amounts }));
+    }
+    let mut facts = vec![];
+    for (part, f) in plan.facts_of(holder).into_iter().enumerate() {
+        begin(&mut from, Some(query.joins.len() + part));
+        facts.push((f, receive_fact(plan, holder, f, &mut from)?));
+    }
+    begin(&mut from, None);
+    let list = link.receive(12 * mine.len())?;
+    let commitments: Vec<TableCommitment> = list
+        .chunks_exact(12)
+        .map(|c| std::array::from_fn(|part| std::array::from_fn(|i| c[4 * part + i])))
+        .collect();
+    if !commitments
+        .iter()
+        .zip(&mine)
+        .all(|(all, two)| all[id] == two[0] && all[(id + 1) % 3] == two[1])
+    {
+        return Err(MpcError::Protocol(
+            "the shares of a holder do not match its commitments".into(),
+        ));
+    }
+    Ok(HolderInput {
+        registers,
+        facts,
+        commitments,
+        bytes: link.received_bytes() - before,
+    })
+}
+
+fn receive_fact(
+    plan: &Plan,
+    holder: usize,
+    f: usize,
+    from: &mut Receiver,
+) -> Result<Fact, MpcError> {
     let mut keys = vec![];
     for sizes in &plan.sizes {
         keys.push(from.column(2 * sizes.bins, true)?);
@@ -366,7 +416,7 @@ fn receive_fact(plan: &Plan, f: usize, from: &mut Receiver) -> Result<Fact, MpcE
     let values = from.column(len, false)?;
     let mut own = vec![];
     for (join, size) in plan.sizes.iter().enumerate() {
-        if plan.own_amounts(plan.fact_holders[f], join) {
+        if plan.own_amounts(holder, join) {
             let len = if plan.needs_rows() {
                 size.bins
             } else {

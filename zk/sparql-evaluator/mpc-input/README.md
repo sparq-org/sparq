@@ -49,7 +49,7 @@ either, so a verifier has to build and approve one. The ignored test
 
 ## What the relation checks
 
-Version 1 uses plan digest `/5` and the engine's
+Version 1 uses plan digest `/6` and the engine's
 [binary store encoding](../../../research/mpc-three-party-engine.md#messages-of-a-holder-and-the-relation-enc).
 A fact table has `B = sizes.bins` bins. Each bucket holds `sizes.bucket` consecutive
 bins. The table must have exactly `M = B / sizes.bucket` full buckets, with `M ≥ 2`.

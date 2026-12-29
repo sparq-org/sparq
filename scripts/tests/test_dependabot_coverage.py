@@ -41,6 +41,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
 
+# Dependabot security updates do not need an entry, so these still get them.
+_NOIR_PINNED = (
+    "its only direct dependencies are pinned Noir and Barretenberg packages, which "
+    "move by hand together with that toolchain."
+)
+
 # Directories deliberately NOT given a Dependabot entry, each with the reason it is
 # out of scope. Every path here is asserted to still exist (see
 # test_exclusions_are_not_stale), so a stale entry fails loudly instead of silently
@@ -56,6 +62,14 @@ EXCLUDED_NPM_ROOTS = {
         "implementation IS the oracle being differentiated against, so an "
         "automatic bump silently changes the reference. Not shipped to users."
     ),
+    "/crates/sparq-lws-core/tests/fixtures/crdt-interop": (
+        "interoperability fixture for the collaboration relay; the pinned JavaScript "
+        "clients are the peers under test, so they move together with a run of that "
+        "ignored test, which no pull request check runs. Not shipped to users."
+    ),
+    "/js/zk-query": _NOIR_PINNED,
+    "/js/zk-result": _NOIR_PINNED,
+    "/zk/noir-query/compiler-agreement": _NOIR_PINNED,
 }
 
 # Registry namespace this repo publishes its own images under. A base outside it is

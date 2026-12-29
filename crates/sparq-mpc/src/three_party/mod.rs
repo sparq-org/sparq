@@ -9,6 +9,8 @@
 //!
 //! Each key has two candidate buckets. Each bucket has four or eight bins
 //! sharing one store window. [`Layout`] controls the choice of columns or individual rows.
+//! With individual rows a fact holder shares one table or three smaller ones, whichever
+//! spreads the work better over the parties. The plan fixes this number for all holders.
 //! A fact [`Opening`] includes its private placement of keys in bins.
 //! The parties test all fact and register holder pairs
 //! except a holder against itself when the join has several register holders. A sole

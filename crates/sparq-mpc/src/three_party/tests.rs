@@ -799,6 +799,147 @@ fn programs_find_each_other_over_tcp() {
     });
 }
 
+/// The two ends of a link over TCP. The second is the plain stream.
+fn tcp_pair() -> (Link, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let far = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (Link::tcp(listener.accept().unwrap().0).unwrap(), far)
+}
+
+/// More words than the buffers of a TCP connection take while nobody reads it.
+const MANY: usize = 1 << 21;
+
+#[test]
+fn tasks_at_the_same_time_keep_their_order_and_the_first_error() {
+    use net::at_the_same_time;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let started = AtomicUsize::new(0);
+    let ended = AtomicUsize::new(0);
+    let run = |failing: &[usize]| {
+        let all = started.load(SeqCst) + 4;
+        at_the_same_time(0..4, |i| {
+            // Every task waits for all others, so they have to run together.
+            started.fetch_add(1, SeqCst);
+            let begin = std::time::Instant::now();
+            while started.load(SeqCst) < all {
+                assert!(begin.elapsed().as_secs() < 60, "the tasks run in turn");
+                std::thread::yield_now();
+            }
+            ended.fetch_add(1, SeqCst);
+            match failing.contains(&i) {
+                true => Err(MpcError::Protocol(format!("task {i}"))),
+                false => Ok(10 * i),
+            }
+        })
+    };
+    assert_eq!(run(&[]).unwrap(), [0, 10, 20, 30]);
+    assert!(run(&[3, 1]).unwrap_err().to_string().contains("task 1"));
+    assert!(run(&[0, 2]).unwrap_err().to_string().contains("task 0"));
+    assert_eq!(ended.into_inner(), 12);
+    assert!(at_the_same_time(0..0, |_| Ok(())).unwrap().is_empty());
+}
+
+#[test]
+fn a_worker_thread_does_the_tasks_itself() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    let threads = pool.unwrap().install(|| {
+        let here = std::thread::current().id();
+        let tasks = net::at_the_same_time(0..3, |_| Ok(std::thread::current().id()));
+        tasks.unwrap().into_iter().map(|id| id == here).collect()
+    });
+    let threads: Vec<bool> = threads;
+    assert_eq!(threads, [true; 3]);
+}
+
+/// One neighbour sends nothing until the other has written a long message.
+#[test]
+fn a_silent_neighbour_does_not_hold_up_the_other() {
+    use std::io::{Read, Write};
+    for silent in [0, 1] {
+        let ((next, a), (previous, b)) = (tcp_pair(), tcp_pair());
+        let mut far = [a, b];
+        for (stream, id) in far.iter_mut().zip([1u64, 2]) {
+            let hello = [9, 5, 5, 5, 5, id, 1, 2, 3, 4];
+            stream
+                .write_all(&hello.map(u64::to_le_bytes).concat())
+                .unwrap();
+        }
+        let mut party = Party::connect(0, next, previous, [5; 4]).unwrap();
+        for stream in &mut far {
+            stream.read_exact(&mut [0; 80]).unwrap();
+            stream.set_write_timeout(Some(SOON)).unwrap();
+        }
+        let round = Round {
+            from_next: [1, MANY][silent],
+            from_previous: [MANY, 1][silent],
+            ..Round::default()
+        };
+        std::thread::scope(|scope| {
+            let heard = scope.spawn(|| party.exchange(round));
+            let long = [&[MANY as u64][..], &vec![6; MANY]].concat();
+            let long: Vec<u8> = long.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let written = far[1 - silent].write_all(&long);
+            if written.is_err() {
+                // Ends the exchange, so that the test fails and does not hang.
+                far[1 - silent].shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            far[silent]
+                .write_all(&[1u64, 7].map(u64::to_le_bytes).concat())
+                .unwrap();
+            written.expect("the party reads the long message meanwhile");
+            let mut heard = heard.join().unwrap().unwrap();
+            let words = [heard.next(MANY), heard.previous(MANY)];
+            assert_eq!(words[silent], [7]);
+            assert_eq!(words[1 - silent], vec![6; MANY]);
+        });
+    }
+}
+
+/// The first holder sends nothing until the second has written all its shares.
+#[test]
+fn a_silent_holder_does_not_hold_up_the_others() {
+    let tables = Tables {
+        fact: vec![vec![(vec![1], 0, 5)], vec![]],
+        registers: vec![vec![vec![], vec![(1, 0)]]],
+    };
+    let mut query = tables.query(&[Weight::Once], 1, Output::Total);
+    query.joins[0].register_rows[1] = MANY / 2;
+    let plan = Plan::new(query, [3; 32]).unwrap();
+    let rows = tables.rows();
+    let (plan, rows) = (&plan, &rows);
+    // The part that a holder sends word by word goes to parties 1 and 2.
+    let (first, first_far) = tcp_pair();
+    let (second, second_far) = tcp_pair();
+    let [(next, mut at_next), (previous, mut at_previous)] = [(); 2].map(|()| Link::pair());
+    let hello = |id| [&plan.digest()[..], &[id, 1, 2, 3, 4]].concat();
+    at_next.send(hello(2)).unwrap();
+    at_previous.send(hello(0)).unwrap();
+    let mut party = Party::connect(1, next, previous, plan.digest()).unwrap();
+    std::thread::scope(|scope| {
+        let received = scope.spawn(move || {
+            query::receive_inputs(&mut party, plan, &mut [first, second])
+                .map(|(registers, facts, _)| (registers[0].len(), facts.len()))
+        });
+        let share = |holder: usize, stream| {
+            let [(a, _x), (b, _y)] = [(); 2].map(|()| Link::pair());
+            let mut links = [a, Link::tcp(stream).unwrap(), b];
+            share_rows(plan, holder, &rows[holder], &mut links).unwrap();
+            let [_, link, _] = links;
+            assert!(link.sent_bytes() > 0);
+            link.finish().unwrap();
+        };
+        let (done, second_done) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            share(1, second_far);
+            done.send(()).unwrap();
+        });
+        let in_time = second_done.recv_timeout(SOON);
+        share(0, first_far);
+        assert_eq!(received.join().unwrap().unwrap(), (1, 1));
+        in_time.expect("the party reads the second holder meanwhile");
+    });
+}
+
 #[test]
 fn a_party_does_not_wait_for_ever_or_for_the_wrong_programs() {
     use std::io::Write;
@@ -1454,9 +1595,14 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
     } else {
         0
     };
-    let facts: Vec<_> = (0..plan.holders())
+    let fact_holders: Vec<_> = (0..plan.holders())
         .filter(|&h| plan.query.fact_rows[h] > 0)
         .collect();
+    // The holder of each fact table: part 0 of every holder, then part 1, then part 2.
+    assert!(plan.parts == 1 || rows && plan.parts == 3);
+    let facts = fact_holders.repeat(plan.parts);
+    let largest = *plan.query.fact_rows.iter().max().unwrap();
+    assert_eq!(plan.rows, largest.div_ceil(plan.parts));
     let mut products = vec![];
     let mut tests = [[[0; 3]; 3]; 3];
     let mut inputs = vec![[15; 3]; plan.holders()]; // header and two lengths
@@ -1487,7 +1633,7 @@ fn expected_links(plan: &Plan) -> (Vec<Links>, Vec<[usize; 3]>) {
             .collect();
         let local = |h| registers.len() > 1 && registers.contains(&h);
         let mut tested = vec![];
-        for &f in &facts {
+        for &f in &fact_holders {
             for &h in &registers {
                 if f != h || registers.len() == 1 {
                     tested.push((f, h));
@@ -1667,6 +1813,42 @@ fn row_plans_match_every_link() {
     }
 }
 
+#[test]
+fn three_tables_per_holder_give_every_party_the_same_load() {
+    let mut rng = Stream::for_test(91);
+    for facts in [1, 2, 4] {
+        for (joins, groups) in [(1, 3), (2, 1), (3, 3)] {
+            let register = vec![6; facts];
+            let tables = random_tables(
+                &mut rng,
+                &vec![9; facts],
+                &vec![register.as_slice(); joins],
+                5,
+                groups,
+            );
+            let mut query = tables.query(
+                &[PAIRS, Weight::Once, PAIRS][..joins],
+                groups,
+                Output::Above(20),
+            );
+            query.layout = Layout::Rows;
+            // Large enough for the planner to choose three tables.
+            query.fact_rows.fill(600);
+            let plan = Plan::new(query, [82; 32]).unwrap();
+            assert_eq!((plan.parts, plan.rows), (3, 200));
+            check_layout(&tables, &plan);
+            let (rounds, _) = expected_links(&plan);
+            // The threshold takes the last three rounds.
+            for round in &rounds[..rounds.len() - 3] {
+                let sent = round.map(|links| links.iter().sum::<usize>());
+                let received = [0, 1, 2].map(|p| round.iter().map(|links| links[p]).sum::<usize>());
+                assert!(sent[0] > 0);
+                assert_eq!((sent, received), ([sent[0]; 3], [sent[0]; 3]));
+            }
+        }
+    }
+}
+
 fn check_links(tables: &Tables, query: Query) {
     let auto = Plan::new(query.clone(), [82; 32]).unwrap();
     if query.joins.len() == 1 && query.groups > 1 {
@@ -1737,7 +1919,8 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
             assert_eq!(actual[3 + f][p].iter().sum::<usize>(), input[p]);
         }
     }
-    if joins != 1 || groups == 1 {
+    let rows = plan.needs_rows();
+    if !rows && groups == 1 {
         return 0;
     }
 
@@ -1749,32 +1932,37 @@ fn check_layout(tables: &Tables, plan: &Plan) -> usize {
         .flatten()
         .map(|n| n - 1)
         .sum::<usize>();
-    let f = plan.fact_holders.len();
-    let size = &plan.sizes[0];
-    let headers = 3 * (13 * facts + 12 * (f + size.steps.len()));
-    let opened = rounds[rounds.len() - 3..]
-        .iter()
-        .flatten()
-        .flatten()
-        .sum::<usize>();
+    let f = plan.fact_holders.len() * plan.parts;
+    let stores: usize = plan.sizes.iter().map(|size| size.steps.len()).sum();
+    let headers = 3 * (13 * facts + 12 * (f + stores));
+    let mut opening = vec![];
+    open_words(&mut opening, groups, query.output);
+    let opened: usize = opening.iter().flatten().flatten().sum();
     let words = sent - headers - 24 - opened;
-    let rows = plan.needs_rows();
-    let columns = if rows { 0 } else { groups * plan.sums() };
+    if rows {
+        let variable: u128 = (0..joins)
+            .map(|j| {
+                let (size, tests) = (&plan.sizes[j], &plan.tests[j]);
+                plan::cost(size, &query.joins[j], tests, 0, plan.spread(j)).0
+            })
+            .sum();
+        // Without groups each dealer sends one number for its full products.
+        let sums = if groups == 1 { f.min(3) } else { 0 };
+        let fixed = plan::row_extra(query, f, plan.rows) + sums;
+        assert_eq!(words as u128, variable + fixed as u128);
+        // The party that deals for the most tables sets the time.
+        return words * 3 * f.div_ceil(3) / f + 4 * plan::ROUND;
+    }
+    let columns = groups * plan.sums();
     let (variable, together) = plan::cost(
-        size,
+        &plan.sizes[0],
         &query.joins[0],
         &plan.tests[0],
         columns,
         plan.spread(0),
     );
-    let fixed = if rows {
-        plan::row_extra(query, f, plan.rows)
-    } else {
-        0
-    };
-    let extra_rounds = if rows { 4 } else { usize::from(!together) };
-    let price = words + extra_rounds * plan::ROUND;
-    assert_eq!(price as u128, variable + fixed as u128);
+    let price = words + usize::from(!together) * plan::ROUND;
+    assert_eq!(price as u128, variable);
     price
 }
 

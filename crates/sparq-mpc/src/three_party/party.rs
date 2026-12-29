@@ -9,7 +9,7 @@
 //! parties. One observer is missing the mask shared by its neighbours.
 //! The masked summands therefore reveal only the sum at an opening.
 //!
-//! Roles rotate over thirds or whole fact holders. The one-round reorderings
+//! Roles rotate over thirds or whole fact tables. The one-round reorderings
 //! use summands held by a pair of parties. See [`super::reorder`].
 
 use std::ops::Range;
@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha512};
 
 use super::math::{add, sub, Stream, CHUNK};
-use super::net::Link;
+use super::net::{at_the_same_time, Link};
 use crate::partial::MpcError;
 
 /// Two parts of a column. Store inputs use XOR. Arithmetic on values uses the prime field.
@@ -198,9 +198,19 @@ impl Party {
             0 => Ok(vec![]),
             _ => link.receive(len),
         };
+        let (n, p) = (round.from_next, round.from_previous);
+        let (next, previous) = if n == 0 || p == 0 {
+            (hear(&mut self.next, n)?, hear(&mut self.previous, p)?)
+        } else {
+            // At the same time: a link that nobody reads stalls once its buffers are full.
+            let links = [(&mut self.next, n), (&mut self.previous, p)];
+            let mut heard = at_the_same_time(links, |(link, len)| hear(link, len))?.into_iter();
+            let mut heard = || heard.next().expect("two links");
+            (heard(), heard())
+        };
         let mut heard = Heard {
-            next: hear(&mut self.next, round.from_next)?.into_iter(),
-            previous: hear(&mut self.previous, round.from_previous)?.into_iter(),
+            next: next.into_iter(),
+            previous: previous.into_iter(),
         };
         if let Some((hash, otherwise)) = comparison {
             // Everybody compares with both others, so all three notice any difference.
