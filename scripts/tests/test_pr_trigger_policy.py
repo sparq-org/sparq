@@ -41,6 +41,7 @@ import main_health  # noqa: E402
 from lib import post_merge  # noqa: E402
 import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from test_ci_new_failure import COMMANDS, COUNTS  # noqa: E402
 
 yaml = yaml_or_local_skip()
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -685,9 +686,7 @@ class OneSideJob(unittest.TestCase):
         "python3 scripts/check-skill-frontmatter.py",
         "python3 scripts/check-raw-commitment-signers.py",
         "python3 scripts/check-no-dyn-dispatch.py",
-        "python3 scripts/check-inference-report-drift.py",
         "python3 scripts/check-advisory-registry.py",
-        "python3 scripts/verify-paper-evidence.py --self-test",
         "python3 bench/zk-compose/scripts/constraint_pack.py --check",
         "python3 site/scripts/gen-vcq-requirements.py --check",
         "python3 site/scripts/check-vcq-methods.py",
@@ -696,6 +695,7 @@ class OneSideJob(unittest.TestCase):
     #: A step outside the list may wait for one of these and nothing else.
     CONDITIONS = {
         "steps.scope.outputs.docs != 'false'", "steps.scope.outputs.workflows != 'false'",
+        "${{ !cancelled() && steps.scope.outputs.workflows != 'false' }}",
         "steps.scope.outputs.tools != 'false'",
         "steps.scope.outputs.docs != 'false' || steps.scope.outputs.tools != 'false' "
         "|| steps.scope.outputs.site != 'false'",
@@ -715,6 +715,15 @@ class OneSideJob(unittest.TestCase):
         for command in self.ALWAYS:
             with self.subTest(command=command):
                 self.assertIsNone(_side_checks.needs_of(command, self.doc))
+
+    def test_what_is_left_to_ci_fast_on_a_pull_request_is_what_ci_fast_runs(self):
+        left = {c.line for c in _side_checks.commands(self.doc) if c.in_ci_fast}
+        [step] = [s for s in documents()["ci-fast.yml"]["jobs"]["ci-fast"]["steps"]
+                  if s.get("name") == "The recorded counts match their sources"]
+        self.assertEqual(set(step), {"name", "run"}, "the step can be skipped")
+        # test_ci_new_failure.py runs that step and holds it to this list.
+        self.assertEqual(left, {f"python3 {c}" for c in COMMANDS[COUNTS]})
+        self.assertGreater(len(left), 1)
 
     def test_every_condition_runs_its_step_when_the_scope_says_nothing(self):
         # `!= 'false'`: an output that is missing leaves nothing out.

@@ -6,8 +6,8 @@ checkout, so an author could not tell a missing dependency from a regression in
 their own diff.
 
 The skip is LOCAL-ONLY: under CI (`CI` or `GITHUB_ACTIONS` set, as GitHub
-Actions always does) a missing PyYAML is still a hard ImportError, so dropping
-the workflow's `Install PyYAML` step can never make these gates silently vanish.
+Actions always does) a missing PyYAML is still a hard ImportError, so a runner
+without it can never make these gates silently vanish.
 """
 from __future__ import annotations
 

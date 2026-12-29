@@ -8,11 +8,20 @@ change cannot be read or holds a path no list here knows, everything runs.
 
 `run FILE` is the `shell:` of the step that lists the checks. Each line of that step is one
 command, run by bash; several run at once, each prints as one group, and every failure is
-reported before the step fails. A comment `# needs: ...` covers the commands under it up to
-the next blank line: they run only when the change has a path that one of its patterns matches
-(`*` stops at a slash, `**` does not), or is in one of the named SETS. A command with no such
-comment always runs, so a forgotten or misspelt one costs time and skips nothing. And a check
-fails when its Python opens a file that its `# needs:` does not cover.
+reported before the step fails. A comment covers the commands under it up to the next blank
+line:
+
+  # needs: ...                    they run only when the change has a path that one of these
+                                  patterns matches (`*` stops at a slash, `**` does not) or
+                                  that is in one of the named SETS. `deletions` stands for any
+                                  path that is gone: for a check that compares a table with the
+                                  files there are.
+  # on a pull request: ci-fast    ci-fast.yml runs them on every pull request.
+
+A command under neither always runs, so a forgotten or misspelt comment costs time and skips
+nothing. A check fails when its Python opens a file that its `# needs:` does not cover. That is
+all that is noticed: not the files a shell or Node check reads, and not a look at which files
+exist.
 
 `markdownlint` and `external-links` check the markdown a change touches, or all of it.
 `title` reads the pull request's title.
@@ -49,6 +58,7 @@ SETS = {
              "scripts/tests/test_typos_allowlist.sh", "scripts/check-site-links.sh",
              "scripts/tests/test_check_site_links.sh"),
     "site": ("site/**",),
+    "deletions": (),
     "workflows": (".github/workflows/**", ".github/actions/**", ".github/actionlint.yaml"),
 }
 #: Where a change runs only the checks that name it. Any other path runs everything.
@@ -57,6 +67,7 @@ CONTENT = tuple(f"{top}/**" for top in (
     "docs", "examples", "formal", "fuzz", "gui", "hwrun", "js", "metrics", "packages",
     "packaging", "proof-methods", "research", "site", "skills", "supply-chain", "vendor", "zk",
 )) + ("*.md", "Cargo.lock")
+KNOWN = CONTENT + tuple(p for patterns in SETS.values() for p in patterns)
 #: The markdown whose web links are checked (reported only).
 LINKED = ("README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md",
           "skills/**/*.md", "docs/**/*.md", "crates/**/*.md")
@@ -81,7 +92,7 @@ class Plan:
     """What may be skipped. With `everything` set (the reason), nothing."""
     everything: str = ""
     paths: tuple[str, ...] = ()
-    #: A deleted path may be what a link in unchanged markdown points at.
+    #: A path is gone.
     deletes: bool = False
 
     def reaches(self, needs) -> bool:
@@ -89,7 +100,9 @@ class Plan:
         if self.everything:
             return True
         patterns = [p for need in needs for p in SETS.get(need, (need,))]
-        return ("docs" in needs and self.deletes) or any(matches(p, patterns) for p in self.paths)
+        # What is gone can also be what a link in unchanged markdown points at.
+        return (self.deletes and not {"docs", "deletions"}.isdisjoint(needs)) or any(
+            matches(p, patterns) for p in self.paths)
 
 
 def read_change(raw: str) -> Plan:
@@ -106,11 +119,10 @@ def read_change(raw: str) -> Plan:
         # A link that points elsewhere takes away what was behind it.
         deletes = deletes or status in "DT" or "120000" in (old, new)
         paths.append(path)
-    known = CONTENT + tuple(p for patterns in SETS.values() for p in patterns)
     for path in paths:
         if path in DECIDING:
             return Plan(everything=f"{path} decides what runs")
-        if not matches(path, known):
+        if not matches(path, KNOWN):
             raise Unreadable(f"no list in scripts/side_checks.py knows {path!r}")
     return Plan(paths=tuple(paths), deletes=deletes)
 
@@ -171,25 +183,29 @@ class Command:
     line: str
     #: None: it always runs.
     needs: list[str] | None = None
+    #: On a pull request ci-fast.yml runs it.
+    in_ci_fast: bool = False
     output: str = field(default="", repr=False)
 
 
 def read_commands(text: str) -> list[Command]:
-    """The commands of a step, each with the `# needs:` of its paragraph."""
-    commands, needs, joined = [], None, ""
+    """The commands of a step, each with what the comments of its paragraph say."""
+    commands, needs, in_ci_fast, joined = [], None, False, ""
     for line in text.splitlines():
         line = line.strip()
         if joined:
             line, joined = f"{joined} {line}", ""
         if not line:
-            needs = None
+            needs, in_ci_fast = None, False
+        elif line == "# on a pull request: ci-fast":
+            in_ci_fast = True
         elif line.startswith("#"):
             if found := re.match(r"# needs:(.*)", line):
                 needs = (needs or []) + found[1].split()
         elif line.endswith("\\"):
             joined = line[:-1].rstrip()
         else:
-            commands.append(Command(line, needs))
+            commands.append(Command(line, needs, in_ci_fast))
     if joined:
         raise ValueError(f"nothing continues {joined!r}")
     for command in commands:
@@ -206,9 +222,12 @@ def undeclared_reads(command: Command, reads: Path) -> list[str]:
     if command.needs is None or not reads.exists():
         return []
     patterns = [p for need in command.needs for p in SETS.get(need, (need,))]
-    return sorted(path for path in set(os.fsdecode(reads.read_bytes()).split("\0"))
-                  if matches(path, CONTENT) and not matches(path, patterns)
-                  and "__pycache__" not in path)
+    # Python opens the compiled copy of a module once there is one.
+    opened = {re.sub(r"__pycache__/([^/]+)\.cpython-[^/]*$", r"\1.py", path)
+              for path in os.fsdecode(reads.read_bytes()).split("\0")}
+    # A change to any other path, or to one that decides, runs everything.
+    return sorted(path for path in opened if matches(path, KNOWN) and path not in DECIDING
+                  and not matches(path, patterns))
 
 
 def execute(command: Command) -> tuple[Command, int, float]:
@@ -236,7 +255,10 @@ def run_commands(path: Path) -> int:
     plan = load_plan()
     if plan.everything:
         print(f"Everything runs: {plan.everything}")
-    chosen = [c for c in commands if c.needs is None or plan.reaches(c.needs)]
+    elsewhere = [c for c in commands
+                 if c.in_ci_fast and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"]
+    chosen = [c for c in commands
+              if c not in elsewhere and (c.needs is None or plan.reaches(c.needs))]
     failed = []
     with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as pool:
         for done in as_completed([pool.submit(execute, c) for c in chosen]):
@@ -246,20 +268,23 @@ def run_commands(path: Path) -> int:
             print("::endgroup::", flush=True)
             if code:
                 failed.append(f"{command.line} (exit {code})")
-    if skipped := [c.line for c in commands if c not in chosen]:
-        print("::group::Not run: the change has nothing they read")
-        print("\n".join(skipped))
-        print("::endgroup::")
+    skipped = [c for c in commands if c not in chosen and c not in elsewhere]
+    for why, left_out in (("the change has nothing they read", skipped),
+                          ("ci-fast runs them on a pull request", elsewhere)):
+        if left_out:
+            print(f"::group::Not run: {why}", *(c.line for c in left_out), "::endgroup::", sep="\n")
     for line in failed:
         print(f"::error::{line}")
-    print(f"{len(chosen)} ran, {len(failed)} failed, {len(skipped)} not run")
+    print(f"{len(chosen)} ran, {len(failed)} failed, {len(skipped) + len(elsewhere)} not run")
     return 1 if failed else 0
 
 
-def globs_of(config: str) -> list[str]:
-    """The `globs` of a markdownlint-cli2 settings file, which is JSON with comments."""
+def markdown_settings(config: str) -> tuple[list[str], list[str]]:
+    """The `globs` and `ignores` of a markdownlint-cli2 settings file (JSON with comments)."""
     text = re.sub(r"(?m)(^|\s)//.*$", "", (ROOT / config).read_text(encoding="utf-8"))
-    return json.loads(text)["globs"]
+    settings = json.loads(text)
+    # An ignored name that is a folder stands for all that is in it.
+    return settings["globs"], [p for i in settings["ignores"] for p in (i, f"{i}/**")]
 
 
 def changed_markdown(plan: Plan) -> list[str]:
@@ -271,13 +296,15 @@ def markdownlint_command(plan: Plan, advisory: bool) -> list[str] | None:
     settings every file is read again. None: there is no file to read."""
     config = ADVISORY_MARKDOWN if advisory else HARD_MARKDOWN
     command = ["npx", "--yes", MARKDOWNLINT, "--config", config]
-    hard = globs_of(HARD_MARKDOWN)
+    hard = markdown_settings(HARD_MARKDOWN)[0]
+    globs, ignores = markdown_settings(config)
     if plan.everything or config in plan.paths:
         # The settings name the files. What the hard run reads is not reported twice.
-        return command + (["--no-globs", *globs_of(config), *(f"#{pattern}" for pattern in hard)]
+        return command + (["--no-globs", *globs, *(f"#{pattern}" for pattern in hard)]
                           if advisory else [])
-    files = [path for path in changed_markdown(plan) if matches(path, hard) != advisory]
-    # A leading colon makes a path literal, and the settings' `ignores` still apply.
+    # A leading colon makes a path literal. The settings' `ignores` do not apply to those.
+    files = [path for path in changed_markdown(plan)
+             if matches(path, hard) != advisory and not matches(path, ignores)]
     return command + ["--no-globs", *(f":{path}" for path in files)] if files else None
 
 

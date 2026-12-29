@@ -35,7 +35,19 @@ LIST = _side_checks.commands(DOC)
 def chosen(*paths: str, deletes: bool = False) -> set[str]:
     """The commands of the real list that a change to these paths runs."""
     plan = side_checks.Plan(paths=paths, deletes=deletes)
-    return {c.line for c in LIST if c.needs is None or plan.reaches(c.needs)}
+    return {c.line for c in LIST
+            if not c.in_ci_fast and (c.needs is None or plan.reaches(c.needs))}
+
+
+#: What the workflow installs, by a name in the step that does, and what uses it: a word that
+#: starts a command, or a way in which a script says that it cannot do without.
+TOOLS = {
+    "typos": r"(?m)(^|\| )typos |command -v typos",
+    "lychee": r"(?m)^lychee |command -v lychee|side_checks\.py external-links",
+    "actionlint": r"(?m)^ *actionlint -",
+    "tomlkit": r"(?i)needs tomlkit",
+    "setup-node": r"(?m)^(node|npx) |command -v node|side_checks\.py markdownlint",
+}
 
 
 class Folder(unittest.TestCase):
@@ -104,6 +116,15 @@ class ReadingTheChange(Folder):
         self.merge(lambda: (self.write(name), self.write("docs/a.md", "new\n")))
         self.assertEqual(self.plan(), side_checks.Plan(paths=(name, "docs/a.md")))
 
+    def test_a_name_that_is_not_utf_8_is_a_path_like_any_other(self):
+        name = os.fsdecode(b"docs/\xff.md")
+        self.merge(lambda: self.write(name))
+        plan = self.plan()
+        self.assertEqual(plan, side_checks.Plan(paths=(name,)))
+        with mock.patch.object(side_checks, "make_plan", lambda: plan):
+            self.assertEqual(self.main("plan")[0], 0)
+        self.assertEqual(side_checks.load_plan(), plan)
+
     def test_every_event_but_a_pull_request_runs_everything(self):
         self.merge(lambda: self.write("docs/a.md"))
         for event in ("merge_group", "workflow_dispatch", "push", ""):
@@ -164,6 +185,7 @@ class ReadingTheChange(Folder):
                 plan = self.plan()
                 self.assertFalse(plan.everything)
                 self.assertTrue(plan.deletes and plan.reaches(["docs"]))
+                self.assertTrue(plan.reaches(["deletions"]))
                 self.assertFalse(plan.reaches(["tools"]))
 
     def test_plan_tells_the_steps_and_the_runner(self):
@@ -172,7 +194,7 @@ class ReadingTheChange(Folder):
         with mock.patch.object(side_checks, "make_plan", lambda: plan):
             self.assertEqual(self.main("plan")[0], 0)
         self.assertEqual((self.base / "output").read_text().split(),
-                         ["tools=false", "docs=false", "site=true", "workflows=false"])
+                         ["tools=false", "docs=false", "site=true", "deletions=false", "workflows=false"])
         self.assertEqual(side_checks.load_plan(), side_checks.Plan(paths=("site/page.tsx",)))
 
     def test_a_plan_that_cannot_be_loaded_runs_everything(self):
@@ -231,11 +253,23 @@ class Running(Folder):
         self.assertIn("4 ran, 0 failed, 4 not run", out)
 
     def test_a_failure_fails_the_step_and_hides_no_other(self):
-        code, out = self.run_list("echo one; exit 3\nfalse | cat\necho fi''ne\nno-such-command\n")
+        code, out = self.run_list("echo one; exit 3\nfalse | cat\necho fi''ne\nno-such-command\n"
+                                  "echo why'' >&2; exit 1\n")
         self.assertEqual(code, 1)
         for line in ("::error::echo one; exit 3 (exit 3)", "::error::false | cat (exit 1)",
-                     "::error::no-such-command (exit 127)", "\nfine\n", "4 ran, 3 failed"):
+                     "::error::no-such-command (exit 127)", "\nfine\n", "\nwhy\n", "5 ran, 4 failed"):
             self.assertIn(line, out)
+
+    def test_what_ci_fast_runs_is_left_to_it_on_a_pull_request_only(self):
+        text = ("# on a pull request: ci-fast\necho th''ere\n\n"
+                "# on a pull request: ci-fats\necho he''re\n")
+        for event, here in (("pull_request", ["here"]), ("merge_group", ["here", "there"]),
+                            ("workflow_dispatch", ["here", "there"]), ("", ["here", "there"])):
+            with self.subTest(event):
+                self.set_env(GITHUB_EVENT_NAME=event)
+                code, out = self.run_list(text)
+                self.assertEqual((code, sorted(re.findall(r"(?m)^(?:t?here)$", out))), (0, here))
+                self.assertIn(f"{len(here)} ran, 0 failed, {2 - len(here)} not run", out)
 
     def test_a_command_may_go_on_in_the_next_line(self):
         code, out = self.run_list("echo a \\\n  b \\\n  c\n")
@@ -268,6 +302,22 @@ class Running(Folder):
                 got, out = self.run_list(needs + read)
                 self.assertEqual(got, code, out)
                 self.assertEqual("It opened files" in out, bool(code))
+        # The folders of the CI scripts count too, and a module that is compiled already.
+        for path, needs, code in ((".github/dependabot.yml", "workflows", 1),
+                                  (".github/dependabot.yml", "tools", 0),
+                                  ("ci/post-merge.toml", "ci/path-ownership.toml", 1),
+                                  ("ci/post-merge.toml", "ci/*.toml", 0),
+                                  # A change to one of these runs everything.
+                                  (side_checks.DECIDING[0], "docs", 0), ("Cargo.toml", "docs", 0)):
+            with self.subTest(path=path, needs=needs):
+                self.assertEqual(
+                    self.run_list(f"# needs: crates/** {needs}\npython3 -c \"open('{path}')\"\n")[0], code)
+        imports = "python3 -c \"import sys; sys.path[:0] = ['scripts/lib']; import ratchet\"\n"
+        self.run_list(imports)
+        for needs, code in (("docs", 1), ("scripts/lib/*.py", 0)):
+            with self.subTest(imports=needs):
+                got, out = self.run_list(f"# needs: crates/** {needs}\n{imports}")
+                self.assertEqual((got, " scripts/lib/ratchet.py\n" in out), (code, bool(code)), out)
         # Below a shell and another Python, and with a PYTHONPATH of the job's own.
         self.set_env(PYTHONPATH=str(self.base))
         (self.base / "extra.py").write_text("")
@@ -297,13 +347,39 @@ class TheRealList(unittest.TestCase):
     def test_the_steps_read_only_outputs_that_plan_writes(self):
         text = _side_checks.WORKFLOW.read_text(encoding="utf-8")
         read = re.findall(r"steps\.scope\.outputs\.(\w+)", text)
-        self.assertEqual(set(read), set(side_checks.SETS))
+        self.assertEqual(set(read), set(side_checks.SETS) - {"deletions"})
+
+    def test_a_tool_is_installed_for_each_command_that_uses_it(self):
+        def outputs(step) -> set[str]:
+            return set(re.findall(r"steps\.scope\.outputs\.(\w+)", step.get("if", "")))
+
+        def text_of(line: str) -> str:
+            files = [_side_checks.ROOT / f for f in re.findall(r"\S+/test_\S+\.(?:py|sh)", line)]
+            own = Path(__file__).resolve()
+            return "\n".join([line, *(f.read_text(encoding="utf-8") for f in files
+                                      if f.is_file() and f != own)])
+
+        steps = DOC["jobs"]["quick-gates"]["steps"]
+        for tool, use in TOOLS.items():
+            [at] = [i for i, step in enumerate(steps) if tool in (
+                step.get("uses", "") if "-" in tool else step.get("name", "")).split("@")[0]
+                and "nstall" in step.get("name", "Install")]
+            # None: whatever the change.
+            users = {c.line: None if c.needs is None else set(c.needs)
+                     for c in LIST if re.search(use, text_of(c.line))}
+            users |= {step["name"]: outputs(step) or None for step in steps[at + 1:]
+                      if step.get("shell") != _side_checks.SHELL and re.search(use, step.get("run", ""))}
+            self.assertTrue(users, f"nothing uses {tool}: does the step do anything?")
+            for user, needs in users.items():
+                with self.subTest(tool=tool, user=user):
+                    self.assertIsNotNone(needs, "it always runs, and the tool is not always there")
+                    self.assertLessEqual(needs, outputs(steps[at]))
 
     def test_what_each_kind_of_change_runs(self):
         links = [c.line for c in LIST if c.line.startswith("lychee ")]
         zk = "python3 scripts/tests/test_zk_toolchain_gate.py"
         workflows = "python3 zk/native-composition/vendor-support/test_verify.py"
-        executors = "python3 scripts/check-feature-test-execution.py --check"
+        executors = "python3 scripts/tests/test_coverage_shards.py"
         scripts = "python3 scripts/tests/test_pr_trigger_policy.py"
         markdown = "python3 scripts/side_checks.py markdownlint"
         signers = "python3 scripts/check-raw-commitment-signers.py"
@@ -327,6 +403,7 @@ class TheRealList(unittest.TestCase):
         repo_links = "node --test site/test/repo-links.test.mjs"
         self.assertIn(repo_links, chosen("site/src/app/page.tsx"))
         self.assertIn(repo_links, chosen("crates/sparq-geo/src/lib.rs", deletes=True))
+        self.assertIn(scripts, chosen("crates/sparq-bench/src/fuzz.rs", deletes=True))
         self.assertLessEqual({*links}, chosen("site/src/app/page.tsx", deletes=True))
 
 
@@ -344,6 +421,16 @@ class Markdown(Folder):
                          ["advisory.markdownlint-cli2.jsonc", "--no-globs",
                           ":bench/zk-compose/README.md"])
         self.assertIsNone(self.command("docs/gone.md"))
+
+    def test_what_the_settings_ignore_is_not_judged(self):
+        for path, advisory in (("crates/sparq-trust/ontologies/zkp-sparql/PROVENANCE.md", False),
+                               ("crates/sparq-trust/ontologies/zkp-sparql/PROVENANCE.md", True)):
+            with self.subTest(path=path, advisory=advisory):
+                self.assertTrue((_side_checks.ROOT / path).is_file())
+                self.assertIsNone(self.command(path, advisory=advisory))
+        with mock.patch.object(side_checks, "changed_markdown", lambda plan: list(plan.paths)):
+            self.assertIsNone(self.command("js/node_modules/a/README.md", advisory=True))
+            self.assertEqual(self.command("docs/a.md", "docs/vendor/b/c.md")[-1], ":docs/a.md")
 
     def test_all_of_it_is_read_on_main_and_with_new_settings(self):
         for plan in (dict(everything="main"), {}):

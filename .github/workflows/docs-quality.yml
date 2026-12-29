@@ -5,15 +5,12 @@
 # scripts, and actionlint. One job, because every job takes one of the organisation's runners
 # and pays for its own checkout.
 #
-# WHAT RUNS. The `scope` step reads the changed paths (scripts/side_checks.py). A check runs
-# when the change has a path it reads. On main, in the merge queue, and whenever the change
-# cannot be read or holds a path that no list knows, everything runs. Two forms carry this:
-#   * In the list below, `# needs:` covers the commands under it up to the next blank line. A
-#     command without one always runs.
-#   * A step that is an action or an installation has an `if:` on an output of `scope`, written
-#     as `!= 'false'`, so that a missing output runs it.
-# To add a check, add its command to the list. A check that opens a file outside its `# needs:`
-# fails, so a check cannot quietly start to read what does not start it.
+# WHAT RUNS. The `scope` step reads the changed paths, and a check runs when the change has a path
+# it reads. On main, in the merge queue, and whenever the change cannot be read or holds a path
+# that no list knows, everything runs. To add a check, add its command to the list below;
+# scripts/side_checks.py says what the comments there do. A step that is an action or an
+# installation has an `if:` on an output of `scope`, written as `!= 'false'`, so that a missing
+# output runs it.
 #
 # WHAT GATES. Every step up to "Findings that do not gate" fails the job. The steps after it are
 # named "(advisory)" and report in the job summary. To make one of them gate, move it up.
@@ -129,19 +126,27 @@ jobs:
           python3 scripts/check-readme-template.py --enforce
           python3 scripts/check-skill-frontmatter.py
           python3 scripts/check-no-dyn-dispatch.py
-          python3 scripts/check-inference-report-drift.py
           python3 scripts/check-advisory-registry.py
-          python3 scripts/verify-paper-evidence.py --self-test
           python3 bench/zk-compose/scripts/constraint_pack.py --check
           python3 site/scripts/gen-vcq-requirements.py --check
           python3 site/scripts/check-vcq-methods.py
+
+          # RECORDS that an ordinary change elsewhere makes stale. ci-fast lets through what the base
+          # commit already has, and stops the rest from reaching main.
+          # on a pull request: ci-fast
+          python3 scripts/verify-paper-evidence.py --strict
+          python3 scripts/coverage-gate.py --check-tracked
+          python3 scripts/coverage-presence.py --check
+          python3 scripts/check-inference-report-drift.py
+          python3 scripts/check-feature-test-execution.py --check
+          python3 scripts/ci_audit_inputs.py --map-only
+          python3 scripts/publish-strip.py --check-tree
 
           # The suites of the gates that must never go quiet, and of the selection in this job.
           python3 scripts/tests/test_side_checks.py
           python3 scripts/tests/test_raw_commitment_signers.py
           python3 scripts/tests/test_banned_terminology.py
           python3 scripts/check-terminology.py --self-test
-          python3 scripts/tests/test_path_ownership.py
 
           # THE MARKDOWN TOOLS. markdownlint judges the changed files (each of its rules reads
           # one file) and reads all of them on main or with new settings. The other two are
@@ -163,15 +168,9 @@ jobs:
           # needs: docs site
           node --test site/test/repo-links.test.mjs
 
-          # THE CRATE TREE: every crate is on the coverage and test-presence floors, every test
-          # has a CI executor, and what ci-fast selects follows the workspace.
-          # needs: tools crates/** bench/** gui/** js/** packages/** site/** zk/**
-          python3 scripts/check-feature-test-execution.py --check
-          python3 scripts/coverage-gate.py --check-tracked
-          python3 scripts/coverage-presence.py --check
-          python3 scripts/tests/test_coverage_shards.py
-
+          # THE CRATE TREE: what is measured and what ci-fast selects follow the workspace.
           # needs: tools crates/**
+          python3 scripts/tests/test_coverage_shards.py
           python3 scripts/tests/test_feature_matrix_assemble.py
           python3 scripts/tests/test_ci_select.py
 
@@ -213,7 +212,7 @@ jobs:
           python3 scripts/check-guide-publish-wiring.py --self-test
           python3 scripts/check-guide-publish-wiring.py
 
-          # needs: tools site/**
+          # needs: tools site
           shellcheck scripts/check-release-aliases.sh scripts/tests/test_check_release_aliases.sh
           bash scripts/tests/test_check_release_aliases.sh
           shellcheck scripts/tests/test_typ_honesty_gates.sh
@@ -224,6 +223,10 @@ jobs:
           # needs: tools crates/sparq-py/**
           python3 scripts/check-pypi-name.py --self-test
           python3 scripts/tests/test_check_pypi_name.py
+
+          # The checker's own test also runs it over the npm packages here.
+          # needs: tools **/package.json
+          python3 scripts/tests/test_check_feature_test_execution.py
 
           # needs: tools crates/sparq-kb/**
           python3 scripts/tests/test_yamlld_compile.py
@@ -246,7 +249,6 @@ jobs:
           python3 scripts/tests/test_check_new_bench_registered.py
           python3 scripts/tests/test_ratchet.py
           python3 scripts/tests/test_yaml_seam.py
-          python3 scripts/tests/test_publish_strip.py
           python3 scripts/tests/test_export_kb_dump_rdflib_required.py
           python3 scripts/tests/test_wasm_deps_guard_loud.py
           python3 scripts/tests/test_xpath_parser_pin.py
@@ -255,7 +257,7 @@ jobs:
 
           # Suites outside scripts/tests that pin the text of workflows whose own runs start only
           # after a merge.
-          # needs: workflows bench/zk-bindings/** crates/sparq-lws-core/conformance/**
+          # needs: workflows ci/post-merge.toml bench/zk-bindings/** crates/sparq-lws-core/conformance/**
           # needs: zk/native-composition/** zk/sparql-evaluator/fixtures/**
           # needs: zk/sparql-evaluator/scripts/** crates/sparq-engine/tests/fixtures/**
           python3 -m unittest discover -s bench/zk-bindings -p 'test_*ci.py'
@@ -264,6 +266,10 @@ jobs:
           python3 zk/native-composition/vendor-support/wasmer/test_hosted.py
           cd zk/sparql-evaluator/scripts && python3 -m unittest test_guest_determinism.GuestDeterminismTests.test_evidence_workflow_requires_the_executor_gate
 
+          # It compares the table in ci/post-merge.toml with the files there are.
+          # needs: tools deletions
+          python3 scripts/tests/test_pr_trigger_policy.py
+
           # SUITES OF THE CI SCRIPTS, which read only scripts, workflows and their settings.
           # needs: tools
           bash scripts/tests/test_beir_gather_sentinel.sh
@@ -271,8 +277,9 @@ jobs:
           python3 scripts/tests/test_post_merge_batch.py
           python3 scripts/tests/test_runner_labels.py
           python3 scripts/tests/test_preflight.py
-          python3 scripts/tests/test_check_feature_test_execution.py
-          python3 scripts/tests/test_pr_trigger_policy.py
+          python3 scripts/tests/test_path_ownership.py
+          python3 scripts/tests/test_publish_strip.py
+          python3 scripts/verify-paper-evidence.py --self-test
           python3 scripts/tests/test_skill_frontmatter.py
           bash scripts/tests/test_privacy_claims.sh
           python3 scripts/check-readme-template.py --self-test
@@ -342,7 +349,7 @@ jobs:
       # Its findings are reported without failing while the existing ones are worked down. A run
       # that cannot lint fails, so a broken tool cannot look clean. Config: .github/actionlint.yaml.
       - name: actionlint detects an invalid workflow, and lints the real ones
-        if: steps.scope.outputs.workflows != 'false'
+        if: ${{ !cancelled() && steps.scope.outputs.workflows != 'false' }}
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/actionlint-invalid.yml"

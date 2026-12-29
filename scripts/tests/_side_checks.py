@@ -39,4 +39,5 @@ def needs_of(command: str, doc: dict) -> list[str] | None:
     """The `# needs:` of a command of the list; None when it runs on every change."""
     found = [entry for entry in commands(doc) if entry.line == command]
     assert len(found) == 1, f"the list must hold `{command}` once, by itself"
+    assert not found[0].in_ci_fast, f"on a pull request the list leaves `{command}` to ci-fast"
     return found[0].needs
