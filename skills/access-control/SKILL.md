@@ -304,6 +304,12 @@ Materialize the authorization view from the access-control documents, then enfor
   graphs (the default, fast path). `store.query_json_as_with_budget(&session, mode,
   sparql, &QueryBudget)` uses the same authorized view and union-default rewrite with
   an explicit cooperative engine budget; a refusal returns no result JSON.
+- `PodStore` and `ScopedDataset` read methods execute the rewritten algebra directly.
+  A ground `SELECT DISTINCT *` with a match returns one empty binding, and
+  `COUNT(DISTINCT *)` counts the solutions of the query as written. Subqueries retain
+  their own `LIMIT` and `OFFSET`, and path steps can share a blank node. The public
+  `rewrite_for`, `wrap_for_view` and `wrap_for_view_opt_in` helpers still produce text.
+  Use the session methods for execution because some projections have no SPARQL spelling.
 - **Empty default graph + union-default-graph opt-in — SPEC-COMPLIANT BY DEFAULT**
   (sq-gq28y, issue #1546; maintainer decision "spec compliant - empty by default").
   The read path (`query_as`/`query_json_as`/`ask_as`) implements the *Access-Controlled SPARQL
@@ -333,8 +339,8 @@ Materialize the authorization view from the access-control documents, then enfor
   - emulated at the **query layer** (the opt-in triggers the existing per-pattern `GRAPH`
     wrap; the engine view keeps its `Empty` default graph — no `UnionOfVisible` engine mode
     is added, design record §5.4(a)). Default public surface: `UNION_DEFAULT_GRAPH_IRI`
-    (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the spec-conformant
-    read-path rewrite, the differential oracle for the enforcement path). With the opt-in,
+    (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the text form
+    of the opt-in rewrite). With the opt-in,
     `DESCRIBE` yields no triples because the rewrite drops the dataset
     clause and the view's default graph is empty.
   - **security invariant (preserved by the flip):** empty-by-default is strictly MORE
@@ -350,8 +356,8 @@ Materialize the authorization view from the access-control documents, then enfor
     runs all 15 vendored cases and passes them.
 - `store.query_as_rewrite(&Session, Mode, sparql)` — the v1 **`FROM NAMED` rewrite**
   portability path: enforces the same policy on any standard SPARQL 1.1 engine (one
-  deliberate semantic difference noted in-source: a caller `FROM <g>` can only restrict
-  the view, never widen it). **NB the spec empty-default flip applies to the view path
+  deliberate semantic difference: a caller's `FROM <g>` is dropped, so it can neither
+  restrict nor widen the view). **NB the spec empty-default flip applies to the view path
   (`query_as`) only** — this v1 portability path keeps its union-always default-graph
   emulation (it predates the draft and is a standard-SPARQL-portability oracle, not the
   spec-conformant surface).

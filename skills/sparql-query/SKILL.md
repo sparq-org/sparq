@@ -360,6 +360,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- After rewriting parsed algebra, use `PreparedQuery::from_query_with_versions(query, versions)?.optimize()`
+  to validate VERSION labels and apply the same optional pass as `parse`. Numeric and temporal
+  capacity checks use the supplied algebra before optimization. Without `algebra-rewrite`,
+  `optimize()` leaves the query unchanged. For a restricted dataset, execute with
+  `with_view(&view, || query_prepared(view.base, &prepared))`.
 - `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
   `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
   pass and retains VERSION announcements. With `params` enabled, each `bind`
