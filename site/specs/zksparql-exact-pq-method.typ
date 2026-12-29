@@ -50,17 +50,18 @@
 
 #sotd() <sec-pqx-status>
 
-This research prototype has no external audit. All choices are PROVISIONAL. Pinned source revisions define the constraint matrices, the WHIR protocol and one rounding rule (#rref("PQX-15"), #rref("PQX-21"), #rref("PQX-22")).
+
+This research prototype has no external audit. All choices are PROVISIONAL. The implementation, pull request 7680 of #cite("ENGINE"), has not merged. Pinned source revisions define the constraint matrices, the WHIR protocol and one rounding rule (#rref("PQX-15"), #rref("PQX-21"), #rref("PQX-22")).
 
 = Introduction <sec-pqx-intro>
 
 This method changes the exact method #cite("ZKSPARQL-EXACT-METHOD") (EXACT) and the columnar suite #cite("ZK-COLUMNAR-CREDENTIALS") (COL). Issuers sign with ML-DSA-44 #cite("FIPS204"), the issuer key in a request carries a signed #dfn[registry] root, and commitments and holder keys are hashes.
 
-Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In addition, `le(x)` and `word(x)` denote a field element in 32 little-endian and big-endian bytes, `le32` and `le64` little-endian unsigned integers and `u(b)` multibase `u` followed by the unpadded base64url form of the bytes b. Eight-character labels such as `REGMSG01` are the domain labels of #enc("ENC-11").
+Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In addition, `le(x)` and `word(x)` denote a field element in 32 little-endian and big-endian bytes, `le32` and `le64` little-endian unsigned integers and `u(b)` multibase `u` followed by the unpadded base64url form of the bytes b. Eight-character labels such as `REGMSG01` are the domain labels of #enc("ENC-11"). `node(a,b,c,d)=pi(a,b,c,d)[0]+a` takes the first element of the permutation `pi` of #enc("ENC-9"). `chain(w₀,…,w_{k−1})` is `node(w₀,w₁,w₂,w₃)` for the first four words, followed by `node(previous,next three words)`, with zeros filling the last node.
 
 == Conformance <sec-pqx-conformance>
 
-#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. References to EXACT mean its version 1, that is, the text as amended by #exact("EXACT-51"). Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
+#rid("PQX-1") Issuers (I), Holders (H) and Verifiers (V) MUST meet the requirements that Appendix C assigns to them. Every requirement of EXACT and COL applies to this method and suite except as Table 1 states. The named rule takes the place of a *replaced* requirement and of the parts of an *amended* requirement that it restates. Capitalized keywords follow BCP 14 (#cite("RFC2119"), #cite("RFC8174")). Each identifier governs the text, steps and tables up to the next identifier or heading. Conformance claims MUST name the items of #exact("EXACT-1").
 
 == Differences <sec-pqx-differences>
 
@@ -69,29 +70,35 @@ Notation follows #exact("EXACT-4") and #cite("ZKSPARQL-ANSWERS") (Answers). In a
 #table(columns: (27%,1fr,auto,auto),
   table.header([EXACT or COL],[Subject here],[Effect],[Rule]),
   [#exact("EXACT-2")],[Method IRI, key type],[Amended],[#rref("PQX-10")],
-  [#exact("EXACT-3")],[Verification key, profile name],[Amended],[#rref("PQX-11")],
+  [#exact("EXACT-3")],[Verification key],[Amended],[#rref("PQX-11")],
   [#exact("EXACT-4")],[Limits, preflight],[Amended],[#rref("PQX-14")],
   [#exact("EXACT-5")],[Issuer keys],[Replaced],[#rref("PQX-12")],
   [#exact("EXACT-6")],[Trust lists],[Amended],[#rref("PQX-13")],
   [#exact("EXACT-7"), last row],[Agreed k],[Replaced],[#rref("PQX-25")],
   [#exact("EXACT-8")],[Key derivation, registry sizes],[Amended],[#rref("PQX-23")],
   [#exact("EXACT-12"), Artifact row],[Shape limits],[Amended],[#rref("PQX-14")],
+  [#exact("EXACT-12"), Slice and Group rows],[Work with S>1],[Amended],[#rref("PQX-15")],
+  [#exact("EXACT-14"), Order row],[Subject sort keys],[Amended],[#rref("PQX-15")],
   [#exact("EXACT-17")],[Proof bytes],[Replaced],[#rref("PQX-22")],
   [#exact("EXACT-18")–#exact("EXACT-20")],[Constraint system, verification key],[Replaced],[#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-23"), #rref("PQX-30")],
   [#exact("EXACT-21")],[Import],[Replaced],[#rref("PQX-8")],
-  [#exact("EXACT-24")],[Issuer signature],[Amended],[#rref("PQX-24")],
+  [#exact("EXACT-24"), #exact("EXACT-25"), #exact("EXACT-50")],[Signature, times, scopes],[Amended],[#rref("PQX-24")],
   [#exact("EXACT-26")],[Holder secret],[Replaced],[#rref("PQX-24")],
   [#exact("EXACT-28")],[Hash commitment],[Replaced],[#rref("PQX-25")],
-  [#exact("EXACT-40")–#exact("EXACT-42")],[Statement],[Amended],[#rref("PQX-26")],
+  [#exact("EXACT-34"), #exact("EXACT-46")],[Sort keys, selection by MIN, MAX and LIMIT 1],[Amended],[#rref("PQX-15")],
+  [#exact("EXACT-34"), family 7 identities],[Compared strings],[Not applicable],[],
+  [#exact("EXACT-39"), Create 8 (values)],[Subject sort keys],[Amended],[#rref("PQX-15")],
+  [#exact("EXACT-40")–#exact("EXACT-42")],[Statement, public inputs],[Amended],[#rref("PQX-26")],
   [#exact("EXACT-43")],[Prove],[Replaced],[#rref("PQX-27")],
   [#exact("EXACT-44"), #exact("EXACT-45")],[Verify, errors],[Amended],[#rref("PQX-28"), #rref("PQX-29")],
   [#col("COL-2"), #col("COL-3"), #col("COL-5")–#col("COL-7"), #col("COL-33"), #col("COL-34")],[Registry credential],[Replaced],[#rref("PQX-2")],
   [#col("COL-4")],[Check Shapes],[Amended],[#rref("PQX-2"), #rref("PQX-8")],
   [#col("COL-13") step 2, #col("COL-39")],[Holder key],[Amended],[#rref("PQX-9")],
-  [#col("COL-15"), #col("COL-16"), #col("COL-32")],[Header prefix, message],[Amended],[#rref("PQX-3")],
+  [#col("COL-11"), #col("COL-12"), #col("COL-15"), #col("COL-16"), #col("COL-32"), #col("COL-50"), #col("COL-51")],[Digests, message],[Amended],[#rref("PQX-3")],
   [#col("COL-17")],[Issuer signatures],[Replaced],[#rref("PQX-4"), #rref("PQX-7")],
   [#col("COL-21")–#col("COL-24")],[Issue, Import],[Replaced],[#rref("PQX-4"), #rref("PQX-8")],
-  [#col("COL-25"), #col("COL-35")],[Registry membership, key words],[Amended],[#rref("PQX-24")],
+  [#col("COL-25"), #col("COL-26"), #col("COL-35")],[Registry membership, page reads],[Replaced],[#rref("PQX-24")],
+  [#col("COL-53")],[Directory and view reads],[Amended],[#rref("PQX-24")],
   [#col("COL-41")–#col("COL-47")],[Holder signature, revealed suites],[Not applicable],[],
 )
 
@@ -116,22 +123,40 @@ Issuer and wallet exchange these parts, registry states and paths through a loca
 
 #rid("PQX-3") I/H MUST compute the signed message as follows.
 
-+ Run Projection (COL §3.3) with #rref("PQX-9") for the holder key and this suite's identifier as `suite`. The header digest starts with `LINKHDR1` in place of `EXACTHD1`. The type, identity, graph and residual digests keep their COL prefixes.
-+ Split `SHA("REGKEY01"‖frame(suite)‖frame(rawKey))` into the #dfn[key halves] `(k_hi,k_lo)`. The #dfn[key word] is `P(REGKEYW1,k_hi,k_lo)`.
-+ Compute m by #col("COL-16") with `REGMSG01` as first argument and `k_hi,k_lo` in place of `A_x,A_y`. `REGMSG01` also replaces `EXACTMS5` wherever EXACT or #col("COL-32") names the message label.
++ Run Projection (COL §3.3) with #rref("PQX-9") for the holder key and this suite's identifier as `suite`. The header digest starts with `LINKHDR1` in place of `EXACTHD1`. The type, identity, graph and residual digests keep their COL prefixes. The date column (#col("COL-12")) holds `2²⁷−1` in place of zero at each position below the capacity without a date, and #col("COL-48") skips these positions.
++ Split `SHA("REGKEY01"‖frame(suite)‖frame(rawKey))` into the #dfn[key halves] `(k_hi,k_lo)`. The #dfn[key word] is `kw=P(REGKEYW1,I_hi,I_lo,k_hi,k_lo)` with the #col("COL-15") identity halves of issuer and `method`.
++ Compute `m=P(REGMSG01·2⁶⁴+schema, type_hi, type_lo, kw, time word, tree root, P(graph_hi,graph_lo), h, status digest)` with the time word and tree root below, the #col("COL-15") digests, the holder word h (#rref("PQX-9")) or 0, and the #col("COL-14") status digest. `REGMSG01` also replaces `EXACTMS5` wherever EXACT or #col("COL-32") names the message label.
+
+*Time word.* The #dfn[narrow code] of a #col("COL-13") time code is 0 for 0, else `min(max(t,−2⁴⁸),2⁴⁸−1)+2⁴⁸+1` for its instant t in milliseconds since 1970. In narrow codes, `start` is `validFrom`, else `created`, else `2⁴⁹+1`, `end` is the least of `validUntil` and `expires−1` among those present, else `2⁴⁹+1`, and c is `created`. The time word is `start+end·2⁵¹+c·2¹⁰²`. I MUST NOT issue a credential with a narrow code of 1 or 2⁴⁹.
+
+*Credential tree.* It is a complete 4-ary tree of nodes over 16 leaves, or 64 if more than 16 are used.
+
+#table(columns: (16%,1fr),
+  table.header([Leaf],[Value]),
+  [0],[Root of page 0],
+  [1],[`P(salt_hi,salt_lo,header_hi,header_lo,n)`],
+  [2],[Date digest (#col("COL-12"))],
+  [3],[Subject date (#col("COL-48"))],
+  [i+3],[Root i≥1 of the list `root_1,…,root_10,extra` of #col("COL-16")],
+  [Others],[0],
+)
+
+A page of capacity c has as root the chain of its #dfn[page words]: `⌈c/36⌉` words of kinds, word j holding `Σᵢ kinds(row 36j+i)·128ⁱ` for `i<36`, then `id(s),id(o),V(o)` of each #col("COL-10") row, followed on page 0 by its `id(p)`, then the #col("COL-49") subject and quantity keys. `kinds` is 0 for an all-zero row, else `2F(s)−1+4F(o)` for `F(o)<16` and `2F(s)+63` otherwise. A name view (#col("COL-51")) has the root `chain(data)`, a directory leaf (#col("COL-50")) lists rows as `id(s),id(o),kinds,V(o),id(p)`, and references keep #col("COL-52").
+
+I MUST compute pages, keys and views from `document` and sign identity, kind and value of one term in each cell. Joins and NOT EXISTS compare identities, while computed terms such as `STR(?n)` follow the value of the cell. With several credentials, ORDER BY over subjects follows the #col("COL-49") subject keys, and each listed issuer MUST sign subject keys that match the subjects of their rows.
 
 #rid("PQX-4") I MUST sign the 64 bytes `SHA(suite)‖word(m)` with ML-DSA-44 (`ML-DSA.Sign`, hedged or deterministic, empty context string) and give all parts of the registry credential to H alone. I MUST draw a new salt if m is zero or equals a leaf of the registry.
 
 == Registry <sec-pqx-registry>
 
-#rid("PQX-5") A registry belongs to one `rawKey`, one `method` and one `schema`. Its tree MUST have depth 20 with the messages m as its first leaves in issuance order.
+#rid("PQX-5") A registry belongs to one `rawKey`, one `method` and one `schema`. Its tree MUST be a 4-ary tree with 10 levels above the leaves and the messages m as its first leaves in issuance order.
 
 #table(columns: (26%,1fr),
   table.header([Value],[Rule]),
   [Leaf i],[m of credential i, nonzero and distinct, for `0≤i<size`],
-  [Empty leaf],[0],
-  [Parent],[`P(REGNODE1,left,right)`],
-  [Path],[The 20 sibling values from the leaf level upwards. At level j the running value is the right child exactly when bit j of i is 1.],
+  [Empty subtree],[`e₀=0` and `e_{j+1}=node(e_j,e_j,e_j,e_j)` replace missing children at level j],
+  [Parent],[`node(c₀,c₁,c₂,c₃)` of its children in order],
+  [Path],[Three siblings for each level j from the leaves upwards. At level j the running value is child `⌊i/4^j⌋ mod 4`, and the siblings fill the other places in order.],
   [`size`],[1 to 2²⁰],
 )
 
@@ -162,7 +187,7 @@ Any failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`. H MUST repeat steps 3 and 4 
 
 == Holder key <sec-pqx-holder>
 
-#rid("PQX-9") A holder key of this suite is the field element `h=P(REGHOLD1,s)` for a secret field element s. I/H MUST use the check field value `(h_x,h_y)=(h,0)`.
+#rid("PQX-9") I/H MUST use as holder key of this suite the #dfn[holder word] `h=P(REGHOLD1,s)` for a secret field element s.
 
 #table(columns: (26%,1fr),
   table.header([Item],[Rule]),
@@ -181,7 +206,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The profile name `algebra-bn254-v12` identifies the query algebra and its bounds. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v13` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -216,7 +241,7 @@ Both parties MUST resolve 1–16 rows in stored order and check for each the can
 #table(columns: (30%,1fr),
   table.header([Input],[Limit]),
   [QR],[131,072 bytes overall. Canonicalization of QR accepts 524,288 bytes each way and 320 quads. #exact("EXACT-4") otherwise applies.],
-  [Constraint system (#rref("PQX-15"))],[The artifact of #exact("EXACT-18") for these matrices with ℓ=1 is at most 128 MiB: `479+queryBytes+160v+64·2^k≤2²⁷`, with queryBytes from the header of the shape and 2^k the least power of two not below n+2.],
+  [Constraint system (#rref("PQX-15"))],[The artifact of #exact("EXACT-18") for these matrices with ℓ inputs is at most 128 MiB: `479+queryBytes+160v+64·2^k≤2²⁷`, with queryBytes from the header of the shape and 2^k the least power of two not below n+ℓ+1.],
   [Proof (#rref("PQX-22"))],[327,680 bytes],
   [`maxPresentationBytes`],[The preflight counts a `proofValue` that encodes 327,680 bytes (436,908 characters with the prefix `u`) and a 32-byte commitment.],
 )
@@ -227,7 +252,7 @@ The argument is a zero-knowledge sumcheck for the rows of a compiled constraint 
 
 == Constraint system <sec-pqx-constraints>
 
-#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, column 1 the public input u (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`.
+#rid("PQX-15") Both parties MUST compile the relation of #rref("PQX-24") for the shape of the request (#exact("EXACT-16")) into the matrices A, B and C that `pq_template` of #cite("ENGINE") defines, with n rows and v columns. Column 0 holds the constant 1, columns 1 to ℓ the public inputs `u₁,…,u_ℓ` (#rref("PQX-26")) and the others the private assignment. A row holds if `ab=c`. The matrices compute sort keys, their ranges and their ties, and select the row of MIN, MAX and a Slice with LIMIT 1 and no OFFSET, as `pq_template` does, in place of #exact("EXACT-34") and of the rules for S>1 in #exact("EXACT-46"). For every S, the Slice and Group rows of #exact("EXACT-12") use their values for S=1. ORDER BY keys that are subjects of `NUMERIC4` scans use their #col("COL-49") subject keys, without the limits of 30 bytes in #exact("EXACT-14") and #exact("EXACT-39").
 
 == Compiled system <sec-pqx-compiled>
 
@@ -239,7 +264,13 @@ ab − c + d⁵ + q(e) = 0    with q(e) = e(e−1)(e−2)(e−3).
 
 Matrices A to E hold the coefficients of the linear forms a to e. Initially `d=e=0`. Forms are kept with equal columns merged, zero terms dropped and columns sorted.
 
-A #dfn[private] column is any remaining column except 0, 1 and those that G creates. An #dfn[entry] of a column is its nonzero coefficient in one matrix of one remaining row. Every removed row is appended in its current form to the list of #dfn[side rows]. A #dfn[boolean row] of column t≠0 has no other columns than 0 and t, `d=e=0` and `ab−c=θ(t²−t)` as polynomials for a constant θ≠0.
+A #dfn[private] column is any remaining column except 0 to ℓ and those that G creates. An #dfn[entry] of a column is its nonzero coefficient in one matrix of one remaining row. Every removed row is appended in its current form to the list of #dfn[side rows]. A #dfn[boolean row] of column t≠0 has no other columns than 0 and t, `d=e=0` and `ab−c=θ(t²−t)` as polynomials for a constant θ≠0. Rows i and i+1 form a #dfn[zero test] of (m,t) for private columns m≠t if both remain with `d=e=0`, row i has `b=μm` with μ≠0, `c=t` and a nonempty a without t, and row i+1 has the same a, `b=1−t` and `c=0`.
+
+*Pass P* merges and then drops columns. Merging w into v replaces w in later uses by v or by the column that absorbed v.
+
++ Count the entries and visit the rows in ascending order, applying earlier merges to row i, and to row i+1 if rows i and i+1 form a zero test where m has one entry. If they still form one, of (m,t), and the first recorded zero test with a proportional a tests a column t′≠t after the merges, merge t into t′ and remove rows i, i+1 and columns m, t. Without such a test, record this one. Continue with row i+2.
++ Otherwise, if a and b are nonempty, let c′ be the c, after the merges, of the first earlier row that reached this step with the same a and b as visited. If c′=c, remove row i. If `c′=ψv` and `c=ψw` with w private, merge w into v and remove row i and column w.
++ Apply all merges. Count the entries again and stack all columns, column 0 on top. Pop each column t. For a private t, remove t and its remaining rows if they are none, one with t only in c, a zero test i, i+1 of (m,t) where t has two entries and m one (then also m), or only boolean rows of t. For each removed row decrement its counts and push its other columns, from a to e and by column.
 
 *Pass F* counts the entries once, at its start. For each row i in ascending order it looks for rows j and k as in Table 2. The three rows differ and belong to no earlier match. If they exist, remove row i, then row j, and replace row k by the row `a=b=e=0`, `c=z/μ`, `d=p` with p from row i and `μ=στκκ′λ²/(νω²)`.
 
@@ -270,12 +301,12 @@ A #dfn[private] column is any remaining column except 0, 1 and those that G crea
   [f],[`3+η_D+η_E`, the number of matrices in use],
   [g],[f, plus 1 if δ=6, the number of masks],
   [`m₀`],[`max(1,⌈log₂(n′+3)⌉)`, with 4 in place of 3 if δ=6, the number of sumcheck rounds],
-  [`M₁`],[`max(14,⌈log₂(v′+g+5+δm₀)⌉)`],
+  [`M₁`],[`max(12,⌈log₂(v′+g+5+δm₀)⌉)`],
 )
 
-The candidates are, in this order, no pass, F, FG, FL and FLG. The #dfn[rank] of a candidate is `(M₁,δ,η_E,m₀,η_L)`, where `η_L` is 1 if pass L removed a column and otherwise 0. The #dfn[compiled system] is the first candidate with the lexicographically least rank. After pass F let `n_F` be the number of rows, `v_F` of columns, ℓ of qualifying rows and β of columns with a boolean row. FL and FLG are candidates only if ℓ>0 and the rank for (`n_F−ℓ`, `v_F−ℓ`, `η_E=0`) or for (`n_F−ℓ−β`, `v_F−ℓ−⌊β/2⌋`, `η_E=1`), with `η_L=0` and negative sizes read as 0, is less than the least rank of the first three candidates.
+The candidates are, in this order, no pass, PF, PFG, PFL and PFLG. The #dfn[rank] of a candidate is `(M₁,δ,η_E,m₀,η_L)`, where `η_L` is 1 if pass L removed a column and otherwise 0. The #dfn[compiled system] is the first candidate with the lexicographically least rank. After passes P and F let `n_F` be the number of rows, `v_F` of columns, ℓ′ of qualifying rows and β of columns with a boolean row. PFL and PFLG are candidates only if ℓ′>0 and the rank for (`n_F−ℓ′`, `v_F−ℓ′`, `η_E=0`) or for (`n_F−ℓ′−β`, `v_F−ℓ′−⌊β/2⌋`, `η_E=1`), with `η_L=0` and negative sizes read as 0, is less than the least rank of the first three candidates.
 
-Finally renumber the remaining rows and columns from 0 in ascending order, created columns last. The compiled system has a solution for u exactly when the system of #rref("PQX-15") has one #cite("ZKSPARQL-SECURITY").
+Finally renumber the remaining rows and columns from 0 in ascending order, created columns last. The compiled system has a solution for the public inputs exactly when the system of #rref("PQX-15") has one #cite("ZKSPARQL-SECURITY").
 
 #rid("PQX-16") Both parties MUST extend the compiled system and compute the #dfn[circuit hash].
 
@@ -285,7 +316,7 @@ Finally renumber the remaining rows and columns from 0 in ascending order, creat
 + Compute SHA over the byte string below. `kept` lists the #rref("PQX-15") numbers of the remaining columns without the created ones. `list` of 32-bit integers is `le64(count)` followed by `le32` of each member.
 
 ```
-"sparq-whir/circuit/v2" ‖ le64(v) ‖ le64(1) ‖ le64(n) ‖ le64(n′) ‖ le64(v′)
+"sparq-whir/circuit/v2" ‖ le64(v) ‖ le64(ℓ) ‖ le64(n) ‖ le64(n′) ‖ le64(v′)
 ‖ byte(η_D + 2η_E) ‖ le64(table length) ‖ le(table[0]) ‖ …
 ‖ matrix(A) ‖ … ‖ matrix(E)        (n′+g−f+3 rows, v′+g columns)
 ‖ matrix(a) ‖ matrix(b) ‖ matrix(c)   (side rows, v columns)
@@ -297,15 +328,15 @@ matrix = le64(rows) ‖ le64(columns) ‖ list(ptr) ‖ list(col) ‖ list(val)
 
 == Parameters and verification key <sec-pqx-params>
 
-#rid("PQX-17") Both parties MUST derive the key digest from the parameters of Table 4, and refuse the shape if no permitted M exists. Any change to #rref("PQX-16"), #rref("PQX-18")–#rref("PQX-22"), #rref("PQX-30") or the other rows of Table 4 requires a new `label`. A change of the matrices of #rref("PQX-15") alone changes the circuit hash and keeps the `label`.
+#rid("PQX-17") Both parties MUST derive the key digest from the parameters of Table 4, and refuse the shape if no permitted M exists. Any change to #rref("PQX-18")–#rref("PQX-22") requires a new `label`. A change of #rref("PQX-15"), #rref("PQX-16"), #rref("PQX-30") or the other rows of Table 4 changes the key digest and keeps the `label`.
 
 *Table 4. Parameters of this revision*
 
 #table(columns: (24%,1fr),
   table.header([Parameter],[Value]),
   [`label`],[ASCII string `sparq-whir/v1/gates-d5-e4/provekit-r1cs-1.2.1/`#sym.zws`provekit-whir-0.3.0`],
-  [WHIR `Params`],[mode `ZeroKnowledge`, regime `Johnson`, bits 128, pow 0, hash BLAKE3, size `2^M`, rate 3, folds `[3,3]`, schedule `Adaptive(0.25)`],
-  [`params`],[`le32(3)‖le64(3)‖le64(3)‖le64(0x3fd0000000000000)‖0x02`],
+  [WHIR `Params`],[mode `ZeroKnowledge`, regime `Johnson`, bits 128, pow 0, hash BLAKE3, size `2^M`, rate 4, folds `[3,φ]` with φ=2 if `M₁=12` and otherwise φ=3, schedule `Adaptive(0.05)`],
+  [`params`],[`le32(4)‖le64(3)‖le64(φ)‖le64(0x3fa999999999999a)‖0x02`],
   [M],[The least of `M₁,…,min(M₁+3,28)` for which `ProtocolConfig::<Identity<Fr>>::derive(Params)` of #cite("PROVEKIT-WHIR") succeeds. The result is the #dfn[WHIR configuration].],
 )
 
@@ -335,7 +366,7 @@ The #dfn[protocol identifier] is SHA3-512 of a CBOR array of three items in pref
 The argument starts as follows.
 
 + In a new sponge absorb `"irtf-cfrg-fiat-shamir/session-id"`, the protocol identifier and 32 zero bytes. Squeeze the 32-byte session identifier `sid`.
-+ Let `ctx` be the ASCII bytes of the method IRI (34 bytes). Compute the instance value `I=SHA("sparq-whir/instance"‖0x00‖key digest‖le64(34)‖ctx‖le64(1)‖le(u))`.
++ Let `ctx` be the ASCII bytes of the method IRI (34 bytes). Compute the instance value `I=SHA("sparq-whir/instance"‖0x00‖key digest‖le64(34)‖ctx‖le64(ℓ)‖le(u₁)‖…‖le(u_ℓ))`.
 + Continue in a new sponge that absorbs `sid‖le32(32)‖I`.
 
 == Argument <sec-pqx-argument>
@@ -344,7 +375,7 @@ The argument starts as follows.
 
 #table(columns: (30%,1fr),
   table.header([Positions],[Content]),
-  [0 to v′−1],[1, u, the other remaining columns, and t+2s for each pair],
+  [0 to v′−1],[1, `u₁,…,u_ℓ`, the other remaining columns, and t+2s for each pair],
   [v′ to v′+g−1],[Masks. If δ=6 the last is `W=R_D⁵+q(R_E)`, with 0 for an absent mask.],
   [v′+g to v′+g+δm₀],[g₀, then `g_{i,1},…,g_{i,δ}` for each i=1,…,m₀],
   [v′+g+δm₀+1 to v′+g+δm₀+4],[Salts],
@@ -365,11 +396,11 @@ For points r and α let `eq(r,α)=∏(rᵢαᵢ+(1−rᵢ)(1−αᵢ))`. Row j c
 + Require `claim−ργ=(z_A z_B−z_C+z_D⁵+q(z_E))·eq(r,α)`, with 0 for an absent value.
 + Require that no prover message and no hint remains.
 
-*Table 5. Linear forms on Z.* `str(t)` is `le64(byteLength(t))‖t` and `vec(…)` is `le64(count)` followed by `le` of each element. `M₀,…,M_{f−1}` are the matrices in use from A to E.
+*Table 5. Linear forms on Z.* `str(t)` is `le64(byteLength(t))‖t` and `vec(…)` is `le64(count)` followed by `le` of each element. `M₀,…,M_{f−1}` are the matrices in use from A to E. P is the least power of two not below `max(2,ℓ+1)`.
 
 #table(columns: (15%,1fr,17%,1.35fr),
   table.header([Form],[Coefficients],[Value],[Bytes for the sponge]),
-  [Public],[1 at position 0, x at position 1],[`1+xu`],[`str("provekit/prefix-covector")` `‖le64(2^M)‖vec(1,x)`],
+  [Public],[`xⁱ` at position i for i=0,…,ℓ],[`1+Σᵢ xⁱuᵢ`],[`str("provekit/prefix-covector")` `‖le64(2^M)‖vec(1,x,…,x^ℓ)` with zeros up to P elements],
   [Rows],[Position `k<v′+g` has `Σⱼ eq(α,j)·` `Σᵢ βⁱMᵢ[j,k]`],[`z_A+βz_B+` `β²z_C+…`],[`str("sparq-whir/batched-alpha-row/v2")` `‖le64(2^M)‖circuit hash‖le64(0)` `‖le64(v′+g)` `‖vec(α₁,…,α_{m₀})` `‖vec(β)`],
   [Blinding],[1, then `αᵢ,αᵢ²,…,αᵢ^δ` for i=1,…,m₀, from position v′+g],[γ],[`str("provekit/offset-covector")` `‖le64(2^M)‖le64(v′+g)` `‖vec(1,α₁,…,α₁^δ,α₂,…)`],
 )
@@ -412,18 +443,22 @@ In a binary tree of depth `⌈log₂ W⌉`, q leaves need as sibling hashes all 
 
 #rid("PQX-23") Supports MUST follow #exact("EXACT-8"), with EstablishKey in place of the validation of the artifact. EstablishKey MUST derive the key digest from the request alone (#rref("PQX-15")–#rref("PQX-17"), #rref("PQX-30")), take no matrices, parameters or digest from the peer, and compare the result with `verificationKey`.
 
-H MUST choose a lowest acceptable registry size and refuse, before it reads the wallet, a request in which any row has a smaller `size`. H SHOULD refuse a listed state that it cannot find among the states that the issuer published (#rref("PQX-6")).
+H MUST choose a lowest acceptable registry size of at least 1 and refuse, before it reads the wallet, a request in which any row has a smaller `size`. H SHOULD refuse a listed state that it cannot find among the states that the issuer published (#rref("PQX-6")).
 
 == The proof relation <sec-pqx-relation>
 
-#rid("PQX-24") The relation MUST be that of EXACT with these changes for every live slot. In #col("COL-35") the private key halves fill the positions `A_x,A_y`.
+#rid("PQX-24") The relation MUST be that of EXACT with these changes for every live slot. d is the dataset digest of #rref("PQX-25").
 
-#table(columns: (27%,1fr),
+#table(columns: (24%,1fr),
   table.header([Part],[Constraint]),
-  [Authorization],[Open one enabled row (#rref("PQX-26")). The key halves satisfy `P(REGKEYW1,k_hi,k_lo)=keyWord`.],
-  [Issuer signature],[Recompute m by #rref("PQX-3"). A private index and path (#rref("PQX-5")) lead from m to the `root` of the opened row.],
-  [Holder binding],[At the first covered occurrence of each distinct holder key, a private s satisfies `P(REGHOLD1,s)=h_x`, and `h_y=0`. Every covered slot has `h_x≠0`.],
-  [Commitment],[Recompute K (#rref("PQX-25")) from the messages of the live slots and a private b.],
+  [Authorization],[Private bits summing to one choose an issuer row (#rref("PQX-26")), whose key word, `sel`, class if S>1 and scope with holder binding the slot uses. Duplicates are found by class and graph word.],
+  [Issuer signature],[m follows by #rref("PQX-3") from the leaves read and their tree paths. From m, each of the 10 levels takes four private children that include the running value and whose node is the next one. The last is the row's `root`.],
+  [Pages],[A row is used exactly when its kinds are odd, and its cells have the families that the kinds encode.],
+  [Time checks],[In place of #exact("EXACT-25"), with public narrow codes t and e: `start≤t≤end` if t≠0, `c≥e` if e≠0.],
+  [Holder binding],[A private s gives `P(REGHOLD1,s)=h` at the first covered occurrence of each distinct holder word h, with h≠0 in covered slots.],
+  [Scopes, S=1],[In place of the rows of #exact("EXACT-50") for S=1 and signed objects, identities stay unscoped, except that a blank minted by a CONSTRUCT template adds 65·d and the k-th row, from one, of a group input that is not live takes −k·d as first grouping key.],
+  [Scopes, S>1],[#exact("EXACT-50") with this d. In place of its row for signed objects, the object of a used row has a nonzero kind.],
+  [Commitment],[K (#rref("PQX-25")) from the live messages and a private b.],
 )
 
 #exact("EXACT-23") uses the IRI of #rref("PQX-10").
@@ -433,7 +468,9 @@ H MUST choose a lowest acceptable registry size and refuse, before it reads the 
 #rid("PQX-25") Commit MUST return `k=word(K)` for the ordered messages `m₀,…,m_{n−1}` of C and a fresh uniform field element b.
 
 ```
-d = P(EXACTDS1, REGMSG01, n, m₀, …, m_{n−1})
+d = P(EXACTDS1, REGMSG01)              if n = 0
+d = m₀                                 if n = 1
+d = node(m₀, m₁, m₂, m₃), 0 for absent  if n = 2, 3, 4
 K = P(PQCOMMT1, d, b)
 ```
 
@@ -441,15 +478,7 @@ H stores `word(b)` and the order as the opening. Agreement MUST refuse repeated 
 
 == Encode the statement <sec-pqx-statement>
 
-#rid("PQX-26") Both parties MUST compute the context digest Ctx by #exact("EXACT-40") with this method's IRI, suite and `verificationKey`, and then the authorization tuples and the public input.
-
-```
-authᵢ = P(EXACTAU1, I_hi, I_lo, keyWord, root, schemaWord, class, scope, sel)
-u     = P(PQSTMT01, words of rows 1 to 3 of the binding word (EXACT-42)
-          after the label, release words, answer bit, K)
-```
-
-`keyWord` and `root` belong to row i.
+#rid("PQX-26") Both parties MUST compute the context digest Ctx by #exact("EXACT-40") with this method's IRI, suite and `verificationKey`, the tuples `authᵢ` by #exact("EXACT-41") with `K_x=kw` and `K_y=root` of row i, and the binding word `b=P(PQSTMT01, words of rows 1 to 3 of EXACT-42 after the label, release words, answer bit, K)`. The public inputs `u₁,…,u_ℓ` are the inputs of #exact("EXACT-42") without rows 2 and 7 and are never folded into one word. Row 1 is b, row 3 holds the narrow codes (#rref("PQX-3")) of `validityTime` and `earliestCreated`, row 6 holds `kw, root, sel, class, scope` for each of the 16 rows, with rows from ρ on repeating row 0, and row 8 ends with K.
 
 == Prove <sec-pqx-prove>
 
@@ -457,7 +486,7 @@ u     = P(PQSTMT01, words of rows 1 to 3 of the binding word (EXACT-42)
 
 + Run Supports, EstablishKey (#rref("PQX-23")) and the issuer policy (#rref("PQX-12"), #rref("PQX-13")).
 + Obtain the selection by #exact("EXACT-8"). For each selected credential require a path to the root of a row with its issuer, `method`, `rawKey` and `schema` (#rref("PQX-8")).
-+ Evaluate Q, compute K and u, assign the relation and check every row of #rref("PQX-15").
++ Evaluate Q, compute K and the public inputs, assign the relation and check every row of #rref("PQX-15").
 + Prove by #rref("PQX-19")–#rref("PQX-22").
 + Assemble AP under Answers Table 3 with `inputCommitment=u(k)`. Run Verify on it and recheck the window and the bounds.
 + Obtain the approval of Answers Create 11 for the result.
@@ -468,7 +497,7 @@ u     = P(PQSTMT01, words of rows 1 to 3 of the binding word (EXACT-42)
 
 + Repeat EstablishKey and the issuer policy with every state signature.
 + Repeat compilation and the agreement check. Decode k (#rref("PQX-25")).
-+ Check the result and derive the release words (#exact("EXACT-36"), #exact("EXACT-37")). Recompute u.
++ Check the result and derive the release words (#exact("EXACT-36"), #exact("EXACT-37")). Recompute the public inputs.
 + Verify the proof bytes and the argument (#rref("PQX-20"), #rref("PQX-22")).
 
 == Errors <sec-pqx-errors>
@@ -494,11 +523,11 @@ No published proof covers the whole method. The method makes no claim under #mre
 
 #table(columns: (17%,1fr,1.2fr),
   table.header([Component],[Proved],[Assumed]),
-  [ML-DSA-44],[Unforgeability under MLWE, MSIS and SelfTargetMSIS in the QROM #cite("KLS18"), with the corrected reduction of #cite("DILITHIUM-PROOF")],[These problems have NIST category 2 #cite("FIPS204").],
-  [Collisions],[None],[Generic collision search, with a quantum computer #cite("BHT"), is the best attack. Poseidon2 then costs about 2¹²⁷ classically and 2⁸⁴ quantum, term identities of 30 SHA-256 bytes (#col("COL-9")) 2¹²⁰ and 2⁸⁰.],
-  [Commitment, holder key],[None],[P behaves as a random function. Finding b or s then costs a Grover search #cite("GROVER") of about 2¹²⁷ evaluations.],
-  [Interactive argument],[Mutual correlated agreement of Reed–Solomon codes up to the Johnson bound #cite("MCA-JOHNSON")],[The error terms that #cite("PROVEKIT-WHIR") takes from #cite("RS-GAPS"), at most 2⁻¹²⁸ per step, and round-by-round knowledge soundness of WHIR with this sumcheck and these batched forms],
-  [Fiat–Shamir, Merkle trees],[Soundness from state-restoration soundness in the ROM #cite("IOP") and from round-by-round soundness in the QROM #cite("QROM-ARGS")],[These premises for the composition, SHA-256 and BLAKE3 as random oracles, extraction in the QROM.],
+  [ML-DSA-44],[Unforgeability in the QROM under MLWE, MSIS and SelfTargetMSIS #cite("KLS18"), #cite("DILITHIUM-PROOF")],[NIST category 2 for these problems #cite("FIPS204")],
+  [Collisions],[None],[Generic search is best #cite("BHT"): about 2¹²⁷ classically and 2⁸⁴ quantum for P and node, 2¹²⁰ and 2⁸⁰ for 30-byte identities (#col("COL-9")).],
+  [Commitment, holder key],[None],[P is a random function. Finding b or s costs about 2¹²⁷ Grover evaluations #cite("GROVER").],
+  [Interactive argument],[Mutual correlated agreement up to the Johnson bound #cite("MCA-JOHNSON")],[The error terms that #cite("PROVEKIT-WHIR") takes from #cite("RS-GAPS"), at most 2⁻¹²⁸ per step, and round-by-round knowledge soundness of WHIR with this sumcheck and these forms],
+  [Fiat–Shamir, Merkle trees],[Soundness from these premises in the ROM #cite("IOP") and the QROM #cite("QROM-ARGS")],[SHA-256 and BLAKE3 as random oracles, extraction in the QROM],
   [Zero knowledge],[None],[The masks of #rref("PQX-19") and the hiding mode of #cite("PROVEKIT-WHIR") hide the opened values, in the ROM and in the QROM. Hiding of unopened Merkle leaves is assumed, except for the commitment to Z when a salt lies outside the uniform prefix of its polynomial (#cite("ZKSPARQL-SECURITY"), “Zero knowledge”).],
 )
 
@@ -525,7 +554,7 @@ With one fixed entry, fresh k and published states, presentations are unlinkable
 
 This section is non-normative.
 
-Use COL A.2 with the salt of 32 bytes 0x05, no proof instants, issuer `urn:authority:1` and method `urn:key:1`. The ML-DSA-44 key pair comes from the seed of 32 bytes 0x01 (`ML-DSA.KeyGen_internal`). The registry holds the leaves 100, 101, 102 and m at epoch 1. The request, Q and the synthetic h, verification key, challenge, window and bounds are those of EXACT Appendix A, except `maxPresentationBytes=1048576`. The commitment opening is b=1. The holder key has the seed of 32 bytes 0x09 and occurs in no credential here. Signatures are deterministic.
+Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added triple `<urn:driver> <https://licensing.example/vocab#ageOver18> "true"^^xsd:boolean` (n=9), the salt of 32 bytes 0x05, no proof instants, issuer `urn:authority:1` and method `urn:key:1`; the ML-DSA-44 seed of 32 bytes 0x01 (`ML-DSA.KeyGen_internal`) and deterministic signatures; the leaves 100, 101, 102 and m at epoch 1; the request, Q and synthetic values of EXACT Appendix A with `maxPresentationBytes=1048576`; b=1; the holder seed of 32 bytes 0x09, in no credential.
 
 #block[
 #set text(size: 8pt)
@@ -533,24 +562,30 @@ Use COL A.2 with the salt of 32 bytes 0x05, no proof instants, issuer `urn:autho
   table.header([Value],[Expected hexadecimal encoding]),
   [SHA of `rawKey`],[`bc7f72c940225e3998067ebef1d7cd2cad938de8f70b34c515a81d9efacac204`],
   [`k_hi`, `k_lo` (16 bytes each)],[`199956222ceb24be81d97b8d4914f524` `ed99dcffab4ada1f8c2a9c33e6a27eae`],
-  [Key word],[`2169f73f1d1fd0c3348a39112f0ea30d0b75017e395d342e904fca688cf63692`],
-  [m],[`106a2355659421be7a432950f2e5ec2623d338c157fb746413ca4aca38105f02`],
+  [Key word],[`2c6f06f0cd06f7e6c95d7145c63d4099b870d7314b03b240ffd01bc8e683321e`],
+  [Leaf 0 (page 0)],[`169b215b1017d4b755123ef33b7b605df527dd74fdeab875b0b4fefe36a6e525`],
+  [Leaf 1 (n=9)],[`0c0de82c5bca35484b0589e900258e929c340caaa28ecf578e537bf6b396eba4`],
+  [Leaf 2 (date digest)],[`110c0903cf3fd5fddfe4a765abfa5342adc5e7a27c37488e24401dfa563effbc`],
+  [Leaf 3, time word],[`20090523` (decimal), `0x10000000000009019b76daa801`],
+  [Tree root],[`0ae89878aa6689457e6c3016919dd571d2469d77173be57656d6076129c5766f`],
+  [Graph word],[`1ed875596517648e93a450dfebbd7d2e87d8991a160e69cb9eb31156e4b5640c`],
+  [Status digest],[`06c775de418e2ba72219dd7adcb419f6f587fd0174eeddb54cc9ca1894f8e45e`],
+  [m, also d],[`1c7e078daba633d32e7ae611d375f2638726581e0bd81b5efe4b0939579bdfdc`],
   [`SHA(suite)`],[`a3473c223349f5618b1132b28551fd7f09b376fde6423a28512631be146a56b0`],
-  [SHA of `signature`],[`beb6b118353a252ae771e1a8b0fac8014162f95669331aedcaeb0edf960de4c8`],
-  [Path, level 0],[`0000000000000000000000000000000000000000000000000000000000000066`],
-  [Path, level 1],[`2b45ad5a0a0e8e8c8e995de72c81997fa790b5db154a8901f40c29ec6c97e8e3`],
-  [Path, level 19 (empty)],[`0e4c938f707464091bdd3e8df8d5c6456f35d17ca7eed4a9de654c5ddc0b5b08`],
-  [`root`],[`2890d144a9dab9f07617ba37b92a8703980d574364e093c5757fafdc682f92be`],
-  [#rref("PQX-7") digest],[`bf72f32fbbcacedcc5f2321845f2911e96e63a309c71e4d90d42a65421ddc653`],
-  [SHA of the state signature],[`227b29d8f116a32c3b987d8ea379fd73d6d1c472613f49c09b0aad9ff242dbdf`],
-  [auth₀],[`1cc167fd66fd1015491171ab9a80eb118828332b14469be9d5f90d8cc2e6a868`],
-  [d],[`18ca2f8a81e2f8f1b8ec514d5ed4419b51dce3c7746061e8696b911616fac7c7`],
-  [K],[`08284c0cbc17d2009bd428256ef5256afd3532e6e743183d5cca80830c714f1e`],
-  [Ctx],[`d748840cf610fcdc3c38ae52ad17405fbad18620aea8c49f85612919203f155b`],
-  [u],[`28caddcd5f4026ff2f5298f000cbda5894e03f34cb948c569a66f13d388a8b3b`],
+  [SHA of `signature`],[`3466f248271293a90e48e931438f2c44a930a6ab5678d6c970618a7c5d3f1f10`],
+  [Path, level 0],[100, 101, 102 (index 3)],
+  [Path, level 1 (each)],[`18dfb8dc9b82229cff974efefc8df78b1ce96d9d844236b496785c698bc6732e`],
+  [`root`],[`13afc3ee30ec5562e1f2b81bbd630f35f72e3349ebb4449aff9841d5daf793fd`],
+  [#rref("PQX-7") digest],[`717aebeb4c5e62eef70995508c607d333c16edb255689525f8fa1b7c85e74aa8`],
+  [SHA of the state signature],[`19a61b6c1b6f0f05c1f684c62384f3bf68bf461e1edcc6e7f6e334c3dd82efd7`],
+  [K],[`1697c21cdeb3f6e6554b480115f0476e5b519fbe2e9eb67c7f8d8b0fb29cca04`],
+  [Ctx],[`7d244260a66f3a3476927b8b9ec496d5d6e9dca52ab6c9583b9852862a385316`],
+  [auth₀ (class 1, scope 0, `sel=1`)],[`1622686d3ea4d2d1eea45f4c58b815bd11eb4d4783d8fb799be1d64762cd980a`],
+  [Binding word b],[`2e034900c765101d39019ccbd9b8998aefd011ce5d4a5f850897946f6c7b2f74`],
+  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`ed6a31d95ec053ee3560eec93ef85748755871df542b63c8b81baf3a5a0917fd`],
   [s (from the holder seed)],[`02f3365948b901d2f76c0900a86bf401531f0dfd2c0c1f1158f9330610a885e3`],
   [Holder key],[`f8580c001183d560e1b1faa9fe616d7ad16821fac2dac2c9621ffff6f6f6babba835bf0de`],
-  [List SHA (5,103 bytes)],[`af399e1520820d5f2872805ca1110ae6c1f294c2f0a6f1d002b41d9efcd48552`],
+  [List SHA (5,103 bytes)],[`24d452d4c8a742745ef17d47c0e60bd58150221515a6c2e14914b07d588f6806`],
 )
 ]
 
@@ -560,16 +595,17 @@ This shape gives these values at the revision of #cite("ENGINE").
 #set text(size: 8pt)
 #table(columns: (25%,1fr),
   table.header([Value],[Expected]),
-  [n, v, n′, v′],[24,683, 23,898, 15,179, 14,394],
-  [Compilation],[Candidate F with 4,752 matches, `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
-  [`m₀`, M, coefficient table length],[14, 14, 712],
-  [Circuit hash],[`7353dad172c12bd64ad33516530d0b73f252c81a9da938cc005f63ef1a79dc55`],
-  [cfg (6,168 bytes), SHA of cfg],[`3f81ca27040e685837298687a9db6aed996deba1e783252b321fd7eb687149d1`],
-  [Key digest],[`e7609bb94e933c4e45c1395ea35781187c7cd0118e26c92f6d55bd1938f20a65`],
-  [Protocol identifier],[`005b9c1c9d11471658b760897dbe16243541a875d9113ee91d2b6b544853ad8f` `edf177c181134df0f34729842725c28fdc7ee0f6169e96794fa3738902237509`],
-  [q, c, W, t per commitment],[Witness (91, 8, 16384, 1), round 1 (67, 8, 4096, 1), final (54, 1, 8192, 2), masks (65, 2, 24576, 1)],
-  [R, Σsⱼ, Σoⱼ, F, K, B],[2, 30, 2, 256, 1,410, 2,287],
-  [N, Hmax, total],[57,536, 121,280, 178,824 bytes],
+  [n, v, ℓ, n′, v′],[7,077, 7,152, 88, 3,733, 3,808],
+  [Compilation],[Candidate PF. Pass P removes nothing, pass F matches 1,672 times. `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
+  [`m₀`, M, coefficient table length],[12, 12, 1,723],
+  [Circuit hash],[`ca0fb17e86e2f77915ae03a5b94fff6eca5d20f4176077c0d7b395db23a6d2ee`],
+  [`params`],[`04000000030000000000000002000000000000009a9999999999a93f02`],
+  [cfg (6,101 bytes), SHA of cfg],[`d23efba57c53346bd110de8d206c469b6f6a421618f86e42385ab28fc61b7d96`],
+  [Key digest],[`ef47281365be937fd7c330d6d8d6b0dbf10f7b06f3136b5085f20b20a6b51d7d`],
+  [Protocol identifier],[`f258bfe1cbffed833d002dad93e389e8a8ca5a41a4e968a92671a81ef541bb12` `7db5876b1d1e0e16f414c19f5c3c6c6f93fe72cb81baf3035a2cb145b62aa617`],
+  [q, c, W, t per commitment],[Witness (67, 8, 8192, 1), round 1 (45, 4, 8192, 1), final (45, 1, 8192, 2), masks (63, 2, 16384, 1)],
+  [R, Σsⱼ, Σoⱼ, F, K, B],[2, 26, 2, 128, 847, 1,889],
+  [N, Hmax, total],[34,912, 90,304, 125,224 bytes],
 )
 ]
 
@@ -622,7 +658,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method.
 
 = References <sec-pqx-refs>
 
@@ -639,7 +675,7 @@ The initial draft dates from 24 December 2026.
   ("FIPS204", [NIST. FIPS 204, Module-Lattice-Based Digital Signature Standard. 2024.]),
   ("BLAKE3", [J. O'Connor et al. BLAKE3, one function, fast everywhere. 2020.]),
   ("PROVEKIT-WHIR", [World Foundation. `provekit-whir` 0.3.0, revision `c6512dc0643973f8baa87e6509ef9d74013e4343` of https://github.com/worldfnd/whir. Package SHA-256 `aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80` on crates.io.]),
-  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `eb5f0a951b39fbaa6cd78d2be66728d2f3a5b1e3`.]),
+  ("ENGINE", [The sparq project. #link("https://github.com/sparq-org/sparq")[sparq repository], crates `sparq-zk-exact`, `sparq-merkle-suite` and `sparq-whir`, revision `b2dfb7b08f23b008dfa1175115d4203efcb6d593` (pull request 7680, not merged).]),
 ))
 
 == Informative references <sec-pqx-refs-informative>

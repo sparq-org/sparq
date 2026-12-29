@@ -26,8 +26,9 @@
 //!   chunk down to the surviving rows, the vector-at-a-time analogue of dropping
 //!   filtered rows.
 //!
-//! It is **opt-in** (the `vectorized` cargo feature) and **OFF by default**: when the
-//! feature is off, zero columnar code compiles and the default native + wasm builds
+//! Only compiled with the `vectorized` feature.
+//!
+//! The feature is **opt-in** and **OFF by default**: when it is off, zero columnar code compiles and the default native + wasm builds
 //! are byte-identical. It pulls in **no new dependencies** (only [`sparq_core::dict::Id`]
 //! and [`sparq_core::Graph`], both already direct deps). The kernels are
 //! `forbid(unsafe_code)`-clean — they are plain index loops the compiler is free to

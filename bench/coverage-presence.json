@@ -47,6 +47,10 @@
       "had_integration_dir": true,
       "min_tests": 67
     },
+    "sparq-control-name": {
+      "had_integration_dir": false,
+      "min_tests": 4
+    },
     "sparq-crdt": {
       "had_integration_dir": false,
       "min_tests": 84
