@@ -43,6 +43,31 @@ pub fn canonical_policy() -> sparq_zk_query::envelope_policy::PolicyInput {
         ..Default::default()
     }
 }
+/// A listed record under `method`, with a signature by `key`.
+#[allow(dead_code)]
+pub fn record(
+    key: &sig::SecretKey,
+    message: &sparq_merkle_suite::Fr,
+    method: &str,
+) -> sparq_zk_query::statement::RevealedSignature {
+    sparq_zk_query::statement::RevealedSignature {
+        identifiers: sparq_zk_query::statement::RecordIdentifiers::merkle(
+            "schnorr-poseidon2-merkle-2026",
+            oxrdf::NamedNode::new(method).unwrap(),
+        ),
+        key: key.public_key(),
+        message: field_to_be_bytes_32(message),
+        signature: sig::sign_deterministic(key, message),
+    }
+}
+/// Admit the credentials' own records against their own listed members.
+#[allow(dead_code)]
+pub fn admit(data: &[Credential]) -> sparq_zk_query::statement::RevealedInputs {
+    use sparq_zk_query::{issuer_policy::IssuerPolicy, statement as st};
+    let members: Vec<_> = data.iter().map(|c| c.trust_member().unwrap()).collect();
+    let records = st::RevealedSignature::collect(data, &IssuerPolicy::Listed).unwrap();
+    st::RevealedInputs::verify(&records, &IssuerPolicy::Listed, &members).unwrap()
+}
 #[allow(dead_code)]
 pub fn canonical_sign(source: &str, index: u64) -> Credential {
     canonical_sign_with_key(
