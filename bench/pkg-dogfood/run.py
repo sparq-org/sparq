@@ -57,7 +57,8 @@ def run_pkg_query(query: str | None, arg: str | None) -> tuple[str, str]:
     The helper prints the executed SPARQL on STDERR (the design's "surface the
     SPARQL" rule) and the answer table on STDOUT — the agent reads BOTH, so both
     are charged to arm B."""
-    cmd = [str(PKG_QUERY), "--query", query]
+    # The frozen tasks are about the committed graph, not about the one of the current tree.
+    cmd = [str(PKG_QUERY), "--no-tree", "--query", query]
     if arg is not None:
         cmd += ["--arg", arg]
     p = subprocess.run(cmd, capture_output=True, text=True)

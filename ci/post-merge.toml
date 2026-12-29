@@ -433,6 +433,12 @@ paths = [
   "crates/sparq-kb/shapes/**",
   ".beads/**",
   "skills/**",
+  # What `ingest_pkg.py --tree` describes besides the skills.
+  "research/**",
+  "Cargo.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/README.md",
+  "bench/conformance-scoreboard.generated.json",
 ]
 
 [[suite]]

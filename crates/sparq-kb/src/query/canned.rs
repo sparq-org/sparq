@@ -32,12 +32,22 @@ pub struct CannedQuery {
 
 impl CannedQuery {
     /// The query text with `{ARG}` substituted: `arg` when given, else the registered
-    /// default; for a non-parameterised query the text is returned unchanged.
+    /// default; for a non-parameterised query the text is returned unchanged. A quote or a
+    /// backslash in `arg` is escaped, so it stays inside the string of the query.
     pub fn render(&self, arg: Option<&str>) -> String {
         match self.param {
-            Some((_, default)) => self.sparql.replace("{ARG}", arg.unwrap_or(default)),
+            Some((_, default)) => {
+                let arg = arg.unwrap_or(default).replace('\\', "\\\\").replace('"', "\\\"");
+                self.sparql.replace("{ARG}", &arg)
+            }
             None => self.sparql.to_string(),
         }
+    }
+
+    /// Whether the answer is in the graph of the current tree (`ingest_pkg.py --tree`).
+    /// Without that graph such a query must fail: no rows would read as "none".
+    pub fn needs_tree(&self) -> bool {
+        TREE_QUERIES.iter().any(|q| q.name == self.name)
     }
 }
 
@@ -167,9 +177,8 @@ SELECT ?label ?source ?section ?assurance ?conf WHERE {
 /// `dqv:isMeasurementOf`, and its `dqv:value`. This answers the same epistemic-weight
 /// question as the [`FINDING_PROVENANCE`] `pkg:confidence` column, but via the standard
 /// DQV model — so the confidence axis is queryable as named, distinct metrics, not one
-/// overloaded scalar. Over a graph that records only the `pkg:confidence` shorthand (no
-/// reified measurement) this returns zero rows — the shorthand still answers via
-/// [`FINDING_PROVENANCE`]; the two are complementary, never contradictory.
+/// overloaded scalar. The ingest writes one measurement for each `pkg:confidence`, and the
+/// shapes reject one with another value.
 pub const FINDING_QUALITY_DQV: CannedQuery = CannedQuery {
     name: "finding-quality-dqv",
     about: "GROUND: the DQV quality measurements (subject + metric + value) — the modelled confidence axis",
@@ -245,8 +254,8 @@ SELECT ?depId ?depTitle ?depStatus WHERE {
 
 /// GROUND — "what is blocked-by task `{ARG}` (the downstream impact of finishing it)?"
 /// The tasks that wait on a given task — the inverse direction. Written over
-/// `pkg:dependsOn` (the §2.2 predicate; under OWL-RL closure this is equivalent to a
-/// `?downstream pkg:blockedBy {ARG}` query). `{ARG}` is the bd id.
+/// `pkg:dependsOn` (the §2.2 predicate; the inverse, `{ARG} pkg:blockedBy ?downstream`, is
+/// in the data too and gives the same tasks). `{ARG}` is the bd id.
 pub const TASK_BLOCKS: CannedQuery = CannedQuery {
     name: "task-blocks",
     about: "GROUND: the tasks that depend on (are blocked by) a given task (bd id)",
@@ -300,6 +309,87 @@ SELECT (COUNT(DISTINCT ?t) AS ?ready) WHERE {
     param: None,
 };
 
+// ---------------------------------------------------------------------------
+// (c) GROUND — questions about the current tree
+// ---------------------------------------------------------------------------
+
+/// GROUND — "which crates depend on X?" The workspace members with a direct dependency on
+/// the crate named `{ARG}`, and its kind: always (`requires`), with a feature
+/// (`optionallyDependsOn`), or for the tests only (`devDependsOn`).
+pub const CRATE_DEPENDENTS: CannedQuery = CannedQuery {
+    name: "crate-dependents",
+    about: "GROUND: the workspace crates that depend directly on a crate, and how",
+    sparql: r#"
+PREFIX pkg:     <https://sparq.dev/ns/pkg#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT ?crate ?kind WHERE {
+  ?target a pkg:Crate ; dcterms:title "{ARG}" .
+  VALUES ?kind { dcterms:requires pkg:optionallyDependsOn pkg:devDependsOn }
+  ?c a pkg:Crate ; ?kind ?target ; dcterms:title ?crate .
+} ORDER BY ?crate ?kind"#,
+    param: Some(("crate name", "sparq-shacl")),
+};
+
+/// GROUND — "which research records cite paper Y?" `{ARG}` is an identifier with its scheme,
+/// as in `arXiv:2311.07914`, `ePrint:2021/1530` or `doi:10.1145/3588907`, or the IRI of the
+/// paper.
+pub const RECORDS_CITING: CannedQuery = CannedQuery {
+    name: "records-citing",
+    about: "GROUND: the research records that cite a paper (arXiv:…, ePrint:… or doi:…)",
+    sparql: r#"
+PREFIX cito:    <http://purl.org/spar/cito/>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT ?record ?title WHERE {
+  ?paper dcterms:identifier ?id .
+  FILTER(LCASE(?id) = LCASE("{ARG}") || LCASE(STR(?paper)) = LCASE("{ARG}"))
+  ?r cito:cites ?paper ; dcterms:identifier ?record ; dcterms:title ?title .
+} ORDER BY ?record"#,
+    param: Some(("paper identifier", "arXiv:2311.07914")),
+};
+
+/// GROUND — "which skill covers Z?" The skills whose name or description contains `{ARG}`,
+/// in any case. It compares text, so try another word before you conclude that none does.
+pub const SKILLS_COVERING: CannedQuery = CannedQuery {
+    name: "skills-covering",
+    about: "GROUND: the skills whose name or description contains a word or phrase",
+    sparql: r#"
+PREFIX pkg:     <https://sparq.dev/ns/pkg#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT ?skill ?description WHERE {
+  ?s a pkg:Source ; dcterms:identifier ?skill ; dcterms:title ?title ; dcterms:abstract ?description .
+  FILTER(STRSTARTS(?skill, "skills/"))
+  FILTER(CONTAINS(LCASE(CONCAT(?title, " ", ?description)), LCASE("{ARG}")))
+} ORDER BY ?skill"#,
+    param: Some(("word or phrase", "shacl")),
+};
+
+/// GROUND — "what is the conformance floor of suite S?" Every suite whose title or family
+/// contains `{ARG}`, with its floor, what the floor counts, and whether the suite tests a
+/// sparq extension. The empty default lists them all.
+pub const CONFORMANCE_FLOORS: CannedQuery = CannedQuery {
+    name: "conformance-floors",
+    about: "GROUND: the conformance suites and their floors (optionally: title or family contains)",
+    sparql: r#"
+PREFIX pkg:     <https://sparq.dev/ns/pkg#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX schema:  <http://schema.org/>
+SELECT ?suite ?floor ?extension ?basis WHERE {
+  ?s a pkg:ConformanceSuite ; dcterms:title ?suite ; pkg:floor ?floor ; pkg:isExtension ?extension .
+  OPTIONAL { ?s pkg:floorBasis ?basis }
+  OPTIONAL { ?s schema:category ?family }
+  FILTER(CONTAINS(LCASE(CONCAT(?suite, " ", COALESCE(?family, ""))), LCASE("{ARG}")))
+} ORDER BY ?suite"#,
+    param: Some(("part of the title or family", "")),
+};
+
+/// The queries about the current tree (see [`CannedQuery::needs_tree`]).
+const TREE_QUERIES: [&CannedQuery; 4] = [
+    &CRATE_DEPENDENTS,
+    &RECORDS_CITING,
+    &SKILLS_COVERING,
+    &CONFORMANCE_FLOORS,
+];
+
 /// Every canned query, in INTROSPECT → GROUND order — the registry the binary lists and
 /// looks up by name.
 pub const ALL: &[&CannedQuery] = &[
@@ -315,6 +405,10 @@ pub const ALL: &[&CannedQuery] = &[
     &TASK_BLOCKS,
     &HIGH_FOLLOWUP_PRIORITY,
     &READY_FRONTIER,
+    &CRATE_DEPENDENTS,
+    &RECORDS_CITING,
+    &SKILLS_COVERING,
+    &CONFORMANCE_FLOORS,
 ];
 
 /// Look up a canned query by its `--query <name>` name.
