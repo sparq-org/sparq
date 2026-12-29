@@ -183,6 +183,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 is not yet published). The spec `sparq-lws.yaml` is structurally complete; deploy once the
 image is available.
 
+Before production, apply the [network lockdown](../lws-network-lockdown.md): operator routes off the public
+listener, storage reachable only by the server's identity, and audit logging on.
+
 The LWS server is **fail-closed by design** — anonymous mutation is rejected, DPoP is
 required, WebID verification is strict. No `SPARQ_AUTH_TOKEN` equivalent is needed; auth
 flows through OIDC/DPoP.

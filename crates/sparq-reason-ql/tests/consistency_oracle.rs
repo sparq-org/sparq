@@ -24,7 +24,7 @@ use sparq_reason_ql::{
 const PRE: &str = r#"
 @prefix : <http://ex/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
 "#;
 
 fn ttl(src: &str) -> Vec<Triple> {
@@ -212,4 +212,127 @@ fn oracle_inconsistency_licenses_entailment_by_inconsistency() {
         check_consistency(&kb),
         QlConsistency::Inconsistent(_)
     ));
+}
+
+/// `owl:Nothing` and the bottom properties are empty, `owl:Thing` and the existentials of the
+/// top properties hold of everything (OWL 2 Direct Semantics, 2.2).
+#[test]
+fn built_in_entities_keep_their_meaning() {
+    let data = ":a a :A ; :r :b .";
+    for violated in [
+        ":r rdfs:domain owl:Nothing .",
+        ":r rdfs:range owl:Nothing .",
+        ":A rdfs:subClassOf :B . :B rdfs:subClassOf owl:Nothing .",
+        ":A owl:equivalentClass owl:Nothing .",
+        ":A owl:disjointWith owl:Thing .",
+        "owl:Thing owl:disjointWith :A .",
+        ":A rdfs:subClassOf [ owl:complementOf owl:Thing ] .",
+        ":r rdfs:subPropertyOf owl:bottomObjectProperty .",
+        ":r rdfs:subPropertyOf owl:bottomDataProperty .",
+        "owl:bottomObjectProperty owl:inverseOf :r .",
+        "owl:Nothing owl:equivalentClass :A .",
+        ":r owl:propertyDisjointWith owl:topObjectProperty .",
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty owl:bottomObjectProperty ; \
+         owl:someValuesFrom owl:Thing ] .",
+        // Only an individual without a name is in :B.
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom owl:Thing ] . \
+         :s rdfs:range :B . :B rdfs:subClassOf owl:Nothing .",
+        ":b a owl:Nothing .",
+        ":a owl:bottomObjectProperty :b .",
+    ] {
+        let verdict = check_consistency(&ttl(&format!("{violated} {data}")));
+        assert!(matches!(verdict, QlConsistency::Inconsistent(_)), "{violated}: {verdict:?}");
+    }
+    for satisfied in [
+        ":C rdfs:subClassOf owl:Nothing .",
+        "owl:Nothing rdfs:subClassOf :C .",
+        ":s rdfs:domain owl:Nothing .",
+        ":A rdfs:subClassOf owl:Thing .",
+        ":r rdfs:range owl:Thing .",
+        ":r rdfs:subPropertyOf owl:topObjectProperty .",
+        ":s rdfs:subPropertyOf owl:bottomObjectProperty .",
+        ":A owl:disjointWith owl:Nothing .",
+        ":s owl:propertyDisjointWith :t . :a :s \"1\" ; :t \"01\", \"1\"@en . :b :t 1 .",
+        ":a :s \"\\t\\uE000\\U0001F600\", 1, -01, 1.5, .5, 1e0, -1.5E-3, true, \"INF\"^^xsd:float .",
+    ] {
+        let verdict = check_consistency(&ttl(&format!("{satisfied} {data}")));
+        assert_eq!(verdict, QlConsistency::Consistent, "{satisfied}");
+        let tbox = sparq_reason_ql::TBox::extract(&ttl(satisfied));
+        let accounted = tbox.neg_incl.len() + tbox.consistency_uncaptured;
+        assert_eq!(tbox.consistency_relevant, accounted, "{satisfied}");
+    }
+    // An axiom about every individual has no violation query. :D has no members here.
+    for universal in [
+        "owl:Thing rdfs:subClassOf :C .",
+        ":C owl:equivalentClass owl:Thing .",
+        "owl:Thing owl:disjointWith owl:Thing .",
+        "owl:Thing rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom owl:Thing ] .",
+        "owl:topObjectProperty rdfs:subPropertyOf :s .",
+        "owl:topObjectProperty rdfs:domain :C .",
+        ":s owl:inverseOf owl:topObjectProperty .",
+        "owl:topObjectProperty owl:propertyDisjointWith owl:topObjectProperty .",
+        // These say something about an individual or a value that no query looks at.
+        ":a a [ owl:onProperty :r ; owl:someValuesFrom owl:Nothing ] .",
+        "_:e owl:onProperty :s ; owl:someValuesFrom owl:Thing ; rdfs:subClassOf owl:Nothing . :c a _:e .",
+        ":s rdfs:range xsd:integer . :a :s \"x\" .",
+        ":s rdfs:range rdfs:Literal . :a :s :b .",
+        ":s owl:propertyDisjointWith :t . :a :s 1 ; :t 01 .",
+        ":s owl:propertyDisjointWith :t . :a :s \"x\" ; :t \"x\"^^xsd:token .",
+        ":s owl:propertyDisjointWith :t . :a :s \"x\"@en ; :t 1 .",
+        ":s owl:propertyDisjointWith :t . :a :s 1 ; :t \"x\"@en .",
+        ":a :s \"x\"^^xsd:integer .",
+        ":a :s \"\"^^xsd:decimal .",
+        ":a :s \"1e\"^^xsd:double .",
+        ":a :s \"yes\"^^xsd:boolean .",
+        ":a :s \"\\u0001\" .",
+        ":a :s \"\\uFFFE\"@en .",
+        ":a :s \"soon\"^^xsd:dateTime .",
+    ] {
+        let verdict = check_consistency(&ttl(&format!("{universal} {data}")));
+        assert!(
+            matches!(verdict, QlConsistency::Unknown(_)),
+            "{universal}: {verdict:?}"
+        );
+    }
+}
+
+/// Inclusions that lead back to where they start. The rewriting has to end, which takes seeing
+/// that a query is one it already has when only the names of unnamed terms differ.
+#[test]
+fn cyclic_inclusions_are_rewritten_to_the_end() {
+    let some = "[ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom owl:Thing ]";
+    let cycle = format!(
+        ":r rdfs:domain :A ; rdfs:range :A ; rdfs:subPropertyOf :s . \
+         :A rdfs:subClassOf {some} . {some} rdfs:subClassOf {some} ."
+    );
+    for (axiom, violated) in [
+        (":A owl:disjointWith :B .", false),
+        (":A owl:disjointWith :B . :x a :B .", false),
+        (":A owl:disjointWith :B . :s rdfs:range :B .", true),
+        (":r owl:propertyDisjointWith :s .", true),
+    ] {
+        let src = format!("{cycle} {axiom} :a a :A .").replace("a owl:Restriction ;", "");
+        let verdict = check_consistency(&ttl(&src));
+        assert_eq!(
+            matches!(verdict, QlConsistency::Inconsistent(_)),
+            violated,
+            "{axiom}: {verdict:?}"
+        );
+        assert_eq!(
+            verdict == QlConsistency::Consistent,
+            !violated,
+            "{axiom}: {verdict:?}"
+        );
+    }
+    // The smallest such cycle.
+    let some = some.replace("a owl:Restriction ;", "");
+    for (data, violated) in [(":a :r :b .", false), (":a a :B ; :r :b .", true)] {
+        let src = format!("{some} rdfs:subClassOf {some} . {some} owl:disjointWith :B . {data}");
+        let verdict = check_consistency(&ttl(&src));
+        assert_eq!(
+            verdict != QlConsistency::Consistent,
+            violated,
+            "{data}: {verdict:?}"
+        );
+    }
 }

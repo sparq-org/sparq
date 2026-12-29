@@ -55,7 +55,9 @@ dictionary entries survive deletion and compaction.
 representation, including the existing checked BCE range. For exact value decisions,
 use `temporal::ExactTimeline`, `ExactTemporal`, or `Graph::exact_temporal_value(id)`.
 These borrow the original fraction and compare integer seconds plus lexical digits,
-without allocation; work is linear in literal length. Legacy `Timeline`/`Temporal`
+without allocation; work is linear in literal length. `ExactTimeline::whole_micros()`
+gives an integer that never contradicts `compare_total`, for abbreviated sort keys; values
+in the same microsecond still need the full comparison. Legacy `Timeline`/`Temporal`
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
@@ -889,6 +891,7 @@ Rules that follow:
   removed in part is still recognised as this store's.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
+  A swap that fails while still writing its copy removes that copy at once.
   Recovery, and the next swap, promote or remove a staging directory only when its record
   names this store, take a half caught between a rename and its record only when its own marker
   carries that store's identity, and remove a record a crash left in the live directory.

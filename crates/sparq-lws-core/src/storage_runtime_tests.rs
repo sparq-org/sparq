@@ -142,7 +142,8 @@ mod embedded {
     use axum::http::{header, Request, StatusCode};
     use bytes::Bytes;
     use sparq_lws_core::store::{
-        BlobEntry, BlobError, BlobStore, CompositeStore, EmbeddedSparqClient, Store,
+        BlobEntry, BlobError, BlobStore, CompositeStore, EmbeddedSparqClient, InMemorySparqClient,
+        SparqClient, Store,
     };
     use tower::ServiceExt;
 
@@ -568,6 +569,349 @@ mod embedded {
         out
     }
 
+    /// The test process for `dir`, when this is one: see [`run_alone`].
+    const ALONE: &str = "LWS_TEST_ALONE_DIR";
+
+    /// Run the test `name` of this module in a second process, over `dir`. Returns what it
+    /// printed to standard error, as the server would.
+    fn run_alone(mut command: std::process::Command, name: &str, dir: &Path) -> String {
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = command
+            .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+            .env(ALONE, dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{log}"
+        );
+        log
+    }
+
+    #[tokio::test]
+    async fn without_a_wal_threshold_only_shutdown_compacts() {
+        for invalid in ["", "1.5", "-1", "18446744073709551616"] {
+            assert!(config(&[(ENV_WAL_BYTES, invalid)])
+                .unwrap_err()
+                .to_string()
+                .contains(ENV_WAL_BYTES));
+        }
+        assert_eq!(config(&[]).unwrap().wal_bytes, None);
+        let dir = Directory::new();
+        let index = dir.0.join("index");
+        let cfg = config(&[
+            (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+            (ENV_WAL_BYTES, "0"),
+        ])
+        .unwrap();
+        let (client, blobs) = boot(&cfg).await.unwrap();
+        let store = CompositeStore::new(client.clone(), blobs);
+        store
+            .write(CHILD, Bytes::from_static(b"body"), "text/plain")
+            .await
+            .unwrap();
+        let before = index_bytes(&index, true, u64::MAX).unwrap();
+        assert!(before > 0);
+        let mut shutdown = StorageShutdown::default();
+        shutdown.retain(&cfg, &client);
+        tokio::time::pause();
+        let serving = async {
+            tokio::time::sleep(WAL_CHECK_INTERVAL * 5).await;
+            tokio::time::resume();
+            // A compaction already begun would end before this read.
+            assert_eq!(store.read(CHILD).await.unwrap().body, "body");
+            assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), before);
+            Ok(())
+        };
+        shutdown.run(serving, None).await.unwrap();
+        assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wal_threshold_compacts_named_graphs_while_the_server_is_running() {
+        if std::env::var_os(ALONE).is_none() {
+            let command = std::process::Command::new(std::env::current_exe().unwrap());
+            let name = "wal_threshold_compacts_named_graphs_while_the_server_is_running";
+            let log = run_alone(command, name, Path::new(""));
+            let started = log.find("STORAGE: WAL compaction started").expect(&log);
+            let complete = log.find("STORAGE: WAL compaction complete after ");
+            assert!(started < complete.expect(&log), "{log}");
+            return;
+        }
+        let dir = Directory::new();
+        let index = dir.0.join("index");
+        let (client, blobs) = boot(&dir.config()).await.unwrap();
+        let store = CompositeStore::new(client.clone(), blobs);
+        for iri in [BASE, CHILD] {
+            store
+                .write(iri, Bytes::from_static(b"before"), "text/plain")
+                .await
+                .unwrap();
+        }
+        let total = logs(&index)
+            .into_iter()
+            .filter(|p| p.ends_with("wal.log"))
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum::<u64>();
+        assert!(total > 0);
+        assert_eq!(index_bytes(&index, true, u64::MAX).unwrap(), total);
+        let cfg = config(&[
+            (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+            (ENV_WAL_BYTES, &total.to_string()),
+        ])
+        .unwrap();
+        let mut shutdown = StorageShutdown::default();
+        shutdown.retain(&cfg, &client);
+        tokio::time::pause();
+        shutdown
+            .run(
+                async {
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(Duration::from_secs(61)).await;
+                    tokio::time::resume();
+                    tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            // Read via the actor to cross the compaction barrier.
+                            assert_eq!(store.read(CHILD).await.unwrap().body, "before");
+                            if matches!(index_bytes(&index, true, u64::MAX), Ok(0)) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    store
+                        .write(CHILD, Bytes::from_static(b"after"), "text/plain")
+                        .await
+                        .unwrap();
+                    assert!(index_bytes(&index, true, 1).unwrap() > 0);
+                    Ok(())
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        drop((store, client));
+        let (client, blobs) = boot(&cfg).await.unwrap();
+        assert_eq!(
+            CompositeStore::new(client, blobs)
+                .read(CHILD)
+                .await
+                .unwrap()
+                .body,
+            "after"
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_waits_for_room_for_a_second_copy() {
+        let dir = Directory::new();
+        let index = dir.0.join("index");
+        let (client, blobs) = boot(&dir.config()).await.unwrap();
+        CompositeStore::new(client.clone(), blobs)
+            .write(CHILD, Bytes::from_static(b"body"), "text/plain")
+            .await
+            .unwrap();
+        let logged = || index_bytes(&index, true, u64::MAX).unwrap();
+        let before = logged();
+        let size = index_bytes(&index, false, u64::MAX).unwrap();
+        assert!(size > before && before > 0);
+        let room = |free| Staging {
+            unreachable: false,
+            free,
+        };
+        let real = Staging::of(&index);
+        assert!(!real.unreachable && real.free.is_some_and(|free| free > 0));
+        // Under the threshold no space is needed.
+        compact_if_due(&client, &index, before + 1, move |_| room(Some(0)))
+            .await
+            .unwrap();
+        for free in [0, COMPACT_MARGIN] {
+            let refused = compact_if_due(&client, &index, before, move |_| room(Some(free))).await;
+            assert!(refused.unwrap_err().contains("bytes free beside the index"));
+            assert_eq!(logged(), before);
+        }
+        // The index directory is itself a mount point: the copy could never replace it.
+        let mounted = |_: &Path| Staging {
+            unreachable: true,
+            free: None,
+        };
+        let refused = compact_if_due(&client, &index, before, mounted).await;
+        assert!(refused.unwrap_err().contains("mount the volume above"));
+        assert_eq!(logged(), before);
+        compact_if_due(&client, &index, before, move |_| room(None))
+            .await
+            .unwrap();
+        assert_eq!(logged(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_index_that_is_a_mount_point_cannot_be_replaced() {
+        assert!(Staging::of(Path::new("/proc")).unreachable);
+        assert!(!Staging::of(Path::new("/proc/self")).unreachable);
+        // A bind mount from the same filesystem shares its parent's device number (8:1 here),
+        // so only the kernel's list can tell. Paths in it are escaped.
+        let info = b"29 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+            61 29 8:1 /volume/index /data/index rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+            62 29 8:1 /other /data\\040b\\134c/index rw,relatime - ext4 /dev/sda1 rw\n";
+        for (path, expected) in [
+            ("/data/index", true),
+            ("/data b\\c/index", true),
+            ("/data", false),
+            ("/data/index/graph", false),
+            ("/volume/index", false),
+        ] {
+            assert_eq!(is_mount_point(info, Path::new(path)), expected, "{path}");
+        }
+        let live = fs::read("/proc/self/mountinfo").unwrap();
+        assert!(is_mount_point(&live, Path::new("/proc")));
+        assert!(!is_mount_point(&live, Path::new("/proc/self")));
+    }
+
+    #[test]
+    fn what_vanishes_during_a_size_walk_counts_as_zero() {
+        let dir = Directory::new();
+        assert_eq!(index_bytes(&dir.0.join("gone"), true, 1).unwrap(), 0);
+        // Another error still ends the walk.
+        let file = dir.0.join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(index_bytes(&file, true, 1).is_err());
+        // Graph directories come and go while the walk runs.
+        let index = dir.0.join("index");
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("wal.log"), b"123").unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    for i in 0..32 {
+                        let graph = index.join(i.to_string());
+                        fs::create_dir(&graph).unwrap();
+                        fs::write(graph.join("txn.log"), b"x").unwrap();
+                    }
+                    for i in 0..32 {
+                        fs::remove_dir_all(index.join(i.to_string())).unwrap();
+                    }
+                }
+            });
+            let walks: Vec<_> = (0..500)
+                .map(|_| index_bytes(&index, true, u64::MAX))
+                .collect();
+            done.store(true, Ordering::SeqCst);
+            assert!(walks.into_iter().all(|bytes| bytes.unwrap() == 3));
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wal_checks_back_off_after_failures_in_a_row_and_recover() {
+        let started = tokio::time::Instant::now();
+        let mut checks = Vec::new();
+        let watch = watch_wal(|| {
+            checks.push(started.elapsed().as_secs() / 60);
+            // Fail seven times, succeed, then fail once more.
+            let outcome = match checks.len() {
+                8 => Ok(()),
+                _ => Err("failed: injected".to_owned()),
+            };
+            std::future::ready(outcome)
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(245 * 60), watch).await;
+        assert_eq!(
+            checks,
+            [1, 3, 7, 15, 31, 63, 123, 183, 184, 186, 190, 198, 214]
+        );
+    }
+
+    /// Run in a second process under a file size limit, so that the copy a compaction writes
+    /// fails part-way with a real I/O error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_compaction_frees_its_copy_and_the_server_keeps_working() {
+        const NAME: &str = "a_failed_compaction_frees_its_copy_and_the_server_keeps_working";
+        if let Some(data) = std::env::var_os(ALONE).map(PathBuf::from) {
+            let index = data.join("index");
+            let cfg = config(&[(ENV_DATA_DIR, data.to_str().unwrap())]).unwrap();
+            let (client, blobs) = boot(&cfg).await.unwrap();
+            let store = CompositeStore::new(client.clone(), blobs);
+            for body in ["first", "second"] {
+                store
+                    .write(CHILD, Bytes::from_static(body.as_bytes()), "text/plain")
+                    .await
+                    .unwrap();
+                assert_eq!(store.read(CHILD).await.unwrap().body, body);
+                let failed = compact_if_due(&client, &index, 1, Staging::of).await;
+                assert!(failed.unwrap_err().starts_with("failed after "));
+                let copy = data.join("index.compact-new");
+                assert!(!copy.exists());
+                assert_eq!(store.read(CHILD).await.unwrap().body, body);
+            }
+            return;
+        }
+        let dir = Directory::new();
+        fs::write(dir.0.join("format.json"), FORMAT).unwrap();
+        let triples: String = (0..20_000)
+            .map(|i| format!("<urn:subject:{i:040}> <urn:p> <urn:object:{i:040}> .\n"))
+            .collect();
+        sparq_core::Graph::load_dataset(&triples, "nquads")
+            .unwrap()
+            .save(&dir.0.join("index"))
+            .unwrap();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "trap '' XFSZ; ulimit -f 256 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap());
+        run_alone(command, NAME, &dir.0);
+        // Without the limit the same store compacts and holds everything.
+        let (client, blobs) = boot(&dir.config()).await.unwrap();
+        compact_if_due(&client, &dir.0.join("index"), 1, Staging::of)
+            .await
+            .unwrap();
+        let store = CompositeStore::new(client, blobs);
+        assert_eq!(store.read(CHILD).await.unwrap().body, "second");
+    }
+
+    /// Deletes never answer, as with an unreachable object store.
+    struct NoAnswer;
+
+    #[async_trait]
+    impl BlobStore for NoAnswer {
+        async fn get(&self, _: &str) -> Result<Bytes, BlobError> {
+            Err(BlobError::NotFound)
+        }
+        async fn put(&self, _: &str, _: Bytes) -> Result<(), BlobError> {
+            Ok(())
+        }
+        async fn exists(&self, _: &str) -> Result<bool, BlobError> {
+            Ok(false)
+        }
+        async fn delete(&self, _: &str) -> Result<(), BlobError> {
+            std::future::pending().await
+        }
+        async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+            Ok(Vec::new())
+        }
+        async fn delete_if_unchanged(&self, key: &str, _: u64) -> Result<bool, BlobError> {
+            self.delete(key).await.map(|()| true)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn solid_boot_waits_a_bounded_time_for_interrupted_cleanup() {
+        let index = InMemorySparqClient::new();
+        let claim = "b1-0123456789abcdef0123456789abcdef";
+        assert!(index.begin_reclaim(claim).await.unwrap());
+        let store = CompositeStore::new(index.clone(), NoAnswer);
+        let started = tokio::time::Instant::now();
+        crate::resume_reclaims(&store).await;
+        assert_eq!(started.elapsed(), crate::BOOT_RECLAIM_LIMIT);
+        // The claim is still there for whatever drains it next.
+        assert_eq!(index.reclaiming().await.unwrap(), [claim]);
+    }
+
     #[tokio::test]
     async fn shutdown_compaction_empties_journals_and_releases_the_actor_lock() {
         let dir = Directory::new();
@@ -966,7 +1310,11 @@ fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
     const ARN: &str = "arn:aws:kms:eu-west-2:123456789012:key/2b8f1d2e-4a2c-4d9f-9d2b-7c1a0f5e6d30";
     let error = config(&[(ENV_CRYPT_PROVIDER, "aws-kms")]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains(ENV_CRYPT_AWS_KEY_ID), "{}", error);
+    assert!(
+        error.to_string().contains(ENV_CRYPT_AWS_KEY_ID),
+        "{}",
+        error
+    );
     // An alias names no region, so one must be configured.
     let error = config(&[
         (ENV_CRYPT_PROVIDER, "aws-kms"),
@@ -974,7 +1322,11 @@ fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
     ])
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains(ENV_CRYPT_AWS_REGION), "{}", error);
+    assert!(
+        error.to_string().contains(ENV_CRYPT_AWS_REGION),
+        "{}",
+        error
+    );
     assert!(config(&[
         (ENV_CRYPT_PROVIDER, "aws-kms"),
         (ENV_CRYPT_AWS_KEY_ID, "alias/sparq-lws"),
@@ -989,7 +1341,12 @@ fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
     for (key, values) in [
         (
             ENV_CRYPT_AWS_ENDPOINT,
-            &["missing-scheme", "https://", "http://kms.example", "https://kms.example/x"][..],
+            &[
+                "missing-scheme",
+                "https://",
+                "http://kms.example",
+                "https://kms.example/x",
+            ][..],
         ),
         (ENV_CRYPT_AWS_REGION, &["eu west", "attacker.example/x"][..]),
     ] {
@@ -1010,6 +1367,27 @@ fn aws_kms_provider_requires_a_key_and_a_resolvable_region() {
         (ENV_CRYPT_AWS_ENDPOINT, "http://127.0.0.1:4566"),
     ])
     .is_ok());
+    // KMS re-encrypts within one region, and one endpoint serves both keys.
+    let previous = |value| {
+        config(&[
+            (ENV_CRYPT_PROVIDER, "aws-kms"),
+            (ENV_CRYPT_AWS_KEY_ID, ARN),
+            (ENV_PREVIOUS_AWS_KEY_ID, value),
+        ])
+    };
+    for (value, kept) in [("alias/old", Some("alias/old")), (" ", None)] {
+        let cfg = previous(value).unwrap();
+        let CryptKeys::AwsKms(options) = &cfg.crypt.as_ref().unwrap().keys else {
+            panic!("aws-kms settings expected");
+        };
+        assert_eq!(options.previous_key_id.as_deref(), kept);
+        assert_eq!(options.key_id, ARN);
+    }
+    let error = previous("arn:aws:kms:us-east-1:123456789012:key/old").unwrap_err();
+    assert!(
+        error.to_string().contains(ENV_PREVIOUS_AWS_KEY_ID),
+        "{error}"
+    );
     // A missing credential is reported as one, not as a wrong key id.
     let error = cfg
         .crypt
@@ -1047,14 +1425,12 @@ fn azure_key_vault_provider_requires_a_key_url_and_a_vetted_algorithm() {
         "{}",
         error
     );
-    assert!(
-        config(&[
-            (ENV_CRYPT_PROVIDER, "azure-kv"),
-            (ENV_CRYPT_AZURE_KEY_URL, KEY_URL),
-        ])
-        .unwrap()
-        .crypt_enabled()
-    );
+    assert!(config(&[
+        (ENV_CRYPT_PROVIDER, "azure-kv"),
+        (ENV_CRYPT_AZURE_KEY_URL, KEY_URL),
+    ])
+    .unwrap()
+    .crypt_enabled());
     for url in [
         "missing-scheme",
         "http://sparq-lws.vault.azure.net/keys/blob-kek",
@@ -1066,8 +1442,34 @@ fn azure_key_vault_provider_requires_a_key_url_and_a_vetted_algorithm() {
         ])
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains(ENV_CRYPT_AZURE_KEY_URL), "{}", error);
+        assert!(
+            error.to_string().contains(ENV_CRYPT_AZURE_KEY_URL),
+            "{}",
+            error
+        );
     }
+    let previous = |value| {
+        config(&[
+            (ENV_CRYPT_PROVIDER, "azure-kv"),
+            (
+                ENV_CRYPT_AZURE_KEY_URL,
+                "https://h.managedhsm.azure.net/keys/new",
+            ),
+            (ENV_PREVIOUS_AZURE_KEY_URL, value),
+        ])
+    };
+    for (value, kept) in [(KEY_URL, Some(KEY_URL)), (" ", None)] {
+        let cfg = previous(value).unwrap();
+        let CryptKeys::AzureKeyVault(options) = &cfg.crypt.as_ref().unwrap().keys else {
+            panic!("azure-kv settings expected");
+        };
+        assert_eq!(options.previous_key_url.as_deref(), kept);
+    }
+    let error = previous("http://sparq-lws.vault.azure.net/keys/old").unwrap_err();
+    assert!(
+        error.to_string().contains(ENV_PREVIOUS_AZURE_KEY_URL),
+        "{error}"
+    );
     for algorithm in ["RSA-OAEP-256", "A256KW"] {
         assert!(config(&[
             (ENV_CRYPT_PROVIDER, "azure-kv"),
