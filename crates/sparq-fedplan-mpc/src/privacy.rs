@@ -54,6 +54,9 @@ pub enum Disclosability {
 ///
 /// This type carries NO secret material and runs NO privacy-bearing logic — it is a typed
 /// policy record. It makes no soundness/privacy claim.
+///
+/// The parties of a signed run sign a digest of it. A new field must be added to
+/// `encode_descriptors` in `signed_plan.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourcePrivacyDescriptor {
     /// Which source this declaration is for (the same stable id `sparq-fedplan` keys on).
