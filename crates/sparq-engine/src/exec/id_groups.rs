@@ -86,6 +86,7 @@ impl<'q> Plan<'q> {
             AggregateFunction::Count => Fold::Count,
             AggregateFunction::Sum => Fold::Sum,
             AggregateFunction::Avg => Fold::Avg,
+            AggregateFunction::Min | AggregateFunction::Max if budget::canonical_answers() => return None,
             AggregateFunction::Min => Fold::Min,
             AggregateFunction::Max => Fold::Max,
             AggregateFunction::Sample => Fold::Sample,
@@ -416,14 +417,14 @@ impl<'a> Terms<'a> {
         Ok(minmax_order(x, *dx, y, *dy))
     }
 
-    /// Adds a member to a GROUP_CONCAT. A term without a string form is skipped.
+    /// Returns false for a bound member without a string form.
     fn append(
         &self,
         id: Id,
         sep: &str,
         text: &mut Option<String>,
         meter: &mut Meter,
-    ) -> Result<(), crate::BudgetExceeded> {
+    ) -> Result<bool, crate::BudgetExceeded> {
         use std::fmt::Write;
         let before = text.as_ref().map_or(0, String::len);
         let mut push = |parts: std::fmt::Arguments| {
@@ -442,12 +443,12 @@ impl<'a> Terms<'a> {
             Some(dict::TermParts::Lit { value, .. }) => push(format_args!("{value}")),
             Some(dict::TermParts::Iri { prefix, suffix }) => push(format_args!("{prefix}{suffix}")),
             _ => {
-                if let Some(value) = value_str(&self.value(id, meter)?) {
-                    push(format_args!("{value}"));
-                }
+                let Some(value) = string_form(&self.value(id, meter)?) else { return Ok(false) };
+                push(format_args!("{value}"));
             }
         }
-        meter.read(text.as_ref().map_or(0, String::len) - before)
+        meter.read(text.as_ref().map_or(0, String::len) - before)?;
+        Ok(true)
     }
 }
 
@@ -515,7 +516,9 @@ impl Work {
             Fold::Concat(sep) => {
                 let mut text = None;
                 for id in members {
-                    terms.append(id, sep, &mut text, meter)?;
+                    if !terms.append(id, sep, &mut text, meter)? {
+                        return Ok(Answer::New(Value::Error));
+                    }
                 }
                 Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text.unwrap_or_default()))))
             }

@@ -499,3 +499,17 @@ nothing tells it from `INSERT { GRAPH <b> { ?s ?p ?o } } WHERE { ?s ?p ?o }`. He
 reserved names, and `GraphUpdateOperation::is_graph_copy` reports it. `sparq-server` refuses such
 an operation when the request names a dataset for its `WHERE` clauses. A request that uses the
 reserved names itself is refused in that case too. `tests/update_prologue.rs` covers it.
+
+## 20. Blank node labels in basic graph patterns
+
+[SPARQL 1.2 §19.6](https://www.w3.org/TR/sparql12-query/#grammarBNodes)
+limits a label to one basic graph pattern. `BIND`, `VALUES` and nested
+groups end the surrounding pattern. `FILTER` keeps it, including across
+`EXISTS` and `NOT EXISTS`, whose bodies have their own patterns.
+
+The parser records the starting offset of the first pattern to use each
+label. A nested group saves and restores just the current offset. No group
+boundary scans or copies earlier labels. UPDATE retains that map across
+`WHERE` clauses. Template labels are separate and `INSERT DATA` keeps its
+own request-wide check. The query and update cases are in
+`parser::blank_node_scope_tests`.

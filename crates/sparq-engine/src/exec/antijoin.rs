@@ -111,6 +111,7 @@ pub(super) fn try_theta_antijoin(
     let mut condition = ProbeCondition::default();
     if !local.correlation.is_empty()
         || budget::evaluation_capacity_active()
+        || budget::canonical_answers()
         || !crate::algebra_walk::all_expr(cond, &mut condition)
     {
         return Ok(None);

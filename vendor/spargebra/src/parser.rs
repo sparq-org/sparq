@@ -1389,6 +1389,77 @@ const REREAD_PER_BYTE: usize = 8;
 const REREAD_FLOOR: usize = 1 << 16;
 
 #[cfg(test)]
+mod blank_node_scope_tests {
+    use super::SparqlParser;
+
+    fn check(pattern: &str, valid: bool) {
+        let query = format!("SELECT * WHERE {{ {pattern} }}");
+        let update = format!("INSERT {{ ?r <urn:x> ?c }} WHERE {{ {pattern} }}");
+        assert_eq!(SparqlParser::new().parse_query(&query).is_ok(), valid, "{query:.256}");
+        assert_eq!(SparqlParser::new().parse_update(&update).is_ok(), valid, "{update:.256}");
+    }
+
+    #[test]
+    fn only_filters_keep_the_current_basic_graph_pattern() {
+        for separator in [
+            "",
+            "FILTER (BOUND(?r))",
+            "FILTER EXISTS { ?r <urn:c> ?d }",
+            "FILTER NOT EXISTS { _:q <urn:c> ?d } . FILTER(true)",
+            "FILTER (EXISTS { _:q <urn:c> ?d FILTER EXISTS { _:v ?r ?d } _:q ?r ?d })",
+        ] {
+            check(&format!("_:p <urn:a> ?r . {separator} _:p <urn:b> ?c"), true);
+        }
+        for separator in [
+            "BIND(1 AS ?k)",
+            "BIND(EXISTS { ?r ?p ?o } AS ?k)",
+            "VALUES ?k { 1 }",
+            "VALUES (?k) { (1) } FILTER (true)",
+            "{ }",
+            "{ SELECT * WHERE { ?a ?b ?c } }",
+            "OPTIONAL { ?r ?a ?b }",
+            "MINUS { ?r ?a ?b }",
+            "GRAPH ?g { ?r ?a ?b }",
+            "SERVICE <urn:s> { ?r ?a ?b }",
+        ] {
+            check(&format!("_:p <urn:a> ?r . {separator} _:p <urn:b> ?c"), false);
+            check(&format!("_:p <urn:a> ?r . {separator} _:q <urn:b> ?c"), true);
+        }
+    }
+
+    #[test]
+    fn nested_scopes_cannot_share_a_label_in_either_direction() {
+        for pattern in [
+            "_:p <urn:a> ?r FILTER EXISTS { _:p <urn:c> ?d }",
+            "FILTER NOT EXISTS { ?r <urn:c> _:p } _:p <urn:b> ?c",
+            "FILTER (EXISTS { _:p ?a ?b } || EXISTS { _:p ?c ?d })",
+            "{ _:p ?a ?b } UNION { _:p ?c ?d }",
+            "{ SELECT * WHERE { _:p ?a ?b } } _:p ?c ?d",
+            "_:p ?a ?b BIND(EXISTS { _:p ?c ?d } AS ?k)",
+        ] {
+            check(pattern, false);
+        }
+    }
+
+    #[test]
+    fn update_where_clauses_share_the_request_but_templates_are_separate() {
+        let first = "INSERT { _:p <urn:a> ?r } WHERE { _:p <urn:b> ?r }";
+        let second = "INSERT { _:p <urn:a> ?r } WHERE { _:q <urn:b> ?r }";
+        SparqlParser::new().parse_update(&format!("{first}; {second}")).unwrap();
+        SparqlParser::new().parse_update(&format!("{first}; {first}")).unwrap_err();
+        SparqlParser::new().parse_query("CONSTRUCT { _:p ?a ?b } WHERE { _:p ?a ?b }").unwrap();
+    }
+
+    #[test]
+    fn many_filters_restore_the_outer_scope() {
+        let mut pattern = String::from("_:p <urn:a> ?r . ");
+        pattern.push_str(&"FILTER EXISTS { ?r <urn:c> ?d } ".repeat(2048));
+        pattern.push_str("_:p <urn:b> ?c");
+        check(&pattern, true);
+    }
+}
+
+#[cfg(test)]
 mod arithmetic_tests {
     use super::SparqlParser;
 
@@ -1629,8 +1700,10 @@ pub struct ParserState {
     base_iri: Option<Iri<String>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
-    used_bnodes: HashSet<BlankNode>,
-    currently_used_bnodes: HashSet<BlankNode>,
+    /// First basic graph pattern for each label, across the whole request.
+    blank_node_scopes: HashMap<String, usize>,
+    /// Byte offset of the current pattern. Templates and data blocks have no scope here.
+    bgp_start: Option<usize>,
     /// The aggregates of each query level being parsed.
     aggregates: Vec<Aggregates>,
     preserve_path_sequences: bool,
@@ -1673,8 +1746,8 @@ impl ParserState {
             base_iri,
             prefixes,
             custom_aggregate_functions,
-            used_bnodes: HashSet::new(),
-            currently_used_bnodes: HashSet::new(),
+            blank_node_scopes: HashMap::new(),
+            bgp_start: None,
             aggregates: Vec::new(),
             preserve_path_sequences: false,
             #[cfg(feature = "sparq-deterministic-paths")]
@@ -1880,7 +1953,8 @@ fn property_path_middle(state: &ParserState) -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("synthetic path namespace exhausted");
+        .unwrap_or(usize::MAX);
+    assert_ne!(id, usize::MAX, "synthetic path namespace exhausted");
     BlankNode::new_unchecked(format!("{PATH_MIDDLE_MARKER}{}{id}", state.path_middle_prefix))
 }
 
@@ -1937,7 +2011,8 @@ fn anonymous_blank_node() -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("synthetic anonymous-node namespace exhausted");
+        .unwrap_or(usize::MAX);
+    assert_ne!(id, usize::MAX, "synthetic anonymous-node namespace exhausted");
     ANONYMOUS_PREFIX.with(|p| BlankNode::new_unchecked(format!("{}{id}", p.borrow())))
 }
 
@@ -2037,7 +2112,7 @@ parser! {
             "(" _ e:Expression() _ i("AS") _ v:Var() _ ")" _ { SelectionMember::Expression(e, v) }
 
         rule ConstructQuery() -> Query =
-            i("CONSTRUCT") _ c:ConstructTemplate() ConstructQuery_clear() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
+            i("CONSTRUCT") _ c:ConstructTemplate() _ d:DatasetClauses() _ w:WhereClause() _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
                 Ok(Query::Construct {
                     template: c,
                     dataset: d,
@@ -2057,11 +2132,11 @@ parser! {
                     base_iri: state.base_iri.clone()
                 })
             }
-        rule ConstructQuery_clear() = {
-            state.currently_used_bnodes.clear();
-        }
-
-        rule ConstructQuery_optional_triple_template() -> Vec<TriplePattern> = TriplesTemplate() / { Vec::new() }
+        rule ConstructQuery_optional_triple_template() -> Vec<TriplePattern> =
+            parent:StartGroup() triples:TriplesTemplate()? {
+                state.bgp_start = parent;
+                triples.unwrap_or_default()
+            }
 
         rule DescribeQuery() -> Query =
             i("DESCRIBE") _ "*" _ d:DatasetClauses() _ w:WhereClause()? _ g:GroupClause()? _ h:HavingClause()? _ o:OrderClause()? _ l:LimitOffsetClauses()? _ v:ValuesClause() {?
@@ -2185,11 +2260,7 @@ parser! {
         rule Update_element() -> Vec<GraphUpdateOperation> = u:Update_item() (Update_separator() / ![_]) { u }
         // VERSION stays an error here: the engine reads labels from the first prologue only.
         rule Update_separator() = ";" _ (BaseDecl() _ / PrefixDecl() _)* {}
-        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() Update_clear() _ { u }
-        rule Update_clear() = {
-            state.used_bnodes.clear();
-            state.currently_used_bnodes.clear();
-        }
+        rule Update_item() -> Vec<GraphUpdateOperation> = u:Update1() _ { u }
 
         rule Update1() -> Vec<GraphUpdateOperation> = Load() / Clear() / Drop() / Add() / Move() / Copy() / Create() / InsertData() / DeleteData() / DeleteWhere() / Modify()
 
@@ -2323,13 +2394,10 @@ parser! {
             }])
         }
         rule Modify_with() -> NamedNode = i("WITH") _ i:iri() _ { i }
-        rule Modify_clauses() -> (Option<Vec<GroundQuadPattern>>, Option<Vec<QuadPattern>>) = d:DeleteClause() Modify_clear() _ i:InsertClause()? Modify_clear() {
+        rule Modify_clauses() -> (Option<Vec<GroundQuadPattern>>, Option<Vec<QuadPattern>>) = d:DeleteClause() _ i:InsertClause()? {
             (Some(d), i)
-        } / i:InsertClause() Modify_clear() {
+        } / i:InsertClause() {
             (None, Some(i))
-        }
-        rule Modify_clear() = {
-            state.currently_used_bnodes.clear();
         }
 
         rule DeleteClause() -> Vec<GroundQuadPattern> = i("DELETE") _ q:QuadPattern() {?
@@ -2397,18 +2465,17 @@ parser! {
         // because GroupGraphPatternSub also matches the empty string (so it must
         // not pre-empt a sub-SELECT body).
         rule GroupGraphPattern() -> GraphPattern =
-            "{" RecursionGuard() p:(_ p:GroupGraphPattern_body() { p })? {?
+            "{" RecursionGuard() parent:StartGroup() p:(_ p:GroupGraphPattern_body() { p })? {?
+                state.bgp_start = parent;
                 let p = state.leave_recursion(p)?;
                 state.check_depth(pattern_depth(&p))?;
                 Ok(p)
             }
         rule GroupGraphPattern_body() -> GraphPattern =
-            GroupGraphPattern_clear() p:SubSelect() GroupGraphPattern_clear() _ "}" { p } /
-            GroupGraphPattern_clear() p:GroupGraphPatternSub() GroupGraphPattern_clear() _ "}" { p }
-        rule GroupGraphPattern_clear() = {
-             // We deal with blank nodes aliases rule
-            state.used_bnodes.extend(state.currently_used_bnodes.iter().cloned());
-            state.currently_used_bnodes.clear();
+            p:SubSelect() _ "}" { p } /
+            p:GroupGraphPatternSub() _ "}" { p }
+        rule StartGroup() -> Option<usize> = start:position!() {
+            state.bgp_start.replace(start)
         }
 
         rule GroupGraphPatternSub() -> GraphPattern = a:TriplesBlock()? _ b:GroupGraphPatternSub_item()* {?
@@ -2513,7 +2580,15 @@ parser! {
             Ok(patterns)
         }
 
-        rule GraphPatternNotTriples() -> PartialGraphPattern = GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() / GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData()
+        rule GraphPatternNotTriples() -> PartialGraphPattern =
+            p:(GroupOrUnionGraphPattern() / OptionalGraphPattern() / LateralGraphPattern() / MinusGraphPattern() /
+               GraphGraphPattern() / ServiceGraphPattern() / Filter() / Bind() / InlineData()) end:position!() {
+                // FILTER keeps the surrounding pattern, even when it contains EXISTS.
+                if !matches!(p, PartialGraphPattern::Filter(_)) {
+                    state.bgp_start = Some(end);
+                }
+                p
+            }
 
         rule OptionalGraphPattern() -> PartialGraphPattern = i("OPTIONAL") _ p:GroupGraphPattern() {
             if let GraphPattern::Filter { expr, inner } =  p {
@@ -3503,13 +3578,12 @@ parser! {
             } }
 
         rule BlankNode() -> BlankNode = id:BLANK_NODE_LABEL() {?
-            let node = BlankNode::new_unchecked(id);
-            if state.used_bnodes.contains(&node) {
-                Err("Already used blank node id")
-            } else {
-                state.currently_used_bnodes.insert(node.clone());
-                Ok(node)
+            if let Some(start) = state.bgp_start {
+                if *state.blank_node_scopes.entry(id.to_owned()).or_insert(start) != start {
+                    return Err("Already used blank node id");
+                }
             }
+            Ok(BlankNode::new_unchecked(id))
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
