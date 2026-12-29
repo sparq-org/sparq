@@ -81,7 +81,16 @@ fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
 /// matches. Keep every shared key in its original order on both sides.
 /// Projection preserves row counts, including duplicate keys.
 #[cfg(feature = "dp-planner")]
+#[cfg(test)]
 pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    join_projected_to(left, right, vars, None)
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected_to(
+    left: Bindings, right: Bindings, vars: &[Variable], sink: Option<&mut JoinSink>,
+) -> Bindings {
+    let join_bindings = |l, r| join_bindings_to(l, r, sink);
     let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
     // Shared columns appear only once in the combined row.
     let limit = Row::new().inline_size() + shared;

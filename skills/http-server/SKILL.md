@@ -372,24 +372,18 @@ predicates if all required ranges are borrowed. Variable predicates require a cl
 With a row or byte limit, the inline join checks each step's row count and the bytes of its
 full ID table, including the final step. If either limit is exceeded, the engine evaluates the
 query under the same limits and decides the response. An `ASK` for one triple of IRIs remains
-a plain lookup under any limit. The streamed body is
-**byte-identical** to the single materialised JSON string (same solution order, same escaping),
-except that a large join without `ORDER BY` may return its solutions in another order (see
-`query_json_stream_with_budget` in the `sparql-query` skill for the exact contract). Two response
-shapes: a **single-chunk** (small, ≤ one 64 KiB chunk) result is returned buffered with a
-`Content-Length`; a **multi-chunk** result streams under **chunked transfer-encoding** with **no
-`Content-Length`** (the total is unknown until the last row). *Note the streaming scope:* a
-scan, and a large join of selective index lookups with simple filters, `UNION`, `DISTINCT` or
-`LIMIT`, sends its first solutions while it is still evaluating. Every other SELECT, such as
-`ORDER BY`, `GROUP BY`, `OPTIONAL` or a cyclic join, must fully evaluate before any solution
-exists, so its first byte lands after evaluation (the header is flushed the instant that
-finishes, before serialisation). A join whose estimated result is over the row or byte cap is
-also evaluated first, so that the cap can still answer with `413`. **Error mid-stream (honest
-contract):** the status is chosen from the *first* chunk, so a failure detected before any byte
-(parse error, or a row/byte cap / deadline the engine confirms before the header) still returns
-the correct `400` / `413` / `503`. But once the header has been flushed for a genuinely
-multi-chunk result, the HTTP status is committed: a later cap/deadline trip can only **truncate**
-the body — a streamed `200` cannot retroactively become a `413`/`503`.
+a plain lookup under any limit. A single-chunk result keeps its
+`Content-Length`. Larger results stream without a declared length.
+
+A scan or a large final hash, merge or index probe join can send solutions during
+evaluation. Row filters, projection, DISTINCT, REDUCED, OFFSET and LIMIT can operate
+on blocks, including across UNION branches. The worker uses the ordinary plan's
+probe order. Use `ORDER BY` for a particular ordering. Sorting, grouping, OPTIONAL
+and plans that may retry under a row or byte cap finish evaluation before delivery.
+
+The server can still return `400`, `413` or `503` for a failure detected before the first
+chunk. Once a multi-chunk response has started, a later cap or deadline can only
+truncate the body. A `200` status alone does not establish completeness.
 
 <!-- sq-7d3dj.26 -->
 **Truncation safety (the invariant).** *A client MUST NOT be able to mistake a truncated stream

@@ -480,6 +480,7 @@ pub(super) fn eval_bgp_dp(
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
     output: BgpOutput,
+    #[allow(unused_mut)] mut sink: Option<&mut JoinSink>,
 ) -> Option<Result<Bindings, String>> {
     let plain_select = match output {
         BgpOutput::PlainSelect(vars) => {
@@ -505,7 +506,7 @@ pub(super) fn eval_bgp_dp(
         return None;
     }
     let result = if let DpAccess::Indexed(cost) = access {
-        let result = eval_plain_tree(graph, prepared, &tree, cost);
+        let result = eval_plain_tree(graph, prepared, &tree, cost, sink);
         #[cfg(test)]
         if let Ok(b) = &result {
             bind_join_run_grouping::observe_dp_work(b.rows.len());
@@ -524,14 +525,8 @@ pub(super) fn eval_bgp_dp(
             }
             BgpOutput::PlainSelect(_) => None,
         };
-        let generic = || {
-            Ok(eval_join_tree(
-                graph,
-                prepared,
-                &tree,
-                pat_filters,
-                projection,
-            ))
+        let generic = |sink: Option<&mut JoinSink>| {
+            Ok(eval_subtree(graph, prepared, &tree, pat_filters, projection, None, sink))
         };
         #[cfg(feature = "parallel")]
         if single_key && budget::active() && !graph.store().is_compressed() {
@@ -548,7 +543,7 @@ pub(super) fn eval_bgp_dp(
                 (DpAccess::Generic, Some(_)) if projection.is_none() => {
                     try_seeded_star(graph, prepared, &tree)
                 }
-                _ => try_root_leaf(graph, prepared, &tree, projection),
+                _ => try_root_leaf(graph, prepared, &tree, projection, sink.as_deref_mut()),
             };
             #[cfg(test)]
             bind_join_run_grouping::SPARSE_USED
@@ -556,13 +551,13 @@ pub(super) fn eval_bgp_dp(
             match trial {
                 Ok(Some(rows)) => Ok(rows),
                 Err(e) => Err(e),
-                Ok(None) => budget::check(0).and_then(|_| generic()),
+                Ok(None) => budget::check(0).and_then(|_| generic(sink)),
             }
         } else {
-            generic()
+            generic(sink)
         }
         #[cfg(not(feature = "parallel"))]
-        generic()
+        generic(sink)
     };
     #[cfg(test)]
     {
@@ -885,6 +880,7 @@ fn try_root_leaf(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     projection: Option<&[Variable]>,
+    sink: Option<&mut JoinSink>,
 ) -> Result<Option<Bindings>, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let (Join(l, r), Some(vars)) = (tree, projection) else {
@@ -938,9 +934,9 @@ fn try_root_leaf(
     }
     let other = eval_join_tree(graph, prepared, leaf, &[], None);
     let out = if matches!(l.as_ref(), Leaf(_)) {
-        join_projected(other, driver, vars)
+        join_projected_to(other, driver, vars, sink)
     } else {
-        join_projected(driver, other, vars)
+        join_projected_to(driver, other, vars, sink)
     };
     budget::charge_intermediate(out.rows.len(), out.vars.len());
     #[cfg(test)]
@@ -1199,6 +1195,7 @@ fn eval_plain_tree(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     probe_cost: usize,
+    sink: Option<&mut JoinSink>,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else {
@@ -1208,7 +1205,7 @@ fn eval_plain_tree(
     bind_join_run_grouping::observe_dp_join(true);
     budget::check(0)?;
     let eval = |child| {
-        let rows = eval_plain_tree(graph, prepared, child, probe_cost)?;
+        let rows = eval_plain_tree(graph, prepared, child, probe_cost, None)?;
         #[cfg(test)]
         bind_join_run_grouping::observe_dp_work(rows.rows.len());
         Ok::<_, String>(rows)
@@ -1251,7 +1248,7 @@ fn eval_plain_tree(
             (seed, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
-        (left, right) => return join_dp_inputs(eval(left)?, eval(right)?),
+        (left, right) => return join_dp_inputs(eval(left)?, eval(right)?, sink),
     };
     // A scan or a completed subtree can outlive the deadline.
     budget::check(driver.rows.len())?;
@@ -1277,7 +1274,10 @@ fn eval_plain_tree(
                 budget::check(0).expect_err("the unfiltered bind exceeds its allowance")
             });
         }
-        return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
+        let last = sink.filter(|s| s.admits(driver.rows.len(), p.est));
+        return bind_join_to(
+            (graph, graph.store()), driver, &p.id_pat, &p.pos_vars, (col, pos), None, last,
+        );
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
     // A balanced merge with unique driver keys gains little from
@@ -1301,7 +1301,7 @@ fn eval_plain_tree(
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|k| (pos, k)),
     );
-    join_dp_inputs(driver, other)
+    join_dp_inputs(driver, other, sink)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1325,7 +1325,11 @@ fn large_shared_run(left: &Bindings, right: &Bindings, key: &Variable) -> bool {
 }
 
 #[cfg(feature = "dp-planner")]
-fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String> {
+fn join_dp_inputs(
+    driver: Bindings,
+    other: Bindings,
+    sink: Option<&mut JoinSink>,
+) -> Result<Bindings, String> {
     budget::check(0)?;
     let limited = budget::working_set_limited();
     let _width = limited.then(|| {
@@ -1336,6 +1340,7 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
             .count();
         budget::row_width(driver.vars.len() + extra)
     });
+    let sink = sink.filter(|s| s.admits(driver.rows.len(), other.rows.len()));
     // Compact indexes can decline a requested scan order.
     let out = match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => {
@@ -1344,10 +1349,10 @@ fn join_dp_inputs(driver: Bindings, other: Bindings) -> Result<Bindings, String>
             if limited && large_shared_run(&driver, &other, key) {
                 hash_join_with_parallelism(&driver, &other, false)
             } else {
-                merge_join_ref(&driver, &other, key)
+                merge_join_to(&driver, &other, key, sink)
             }
         }
-        _ => hash_join_with_parallelism(&driver, &other, !budget::active()),
+        _ => hash_join_to(&driver, &other, !budget::active(), sink),
     };
     budget::charge_intermediate(out.rows.len(), out.vars.len());
     Ok(out)
@@ -1363,7 +1368,7 @@ pub(super) fn eval_join_tree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
 ) -> Bindings {
-    eval_subtree(graph, prepared, tree, pat_filters, projection, None)
+    eval_subtree(graph, prepared, tree, pat_filters, projection, None, None)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -1374,9 +1379,12 @@ fn eval_subtree(
     pat_filters: &[Option<(usize, ScanCmp)>],
     projection: Option<&[Variable]>,
     _sibling: Option<(&Bindings, bool)>,
+    #[allow(unused_mut)] mut sink: Option<&mut JoinSink>,
 ) -> Bindings {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(out) = try_project_tree(graph, prepared, tree, pat_filters, projection, _sibling) {
+    if let Some(out) = try_project_tree(
+        graph, prepared, tree, pat_filters, projection, _sibling, sink.as_deref_mut(),
+    ) {
         #[cfg(test)]
         if matches!(tree, crate::dp::JoinTree::Join(..)) {
             bind_join_run_grouping::observe_dp_join(false);
@@ -1405,10 +1413,10 @@ fn eval_subtree(
             let left = eval_join_tree(graph, prepared, l, pat_filters, None);
             // Only the immediate parent can restrict the right subtree.
             let sibling = Some((&left, projection.is_some()));
-            let right = eval_subtree(graph, prepared, r, pat_filters, None, sibling);
+            let right = eval_subtree(graph, prepared, r, pat_filters, None, sibling, None);
             let result = match projection {
-                Some(vars) => join_projected(left, right, vars),
-                None => join_bindings(left, right),
+                Some(vars) => join_projected_to(left, right, vars, sink),
+                None => join_bindings_to(left, right, sink),
             };
             #[cfg(test)]
             bind_join_run_grouping::observe_dp_work(result.rows.len());

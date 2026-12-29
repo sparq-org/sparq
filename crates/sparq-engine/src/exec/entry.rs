@@ -11,7 +11,7 @@ pub(crate) fn eval_select_inner(
     destination: Option<&Graph>,
 ) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_evaluation(graph, destination);
-    let bindings = select_bindings(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern, None)?;
     materialise_select(graph, &local, bindings)
 }
 
@@ -90,6 +90,7 @@ fn select_bindings(
     graph: &Graph,
     local: &mut LocalVocab,
     pattern: &GraphPattern,
+    sink: Option<&mut Sink>,
 ) -> Result<Bindings, String> {
     // A flat BGP cannot have a predicate FILTER or a seeded UNION.
     #[cfg(feature = "dp-planner")]
@@ -106,7 +107,10 @@ fn select_bindings(
             {
                 // The flat path can still fall back to an ordinary parallel scan.
                 budget::check(0)?;
-                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect(variables))?;
+                let mut output = sink.map(|s| JoinSink::new(s, graph, local, &[]));
+                let b = eval_flat_select(
+                    graph, patterns, &[], BgpOutput::PlainSelect(variables), output.as_mut(),
+                )?;
                 budget::check_with_width(b.rows.len(), b.vars.len())?;
                 return Ok(project_bindings(b, variables));
             }
@@ -125,7 +129,7 @@ fn select_bindings(
     if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
         return Ok(b);
     }
-    eval_query_root(graph, local, pattern)
+    eval_modifiers(graph, local, pattern, true, sink)
 }
 
 #[cfg(all(test, feature = "dp-planner", not(target_arch = "wasm32")))]
@@ -162,7 +166,7 @@ fn empty_range_leaves_wide_projection_to_select() {
     };
     let deadline = select_deadline();
     let input = budget::with_budget(&deadline, || {
-        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables))
+        eval_flat_select(&g, patterns, &[], BgpOutput::PlainSelect(variables), None)
     })
     .unwrap();
     assert!(input.rows.is_empty());
@@ -248,7 +252,7 @@ fn cancelled_merge_stops_before_projection() {
     let spargebra::Query::Select { pattern, .. } = q.query() else {
         unreachable!()
     };
-    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
+    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern, None);
     // Only the final merge can reach this range. Exercise the binding
     // boundary directly so the materialiser's final check cannot mask it.
     let result = bind_join_run_grouping::cancel_at(1024..2048, 0, |b| budget::with_budget(b, run));
@@ -411,17 +415,19 @@ pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
         && (!budget::working_set_limited() || pattern_components(patterns, |_| false).1 == 1)
 }
 
-#[cfg(feature = "dp-planner")]
 pub(super) fn eval_flat_select(
     graph: &Graph,
     patterns: &[TriplePattern],
     filters: &[Option<(usize, ScanCmp)>],
-    output: BgpOutput,
+    #[cfg(feature = "dp-planner")] output: BgpOutput,
+    sink: Option<&mut JoinSink>,
 ) -> Result<Bindings, String> {
-    Ok(
-        eval_flat_binary_inner::<false>(graph, patterns, filters, &[], None, None, output)?
-            .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])),
-    )
+    Ok(eval_flat_binary_inner::<false>(
+        graph, patterns, filters, &[], None, None,
+        #[cfg(feature = "dp-planner")]
+        output,
+        sink,
+    )?.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
@@ -542,10 +548,26 @@ pub(super) fn write_bound_row(
     s: &mut String,
     recent: &mut [RecentTerm],
 ) {
+    write_store_row::<false>(graph, cols, row, s, recent);
+}
+
+#[inline]
+pub(super) fn write_store_row<const SPARSE: bool>(
+    graph: &Graph,
+    cols: &[(String, usize)],
+    row: &[Id],
+    s: &mut String,
+    recent: &mut [RecentTerm],
+) {
     s.push('{');
+    let mut first = true;
     for (key, c) in cols {
-        s.push_str(key);
         let id = row[*c];
+        if SPARSE && id == NO_ID {
+            continue;
+        }
+        s.push_str(if SPARSE && first { key.trim_start_matches(',') } else { key });
+        first = false;
         write_recent_term(s, id, recent, |s| write_store_id_json(graph, id, s));
     }
     s.push('}');
@@ -763,12 +785,8 @@ pub fn eval_select_json_chunks(graph: &Graph, pattern: &GraphPattern, flush: Opt
 /// single-pattern scan fast path and large joins — before evaluation finishes. `emit` returns
 /// [`ControlFlow::Break`] to abandon the rest of the work (the HTTP client disconnected).
 ///
-/// The concatenation of the chunks handed to `emit` is **byte-identical** to
-/// [`eval_select_json`]; only the chunk *boundaries* may differ (the byte-identity contract
-/// is over the concatenation). The exception is a join that `stream_pipeline` admits, which
-/// needs `flush = Some(_)`: its solutions come in the order of the streamed plan. DISTINCT
-/// then has the same set, a plain SELECT the same multiset, and LIMIT/OFFSET the same number
-/// of solutions, with the same bytes on every run.
+/// A final join can drain blocks into the same JSON layout in probe order.
+/// With the same plan, deterministic solutions concatenate to the buffered bytes.
 ///
 /// A cooperative budget (row / byte cap or deadline) that trips is surfaced by the caller's
 /// `budget::check` as an `Err` exactly as before — but note that on the streaming path
@@ -796,14 +814,12 @@ pub fn eval_select_json_emit(
         budget::check(0)?; // sticky: the streaming loop may have stopped mid-scan
         return Ok(());
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(n) = flush {
-        if stream_pipeline::try_emit(graph, pattern, n, emit)? {
-            return Ok(());
-        }
-    }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = select_bindings(graph, &mut local, pattern)?;
+    let mut sink = flush.and_then(|n| Sink::new(pattern, n, emit));
+    let bindings = select_bindings(graph, &mut local, pattern, sink.as_mut())?;
+    if let Some(sink) = sink.filter(|s| s.started()) {
+        return sink.finish();
+    }
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -1083,7 +1099,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         return Ok(n);
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = select_bindings(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern, None)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }

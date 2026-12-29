@@ -1,42 +1,10 @@
-//! Differential tests of the streamed SELECT-JSON body against the buffered `query_json`
-//! (`exec::eval_select_json_emit`, `research/lazy-pull-incremental-emission.md`).
-//!
-//! ## What this asserts
-//!
-//! * A query that `stream_pipeline` does not admit gives **the same bytes** as `query_json`.
-//!   Only the chunk boundaries may differ. The first half of this file checks that on a
-//!   corpus, byte by byte, because a multiset check would miss a changed order.
-//! * An admitted join gives its solutions in the order of the streamed plan. DISTINCT has the
-//!   same set, a plain SELECT the same multiset, LIMIT/OFFSET the same number of solutions
-//!   out of the unsliced multiset, and a repeated run the same bytes. The second half forces
-//!   tiny blocks, compares with `query_json` and asserts which path ran.
-//!
-//! ## How the private emit core is reached (real path, not a mock)
-//!
-//! `exec` is a private module, so an integration test cannot call
-//! `exec::eval_select_json_emit` by name. It drives the SAME emit core through its two
-//! public front doors, so the code under test is the real one:
-//!
-//! * **`flush = Some(64 KiB)`** — `query_json_chunks_with_budget` (collected `Vec`) and
-//!   `query_json_stream_with_budget` (live `FnMut` sink) both call
-//!   `eval_select_json_emit(.., Some(JSON_CHUNK_BYTES = 64 KiB), ..)`. Testing BOTH covers
-//!   the buffered-`Vec` layout AND the streaming-sink layout the design is actually about.
-//! * **`flush = None`** — `query_json` returns `join_chunks(eval_select_json_chunks(.., None))`,
-//!   i.e. the `eval_select_json_emit(.., None, ..)` concatenation. This is ALSO the buffered
-//!   reference (`eval_select_json`), so for `flush = None` the emit-concat and the reference
-//!   coincide by construction; the harness still exercises it as a distinct observation and
-//!   pins it to a valid, non-empty SPARQL-results document.
-//!
-//! ## Non-vacuity (empirically verified, not by inspection)
-//!
-//! `mutation_witness_a_perturbed_expected_byte_goes_red` deliberately perturbs one byte
-//! of the expected reference and asserts the byte-diff catches it — proving the harness
-//! is not vacuously green. It is `#[should_panic]`, so the test run itself demonstrates
-//! (empirically) that a single wrong byte fails the equality the other tests rely on.
+//! Compare the live and collected SELECT JSON APIs with buffered evaluation.
+//! Check the exact document for deterministic plans and also check the multiset
+//! and cardinality of slices against the unsliced answer. Tiny blocks force
+//! boundaries inside keys and across UNION branches.
 
 use oxrdf::{NamedNode, Term};
 use sparq_core::dict::Id;
-use sparq_core::store::Perm;
 use sparq_core::Graph;
 use sparq_engine::stream_pipeline_testing as streaming;
 use sparq_engine::{
@@ -90,15 +58,11 @@ fn small_graph() -> Graph {
 
 const PFX: &str = "PREFIX ex: <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
-/// The corpus: `(label, &graph, query)` triples covering every shape §10 B2 names. Each
-/// is run under both flush modes by the driver below.
+/// Run each case in both flush modes.
 fn corpus<'a>(q04: &'a Graph, small: &'a Graph) -> Vec<(&'static str, &'a Graph, String)> {
     let mut c: Vec<(&'static str, &Graph, String)> = Vec::new();
 
-    // 1. q04 class — multi-variable SELECT DISTINCT over a 3-pattern join. The
-    //    projection is (?creator, ?journal), which #1747's single-var distinct-pushdown
-    //    REJECTS, so this falls through to the streaming pipeline the design targets.
-    //    ORDER BY makes the row order deterministic so the byte-level reference is stable.
+    // The two-column projection rules out the single-variable DISTINCT shortcut.
     c.push((
         "q04_distinct_multivar_join",
         q04,
@@ -108,9 +72,7 @@ fn corpus<'a>(q04: &'a Graph, small: &'a Graph) -> Vec<(&'static str, &'a Graph,
              }} ORDER BY ?creator ?journal"
         ),
     ));
-    // The same shape WITHOUT the stabilising ORDER BY — a self-consistency check confirms
-    // the engine is deterministic on it (see `driver` self-check), so the cross-path
-    // byte-diff is meaningful even for the unordered DISTINCT case.
+    // Without ORDER BY the final join can emit in probe order.
     c.push((
         "q04_distinct_multivar_join_unordered",
         q04,
@@ -150,7 +112,7 @@ fn corpus<'a>(q04: &'a Graph, small: &'a Graph) -> Vec<(&'static str, &'a Graph,
         ),
     ));
 
-    // 5. ORDER BY over the full join (the buffered pipeline-breaker floor, §5 ladder 3).
+    // ORDER BY needs the full join.
     c.push((
         "order_by_full",
         q04,
@@ -249,8 +211,7 @@ fn stream_emit_concat_is_byte_identical_to_buffered_over_corpus() {
     let cases = corpus(&q04, &small);
 
     for (label, g, q) in &cases {
-        // Self-check: the reference must be deterministic (order-preserving parallel
-        // collection, design record §2) so byte-level cross-path equality is well-defined.
+        // A byte comparison needs a deterministic reference.
         let ref1 = reference(g, q);
         let ref2 = reference(g, q);
         assert_eq!(ref1, ref2, "reference is non-deterministic for [{label}] — byte-diff would be meaningless: {q}");
@@ -296,18 +257,7 @@ fn q04_class_result_is_genuinely_multi_chunk_under_64kib() {
     assert_eq!(chunks.concat(), single, "multi-chunk concat must be byte-identical to the buffered reference");
 }
 
-// ─── non-vacuity: a perturbed expected byte MUST go red ────────────────────────
-
-/// NON-VACUITY WITNESS (design record §10 B2: *a perturbed byte goes red*).
-///
-/// This test deliberately corrupts ONE byte of the expected reference and then asserts
-/// the emit-concat equals the corrupted expectation. The assertion MUST fail — proving,
-/// EMPIRICALLY (not by inspection), that the byte-level equality the real tests rely on
-/// actually catches a single wrong byte. `#[should_panic]` inverts it: the test suite is
-/// GREEN precisely because the perturbed comparison went RED.
-///
-/// The panic message is matched so this can only pass by failing the INTENDED assertion
-/// (a compile/setup panic with a different message would not satisfy `expected`).
+/// A one-byte change must fail the comparison itself.
 #[test]
 #[should_panic(expected = "MUTATION WITNESS: perturbed byte must differ")]
 fn mutation_witness_a_perturbed_expected_byte_goes_red() {
@@ -362,16 +312,17 @@ impl Drop for Blocks {
     }
 }
 
-/// Runs `test` as usual, and on a worker of its own pool with every step split into parts.
-/// Work that starts on a worker does not depend on the timing of the pool.
 fn serial_and_parallel(test: impl Fn(&str) + Sync) {
+    #[cfg(not(feature = "parallel"))]
     test("serial");
     #[cfg(feature = "parallel")]
-    rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool").install(|| {
-        let rows = streaming::set_parallel_rows(1);
-        test("parallel");
-        streaming::set_parallel_rows(rows);
-    });
+    for (threads, mode, threshold) in [(1, "serial", usize::MAX), (3, "parallel", 1)] {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool").install(|| {
+            let rows = streaming::set_parallel_rows(threshold);
+            test(mode);
+            streaming::set_parallel_rows(rows);
+        });
+    }
 }
 
 /// Tags with a few topics each, topics with many documents, documents with citations, a year
@@ -402,8 +353,8 @@ fn iri(name: &str) -> Term {
     Term::NamedNode(NamedNode::new_unchecked(format!("http://e/{name}")))
 }
 
-/// The same documents in every storage form the seed scan and the probes treat differently.
-/// The pending updates delete and add matches of all the patterns below.
+/// The same documents in each storage form, with and without pending updates.
+/// The updates delete and add matches of the patterns below.
 fn stores(docs: usize) -> Vec<(&'static str, Graph)> {
     let nt = documents(docs);
     let update = |mut g: Graph| {
@@ -446,7 +397,6 @@ struct Streamed {
     joins: usize,
     parallel: usize,
     blocks: usize,
-    range_joins: usize,
     rows: usize,
 }
 
@@ -456,7 +406,7 @@ fn check(label: &str, g: &Graph, body: &str, slice: Option<(usize, usize)>) -> S
     let query = slice.map_or_else(|| full.clone(), |(limit, offset)| format!("{full} LIMIT {limit} OFFSET {offset}"));
     streaming::reset_stats();
     let got = stream_concat(g, &query);
-    let (joins, blocks, _, range_joins) = streaming::stats();
+    let (joins, blocks, _) = streaming::stats();
     let parallel = streaming::parallel_steps();
     let rows = streaming::set_parallel_rows(usize::MAX);
     assert_eq!(got, stream_concat(g, &query), "[{label}] not deterministic: {query}");
@@ -466,16 +416,16 @@ fn check(label: &str, g: &Graph, body: &str, slice: Option<(usize, usize)>) -> S
     if joins == 0 {
         assert_eq!(got, buffered, "[{label}] the fallback must not change a byte: {query}");
     } else if let Some((limit, offset)) = slice {
+        assert!(got == buffered, "[{label}] changed slice order or header: {query}");
         let all = solutions(&query_json(g, &full).expect("unsliced"));
         assert_eq!(rows.len(), limit.min(all.len().saturating_sub(offset)), "[{label}] {query}");
         assert!(is_sub_multiset(&rows, &all), "[{label}] not solutions of the unsliced query: {query}");
     } else {
         let expected = solutions(&buffered);
         assert!(rows == expected, "[{label}] {} solutions, expected {}: {query}", rows.len(), expected.len());
-        let head = |json: &str| json[..json.find("]}").expect("head")].to_string();
-        assert_eq!(head(&got), head(&buffered), "[{label}] {query}");
+        assert!(got == buffered, "[{label}] changed solution order or header: {query}");
     }
-    Streamed { joins, parallel, blocks, range_joins, rows: rows.len() }
+    Streamed { joins, parallel, blocks, rows: rows.len() }
 }
 
 #[test]
@@ -496,7 +446,8 @@ fn streamed_shapes_match_the_buffered_result_in_many_blocks() {
         "SELECT ?d { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e . ?e :year ?y FILTER(?y + 1 > 1990 || ?d != ?e) }",
         "SELECT ?t ?n { ?t :in :f7 . ?d :topic ?t . ?d :title ?n FILTER((strends(str(?n), '41') || strends(str(?n), '21')) && lang(?n) = 'en') }",
         "SELECT ?t ?e { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e FILTER(!(?e > 3)) }",
-        // Range-pruned seed.
+        "SELECT ?d ?e { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e FILTER(IF(sameTerm(?e, ?d), false, ?d NOT IN (:d1, :d2))) }",
+        // Range-pruned scan.
         "SELECT ?d ?e { ?d :year ?y . ?d :cites ?e FILTER(?y > 2020) }",
         // A blank node joins but does not appear.
         "SELECT * { ?t :in :f7 . [] :topic ?t ; :cites ?e }",
@@ -504,20 +455,40 @@ fn streamed_shapes_match_the_buffered_result_in_many_blocks() {
         "SELECT ?x ?y ?z { { ?x :in :f7 . ?y :topic ?x } UNION { ?z :in :f8 . ?x :topic ?z } UNION { ?x :no ?y } UNION { ?x :in ?z } }",
         "SELECT DISTINCT ?x ?y { { ?x :in :f7 . ?y :topic ?x } UNION { ?x :in :f7 . ?y :topic ?x . ?y :cites ?z } }",
     ];
-    let regex = "SELECT ?d ?n { ?t :in :f7 . ?d :topic ?t . ?d :title ?n FILTER(regex(str(?n), '[24]1$')) }";
+    let regex = "SELECT ?d ?n { ?t :in :f7 . ?d :topic ?t . ?d :title ?n FILTER(!regex(str(?n), '[24]1$')) }";
     serial_and_parallel(|mode| {
         let _blocks = Blocks::of(8, 32);
         for (store, g) in &stores {
             for query in queries.into_iter().chain(cfg!(feature = "regex").then_some(regex)) {
                 let ran = check(store, g, query, None);
                 assert!(ran.joins == 1 && ran.blocks > 1, "[{store}] must be streamed in blocks: {query}");
-                assert_eq!(ran.parallel > 0, mode == "parallel", "[{store}] {query}");
+                if ran.rows > ran.blocks {
+                    assert_eq!(ran.parallel > 0, mode == "parallel", "[{store}] {query}");
+                }
                 for slice in [(1, 0), (40, 33), (100_000, 5), (10, 100_000)] {
                     check(store, g, query, Some(slice));
                 }
             }
         }
     });
+}
+
+fn check_budget(g: &Graph, query: &str, budget: &QueryBudget) -> (usize, bool) {
+    let expected = query_json_with_budget(g, query, budget);
+    streaming::reset_stats();
+    let mut text = String::new();
+    let got = query_json_stream_with_budget(g, query, budget, |part| {
+        text.push_str(&part);
+        ControlFlow::Continue(())
+    });
+    let streamed = streaming::stats().0;
+    if got.is_err() {
+        assert!(!text.ends_with("]}}"), "{query}");
+    }
+    assert!(got.map(|_| text) == expected, "{budget:?} {query}");
+    let parts = query_json_chunks_with_budget(g, query, budget);
+    assert!(parts.map(|p| p.concat()) == expected, "{budget:?} {query}");
+    (streamed, expected.is_err())
 }
 
 /// Random connected BGPs with random modifiers over predicates of growing size.
@@ -531,7 +502,7 @@ fn random_joins_match_the_buffered_result() {
             x ^= x << 17;
             (x >> 20) % n
         };
-        let mut streamed = 0;
+        let (mut streamed, mut limited, mut refused) = (0, 0, 0);
         for round in 0..9 {
             let mut nt = String::new();
             for (p, triples) in [12, 150, 900, 2500, 4000].into_iter().enumerate() {
@@ -582,18 +553,35 @@ fn random_joins_match_the_buffered_result() {
                 let form = ["SELECT", "SELECT", "SELECT DISTINCT", "SELECT REDUCED"][below(4) as usize];
                 let vars = ["*", "?v0 ?v1", "?v2 ?v1", "?v3 ?v0 ?none"][below(4) as usize];
                 let slice = (below(3) == 0).then(|| (below(300) as usize, below(60) as usize));
-                let ran = check(&format!("{mode} round {round}"), &g, &format!("{form} {vars} {{ {body} }}"), slice);
+                let body = format!("{form} {vars} {{ {body} }}");
+                let ran = check(&format!("{mode} round {round}"), &g, &body, slice);
                 streamed += ran.joins;
+                if ran.joins == 0 {
+                    continue;
+                }
+                let mut query = format!("PREFIX : <http://e/> {body}");
+                if let Some((len, start)) = slice {
+                    write!(query, " LIMIT {len} OFFSET {start}").unwrap();
+                }
+                let rows = [ran.rows.saturating_sub(1), ran.rows, 5000][round % 3];
+                for budget in [
+                    QueryBudget { max_rows: Some(rows), ..Default::default() },
+                    QueryBudget { max_bytes: Some(rows * 3 * size_of::<Id>()), ..Default::default() },
+                ] {
+                    let (sent, failed) = check_budget(&g, &query, &budget);
+                    limited += sent;
+                    refused += usize::from(failed);
+                }
             }
         }
         assert!(streamed > 30, "only {streamed} queries were streamed");
+        assert!(limited > 0 && refused > 0 && refused < 2 * streamed);
     });
 }
 
-/// With the default settings, the first solutions leave while most of the seed is unread, and
-/// a consumer that goes away stops the scan.
+/// With the default settings the first solutions leave while most matches are still ahead.
 #[test]
-fn first_solutions_leave_before_the_seed_is_read() {
+fn first_solutions_leave_before_the_last_join_finishes() {
     const DOCS: usize = 20_000;
     let query = "PREFIX : <http://e/> SELECT ?t ?d { ?t :in ?f . ?d :topic ?t }";
     let mut nt = String::new();
@@ -615,10 +603,13 @@ fn first_solutions_leave_before_the_seed_is_read() {
             ControlFlow::Continue(())
         })
         .expect("stream");
-        let (joins, blocks, seed_rows, _) = streaming::stats();
-        assert_eq!((joins, seed_rows), (1, DOCS), "[{store}]");
+        let (joins, blocks, joined) = streaming::stats();
+        assert_eq!((joins, joined), (1, 10 * DOCS), "[{store}]");
         assert!(blocks > 1, "[{store}]");
-        assert!(first.expect("a chunk") < DOCS / 2, "[{store}] read {first:?} seed rows before the first chunk");
+        assert!(
+            first.expect("a chunk") < joined / 2,
+            "[{store}] joined {first:?} before the first chunk"
+        );
         assert_eq!(text.matches("{\"t\":").count(), 10 * DOCS);
 
         streaming::reset_stats();
@@ -629,12 +620,15 @@ fn first_solutions_leave_before_the_seed_is_read() {
         })
         .expect("a stopped stream is not an error");
         assert_eq!(chunks, 1, "[{store}]");
-        assert!(streaming::stats().2 < DOCS / 2, "[{store}] kept scanning for nobody");
+        assert_eq!(
+            Some(streaming::stats().2),
+            first,
+            "[{store}] kept joining after break"
+        );
     }
 }
 
-/// One incoming key matches far more rows than a block holds. The planner expects two, so the
-/// next step starts with single lookups in a compressed index and changes to one range.
+/// A posting list can be larger than the whole block.
 #[test]
 fn a_heavy_key_is_split_into_blocks() {
     let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
@@ -646,27 +640,183 @@ fn a_heavy_key_is_split_into_blocks() {
     }
     let raw = Graph::load_str(&nt, "ntriples").expect("load");
     let compressed = Graph::load_str_compressed(&nt, "ntriples").expect("load");
-    // The second step needs an index by predicate and subject, which a compact store leaves out.
-    let by_subject = raw.store().scan_perm(&[None; 3], Perm::Pso).is_some();
     serial_and_parallel(|_| {
         let _blocks = Blocks::of(16, 16);
         for (store, g) in [("raw", &raw), ("compressed", &compressed)] {
             let one = check(store, g, "SELECT ?t ?d { ?t :in :f . ?d :topic ?t }", None);
             assert_eq!((one.joins, one.rows), (1, 5000), "[{store}]");
-            assert_eq!(one.range_joins, usize::from(store == "raw"), "[{store}]");
             let two = check(store, g, "SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }", None);
             assert_eq!((two.joins, two.rows), (1, 5000), "[{store}]");
-            assert_eq!(two.range_joins, one.range_joins + usize::from(by_subject), "[{store}]");
             assert!(one.blocks > 300 && two.blocks > 300, "[{store}] {} and {} blocks", one.blocks, two.blocks);
         }
-        // A copy of the range would be over this cap, but the join itself is not.
+        // A working-set cap may keep a speculative join buffered.
         streaming::reset_stats();
         let budget = QueryBudget { max_bytes: Some(100_000), ..QueryBudget::unlimited() };
         let query = "PREFIX : <http://e/> SELECT ?t ?e { ?t :in :f . ?d :topic ?t . ?d :cites ?e }";
         let chunks = query_json_chunks_with_budget(&compressed, query, &budget).expect("within the cap");
         assert_eq!(solutions(&chunks.concat()).len(), 5000);
-        assert_eq!((streaming::stats().0, streaming::stats().3), (1, 0));
+        assert_eq!(chunks.concat(), query_json_with_budget(&compressed, query, &budget).unwrap());
     });
+}
+
+fn products(keys: usize, per_key: usize) -> Graph {
+    let mut ttl = String::from("@prefix : <http://e/> .\n:k0 :in :f .\n");
+    for i in 0..keys * per_key {
+        let k = i % keys;
+        writeln!(ttl, ":x{i} :left :k{k} . :k{k} :right {i} .").unwrap();
+    }
+    for i in 0..3000 {
+        writeln!(ttl, ":k0 :many :m{i} .").unwrap();
+    }
+    Graph::load_str(&ttl, "turtle").unwrap()
+}
+
+#[cfg(all(
+    feature = "dp-planner",
+    feature = "parallel",
+    not(feature = "yannakakis")
+))]
+#[test]
+fn direct_hash_delivers_in_buffered_probe_order() {
+    let mut ttl = String::from("@prefix : <http://e/> .\n");
+    for i in 0..51_000 {
+        writeln!(ttl, ":x{i} :key :k{} . :x{i} :name {i} .", i % 17_000).unwrap();
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let query = "PREFIX : <http://e/> SELECT DISTINCT ?n ?m {
+        ?x :key ?k . ?x :name ?n . ?y :key ?k . ?y :name ?m FILTER(?n < ?m)
+    }";
+    let budget = QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let expected = query_json_with_budget(&g, query, &budget).unwrap();
+    serial_and_parallel(|mode| {
+        streaming::reset_stats();
+        let mut first = None;
+        let mut text = String::new();
+        query_json_stream_with_budget(&g, query, &budget, |part| {
+            first.get_or_insert_with(|| streaming::stats().2);
+            text.push_str(&part);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(text == expected, "{mode}");
+        assert_eq!(streaming::joins(), [1, 0, 0], "{mode}");
+        assert!(first.unwrap() < streaming::stats().2, "{mode}");
+    });
+}
+
+#[test]
+fn an_estimate_over_the_cap_keeps_the_error_before_delivery() {
+    let g = products(1, 260);
+    let query = "PREFIX : <http://e/> SELECT ?x ?n { ?x :left ?k . ?k :right ?n }";
+    let run = || {
+        let _blocks = Blocks::of(64, 128);
+        for budget in [
+            QueryBudget {
+                max_rows: Some(4096),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(4096 * size_of::<Id>()),
+                ..Default::default()
+            },
+        ] {
+            let error = query_json_with_budget(&g, query, &budget).unwrap_err();
+            streaming::reset_stats();
+            let result =
+                query_json_stream_with_budget(&g, query, &budget, |_| panic!("early output"));
+            assert_eq!(result, Err(error));
+            assert_eq!(streaming::stats().0, 0);
+        }
+    };
+    #[cfg(feature = "dp-planner")]
+    sparq_engine::without_dp_planner(run);
+    #[cfg(not(feature = "dp-planner"))]
+    run();
+}
+
+#[test]
+fn each_probe_stops_inside_a_single_key() {
+    let g = products(1, 260);
+    let cases = [
+        ("?x :left ?k . ?k :right ?n FILTER(?n >= 0)", [1, 0, 0]),
+        ("?x :left ?k . ?k :right ?n", [0, 1, 0]),
+        ("?k :in :f . ?k :many ?n", [0, 0, 1]),
+    ];
+    for (body, joins) in cases {
+        let query = format!("PREFIX : <http://e/> SELECT * {{ {body} }}");
+        let buffered = query_json(&g, &query).unwrap();
+        serial_and_parallel(|mode| {
+            let _blocks = Blocks::of(64, 512);
+            streaming::reset_stats();
+            let got = stream_concat(&g, &query);
+            assert_eq!(streaming::joins(), joins, "{mode} {body}");
+            assert!(got == buffered, "{mode} {body}");
+            let total = streaming::stats().2;
+            streaming::reset_stats();
+            let mut calls = 0;
+            query_json_stream_with_budget(&g, &query, &QueryBudget::unlimited(), |part| {
+                calls += 1;
+                assert!(buffered.starts_with(&part));
+                ControlFlow::Break(())
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            let joined = streaming::stats().2;
+            assert!(
+                joined > 0 && joined < total,
+                "{mode} {body}: {joined} of {total}"
+            );
+        });
+    }
+}
+
+#[test]
+fn union_prefix_keeps_unbound_keys_and_the_combined_width() {
+    let _blocks = Blocks::of(8, 32);
+    let graph = products(1, 80);
+    let prefix = "{ ?x :left ?k } UNION { ?a :right ?b }";
+    let join = "{ ?s :left ?t . ?t :right ?v }";
+    let query = format!("SELECT DISTINCT ?x {{ {prefix} UNION {join} }}");
+    let ran = check("unbound", &graph, &query, None);
+    assert_eq!((ran.joins, ran.rows), (1, 81));
+
+    // The last join has no matches, but contributes three columns to the union.
+    let query = "PREFIX : <http://e/> SELECT ?x {
+        { ?x :left ?k } UNION { ?t :in ?v . ?t :left ?w }
+    }";
+    let budget = QueryBudget {
+        max_bytes: Some(80 * 3 * size_of::<Id>()),
+        ..Default::default()
+    };
+    let (_, failed) = check_budget(&graph, query, &budget);
+    assert!(failed);
+}
+
+#[test]
+fn large_slices_keep_the_driver_order_and_stop_at_the_limit() {
+    let g = products(200, 12);
+    let join = "{ ?x :left ?k . ?k :right ?n FILTER(?n >= 0) }";
+    let prefix = "{ ?x :left ?k } UNION { ?k :right ?n }";
+    for body in [
+        format!("SELECT ?x ?n {join}"),
+        format!("SELECT DISTINCT ?x ?n {join}"),
+        format!("SELECT ?x ?n {{ {prefix} UNION {join} }}"),
+        format!("SELECT DISTINCT ?x ?n {{ {prefix} UNION {join} UNION {join} }}"),
+    ] {
+        let q = format!("PREFIX : <http://e/> {body} LIMIT 18000 OFFSET 137");
+        let buffered = query_json(&g, &q).unwrap();
+        let _blocks = Blocks::of(128, 512);
+        streaming::reset_stats();
+        let got = stream_concat(&g, &q);
+        assert!(got == buffered, "{q}");
+        let (streamed, blocks, joined) = streaming::stats();
+        assert_eq!(streamed, 1, "{q}");
+        assert!(blocks > 1 && joined < 200 * 12 * 12, "{q} joined {joined}");
+        assert_eq!(solutions(&got).len(), 18000, "{q}");
+    }
 }
 
 /// Everything outside the admitted class keeps its bytes, also with tiny blocks.
@@ -683,14 +833,11 @@ fn other_shapes_keep_the_buffered_bytes() {
         "SELECT ?t ?d { ?t :in :f7 . ?d :topic ?t FILTER EXISTS { ?d :cites :d1 } }",
         "SELECT ?t ?d { ?t :in :f7 . ?d :topic+ ?t }",
         "SELECT ?t ?d { VALUES ?t { :t1 :t2 } ?t :in ?f . ?d :topic ?t }",
-        "SELECT ?t ?d ?y { ?t :in :f7 . ?d :topic ?t . ?d :year ?y FILTER(?y = 1960) }",
+        #[cfg(feature = "regex")]
+        "SELECT ?t ?d { ?t :in :f7 . ?d :topic ?t FILTER(regex(str(?d), 'd99999$')) }",
         "SELECT ?a ?b ?c { ?a :cites ?b . ?b :cites ?c . ?c :cites ?a }",
         "SELECT ?t ?u { ?t :in :f7 . ?u :in :f8 }",
-        "SELECT DISTINCT ?t { ?t :in :f7 . ?d :topic ?t . ?d :cites ?e }",
-        "SELECT ?d ?y { ?d :year ?y . ?d :topic ?t }",
-        "SELECT ?d ?t { ?d :cites ?d . ?d :topic ?t }",
         "SELECT ?t ?d { ?t :in :f7 . ?d :topic ?t FILTER(rand() < 2) }",
-        "SELECT ?t ?d { ?t :nowhere :f7 . ?d :topic ?t }",
     ] {
         assert_eq!(check("raw", &g, query, None).joins, 0, "must stay buffered: {query}");
     }
@@ -712,6 +859,17 @@ fn named_graphs() {
     assert_eq!(check("default", &g, &format!("SELECT ?t ?e {join}"), None).rows, 0);
     let named = check("graph", &g, &format!("SELECT ?t ?e {{ GRAPH :g0 {join} }}"), None);
     assert_eq!(named.joins, 0);
+
+    let base = Graph::load_str(&documents(600), "ntriples").unwrap();
+    let view = sparq_engine::DatasetView {
+        base: &base,
+        named: Default::default(),
+        default: Default::default(),
+    };
+    let seen = sparq_engine::with_view(&view, || {
+        check("view", &base, &format!("SELECT ?t ?e {join}"), None)
+    });
+    assert!(seen.rows > 0 && seen.joins == 0);
 }
 
 /// Small results keep the buffered order and their single chunk without any setting.
@@ -737,14 +895,15 @@ fn limits_stop_a_stream_without_closing_the_document() {
 
     serial_and_parallel(|mode| {
         let _blocks = Blocks::of(64, 64);
-        // The estimate assumes even keys, so it is far too low for the one topic that is used.
-        let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
-        for d in 0..20_000 {
-            let _ = writeln!(nt, "<http://e/d{d}> <http://e/topic> <http://e/hub> .");
-            let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
+        // Both inputs fit the caps. One key produces more rows than the estimate.
+        let mut nt = String::new();
+        for d in 0..1200 {
+            let t = if d < 200 { 0 } else { d };
+            writeln!(nt, "<urn:d{d}> <urn:topic> <urn:t{t}> .").unwrap();
+            writeln!(nt, "<urn:t{t}> <urn:in> <urn:f{d}> .").unwrap();
         }
-        let g = Graph::load_str(&nt, "ntriples").expect("load");
-        let query = "PREFIX : <http://e/> SELECT ?t ?d { ?t :in :f . ?d :topic ?t }";
+        let g = Graph::load_str(&nt, "ntriples").unwrap();
+        let query = "SELECT ?t ?d { ?t <urn:in> ?f . ?d <urn:topic> ?t }";
         let flag = Arc::new(AtomicBool::new(false));
         let deadline = Instant::now() + Duration::from_secs(5);
         let none = QueryBudget::unlimited;
@@ -772,15 +931,15 @@ fn limits_stop_a_stream_without_closing_the_document() {
             assert!(chunks >= 1 && !text.ends_with("]}}"), "{mode} {reason}: {chunks} chunks");
         }
 
-        // An estimate over the cap leaves the refusal to the buffered plan, before any chunk.
-        // That includes a relation inside the join, whatever a LIMIT leaves of the result.
+        // The ordinary small LIMIT driver keeps priority. A prefix that exceeds the
+        // working-set cap must fail before handing anything to the caller.
         let g = Graph::load_str(&documents(4000), "ntriples").expect("load");
         let join = "SELECT ?t ?e { ?t :in ?f . ?d :topic ?t . ?d :cites ?e }";
         for limit in ["", " LIMIT 2000"] {
             let query = format!("PREFIX : <http://e/> {join}{limit}");
             streaming::reset_stats();
             let _ = stream_concat(&g, &query);
-            assert_eq!(streaming::stats().0, 1, "streamed without a cap{limit}");
+            assert_eq!(streaming::stats().0, usize::from(limit.is_empty()), "without a cap{limit}");
             streaming::reset_stats();
             let budget = QueryBudget { max_rows: Some(3000), ..none() };
             let mut chunks = 0;
@@ -795,8 +954,7 @@ fn limits_stop_a_stream_without_closing_the_document() {
     });
 }
 
-/// Triples of `p` and `q` that a single scan returns, and of `topic` that a join returns although
-/// its estimate is about two. All solutions take the same number of bytes.
+/// Each input fits the cap by itself. All solutions of the join take the same number of bytes.
 fn scans_and_a_join(scan: usize, join: usize) -> Graph {
     let mut nt = String::from("<http://e/hub> <http://e/in> <http://e/f> .\n");
     for d in 10_000..10_000 + scan {
@@ -805,7 +963,9 @@ fn scans_and_a_join(scan: usize, join: usize) -> Graph {
     }
     for d in 10_000..10_000 + join {
         let _ = writeln!(nt, "<http://e/d{d}> <http://e/topic> <http://e/hub> .");
-        let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
+        if d < 11_000 {
+            let _ = writeln!(nt, "<http://e/x{d}> <http://e/topic> <http://e/t{d}> .");
+        }
     }
     Graph::load_str(&nt, "ntriples").expect("load")
 }
@@ -821,7 +981,8 @@ fn dropped_solutions_count_towards_the_limits() {
         ("SELECT DISTINCT ?s ?o { ?s ?p ?o FILTER(strlen(str(?s)) > 5) } OFFSET 15000 LIMIT 500".into(), 0),
         // The estimate is too low, and each branch alone is below the cap.
         ("SELECT DISTINCT ?s ?o { { ?s :p ?o } UNION { ?o :in :f . ?s :topic ?o } } OFFSET 15000 LIMIT 500".into(), 1),
-        ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?s :p ?o FILTER(strlen(str(?s)) > 5) } }".into(), 1),
+        // Only the last branch can stream while a later plan might retry.
+        ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?s :p ?o FILTER(strlen(str(?s)) > 5) } }".into(), 0),
         // The second branch only repeats the first, so the different solutions fit the cap.
         ("SELECT DISTINCT ?s ?o { { ?o :in :f . ?s :topic ?o } UNION { ?o :in :f . ?s :topic ?o } }".into(), 1),
     ];
@@ -872,12 +1033,12 @@ fn a_cancellation_is_seen_after_the_last_solution_and_in_a_scan() {
         });
         (result, chunks)
     };
-    // A scan that ends exactly where the first chunk is full.
-    let (_, chunks) = run(&scans_and_a_join(8000, 0), "{ ?s :p ?o }", false);
+    let join = "{ ?o :in :f . ?s :topic ?o }";
+    let (_, chunks) = run(&scans_and_a_join(0, 8000), join, false);
     let first = chunks[0].matches("{\"s\":").count();
     assert!(chunks.len() > 2);
-    let mut g = scans_and_a_join(first, 0);
-    let one = "{ { ?s :p ?o } UNION { ?s :nowhere ?o } }";
+    let mut g = scans_and_a_join(0, first);
+    let one = "{ { ?o :in :f . ?s :topic ?o } UNION { ?s :nowhere ?o } }";
     let (result, chunks) = run(&g, one, false);
     assert!(result.is_ok() && streaming::stats().0 == 1);
     assert_eq!(chunks[1], "]}}", "the last chunk only closes the document");
@@ -887,9 +1048,9 @@ fn a_cancellation_is_seen_after_the_last_solution_and_in_a_scan() {
     let more: Vec<_> =
         (0..5000).map(|i| [iri(&format!("m{i}")), iri("more"), iri("o")]).collect();
     g.apply_delta(&more, &[]).expect("update");
-    let two = "{ { ?s :p ?o } UNION { ?s :more ?o } }";
+    let two = "{ { ?o :in :f . ?s :topic ?o } UNION { ?s :more ?o } }";
     assert_eq!(run(&g, two, true), (cancelled, chunks[..1].to_vec()));
-    assert_eq!(streaming::stats().2, first, "rows of the second scan were read");
+    assert_eq!(streaming::stats().2, first, "unexpected joined rows after cancellation");
 }
 
 /// The evaluation-capacity options need the buffered evaluator, which applies them.

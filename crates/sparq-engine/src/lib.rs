@@ -261,11 +261,15 @@ pub mod stream_pipeline_testing {
         STATS.get().parallel
     }
 
-    /// `(queries streamed, blocks finished, index rows pulled by seed scans, probed patterns
-    /// read as one range)` since the last [`reset_stats`]. A sink can read them mid-stream.
-    pub fn stats() -> (usize, usize, usize, usize) {
+    /// Queries streamed, blocks finished and joined rows before filtering.
+    pub fn stats() -> (usize, usize, usize) {
         let s = STATS.get();
-        (s.streamed, s.blocks, s.seed_rows, s.range_joins)
+        (s.streamed, s.blocks, s.joined)
+    }
+
+    /// Hash, merge and bind joins that sent blocks since the last [`reset_stats`].
+    pub fn joins() -> [usize; 3] {
+        STATS.get().joins
     }
 }
 
@@ -1505,33 +1509,20 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     })
 }
 
-/// Streams the SPARQL-JSON serialisation of a SELECT (or ASK) result, invoking `sink` for
-/// each serialised chunk **as it is produced** rather than materialising the whole
-/// `Vec<String>` first ([`query_json_chunks_with_budget`]).
+/// Passes each chunk of a SELECT or ASK result in SPARQL JSON to `sink`.
+/// Use [`query_json_chunks_with_budget`] to collect the chunks instead.
 ///
-/// [OPUS-4.8] (sq-7d3dj.34.2) This is the TTFB-streaming entry point: the server sinks each
-/// chunk straight onto the HTTP socket, so the results header + early solutions are written
-/// before the whole result is serialised — and, for the single-pattern scan fast path,
-/// before the scan even finishes.
+/// A scan or a large final hash, merge or index probe join can emit solutions
+/// during evaluation. The native engine can apply row filters, projection,
+/// DISTINCT, REDUCED, OFFSET and LIMIT across blocks and UNION branches.
+/// For a deterministic query, concatenating the chunks gives the bytes of
+/// [`query_json_with_budget`] with the same plan. Use `ORDER BY` to specify
+/// an order across plans. Sorting and grouping stay buffered.
 ///
-/// **Order of solutions.** The concatenation of the chunks handed to `sink` is
-/// **byte-identical** to [`query_json_with_budget`] for the same query and budget, unless
-/// the query is a large join without `ORDER BY`. The native build may then pass on
-/// solutions while it is still joining, in another order than the buffered result:
-///
-/// - `SELECT DISTINCT` has the same set of solutions, and any other `SELECT` the same
-///   multiset.
-/// - `LIMIT` and `OFFSET` without `ORDER BY` select the same number of solutions, but not
-///   always the same ones.
-/// - The same query over the same store still returns the same bytes every time.
-///
-/// `sink` returns [`std::ops::ControlFlow::Break`] to stop early (the consumer went away —
-/// e.g. the HTTP client disconnected); the engine then abandons the remaining work. A
-/// cooperative budget (row / byte cap or deadline) that trips is returned as `Err` exactly
-/// as on the buffered path, but note that on this streaming path some chunks may already
-/// have been handed to `sink` (and flushed to the socket) when the trip is detected — a
-/// post-first-byte trip cannot change the already-sent HTTP status, so the caller truncates
-/// the body (see the server's `stream_select_json`).
+/// Return [`std::ops::ControlFlow::Break`] to stop delivery and further probe work.
+/// A budget failure returns `Err`. If delivery has begun, the partial document
+/// has no closing delimiter. A plan that can still trigger a retry under a row
+/// or byte cap finishes evaluation before it sends a chunk.
 pub fn query_json_stream_with_budget(
     graph: &Graph,
     sparql: &str,

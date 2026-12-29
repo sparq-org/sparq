@@ -49,6 +49,15 @@ pub(super) fn eval_bgp_yannakakis(
     patterns: &[TriplePattern],
     pat_filters: &[Option<(usize, ScanCmp)>],
 ) -> Result<Bindings, String> {
+    eval_yannakakis_to(graph, patterns, pat_filters, None)
+}
+
+pub(super) fn eval_yannakakis_to(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    mut sink: Option<&mut JoinSink>,
+) -> Result<Bindings, String> {
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     // The prepass only helps a MULTI-pattern join. An empty BGP (`{}` → the unit row) and a
     // single pattern (no join to reduce) have nothing to reduce and their edge cases (unit
@@ -92,7 +101,12 @@ pub(super) fn eval_bgp_yannakakis(
     // binary plan. This never affects results, only whether the reduction runs.
     let max_est = prepared.iter().map(|p| p.est).max().unwrap_or(0);
     if max_est < YANNAKAKIS_MIN_REL {
-        return eval_bgp_binary(graph, patterns, pat_filters);
+        return eval_flat_select(
+            graph, patterns, pat_filters,
+            #[cfg(feature = "dp-planner")]
+            BgpOutput::General(None),
+            sink,
+        );
     }
 
     // Identify the join variables: a variable mentioned by ≥2 patterns. Only these connect
@@ -205,12 +219,13 @@ pub(super) fn eval_bgp_yannakakis(
         &mut relations[first].bindings,
         Bindings::unsorted(vec![], vec![]),
     );
-    for ri in iter {
+    while let Some(ri) = iter.next() {
         let rhs = std::mem::replace(
             &mut relations[ri].bindings,
             Bindings::unsorted(vec![], vec![]),
         );
-        acc = join_bindings(acc, rhs);
+        let last = if iter.len() == 0 { sink.take() } else { None };
+        acc = join_bindings_to(acc, rhs, last);
         if acc.rows.is_empty() {
             break;
         }

@@ -330,13 +330,16 @@ fn a_streamed_join_finishes_while_the_pool_is_busy() {
     use sparq_engine::stream_pipeline_testing as streaming;
     let _pool = POOL.lock().unwrap();
     let mut nt = String::new();
-    for i in 0..12_000 {
-        nt.push_str(&format!("<urn:t{i}> <urn:in> <urn:f> .\n"));
+    // The output needs several blocks, but neither input needs a parallel scan.
+    for i in 0..3000 {
+        for f in 0..4 {
+            nt.push_str(&format!("<urn:t{i}> <urn:in> <urn:f{f}> .\n"));
+        }
         for d in 0..10 {
             nt.push_str(&format!("<urn:d{i}-{d}> <urn:topic> <urn:t{i}> .\n"));
         }
     }
-    let query = "SELECT ?t ?d WHERE { ?t <urn:in> ?f . ?d <urn:topic> ?t }";
+    let query = "SELECT ?t ?d WHERE { ?t <urn:in> ?f . ?d <urn:topic> ?t FILTER(?f != ?d) }";
     let raw = Graph::load_str(&nt, "ntriples").unwrap();
     let compressed = Graph::load_str_compressed(&nt, "ntriples").unwrap();
     for graph in [raw, compressed] {
