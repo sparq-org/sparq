@@ -181,7 +181,7 @@ impl std::error::Error for ResolveError {}
 ///   ([`source`](Self::source)).
 ///
 /// The contract the rest of federation relies on: the `descriptors` slice handed to
-/// [`select_sources`] / [`plan_bgp`](sparq_fedplan::plan_bgp)
+/// [`sparq_fedplan::select_sources`] / [`sparq_fedplan::plan_bgp`]
 /// and the `adapters` slice handed here are in **the same order** — descriptor `i`
 /// describes the source adapter `i`. The resolver does not re-derive that order; it is the
 /// caller's single source of truth, and every lookup is range-checked so a mismatched plan

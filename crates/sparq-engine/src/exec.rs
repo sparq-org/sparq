@@ -684,6 +684,16 @@ mod aggregation;
 pub(crate) use self::aggregation::*;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
+/// Whether the differentials of this crate walk every combination of their axes.
+///
+/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
+/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
+/// ones, which are nearly all of the cost, take turns.
+#[cfg(test)]
+fn full_differential_grid() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
 #[cfg(not(target_arch = "wasm32"))]

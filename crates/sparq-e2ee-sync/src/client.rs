@@ -21,6 +21,7 @@ use sparq_e2ee_ng::repo::{
 use sparq_e2ee_ng::sign::{SecretSigningKey, PUBLIC_KEY_LEN};
 use sparq_engine::{QueryBudget, QueryResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::io;
 
 /// What a member learns about a branch from its admin, over a channel that no
@@ -66,7 +67,8 @@ impl Default for Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Gaps {
     /// Commits that are named by a member's commit or signed announcement, but are
-    /// not here. What builds on them is held back.
+    /// not here, and what builds on them is held back. While a sync is under way, also
+    /// those that came with it.
     pub missing: BTreeSet<CommitId>,
     /// Commits that count but change nothing, on every replica alike, because their
     /// content cannot be read or was refused.
@@ -143,6 +145,12 @@ impl Topic {
             settled: HashSet::new(),
             seen: HashSet::new(),
         }
+    }
+
+    /// What a broker takes uploads for.
+    pub(crate) fn admitted(&self) -> Option<(&AdmissionGrant, &SecretSigningKey)> {
+        let writer = self.writer.as_ref()?;
+        Some((writer.admission.as_ref()?, &writer.key))
     }
 
     pub(crate) fn want(&mut self, id: CommitId) -> &mut BTreeSet<[u8; PUBLIC_KEY_LEN]> {
@@ -223,6 +231,8 @@ pub struct Client<S> {
     /// `None` until a member without epoch 0 has found where to start.
     pub(crate) repo: Option<Repo>,
     pub(crate) data: Materialized<Dataset>,
+    /// If commits were admitted that `data` does not take into account yet: those that count.
+    behind: Option<BTreeSet<CommitId>>,
     pub(crate) kept: HashMap<CommitId, Kept>,
     pub(crate) kept_blocks: HashSet<BlockId>,
     held: HeldCommits,
@@ -315,6 +325,7 @@ impl<S: Store> Client<S> {
             topics: BTreeMap::new(),
             repo: None,
             data: Materialized::new(dataset),
+            behind: None,
             kept_blocks: kept
                 .values()
                 .flat_map(|k: &Kept| k.blocks.iter().copied())
@@ -446,6 +457,14 @@ impl<S: Store> Client<S> {
         Ok(())
     }
 
+    /// Done once every edit so far is on disk. That is at once, unless the [`Store`] writes
+    /// [later](Store::persisted): then wait for this before you tell the user that an edit
+    /// is saved. [`Self::sync_async`] waits for it before it publishes one.
+    pub fn persisted(&self) -> impl Future<Output = Result<(), Error>> + 'static + use<S> {
+        let written = self.store.persisted();
+        async move { written.await.map_err(Error::StoreIo) }
+    }
+
     /// Write a record. After a failure, what is stored is unknown.
     pub(crate) fn save(&mut self, name: &str, bytes: &[u8], durable: bool) -> Result<(), Error> {
         self.check_usable()?;
@@ -571,6 +590,7 @@ impl<S: Store> Client<S> {
     /// all that is here and that it can use, whatever the order.
     pub(crate) fn admit(&mut self, commits: Vec<Held>, changes: &mut Changes) -> Result<(), Error> {
         let before = changes.settled;
+        self.behind.get_or_insert_default();
         for held in commits {
             self.admit_one(held, changes)?;
         }
@@ -685,6 +705,7 @@ impl<S: Store> Client<S> {
             self.settle(id, true);
             changes.superseded.remove(&id);
             changes.accepted.insert(id);
+            self.behind.get_or_insert_default().insert(id);
             self.keep_with_parents(id)?;
         }
         for id in report.before_base {
@@ -927,8 +948,18 @@ impl<S: Store> Client<S> {
     pub(crate) fn refresh(&mut self) -> Result<(), Error> {
         if let Some(repo) = &self.repo {
             self.data.update(repo)?;
+            self.behind = None;
         }
         Ok(())
+    }
+
+    /// The same if a sync that waits or was given up admitted commits.
+    pub(crate) fn catch_up(&mut self) -> Result<(), Error> {
+        self.check_usable()?;
+        match self.behind {
+            Some(_) => self.refresh(),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn scope(&self, epoch: Epoch) -> CommitScope {
@@ -1006,6 +1037,7 @@ impl<S: Store> Client<S> {
                 .missing()
                 .chain(self.announced_by_members())
                 .chain(self.evicted.keys().copied())
+                .chain(self.behind.iter().flatten().copied())
                 .collect(),
             skipped: self.data.skipped().iter().map(|(id, _)| *id).collect(),
             epoch_closed: !self.is_latest_epoch(),

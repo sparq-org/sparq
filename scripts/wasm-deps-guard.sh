@@ -15,6 +15,8 @@
 #   - sparq-text-wasm   (the tier-b "W-text" BM25 full-text bundle — sq-jbe6)
 #   - sparq-forms-wasm  (the workbench form editor)
 #   - sparq-fedplan-wasm (the federated query planner bundle behind the site's federation demo)
+#   - sparq-fedclient-wasm (offline federation plans in the workbench)
+#   - sparq-prov-wasm (workspace derivations and PROV-O records)
 #   - sparq-geo-wasm (GeoSPARQL and geometry display)
 #   - sparq-vectors-wasm (exact vector search)
 #   - sparq-shacl-wasm  (the tier-b "W-shacl" SHACL validation bundle — sq-lfmf)
@@ -41,10 +43,12 @@ BUNDLES=(
   sparq-wasm
   # Opt-in bundles
   sparq-dl-wasm
+  sparq-fedclient-wasm
   sparq-fedplan-wasm
   sparq-forms-wasm
   sparq-geo-wasm
   sparq-policy-wasm
+  sparq-prov-wasm
   sparq-reason-wasm
   sparq-rsp-wasm
   sparq-shacl-wasm

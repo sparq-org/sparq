@@ -2904,7 +2904,7 @@ mod tests {
             } else {
                 g
             };
-            let sample = trial == 0 && !super::super::id_groups_tests::full_differential_grid();
+            let sample = trial == 0 && !super::super::full_differential_grid();
             for (shape, body) in [
                 TWO_SIDES.to_owned(),
                 "?a ex:p ?x ; ex:t ?t . ?b ex:q ?y FILTER(?y = ?x && ?a != ex:l3)".to_owned(),

@@ -16,6 +16,20 @@ query (a new RDF graph produced from the queried data).
 artifact is unchanged unless you pull it in). The capability is therefore **off by
 default at the dependency level** — the leanest gating, with zero core overhead.
 
+## Lineage in the workbench
+
+Build [`sparq-prov-wasm`](../../crates/sparq-prov-wasm/README.md) with
+`npm run build:prov-wasm` in `js/`. After loading the module, call
+`JSON.parse(derive(data, "nquads", query, JSON.stringify({ inputs, agent })))`.
+`inputs` lists absolute IRIs and `agent` is an IRI or `null`. The browser supplies
+the clock for `derive_construct_with_budget`. The response contains `triples` as
+N-Triples terms, `activity` and `entity` IRIs, and `turtle` and `nquads` for the record.
+
+**Lineage** runs CONSTRUCT or DESCRIBE on the workspace snapshot. Edit the proposed
+named graph IRIs to describe the actual inputs. These declarations do not trace each
+triple to an input. Only **Add to workspace** writes the result into the entity's
+named graph and the PROV-O record into the default graph.
+
 ## Add the dependency
 
 ```toml
@@ -54,14 +68,24 @@ let nt      = d.prov_ntriples(); // …or canonical N-Triples
 
 ## The emitted PROV-O shape
 
-For result entity `E`, activity `A`, inputs `Iᵢ`:
+The activity label follows the parsed query form, `CONSTRUCT` or `DESCRIBE`.
+For both queries and updates, read the original SPARQL text by following
+`prov:qualifiedAssociation/prov:hadPlan/prov:value` from the activity.
+The plan is the entity that holds the value.
+
+For result entity `E`, activity `A`, inputs `Iᵢ`, association `B` and plan `P`:
 
 ```turtle
 A  a                    prov:Activity .
 A  prov:startedAtTime   "…Z"^^xsd:dateTime .
 A  prov:endedAtTime     "…Z"^^xsd:dateTime .
 A  rdfs:label           "CONSTRUCT" .
-A  prov:value           "<the SPARQL text>" .
+A  prov:qualifiedAssociation B .
+B  a                    prov:Association .
+B  prov:hadPlan         P .
+B  prov:agent           <agent> .             # if configured
+P  a                    prov:Plan .
+P  prov:value           "<the SPARQL text>" .
 A  prov:used            Iᵢ .                  # one per input
 E  a                    prov:Entity .
 E  prov:wasGeneratedBy  A .
@@ -112,7 +136,12 @@ Emitted shape — for update activity `A`, generated entity `E` (the inserts), i
 ```turtle
 A  a                    prov:Activity .
 A  rdfs:label           "DELETE/INSERT WHERE" .   # / "INSERT DATA" / "LOAD" / "SPARQL UPDATE"
-A  prov:value           "<the SPARQL text>" .
+A  prov:qualifiedAssociation B .
+B  a                    prov:Association .
+B  prov:hadPlan         P .
+B  prov:agent           <agent> .             # if configured
+P  a                    prov:Plan .
+P  prov:value           "<the SPARQL text>" .
 A  prov:startedAtTime   "…Z"^^xsd:dateTime .
 A  prov:endedAtTime     "…Z"^^xsd:dateTime .
 A  prov:used            Iᵢ .                       # one per input

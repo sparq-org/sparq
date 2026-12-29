@@ -248,6 +248,7 @@ PER_COMMIT_CRATES=(
   sparq-e2ee-ng
   sparq-e2ee-ng-broker
   sparq-e2ee-sync
+  sparq-fedclient-wasm
   sparq-fedplan-mpc
   sparq-fedplan-wasm
   sparq-forms-wasm
@@ -270,6 +271,7 @@ PER_COMMIT_CRATES=(
   sparq-merkle-suite
   sparq-metamorph
   sparq-n3-patch
+  sparq-prov-wasm
   sparq-query-protocol
   sparq-reason-diff
   sparq-reason-dl
@@ -345,6 +347,7 @@ SHARD_GROUPS=(
     sparq-difftest
     sparq-dl-wasm
     sparq-fedclient
+    sparq-fedclient-wasm
     sparq-fedplan-mpc
     sparq-geo
     sparq-geo-wasm
@@ -417,6 +420,7 @@ SHARD_GROUPS=(
     sparq-mcp
     sparq-parse
     sparq-prov
+    sparq-prov-wasm
     sparq-query-protocol
     sparq-rsp
     sparq-server

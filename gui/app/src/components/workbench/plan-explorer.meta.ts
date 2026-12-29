@@ -13,6 +13,7 @@ import type { ToolOverride } from "@/data/tools";
  * monitor backed by sparq-server's opt-in `/queries` registry.
  */
 export const PLAN_TOOL_OVERRIDE: ToolOverride = {
+  blurb: "Inspect query plans, monitor running queries or plan a federation from source descriptors.",
   tier: "live",
   built: true,
   group: "working",

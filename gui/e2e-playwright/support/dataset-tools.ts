@@ -5,14 +5,15 @@ import { EXPLORE_PREFIXES } from "./explore-data.ts";
 
 type Tool = "vector" | "geosparql";
 const folder = (tool: Tool) => tool === "vector" ? "vectors" : "geo";
-const selector = (tool: Tool) => `[data-tool-panel="${tool}"]`;
+type Panel = Tool | "odrl" | "lineage" | "federated-plan";
+const selector = (tool: Panel) => `[data-tool-panel="${tool}"]`;
 
 async function open(page: Page, tool: Tool) {
   await page.locator(`[data-tool="${tool}"]`).click();
   return page.locator(selector(tool));
 }
 
-async function checkPanel(page: Page, tool: Tool) {
+export async function checkPanel(page: Page, tool: Panel) {
   const { violations } = await new AxeBuilder({ page })
     .include(selector(tool))
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])

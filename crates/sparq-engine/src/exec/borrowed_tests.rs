@@ -579,7 +579,7 @@ fn filter_bind_select_and_order_match_with_borrowing_disabled() {
         };
         for (i, &source) in EXPRESSIONS.iter().chain(NUMERIC).enumerate() {
             let sampled = i % 8 == 0 || source == "LANG(?x)";
-            if n > b.rows.len() && !sampled && !super::id_groups_tests::full_differential_grid() {
+            if n > b.rows.len() && !sampled && !super::full_differential_grid() {
                 continue;
             }
             // SELECT expressions and BIND lower to the same Extend operator.
