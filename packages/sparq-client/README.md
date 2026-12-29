@@ -156,7 +156,7 @@ re-exported from the tracked `src/generated/sparq_wasm.d.ts`.
 The generated d.ts lives in the **git-ignored** build tree `js/wasm/` (`js/.gitignore`), so it
 does not exist until `cd js && npm run build:wasm` runs — which is why a **tracked verbatim
 copy** is checked in: it is the only type source the artifact-free bare `tsc` (the `gui.yml`
-`shared-client` job, no wasm build) can resolve. To stop that tracked copy from silently
+typecheck, which runs before any wasm build) can resolve. To stop that tracked copy from silently
 drifting from the actual binding, `npm run check:wasm-types` asserts it is **byte-identical** to
 a freshly built `js/wasm/sparq_wasm.d.ts`:
 
@@ -165,9 +165,9 @@ a freshly built `js/wasm/sparq_wasm.d.ts`:
 npm run check:wasm-types              # FAILS if src/generated/sparq_wasm.d.ts has drifted
 ```
 
-`check:wasm-types` is wired into the `gui.yml` `site-with-shared-client` job (which builds the
-bundle); where no fresh bundle is present it SKIPs cleanly (exit 0), so the artifact-free
-`shared-client` job is unaffected. After a binding change, re-sync the tracked copy and commit
+`check:wasm-types` is wired into the `js.yml` `js` job (which has the
+bundle and runs on every push to main); where no fresh bundle is present it SKIPs cleanly (exit 0), so a checkout
+without one is unaffected. After a binding change, re-sync the tracked copy and commit
 it:
 
 ```bash
@@ -185,11 +185,11 @@ npm install    # from here or from the repo root; this is a workspace member
 npm test       # node --test over test/*.test.mjs, through the ts-loader
 ```
 
-The gating lane for this package is the **`gui.yml` `shared TS client typecheck` job**
-(`npm install` → `npm run typecheck` → `npm test`), which carries no
+The gating lane for this package is the **`gui.yml` `gui-app` job**
+(before its bundle steps: `npm install` → `npm run typecheck` → `npm test`), which carries no
 `.github/advisory-registry.json` declaration and therefore gates. **`js.yml` never runs this
-suite** — it covers `js/`, `packages/rdfjs-conformance`, `packages/eyereasoner-compat` and
-`packages/solid-server` only — so a green `js` check is not evidence about anything here.
+suite** — apart from `check:wasm-types`, it covers `js/`, `packages/rdfjs-conformance`, `packages/eyereasoner-compat` and
+`packages/solid-server` only — so a green `js` check is evidence about nothing else here.
 
 `npm test` runs a `pretest` preflight (`scripts/check-test-deps.mjs`) that resolves the lazy
 codec dependencies first. `src/decompress.ts` loads `fzstd` / `seek-bzip` through `import()`

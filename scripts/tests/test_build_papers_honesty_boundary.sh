@@ -31,6 +31,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BUILDER="${ROOT}/site/scripts/build-papers.mjs"
+SCROLLERS="${ROOT}/site/scripts/scrollable-html.mjs"   # imported by the builder
 PERF_GATE="${ROOT}/scripts/check-no-perf-numbers.py"
 PRIV_GATE="${ROOT}/scripts/check-privacy-claims.sh"
 SHARED="${ROOT}/scripts/honesty-phrases.json"
@@ -44,7 +45,7 @@ SHARED="${ROOT}/scripts/honesty-phrases.json"
 # assertions (the actual thing under test) are untouched.
 VERIFIER="${ROOT}/scripts/verify-paper-evidence.py"
 
-for f in "$BUILDER" "$PERF_GATE" "$PRIV_GATE" "$SHARED" "$VERIFIER"; do
+for f in "$BUILDER" "$SCROLLERS" "$PERF_GATE" "$PRIV_GATE" "$SHARED" "$VERIFIER"; do
   [ -f "$f" ] || { echo "FATAL: required file not found: $f"; exit 2; }
 done
 command -v node >/dev/null 2>&1 || { echo "FATAL: node not found"; exit 2; }
@@ -66,6 +67,7 @@ REPO="${TMP}/repo"
 mkdir -p "${REPO}/scripts" "${REPO}/site/scripts" "${REPO}/site/papers/_lib" \
          "${REPO}/site/src/data"
 cp "$BUILDER"    "${REPO}/site/scripts/build-papers.mjs"
+cp "$SCROLLERS"  "${REPO}/site/scripts/scrollable-html.mjs"
 cp "$PERF_GATE"  "${REPO}/scripts/check-no-perf-numbers.py"
 cp "$PRIV_GATE"  "${REPO}/scripts/check-privacy-claims.sh"
 cp "$SHARED"     "${REPO}/scripts/honesty-phrases.json"

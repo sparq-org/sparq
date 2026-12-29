@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Python:** the `%%sparq` notebook magic queries a graph in the notebook or a SPARQL
+  endpoint, and `Term.n3()` returns a term in N-Triples syntax.
+
+### Changed
+
+- **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
+  `Term(s p o)`, and carriage returns in literals are escaped.
+
+## [0.1.10] - 2026-12-28
+
+A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
+cost, applies query limits on every worker thread, and closes gaps in the ACP, ODRL and MCP
+access checks. Read the ACP and MCP entries before upgrading. It also carries every change
+merged since 0.1.9: the main ones are below, and the compare link at the end of this file
+shows them all. This entry does not mean the release is published: verify the tagged run
+and every registry and release artifact. crates.io publication still waits on the bootstrap.
+
 ### Changed
 
 - **SPARQL:** a query or update is a syntax error if its operators nest more than 512
@@ -2313,7 +2332,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
