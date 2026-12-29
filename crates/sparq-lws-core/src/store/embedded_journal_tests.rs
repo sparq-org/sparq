@@ -2773,34 +2773,39 @@ async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
     assert_eq!(children, [CHILD, OTHER]);
 }
 
-/// A compaction closes the slots again while the reference index stays built. A commit that
-/// then cannot read a graph it changes discards the index instead of stopping the actor.
+/// A compaction closes the slots again while the reference index stays built. The index then
+/// cannot be kept right for a change to a graph it cannot read, so it is discarded.
 #[tokio::test]
-async fn a_drop_of_a_graph_that_cannot_be_opened_keeps_the_reference_index_right() {
+async fn the_reference_index_is_discarded_when_a_changed_graph_cannot_be_opened() {
     let dir = Directory::empty();
     let c = dir.open();
     c.put_meta(PARENT, meta("parent")).await.unwrap();
     c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
     assert!(!c.begin_reclaim(&meta("child").blob_key).await.unwrap());
     c.compact().await.unwrap();
-    let child = oxrdf::NamedNode::new_unchecked(CHILD).into();
+    let child = oxrdf::NamedNode::new_unchecked(CHILD);
+    let name = child.clone().into();
     let slot = c
-        .dispatch(move |graph| Ok(graph.named_graph_index(&child).unwrap()))
+        .dispatch(move |graph| Ok(graph.named_graph_index(&name).unwrap()))
         .await
         .unwrap();
     let files = Unreachable::at(&dir, slot);
     files.take_away();
-    let drop_child = format!("DROP SILENT GRAPH <{CHILD}>");
-    let dropped = c
-        .dispatch(move |graph| commit(graph, &drop_child, "drop"))
-        .await;
+    let effects = [sparq_engine::UpdateEffect::Drop(
+        spargebra::algebra::GraphTarget::NamedNode(child),
+    )];
+    let changed = c
+        .dispatch(move |graph| Ok(graph.blob_references.before(&graph.graph, &effects)))
+        .await
+        .unwrap();
+    assert_eq!(changed, None);
+    c.begin_reclaim(&meta("child").blob_key).await.unwrap_err();
+    c.dispatch(move |graph| commit(graph, &format!("DROP SILENT GRAPH <{CHILD}>"), "drop"))
+        .await
+        .unwrap_err();
     assert_eq!(c.get_meta(PARENT).await.unwrap(), meta("parent"));
     files.put_back();
-    // Whether or not the drop went through, the answer agrees with the records.
-    let live = c.get_meta(CHILD).await.is_ok();
-    assert_eq!(live, dropped.is_err(), "{dropped:?}");
-    let reclaimed = c.begin_reclaim(&meta("child").blob_key).await.unwrap();
-    assert_eq!(reclaimed, !live);
+    assert!(!c.begin_reclaim(&meta("child").blob_key).await.unwrap());
     assert!(!c.begin_reclaim(&meta("parent").blob_key).await.unwrap());
 }
 
