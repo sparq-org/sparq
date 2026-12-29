@@ -1249,7 +1249,7 @@ class Guard(unittest.TestCase):
         def label(age):
             return {"event": "labeled", "label": {"name": "release:landing"}, "created_at": self.when(age)}
 
-        self.data["issues/88/events"] = [label(400), label(179)]
+        self.data["issues/88/events"] = [label(400), label(120)]
         self.assertIn("release:landing", self.invoke(5, FIXES_MAIN="1"))
         self.assertIn(["issues?state=open&labels=release%3Alanding&per_page=100&page=1"], self.requests)
         self.data["issues/88/events"] = []

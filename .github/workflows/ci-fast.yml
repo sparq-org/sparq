@@ -25,6 +25,15 @@ name: ci-fast
 #     the `[sparq.slow-tests]` binaries and the SAML feature set.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
+# Shared inputs select the whole build. Any change to rust-toolchain,
+# rust-toolchain.toml, .cargo/**, vendor/**, .github/workflows/ci-fast.yml,
+# scripts/ci_fast_scope.py or scripts/check-exact-tests.py also runs both proof
+# suites because these files control how proofs are built or tested.
+# The workspace manifest, lint and nextest settings, ci-main.yml, ci_select.py,
+# ownership map, audit, fetch and disk helpers leave unchanged suites to main.
+# A change to sparq-zk-exact or sparq-zkrdf runs that crate's suite. Uncertainty
+# runs both. On the full tier, Clippy compiles every affected proof crate.
+#
 # MERGE QUEUE: the queue's required check is also `ci-fast`, and on `merge_group` the
 # planner has no first-parent diff to read, so it answers with the constant whole set —
 # every crate this check tests today, not a tier narrowed from a diff.

@@ -747,7 +747,7 @@ fn implicit_timezone_is_utc_in_order_by() {
 }
 
 #[test]
-fn only_unordered_blank_node_ties_use_the_whole_table() {
+fn tied_bag_rows_use_the_whole_table_but_not_the_credential_labels() {
     // Merkle signs the supplied labels. Both nodes have the same first
     // value, but only one appears again. Individual row labels cannot tell
     // them apart without looking at the third row.
@@ -772,17 +772,25 @@ fn only_unordered_blank_node_ties_use_the_whole_table() {
     };
     assert_eq!(rows[0], [Some("\"a\"".into()), Some("_:b0".into())]);
     assert_eq!(rows[1], [Some("\"a\"".into()), Some("_:b1".into())]);
-    // The single-use value has the lower RDFC first-degree hash.
+    // The node that occurs only once has the lower place.
     assert_eq!(rows[2], [Some("\"z\"".into()), Some("_:b1".into())]);
 
     let mut limited = policy;
     limited.evaluation.canonicalization.max_quads = 1;
     for query in [bag, "SELECT ?s { ?s ex:p \"a\" }"] {
-        assert_eq!(
-            select(query, first.clone(), limited.clone()),
-            Err(Rejected("V3 encoded quad capacity"))
-        );
+        for credential in [&first, &second] {
+            select(query, credential.clone(), limited.clone()).unwrap();
+        }
     }
+    // Here each node occurs in both columns, so that only RDFC-1.0 separates
+    // the rows.
+    let pair = "SELECT ?s ?o { ?s ex:p \"z\" . ?o ex:p \"a\" }";
+    select(pair, first.clone(), limited.clone()).unwrap();
+    let mutual = "SELECT ?s ?o { ?s ex:p \"a\" . ?o ex:p \"a\" FILTER(!sameTerm(?s, ?o)) }";
+    assert_eq!(
+        select(mutual, first.clone(), limited.clone()),
+        Err(Rejected("V3 encoded quad capacity"))
+    );
     let ordered = "SELECT ?v ?s { ?s ex:p ?v } ORDER BY ?v";
     for (credential, repeated) in [(&first, "_:b0"), (&second, "_:b1")] {
         let result = select(ordered, credential.clone(), limited.clone()).unwrap();
