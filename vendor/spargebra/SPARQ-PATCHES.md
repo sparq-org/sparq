@@ -583,6 +583,10 @@ projection over a pattern with variables, so it prints as `*`.
 Each SELECT restores its own aggregate calls, grouping, HAVING and VALUES.
 The printer preserves expression precedence, group scope and §17's tree
 shapes. It caches subtree facts for one rendering to avoid repeated walks.
+A FILTER between two triples blocks keeps a shared blank node label in one
+basic graph pattern. If a group has fewer FILTERs than block boundaries, they
+go where a label is shared. An aggregate call in WHERE, which SPARQL does not
+allow but the parser accepts, can still pull a FILTER away from its boundary.
 
 In `src/update.rs`, `WITH <g>` denotes one default graph with `named: None`,
 and `USING <g>` denotes one with `named: Some([])`. In `src/term.rs`, when

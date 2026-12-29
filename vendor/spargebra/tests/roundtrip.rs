@@ -220,6 +220,24 @@ mod tests {
     }
 
     #[test]
+    fn a_scarce_filter_separates_the_blocks_that_share_a_label() {
+        // Three or more triples blocks in a row and fewer FILTERs than
+        // boundaries. The other boundaries need braces or an empty group.
+        let shared = "_:x ?p ?o . _:x <urn:p>* ?o FILTER(?o) _:x ?q ?c . _:x <urn:q>* ?c";
+        for body in [
+            format!("{{ ?a ?p ?b }} {shared}"),
+            format!("{{ ?a ?p ?b }} {{ ?a <urn:p>* ?b }} {shared}"),
+            format!("{shared} {{ ?a ?p ?b }}"),
+            format!("{{ ?a ?p ?b }} {shared} {{ ?a <urn:p>* ?b }}"),
+            format!("{{ ?a ?p ?b }} {shared} FILTER(?c) _:x <urn:r>+ ?d"),
+            format!("OPTIONAL {{ {{ ?a ?p ?b }} {shared} }}"),
+        ] {
+            query(&format!("SELECT * {{ {body} }}"));
+            update(&format!("DELETE {{ ?a ?p ?b }} WHERE {{ {body} }}"));
+        }
+    }
+
+    #[test]
     fn long_triples_blocks() {
         // Long runs of paths in a single triples block are balanced by the
         // parser. The same paths in separate groups can be left associative.

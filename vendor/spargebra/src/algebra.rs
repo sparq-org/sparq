@@ -1196,6 +1196,13 @@ impl<'a> Sparql<'a, GraphPattern> {
             items.reverse();
             return (items, order);
         }
+        // Each FILTER that separates two blocks keeps their shared labels in one
+        // basic graph pattern. If there are too few, use them only where needed.
+        let mut open = if separators > filters.len() {
+            label_gaps(&items)
+        } else {
+            vec![true; items.len()]
+        };
         let mut ordered = Vec::with_capacity(items.len() + filters.len());
         let mut conditions = filters
             .into_iter()
@@ -1203,14 +1210,24 @@ impl<'a> Sparql<'a, GraphPattern> {
             .map(|c| (c.calls(self.1), c))
             .peekable();
         for item in items.into_iter().rev() {
+            let gap = open.pop().unwrap_or(true);
             let calls = item.calls(self.1);
             while let Some((prior, condition)) = conditions.next_if(|(prior, _)| {
                 prior.required < calls.required
-                    || (matches!(item, I::Triples(_))
+                    || (gap
+                        && matches!(item, I::Triples(_))
                         && matches!(ordered.last(), Some(I::Triples(_))))
             }) {
                 order.append(prior);
                 ordered.push(condition);
+            }
+            // Braces around a block would cut off a label that a later block shares.
+            if !gap
+                && open.last() == Some(&true)
+                && matches!(item, I::Triples(_))
+                && matches!(ordered.last(), Some(I::Triples(_)))
+            {
+                ordered.push(I::Break);
             }
             order.append(calls);
             ordered.push(item);
@@ -1295,6 +1312,7 @@ impl CallOrder {
 
 enum GroupItem<'a> {
     First(&'a GraphPattern),
+    Break,
     Triples(&'a GraphPattern),
     Join(&'a GraphPattern),
     Bind(&'a Variable, &'a Expression),
@@ -1333,7 +1351,7 @@ impl GroupItem<'_> {
                 order
             }
             Self::Optional(p, condition) => Sparql(p, bindings).sequence_order(condition),
-            Self::Triples(_) => CallOrder::default(),
+            Self::Triples(_) | Self::Break => CallOrder::default(),
         }
     }
 
@@ -1350,6 +1368,8 @@ impl GroupItem<'_> {
         match *self {
             Self::First(p) => pattern(p).before_operator(f),
             Self::Filter(expr) => Sparql(expr, bindings).constraint(f, "FILTER"),
+            // An empty group ends the pattern and leaves no trace in the algebra.
+            Self::Break => f.write_str("{ }"),
             Self::Triples(p) if after_triples => write!(f, "{}", group(p)),
             Self::Triples(p) => write_triples(p, bindings, f),
             Self::Join(right) => match right {
@@ -1381,6 +1401,65 @@ impl GroupItem<'_> {
             Self::Lateral(right) => write!(f, "LATERAL {}", group(right)),
         }
     }
+}
+
+// `items` is in reverse order. True at the item before which a label is still open.
+fn label_gaps(items: &[GroupItem<'_>]) -> Vec<bool> {
+    fn term<'a>(t: &'a TermPattern, f: &mut impl FnMut(&'a BlankNode)) {
+        match t {
+            TermPattern::BlankNode(b) => f(b),
+            #[cfg(feature = "sparql-12")]
+            TermPattern::Triple(t) => {
+                term(&t.subject, f);
+                term(&t.object, f);
+            }
+            _ => (),
+        }
+    }
+    fn labels<'a>(p: &'a GraphPattern, f: &mut impl FnMut(&'a BlankNode)) {
+        match p {
+            GraphPattern::Bgp { patterns } => {
+                for t in patterns {
+                    term(&t.subject, f);
+                    term(&t.object, f);
+                }
+            }
+            GraphPattern::Path {
+                subject, object, ..
+            } => {
+                term(subject, f);
+                term(object, f);
+            }
+            GraphPattern::Join { left, right } => {
+                labels(left, f);
+                labels(right, f);
+            }
+            _ => (),
+        }
+    }
+    let mut first = HashMap::new();
+    let mut gaps = vec![false; items.len()];
+    // The number of labels open before each item, as differences.
+    let mut delta = vec![0_isize; items.len() + 1];
+    for (i, item) in items.iter().enumerate() {
+        if let GroupItem::Triples(p) = item {
+            // Reverse order: the first index seen is the last block in the text.
+            labels(p, &mut |b| {
+                let at = first.entry(b).or_insert((i, i));
+                at.1 = i;
+            });
+        }
+    }
+    for (last, start) in first.into_values() {
+        delta[last] += 1;
+        delta[start] -= 1;
+    }
+    let mut open = 0;
+    for (gap, d) in gaps.iter_mut().zip(delta) {
+        open += d;
+        *gap = open > 0;
+    }
+    gaps
 }
 
 fn nested_filter(p: &GraphPattern) -> bool {
