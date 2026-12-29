@@ -35,10 +35,10 @@ regex = ["dep:regex"]
 digest = ["dep:md-5", "dep:sha1", "dep:sha2"]
 # NOW()/RAND()/UUID()/STRUUID() on wasm32. Native targets always have them (OS clock and
 # RNG); wasm32 has neither through std, so this feature reads the clock from js-sys `Date`
-# and turns on the functions that need entropy, which getrandom always provides below. Both
-# crates are already in the sparq-wasm dependency graph. No effect on native builds; off by
-# default so the lean wasm bundle is unchanged.
-wasm-volatile-builtins = ["dep:js-sys"]
+# and entropy from getrandom's `wasm_js` backend (crypto.getRandomValues). Both crates are
+# already in the sparq-wasm dependency graph. No effect on native builds; off by default so
+# the lean wasm bundle is unchanged.
+wasm-volatile-builtins = ["dep:js-sys", "dep:getrandom"]
 # Detached graph-result guest support: deterministic collision-free
 # template nodes and anonymous parser labels; this feature is off by default.
 deterministic-blank-nodes = ["spargebra/sparq-deterministic-blank-nodes"]
@@ -389,7 +389,7 @@ topk-lazy-strkey = []
 # `required-features` gates it behind `vectorized`, so the DEFAULT build (and
 # `cargo clippy --all-targets` with the feature off) never compiles it: byte-identical
 # feature-OFF bundle preserved. Emits `metric_us` lines (the repo's bench idiom); registered
-# in bench/benchmarks.toml as `vectorized-eval-micro` (featured = false).
+# in bench/benchmarks.d/vectorized-eval-micro.toml (featured = false).
 [[example]]
 name = "bench_vectorized"
 required-features = ["vectorized"]
@@ -451,7 +451,7 @@ regex = { version = "1", optional = true, default-features = false, features = [
 regex = { version = "1", optional = true }
 
 # UUID()/STRUUID() use the uuid crate's OS RNG on native targets. On wasm32 they are
-# behind the `wasm-volatile-builtins` feature (js-sys clock, below).
+# behind the `wasm-volatile-builtins` feature (js-sys clock + getrandom, below).
 # [OPUS-4.8] (sq-6vshe.4) The SERVICE feature's blocking HTTP client (ureq) moved with
 # the `service` module to the `sparq-engine-service` sub-crate (seam A2), where it keeps
 # the same `cfg(not(wasm32))` gating so no HTTP/TLS stack ever enters the browser bundle.
@@ -463,8 +463,7 @@ uuid = { version = "1", features = ["v4"] }
 # The `wasm-volatile-builtins` clock and entropy sources (see [features]).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3", optional = true }
-# Blank node identifiers also need the browser backend in a standalone engine build.
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.3", optional = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 # The dict-consolidation differential test compares the serial, sharded-parallel and
