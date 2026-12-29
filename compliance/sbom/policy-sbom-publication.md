@@ -24,7 +24,8 @@ the NIST SSDF (PS.3), EU CRA (Annex I), and OpenSSF certification evidence.
    Per-component supplier name (N1) is derived honestly by `scripts/sbom-normalize.jq` and asserted on
    every component by the GATING job `supply-chain.yml#sbom-supplier` (GS-1 RESOLVED, sq-toze.26).
 3. **VEX.** Every advisory the dependency policy (`deny.toml [advisories].ignore`) chooses to tolerate
-   SHALL have a 1:1 VEX entry stating its exploitability (`supply-chain/vex.cdx.json`). The VEX and the
+   SHALL have a 1:1 VEX entry (`supply-chain/vex.cdx.json`) stating its exploitability, or, for a
+   maintenance-status notice without a verdict, its scope. The VEX and the
    ignore list MUST NOT diverge.
 4. **Signing / attestation.** Every published SBOM + VEX SHALL be SLSA build-provenance attested
    (`actions/attest-build-provenance`) and covered by the release `SHA256SUMS`.
