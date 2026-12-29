@@ -167,9 +167,8 @@ def problems(root: Path = ROOT) -> list[str]:
     # tier they select `ci` — under which NOTHING filters the slow list out. Each of them
     # must therefore pass a filter expression; what each expression SAYS is rendered from
     # this same table by scripts/ci_fast_scope.py and pinned by test_ci_fast_scope.py. A
-    # leg with no `-E` at all would run these tests multi-threaded under nextest as well
-    # as in their single-threaded dedicated step, which is how they were segregated in the
-    # first place.
+    # leg with no `-E` at all would run these tests twice, and once with retries, which
+    # their own step never allows.
     for command in NEXTEST_RUN_RE.findall(_jobs(gate).get("ci-fast", "")):
         if not FILTER_FLAG_RE.search(command):
             bad.append("a `cargo nextest run` in the required `ci-fast` job passes no "
@@ -244,7 +243,7 @@ def _self_test() -> None:
             MAIN: base[MAIN].replace("package(=sparq-lws-core) & binary(=durable_restart)",
                                      "binary(durable_restart)")},
         "a gate nextest leg with no filter expression": {
-            GATE: base[GATE].replace('--no-fail-fast -E "not ($SLOW)"', "--no-fail-fast", 1)},
+            GATE: base[GATE].replace('--no-fail-fast -E "$SLOW"', "--no-fail-fast", 1)},
     }
     for label, overrides in cases.items():
         with tempfile.TemporaryDirectory() as tmp:

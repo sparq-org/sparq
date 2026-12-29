@@ -6438,6 +6438,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-policy-wasm"
+version = "0.1.10"
+dependencies = [
+ "getrandom 0.3.4",
+ "sparq-policy",
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-prov"
 version = "0.1.10"
 dependencies = [

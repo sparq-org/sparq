@@ -276,6 +276,12 @@ class OneRunsState(HealthCase):
         self.github.replaced("js.yml", 1, A)
         self.assertFalse(main_health.needs_a_rerun(self.github.runs["js.yml"][0]))
 
+    def test_an_annotation_without_a_message_hides_nothing(self):
+        self.github.run("gui.yml", 9, "cancelled", "a", jobs=[
+            ("cancelled", "runner-1", None, f"The job has {TIMED_OUT} of 360 minutes")])
+        [run] = self.github.runs["gui.yml"]
+        self.assertEqual(main_health.job_summary(run)["timed_out"], ["job 0"])
+
     def test_a_timed_out_run_does_not_ask_for_a_rerun(self):
         self.github.timed_out("js.yml", 1, A)
         self.assertFalse(main_health.needs_a_rerun(self.github.runs["js.yml"][0]))

@@ -107,6 +107,13 @@ fn verifier_rejects_a_changed_result_document_signature_or_commitment() {
     wrong.result = CanonicalResult::Ask(true);
     assert!(verify(&request, &wrong, &proof).is_err(), "changed result");
 
+    let mut previous = proof.clone();
+    previous.version = sparq_vcq_disclosed::METHOD_VERSION - 1;
+    assert_eq!(
+        verify(&request, &statement, &previous).unwrap_err().0,
+        "unsupported disclosed proof version"
+    );
+
     let mut forged = proof.clone();
     forged.credentials[0].document = forged.credentials[0]
         .document

@@ -509,8 +509,7 @@ reserved names itself is refused in that case too. `tests/update_prologue.rs` co
 The fork exports `spargebra::resolve_iri_reference` starting with version
 `0.4.7`. The IRIREF rule uses it for parsed terms and relative BASE and
 PREFIX declarations in queries and updates. Query evaluation uses the
-same function for string operands of IRI and URI. UPDATE WHERE expressions
-do not yet receive the operation's BASE.
+same function for string operands of IRI and URI, including in updates (patch 23).
 It removes dot segments after merging relative paths, including when
 the reference supplies an authority or the base directory contains dot
 segments. Absolute RDF terms retain their spelling. If the merged path
@@ -546,3 +545,16 @@ The optional `sep-0002-algebra` feature exposes `Function::Adjust` and
 its formatting for exhaustive visitors. Only `sep-0002` enables ADJUST
 syntax. It includes the algebra feature. A production build alongside
 the exact planner therefore keeps the default parser grammar.
+
+## 23. Preserve update bases and empty templates
+
+`Update::base_of(index)` gives the base for evaluating an operation, including
+each part of an expanded `ADD`, `COPY` or `MOVE`. The parser leaves
+`operation_bases` empty when every operation uses the final `base_iri`.
+Otherwise the vector follows `operations` in order, including entries without a base.
+
+The printer emits base changes, including a trailing declaration. Parsing an
+absolute IRI under a base preserves its dot segments. Relative references still
+resolve against the current base. The printer writes the `WHERE` pattern directly
+to avoid adding a projection, and emits `INSERT { }` when both templates are empty.
+See `tests/update_prologue.rs`.
