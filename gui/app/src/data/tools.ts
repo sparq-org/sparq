@@ -28,6 +28,9 @@ import {
   Server,
   Scale,
   Gauge,
+  Workflow,
+  Shapes,
+  Compass,
 } from "lucide-react";
 
 /**
@@ -100,6 +103,35 @@ export const TOOLS: ToolDef[] = [
     blurb: "Run SPARQL 1.1/1.2 over the live store — SELECT/ASK/CONSTRUCT/DESCRIBE/UPDATE.",
     tier: "live",
     icon: Database,
+    built: true,
+    group: "working",
+  },
+  {
+    id: "builder",
+    label: "Builder",
+    blurb: "Draw a query pattern and get the SPARQL for it.",
+    tier: "soon",
+    icon: Workflow,
+    built: false,
+    group: "coming-soon",
+  },
+  {
+    id: "overview",
+    label: "Overview",
+    blurb:
+      "See what the live store holds: classes by instance count, how classes link, and what each predicate connects.",
+    tier: "live",
+    icon: Shapes,
+    built: true,
+    group: "working",
+  },
+  {
+    id: "browse",
+    label: "Browse",
+    blurb:
+      "Search resources, narrow them by class, predicate and value with exact counts, and follow links between them.",
+    tier: "live",
+    icon: Compass,
     built: true,
     group: "working",
   },

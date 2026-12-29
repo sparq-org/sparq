@@ -13,6 +13,7 @@ import { ApplySuggestionContext } from "@/components/workbench/form-hints";
 import { FormRenderer } from "@/components/workbench/form-renderer";
 import { useFormDraft, type StoredForm } from "@/components/workbench/use-form-draft";
 import { useKeptFocus } from "@/components/workbench/use-kept-focus";
+import { useHandoff } from "@/components/workbench/workbench-context";
 import { FORM_RESOURCE_LIMIT, useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -58,9 +59,9 @@ export function FormsTool() {
   const [selection, setSelection] = React.useState<DeriveSelection | null>(null);
   // The form derived from the workspace, or one pasted as JSON; at most one is set.
   const [stored, setStored] = React.useState<StoredForm | null>(null);
-  const [manual, setManual] = React.useState<FormDescription | null>(null);
-  /** What to do once the person agrees to lose their unsaved edits. */
-  const [leave, setLeave] = React.useState<{ go: () => void } | null>(null);
+  const [manual, setManual] = React.useState<{ form: FormDescription; edited: boolean } | null>(null);
+  /** What to do once the person agrees to lose their unsaved edits, and what it opens. */
+  const [leave, setLeave] = React.useState<{ go: () => void; opens?: string } | null>(null);
   const [derivation, setDerivation] = React.useState<{
     selection: DeriveSelection | null;
     storeEpoch: number;
@@ -73,6 +74,12 @@ export function FormsTool() {
   useKeptFocus(editor);
 
   const ready = status.kind === "ready";
+
+  const handoff = useHandoff("forms");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  const pickerRef = React.useRef<HTMLSelectElement>(null);
+  /** A resource to offer in any case: the store may hold more than the picker lists. */
+  const [opened, setOpened] = React.useState<FormResource | null>(null);
 
   // Every content epoch (workspace hydration, import, or update) replaces the candidate list.
   const candidates = React.useMemo(() => {
@@ -92,22 +99,8 @@ export function FormsTool() {
       };
     }
   }, [ready, storeEpoch, listFormResources, listFormDrafts]);
-  const { resources, drafts } = candidates;
+  const { drafts } = candidates;
   const [previousCandidates, setPreviousCandidates] = React.useState<typeof candidates | null>(null);
-  if (previousCandidates !== candidates) {
-    setPreviousCandidates(candidates);
-    if (ready) {
-      const retained = selection
-        ? resources.find((candidate) => resourceKey(candidate) === resourceKey(selection.focus))
-        : undefined;
-      setSelection(resources.length === 0
-        ? null
-        : retained && selection
-          ? { ...selection, focus: retained }
-          : { focus: resources[0], mode: selection?.mode ?? "edit" });
-      if (resources.length === 0 && !candidates.error) setStored(null);
-    }
-  }
   // Resolve resources and selection first; an unselected/manual form needs no dataset copy.
   // Wait for candidate reconciliation so a store epoch serializes only the resolved selection.
   const { snapshot, error: snapshotError } = React.useMemo(
@@ -131,6 +124,51 @@ export function FormsTool() {
   }
 
   const form = useFormDraft(stored, deriveState.kind === "deriving");
+  const dirty = manual ? manual.edited : form.dirty;
+  if (leave && !dirty) setLeave(null);
+
+  /** Runs `go` now, or after the person has agreed to discard unsaved edits. */
+  const leaving = (go: () => void, opens?: string) => {
+    if (dirty) setLeave({ go, opens });
+    else go();
+  };
+
+  const resources = React.useMemo<FormResource[]>(() => {
+    const listed = candidates.resources;
+    return opened === null || listed.some((r) => resourceKey(r) === resourceKey(opened))
+      ? listed
+      : [opened, ...listed];
+  }, [candidates, opened]);
+  if (previousCandidates !== candidates) {
+    setPreviousCandidates(candidates);
+    // A form loaded from JSON does not depend on the store. An edited form stays too, even when
+    // its resource is no longer listed: it then says that the data changed under it.
+    if (ready && !manual && !(dirty && selection)) {
+      const [first] = candidates.resources;
+      if (!first) setOpened(null);
+      const retained = first && selection
+        ? resources.find((candidate) => resourceKey(candidate) === resourceKey(selection.focus))
+        : undefined;
+      setSelection(!first
+        ? null
+        : retained && selection
+          ? { ...selection, focus: retained }
+          : { focus: first, mode: selection?.mode ?? "edit" });
+      if (!first && !candidates.error) setStored(null);
+    } else if (ready && !manual && selection) setOpened(selection.focus);
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // After the reconciliation above, which would otherwise put its own choice back.
+    setAppliedHandoff(handoff.seq);
+    const { iri } = handoff;
+    if (selection?.focus.kind === "iri" && selection.focus.value === iri) setLeave(null);
+    else {
+      leaving(() => {
+        const focus: FormResource = { kind: "iri", value: iri };
+        setOpened(focus);
+        setSelection((current) => ({ focus, mode: current?.mode ?? "edit" }));
+      }, iri);
+    }
+  }
 
   // This is the only operational derivation path. The exact same N-Quads snapshot is the data
   // and shapes input on both hosts, so a store epoch, focus, mode, or shape change replaces the
@@ -186,21 +224,15 @@ export function FormsTool() {
     };
   }, [ready, selection, snapshot, storeEpoch, wasmDeriveForm]);
 
-  /** Runs `go` now, or after the person has agreed to discard unsaved edits. */
-  const leaving = (go: () => void) => {
-    if (form.dirty) setLeave({ go });
-    else go();
-  };
-
   const loadManualJson = () => {
     try {
       const parsed = parseFormDescription(manualJson);
-      requestGeneration.current += 1;
       setManualError(null);
       leaving(() => {
+        requestGeneration.current += 1;
         setSelection(null);
         setStored(null);
-        setManual(parsed);
+        setManual({ form: parsed, edited: false });
         setDerivation({ selection: null, storeEpoch, state: { kind: "idle" } });
       });
     } catch (cause) {
@@ -212,7 +244,7 @@ export function FormsTool() {
 
   const chooseFocus = (key: string) => {
     const focus = resources.find((candidate) => resourceKey(candidate) === key);
-    leaving(() => setSelection(focus ? { focus, mode } : null));
+    leaving(() => setSelection(focus ? { focus, mode } : null), focus && termLabel(focus));
   };
 
   const onModeRequest = (next: FormMode) => {
@@ -251,6 +283,7 @@ export function FormsTool() {
               <label className="min-w-64 flex-1 text-[10px] font-medium text-muted-foreground">
                 Focus resource
                 <select
+                  ref={pickerRef}
                   className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   value={selection ? resourceKey(selection.focus) : ""}
                   onChange={(event) => chooseFocus(event.currentTarget.value)}
@@ -342,18 +375,28 @@ export function FormsTool() {
           >
             {leave ? (
               <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs" data-form-leave>
-                <span className="flex-1">This form has unsaved edits.</span>
+                <span className="min-w-0 flex-1 break-all">
+                  This form has unsaved edits.{leave.opens ? ` Opening ${leave.opens} discards them.` : ""}
+                </span>
                 <Button
                   type="button" size="sm" variant="destructive" data-form-leave-discard
                   onClick={() => {
                     form.discard();
+                    setManual((shown) => shown && { ...shown, edited: false });
                     setLeave(null);
                     leave.go();
+                    pickerRef.current?.focus();
                   }}
                 >
                   Discard edits and continue
                 </Button>
-                <Button type="button" size="sm" variant="outline" onClick={() => setLeave(null)} data-form-leave-stay>
+                <Button
+                  type="button" size="sm" variant="outline" data-form-leave-stay
+                  onClick={() => {
+                    setLeave(null);
+                    pickerRef.current?.focus();
+                  }}
+                >
                   Keep editing
                 </Button>
               </div>
@@ -364,7 +407,10 @@ export function FormsTool() {
                 <p className="text-xs text-muted-foreground" data-form-manual-note>
                   Loaded from JSON. Edits here are not validated and cannot be committed.
                 </p>
-                <FormRenderer description={manual} onDescriptionChange={setManual} />
+                <FormRenderer
+                  description={manual.form}
+                  onDescriptionChange={(next) => setManual({ form: next, edited: true })}
+                />
               </>
             ) : form.session ? (
               <>

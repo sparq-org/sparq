@@ -6,11 +6,8 @@
 // render it as a static asset (no WASM compiler shipped to the browser) inside a scoped
 // `.paper-prose` wrapper (see globals.css). The content is project-authored + built in this
 // repo (not user input), so dangerouslySetInnerHTML is safe here.
+import { ScrollingHtml } from "@/components/scrolling-html";
+
 export function PaperHtml({ html }: { html: string }) {
-  return (
-    <article
-      className="paper-prose"
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
-  );
+  return <ScrollingHtml className="paper-prose" html={html} />;
 }

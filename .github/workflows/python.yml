@@ -29,10 +29,12 @@ on:
     # Every input the jobs read: the crate (Rust binding source + Cargo.toml + tests +
     # pyproject), the workspace manifests/lock the maturin build resolves from, the
     # sparq-arrow crate the `arrow` feature compiles in, the hash-pinned build/arrow
-    # requirement sets the pip installs verify against, and this workflow file.
+    # requirement sets the pip installs verify against, the recorded sessions the website
+    # replays (re-run by tests/test_site_walkthrough.py), and this workflow file.
     paths:
       - "crates/sparq-py/**"
       - "crates/sparq-arrow/**"
+      - "site/src/data/terminal-walkthroughs.json"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/requirements/python-build.txt"

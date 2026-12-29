@@ -655,8 +655,7 @@ impl McpServer {
             .get("format")
             .and_then(Value::as_str)
             .unwrap_or("turtle");
-        let shapes = Graph::load_str(source, format)
-            .map_err(|error| format!("invalid SHACL shapes graph: {error}"))?;
+        let shapes = load_shapes(source, format)?;
 
         let report = sparq_shacl::validate(self.graph(), &shapes);
         // ValidationReport retains below-threshold results for diagnostics. The MCP
@@ -707,8 +706,7 @@ impl McpServer {
             .get("format")
             .and_then(Value::as_str)
             .unwrap_or("turtle");
-        let shapes = Graph::load_str(source, format)
-            .map_err(|error| format!("invalid SHACL shapes graph: {}", error))?;
+        let shapes = load_shapes(source, format)?;
 
         let mut opts = sparq_forms::FormOptions::default();
         if let Some(mode) = args.get("mode").and_then(Value::as_str) {
@@ -769,6 +767,14 @@ fn parse_focus_term(focus: &str) -> Result<oxrdf::Term, String> {
             .map(oxrdf::Term::NamedNode)
             .map_err(|error| format!("invalid focus IRI: {}", error))
     }
+}
+
+/// Loads a shapes graph that the caller wrote, refusing one that expands out of proportion.
+#[cfg(feature = "shacl")]
+fn load_shapes(source: &str, format: &str) -> Result<Graph, String> {
+    sparq_core::untrusted::check_untrusted(source.as_bytes(), format, None)
+        .and_then(|()| Graph::load_str(source, format).map_err(|error| error.to_string()))
+        .map_err(|error| format!("invalid SHACL shapes graph: {error}"))
 }
 
 /// Extract a required string argument or produce a tool-level error message.

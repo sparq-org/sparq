@@ -166,7 +166,9 @@ fn nquads() -> String {
 /// Runs the [`ReviewRequest`] in `request`, and returns the [`crate::Review`] as
 /// JSON. `store` is the data graph for a request that carries none.
 pub fn review(request: &str, store: Option<&Graph>) -> Result<String, String> {
+    // By way of a `Value`, whose typed readers take less code in the browser bundle.
     let request: ReviewRequest = serde_json::from_str(request)
+        .and_then(serde_json::from_value)
         .map_err(|error| format!("Invalid form review request: {error}"))?;
     let options = match &request.form {
         Value::Null => HostOptions::default(),

@@ -131,7 +131,7 @@ their replacement and rollback require an in-memory dataset.
 | `stats` | totals over the same projection | two sessions get different totals; no grants ⇒ zeros |
 | `update` *(gated)* | `PodStore::update_as_with_budget` / `update_as_acp_with_budget` | per-graph session write check, fail-closed; its SPARQL *evaluation* is bounded by the SAME per-call budget the read tools use (draft §9.4) — the one place an update evaluates SPARQL, its `DELETE`/`INSERT … WHERE`. The rest is NOT budgeted, and a request cap covers only the inline `INSERT`/`DELETE DATA`: `CLEAR`/`DROP` cost whatever the session may write, and `LOAD` is refused unless the embedder installs an allowlisted base |
 | `resource_put` *(gated)* | atomic named-graph swap (+ containment link on create) | `.acl`/`.acr` route through `put_acl`/`put_acl_acp`; a document it creates records the SESSION AGENT as creator for `acp:CreatorAgent` rules, while an existing resource, and any container the write brings into being above it, keeps its creator and owner (`PodStore::rematerialize_after_edit`); a rolled-back write changes no provenance, and a containment chain that cannot be completed adds nothing |
-| `resource_delete` *(gated)* | slot removal + containment unlink | containers with anything stored below them (or a non-empty listing) rejected; `.acl` via `delete_acl`; a resource that no longer exists afterwards (a deleted document, or an emptied container) loses its creator and owner unless its own `.acr` is still stored |
+| `resource_delete` *(gated)* | slot removal + containment unlink | needs Write on the resource and on its parent container; also removes the resource's own `.acl`/`.acr`, all or nothing; containers with anything stored below them (or a non-empty listing) and the root container (or any other name without a parent container) rejected; `.acl` via `delete_acl`; a resource that no longer exists afterwards (a deleted document, or an emptied container) loses its creator and owner, unless it is a container emptied under its own stored `.acr` |
 | `container_create` *(gated)* | typed `ldp:BasicContainer` graph + containment | slash-terminated IRIs only; records the session agent as the created container's creator, like `resource_put` does for a document |
 
 Key contracts: a resource the session cannot read errors **byte-identically** to a
@@ -214,6 +214,11 @@ stored — else the nearest ancestor container that is one, which is the Solid c
 a create is authorized by the closest EXISTING container's policy. When no ancestor is one
 the decision fails closed.
 
+An ACP server with an `agent` must be given its `client` and `issuer` too, or
+`SolidMcpServer::with_config` refuses: ACP rules can exclude either by name, which applies
+only to a session that states it. Without an OIDC client, state the embedding application's
+own identifier, not a placeholder.
+
 An ACP pod's trusted context (creator/owner facts and verified credentials) is the
 embedder's to assert. After a change that failed part way the store refuses to rebuild from
 facts that may no longer describe it, and the pod denies until the context is supplied again:
@@ -224,7 +229,8 @@ embedder cannot restate them. It is an ACP-only call; a WAC server holds no such
 Emission is **pull-based**, matching the transport-agnostic dispatch core: a mutating
 tool call queues what it changed and the embedder drains it with
 `SolidMcpServer::take_notifications()` after each `handle_message`, writing the messages
-to its transport. Payloads are **content-free** — `notifications/resources/updated`
+to its transport. The drain checks read access again and drops what the session may no
+longer read. Payloads are **content-free** — `notifications/resources/updated`
 carries the topic IRI and an ActivityStreams 2.0 verb (`Create`/`Update`/`Delete`, and
 `Add`/`Remove` when a container's stored `ldp:contains` membership grew/shrank), never
 the changed triples; the subscriber re-reads through the authorized read path. Change

@@ -327,3 +327,47 @@ async fn construct_accept_jsonld_with_wildcard_falls_back_without_feature() {
         "feature-OFF build must not emit JSON-LD; fell back to {ct}"
     );
 }
+
+/// A GSP write of JSON-LD nested far deeper than any real document, or chaining term definitions
+/// far longer than any real context, is a clean 400, and the server goes on answering. The
+/// JSON-LD parser recurses per nesting level and per link; unbounded, about a thousand of either
+/// overflow a server worker thread's stack and abort the whole process.
+#[cfg(feature = "jsonld")]
+#[tokio::test]
+async fn gsp_put_over_deep_jsonld_is_400_and_the_server_keeps_serving() {
+    let base = spawn().await;
+    let objects = |depth: usize| {
+        format!("{}1{}", r#"{"http://ex/p":"#.repeat(depth), "}".repeat(depth))
+    };
+    // Arrays reach the parser's own 65,536-level limit within the body size limit.
+    let arrays = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+    let bodies = [(900, objects(900)), (1_000, objects(1_000)), (10_000, objects(10_000))]
+        .into_iter()
+        .chain([(100_000, arrays(100_000))])
+        .chain([1_000, 10_000].map(|links| {
+            // A chain of term definitions recurses per link at nesting depth 2.
+            let terms: String = (0..links).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
+            (links, format!("{{\"@context\":{{{terms}\"t{links}\":\"http://ex/\"}},\"t0\":1}}"))
+        }));
+    for (depth, body) in bodies {
+        let put = client()
+            .put(format!("{base}/graphs/deep"))
+            .header("content-type", "application/ld+json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), 400, "GSP PUT of size {depth}");
+        let error = put.text().await.unwrap();
+        assert!(error.contains("nest too deeply") || error.contains("chain more than"), "{error}");
+    }
+    let ask = client()
+        .get(format!("{base}/sparql"))
+        .query(&[("query", "ASK { <http://ex/alice> ?p ?o }")])
+        .header("accept", "application/sparql-results+json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ask.status(), 200);
+    assert!(ask.text().await.unwrap().contains("true"));
+}

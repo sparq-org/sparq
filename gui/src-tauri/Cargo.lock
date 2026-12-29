@@ -3602,6 +3602,7 @@ dependencies = [
  "oxttl",
  "rayon",
  "rustc-hash",
+ "sparq-jsonld",
 ]
 
 [[package]]

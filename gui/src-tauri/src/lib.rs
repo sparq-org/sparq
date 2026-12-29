@@ -16,6 +16,7 @@ mod engine;
 mod explain;
 mod federation;
 mod forms;
+mod links;
 mod odrl;
 
 use engine::EngineState;
@@ -38,6 +39,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         // The single native store, shared across all command invocations.
         .manage(EngineState::new())
+        // The native SERVICE runs in flight, so `cancel_service_query` can find one by id.
+        .manage(federation::ServiceRuns::default())
         .invoke_handler(tauri::generate_handler![
             // [OPUS-4.8] sq-ixc3.13 — the Import drawer's native loader: decode a pasted
             // document (`load_text`) or a disk file (`load_path`, incl. compressed + native-only
@@ -61,12 +64,14 @@ pub fn run() {
             disk::disk_usage,
             // [FABLE-5] sq-ixc3.14 — the ONE deliberate native QUERY command (the reviewed
             // exception to the removed pre-wired surface above): evaluate a SERVICE-bearing
-            // SELECT/ASK over a snapshot of the live workspace store, because the in-tab WASM
+            // query (any read form) over a snapshot of the live store, because the in-tab WASM
             // engine cannot dial remote SPARQL endpoints. Every call installs the engine's
             // STRICT fail-closed egress allowlist (the per-workspace federation setting); the
             // capability is gated behind the non-default `federation` cargo feature and a lean
             // build registers a stub that fails loudly with a rebuild hint (federation.rs).
             federation::query_service,
+            // Only flags a run this process started; an unknown id is harmless.
+            federation::cancel_service_query,
             // [FABLE-5] sq-ixc3.19 — the plan explorer's ONE native command (the second
             // reviewed exception, after query_service): structured EXPLAIN / EXPLAIN
             // ANALYZE over a native snapshot of the live workspace store, because only
@@ -90,6 +95,9 @@ pub fn run() {
             // that fails loudly with a rebuild hint (odrl.rs). Malformed policy ⇒ nothing
             // materializes ⇒ deny-everything with the parse error as the visible reason.
             odrl::odrl_preview,
+            // Hand one of the project's own GitHub pages to the system browser for the "Report a
+            // problem" dialog. Any other address is refused in Rust (links.rs).
+            links::open_project_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the sparq Tauri application");
