@@ -146,8 +146,23 @@ impl Term {
             },
         }
     }
+}
 
-    /// N-Triples-style rendering (shared by `__repr__`).
+#[pymethods]
+impl Term {
+    /// Private: a term from its fields, for the notebook magic to build endpoint results with.
+    #[staticmethod]
+    fn _make(
+        kind: String,
+        value: String,
+        language: Option<String>,
+        datatype: Option<String>,
+        direction: Option<String>,
+    ) -> Term {
+        Term { kind, value, language, datatype, direction }
+    }
+
+    /// The term in N-Triples syntax: `<iri>`, `_:label`, `"text"@en`, `"1"^^<datatype>`.
     fn n3(&self) -> String {
         term_render::render_n3(
             &self.kind,
@@ -157,10 +172,7 @@ impl Term {
             self.direction.as_deref(),
         )
     }
-}
 
-#[pymethods]
-impl Term {
     fn __repr__(&self) -> String {
         format!("Term({})", self.n3())
     }
@@ -187,6 +199,12 @@ struct QueryResult {
 
 #[pymethods]
 impl QueryResult {
+    /// Private: a result from its parts, for the notebook magic to build endpoint results with.
+    #[staticmethod]
+    fn _make(vars: Vec<String>, rows: Py<PyList>) -> QueryResult {
+        QueryResult { vars, rows }
+    }
+
     #[getter]
     fn rows(&self, py: Python<'_>) -> Py<PyList> {
         self.rows.clone_ref(py)

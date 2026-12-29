@@ -19,6 +19,7 @@
 import * as React from "react";
 import { useHydrated } from "@/lib/use-hydrated";
 import { Loader2, Play, FileArchive, FolderOpen, Database, CheckCircle2 } from "lucide-react";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -262,6 +263,7 @@ export function DataFormatsDemo() {
           <div
             role="tablist"
             aria-label="RDF text format"
+            onKeyDown={onTablistKeyDown}
             className="flex flex-wrap gap-1.5"
           >
             {FORMAT_SAMPLES.map((f) => (
@@ -269,6 +271,7 @@ export function DataFormatsDemo() {
                 key={f.format}
                 role="tab"
                 aria-selected={format === f.format}
+                tabIndex={rovingTabIndex(format === f.format)}
                 variant={format === f.format ? "default" : "outline"}
                 size="sm"
                 onClick={() => pickFormat(f.format)}

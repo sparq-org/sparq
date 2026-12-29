@@ -105,6 +105,48 @@ fn singleton_collapses_unless_compact_arrays_is_false() {
 }
 
 #[test]
+fn a_datatype_is_never_an_array() {
+    // Only a node's @type may be an array: a value object's is a single IRI, so other
+    // processors reject one that compactArrays or an @type @set container put in an array.
+    let input = r#"[{"@type":["http://ex/N"],"http://ex/p":[{"@value":"a","@type":"http://ex/T"},{"@value":{},"@type":"@json"}]}]"#;
+    let mut opts = JsonLdOptions::default();
+    opts.compact_arrays = false;
+    assert_eq!(
+        run(input, "{}", &opts),
+        r#"{"@graph":[{"@type":["http://ex/N"],"http://ex/p":[{"@value":"a","@type":"http://ex/T"},{"@value":{},"@type":"@json"}]}]}"#
+    );
+    assert_eq!(
+        run_default(input, r#"{"type":{"@id":"@type","@container":"@set"}}"#),
+        r#"{"@context":{"type":{"@id":"@type","@container":"@set"}},"type":["http://ex/N"],"http://ex/p":[{"@value":"a","type":"http://ex/T"},{"@value":{},"type":"@json"}]}"#
+    );
+}
+
+#[test]
+fn a_reverse_index_map_is_not_wrapped_in_an_array() {
+    // Expansion reads an index map only from a map; in an array it is a node, and its
+    // entries are lost.
+    let input = r#"[{"@id":"http://ex/a","@reverse":{"http://ex/p":[{"@id":"http://ex/b","@index":"i"}]}}]"#;
+    let ctx = r#"{"r":{"@reverse":"http://ex/p","@container":"@index"}}"#;
+    let mut opts = JsonLdOptions::default();
+    opts.compact_arrays = false;
+    assert_eq!(
+        run(input, ctx, &opts),
+        format!(r#"{{"@context":{ctx},"@graph":[{{"@id":"http://ex/a","r":{{"i":[{{"@id":"http://ex/b"}}]}}}}]}}"#)
+    );
+}
+
+#[test]
+fn a_nested_term_is_written_unnested_inside_reverse() {
+    // A @nest key is a keyword, which expansion does not allow inside @reverse.
+    let input = r#"[{"@id":"http://ex/a","@reverse":{"http://ex/p":[{"@id":"http://ex/b"}]}}]"#;
+    let ctx = r#"{"n":"@nest","p":{"@id":"http://ex/p","@nest":"n"}}"#;
+    assert_eq!(
+        run_default(input, ctx),
+        format!(r#"{{"@context":{ctx},"@id":"http://ex/a","@reverse":{{"p":{{"@id":"http://ex/b"}}}}}}"#)
+    );
+}
+
+#[test]
 fn set_container_keeps_the_singleton_array() {
     let got = run_default(
         r#"[{"http://ex/p":[{"@value":"a"}]}]"#,
@@ -774,5 +816,15 @@ fn compact_to_relative_false_keeps_absolute_ids() {
     assert_eq!(
         got,
         r#"{"@context":{"ex":"http://example.org/"},"@id":"http://ex/dir/doc#frag","http://ex/p":1}"#
+    );
+}
+
+#[test]
+fn an_empty_list_is_not_written_under_a_reverse_term() {
+    let ctx = r#"{"a":{"@reverse":"http://ex/p"},"long":{"@id":"http://ex/p"}}"#;
+    let doc = r#"[{"@id":"http://ex/s","http://ex/p":[{"@list":[]}]}]"#;
+    assert_eq!(
+        run(doc, ctx, &JsonLdOptions::default()),
+        format!(r#"{{"@context":{ctx},"@id":"http://ex/s","long":{{"@list":[]}}}}"#)
     );
 }

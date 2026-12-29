@@ -611,15 +611,20 @@ array). The `graph_to_*_with` convenience wrappers (`graph_to_turtle_with`, `gra
 also serialise under an explicit prefix policy. When several prefixes match an IRI, the longest
 namespace wins (equal lengths: first label in map order). Only prefixes actually used are emitted (the
 Turtle/TriG header, or the JSON-LD compacted `@context`). Round-trip (parse → serialize → re-parse) is isomorphic
-for every form. **JSON-LD specifics:** `xsd:string`/`rdf:langString` stay implicit
+for every form (except triple terms in JSON-LD, which 1.1 cannot express: the writers keep one
+as an opaque `@id` string, and readers drop that triple). **JSON-LD specifics:** `xsd:string`/`rdf:langString` stay implicit
 (`@value` + optional `@language`); every other datatype is preserved as `@type`; canonical
 `xsd:integer`/`xsd:boolean` literals coerce to native JSON scalars only when lossless (leading
 zeros, `xsd:double`/`decimal`, etc. stay typed strings). A *well-formed, single-referenced*
 `rdf:first`/`rdf:rest`/`rdf:nil` blank-node chain is collapsed into a native `@list` array
 (nested lists collapse recursively); anything that fails the conservative safety predicate —
-a list cell referenced more than once, carrying an extra predicate, cyclic, or not terminated
-by `rdf:nil` — is left as ordinary `rdf:first`/`rdf:rest` triples, so the round-trip stays
-lossless either way (the empty list `()` stays an `rdf:nil` reference, never `@list`).
+a list cell referenced more than once, carrying an extra predicate, naming a graph or used in
+several, cyclic (also through lists that hold one another), or not terminated by `rdf:nil`, and a
+list nested more than 16 deep — is left as ordinary `rdf:first`/`rdf:rest` triples, so the
+round-trip stays lossless either way (the empty list `()` stays an `rdf:nil` reference, never
+`@list`). The compacted form's `@context` leaves out any prefix label that JSON-LD cannot use
+(empty, `_`, starting with `@`, or containing `:` or `/`) and any that is also the scheme of an
+IRI in the dataset (`urn` beside `urn:a:b`), whose IRIs then stay in full, and declares a namespace that does not end in one of `:/?#[]@` as `{"@id":…,"@prefix":true}`.
 
 A same-box Turtle-only comparison against oxttl's `TurtleSerializer` (Oxigraph 0.5's writer)
 on a document-shaped graph is `cargo run --release -p sparq-engine-serialize --features
@@ -766,8 +771,11 @@ over this pipeline, both under default options and the deny-by-default `NoopLoad
 remote `@context` IRI is still never fetched (a network-fetching loader is sq-oy1f.32 and is
 not in the tree). The writers stay total: a `@context` or frame the processor rejects yields
 the lossless **expanded** document instead. The `JsonLdForm::{Expanded, Flattened, Compacted}`
-writers (`graph_to_jsonld`, the prefix-only `@context` form) are unchanged and remain the
-engine's own RDF-first emit path.
+writers (`graph_to_jsonld`, the prefix-only `@context` form) stay a direct emit path: they need no
+context processing, and skipping the node map and `Json` tree keeps server responses cheap. Their
+shape differs from the pipeline's in places (`write_jsonld_document` gives the W3C documents):
+nodes keep the input order, and a named graph is always its own `{"@id":…,"@graph":[…]}` object
+inside a top-level `@graph`, in the expanded form too.
 
 ```rust
 use sparq_engine::serialize::{graph_to_jsonld_compact, parse_context_json};
@@ -922,6 +930,7 @@ Rules that follow:
   directory; recovery can discard an empty scratch after a stop between those removals.
   A named drop saves its matching manifest with the staged survivor tree and recovery
   publishes that manifest before removing the old tree.
+  A swap that fails while still writing its copy removes that copy at once.
   Recovery, and the next swap, promote or remove a staging directory only when its record
   names this store, take a half caught between a rename and its record only when its own marker
   carries that store's identity, and remove a record a crash left in the live directory.

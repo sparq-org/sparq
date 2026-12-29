@@ -47,10 +47,10 @@
 //! writer emits them in that grammar (oxrdf renders the nested triple), so a graph
 //! carrying triple terms still round-trips through Turtle / N-Triples.
 
-use oxrdf::{NamedOrBlankNode, Term, Triple};
+use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::Graph;
 use sparq_jsonld::json::write_string as json_str;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -1652,10 +1652,13 @@ pub fn graph_to_trig_pretty_with(
 // A native writer — no json-ld crate, no serde_json, zero new dependencies. It
 // reuses the same oxrdf term model the other writers do and emits JSON by hand
 // (the structure is fully under our control, so a generic JSON DOM buys nothing).
+// These forms need no context processing, and `write_jsonld` is the default for server
+// responses, so it borrows from the triples rather than building the node map and `Json`
+// tree of the `sparq-jsonld` pipeline that Compaction and Framing run on.
 //
 // The output is the *Deserialize-JSON-LD-to-RDF* inverse: feeding any document this
 // produces back through the JSON-LD-to-RDF algorithm reconstructs exactly this triple
-// set. That is the round-trip contract — verified by an in-crate expanded-form reader
+// set, triple terms aside (JSON-LD 1.1 has none). That is the round-trip contract — verified by an in-crate expanded-form reader
 // in the tests (sparq-core has no JSON-LD parser of its own).
 //
 // `xsd:string` and `rdf:langString` are kept implicit (`@value` + optional
@@ -1676,29 +1679,77 @@ const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langSt
 /// (sq-gg3j) Result of scanning one graph for collapsible RDF lists.
 ///
 /// `heads[b]` holds, for every blank-node list **head** `b` that is safe to collapse, the
-/// list's element terms in order. `cells` is the full set of blank-node *list cells* (every
-/// node visited while walking a collapsed chain, head included) — those must be suppressed
-/// from the top-level node array and never emitted as ordinary `rdf:first`/`rdf:rest` nodes,
-/// because their content now lives inside the `@list`.
+/// list's cells in order, each with its element term. `cells` is the full set of blank-node
+/// *list cells* (every node visited while walking a collapsed chain, head included) — those
+/// must be suppressed from the top-level node array and never emitted as ordinary
+/// `rdf:first`/`rdf:rest` nodes, because their content now lives inside the `@list`.
 #[derive(Default)]
-struct ListInfo {
-    heads: std::collections::HashMap<oxrdf::BlankNode, Vec<Term>>,
-    cells: std::collections::HashSet<oxrdf::BlankNode>,
+struct ListInfo<'a> {
+    heads: HashMap<&'a BlankNode, Vec<(&'a BlankNode, &'a Term)>>,
+    cells: HashSet<&'a BlankNode>,
 }
 
 /// Per-blank-node view used by list detection: how many times the node appears as an
 /// *object* anywhere in the graph, and (if it is a candidate list cell) its single
 /// `rdf:first` value and single `rdf:rest` continuation.
 #[derive(Default)]
-struct CellFacts {
+struct CellFacts<'a> {
     /// Times this node appears in object position across the whole graph.
     obj_refs: u32,
-    first: Option<Term>,
-    rest: Option<Term>,
+    first: Option<&'a Term>,
+    rest: Option<&'a Term>,
     /// True once the node carries any predicate that is **not** `rdf:first`/`rdf:rest`
-    /// (including `rdf:type`), or a duplicate `rdf:first`/`rdf:rest`, or appears as a
-    /// subject term that is not a blank node. Any of these makes it ineligible.
+    /// (including `rdf:type`), or a duplicate `rdf:first`/`rdf:rest`. Any of these makes
+    /// it ineligible.
     tainted: bool,
+}
+
+/// How many `@list`s nest inside one another, the bound fromRdf in `sparq-jsonld` keeps. A
+/// list that would nest deeper stays ordinary nodes, so readers that recurse per nested
+/// list can load the document.
+const MAX_LIST_NESTING: usize = 16;
+
+/// The blank nodes that name a graph, occur in more than one, or occur in a triple term. Each
+/// is one node in all those places, so collapsing it in one of them would split it.
+fn shared_blank_nodes<'a>(graphs: &[NamedGraph<'a>]) -> HashSet<&'a BlankNode> {
+    let mut shared = HashSet::new();
+    for t in graphs.iter().flat_map(|(_, triples)| *triples) {
+        let mut object = &t.object;
+        while let Term::Triple(inner) = object {
+            if let NamedOrBlankNode::BlankNode(b) = &inner.subject {
+                shared.insert(b);
+            }
+            object = &inner.object;
+            if let Term::BlankNode(b) = object {
+                shared.insert(b);
+            }
+        }
+    }
+    if let [(None, _)] = graphs {
+        return shared;
+    }
+    let mut graph_of: HashMap<&BlankNode, usize> = HashMap::new();
+    for (i, (name, triples)) in graphs.iter().enumerate() {
+        if let Some(Term::BlankNode(b)) = name {
+            shared.insert(b);
+        }
+        for t in *triples {
+            let subject = match &t.subject {
+                NamedOrBlankNode::BlankNode(b) => Some(b),
+                NamedOrBlankNode::NamedNode(_) => None,
+            };
+            let object = match &t.object {
+                Term::BlankNode(b) => Some(b),
+                _ => None,
+            };
+            for b in subject.into_iter().chain(object) {
+                if *graph_of.entry(b).or_insert(i) != i {
+                    shared.insert(b);
+                }
+            }
+        }
+    }
+    shared
 }
 
 /// Scans one graph's triples and returns the set of safe, single-referenced
@@ -1710,138 +1761,122 @@ struct CellFacts {
 /// * it is a blank node carrying **exactly one** `rdf:first` and **exactly one** `rdf:rest`
 ///   and **no other** predicate (no `rdf:type`, no stray properties);
 /// * it is referenced in object position **exactly once** in the whole graph (so collapsing
-///   it — which discards its blank-node identity — cannot drop a second reference); and
-/// * its `rdf:rest` chain reaches `rdf:nil` through nothing but such cells, with no cycle and
-///   no sharing of any interior cell.
+///   it — which discards its blank-node identity — cannot drop a second reference);
+/// * it is not in `shared` (see [`shared_blank_nodes`]); and
+/// * its `rdf:rest` chain reaches `rdf:nil` through nothing but such cells.
 ///
 /// A **head** is a collapsible cell whose single object-reference comes from a triple whose
 /// predicate is *not* `rdf:rest` (i.e. it is pointed at as a value, not as a list tail). The
 /// empty list (`rdf:nil` used directly) is intentionally left as a plain `@id` reference:
 /// `rdf:nil` is a shared named node, never collapsed.
-fn detect_lists(triples: &[Triple]) -> ListInfo {
+fn detect_lists<'a>(triples: &'a [Triple], shared: &HashSet<&BlankNode>) -> ListInfo<'a> {
     // Pass 1 — accumulate per-blank-node facts.
-    let mut facts: std::collections::HashMap<oxrdf::BlankNode, CellFacts> =
-        std::collections::HashMap::new();
+    let mut facts: HashMap<&BlankNode, CellFacts<'a>> = HashMap::new();
     for t in triples {
         if let Term::BlankNode(b) = &t.object {
-            facts.entry(b.clone()).or_default().obj_refs += 1;
+            facts.entry(b).or_default().obj_refs += 1;
         }
         let NamedOrBlankNode::BlankNode(s) = &t.subject else {
             continue;
         };
-        let cell = facts.entry(s.clone()).or_default();
-        match t.predicate.as_str() {
-            RDF_FIRST => {
-                if cell.first.replace(t.object.clone()).is_some() {
-                    cell.tainted = true; // duplicate rdf:first
-                }
+        let cell = facts.entry(s).or_default();
+        let slot = match t.predicate.as_str() {
+            RDF_FIRST => &mut cell.first,
+            RDF_REST => &mut cell.rest,
+            _ => {
+                cell.tainted = true; // any other predicate (incl. rdf:type)
+                continue;
             }
-            RDF_REST => {
-                if cell.rest.replace(t.object.clone()).is_some() {
-                    cell.tainted = true; // duplicate rdf:rest
-                }
-            }
-            _ => cell.tainted = true, // any other predicate (incl. rdf:type)
+        };
+        if slot.replace(&t.object).is_some() {
+            cell.tainted = true; // duplicate rdf:first / rdf:rest
         }
     }
 
-    // A blank node is a *well-formed cell* iff it has exactly one first + one rest, is
-    // referenced as an object exactly once, and is untainted.
-    let is_cell = |b: &oxrdf::BlankNode| -> bool {
-        facts.get(b).is_some_and(|c| {
-            !c.tainted && c.obj_refs == 1 && c.first.is_some() && c.rest.is_some()
-        })
+    // The `rdf:first` and `rdf:rest` of a well-formed cell.
+    let cell = |b: &BlankNode| -> Option<(&'a Term, &'a Term)> {
+        let c = facts.get(b)?;
+        if c.tainted || c.obj_refs != 1 || shared.contains(b) {
+            return None;
+        }
+        Some((c.first?, c.rest?))
     };
 
     // Pass 2 — for every triple that points at a candidate head (a cell reached by a
     // non-`rdf:rest` predicate), walk and validate the whole chain before committing it.
+    // Cells are referenced once, so a chain neither loops nor meets another.
     let mut info = ListInfo::default();
-    let mut lists = Vec::new();
+    let mut references = Vec::new();
     for t in triples {
-        if t.predicate.as_str() == RDF_REST {
-            continue; // interior link, not a head reference
-        }
         let Term::BlankNode(head) = &t.object else {
             continue;
         };
-        if !is_cell(head) || info.cells.contains(head) {
-            continue;
+        if t.predicate.as_str() == RDF_REST {
+            continue; // interior link, not a head reference
         }
-        // Walk first→rest until rdf:nil, requiring every interior node to be a fresh cell.
-        let mut elems: Vec<Term> = Vec::new();
-        let mut chain: Vec<oxrdf::BlankNode> = Vec::new();
-        let mut seen: std::collections::HashSet<oxrdf::BlankNode> =
-            std::collections::HashSet::new();
-        let mut cur = head.clone();
-        let well_formed = loop {
-            if !seen.insert(cur.clone()) {
-                break false; // cycle
-            }
-            if !is_cell(&cur) || info.cells.contains(&cur) {
-                break false; // shared with an already-collapsed list, or not a cell
-            }
-            let c = &facts[&cur];
-            elems.push(c.first.clone().expect("cell has rdf:first"));
-            chain.push(cur.clone());
-            match c.rest.clone().expect("cell has rdf:rest") {
-                Term::NamedNode(n) if n.as_str() == RDF_NIL => break true,
+        let mut chain = Vec::new();
+        let mut cur = head;
+        while let Some((first, rest)) = cell(cur) {
+            chain.push((cur, first));
+            match rest {
                 Term::BlankNode(next) => cur = next,
+                Term::NamedNode(n) if n.as_str() == RDF_NIL => {
+                    info.cells.extend(chain.iter().map(|(b, _)| *b));
+                    info.heads.insert(head, chain);
+                    references.push((&t.subject, head));
+                    break;
+                }
                 // rdf:rest to a literal, a non-nil IRI, or a triple term: not a list.
-                _ => break false,
+                _ => break,
             }
-        };
-        if well_formed {
-            for b in &chain {
-                info.cells.insert(b.clone());
-            }
-            info.heads.insert(head.clone(), elems);
-            lists.push((&t.subject, head, chain));
         }
     }
-    bound_list_nesting(&mut info, lists);
+    limit_list_nesting(&mut info, &references);
     info
 }
 
-/// How many lists nest inside one another, the bound fromRdf in `sparq-jsonld` keeps.
-const MAX_LIST_NESTING: usize = 16;
-
-/// Leaves a list that nests deeper than [`MAX_LIST_NESTING`] as ordinary nodes; the count
-/// starts again inside it. A list that holds itself, or that only such a list refers to, stays
-/// ordinary nodes too, as no node would write it. `lists` has each head with its referring subject and its cells.
-fn bound_list_nesting(
-    info: &mut ListInfo,
-    lists: Vec<(&NamedOrBlankNode, &oxrdf::BlankNode, Vec<oxrdf::BlankNode>)>,
+/// Leaves as ordinary nodes the lists that nest deeper than [`MAX_LIST_NESTING`], and one
+/// list of each cycle of lists that hold one another, which no emitted node would reach.
+/// `references` pairs every head with the subject that refers to it.
+fn limit_list_nesting<'a>(
+    info: &mut ListInfo<'a>,
+    references: &[(&'a NamedOrBlankNode, &'a BlankNode)],
 ) {
-    let mut chains = std::collections::HashMap::new();
-    let mut todo = Vec::new();
-    for (subject, head, chain) in lists {
-        if !matches!(subject, NamedOrBlankNode::BlankNode(b) if info.cells.contains(b)) {
-            todo.push((head.clone(), 1));
-        }
-        chains.insert(head, chain);
+    let (mut nested, outer): (Vec<_>, Vec<_>) = references.iter().partition(
+        |(subject, _)| matches!(subject, NamedOrBlankNode::BlankNode(b) if info.cells.contains(b)),
+    );
+    if nested.is_empty() {
+        return;
     }
-    while let Some((head, depth)) = todo.pop() {
-        let chain = chains.remove(&head);
-        let keep = depth <= MAX_LIST_NESTING;
-        for element in &info.heads[&head] {
-            if let Term::BlankNode(b) = element {
-                if info.heads.contains_key(b) {
-                    todo.push((b.clone(), if keep { depth + 1 } else { 1 }));
+    // Heads to visit, each with its nesting depth; at depth 0 the list is left uncollapsed.
+    let mut todo: Vec<(&BlankNode, usize)> = outer.into_iter().map(|(_, h)| (h, 1)).collect();
+    let mut visited = HashSet::new();
+    loop {
+        while let Some((head, depth)) = todo.pop() {
+            visited.insert(head);
+            let depth = if depth > MAX_LIST_NESTING { 0 } else { depth };
+            // Taken out first, so a list that holds itself is not visited again.
+            let chain = info.heads.remove(head).unwrap_or_default();
+            for (_, element) in &chain {
+                if let Term::BlankNode(b) = element {
+                    if info.heads.contains_key(b) {
+                        todo.push((b, depth + 1));
+                    }
                 }
             }
-        }
-        if !keep {
-            info.heads.remove(&head);
-            for cell in chain.into_iter().flatten() {
-                info.cells.remove(&cell);
+            if depth == 0 {
+                for (cell, _) in &chain {
+                    info.cells.remove(cell);
+                }
+            } else {
+                info.heads.insert(head, chain);
             }
         }
-    }
-    // Every other head has one referrer, so the walk misses only those behind a cycle.
-    for (head, chain) in chains {
-        info.heads.remove(head);
-        for cell in chain {
-            info.cells.remove(&cell);
+        // Whatever the outer lists do not reach hangs off a cycle.
+        match nested.pop() {
+            Some((_, head)) if !visited.contains(head) => todo.push((head, 0)),
+            Some(_) => {}
+            None => return,
         }
     }
 }
@@ -1969,13 +2004,14 @@ fn compact_iri(iri: &str, prefixes: &Prefixes) -> Option<String> {
 
 /// A node object accumulated for one subject within one graph: its `@type` IRIs (from
 /// `rdf:type`) and its other predicate→object lists, both in first-seen order.
-struct JsonLdNode {
+#[derive(Default)]
+struct JsonLdNode<'a> {
     /// `rdf:type` objects (rendered under the `@type` keyword). IRIs only.
-    types: Vec<String>,
+    types: Vec<&'a str>,
     /// Predicate IRIs in first-seen order (excluding `rdf:type`).
-    pred_order: Vec<String>,
+    pred_order: Vec<&'a str>,
     /// Predicate IRI → its object terms in input order.
-    preds: std::collections::HashMap<String, Vec<Term>>,
+    preds: HashMap<&'a str, Vec<&'a Term>>,
 }
 
 /// Groups a graph's triples into per-subject node objects, subjects in first-seen order.
@@ -1983,43 +2019,41 @@ struct JsonLdNode {
 /// Triples whose subject is a collapsed list **cell** (`lists.cells`) are skipped entirely:
 /// their `rdf:first`/`rdf:rest` content now lives inside the `@list` array emitted at the head
 /// reference, so emitting the cell as its own node object would duplicate it.
-fn group_nodes(triples: &[Triple], lists: &ListInfo) -> (Vec<NamedOrBlankNode>, Vec<JsonLdNode>) {
-    let mut order: Vec<NamedOrBlankNode> = Vec::new();
-    let mut slot: std::collections::HashMap<NamedOrBlankNode, usize> =
-        std::collections::HashMap::new();
-    let mut nodes: Vec<JsonLdNode> = Vec::new();
+fn group_nodes<'a>(
+    triples: &'a [Triple],
+    lists: &ListInfo<'_>,
+) -> Vec<(&'a NamedOrBlankNode, JsonLdNode<'a>)> {
+    let mut slot: HashMap<&NamedOrBlankNode, usize> = HashMap::new();
+    let mut nodes: Vec<(&NamedOrBlankNode, JsonLdNode<'_>)> = Vec::new();
     for t in triples {
         if let NamedOrBlankNode::BlankNode(b) = &t.subject {
             if lists.cells.contains(b) {
                 continue;
             }
         }
-        let s = t.subject.clone();
-        let i = *slot.entry(s.clone()).or_insert_with(|| {
-            order.push(s.clone());
-            nodes.push(JsonLdNode {
-                types: Vec::new(),
-                pred_order: Vec::new(),
-                preds: std::collections::HashMap::new(),
-            });
+        let i = *slot.entry(&t.subject).or_insert_with(|| {
+            nodes.push((&t.subject, JsonLdNode::default()));
             nodes.len() - 1
         });
-        let node = &mut nodes[i];
-        if t.predicate.as_str() == RDF_TYPE {
+        let node = &mut nodes[i].1;
+        let p = t.predicate.as_str();
+        if p == RDF_TYPE {
             if let Term::NamedNode(n) = &t.object {
-                node.types.push(n.as_str().to_string());
+                node.types.push(n.as_str());
                 continue;
             }
             // A non-IRI rdf:type object is unusual but legal RDF — fall through and keep it
             // as an ordinary predicate so nothing is dropped.
         }
-        let p = t.predicate.as_str().to_string();
-        if !node.preds.contains_key(&p) {
-            node.pred_order.push(p.clone());
-        }
-        node.preds.entry(p).or_default().push(t.object.clone());
+        node.preds
+            .entry(p)
+            .or_insert_with(|| {
+                node.pred_order.push(p);
+                Vec::new()
+            })
+            .push(&t.object);
     }
-    (order, nodes)
+    nodes
 }
 
 /// Writes the `@id` of a subject/graph-name node as a JSON string (IRI compacted if a prefix
@@ -2045,7 +2079,7 @@ fn write_node_id(subj: &NamedOrBlankNode, prefixes: Option<&Prefixes>, out: &mut
 fn write_jsonld_object(
     term: &Term,
     prefixes: Option<&Prefixes>,
-    lists: &ListInfo,
+    lists: &ListInfo<'_>,
     out: &mut String,
 ) {
     match term {
@@ -2057,7 +2091,7 @@ fn write_jsonld_object(
         Term::BlankNode(b) => {
             if let Some(elems) = lists.heads.get(b) {
                 out.push_str("{\"@list\":[");
-                for (i, e) in elems.iter().enumerate() {
+                for (i, (_, e)) in elems.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
@@ -2077,9 +2111,8 @@ fn write_jsonld_object(
             // RDF 1.2 triple terms have no standard JSON-LD 1.1 encoding. To avoid silently
             // dropping the value we emit the canonical N-Triples triple-term form
             // (`<<( s p o )>>`, exactly what oxrdf's `Display` and the Turtle/N-Triples
-            // parsers use) as a plain `@id` string. A generic JSON-LD processor treats it as
-            // an opaque IRI-shaped id; sparq's own round-trip reader recognises it. The value
-            // is preserved verbatim either way.
+            // parsers use) as a plain `@id` string. That keeps the value visible in the JSON,
+            // but it is no IRI: readers, sparq's own included, drop the triple.
             out.push_str("{\"@id\":");
             let mut nt = String::new();
             let _ = write!(nt, "{}", Term::Triple(t.clone()));
@@ -2090,18 +2123,15 @@ fn write_jsonld_object(
 }
 
 /// Emits the predicate→objects map of a node as JSON members (the `@type` keyword first when
-/// present), reusing input order. Returns whether anything was written before this call's
-/// members (so the caller manages the leading comma).
+/// present), reusing input order. Each member follows a comma: `@id` always precedes them.
 fn write_node_members(
-    node: &JsonLdNode,
+    node: &JsonLdNode<'_>,
     prefixes: Option<&Prefixes>,
-    lists: &ListInfo,
+    lists: &ListInfo<'_>,
     out: &mut String,
 ) {
-    let mut first = true;
     if !node.types.is_empty() {
-        first = false;
-        out.push_str("\"@type\":[");
+        out.push_str(",\"@type\":[");
         for (i, t) in node.types.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2110,24 +2140,11 @@ fn write_node_members(
         }
         out.push(']');
     }
-    for p in &node.pred_order {
-        if first {
-            first = false;
-        } else {
-            out.push(',');
-        }
+    for &p in &node.pred_order {
+        out.push(',');
         // Predicate key: full IRI (expanded/flattened) or compacted CURIE (compacted form).
-        if let Some(pfx) = prefixes {
-            if let Some(curie) = compact_iri(p, pfx) {
-                json_str(&curie, out);
-            } else {
-                json_str(p, out);
-            }
-        } else {
-            json_str(p, out);
-        }
-        out.push(':');
-        out.push('[');
+        write_jsonld_iri_value(p, prefixes, out);
+        out.push_str(":[");
         for (i, o) in node.preds[p].iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2138,30 +2155,44 @@ fn write_node_members(
     }
 }
 
-/// Serializes one graph (already grouped) as a JSON array of node objects into `out`. Shared by
-/// every form — the difference between forms is the `@context`/`@graph` framing the callers add.
-fn write_node_array(triples: &[Triple], prefixes: Option<&Prefixes>, out: &mut String) {
-    // (sq-gg3j) Find collapsible rdf:first/rdf:rest chains *per graph* (blank-node
-    // scope is per graph), then suppress their cells and render their heads as `@list`.
-    let lists = detect_lists(triples);
-    let (order, nodes) = group_nodes(triples, &lists);
-    out.push('[');
-    for (i, subj) in order.iter().enumerate() {
+/// Serializes one graph as comma-separated JSON node objects into `out`. Shared by every
+/// form — the difference between forms is the `@context`/`@graph` framing the callers add.
+fn write_nodes(
+    triples: &[Triple],
+    prefixes: Option<&Prefixes>,
+    shared: &HashSet<&BlankNode>,
+    out: &mut String,
+) {
+    // (sq-gg3j) Find collapsible rdf:first/rdf:rest chains *per graph*, then suppress
+    // their cells and render their heads as `@list`.
+    let lists = detect_lists(triples, shared);
+    for (i, (subj, node)) in group_nodes(triples, &lists).iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str("{\"@id\":");
         write_node_id(subj, prefixes, out);
-        // `@type` / predicate members (each prefixed by a comma inside write_node_members).
-        let mut members = String::new();
-        write_node_members(&nodes[i], prefixes, &lists, &mut members);
-        if !members.is_empty() {
-            out.push(',');
-            out.push_str(&members);
-        }
+        write_node_members(node, prefixes, &lists, out);
         out.push('}');
     }
-    out.push(']');
+}
+
+/// `prefixes` without those a JSON-LD `@context` cannot declare faithfully: a label that is no
+/// prefix there (empty, `_`, like a keyword, or with a `:` or `/`), and one that is also the
+/// scheme of an IRI in the dataset (`urn:a:b` under a prefix `urn`), which a reader would expand
+/// as a compact IRI.
+fn jsonld_prefixes(graphs: &[NamedGraph<'_>], prefixes: &Prefixes) -> Prefixes {
+    let mut usable = prefixes.clone();
+    usable.retain(|label, _| {
+        !label.is_empty() && label != "_" && !label.starts_with('@') && !label.contains([':', '/'])
+    });
+    note_dataset_iris(graphs, IriPositions::JsonLd, &mut |iri: &str| {
+        // JSON-LD never reads `scheme://…` as a compact IRI.
+        if let Some((scheme, _)) = iri.split_once(':').filter(|(_, r)| !r.starts_with("//")) {
+            usable.remove(scheme);
+        }
+    });
+    usable
 }
 
 /// Writes the `@context` object mapping each prefix to its namespace IRI (compacted form only).
@@ -2187,7 +2218,15 @@ fn write_context(graphs: &[NamedGraph<'_>], prefixes: &Prefixes, out: &mut Strin
         }
         json_str(pfx, out);
         out.push(':');
-        json_str(&prefixes[*pfx], out);
+        let ns = &prefixes[*pfx];
+        if ns.ends_with([':', '/', '?', '#', '[', ']', '@']) {
+            json_str(ns, out);
+        } else {
+            // A plain string is a prefix only when it ends in an RFC 3986 gen-delim.
+            out.push_str("{\"@id\":");
+            json_str(ns, out);
+            out.push_str(",\"@prefix\":true}");
+        }
     }
     out.push('}');
 }
@@ -2201,13 +2240,19 @@ fn write_context(graphs: &[NamedGraph<'_>], prefixes: &Prefixes, out: &mut Strin
 ///   dataset shape), wrapped under `@context` for the compacted form.
 ///
 /// `prefixes` is consulted only for [`JsonLdForm::Compacted`]; the expanded/flattened forms
-/// always emit full IRIs. Node and predicate order is a faithful function of the input
-/// slice (subjects and predicates in first-seen order) with no canonicalising sort, so —
-/// as with [`write_turtle`] — the [`graph_to_jsonld`] family inherits the store's
+/// always emit full IRIs. The compacted form leaves out a prefix label that JSON-LD cannot
+/// use (empty, `_`, starting with `@`, or containing `:` or `/`), and one that is also the
+/// scheme of an IRI in the dataset (`urn` beside `urn:a:b`).
+///
+/// Node and predicate order is a faithful function of the input slice (subjects and
+/// predicates in first-seen order) with no canonicalising sort, so — as with
+/// [`write_turtle`] — the [`graph_to_jsonld`] family inherits the store's
 /// thread-count-dependent row order. JSON-LD specifies no canonical node order; see
 /// `research/dict-id-order-determinism-audit.md`.
 pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Prefixes) -> String {
-    let pfx = (form == JsonLdForm::Compacted).then_some(prefixes);
+    let usable = (form == JsonLdForm::Compacted).then(|| jsonld_prefixes(graphs, prefixes));
+    let pfx = usable.as_ref();
+    let shared = shared_blank_nodes(graphs);
     let mut out = String::new();
 
     let default_triples: &[Triple] = graphs
@@ -2225,25 +2270,24 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
         !named.is_empty() || form == JsonLdForm::Compacted || form == JsonLdForm::Flattened;
 
     if !needs_graph_object {
-        write_node_array(default_triples, pfx, &mut out);
+        out.push('[');
+        write_nodes(default_triples, pfx, &shared, &mut out);
+        out.push(']');
         return out;
     }
 
     // Object form: optional @context, then @graph (default-graph nodes + per-named-graph
     // sub-objects).
     out.push('{');
-    if form == JsonLdForm::Compacted {
+    if let Some(prefixes) = pfx {
         out.push_str("\"@context\":");
         write_context(graphs, prefixes, &mut out);
         out.push(',');
     }
     out.push_str("\"@graph\":[");
-    // Default-graph node objects, spliced in directly (strip the array brackets).
-    let mut default_arr = String::new();
-    write_node_array(default_triples, pfx, &mut default_arr);
-    let inner = &default_arr[1..default_arr.len() - 1];
-    out.push_str(inner);
-    let mut wrote = !inner.is_empty();
+    let start = out.len();
+    write_nodes(default_triples, pfx, &shared, &mut out);
+    let mut wrote = out.len() > start;
     for (name, ts) in named {
         let g = name.as_ref().expect("named graph has a name");
         if wrote {
@@ -2266,9 +2310,9 @@ pub fn write_jsonld(graphs: &[NamedGraph<'_>], form: JsonLdForm, prefixes: &Pref
                 json_str(&s, &mut out);
             }
         }
-        out.push_str(",\"@graph\":");
-        write_node_array(ts, pfx, &mut out);
-        out.push('}');
+        out.push_str(",\"@graph\":[");
+        write_nodes(ts, pfx, &shared, &mut out);
+        out.push_str("]}");
     }
     out.push_str("]}");
     out

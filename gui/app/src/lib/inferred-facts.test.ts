@@ -247,3 +247,17 @@ test("a directional literal inside a triple term round-trips through termToNT", 
   assert.notEqual(termToNT(tt("ltr")), termToNT(tt("rtl")));
   assert.notEqual(termToNT(tt("ltr")), termToNT(tt(undefined)));
 });
+
+test("the key of a nested triple term grows with the term, and stays exact", () => {
+  const nest = (depth: number, end: string): string =>
+    depth === 0 ? end : `<<( <http://ex/s> <http://ex/p> ${nest(depth - 1, end)} )>>`;
+  const line = (term: string) => `<http://ex/a> <http://ex/b> ${term} .`;
+  const deep = keyOfLine(line(nest(200, '"x"')));
+  assert.ok(deep.length < 20_000, `${deep.length} characters`);
+  assert.notEqual(deep, keyOfLine(line(nest(200, '"y"'))));
+  // The parts cannot run into each other, whatever characters they hold.
+  assert.notEqual(
+    keyOfLine(line("<<( <http://ex/s> <a> <bI\\u001Fc> )>>")),
+    keyOfLine(line("<<( <http://ex/s> <aI\\u001Fb> <c> )>>")),
+  );
+});

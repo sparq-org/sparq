@@ -432,22 +432,30 @@ where
                 .route(
                     crate::crdt::SOLID_TICKETS,
                     post(crate::crdt::solid_ticket::<S>).layer(
-                        axum::middleware::from_fn_with_state(
-                            auth.clone(), auth_middleware::<J, R>,
-                        ),
+                        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware::<J, R>),
                     ),
                 )
-                .route(crate::crdt::SOLID_SOCKET, get(crate::crdt::solid_socket::<S>))
+                .route(
+                    crate::crdt::SOLID_SOCKET,
+                    get(crate::crdt::solid_socket::<S>),
+                )
                 .with_state(crdt)
                 .layer(axum::extract::DefaultBodyLimit::max(8192))
-                .layer(axum::middleware::from_fn_with_state(cors.clone(), cors_middleware)),
+                .layer(axum::middleware::from_fn_with_state(
+                    cors.clone(),
+                    cors_middleware,
+                )),
         );
     }
 
     let history = ldp.store.history_config();
     crate::history_http::catalog(&mut catalog, base, false, &history);
-    if history.enabled() {
+    if history.enabled() || cfg!(feature = "crypt") {
         let mut routes = Router::new();
+        #[cfg(feature = "crypt")]
+        for path in crate::crypt_http::PATHS {
+            routes = routes.route(path, post(crate::crypt_http::solid::<S>));
+        }
         for (enabled, path) in [
             (history.versions, "/.versions/"),
             (history.trash, "/.trash/"),

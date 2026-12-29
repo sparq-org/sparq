@@ -1,416 +1,230 @@
-# Value-level multi-oracle differential testing (design-for-review)
+# Value-level multi-oracle differential testing
 
-> Design record for bead **sq-qcnn.2** (epic **sq-qcnn**, the test-quality program). This is
-> DESIGN + DECOMPOSE only — it specifies the architecture, the normalisation spec, the oracle
-> abstraction and the divergence-triage policy, and enumerates the impl beads. It does **not**
-> implement the harness. Author: SPARQ agent (Opus 4.8). [OPUS-4.8]
+**Status** – implemented in `sparq-difftest` and `sparq-bench fuzz` (design sq-qcnn.2,
+epic sq-qcnn). Nodes E ([#2927](https://github.com/sparq-org/sparq/issues/2927)),
+F ([#2926](https://github.com/sparq-org/sparq/issues/2926)) and
+G ([#2925](https://github.com/sparq-org/sparq/issues/2925)) add the Jena adapter,
+pairwise triage and the nightly job. Oxigraph runs by default. Apache Jena ARQ
+is opt-in with `--jena`. **rdflib remains optional and has no adapter or CI job.**
 
-## Bottom line up front
+## 1. Why compare three engines?
 
-The differential fuzzer (`crates/sparq-bench/src/fuzz.rs`) is the strongest correctness net sparq
-has, but its **cross-oracle** check is cardinality-only: at `fuzz.rs:307` it compares
-`sparq_engine::query(&g, &q).len()` against Oxigraph's solution **count**. It is therefore blind to a
-whole bug class — a query that returns the right number of rows with a **wrong bound value** (wrong
-number, wrong term, wrong order within a tie, wrong computed datatype). The recommendation is a
-three-part upgrade, kept inside the existing nightly/bench harness (NOT the per-PR critical path):
+At the original baseline (`4d125edf`) the query fuzzer compared solution counts with
+Oxigraph and checked order for one projected variable. Its existing multiset check
+compared two serialisations produced by sparq itself. A wrong binding with the right
+count could pass. With two engines a disagreement also left the source of the error
+open, and an assumption shared by both implementations could go undetected.
 
-1. Replace the cardinality-only cross-oracle check with a **canonical binding-multiset** comparison —
-   term-by-term, order-insensitive for un-ordered results, order-sensitive-modulo-ties for `ORDER BY`
-   — driven by an **engine-independent** normalisation library (the load-bearing design constraint:
-   do not launder sparq's own value bugs through sparq's own comparator).
-2. Extend the query/data generator to the datatypes and query forms it currently never emits
-   (dateTime/duration/boolean, high-precision decimal, double INF/NaN, aggregates, BIND, string
-   functions, CONSTRUCT/DESCRIBE/ASK-value).
-3. Add a **second independent oracle** (Apache Jena via subprocess; rdflib optional) behind a
-   pluggable `Oracle` trait, with an **N-way agreement** triage policy and an explicit,
-   human-reviewed **allowlist** for spec-ambiguity / known oracle non-conformance — never a silent
-   skip.
+The [generator](../crates/sparq-bench/src/fuzz.rs) still derives one Turtle graph
+and one query from a SplitMix64 seed and category. The harness evaluates sparq as
+the engine under test and obtains reference answers independently. The internal
+`query_json` versus materialised JSON check and `count()` versus solution count check
+remain separate. A reference disagreement cannot excuse either failure.
 
-## 1. What the harness does today (verified against the code) — and three premise corrections
-
-Verified against `crates/sparq-bench/src/fuzz.rs` as of commit `4d125edf` on `origin/main`.
-
-**What exists (verified):**
-
-- **`gen_graph`** builds a random 3–16-subject Turtle graph. Literal columns emitted: canonical
-  non-negative `xsd:integer` (`ex:age`); a mixed `ex:val` column (inline integer, `xsd:int`,
-  `xsd:decimal`, negative/non-canonical `xsd:integer`, `xsd:double`, an integer near 2^53, a
-  high-precision decimal, plain string); and `ex:name` (plain **or** language-tagged string). Edges
-  on `ex:p`.
-- **`gen_query`** emits nine categories: `bgp`, `filter`, `equality`, `optional`, `union`, `minus`,
-  `limit`, `distinct`, `order`. All are `SELECT` (or `SELECT *`).
-- **Cross-oracle check (`run`, line 307):** `sparq_full != oxi` where `oxi = oxi_count(...)` is a
-  **count** (`Solutions => count()`, `Boolean(_) => 1`, `Graph => count()`). **Cardinality only.**
-- **Order check (`check_ordered`, lines 205–217, invoked 320–325):** for `ORDER BY` queries it does
-  compare the ordered **sequence** element-for-element — but only of the single projected variable
-  `?a`, printed via `Term::to_string()`, and only because the `order` generator emits exactly
-  `SELECT ?a … ORDER BY ?a|DESC(?a)`.
-- **Internal multiset check (`bindings_multiset`, lines 368–385, invoked 330–336):** a genuine
-  term-by-term multiset comparison **already exists** — but it compares sparq's `query_json` output
-  against sparq's `to_sparql_json(query())`. It is **sparq-vs-sparq** (serialiser consistency), never
-  sparq-vs-oracle.
-- **Count-path check (340–351):** sparq `count()` vs sparq `query().len()` — again sparq-internal.
-- Extra store modes gated by env (`SPARQ_FUZZ_COMPRESS` / `_MMAP` / `_DICTSPILL`) re-run the same
-  cases through alternative storage back-ends; deterministic seed repro throughout.
-
-**Premise corrections (honesty gate):**
-
-1. **The multiset machinery is not missing — its *cross-oracle* application is.** The bead frames the
-   harness as cardinality-only; more precisely, a value-level multiset comparator (`bindings_multiset`)
-   and an order-sensitive check (`check_ordered`) already exist but are wired **sparq-internally** (or,
-   for `check_ordered`, to a single variable). The redesign is: *point the value-level comparison at
-   the oracle*, and *generalise it* — not build it from nothing.
-2. **`check_ordered` is correct only for the current narrow generator.** Element-for-element equality
-   of a full `ORDER BY` result is **wrong in general**: SPARQL `ORDER BY` is a *partial* order, so rows
-   equal on all sort keys (a "tie run") may appear in any relative order across engines. It happens to
-   be safe today only because the generator orders by `?a` and projects `?a`, so tied rows are
-   identical. Any multi-variable `ORDER BY` over a *subset* of projected variables would produce
-   spurious mismatches. The value-level design must compare `ORDER BY` results **up to permutation
-   within each sort-key-equivalence class** (see §2.2).
-3. **The file/line anchors in the sibling beads point at an unmerged doc.** sq-rikm7 cites
-   `compare.rs:160` and `research/fable-work-plan.md sec5.2`; neither exists on `origin/main`
-   (`sparq-engine/src/compare.rs` is absent; the Fable work-plan is unmerged PR #1318). The real
-   numeric-comparison seam is `sparq_engine::exec::num_compare` (`exec.rs:6306`) and the shared total
-   order is `sparq_substrate::compare::compare_terms` (`compare.rs` under `sparq-substrate`). This
-   record is written self-contained and does not depend on the Fable plan.
-
-The bead's core claim — *the cross-engine check is cardinality-blind, the generator omits key
-datatypes/forms, and a single Oxigraph oracle misses shared-assumption bugs* — is **correct**.
-
-## 2. Term-by-term binding-multiset comparison (the core)
+## 2. Term-by-term comparison
 
 ### 2.1 The comparison model
 
-A SPARQL `SELECT` result is a **solution sequence** — a bag (multiset) of solution mappings, in an
-implementation-defined order unless `ORDER BY` is present. `DISTINCT` is **not** implicit, so
-duplicate solutions are semantically significant: the comparison is **multiset (bag) equality**, not
-set equality. The neutral unit of comparison is one *solution* = an unordered map `{ var → term }`
-over the projected variables; a term is one of IRI / blank node / literal `(lexical, datatype,
-lang?)` / (RDF-1.2) triple term, plus the "unbound" marker for a projected-but-unbound variable
-(which is distinct from bound-to-empty-string).
+[`Answer`](../crates/sparq-difftest/src/answer.rs) carries a table, a boolean or a
+graph. A table has a header and a sequence of maps from variables to RDF terms.
+A projected variable can be absent from a row, including every row. This represents
+an unbound variable and distinguishes it from a binding to the empty string.
 
-Two result forms need two comparators:
+| Query form | What must match for each pair |
+| --- | --- |
+| Unordered SELECT | Projected variable set and multiset of whole mappings, including duplicates |
+| SELECT with ORDER BY | Same sequence of sort-key groups, with the same bag of rows within each tied group |
+| ASK | The boolean itself |
+| CONSTRUCT or DESCRIBE | Graph isomorphism under one blank-node bijection |
 
-- **Un-ordered `SELECT` (no `ORDER BY`), and the un-ordered part of any query.** Canonicalise each
-  solution to a stable string key (variables sorted; each term in canonical form per §3), sort the
-  bag of keys, and require **exact multiset equality**. This subsumes and replaces the `fuzz.rs:307`
-  count check (equal multisets ⇒ equal cardinality, plus the values).
-- **`ORDER BY` results.** The projected+ordered sequence must match **up to permutation within each
-  maximal run of sort-key-equal rows.** Algorithm: walk both sequences in lockstep; partition each
-  into maximal runs where consecutive rows are equal on the *sort key expression list*; require the
-  runs to line up (same length, same order) and each corresponding run-pair to be equal as a
-  **multiset** (§2.1 un-ordered comparator). This is the correct generalisation of `check_ordered`
-  and fixes premise-correction #2. Practically, the harness computes the sort-key equivalence from the
-  query's `ORDER BY` clause; when in doubt it can inject a **total tiebreaker** (append every
-  remaining projected var to `ORDER BY`) to make the order a function of the query, then demand exact
-  sequence equality — the simpler and stricter option, preferred where the generator controls the
-  query.
+The generator uses projected variables, optionally wrapped in `ASC` or `DESC`, as
+sort keys. Direction affects the sequence of groups. An unmodelled sort expression
+would fall back to an unordered check, so the generator tests reject such shapes.
 
-### 2.2 `LIMIT`/`OFFSET` without a total order is not differential-testable at value level
+### 2.2 LIMIT and OFFSET
 
-With `LIMIT`/`OFFSET` and **no** `ORDER BY` (or a non-total one), *which* rows survive is
-implementation-defined — the result is not a function of the query, so a value-level cross-oracle
-comparison is unsound (only the cardinality is well-defined, and even that only when the total
-exceeds the offset+limit window). The current `limit` generator emits `… LIMIT k OFFSET off` with no
-`ORDER BY`. Policy: for such queries the harness keeps a **cardinality-only** cross-oracle check, OR
-the generator makes the order **total** (append a total tiebreaker) so the surviving rows *are*
-determined and full value-level comparison applies. Recommend the latter for generated queries and
-the former as the guard for any query that reaches the harness without a total order.
+A window can cut through a tie. When the order omits any projected variable, engines
+may legitimately choose different bindings. Check the header and cardinality and
+count `skipped(row-choice)`. The generator also emits windows whose keys cover all
+projected variables. Those get the full ordered comparison. The generator avoids
+an arbitrary subquery window feeding a join, where even the final count can vary.
 
-### 2.3 The independence trap (the load-bearing constraint)
+### 2.3 Independence of the comparator
 
-If the harness canonicalises **both** sparq's and the oracle's results using **sparq's own** value
-code (`sparq_substrate::numeric::Num`, `compare_terms`), then any bug in sparq's value model is
-applied identically to both sides and **cancels** — the differential goes blind exactly where the
-bead wants it to see (wrong bound values collapsing to equal canonical forms). Therefore:
+Using sparq's own value model to normalise both sides could reproduce the same
+error on every side. [`sparq-difftest`](../crates/sparq-difftest/src/lib.rs) has
+no sparq dependencies. It owns the RDF term, numeric, temporal, multiset, ordering,
+blank-node and reviewed filter rules. The two in-process adapters copy term
+components from `oxrdf`. The Jena adapter decodes JSON cells into the same model.
+No pair is judged by comparing engine-rendered text.
 
-- The normalisation library used to compare oracle outputs **must be independent of the
-  engine-under-test's value code.** It parses the *neutral wire form* each engine emits (SPARQL
-  Results JSON — `{type,value,datatype,xml:lang}` per binding) and canonicalises using **mature
-  third-party** exact-arithmetic and temporal crates (e.g. `num-bigint`/`bigdecimal` for
-  integer/decimal value equality, `time`/`chrono` for dateTime), **not** sparq's `Num`.
-- The tension is real and must be stated: an independent normaliser is itself new, untested code and
-  a potential source of *its own* bugs. Mitigations: (i) keep the normaliser small and
-  direct-unit-tested (one test per public fn, per the coverage-ratchet rule); (ii) the **second
-  oracle** (§5) is an orthogonal value model — three independent readings (sparq / Oxigraph-normalised
-  / Jena-normalised) make a correlated normaliser bug far less likely to hide a real divergence.
+All pairs share the comparator. An error there could affect every comparison, so
+its rules have direct tests, including cases where lexical forms, datatypes,
+numeric precision, unbound variables and row multiplicities matter.
 
-## 3. Normalisation spec + subtle-correctness traps
+## 3. Normalisation and its limits
 
-The spec has **two regimes**, because the correct equality differs by term provenance.
+### 3.1 RDF identity and cross-store values
 
-### 3.1 Data-sourced terms → exact RDF term equality (with two RDF-1.1 quirks)
+Strict RDF term equality preserves lexical form. A plain literal and an explicit
+`xsd:string` are equivalent, and language tags compare case-insensitively.
+For example, `"01"^^xsd:integer` and `"1"^^xsd:integer` are distinct RDF terms.
+The sparq serialisation check uses this strict rule after parsing both JSON results.
 
-A variable bound *directly* to a term that appears in the input graph must be the **same RDF term**
-in every engine — RDF does **not** canonicalise lexical form on parse, so `"01"^^xsd:integer` stays
-`"01"^^xsd:integer`. Compare by `(kind, canonical-datatype-IRI, lexical, lang)` with **no numeric
-canonicalisation**, modulo exactly two RDF-1.1 equalities the serialiser may render either way:
+The original design proposed strict identity for every data-sourced binding.
+Oxigraph can change lexical forms on load. The cross-store check therefore uses
+value-canonical keys for stored and computed terms alike. All adapters fold derived
+integer datatypes such as `xsd:int` to `xsd:integer`. The comparison can miss changes
+in spelling and distinctions within that family. Other primitive datatype IRIs
+remain part of the key.
 
-- **Simple literal ≡ `xsd:string`.** RDF 1.1: a literal with no datatype and no language tag *is* an
-  `xsd:string`. `"abc"` and `"abc"^^xsd:string` are the **same term**; the normaliser folds the
-  absent datatype to `xsd:string` before comparison.
-- **Language tags compare case-insensitively.** BCP-47 tags are case-insensitive; `"chat"@en` and
-  `"chat"@EN` are the same term. The normaliser **lowercases** the tag before comparison. (sparq
-  already lowercases tags at `exec.rs:7155`/`7555`; the normaliser must do so *independently* — the
-  independence trap.)
+### 3.2 Numeric values
 
-Consequence worth stating: two dateTimes that are the same *instant* but different *lexical*
-(`…T13:00:00Z` vs `…T14:00:00+01:00`) are **different RDF terms** and, as data-sourced bindings, must
-compare **unequal**. Value-equality of instants only matters for the *decision* regime (§3.3).
+Integers beyond the exact range of a double and decimals differing only in their
+last digits need arbitrary precision. The numeric module uses `num-bigint` and
+`bigdecimal`. It handles the XSD floating-point specials and signed zero. A NaN
+has a stable multiset key even though an equality or greater-than filter involving
+NaN is false. A numeric decision and an RDF term comparison answer different questions.
 
-### 3.2 Numeric-value traps (for the decision regime and computed terms)
+### 3.3 Temporal values
 
-These are where cardinality-blindness bites — a wrong `FILTER`/`ORDER BY`/aggregate decision changes
-*which* rows or *what* order, not the lexical form of a data-sourced term:
-
-- **`xsd:integer` beyond `2^53`** (e.g. `9007199254740993`): `f64` collapses distinct integers. The
-  independent normaliser must compare as **arbitrary-precision** integers (`num-bigint`). Note the
-  in-engine boundary this cross-references: sparq's exact tier is `Dec { mant: i128, … }`
-  (`numeric.rs`), so sparq itself falls back to `f64` beyond **i128**, not merely 2^53 — the
-  generator should be able to emit integers beyond i128 to probe that far boundary. **Cross-ref
-  sq-rikm7** (the `ORDER BY`/`MIN`/`MAX` exact-recheck seam: `num_compare` rechecks via `to_dec()`
-  but the `compare.rs` ordering path historically did not — an asymmetry this harness would catch).
-- **High-precision decimals sharing an `f64`** (`0.123456789012345678` vs `…679`): compare as exact
-  **`bigdecimal`**. The generator already emits these; the *comparator* must be exact.
-- **`xsd:decimal` canonical form**: value-equal lexical variants (`1.0`/`1`, `+1`/`1`, `01.50`/`1.5`,
-  trailing zeros). For **data-sourced** terms these stay distinct RDF terms (§3.1); for **computed**
-  terms both engines should emit the canonical form and any residual difference is decimal-canonical
-  normalisation, handled here.
-- **`xsd:double`/`xsd:float` canonical lexical** (`6` vs `6.0E0`, `INF`/`-INF`/`NaN`): the mantissa/
-  exponent canonical form differs across engines. Normalise doubles by **value** (with `NaN`
-  self-equal for multiset bucketing, and `+0.0`/`-0.0` treated per the chosen policy) and by the XSD
-  canonical lexical for term comparison. **Cross-ref sq-rkzhr** (sparq's `as_num` currently rejects
-  XSD `INF`/`-INF`/`NaN` that the typed path accepts, and `fmt_xsd_double` prints integral doubles
-  non-canonically) — a live per-surface policy question this harness must not silently paper over.
-
-### 3.3 Value regime: dateTime / duration / timezone
-
-Used for `FILTER`, relational `<`/`=`, `ORDER BY`, `MIN`/`MAX`, and computed comparisons:
-
-- **`xsd:dateTime`/`xsd:date` value equality** = same instant on the timeline; `Z` vs `+00:00` equal;
-  offset-shifted-but-same-instant equal *as values*. Compare via an independent temporal crate.
-- **Timezone-less vs timezoned** is the **±14h indeterminate window** (XPath): a bare dateTime
-  compared to a timezoned one can be *indeterminate*, and engines may substitute an implicit
-  timezone differently → a legitimate divergence source → **triage**, not auto-fail (§5.2).
-- **`xsd:duration` is only *partially* ordered.** `P1M` (one month) vs `P30D` (30 days) are
-  **incomparable**; `xsd:yearMonthDuration` vs `xsd:dayTimeDuration` cross-comparisons are undefined.
-  A generated `ORDER BY`/`<` over durations can legitimately differ or *error* across engines →
-  triage. The generator should emit durations but the comparator must expect partial-order gaps.
+The independent temporal module normalises timezoned instants and keeps bare
+dates distinct from timezoned dates. Mixing the two can yield an indeterminate
+order within the ±14 hour timezone range. Durations also have a partial order,
+as a month and thirty days illustrate. The generator projects these families
+but restricts its temporal range filter to timezoned instants.
 
 ### 3.4 Blank-node isomorphism across oracles
 
-Blank-node **labels are engine-local and arbitrary** — Oxigraph's `_:b0` and sparq's `_:c14n2` may
-denote "the same" node. So a solution multiset (or a CONSTRUCT/DESCRIBE graph) containing blank nodes
-cannot be compared by label; it needs a **consistent bijection** between the two engines' blank nodes
-under which the whole result matches. This is solution-set / graph **isomorphism** (NP-hard in
-general, tractable in practice via canonical labelling — RDFC-1.0 / URDNA2015-style):
+[`iso`](../crates/sparq-difftest/src/iso.rs) uses independent RDFC-1.0 labelling
+through `rdf-canon`. For a solution table it represents each row by a fresh node
+and each binding by a labelled edge. Canonicalising the entire table preserves
+duplicates and forces the same blank-node mapping across rows. A per-row mapping
+would lose the distinction between a shared node and two distinct nodes.
 
-- **CONSTRUCT/DESCRIBE (result is a Graph):** canonicalise both graphs with an RDF dataset
-  canonicalisation algorithm and compare canonical N-Triples. Prefer an **independent** `rdf-canon`
-  implementation over reusing either engine's canonicaliser (independence trap again).
-- **`SELECT` projecting blank nodes:** the whole solution table shares blank-node identity across its
-  rows (blank-node scope is the result), so it must be canonicalised as a structure, not row-by-row.
-  This is genuinely harder; **v1 scoping recommendation:** detect blank nodes in a result and **route
-  the case to triage** (explicit, counted — never a silent skip) until the graph-canonicalisation
-  phase lands. Honest: this is a real coverage gap in the first cut.
+For ordered tables, a second check masks local blank labels and keys whose order
+depends on the relative order of distinct blank nodes. A labelling error, including
+an unsupported triple term or a complexity limit, produces counted `triage(iso)`.
+It supplies no evidence of agreement. The random input generator is blank-node-free.
+Dedicated fixtures exercise the blank-node comparisons.
 
-**Status (bead D / `sq-qcnn.7`, landed):** both comparators now exist in
-`crates/sparq-difftest/src/iso.rs` — `canonical_graph`/`graph_isomorphic` for graph results, and
-`canonical_solutions`/`solutions_isomorphic` for a `SELECT` table (reified one-row-node-per-row, so
-duplicate rows and cross-row blank-node sharing are both preserved). The labelling is the
-third-party `rdf-canon` crate, **not** sparq's own `sparq-canon`, per the §2.3 independence trap.
-The gap is NOT yet closed end-to-end: `crates/sparq-bench`'s Oxigraph fuzzer predates the
-`sparq-difftest` wiring (bead B / `sq-qcnn.5`) and so still routes a blank-node answer to triage —
-now under its own counted `bindings_triage(bnode)` bucket rather than folded into the row-choice
-skip, so the remaining gap is a visible number.
+## 4. Generator coverage
 
-## 4. Generator coverage extension
+The 21 categories cover basic graph patterns, filters and equality, optional
+patterns, unions, MINUS, windows, DISTINCT, ordering, paths, aggregates,
+subqueries, EXISTS, VALUES, BIND, GRAPH, anti-joins, typed columns, string
+functions, ASK and graph queries. The `construct` category includes DESCRIBE.
+Typed columns include booleans, dates, durations, high-precision decimals,
+integers beyond i128, floats and doubles including infinities and NaN.
 
-Extend `gen_graph`/`gen_query` (the value comparator makes these *meaningful*; without it they would
-still only exercise cardinality):
+The generator avoids nondeterministic SAMPLE values. GROUP_CONCAT uses a
+singleton group or projects the length, which is independent of member order.
+DESCRIBE is service-defined. A future difference in description policy would
+need review, even if two implementations made the same choice.
 
-- **Typed data literals:** `xsd:dateTime`/`xsd:date` (varied timezones incl. bare, and the ±14h
-  window), `xsd:duration`/`xsd:yearMonthDuration`/`xsd:dayTimeDuration` (incl. incomparable pairs),
-  `xsd:boolean`, `xsd:decimal` (incl. high-precision and value-equal lexical variants),
-  `xsd:double`/`xsd:float` (incl. `INF`/`-INF`/`NaN`), and integers **beyond i128**.
-- **Aggregates:** `GROUP BY` with `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`SAMPLE`/`GROUP_CONCAT` (note:
-  `SAMPLE` is non-deterministic → its bound value is not differential-testable; test the *group set*
-  and the deterministic aggregates, and either project `SAMPLE` into triage or omit it).
-- **`BIND` / expression projection:** arithmetic (probes numeric-tower promotion + the sq-rkzhr
-  double-canonical question), `IF`/`COALESCE`, datatype constructors.
-- **String functions:** `CONCAT`, `SUBSTR`, `STRLEN`, `UCASE`/`LCASE`, `REPLACE`, `REGEX`,
-  `STRBEFORE`/`STRAFTER`, `LANG`/`DATATYPE`/`STR` (surface xsd:string vs simple-literal handling).
-- **Result forms:** `CONSTRUCT`, `DESCRIBE` (both need §3.4 graph canonicalisation), and `ASK` —
-  where the current oracle is doubly blind: `oxi_count` maps `Boolean(_) => 1` regardless of truth
-  value, so **ASK false is indistinguishable from ASK true**. The value comparator must compare the
-  **boolean itself**. CONSTRUCT is currently triple-**count**-only; it must compare the canonical
-  graph.
+## 5. The second oracle and divergence triage
 
-Generation stays **deterministic** (the existing SplitMix64 seed model) so every case has a
-`seed`-only repro — a non-negotiable property to preserve.
+### 5.1 The Oracle trait and protocol
 
-## 5. The second oracle + divergence triage
+[`Oracle`](../crates/sparq-bench/src/fuzz/oracle.rs) accepts the original data and
+query. Oxigraph uses a fresh in-memory store. With `--jena`, the
+[adapter](../crates/sparq-bench/src/fuzz/jena.rs) starts one JVM per invocation
+and probes it with `ASK {}`. The [Java source](../crates/sparq-bench/oracles/JenaOracle.java)
+uses ARQ in strict SPARQL 1.1 mode and a new plain in-memory dataset per case.
+The Java runtime and Jena distribution are required only for this option.
+An unusable `JENA_HOME`, missing `java` or failed startup probe stops the command.
 
-### 5.1 A pluggable `Oracle` trait
+Each UTF-8 line on stdin contains a JSON object with `id`, `data` and `query`.
+Each reply echoes the id and carries exactly one of `solutions` (SPARQL Results
+JSON), `boolean`, `graph` (arrays of three RDF cells), `unsupported` or `failed`.
+The last two contain a reason. An unsupported query removes only that reference
+from the case. A crash, timeout, invalid id, malformed reply or evaluation failure
+fails the run. The adapter discards both pipes, never retries the failed seed,
+and allows two restarts for later seeds. Request ids keep increasing across restarts.
 
-Introduce a small trait so oracles are interchangeable and the harness compares *neutral normalised
-results*, not engine-specific types:
+### 5.2 Pairwise classification
 
-```rust
-/// A neutral, engine-independent SPARQL result (produced by §3 normalisation).
-enum OracleResult { Solutions(CanonMultiset), Graph(CanonGraph), Boolean(bool) }
+[`triage`](../crates/sparq-bench/src/fuzz/triage.rs) compares sparq to each answer
+and each reference to every other reference. Ties and local blank-node mappings
+make it unsafe to infer the third comparison from the first two.
 
-trait Oracle {
-    fn name(&self) -> &str;
-    /// Evaluate `query` over `data` (N-Triples/Turtle); Err = the oracle could not run it
-    /// (parse/feature-unsupported), which is a SKIP-for-this-oracle, not a divergence.
-    fn eval(&self, data: &str, query: &str) -> Result<OracleResult, OracleError>;
-}
+| Observation | Decision |
+| --- | --- |
+| All answering engines agree | Pass under the applicable comparison rule |
+| One reference answers | Compare with that reference, including the existing reviewed departures |
+| No reference answers | Count the missing comparison. An entirely unsupported run fails the coverage guard |
+| References agree and sparq differs | Count a sparq mismatch and fail |
+| References split and a class matches | Count the class. Require sparq to match the independently derived expected answer |
+| References split without a matching class | Count an unreviewed split, print the full case and fail, even if sparq agrees with one side |
+| A reference fails | Count the failure and fail the run regardless of any surviving comparison |
+
+### 5.3 Reviewed classes
+
+The [shared registry](../bench/differential-divergences.json) names the departing
+engine, kind, shape, spec clause, reason, handling and available upstream evidence.
+The [recognisers](../crates/sparq-bench/src/fuzz/review.rs) must match its query
+classes one for one at startup. The UPDATE class remains with the UPDATE driver.
+`SPARQ_FUZZ_DIVERGENCES` overrides the path for testing the same contract.
+
+A recogniser checks a complete query shape and rebuilds two projected bags
+from the input triples. It must explain every reference answer, including the
+departing engine's exact alternative. It separately checks sparq's bindings.
+Seed membership, a count alone or the number of engines on one side cannot
+justify a class. A change in reference behaviour can therefore turn a split
+into ordinary agreement or expose a new unreviewed split.
+
+- Cross-family literal inequality covers Oxigraph's lenient operator mapping.
+  The blank-node/IRI ambiguity is restricted to the engine named in that entry
+  and remains inactive for these references.
+- In Jena 5.2.0, a numeric filter can keep NaN as greater than a finite number.
+  [SPARQL operator mapping](https://www.w3.org/TR/sparql11-query/#OperatorMapping)
+  and [XPath numeric comparisons](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#comp.numeric)
+  require false. The recogniser checks the other numeric rows as well.
+  [Upstream report](https://github.com/apache/jena/issues/4235).
+- [SPARQL REGEX](https://www.w3.org/TR/sparql11-query/#func-regex) permits omitted flags.
+  Strict ARQ's [regex implementation](https://github.com/apache/jena/blob/jena-5.2.0/jena-arq/src/main/java/org/apache/jena/sparql/expr/RegexXerces.java#L31)
+  dereferences absent flags. Only the generated anchored name range with matching
+  input and a valid empty Jena table qualifies. A failed response always fails.
+
+## 6. Nightly gate and replay
+
+[The nightly workflow](../.github/workflows/differential.yml) runs on a schedule
+and manual dispatch. The original Oxigraph matrix retains its category and storage
+shards. A single additional job runs the 21 categories serially with both references,
+using the same advancing daily start and a smaller per-category cap. It reuses the
+SHACL workflow's pinned Java setup, Jena archive, checksum and cache. Each failed
+category gets its own log and replay command. Later categories still run.
+
+The summary keeps the original fields through `count_mismatch`, then appends
+per-reference answers, unsupported cases and failures, agreement and reference
+coverage, mismatches, splits, both review kinds, unreviewed splits, failures and
+the new class counts. Coverage and verdicts overlap. For example, a reviewed
+split with a wrong sparq answer increments both its class and `sparq_mismatch`.
+A cardinality-only pass contributes to `agreed` and `skipped(row-choice)`, with
+no contribution to `value_compared`.
+
+Run a single case with Java 21 on `PATH` and `JENA_HOME` set to the unpacked distribution.
+
+```sh
+cargo run -p sparq-bench --profile release-fast -- fuzz 650 1 typed --jena
 ```
 
-- **Oxigraph** — the existing in-process oracle, refactored to this trait. Already a dev-dep
-  (`oxigraph = "0.5"`, `rdf-12`); no new runtime dependency.
-- **Apache Jena (recommended second oracle)** — a subprocess adapter shelling to a tiny Java harness
-  (jena-arq) that reads data+query and emits SPARQL Results JSON / N-Triples on stdout. Jena is the
-  most mature *independent* SPARQL 1.1 engine and shares **no lineage** with Oxigraph — exactly the
-  property that breaks "shared-assumption" bugs. Cost, stated honestly: needs a **JVM** and a pinned
-  jar in the differential lane (not on the per-PR critical path), plus subprocess marshalling and
-  startup latency.
-- **rdflib (optional third)** — pure-Python subprocess, cheap to provision, but rdflib's SPARQL is
-  **less conformant** (known aggregate/function gaps) → more spurious divergences → more triage. Keep
-  as an *optional* extra oracle, not the primary second one.
+Use the original category as well as the seed. `all` draws a category per seed.
+Omit `--jena` to reproduce an Oxigraph-only shard. The default tests use fake
+processes. Run the real adapter test with
+`cargo test --locked -p sparq-bench real_jena -- --ignored`.
 
-All non-Oxigraph oracles are **opt-in** (feature/env gated) so the default `cargo test`/bench run
-needs no JVM/Python; the nightly differential lane provisions the toolchain (matching the existing
-nightly-fuzz/miri posture — the per-PR `fuzz` gate is the separate cargo-fuzz libFuzzer target set in
-`fuzz/`, not this harness).
+## 7. Implementation record
 
-### 5.2 Honest divergence triage (N-way agreement + reviewed allowlist)
+| Node | Implementation |
+| --- | --- |
+| A | Engine-independent normalisation in `sparq-difftest` |
+| B | Value comparisons in the query harness |
+| C | Typed data, expressions, aggregates and multiple result forms |
+| D | Graph and solution-table isomorphism |
+| E | In-process Oxigraph and source-launched Jena behind `Oracle` |
+| F | Pairwise classifier, registry validation and counted triage |
+| G | Scheduled and manual two-reference differential job |
 
-Run sparq + Oxigraph + (opt) Jena on each case; classify the normalised results:
-
-- **All agree** → pass.
-- **sparq disagrees with the oracles that agree with each other** → strong signal of a **sparq bug**
-  → **FAIL** with deterministic repro (seed + query + graph + the three normalised results).
-- **The oracles disagree with each other** (sparq may side with either) → **spec-ambiguity** or
-  **oracle-specific non-conformance**, *not* auto-attributable to sparq → recorded to an explicit,
-  **human-reviewed allowlist**, **never a silent skip**.
-
-The allowlist is a checked-in file (the idiom of the existing conformance floors / known-fails),
-each entry scoped as tightly as possible and carrying a **reason** and, where applicable, an upstream
-issue link. Two distinct kinds, kept separate:
-
-- **Known oracle non-conformance** — "sparq + Oracle A are right; Oracle B is known-wrong here"
-  (keyed by oracle + feature; ideally an upstream bug link). sparq is still *checked* against the
-  conformant oracle.
-- **Genuine spec-ambiguity** — e.g. the timezone-less dateTime implicit-timezone window (§3.3), a
-  non-deterministic `SAMPLE`, an underspecified `xsd:double` canonical form pending the sq-rkzhr
-  policy decision (keyed by spec clause).
-
-Adding an allowlist entry is a **reviewed** act with a written reason — it is emphatically not the
-harness auto-suppressing any case that happens to diverge. The report prints counts per bucket so
-the allowlist's size is always visible (an anti-complacency ratchet, like the parity floors).
-
-## 6. Where it lives and how it gates
-
-Extend the **existing** `sparq-bench fuzz` harness (a bench binary run in a nightly/dedicated lane),
-not a new crate. Oxigraph value-level comparison is cheap enough for a per-PR **smoke** slice; the
-Jena/rdflib oracles and the heavier datatype/aggregate space run in the **nightly** differential lane.
-Gate model, following the repo's ratchet idiom: **0 divergences modulo the reviewed allowlist**, with
-the harness printing a machine-greppable summary line (extending the current
-`fuzz[cat] … full_mismatch=… count_mismatch=…` line) so a CI step can assert the floor. This is the
-gating follow-on, decomposed as a distinct bead so the design/build lands before the CI enforcement.
-
-## 7. Recommendation
-
-Build the value-level comparator on an **engine-independent** normalisation library (§2.3/§3), point
-it at Oxigraph first (no new dependency), then add **Jena** as the second oracle behind the `Oracle`
-trait with N-way triage. Sequence blank-node isomorphism (§3.4) and the CI ratchet as later phases so
-the core value-level win lands early. Keep everything in the existing nightly harness — this is a
-correctness net, not a per-PR latency cost.
-
-## 8. Phased plan (ordered future beads)
-
-Created under epic `sq-qcnn`, each `--deps sq-qcnn.2` (this record) plus the inter-bead deps below.
-The `A–G` tags are this record's internal labels; real bead ids are listed in the PR body.
-
-1. **(A) normalisation-lib** — the engine-**independent** value-normalisation + canonical-result
-   library: parse SPARQL-Results-JSON into the neutral `{var→term}` model; RDF term equality with
-   simple-literal≡`xsd:string` folding and lang-tag lowercasing (§3.1); exact integer/decimal value
-   equality via `num-bigint`/`bigdecimal`; `xsd:double`/`float` value + canonical-lexical handling
-   incl. INF/NaN (cross-ref sq-rkzhr); dateTime/duration value comparison with timezone + the ±14h
-   indeterminate marker (§3.3); the **multiset** comparator and the `ORDER BY`
-   sort-key-equivalence-class comparator (§2.1). One direct unit test per public fn (coverage
-   ratchet). *No deps beyond sq-qcnn.2. Prereq for all others.*
-2. **(B) multiset-comparator (harness wiring)** — replace the `fuzz.rs:307` cardinality check with the
-   canonical binding-multiset comparison against Oxigraph via (A); generalise `check_ordered` to
-   compare `ORDER BY` up to within-equivalence-class permutation over **all** projected vars (fix
-   premise-correction #2); guard `LIMIT`-without-total-order as cardinality-only or inject a total
-   tiebreaker (§2.2); compare ASK booleans and CONSTRUCT triple **sets** not counts. *Deps: A.*
-3. **(C) generator-extension** — extend `gen_graph`/`gen_query` per §4 (typed literals incl.
-   dateTime/duration/boolean/high-precision-decimal/double-INF-NaN/beyond-i128 ints; aggregates;
-   BIND; string functions; CONSTRUCT/DESCRIBE/ASK), preserving deterministic seed repro. *Deps: B
-   (so new forms are value-checked, not just counted).*
-4. **(D) blank-node-isomorphism** — canonical labelling (independent RDFC-1.0/`rdf-canon`) for
-   CONSTRUCT/DESCRIBE graph results and for `SELECT` results projecting blank nodes (§3.4); until it
-   lands, blank-node results are explicitly counted into triage, never silently skipped. *Deps: A
-   (wires through B).*
-5. **(E) oracle-trait + 2nd-oracle-adapter** — define the pluggable `Oracle` trait (§5.1); refactor
-   Oxigraph onto it (in-process); add the **Jena** subprocess adapter (Java harness → SPARQL-JSON)
-   behind an opt-in feature/env; optional rdflib adapter. *Deps: A (needs the neutral result form).*
-6. **(F) divergence-triage** — the N-way agreement classifier (§5.2), the checked-in reviewed
-   allowlist (oracle-non-conformance vs spec-ambiguity, with reasons/upstream links), the reporting
-   that distinguishes "sparq vs agreeing-oracles" (fail) from "oracles disagree" (triage), and the
-   per-bucket counted summary line. *Deps: B, E.*
-7. **(G) ci-lane ratchet** — wire the value-level multi-oracle differential as the nightly lane
-   (Oxigraph value-level smoke per-PR; Jena/rdflib nightly), asserting **0 divergences modulo
-   allowlist** off the summary line (§6). *Deps: B, F.*
-
-DAG: `A → B → {C, F, G}`, `A → {D, E}`, `E → F`, `B,F → G`.
-
-## 9. Honest risk / limitations (no overclaim)
-
-- **The independent normaliser is new code and a bug surface of its own** (§2.3). It is only as good
-  as its own tests; the second oracle is the structural mitigation. Do not present the harness as
-  "proving" correctness — it raises the cost of a value bug surviving, it does not certify absence.
-- **Blank-node `SELECT`-result isomorphism**: the comparator landed with bead (D) in
-  `sparq-difftest::iso` (§3.4), but the `sparq-bench` fuzzer does not call it until bead (B) wires
-  `sparq-difftest` in; until then those cases are still triaged, under their own counted bucket.
-  A stated coverage gap that is now measured, not a solved problem.
-- **A second oracle is not an oracle of truth.** Jena and rdflib are *implementations*, not the spec.
-  A divergence between oracles is triaged, never auto-read as "sparq is wrong". The allowlist must
-  stay small and reasoned or it silently erodes the net — hence the visible per-bucket count.
-- **JVM-in-CI cost is real** for the Jena oracle; it belongs in the nightly lane, off the per-PR
-  critical path. rdflib is cheaper but less conformant (more triage).
-- **Non-deterministic constructs** (`SAMPLE`, `LIMIT`/`OFFSET` without a total order, the ±14h
-  dateTime window) are **not** value-differential-testable and are handled by exclusion/tiebreaker/
-  triage, not by pretending they are deterministic.
-- **No performance claims** are made here; any timing from this work box is non-canonical.
-- **Scope:** this strengthens sparq's *value-level* correctness net. It does not touch, and makes no
-  claim about, any ZK/MPC privacy or soundness property.
-
-## 10. Open questions for the maintainer
-
-1. **Second-oracle choice — Jena vs rdflib as the *primary* second oracle.** Jena is more conformant
-   but needs a JVM in the nightly lane; rdflib is trivially provisioned but less conformant (more
-   triage). Recommendation: **Jena primary, rdflib optional**. Confirm the JVM-in-nightly appetite.
-2. **`xsd:double` canonical-form policy (blocks part of §3.2/§4).** The double-canonical /
-   INF-NaN-routing question is the subject of **sq-rkzhr** and is a genuine per-surface policy call.
-   Should the normaliser compare doubles purely by **value** (side-stepping the lexical policy), or
-   also assert the XSD canonical lexical (making the harness enforce sq-rkzhr's outcome)?
-3. **Allowlist governance.** Who reviews an allowlist addition, and should each spec-ambiguity entry
-   be required to carry an upstream issue link (as the Solid differential-oracle record proposes for
-   its JS twin)?
-4. **CI placement of bead (G).** Value-level Oxigraph comparison per-PR smoke + full multi-oracle
-   nightly, or all-nightly to keep the per-PR gate minimal?
-
-## Cross-references (do not duplicate)
-
-- Harness under design: `crates/sparq-bench/src/fuzz.rs` (this record's subject).
-- Numeric seam beads this harness would exercise: **sq-rikm7** (ORDER BY/MIN/MAX exact-recheck
-  total-order seam) and **sq-rkzhr** (xsd:double canonical lexical + INF/NaN routing).
-- Shared total order the engine uses: `sparq_substrate::compare::compare_terms`
-  (`crates/sparq-substrate/src/compare.rs`); numeric tower: `sparq_substrate::numeric::{Num, Dec}`.
-- Prior differential-oracle design pattern (triage/allowlist/2nd-oracle idiom):
-  [`research/solid-acp-differential-oracle-design.md`](./solid-acp-differential-oracle-design.md).
-- Epic: **sq-qcnn** (test-quality program — cargo-mutants ratchet + coverage floors).
+Related work includes the numeric ordering and lexical questions in sq-rikm7
+and sq-rkzhr, and the [Solid differential design](./solid-acp-differential-oracle-design.md).

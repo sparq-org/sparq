@@ -62,7 +62,12 @@ import {
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
-import { useEngine, type ImportKind, type ImportMode } from "@/lib/engine-context";
+import {
+  useEngine,
+  type ImportKind,
+  type ImportMode,
+  type TrackIngest,
+} from "@/lib/engine-context";
 import {
   runImportBatch,
   summariseImportedBatch,
@@ -79,19 +84,30 @@ import {
   urlLabel,
 } from "@/lib/rdf-format";
 import { hasNativeLoader, pickRdfFile } from "@/lib/tauri-ipc";
-import { hasDraggedFiles } from "@/lib/file-ingest";
-import type { IngestedFile, RejectedFile } from "@/lib/file-ingest";
+import {
+  collectDroppedFiles,
+  filesFromInput,
+  hasDraggedFiles,
+  pickFiles,
+  type IngestedFile,
+  type LocalFileHandle,
+  type PickResult,
+  type RejectedFile,
+} from "@/lib/file-ingest";
 // [SONNET-4.6] sq-1y04h — decompression shim; codec chunks loaded lazily on demand.
 import { maybeDecompressFile } from "@/lib/file-decompress";
 // [OPUS-5] sq-ixc3.13 — the URL ingest step, shared with the rail's re-fetch action.
 import { importUrlDocument } from "@/lib/import-url";
-import type { WorkspaceSourceMeta } from "@sparq/client";
+import { onTablistKeyDown, rovingTabIndex, type WorkspaceSourceMeta } from "@sparq/client";
+import { IngestMeter } from "@/components/workbench/ingest-meter";
 
 // ── Open-state context (so the rail / top bar / Cmd-K can open the drawer) ─────────────────────
 
 const ImportDrawerContext = React.createContext<{
   open: boolean;
   setOpen: (open: boolean) => void;
+  /** Open the drawer and import these files into the store right away. */
+  importFiles: (files: PickResult) => void;
 } | null>(null);
 
 /** Open / close the Import drawer from anywhere inside <ImportDrawerProvider>. */
@@ -103,11 +119,16 @@ export function useImportDrawer() {
 
 export function ImportDrawerProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = React.useState(false);
-  const value = React.useMemo(() => ({ open, setOpen }), [open]);
+  const [handedOver, setHandedOver] = React.useState<PickResult | null>(null);
+  const importFiles = React.useCallback((files: PickResult) => {
+    setOpen(true);
+    setHandedOver(files);
+  }, []);
+  const value = React.useMemo(() => ({ open, setOpen, importFiles }), [open, importFiles]);
   return (
     <ImportDrawerContext.Provider value={value}>
       {children}
-      <ImportDrawer open={open} onOpenChange={setOpen} />
+      <ImportDrawer open={open} onOpenChange={setOpen} handedOver={handedOver} />
     </ImportDrawerContext.Provider>
   );
 }
@@ -127,6 +148,8 @@ type FileItemStatus =
 interface WebUploadFile extends IngestedFile {
   /** The inner document name to detect the RDF format from. */
   effectiveName: string;
+  /** Lets the file be read again later, where the browser supports that. */
+  handle: LocalFileHandle | null;
 }
 
 interface WebUploadResult {
@@ -195,16 +218,26 @@ function batchFeedback(summary: BatchSummary): Feedback {
 function ImportDrawer({
   open,
   onOpenChange,
+  handedOver,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  handedOver: PickResult | null;
 }) {
-  const { importRdf, snapshotStore, refreshDiskUsage } = useEngine();
-  const { recordImport } = useWorkspace();
+  const { trackIngest, snapshotStore, refreshDiskUsage } = useEngine();
+  const { importRdf, recordImport } = useWorkspace();
   const native = hasNativeLoader();
 
   const [tab, setTab] = React.useState<Tab>(native ? "file" : "paste");
-  const [busy, setBusy] = React.useState(false);
+  // The imports in flight, one token each: a drop can start one while another still runs.
+  const [running, setRunning] = React.useState<readonly symbol[]>([]);
+  const busy = running.length > 0;
+  /** Mark the drawer busy until the returned function is called. */
+  const begin = React.useCallback(() => {
+    const token = Symbol();
+    setRunning((tokens) => [...tokens, token]);
+    return () => setRunning((tokens) => tokens.filter((other) => other !== token));
+  }, []);
   const [feedback, setFeedback] = React.useState<Feedback>(null);
 
   // Shared controls.
@@ -234,7 +267,7 @@ function ImportDrawer({
     setPreviousNative(native);
     if (open) {
       setFeedback(null);
-      setBusy(false);
+      setRunning([]);
       setTab(native ? "file" : "paste");
       setNativePaths([]);
       setWebFiles([]);
@@ -250,7 +283,7 @@ function ImportDrawer({
       sourceKind: ImportKind,
       run: () => Promise<{ source: WorkspaceSourceMeta; storeSize: number; added: number }>,
     ) => {
-      setBusy(true);
+      const end = begin();
       setFeedback(null);
       try {
         const { source, storeSize, added } = await run();
@@ -266,15 +299,15 @@ function ImportDrawer({
           message: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusy(false);
+        end();
       }
     },
-    [recordImport, snapshotStore, refreshDiskUsage],
+    [begin, recordImport, snapshotStore, refreshDiskUsage],
   );
 
   // ── FILE (WEB) — multi-file browser upload: per-file in-tab WASM parse ─────────────────────
 
-  const onIngestWebFiles = React.useCallback((result: WebUploadResult) => {
+  const listWebFiles = React.useCallback((result: WebUploadResult) => {
     setWebFiles((prev) => {
       // De-duplicate by name; later picks win.
       const byName = new Map(prev.map((f) => [f.name, f]));
@@ -286,57 +319,104 @@ function ImportDrawer({
       for (const r of result.rejected) byName.set(r.name, r);
       return Array.from(byName.values());
     });
-    setFileStatuses({});
     setFeedback(null);
   }, []);
 
-  const onImportWebFiles = React.useCallback(() => {
-    if (webFiles.length === 0) return;
-    setBusy(true);
-    setFeedback(null);
-    setFileStatuses({});
+  const onIngestWebFiles = React.useCallback(
+    (result: WebUploadResult) => {
+      listWebFiles(result);
+      setFileStatuses({});
+    },
+    [listWebFiles],
+  );
 
-    void (async () => {
-      // Sequence the batch: the selected mode is applied to the FIRST file that imports
-      // SUCCESSFULLY (not to array index 0), 'add' thereafter (sq-810a0). Update each row
-      // incrementally so it lights up as it completes.
-      // The successfully imported documents, for the batch's workspace-history entry.
-      const imported: ImportedDocument[] = [];
-      const { summary } = await runImportBatch(
-        webFiles,
-        mode,
-        (file) => file.name,
-        async (file, fileMode) => {
-          const result = await importRdf({
-            kind: "paste",
-            mode: fileMode,
-            preserveGraphs,
-            label: file.name,
-            // (sq-ljc12) The INNER document name — `data.nq` for a `bundle.zip` carrying it —
-            // so a compressed upload is parsed as its real serialisation, not as the fallback.
-            format: guessFormat(file.effectiveName),
-            text: file.text,
-          });
-          imported.push({
-            label: fileLabel(file.name),
-            format: result.format,
-            bytes: result.bytes,
-          });
-          return result;
-        },
-        (_key, _status, statuses) => setFileStatuses({ ...statuses }),
+  // One batch at a time, so that "replace" in one cannot wipe out what another just added.
+  const lastBatchRef = React.useRef<Promise<void>>(Promise.resolve());
+  const importWebFiles = React.useCallback(
+    async (files: WebUploadFile[], mode: ImportMode, preserveGraphs: boolean) => {
+      const end = begin();
+      setFeedback(null);
+      // Rows of other files keep their outcome.
+      const keys = new Set(files.map((file) => file.name));
+      setFileStatuses((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([name]) => !keys.has(name))),
       );
+      const previousBatch = lastBatchRef.current;
+      let finished = () => {};
+      lastBatchRef.current = new Promise((resolve) => (finished = resolve));
+      await previousBatch;
+      try {
+        // Sequence the batch: the selected mode is applied to the FIRST file that imports
+        // SUCCESSFULLY (not to array index 0), 'add' thereafter (sq-810a0). Update each row
+        // incrementally so it lights up as it completes.
+        // The successfully imported documents, for the batch's workspace-history entry.
+        const imported: ImportedDocument[] = [];
+        const { summary } = await runImportBatch(
+          files,
+          mode,
+          (file) => file.name,
+          async (file, fileMode) => {
+            const { fileId, ...result } = await importRdf(
+              {
+                kind: "paste",
+                mode: fileMode,
+                preserveGraphs,
+                label: file.name,
+                // (sq-ljc12) The INNER document name — `data.nq` for a `bundle.zip` carrying it —
+                // so a compressed upload is parsed as its real serialisation, not as the fallback.
+                format: guessFormat(file.effectiveName),
+                text: file.text,
+              },
+              file.handle,
+            );
+            const document = {
+              label: fileLabel(file.name),
+              format: result.format,
+              bytes: result.bytes,
+            };
+            if (fileId) {
+              // A file that can be read again is a source of its own.
+              await recordImport(
+                { kind: "local", ...document, importedAt: Date.now(), fileId },
+                snapshotStore(),
+              );
+            } else {
+              imported.push(document);
+            }
+            return result;
+          },
+          (_key, _status, statuses) => setFileStatuses((prev) => ({ ...prev, ...statuses })),
+        );
 
-      setFeedback(batchFeedback(summary));
+        setFeedback(batchFeedback(summary));
 
-      // Record the batch in workspace history with its real byte total and format (#6257).
-      const entry = summariseImportedBatch(imported);
-      if (entry) {
-        await recordImport({ kind: "local", ...entry, importedAt: Date.now() }, snapshotStore());
+        // Record the batch in workspace history with its real byte total and format (#6257).
+        const entry = summariseImportedBatch(imported);
+        if (entry) {
+          await recordImport({ kind: "local", ...entry, importedAt: Date.now() }, snapshotStore());
+        }
         refreshDiskUsage();
+      } finally {
+        finished();
+        end();
       }
-    })().finally(() => setBusy(false));
-  }, [webFiles, mode, preserveGraphs, importRdf, recordImport, snapshotStore, refreshDiskUsage]);
+    },
+    [begin, importRdf, recordImport, snapshotStore, refreshDiskUsage],
+  );
+
+  // Files dropped outside the drawer: add them to its list, and import them straight away. Files
+  // that were picked in it before stay listed, for the user to import or remove.
+  const importedRef = React.useRef<PickResult | null>(null);
+  React.useEffect(() => {
+    if (!handedOver || importedRef.current === handedOver) return;
+    importedRef.current = handedOver;
+    void (async () => {
+      setTab("file");
+      const result = await readFilesWithDecompress(handedOver, trackIngest);
+      listWebFiles(result);
+      if (result.accepted.length > 0) await importWebFiles(result.accepted, "add", true);
+    })();
+  }, [handedOver, trackIngest, listWebFiles, importWebFiles]);
 
   // ── FILE (NATIVE) — multi-path desktop import ────────────────────────────────────────────────
 
@@ -351,7 +431,7 @@ function ImportDrawer({
 
   const onImportNativeFiles = React.useCallback(() => {
     if (nativePaths.length === 0) return;
-    setBusy(true);
+    const end = begin();
     setFeedback(null);
     setFileStatuses({});
 
@@ -391,8 +471,17 @@ function ImportDrawer({
       );
 
       setFeedback(batchFeedback(summary));
-    })().finally(() => setBusy(false));
-  }, [nativePaths, mode, preserveGraphs, importRdf, recordImport, snapshotStore, refreshDiskUsage]);
+    })().finally(end);
+  }, [
+    begin,
+    nativePaths,
+    mode,
+    preserveGraphs,
+    importRdf,
+    recordImport,
+    snapshotStore,
+    refreshDiskUsage,
+  ]);
 
   // ── URL ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -403,9 +492,9 @@ function ImportDrawer({
     // `import-url.ts`, shared with the rail's RE-FETCH of a recorded URL source, so the same URL
     // can never be parsed one way on import and another way on refresh.
     void finishImport("url", () =>
-      importUrlDocument(target, { mode, preserveGraphs }, { importRdf }),
+      importUrlDocument(target, { mode, preserveGraphs }, { importRdf, trackIngest }),
     );
-  }, [url, finishImport, importRdf, mode, preserveGraphs]);
+  }, [url, finishImport, importRdf, trackIngest, mode, preserveGraphs]);
 
   // ── PASTE ────────────────────────────────────────────────────────────────────────────────────
 
@@ -448,7 +537,11 @@ function ImportDrawer({
         ? onImportPaste
         : native
           ? onImportNativeFiles
-          : onImportWebFiles;
+          : () => {
+              // What a drop outside the drawer imported already is done, unless nothing else is left.
+              const waiting = webFiles.filter(({ name }) => fileStatuses[name]?.kind !== "ok");
+              void importWebFiles(waiting.length > 0 ? waiting : webFiles, mode, preserveGraphs);
+            };
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -484,7 +577,7 @@ function ImportDrawer({
           </DialogPrimitive.Description>
 
           {/* Tab strip. */}
-          <div className="flex border-b text-xs" role="tablist">
+          <div className="flex border-b text-xs" role="tablist" aria-label="Import method" onKeyDown={onTablistKeyDown}>
             <DrawerTab id="file" current={tab} onSelect={setTab} icon={FileUp} label="File" />
             <DrawerTab id="url" current={tab} onSelect={setTab} icon={Link2} label="URL" />
             <DrawerTab
@@ -507,10 +600,12 @@ function ImportDrawer({
               />
             )}
             {tab === "file" && !native && (
-              <WebFilePane
+              <WebFilePane onIngest={onIngestWebFiles} busy={busy} />
+            )}
+            {tab === "file" && (
+              <WebFileList
                 files={webFiles}
                 rejected={webRejected}
-                onIngest={onIngestWebFiles}
                 onRemove={(name) => {
                   setWebFiles((prev) => prev.filter((f) => f.name !== name));
                   setFileStatuses((prev) => {
@@ -563,6 +658,8 @@ function ImportDrawer({
               </p>
             )}
 
+            <IngestMeter className="min-w-0 text-xs" />
+
             <Button className="w-full" disabled={importDisabled} onClick={onImport}>
               {busy ? (
                 <>
@@ -602,6 +699,7 @@ function DrawerTab({
     <button
       role="tab"
       aria-selected={active}
+      tabIndex={rovingTabIndex(active)}
       data-import-tab={id}
       onClick={() => onSelect(id)}
       className={cn(
@@ -619,26 +717,28 @@ function DrawerTab({
 // ── Web file read helper (decompress-aware) ────────────────────────────────────────────────────
 
 /**
- * [SONNET-4.6] sq-1y04h — read a list of `File` objects into a {@link WebUploadResult}, routing
+ * [SONNET-4.6] sq-1y04h — read picked or dropped files into a {@link WebUploadResult}, routing
  * each through `maybeDecompressFile` so compressed archives (.gz / .zip / .zst / .bz2) are decoded
- * before the text is handed to the RDF parser. Replaces the `readDroppedFiles` / `File.text()`
- * call paths in the web-upload pane; the `file-ingest.ts` text-only paths are unchanged and
- * continue to serve SHACL shapes / N3 rules (no compression needed there).
+ * before the text is handed to the RDF parser.
  *
  * (sq-ljc12) Keeps `effectiveName` so the caller guesses the RDF format from the archive's INNER
  * document (`bundle.zip` → member `data.nq` → nquads), not the container's extension.
  */
-async function readFilesWithDecompress(files: File[]): Promise<WebUploadResult> {
+async function readFilesWithDecompress(
+  picked: PickResult,
+  trackIngest: TrackIngest,
+): Promise<WebUploadResult> {
   const accepted: WebUploadFile[] = [];
-  const rejected: RejectedFile[] = [];
-  for (const file of files) {
+  const rejected: RejectedFile[] = [...picked.rejected];
+  for (const { file, handle } of picked.files) {
     try {
-      const decoded = await maybeDecompressFile(file);
+      const decoded = await trackIngest(file.name, (report) => maybeDecompressFile(file, report));
       accepted.push({
         name: file.name,
         text: decoded.text,
         bytes: file.size,
         effectiveName: decoded.effectiveName,
+        handle,
       });
     } catch (err) {
       rejected.push({
@@ -653,45 +753,23 @@ async function readFilesWithDecompress(files: File[]): Promise<WebUploadResult> 
 // ── Web FilePane — browser multi-file upload ──────────────────────────────────────────────────
 
 function WebFilePane({
-  files,
-  rejected,
   onIngest,
-  onRemove,
-  fileStatuses,
   busy,
 }: {
-  files: WebUploadFile[];
-  rejected: RejectedFile[];
   onIngest: (result: WebUploadResult) => void;
-  onRemove: (name: string) => void;
-  fileStatuses: Record<string, FileItemStatus>;
   busy: boolean;
 }) {
-  // Stable <input type="file"> in the DOM so Playwright setInputFiles() can target it.
-  // The Dropzone "Browse files…" button uses pickTextFiles (a dynamic hidden input) for the
-  // keyboard/mouse path. This input is an additional test-accessible hook and accessible label.
-  const inputRef = React.useRef<HTMLInputElement>(null);
-  // [SONNET-4.6] sq-1y04h — custom drop state: we handle the drop event ourselves (instead of
-  // delegating to Dropzone's readDroppedFiles) so that compressed archives are decoded BEFORE
-  // the RDF parser sees them. Dropzone's internal readDroppedFiles uses File.text() which
-  // corrupts binary payloads; here we extract File objects synchronously from the drop event
-  // and pass them through readFilesWithDecompress.
+  const { trackIngest } = useEngine();
   const [dragActive, setDragActive] = React.useState(false);
   const dragDepth = React.useRef(0);
 
-  const handleInputChange = React.useCallback(
-    async (e: React.ChangeEvent<HTMLInputElement>) => {
-      const fileArr = Array.from(e.target.files ?? []);
-      if (fileArr.length === 0) return;
-      // Reset so the same filenames can be re-picked after a remove.
-      if (inputRef.current) inputRef.current.value = "";
-      // [SONNET-4.6] sq-1y04h — readFilesWithDecompress routes each file through
-      // maybeDecompressFile (binary read + codec detection + decode) before handing text to
-      // the RDF parser; uncompressed files fall through with File.arrayBuffer() semantics.
-      const result = await readFilesWithDecompress(fileArr);
-      onIngest(result);
+  const ingest = React.useCallback(
+    async (picking: PickResult | Promise<PickResult>) => {
+      const picked = await picking;
+      if (picked.files.length + picked.rejected.length === 0) return; // the picker was cancelled
+      onIngest(await readFilesWithDecompress(picked, trackIngest));
     },
-    [onIngest],
+    [onIngest, trackIngest],
   );
 
   // [SONNET-4.6] sq-1y04h — custom drag handlers that bypass the text-read path.
@@ -719,39 +797,9 @@ function WebFilePane({
     e.preventDefault();
     dragDepth.current = 0;
     setDragActive(false);
-    // Extract File objects synchronously before the first await — browsers neuter the
-    // DataTransfer items list once this handler yields.
-    const files: File[] = [];
-    const rejected: RejectedFile[] = [];
-    if (e.dataTransfer.items?.length) {
-      for (const item of Array.from(e.dataTransfer.items)) {
-        if (item.kind !== "file") continue;
-        const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
-        const file = item.getAsFile();
-        if (entry?.isDirectory) {
-          rejected.push({ name: entry.name || file?.name || "(directory)", reason: "directories cannot be ingested — drop the files inside it instead" });
-          continue;
-        }
-        if (!file) {
-          rejected.push({ name: entry?.name ?? "(unreadable item)", reason: "the browser could not expose this dropped item as a file" });
-          continue;
-        }
-        files.push(file);
-      }
-    } else {
-      files.push(...Array.from(e.dataTransfer.files ?? []));
-    }
-    void readFilesWithDecompress(files).then((res) => {
-      onIngest({ accepted: res.accepted, rejected: [...rejected, ...res.rejected] });
-    });
-  }, [busy, onIngest]);
-
-  const handleBrowse = React.useCallback(async () => {
-    // pickTextFiles opens a file picker; we then re-read the File objects as binary so
-    // compressed archives are handled. We can't get File objects back from pickTextFiles,
-    // so instead we open our own hidden input programmatically (same pattern as pickViaInput).
-    if (inputRef.current) inputRef.current.click();
-  }, []);
+    // Extracts the files before it yields, as the drop event requires.
+    void ingest(collectDroppedFiles(e.dataTransfer));
+  }, [busy, ingest]);
 
   return (
     <div className="space-y-3">
@@ -766,10 +814,8 @@ function WebFilePane({
         </span>
       </p>
 
-      {/* Stable file input: Playwright setInputFiles() target + accessible fallback.
-          Also the backing input for the "Browse files…" button below (handleBrowse → click). */}
+      {/* Stable file input: Playwright setInputFiles() target + accessible fallback. */}
       <input
-        ref={inputRef}
         type="file"
         multiple
         accept={WEB_RDF_ACCEPT.join(",")}
@@ -777,11 +823,11 @@ function WebFilePane({
         aria-label="Select RDF files to import"
         className="sr-only"
         disabled={busy}
-        onChange={handleInputChange}
+        onChange={(e) => void ingest(filesFromInput(e.currentTarget))}
       />
 
       {/* [SONNET-4.6] sq-1y04h — custom drop zone panel: we handle drag/drop ourselves so that
-          Files are read as binary (maybeDecompressFile) rather than via readDroppedFiles/text(). */}
+          files are read as binary (maybeDecompressFile) rather than as text. */}
       <div
         role="region"
         aria-label="File drop zone"
@@ -805,7 +851,7 @@ function WebFilePane({
           variant="outline"
           size="sm"
           className="mt-3"
-          onClick={handleBrowse}
+          onClick={() => void ingest(pickFiles({ accept: WEB_RDF_ACCEPT, description: "RDF files" }))}
           disabled={busy}
         >
           <Upload className="size-4" /> Browse files…
@@ -815,37 +861,53 @@ function WebFilePane({
         </span>
       </div>
 
-      {/* Per-file list: queued + status (appears after first pick/drop). */}
-      {(files.length > 0 || rejected.length > 0) && (
-        <ul className="space-y-1.5" aria-label="Selected files">
-          {files.map((f) => (
-            <WebFileRow
-              key={f.name}
-              name={f.name}
-              format={guessFormat(f.effectiveName)}
-              bytes={f.bytes}
-              status={fileStatuses[f.name] ?? null}
-              onRemove={busy ? undefined : () => onRemove(f.name)}
-            />
-          ))}
-          {rejected.map((r) => (
-            <li
-              key={r.name}
-              className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-xs"
-            >
-              <FileWarning
-                className="mt-0.5 size-3.5 shrink-0 text-destructive"
-                aria-hidden
-              />
-              <span className="min-w-0 flex-1">
-                <span className="break-all font-mono">{r.name}</span>
-                <span className="block text-muted-foreground">{r.reason}</span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
     </div>
+  );
+}
+
+/** The files read in this tab, with the outcome of each; empty until the first pick or drop. */
+function WebFileList({
+  files,
+  rejected,
+  onRemove,
+  fileStatuses,
+  busy,
+}: {
+  files: WebUploadFile[];
+  rejected: RejectedFile[];
+  onRemove: (name: string) => void;
+  fileStatuses: Record<string, FileItemStatus>;
+  busy: boolean;
+}) {
+  if (files.length === 0 && rejected.length === 0) return null;
+  return (
+    <ul className="mt-3 space-y-1.5" aria-label="Files to import">
+      {files.map((f) => (
+        <WebFileRow
+          key={f.name}
+          name={f.name}
+          format={guessFormat(f.effectiveName)}
+          bytes={f.bytes}
+          status={fileStatuses[f.name] ?? null}
+          onRemove={busy ? undefined : () => onRemove(f.name)}
+        />
+      ))}
+      {rejected.map((r) => (
+        <li
+          key={r.name}
+          className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2.5 py-1.5 text-xs"
+        >
+          <FileWarning
+            className="mt-0.5 size-3.5 shrink-0 text-destructive"
+            aria-hidden
+          />
+          <span className="min-w-0 flex-1">
+            <span className="break-all font-mono">{r.name}</span>
+            <span className="block text-muted-foreground">{r.reason}</span>
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

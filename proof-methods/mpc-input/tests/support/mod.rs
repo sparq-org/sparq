@@ -13,7 +13,7 @@ const METHOD: &str = "https://payroll.example/#key";
 
 pub fn issue(id: usize, claims: &str) -> auth::SignedCredential {
     let document = format!(
-        "<urn:vc:{id}> <{TYPE}> <{CRED}VerifiableCredential> .\n<urn:vc:{id}> <{CRED}issuer> <{ISSUER}> .\n{claims}"
+        "<urn:vc:{id}> <{TYPE}> <{CRED}VerifiableCredential> .\n<urn:vc:{id}> <{CRED}issuer> <{ISSUER}> .\n<urn:vc:{id}> <{CRED}credentialSubject> <urn:subject:{id}> .\n{claims}"
     );
     let config = format!(
         "_:proof <{TYPE}> <{SEC}DataIntegrityProof> .\n\
