@@ -2474,6 +2474,7 @@ impl Program {
             compiler.report,
             is_folded,
             compiler.conditional && !public,
+            compiler.slots == 1,
         )?;
         program.conditions.clone_from(&compiler.report.conditions);
         program.object_tie = object_tie;

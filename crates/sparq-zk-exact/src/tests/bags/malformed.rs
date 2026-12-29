@@ -381,6 +381,9 @@ fn signed_order_words_cannot_move_a_row_of_another_issuer() {
         for k in &mut r.issuers {
             k.schema = columns::NUMERIC_SCHEMA;
         }
+        if q.contains("?s LIMIT") {
+            r = short_iris(r);
+        }
         let t = local(r.shape().unwrap());
         [[a, b], [b, a]].map(|w| {
             let plan = r.admit(r.verification_key).unwrap();

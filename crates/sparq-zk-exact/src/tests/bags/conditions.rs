@@ -142,6 +142,22 @@ fn short_iri_is_constrained() {
     outside(&r, &[&account(27)], ShortIri);
 }
 
+// One credential sorts by the subject words that the issuer signed. Several
+// credentials share only the short key of the term.
+#[test]
+fn subjects_of_several_credentials_need_short_iris() {
+    let q = "ASK { { SELECT ?s { ?s :amount ?x } ORDER BY ?s LIMIT 1 } FILTER(BOUND(?s)) }";
+    let doc = |i: u8, subject: &str| {
+        issue(NUMERIC_SCHEMA, i, "Alex Example", &format!("<{subject}> <urn:payments:amount> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"))
+    };
+    let long = doc(1, &format!("urn:{}", "s".repeat(36)));
+    check(&admitted(q, 1, NUMERIC_SCHEMA, &[]), &[&long]);
+    let r = admitted(q, 2, NUMERIC_SCHEMA, &[ShortIri]);
+    let (a, b) = (doc(1, "urn:s2"), doc(2, "urn:s1"));
+    check(&r, &[&a, &b]);
+    outside(&r, &[&long, &b], ShortIri);
+}
+
 #[test]
 fn blank_choice_is_constrained() {
     let q = "ASK { { SELECT (MAX(?s) AS ?m) { ?s :account ?a } } FILTER(BOUND(?m)) }";

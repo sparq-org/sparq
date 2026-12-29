@@ -363,7 +363,10 @@ fn raw_prefix_iris_and_long_iri_copies_keep_the_compact_order() {
 fn a_primary_subject_key_does_not_replace_the_object_tie_break() {
     let doc = issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
     for (key, words) in [("?s ?x", 0), ("?x", columns::table::IRI_WORDS)] {
-        let r = numeric_request(&format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {key}"), 4);
+        let mut r = numeric_request(&format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {key}"), 4);
+        if words == 0 {
+            r = short_iris(r);
+        }
         let one = numeric_request(&r.query[PREFIX.len()..], 1).explain();
         assert_eq!(one.first_failure, None);
         assert_eq!(
@@ -814,7 +817,7 @@ fn object_copies_use_one_public_tie_or_one_signed_key() {
                 (" OFFSET 1", pairs),
             ] {
                 let q = format!("{query}{suffix}");
-                let plan = numeric_request(&q, 4).explain();
+                let plan = short_iris(numeric_request(&q, 4)).explain();
                 assert_eq!(plan.first_failure, None, "{q}");
                 assert_eq!(
                     plan.comparison_bits,
@@ -1038,7 +1041,7 @@ fn distinct_subject_cuts() {
             .rows;
         assert_eq!(full.len(), 3);
         for (end, start, stop) in [("", 0, 3), (" LIMIT 1", 0, 1), (" OFFSET 1", 1, 3)] {
-            let r = numeric_request(&format!("{q}{end}"), 2);
+            let r = short_iris(numeric_request(&format!("{q}{end}"), 2));
             let p = evaluate(&r, &[&x, &y]);
             compare(&r, &graph, &p);
             let reversed = evaluate(&r, &[&y, &x]);

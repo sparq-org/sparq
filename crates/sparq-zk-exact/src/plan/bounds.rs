@@ -315,6 +315,7 @@ struct Analysis<'a> {
     profile: u64,
     report: std::cell::RefCell<&'a mut ResourceReport>,
     conditional: bool,
+    single: bool,
 }
 // What the consumer of this node needs. A projection can hide a sort
 // operand without erasing its rank. A predicate can observe its input
@@ -390,6 +391,7 @@ pub(super) fn check(
     report: &mut ResourceReport,
     folded: bool,
     conditional: bool,
+    single: bool,
 ) -> Result<(Vec<bool>, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
@@ -404,6 +406,7 @@ pub(super) fn check(
         profile: program.profile,
         report: std::cell::RefCell::new(report),
         conditional,
+        single,
     };
     let mut vars = if folded {
         Domains::new()
@@ -970,8 +973,10 @@ impl Analysis<'_> {
                         a.ground_order.get_or_init(|| ());
                         value.blank = false;
                     }
-                    if a.subject_page(e)
-                        .is_some_and(|page| table::ordered_subject(page, self.profile))
+                    // Only one credential sorts by the signed subject words.
+                    if self.single
+                        && a.subject_page(e)
+                            .is_some_and(|page| table::ordered_subject(page, self.profile))
                     {
                         continue;
                     }
@@ -1236,6 +1241,7 @@ fn divisor_at_the_remainder_boundary() {
         profile: program.profile,
         report: std::cell::RefCell::new(&mut report),
         conditional: false,
+        single: true,
     };
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());
@@ -1262,6 +1268,7 @@ fn a_missing_domain_cannot_establish_tie_order() {
         profile: program.profile,
         report: std::cell::RefCell::new(&mut report),
         conditional: false,
+        single: true,
     };
     assert!(!program.output.is_empty());
     assert!(analysis

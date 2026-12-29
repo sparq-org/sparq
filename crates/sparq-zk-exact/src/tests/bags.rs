@@ -50,6 +50,11 @@ pub(crate) fn req(q: &str, slots: u8) -> Request {
     r.max_bytes = 1 << 20;
     r
 }
+// Several credentials order a subject by its short key.
+fn short_iris(mut r: Request) -> Request {
+    r.checks.conditions = vec![Condition::ShortIri];
+    r
+}
 fn evaluate(r: &Request, w: &[&Imported]) -> Relation {
     let plan = r
         .admit(r.verification_key)
