@@ -350,7 +350,7 @@
 //! under the opt-in `dispatch_ql` feature (and wholly deferred without it), and every
 //! uncertain case is a typed [`UnknownReason`].
 
-use crate::extract::{extract, extract_rewriting_bottom};
+use crate::extract::{extract, extract_rewriting_bottom, MAX_CE_DEPTH};
 use crate::model::{Axiom, ClassExpression, ObjectPropertyExpression, Ontology};
 use crate::owl2dl::entail::{annotation_properties, declarations, incomplete, misread};
 use crate::owl2dl::{self, entails, Consistency, Entailment, ExtractErrorKind, Reasoner};
@@ -1835,7 +1835,7 @@ fn roll_conclusion_anonymous(dict: &Dict, concl: &Ontology) -> Result<Vec<Axiom>
     let mut consumed: FxHashSet<Id> = FxHashSet::default();
     for &(property, source, target) in &top_edges {
         let mut visiting: FxHashSet<Id> = FxHashSet::default();
-        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed)?;
+        let filler = roll_bnode(dict, target, &types, &outgoing, &mut visiting, &mut consumed, 0)?;
         rolled.push(Axiom::ClassAssertion {
             class: ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
@@ -1870,7 +1870,14 @@ fn roll_bnode(
     outgoing: &FxHashMap<Id, Vec<(Id, Id)>>,
     visiting: &mut FxHashSet<Id>,
     consumed: &mut FxHashSet<Id>,
+    depth: usize,
 ) -> Result<ClassExpression, UnknownReason> {
+    if depth > MAX_CE_DEPTH {
+        return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
+            "anonymous individual {} is nested beyond the depth cap",
+            term_of(dict, b)
+        )));
+    }
     if !visiting.insert(b) {
         return Err(UnknownReason::ConclusionAnonymousIndividual(format!(
             "anonymous individual {} lies on a cycle (no tree-shaped roll-up)",
@@ -1892,7 +1899,7 @@ fn roll_bnode(
                     term_of(dict, target)
                 )));
             }
-            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed)?;
+            let filler = roll_bnode(dict, target, types, outgoing, visiting, consumed, depth + 1)?;
             members.push(ClassExpression::ObjectSomeValuesFrom(
                 ObjectPropertyExpression::ObjectProperty(property),
                 Box::new(filler),

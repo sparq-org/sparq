@@ -161,10 +161,12 @@ struct Extractor<'a> {
     structural_preds: FxHashSet<Id>,
     /// The `_:f xsd:facet value` nodes of `owl:withRestrictions` lists.
     facet_nodes: FxHashSet<Id>,
-    /// Decoded blank-node expressions with their provenance, size and height, so a node shared
-    /// by several axioms is decoded once and its copies are charged to [`MAX_EXPANSION`].
-    class_cache: FxHashMap<Id, Cached<ClassExpression>>,
-    range_cache: FxHashMap<Id, Cached<DataRange>>,
+    /// The blank-node expressions decoded so far. The second read of a node keeps the
+    /// expression, so further copies need no decoding. A node read once keeps nothing:
+    /// otherwise a nested expression would be held again at every level. Every read after
+    /// the first is charged to [`MAX_EXPANSION`].
+    class_cache: FxHashMap<Id, Option<Cached<ClassExpression>>>,
+    range_cache: FxHashMap<Id, Option<Cached<DataRange>>>,
     /// Heads of the RDF lists read so far; reading one again copies it and is charged.
     lists_read: FxHashSet<Id>,
     /// The head of the list each list cell read so far belongs to.
@@ -1067,10 +1069,12 @@ impl<'a> Extractor<'a> {
                 &[at],
             ));
         }
-        if let Some(&(_, size, height)) = self.class_cache.get(&node) {
+        if let Some(Some((_, size, height))) = self.class_cache.get(&node) {
             // Charge before copying, so an over-budget copy is never made.
+            let (size, height) = (*size, *height);
             self.charge(size, depth + height, at)?;
-            return Ok(self.class_cache[&node].0.clone());
+            let kept = self.class_cache[&node].as_ref();
+            return Ok(kept.expect("matched above").0.clone());
         }
         if depth > MAX_DEPTH {
             return Err(self.err(
@@ -1089,11 +1093,16 @@ impl<'a> Extractor<'a> {
         let r = self.class_blank(node, at, depth);
         self.visiting.remove(&node);
         let r = r?;
-        let (size, height) = class_size(&r.0);
-        // A first decode builds no more than its own triples; only copies are charged.
-        self.charge(0, depth, at)?;
-        self.class_cache
-            .insert(node, (r.clone(), size + r.1.len(), height));
+        if self.class_cache.contains_key(&node) {
+            let (size, height) = class_size(&r.0);
+            let size = size + r.1.len();
+            self.charge(size, depth + height, at)?;
+            self.class_cache
+                .insert(node, Some((r.clone(), size, height)));
+        } else {
+            // A first decode builds no more than its own triples; only copies are charged.
+            self.class_cache.insert(node, None);
+        }
         Ok(r)
     }
 
@@ -1443,10 +1452,12 @@ impl<'a> Extractor<'a> {
                 &[at],
             ));
         }
-        if let Some(&(_, size, height)) = self.range_cache.get(&node) {
+        if let Some(Some((_, size, height))) = self.range_cache.get(&node) {
             // Charge before copying, so an over-budget copy is never made.
+            let (size, height) = (*size, *height);
             self.charge(size, depth + height, at)?;
-            return Ok(self.range_cache[&node].0.clone());
+            let kept = self.range_cache[&node].as_ref();
+            return Ok(kept.expect("matched above").0.clone());
         }
         if depth > MAX_DEPTH {
             return Err(self.err(
@@ -1461,11 +1472,16 @@ impl<'a> Extractor<'a> {
         let r = self.data_range_blank(node, at, depth);
         self.visiting.remove(&node);
         let r = r?;
-        let (size, height) = range_size(&r.0);
-        // A first decode builds no more than its own triples; only copies are charged.
-        self.charge(0, depth, at)?;
-        self.range_cache
-            .insert(node, (r.clone(), size + r.1.len(), height));
+        if self.range_cache.contains_key(&node) {
+            let (size, height) = range_size(&r.0);
+            let size = size + r.1.len();
+            self.charge(size, depth + height, at)?;
+            self.range_cache
+                .insert(node, Some((r.clone(), size, height)));
+        } else {
+            // A first decode builds no more than its own triples; only copies are charged.
+            self.range_cache.insert(node, None);
+        }
         Ok(r)
     }
 

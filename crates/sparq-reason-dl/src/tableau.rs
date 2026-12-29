@@ -358,10 +358,9 @@
 
 use crate::extract::ExtractError;
 use crate::model::{Axiom, ClassExpression, Ontology};
-use crate::nnf::{is_nnf, nnf, nnf_complement, subexpression_closure};
+use crate::nnf::{closure_refs, is_nnf, nnf, nnf_complement};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
-use std::borrow::Cow;
 use std::num::NonZeroUsize;
 
 type Dep = crate::dependency::Dep<usize>;
@@ -527,6 +526,7 @@ type ConceptId = u32;
 /// The decomposed shape of an interned NNF concept. Children are interned ids, so the
 /// completion rules never re-examine expression trees (and can never mint a concept
 /// outside the pre-interned closure — termination step 1).
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Shape {
     /// A named class and its complement, if interned.
     Atom(Option<ConceptId>),
@@ -547,13 +547,22 @@ enum Shape {
     ForAll(Id, ConceptId),
 }
 
+/// What makes two concepts the same. Children are ids, so the table stays linear in the
+/// number of distinct concepts however deep they nest.
+#[derive(PartialEq, Eq, Hash)]
+enum Key {
+    Class(Id),
+    /// Any shape but [`Shape::Atom`], which does not name its class.
+    Shape(Shape),
+}
+
 /// The preprocessed, immutable constraint system one tableau run works over.
 #[derive(Default)]
 struct System {
     /// Interned concept shapes; `ConceptId` indexes this.
     shapes: Vec<Shape>,
-    /// Expression → id for structural deduplication during preprocessing only.
-    ids: FxHashMap<ClassExpression, ConceptId>,
+    /// Structural deduplication, during preprocessing only.
+    ids: FxHashMap<Key, ConceptId>,
     /// Internalised GCI constraints `Uᵢ`, deduplicated, in axiom order.
     universals: Vec<ConceptId>,
     /// Strict super-roles per role (transitive closure of `rdfs:subPropertyOf`);
@@ -571,27 +580,20 @@ struct System {
 }
 
 impl System {
-    /// Only the closure cross-check and the ∀₊ worklist need the expression
-    /// trees after interning. Otherwise the concept table alone suffices.
+    /// Interns a normalised tree. Only the closure cross-check keeps the tree itself.
     fn seed(&mut self, ce: ClassExpression, seeds: &mut Vec<ClassExpression>) -> ConceptId {
-        if cfg!(debug_assertions) || cfg!(feature = "dl_transitive") {
-            let cid = self.intern(Cow::Borrowed(&ce));
+        let cid = self.intern(&ce);
+        if cfg!(debug_assertions) {
             seeds.push(ce);
-            cid
-        } else {
-            // Reuse the normalised tree as the interner key.
-            self.intern(Cow::Owned(ce))
         }
+        cid
     }
 
     /// Intern an NNF class expression, recursively interning its subexpressions.
-    fn intern(&mut self, ce: Cow<'_, ClassExpression>) -> ConceptId {
-        if let Some(&id) = self.ids.get(ce.as_ref()) {
-            return id;
-        }
-        let mut child = |m: &ClassExpression| self.intern(Cow::Borrowed(m));
-        let shape = match ce.as_ref() {
-            ClassExpression::Class(_) => Shape::Atom(None),
+    fn intern(&mut self, ce: &ClassExpression) -> ConceptId {
+        let mut child = |m: &ClassExpression| self.intern(m);
+        let shape = match ce {
+            ClassExpression::Class(id) => return self.intern_key(Key::Class(*id)),
             ClassExpression::Thing => Shape::Top,
             ClassExpression::Nothing => Shape::Bottom,
             ClassExpression::ObjectIntersectionOf(members) => {
@@ -614,6 +616,17 @@ impl System {
                 Shape::ForAll(p.named(), child(filler))
             }
         };
+        self.intern_key(Key::Shape(shape))
+    }
+
+    fn intern_key(&mut self, key: Key) -> ConceptId {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let shape = match &key {
+            Key::Class(_) => Shape::Atom(None),
+            Key::Shape(shape) => shape.clone(),
+        };
         let id = self.shapes.len() as ConceptId;
         if let Shape::NegAtom(atom) = &shape {
             let Shape::Atom(complement) = &mut self.shapes[*atom as usize] else {
@@ -622,7 +635,7 @@ impl System {
             *complement = Some(id);
         }
         self.shapes.push(shape);
-        self.ids.insert(ce.into_owned(), id);
+        self.ids.insert(key, id);
         id
     }
 
@@ -1002,6 +1015,18 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
         forest.nodes.push(Node::default());
     }
 
+    // §3 step 1, enforced structurally: the interner holds EXACTLY the (NNF)
+    // subexpression closure of the seeds, and expansion below moves only indices.
+    debug_assert!(
+        seeds.iter().all(is_nnf),
+        "preprocessing must emit NNF seeds"
+    );
+    debug_assert_eq!(
+        closure_refs(&seeds).len(),
+        sys.shapes.len(),
+        "interned table must equal the subexpression closure of the seeds"
+    );
+
     // sq-zfwzq (opt-in `dl_transitive`): pre-intern the ∀₊-closure `sub⁺(O)` and
     // build the ∀₊-propagation table (module docs §5a). For every `∀R.C` in the closure and
     // every transitive `T ⊑* R`, the ∀₊-rule may add `∀T.C`, so that concept must be part of
@@ -1009,39 +1034,25 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
     // move only indices). Generated `∀T.C` concepts are themselves processed (their own
     // table entries: `T' ⊑* T` transitive), to the finite fixpoint argued in §5a — at most
     // one `∀T.C` per (transitive role, ∀-filler) pair. Deterministic: the transitive roles
-    // are scanned in ascending id order and the worklist order is derived from the
-    // deterministic first-visit preorder of `subexpression_closure`.
+    // are scanned in ascending id order and the worklist starts in interning order.
     #[cfg(feature = "dl_transitive")]
     {
         let mut trans_sorted: Vec<Id> = sys.transitive_roles.iter().copied().collect();
         trans_sorted.sort_unstable();
         if !trans_sorted.is_empty() {
-            let mut work: Vec<ClassExpression> = subexpression_closure(&seeds)
-                .into_iter()
-                .filter(|ce| matches!(ce, ClassExpression::ObjectAllValuesFrom(_, _)))
-                .collect();
-            let mut processed: FxHashSet<ConceptId> = FxHashSet::default();
-            while let Some(ce) = work.pop() {
-                let ClassExpression::ObjectAllValuesFrom(p, filler) = &ce else {
-                    unreachable!("the ∀₊ worklist holds only ∀-concepts");
-                };
-                let parent = sys.ids[&ce]; // already interned (closure member)
-                if !processed.insert(parent) {
+            let mut work: Vec<ConceptId> = (0..sys.shapes.len() as ConceptId).collect();
+            while let Some(parent) = work.pop() {
+                let Shape::ForAll(r, filler) = sys.shapes[parent as usize] else {
                     continue;
-                }
-                let r = p.named();
+                };
                 let mut entries: Vec<(Id, ConceptId)> = Vec::new();
                 for &t in &trans_sorted {
                     if sys.is_subrole(t, r) {
-                        let all_t = ClassExpression::only(t, filler.as_ref().clone());
-                        let known = sys.ids.contains_key(&all_t);
-                        let tid = sys.intern(Cow::Borrowed(&all_t));
-                        if !known {
-                            // A genuinely new concept: keep the §3-step-1 cross-check exact
-                            // (its own subexpressions — the filler — are already interned)
-                            // and process it for its own ∀₊ entries.
-                            seeds.push(all_t.clone());
-                            work.push(all_t);
+                        let known = sys.shapes.len();
+                        let tid = sys.intern_key(Key::Shape(Shape::ForAll(t, filler)));
+                        if sys.shapes.len() > known {
+                            // A new concept needs its own ∀₊ entries.
+                            work.push(tid);
                         }
                         entries.push((t, tid));
                     }
@@ -1053,20 +1064,8 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
         }
     }
 
-    // §3 step 1, enforced structurally: the interner now holds EXACTLY the (NNF)
-    // subexpression closure of the seeds, and expansion below moves only indices.
-    debug_assert!(
-        seeds.iter().all(is_nnf),
-        "preprocessing must emit NNF seeds"
-    );
-    debug_assert_eq!(
-        subexpression_closure(&seeds).len(),
-        sys.shapes.len(),
-        "interned table must equal the subexpression closure of the seeds"
-    );
-
-    // Expansion uses only interned ids. Release the expression trees before
-    // allocating successors and choice points.
+    // Expansion uses only interned ids. Release the keys before allocating successors
+    // and choice points.
     sys.ids = FxHashMap::default();
     (sys, forest, seed_clash)
 }
