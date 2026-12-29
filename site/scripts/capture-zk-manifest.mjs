@@ -36,13 +36,9 @@ const outPath = join(here, "..", "public", "zk", "car-hire-manifest.json");
 const PROOF_OPTIONS = { verifierTarget: "evm" };
 const CAPTURED_AGE = 30;
 const AGE_THRESHOLD = 25;
-// `operand_enc` for `"30"^^xsd:integer`, the SAME committed anchor the page ships in
-// AGE_OPERAND_ENC[30] (precomputed natively via encode_int_literal). It binds the
-// hidden age digits to the committed credential. DRIFT GUARD (sq-1s2.4): pinned
-// against the native encoder by crates/sparq-zk-compose/tests/site_age_enc_drift.rs —
-// on a circuit/encoder bump that test fails RED with the regenerated value to paste.
-const OPERAND_ENC =
-  "0x132fa587351bf3f12fd3cbed64d5526f28791099d1d40870f94595873c78fa72";
+// Written by the native encoder, and shared with the live page (src/lib/zk-prover.ts).
+// It binds the age digits to the committed credential.
+const operandEncPath = join(here, "..", "src", "data", "zk-age-operand-enc.generated.json");
 
 function ageDigits(age) {
   const s = String(age).padStart(2, "0");
@@ -51,6 +47,8 @@ function ageDigits(age) {
 
 async function main() {
   const circuit = JSON.parse(await readFile(circuitPath, "utf8"));
+  const operandEnc = JSON.parse(await readFile(operandEncPath, "utf8"))[CAPTURED_AGE];
+  if (!operandEnc) throw new Error(`${operandEncPath} has no encoding for age ${CAPTURED_AGE}`);
   const { Noir } = await import("@noir-lang/noir_js");
   const bb = await import("@aztec/bb.js");
 
@@ -59,7 +57,7 @@ async function main() {
 
   const inputs = {
     challenge: "0x1",
-    operand_enc: OPERAND_ENC,
+    operand_enc: operandEnc,
     op: "3", // OP_GE
     bound: String(AGE_THRESHOLD),
     expected: CAPTURED_AGE >= AGE_THRESHOLD,
