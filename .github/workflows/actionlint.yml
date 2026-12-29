@@ -16,12 +16,6 @@ on:
       - ".github/workflows/**"
       - ".github/actions/**"
       - ".github/actionlint.yaml"
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/**"
-      - ".github/actions/**"
-      - ".github/actionlint.yaml"
   workflow_dispatch:
 
 permissions:
@@ -29,14 +23,14 @@ permissions:
 
 concurrency:
   group: actionlint-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   actionlint:
     name: actionlint
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-actionlint', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-actionlint', github.run_id) }}
       queue: max
     timeout-minutes: 10
     steps:

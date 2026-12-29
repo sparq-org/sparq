@@ -7,22 +7,18 @@
 # credential gap must never redden the engine's merge gate."
 # Job names contain "advisory" and are declared in .github/advisory-registry.json.
 #
-# Triggers: push/PR changes to deploy/terraform/**, or workflow_dispatch.
+# Triggers: merges that change deploy/terraform/** (ci/post-merge.toml), or workflow_dispatch.
 # No cloud credentials required — static analysis only.
 
 name: terraform lint (advisory)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "deploy/terraform/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per PR or branch and event; a newer push cancels the superseded run.
+# One run at a time per ref; a newer one replaces a waiting one.
 concurrency:
   group: deploy-terraform-lint-${{ github.ref }}
   cancel-in-progress: false
@@ -35,7 +31,7 @@ jobs:
     name: secret-literal grep (advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-secret-grep-advisory', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-secret-grep-advisory', github.run_id) }}
       queue: max
     steps:
       - name: Checkout
@@ -97,7 +93,7 @@ jobs:
     name: terraform validate (advisory)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-7' || format('{0}-terraform-validate-advisory-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-7' || format('{0}-terraform-validate-advisory-{1}', github.run_id, strategy.job-index) }}
       queue: max
     strategy:
       fail-fast: false

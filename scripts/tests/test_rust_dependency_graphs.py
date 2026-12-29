@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -155,12 +156,21 @@ class GraphCoverage(unittest.TestCase):
         self.assertTrue(guests <= set(map(str, gate.MANIFESTS)))
         for manifest in gate.MANIFESTS[1:]:
             lock = gate.tomllib.loads((REPO / manifest.with_name("Cargo.lock")).read_text())
-            selected = {p["name"]: p for p in lock["package"] if p["name"] in gate.SDK_PATCHES}
+            packages = [p for p in lock["package"] if p["name"] in gate.SDK_PATCHES]
+            if str(manifest) == "proof-methods/Cargo.toml":
+                # The exact prover uses registry Arkworks. Two crate names
+                # overlap the older vendored SDK, but no SDK patch belongs here.
+                self.assertCountEqual([p["name"] for p in packages],
+                                      ["ark-crypto-primitives", "ark-relations"])
+                for package in packages:
+                    self.assertEqual(package["source"], "registry+https://github.com/rust-lang/crates.io-index")
+                    self.assertIn("checksum", package)
+                    self.assertNotEqual(package["version"], gate.SDK_PATCHES[package["name"]])
+                continue
+            selected = {p["name"]: p for p in packages}
             expected = set(gate.SDK_PATCHES)
             if str(manifest) in guests:
                 expected -= {"risc0-build", "rzup"}
-            if str(manifest) == "proof-methods/Cargo.toml":
-                expected = set()  # No zkVM SDK in the proof-methods graph.
             self.assertEqual(set(selected), expected)
             for name, package in selected.items():
                 self.assertEqual(package["version"], gate.SDK_PATCHES[name])
@@ -169,9 +179,12 @@ class GraphCoverage(unittest.TestCase):
 
     def test_workflow_selector_and_watchdog_cover_nested_locks(self):
         workflow = (REPO / ".github/workflows/supply-chain.yml").read_text()
-        # The workflow runs on every push to main and nightly (no path filter), so
+        # The workflow runs on main after every change and nightly (no path filter), so
         # every nested lock is covered by the graph actions below.
-        self.assertIn("  push:\n    branches: [main]", workflow)
+        table = tomllib.loads((REPO / "ci/post-merge.toml").read_text(encoding="utf-8"))
+        self.assertEqual([set(suite) for suite in table["suite"]
+                          if suite["workflow"] == "supply-chain.yml"], [{"workflow", "hours"}])
+        self.assertIn("  schedule:\n", workflow)
         self.assertNotIn("    paths:", workflow)
         for action in ["deny-integrity", "deny-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy"]:
             self.assertIn(f"scripts/rust-dependency-graphs.py {action}", workflow)
