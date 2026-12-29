@@ -183,6 +183,10 @@ jobs:
           else
             echo "no manifest, no lock and not the check itself changed"
           fi
+      # Counts that any new crate, attribute or test moves. A stale one fails the site build
+      # and the documentation checks of every later change. Reads files only.
+      - name: The recorded counts match their sources
+        run: python3 scripts/verify-paper-evidence.py
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.
