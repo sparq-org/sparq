@@ -501,6 +501,15 @@ async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
         (ENV_SNAPSHOT_TOKEN, TOKEN),
     ])
     .unwrap();
+    drain_with_a_snapshot_in_progress(cfg).await;
+    #[cfg(feature = "blob-object")]
+    {
+        let (dir, bucket) = (Directory::new(), Directory::new());
+        drain_with_a_snapshot_in_progress(bucket_config(&dir, &bucket)).await;
+    }
+}
+
+async fn drain_with_a_snapshot_in_progress(cfg: StorageConfig) {
     let (index, _blobs) = cfg.open_embedded().await.unwrap();
     let mut shutdown = StorageShutdown::default();
     shutdown.retain(&cfg, &index);
@@ -523,7 +532,7 @@ async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
         }
         assert!(finished.len() < 100, "no snapshot was ever in progress");
     };
-    let snapshots = dir.0.join("snapshots");
+    let snapshots = cfg.data_dir.as_ref().unwrap().join("snapshots");
     let checkpoint = async {
         let published = fs::read_dir(&snapshots)?.all(|entry| {
             !entry
@@ -569,4 +578,144 @@ async fn drain_waits_for_a_snapshot_in_progress_and_refuses_later_ones() {
         .collect();
     finished.push(id);
     assert_eq!(names, finished.into_iter().collect());
+}
+
+/// A writer whose blobs, and so whose stored key lists, are in `bucket`.
+#[cfg(feature = "blob-object")]
+fn bucket_config(data: &Directory, bucket: &Directory) -> StorageConfig {
+    let url = url::Url::from_directory_path(&bucket.0).unwrap();
+    config(&[
+        (ENV_DATA_DIR, data.0.to_str().unwrap()),
+        (ENV_BLOB_URL, url.as_str()),
+        (ENV_SNAPSHOT_TOKEN, TOKEN),
+    ])
+    .unwrap()
+}
+
+#[cfg(feature = "blob-object")]
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "blob-object")]
+#[tokio::test]
+async fn a_writer_without_the_snapshot_directories_keeps_their_bytes_until_they_are_forgotten() {
+    let bucket = Directory::new();
+    let old_host = Directory::new();
+    let cfg = bucket_config(&old_host, &bucket);
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let store = CompositeStore::new(index.clone(), SharedStore::new(raw));
+    let mut taken = Vec::new();
+    for body in ["one", "two"] {
+        let meta = store.write(DOC, body.into(), "text/plain").await.unwrap();
+        let app = cfg.with_snapshot_route(Router::new(), index.clone());
+        taken.push((take(app).await, meta.blob_key));
+    }
+    drop((store, index));
+    let [(first, one), (second, two)] = taken.try_into().unwrap();
+
+    // Another host continues from the index alone.
+    let host = Directory::new();
+    copy_dir(&old_host.0.join("index"), &host.0.join("index"));
+    fs::copy(old_host.0.join("format.json"), host.0.join("format.json")).unwrap();
+    let cfg = bucket_config(&host, &bucket);
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let three = store
+        .write(DOC, "three".into(), "text/plain")
+        .await
+        .unwrap();
+    store.delete(DOC, None).await.unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 0);
+    assert!(!blobs.exists(&three.blob_key).await.unwrap());
+    for key in [&one, &two] {
+        assert!(blobs.exists(key).await.unwrap());
+    }
+    // Only a stopped writer can forget.
+    assert_eq!(
+        cfg.forget_snapshot(&second).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop((store, index, blobs));
+
+    // A snapshot from the old host restores here.
+    fs::create_dir(host.0.join("snapshots")).unwrap();
+    let copied = host.0.join("snapshots").join(&first);
+    copy_dir(&old_host.0.join("snapshots").join(&first), &copied);
+    cfg.restore_snapshot(&first).await.unwrap();
+
+    for (id, reason) in [
+        (first.as_str(), "out of `snapshots/`"),
+        ("1", "no key list"),
+        ("../x", "no key list"),
+    ] {
+        let error = cfg.forget_snapshot(id).await.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+    cfg.forget_snapshot(&second).await.unwrap();
+    assert!(cfg.forget_snapshot(&second).await.is_err());
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 1);
+    assert!(blobs.exists(&one).await.unwrap());
+    assert!(!blobs.exists(&two).await.unwrap());
+    let store = CompositeStore::new(index, blobs);
+    assert_eq!(store.read(DOC).await.unwrap().body, "one");
+}
+
+#[cfg(feature = "blob-object")]
+#[tokio::test]
+async fn a_writer_does_not_start_without_every_stored_key_list() {
+    let bucket = Directory::new();
+    let data = Directory::new();
+    let cfg = bucket_config(&data, &bucket);
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let store = CompositeStore::new(index.clone(), SharedStore::new(raw));
+    store.write(DOC, "one".into(), "text/plain").await.unwrap();
+    let first = index.snapshot().await.unwrap();
+    store.write(DOC, "two".into(), "text/plain").await.unwrap();
+    let second = index.snapshot().await.unwrap();
+    drop((store, index));
+
+    let lists = bucket.0.join("pins");
+    let whole = fs::read(lists.join(&first)).unwrap();
+    let other = fs::read(lists.join(&second)).unwrap();
+    for (id, list, reason) in [
+        // Cut between two lines, or before the checksum's end.
+        (&first, &whole[..65], "checksum mismatch"),
+        (&first, &whole[..10], "not a key list"),
+        (&first, b"\xff\n", "not a key list"),
+        (&first, &other, "differs from the snapshot"),
+        (&"5".to_owned(), &whole[..65], "checksum mismatch"),
+    ] {
+        fs::write(lists.join(id), list).unwrap();
+        let error = cfg.open_embedded().await.err().unwrap().to_string();
+        assert!(error.contains(reason) && error.contains(id), "{error}");
+    }
+    // A snapshot in this directory can store its list again.
+    fs::remove_file(lists.join("5")).unwrap();
+    fs::remove_file(lists.join(&first)).unwrap();
+    drop(cfg.open_embedded().await.unwrap());
+    assert_eq!(fs::read(lists.join(&first)).unwrap(), whole);
+}
+
+#[cfg(feature = "blob-object")]
+#[tokio::test]
+async fn only_a_writer_on_the_object_backend_can_forget_a_snapshot() {
+    let dir = Directory::new();
+    let cfg = dir.config();
+    let (index, _blobs) = cfg.open_embedded().await.unwrap();
+    let id = index.snapshot().await.unwrap();
+    drop(index);
+    let error = cfg.forget_snapshot(&id).await.unwrap_err().to_string();
+    assert!(error.contains(ENV_BLOB_URL), "{error}");
 }

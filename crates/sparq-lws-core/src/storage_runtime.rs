@@ -658,8 +658,23 @@ impl StorageConfig {
     pub async fn open_embedded(
         &self,
     ) -> io::Result<(sparq_lws_core::store::EmbeddedSparqClient, NativeBlobs)> {
-        self.open_embedded_with(self.has_data_dir(), |path| self.native_blobs(path))
-            .await
+        let (client, blobs) = self
+            .open_embedded_with(self.has_data_dir(), |path| self.native_blobs(path))
+            .await?;
+        // Before anything can delete a blob. A replica deletes none.
+        #[cfg(feature = "blob-object")]
+        if let (NativeBlobs::Object(blobs), false) = (&blobs, self.is_replica()) {
+            let elsewhere = client.share_snapshot_pins(blobs.0.clone()).await?;
+            if !elsewhere.is_empty() {
+                eprintln!(
+                    "  STORAGE: the blob store keeps the bytes of snapshots that are not in this \
+                     data directory: {}. Run `sparq-lws-core forget-snapshot <timestamp>` for \
+                     each that is no longer needed.",
+                    elsewhere.join(", ")
+                );
+            }
+        }
+        Ok((client, blobs))
     }
 
     #[cfg(feature = "embedded-sparq")]

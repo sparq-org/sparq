@@ -105,6 +105,23 @@ async fn listing_is_lazy_and_late_page_errors_are_opaque() {
 }
 
 #[tokio::test]
+async fn an_error_on_a_late_page_fails_the_whole_listing_of_key_lists() {
+    use object_store::ObjectStoreExt;
+    let raw = object_store::memory::InMemory::new();
+    let path = Path::from("blobs/pins/1");
+    raw.put(&path, bytes::Bytes::new().into()).await.unwrap();
+    let store = ObjectBlobStore::new(
+        Arc::new(Probe {
+            meta: raw.head(&path).await.unwrap(),
+            polls: Arc::new(AtomicUsize::new(0)),
+        }),
+        "blobs",
+    )
+    .unwrap();
+    assert_eq!(store.key_list_ids().await, Err(Error::Backend));
+}
+
+#[tokio::test]
 async fn invalid_keys_never_reach_the_backend() {
     use object_store::ObjectStoreExt;
     let raw = object_store::memory::InMemory::new();

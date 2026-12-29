@@ -2,8 +2,8 @@
 # A shared durable index for N instances of the Solid/LWS server (sq-54zxy)
 
 > **Status: DESIGN RECORD, partly built.** The first slice (§6.1 to §6.8) is built behind the
-> `log-shipping` feature of `sparq-core` and `sparq-lws-core`. The planned handover (§6.9) and
-> stages 2 and 3 (§7, §8) are not built.
+> `log-shipping` feature of `sparq-core` and `sparq-lws-core`. Of the planned handover (§6.9),
+> the snapshot pins in the blob store are built. Its commands and stages 2 and 3 (§7, §8) are not.
 >
 > Issue: **#3212** · Blocks: phase P2b of **#7187** (list of P2b items in **#7190**) ·
 > Origin: **#1248** item 4 · Related: **#918** (backup, change stream, point-in-time
@@ -646,14 +646,14 @@ replica at the published position could take over, but two things are not in its
 
 **Snapshot pins.** The writer knows from its own `snapshots/` directory which bytes a retained
 snapshot needs. A new writer without them would delete those bytes, and the snapshots could never
-be restored. So the pins move to where any writer can read them. From this task on, every writer
+be restored. So the pins are where any writer can read them. This part is built: every writer
 on the object backend, shipping or not, stores the checksummed key list of a snapshot as
 `pins/<id>` in the blob store, which the blob listing already passes over, **before** the snapshot
-is acknowledged. At start it stores the lists that its local snapshots still lack, then pins every
-list found there. If it cannot read them all it refuses to start. Only `forget-snapshot <id>`, run
-after the snapshot directory is moved away, removes a list, with effect from the next start. It is
-also how to remove the list of a snapshot that failed after the list was stored. It refuses a
-`root-replica` directory, so no list goes between a handover and `promote`. The directories stay on the old host; to restore one on the new host, copy it there. An older build
+is published. At start it stores the lists that its local snapshots still lack, then pins every
+list found there. If it cannot read them all it refuses to start. Only `forget-snapshot <id>`
+removes a list. It runs on the stopped writer, under the index lock, after the snapshot directory is
+moved away. It is also how to remove the list of a snapshot that failed after the list was stored. It
+refuses a `root-replica` directory, so no list goes between a handover and `promote`. The directories stay on the old host; to restore one on the new host, copy it there. An older build
 reads only its own directory, so copy all of them before a return to one.
 
 **The other replicas.** The new writer has no ship log, so its first entry applies to the published
@@ -872,7 +872,7 @@ others and may start at any time, but must be merged before task 5.
 | 4 | `sparq-lws-core` | One reclaim queue with a delay for **every** byte deletion, the reconciler's included, and a start-up pass in Solid mode. Default zero. Test 15 | – |
 | 5 | `sparq-lws-core` | Writer side: the setting, the two routes with their own token, the fingerprint, snapshots marked as images, restore, metrics. Tests 2 and 8 again, over HTTP | 2, 4 |
 | 6 | `sparq-lws-core` | Replica mode on the object backend: bootstrap command, pull loop, strict reads, refusal of writes, fingerprint check, `e1-` refusal, query deadline, `503` for missing bytes and failed reads, start-up checks, deployment guide and `SKILL.md`. Tests 16 to 25 | 3, 4, 5 |
-| 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover: snapshot lists in the blob store **first**, then the commands of §6.9 with the tests there | 6 |
+| 7 | `sparq-core`, `sparq-lws-core`, `sparq-lws-blob-object` | Planned handover: snapshot lists in the blob store **first** (built), then the commands of §6.9 with the tests there | 6 |
 | 8 | `sparq-lws-core` | Snapshot download route, and a bootstrap into a new directory while the process runs | 6 |
 | 9 | `sparq-lws-core` | Bounded mode and position tokens. Tests: refusal at the limit, a suspended clock, a wall clock that jumps, and a token from before a writer restart, a restore and a bootstrap | 6 |
 | 10 | `sparq-lws-core` | Notifications from applied frames; list the multi-commit LWS operations, then replicas in LWS mode | 6 |

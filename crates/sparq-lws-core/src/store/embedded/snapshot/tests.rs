@@ -1,4 +1,4 @@
-use super::{fs, EmbeddedSparqClient, Graph, Path};
+use super::{fs, EmbeddedSparqClient, Graph, Path, Snapshots, SparqError};
 use crate::store::{blob_fs::FsBlobStore, *};
 use bytes::Bytes;
 
@@ -378,4 +378,196 @@ async fn sweep_sees_the_commit_a_cancelled_write_had_queued() {
     assert_eq!((report.deleted, report.skipped_revalidated), (0, 1));
     let store = CompositeStore::new(index, blobs);
     assert_eq!(store.read(DOC).await.unwrap().body, "kept");
+}
+
+fn snapshots(data: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(data.join("snapshots")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// Other jobs run between the copy and its rename, while the key list is stored.
+#[tokio::test]
+async fn bytes_of_an_unpublished_copy_stay_until_it_is_published_or_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let (index, blobs) = open(temp.path());
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let lifecycle = index.lifecycle.clone();
+    let mut published = Vec::new();
+    for publish in [false, true] {
+        let old = store
+            .write(DOC, Bytes::from_static(b"old"), "text/plain")
+            .await
+            .unwrap();
+        let staged = index.snapshot_job(Snapshots::stage).await.unwrap();
+        let id = staged.id.clone();
+        store.delete(DOC, None).await.unwrap();
+        reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap();
+        assert!(blobs.exists(&old.blob_key).unwrap());
+        if publish {
+            index
+                .snapshot_job(move |snapshots, _| snapshots.publish(&staged))
+                .await
+                .unwrap();
+            published.push(id);
+        } else {
+            let failed: Result<(), _> = Err(SparqError::NotFound);
+            let snapshots = lifecycle.snapshots.as_ref().unwrap();
+            assert!(snapshots.or_abandon(&id, failed).is_err());
+        }
+        assert_eq!(snapshots(temp.path()), published);
+        reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap();
+        assert_eq!(blobs.exists(&old.blob_key).unwrap(), publish);
+    }
+    drop((store, index, blobs, lifecycle));
+    let restored = restore(temp.path(), &published[0]);
+    assert_eq!(restored.read(DOC).await.unwrap().body, "old");
+}
+
+#[cfg(feature = "log-shipping")]
+#[tokio::test]
+async fn the_newest_shipping_image_stays_newest_when_an_older_one_is_published_after_it() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("format.json"), b"{}").unwrap();
+    let index = EmbeddedSparqClient::open_shipping_writer(temp.path(), Default::default()).unwrap();
+    let first = index.snapshot_job(Snapshots::stage).await.unwrap();
+    let second = index.snapshot_job(Snapshots::stage).await.unwrap();
+    let ids = [first.id.clone(), second.id.clone()];
+    for staged in [second, first] {
+        index
+            .snapshot_job(move |snapshots, _| snapshots.publish(&staged))
+            .await
+            .unwrap();
+        assert_eq!(index.latest_shipping_image().unwrap().0, ids[1]);
+    }
+    assert_eq!(snapshots(temp.path()), ids);
+}
+
+#[cfg(feature = "blob-object")]
+mod lists {
+    use super::*;
+    use crate::store::blob_object::{ObjectBlobAdapter, ObjectBlobStore};
+
+    fn objects(dir: &Path) -> ObjectBlobStore {
+        let url = url::Url::from_directory_path(dir).unwrap();
+        ObjectBlobStore::from_url(url.as_str(), std::iter::empty::<(&str, &str)>()).unwrap()
+    }
+
+    fn index(data: &Path) -> EmbeddedSparqClient {
+        fs::write(data.join("format.json"), b"{}").unwrap();
+        EmbeddedSparqClient::open_data_dir(data).unwrap()
+    }
+
+    /// What `pins/<id>` must hold for the snapshot `id` in `data`.
+    fn expected(data: &Path, id: &str) -> Vec<u8> {
+        let dir = data.join("snapshots").join(id);
+        let mut list = fs::read(dir.join("blob-keys.sha256")).unwrap();
+        list.push(b'\n');
+        list.extend(fs::read(dir.join("blob-keys.txt")).unwrap());
+        list
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_published_only_once_its_key_list_is_stored() {
+        let (data, bucket) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let index = index(data.path());
+        let lists = objects(bucket.path());
+        assert!(index
+            .share_snapshot_pins(lists.clone())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(index.share_snapshot_pins(lists.clone()).await.is_err());
+        let blobs = ObjectBlobAdapter(lists.clone());
+        let store = CompositeStore::new(index.clone(), blobs.clone());
+        let old = store
+            .write(DOC, Bytes::from_static(b"old"), "text/plain")
+            .await
+            .unwrap();
+        // Nothing can be created below a regular file.
+        fs::write(bucket.path().join("pins"), b"").unwrap();
+        let error = index.snapshot().await.unwrap_err().to_string();
+        assert!(error.contains("key list of snapshot"), "{error}");
+        assert!(snapshots(data.path()).is_empty());
+        store
+            .write(DOC, Bytes::from_static(b"new"), "text/plain")
+            .await
+            .unwrap();
+        reconcile_orphans(&index, &blobs, &SWEEP_NOW).await.unwrap();
+        assert!(!blobs.exists(&old.blob_key).await.unwrap());
+
+        fs::remove_file(bucket.path().join("pins")).unwrap();
+        let id = index.snapshot().await.unwrap();
+        assert_eq!(snapshots(data.path()), [id.clone()]);
+        assert_eq!(lists.key_list_ids().await.unwrap(), [id.clone()]);
+        assert_eq!(
+            lists.key_list(&id).await.unwrap(),
+            expected(data.path(), &id)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_is_whole_when_its_caller_goes_away() {
+        let (data, bucket) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let index = index(data.path());
+        let lists = objects(bucket.path());
+        index.share_snapshot_pins(lists.clone()).await.unwrap();
+        {
+            let mut caller = Box::pin(index.snapshot());
+            assert!(futures_util::poll!(&mut caller).is_pending());
+        }
+        let published = tokio::time::timeout(STORE_CALL_TIMEOUT, async {
+            loop {
+                match snapshots(data.path()).as_slice() {
+                    [id] if !id.starts_with('.') => break id.clone(),
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .expect("the snapshot was not published");
+        assert_eq!(
+            lists.key_list(&published).await.unwrap(),
+            expected(data.path(), &published)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_stores_the_lists_it_lacks_and_reports_those_from_elsewhere() {
+        let (data, bucket) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lists = objects(bucket.path());
+        // An earlier build keeps snapshots without a stored list.
+        let index = index(data.path());
+        let earlier = index.snapshot().await.unwrap();
+        assert!(lists.key_list_ids().await.unwrap().is_empty());
+        drop(index);
+        for id in ["10", "9", "7"] {
+            lists
+                .put_key_list(id, super::super::encode_list(""))
+                .await
+                .unwrap();
+        }
+        // A stop can leave a list without its snapshot, or a copy without a list.
+        for id in ["7", "8"] {
+            fs::create_dir(data.path().join(format!("snapshots/.pending-{id}"))).unwrap();
+        }
+        let index = self::index(data.path());
+        assert_eq!(
+            index.share_snapshot_pins(lists.clone()).await.unwrap(),
+            ["7", "9", "10"]
+        );
+        assert_eq!(snapshots(data.path()), [earlier.clone()]);
+        let mut ids = lists.key_list_ids().await.unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, ["10", earlier.as_str(), "7", "9"]);
+        assert_eq!(
+            lists.key_list(&earlier).await.unwrap(),
+            expected(data.path(), &earlier)
+        );
+    }
 }

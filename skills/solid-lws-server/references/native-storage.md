@@ -291,7 +291,9 @@ The first encrypted start changes `format.json`, which must match exactly. Make 
    `blob-keys.sha256` checksum. Each line is one logical key, including any
    pool prefix. Leave all four together. The checksum detects a truncated
    manifest at boot. Directories named `.pending-*` are unpublished.
-   The next start removes one left by a stop during the copy.
+   The next start removes one left by a stop during the copy. On an object
+   backend the server first stores the same key list there. See
+   [snapshots on an object backend](#snapshots-on-an-object-backend).
 4. To roll back, stop the server. Retain the same base URL, protocol, blob
    configuration and any encryption keys. With the original storage settings
    in the environment and `timestamp` set to the saved string, run
@@ -319,11 +321,45 @@ delete. These reservations apply within the single writer process.
 Retaining a base does not retain later inserts outside the saved manifest.
 To expire a snapshot, stop the server, move its complete timestamp
 directory out of `snapshots/` and restart. Keys still used by the live index
-or another snapshot stay pinned. A moved snapshot loses retention protection.
+or another snapshot stay pinned. A moved snapshot loses retention protection,
+on an object backend only after `forget-snapshot`.
 Only the periodic orphan sweep frees the bytes that it alone kept, and the sweep is
 off by default. Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer, or
 those bytes stay on the backend.
 Use a snapshot-aware binary while retaining snapshots.
+
+### Snapshots on an object backend
+
+With `SOLID_SERVER_BLOB_URL`, a writer keeps the key list of every snapshot in the
+blob store too, as `<prefix>/pins/<timestamp>`. So a writer that starts with another
+data directory over the same blobs, such as one restored from a backup, still keeps
+the bytes of older snapshots. No setting is needed.
+
+- `POST /admin/snapshot` stores the list before it publishes the snapshot. If the list
+  cannot be stored, it returns `500` and publishes nothing.
+- Each start stores the lists that the snapshots in `snapshots/` still lack, then pins
+  the keys of every list in the blob store. If it cannot read one of them, or if one
+  differs from the snapshot in `snapshots/`, the server does not start. Without the whole
+  set it could delete bytes that a snapshot needs. The credentials must allow listing,
+  reading, creating and deleting under `pins/`.
+- The start log names the snapshots that are not in this data directory. To restore
+  one, copy its timestamp directory into `snapshots/` first.
+
+Moving a snapshot's directory away does not expire it here. Stop the server, move the
+directory out of `snapshots/`, then remove the list:
+
+```sh
+sparq-lws-core forget-snapshot "$timestamp"
+```
+
+The next start no longer keeps bytes for that snapshot. The command refuses while the
+server runs, while the directory is still in `snapshots/`, and on a replica. Use it as well
+for a snapshot that failed or was interrupted after its list was stored: the start log
+names it. To replace a damaged list of a snapshot that you still have, move its directory
+away, run the command, move the directory back and start the server.
+
+An earlier build reads only its own `snapshots/`. Before you return to one, copy the
+directories of all snapshots that you want to keep into it.
 
 For object storage, enable bucket versioning and configure lifecycle rules to
 retain the required versions through the recovery period. Keep current objects
@@ -335,7 +371,11 @@ protocol and pod scope. A snapshot taken before a rewrap needs the previous KEK.
 key records in the snapshot index before replacing the live index.
 
 Rust integrations validate the marker and open the data root with
-`EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. Use
+`EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. With the
+`blob-object` feature and an object backend, then call
+`client.share_snapshot_pins(object_blob_store).await?` before anything can delete a
+blob. It stores and pins the key lists and returns the timestamps of the snapshots that are
+not in `data`. Use
 `client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
 returns a writable fork of the saved graph and its checked key set for offline use
 under the live index lock. The saved files stay unchanged. The fork leaves out insert

@@ -153,8 +153,18 @@ fn bootstrap_validates_image_and_role_and_resumes_after_restart() {
             .open_embedded()
             .await
             .is_err());
+        // The writer's snapshot is not in the replica's directory. Its key list stays all the same.
+        let lists = site.objects.0.join("pins");
+        let list = lists.join(image.file_name().unwrap());
+        let id = image.file_name().unwrap().to_str().unwrap();
+        for cfg in [&cfg, &site.config(&data, &[(ENV_SHIP_TOKEN, SECRET)])] {
+            assert!(cfg.forget_snapshot(id).await.is_err());
+            assert!(list.is_file());
+        }
         assert_eq!(role(&data.0.join("index")), "root-replica");
 
+        // A replica deletes no blobs, so it starts without the key lists.
+        fs::write(lists.join("1"), b"damaged").unwrap();
         let replica = site.boot(&cfg, false).await;
         assert_eq!(
             site.live(&replica, "/readyz").await.status(),

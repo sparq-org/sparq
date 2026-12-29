@@ -432,6 +432,14 @@ crates.io publication still waits on the bootstrap.
 
 ### Changed
 
+- **sparq-lws-core (`blob-object`):** a writer on an object backend stores the key list of
+  each online snapshot in the blob store, as `pins/<timestamp>`, before it publishes the
+  snapshot, and pins every list found there at each start. So a writer with another data
+  directory keeps the bytes that older snapshots need. It does not start when it cannot read
+  a list. To expire a snapshot there, move its directory away as before **and** run the new
+  `sparq-lws-core forget-snapshot <timestamp>` on the stopped server. New:
+  `EmbeddedSparqClient::share_snapshot_pins`.
+
 - **sparq-core:** `Graph::has_high_precision_decimal` is renamed to
   `Graph::has_decimal_needing_exact_comparison` to reflect the magnitude guard.
   The former name remains available as a deprecated forwarding alias.

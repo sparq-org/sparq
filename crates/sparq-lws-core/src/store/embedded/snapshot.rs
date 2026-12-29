@@ -1,7 +1,7 @@
 //! Native data-directory snapshots. The graph actor is the serialization point
 //! for publishing a new image and the pins that protect its immutable bytes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -17,9 +17,30 @@ use super::{
 #[derive(Debug)]
 pub(in crate::store) struct Snapshots {
     data: PathBuf,
-    pins: RwLock<HashSet<String>>,
+    pins: RwLock<Pins>,
     #[cfg(feature = "log-shipping")]
     latest: RwLock<Option<(String, sparq_core::shipping::Position)>>,
+    /// Where a snapshot's key list is stored before the snapshot is published.
+    #[cfg(feature = "blob-object")]
+    lists: std::sync::OnceLock<sparq_lws_blob_object::ObjectBlobStore>,
+}
+
+/// The keys whose bytes stay in the blob store.
+#[derive(Debug, Default)]
+struct Pins {
+    retained: HashSet<String>,
+    /// The keys of snapshots that are copied and not yet published, by snapshot.
+    staged: HashMap<String, HashSet<String>>,
+}
+
+/// A complete copy of the index and its manifest, before the rename that publishes it.
+struct Staged {
+    id: String,
+    /// The keys, sorted, one per line.
+    #[cfg(feature = "blob-object")]
+    manifest: String,
+    #[cfg(feature = "log-shipping")]
+    position: Option<sparq_core::shipping::Position>,
 }
 
 impl EmbeddedSparqClient {
@@ -86,7 +107,58 @@ impl EmbeddedSparqClient {
 
     /// Compact and publish a snapshot of a store opened by [Self::open_data_dir].
     /// Returns the decimal timestamp naming the retained snapshot directory.
+    /// After [Self::share_snapshot_pins] the snapshot's key list is stored first.
     pub async fn snapshot(&self) -> Result<String, SparqError> {
+        #[cfg(feature = "blob-object")]
+        if let Some(lists) = self
+            .lifecycle
+            .snapshots
+            .as_ref()
+            .and_then(|s| s.lists.get())
+        {
+            // A task of its own: when the caller goes away, this still ends in a published
+            // snapshot or in none, and never leaves the copy's keys pinned.
+            let task = self.clone().snapshot_with_list(lists.clone());
+            return tokio::spawn(task)
+                .await
+                .map_err(|e| engine_err("snapshot", e.to_string()))?;
+        }
+        self.snapshot_job(|snapshots, graph| {
+            let staged = snapshots.stage(graph)?;
+            snapshots.or_abandon(&staged.id, snapshots.publish(&staged))
+        })
+        .await
+    }
+
+    /// The copy and the rename are jobs of their own, so that writes go on while the list is
+    /// stored. Both run under the index lock.
+    #[cfg(feature = "blob-object")]
+    async fn snapshot_with_list(
+        self,
+        lists: sparq_lws_blob_object::ObjectBlobStore,
+    ) -> Result<String, SparqError> {
+        let staged = self.snapshot_job(Snapshots::stage).await?;
+        let id = staged.id.clone();
+        let list = encode_list(&staged.manifest);
+        let published = match lists.put_key_list(&id, list).await {
+            Ok(()) => {
+                self.snapshot_job(move |snapshots, _| snapshots.publish(&staged))
+                    .await
+            }
+            // The list may be there all the same, when only the answer was lost.
+            Err(e) => Err(engine_err(
+                &format!("storing the key list of snapshot {id}"),
+                e.to_string(),
+            )),
+        };
+        let snapshots = self.lifecycle.snapshots.as_ref().expect("staged above");
+        snapshots.or_abandon(&id, published)
+    }
+
+    async fn snapshot_job<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Snapshots, &mut Graph) -> Result<T, SparqError> + Send + 'static,
+    ) -> Result<T, SparqError> {
         let lifecycle = self.lifecycle.clone();
         self.actor
             .call_barrier(move |graph| {
@@ -94,13 +166,35 @@ impl EmbeddedSparqClient {
                 let snapshots = lifecycle.snapshots.as_ref().ok_or_else(|| {
                     SparqError::Backend("snapshot requires a native data directory".into())
                 })?;
-                graph.compact().map_err(|e| engine_err("compact", e))?;
-                let keys = image_blob_keys(graph)?;
-                snapshots
-                    .publish(keys, graph)
-                    .map_err(|e| engine_err("snapshot", e.to_string()))
+                job(snapshots, graph)
             })
             .await
+    }
+
+    /// Keep the key lists of this store's snapshots in `lists`, the store of its blobs, so that
+    /// a writer with another data directory keeps the bytes that they need. Call it after
+    /// [Self::open_data_dir] or [Self::open_shipping_writer], before anything can delete a blob.
+    ///
+    /// Stores each list that a snapshot in this directory still lacks, then pins the keys of
+    /// every list found there. Fails when one cannot be read, or differs from the snapshot in
+    /// this directory: without all of them, bytes that a snapshot needs could be deleted.
+    /// Returns the timestamps of the lists without a snapshot in this directory.
+    #[cfg(feature = "blob-object")]
+    pub async fn share_snapshot_pins(
+        &self,
+        lists: sparq_lws_blob_object::ObjectBlobStore,
+    ) -> io::Result<Vec<String>> {
+        let snapshots = self
+            .lifecycle
+            .snapshots
+            .as_ref()
+            .ok_or_else(|| invalid("snapshot pins require a native data directory"))?;
+        let elsewhere = snapshots.exchange(&lists).await?;
+        snapshots
+            .lists
+            .set(lists)
+            .map_err(|_| invalid("snapshot pins are shared already"))?;
+        Ok(elsewhere)
     }
 
     /// Finish staging an encrypted snapshot fork. Retain wrapped keys for reads
@@ -298,7 +392,7 @@ fn read_keys(dir: &Path) -> io::Result<HashSet<String>> {
 impl Snapshots {
     fn load(data: &Path) -> io::Result<Self> {
         let root = data.join("snapshots");
-        let mut pins = HashSet::new();
+        let mut retained = HashSet::new();
         #[cfg(feature = "log-shipping")]
         let mut latest = None;
         match check_dir(&root) {
@@ -311,12 +405,12 @@ impl Snapshots {
                     let Some(name) = name.to_str() else { continue };
                     if timestamp(name) {
                         check_dir(&entry.path())?;
-                        pins.extend(read_keys(&entry.path())?);
+                        retained.extend(read_keys(&entry.path())?);
                         #[cfg(feature = "log-shipping")]
                         if entry.path().join("position").try_exists()?
-                            && latest.as_ref().is_none_or(|(id, _): &(String, _)| {
-                                (name.len(), name) > (id.len(), id.as_str())
-                            })
+                            && latest
+                                .as_ref()
+                                .is_none_or(|(id, _): &(String, _)| newer(name, id))
                         {
                             let position = fs::read_to_string(entry.path().join("position"))?;
                             latest = Some((name.to_owned(), position.parse()?));
@@ -333,86 +427,215 @@ impl Snapshots {
         }
         Ok(Self {
             data: data.to_owned(),
-            pins: RwLock::new(pins),
+            pins: RwLock::new(Pins {
+                retained,
+                staged: HashMap::new(),
+            }),
             #[cfg(feature = "log-shipping")]
             latest: RwLock::new(latest),
+            #[cfg(feature = "blob-object")]
+            lists: std::sync::OnceLock::new(),
         })
     }
 
     pub(in crate::store) fn contains(&self, key: &str) -> bool {
-        self.pins.read().expect("snapshot pins").contains(key)
+        let pins = self.pins.read().expect("snapshot pins");
+        pins.retained.contains(key) || pins.staged.values().any(|keys| keys.contains(key))
     }
 
-    fn publish(&self, keys: HashSet<String>, _graph: &Graph) -> io::Result<String> {
-        let root = self.data.join("snapshots");
+    /// Compact, copy the index with the keys that it needs, and pin those keys.
+    fn stage(&self, graph: &mut Graph) -> Result<Staged, SparqError> {
+        graph.compact().map_err(|e| engine_err("compact", e))?;
+        let keys = image_blob_keys(graph)?;
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| engine_err("snapshot", e.to_string()))?
+            .as_nanos()
+            .to_string();
+        let staged = self
+            .copy(&id, &keys, graph)
+            .map_err(|e| engine_err("snapshot", e.to_string()));
+        let staged = self.or_abandon(&id, staged)?;
+        // Pin before the actor processes another detach.
+        let mut pins = self.pins.write().expect("snapshot pins");
+        pins.staged.insert(id, keys);
+        Ok(staged)
+    }
+
+    fn copy(&self, id: &str, keys: &HashSet<String>, _graph: &Graph) -> io::Result<Staged> {
+        let root = self.root();
         match owner_only_dirs().create(&root) {
             Ok(()) => File::open(&self.data)?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => check_dir(&root)?,
             Err(e) => return Err(e),
         }
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos()
-            .to_string();
-        let target = root.join(&id);
+        let stage = self.stage_dir(id);
+        owner_only_dirs().create(&stage)?;
+        // The compacted tree includes mutable journals. A hard link would
+        // allow later commits to change the retained image.
+        check_dir(&self.data.join("index"))?;
+        copy_index(&self.data.join("index"), &stage.join("index"))?;
+        #[cfg(feature = "log-shipping")]
+        let position = if let Some(feed) = _graph.ship_reader() {
+            let position = feed.head().map_err(io::Error::other)?.history.position();
+            Graph::mark_shipping_image(&stage.join("index"))?;
+            write_synced(&stage.join("position"), position.to_string().as_bytes())?;
+            Some(position)
+        } else {
+            None
+        };
+        write_synced(
+            &stage.join("format.json"),
+            &fs::read(self.data.join("format.json"))?,
+        )?;
+        let mut sorted: Vec<_> = keys.iter().collect();
+        sorted.sort_unstable();
+        let mut manifest = String::new();
+        for key in sorted {
+            if sparq_lws_blob_key::parse(key).is_none() {
+                return Err(invalid("invalid snapshot blob key"));
+            }
+            manifest.push_str(key);
+            manifest.push('\n');
+        }
+        write_synced(&stage.join("blob-keys.txt"), manifest.as_bytes())?;
+        write_synced(
+            &stage.join("blob-keys.sha256"),
+            sha_hex(&manifest).as_bytes(),
+        )?;
+        File::open(&stage)?.sync_all()?;
+        Ok(Staged {
+            id: id.to_owned(),
+            #[cfg(feature = "blob-object")]
+            manifest,
+            #[cfg(feature = "log-shipping")]
+            position,
+        })
+    }
+
+    /// Publish a staged copy by renaming it to its timestamp.
+    fn publish(&self, staged: &Staged) -> Result<String, SparqError> {
+        self.commit(staged)
+            .map(|()| staged.id.clone())
+            .map_err(|e| engine_err("snapshot", e.to_string()))
+    }
+
+    fn commit(&self, staged: &Staged) -> io::Result<()> {
+        let root = self.root();
+        let target = root.join(&staged.id);
         if target.try_exists()? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "snapshot already exists",
             ));
         }
-        let stage = root.join(format!("{PENDING}{id}"));
-        owner_only_dirs().create(&stage)?;
-        let result = (|| {
-            // The compacted tree includes mutable journals. A hard link would
-            // allow later commits to change the retained image.
-            check_dir(&self.data.join("index"))?;
-            copy_index(&self.data.join("index"), &stage.join("index"))?;
-            #[cfg(feature = "log-shipping")]
-            let position = if let Some(feed) = _graph.ship_reader() {
-                let position = feed.head().map_err(io::Error::other)?.history.position();
-                Graph::mark_shipping_image(&stage.join("index"))?;
-                write_synced(&stage.join("position"), position.to_string().as_bytes())?;
-                Some(position)
-            } else {
-                None
-            };
-            write_synced(
-                &stage.join("format.json"),
-                &fs::read(self.data.join("format.json"))?,
-            )?;
-            let mut sorted: Vec<_> = keys.iter().collect();
-            sorted.sort_unstable();
-            let mut manifest = String::new();
-            for key in sorted {
-                if sparq_lws_blob_key::parse(key).is_none() {
-                    return Err(invalid("invalid snapshot blob key"));
-                }
-                manifest.push_str(key);
-                manifest.push('\n');
-            }
-            write_synced(&stage.join("blob-keys.txt"), manifest.as_bytes())?;
-            write_synced(
-                &stage.join("blob-keys.sha256"),
-                sha_hex(&manifest).as_bytes(),
-            )?;
-            File::open(&stage)?.sync_all()?;
-            fs::rename(&stage, target)?;
-            // Pin before the actor processes another detach, even when the
-            // parent sync fails or the HTTP caller has already disconnected.
-            self.pins.write().expect("snapshot pins").extend(keys);
-            #[cfg(feature = "log-shipping")]
-            if let Some(position) = position {
-                *self.latest.write().expect("image position") = Some((id.clone(), position));
-            }
-            File::open(&root)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(stage);
+        fs::rename(self.stage_dir(&staged.id), target)?;
+        // Retain the pins even when the parent sync fails: the directory is there.
+        {
+            let mut pins = self.pins.write().expect("snapshot pins");
+            let keys = pins.staged.remove(&staged.id).unwrap_or_default();
+            pins.retained.extend(keys);
         }
-        result.map(|()| id)
+        #[cfg(feature = "log-shipping")]
+        if let Some(position) = &staged.position {
+            let mut latest = self.latest.write().expect("image position");
+            // A snapshot staged later can be published first.
+            if latest.as_ref().is_none_or(|(id, _)| newer(&staged.id, id)) {
+                *latest = Some((staged.id.clone(), position.clone()));
+            }
+        }
+        File::open(&root)?.sync_all()
     }
+
+    /// Pass `result` on. After a failure, first remove the copy of `id` and its pins, unless
+    /// it is already published.
+    fn or_abandon<T>(&self, id: &str, result: Result<T, SparqError>) -> Result<T, SparqError> {
+        if result.is_err() {
+            let _ = fs::remove_dir_all(self.stage_dir(id));
+            self.pins.write().expect("snapshot pins").staged.remove(id);
+        }
+        result
+    }
+
+    fn root(&self) -> PathBuf {
+        self.data.join("snapshots")
+    }
+
+    fn stage_dir(&self, id: &str) -> PathBuf {
+        self.root().join(format!("{PENDING}{id}"))
+    }
+
+    /// Store the lists that `lists` lacks and pin the keys of all that it has. Returns the
+    /// timestamps without a snapshot in this directory.
+    #[cfg(feature = "blob-object")]
+    async fn exchange(
+        &self,
+        lists: &sparq_lws_blob_object::ObjectBlobStore,
+    ) -> io::Result<Vec<String>> {
+        let failed = |id: &str, e: &dyn std::fmt::Display| {
+            io::Error::other(format!("the stored key list of snapshot {id}: {e}"))
+        };
+        let mut stored = lists
+            .key_list_ids()
+            .await
+            .map_err(|e| io::Error::other(format!("the stored snapshot key lists: {e}")))?;
+        stored.sort_unstable_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+        let mut elsewhere = Vec::new();
+        for id in &stored {
+            let list = lists.key_list(id).await.map_err(|e| failed(id, &e))?;
+            let manifest = decode_list(&list).map_err(|e| failed(id, &e))?;
+            let local = self.root().join(id);
+            if !local.try_exists()? {
+                elsewhere.push(id.clone());
+            } else if fs::read_to_string(local.join("blob-keys.txt"))? != manifest {
+                return Err(failed(id, &"differs from the snapshot in this directory"));
+            }
+            let mut pins = self.pins.write().expect("snapshot pins");
+            pins.retained.extend(manifest.lines().map(str::to_owned));
+        }
+        let root = self.root();
+        if root.try_exists()? {
+            for entry in fs::read_dir(root)? {
+                let name = entry?.file_name();
+                let Some(id) = name.to_str().filter(|name| timestamp(name)) else {
+                    continue;
+                };
+                if stored.iter().any(|known| known == id) {
+                    continue;
+                }
+                let manifest = fs::read_to_string(self.root().join(id).join("blob-keys.txt"))?;
+                lists
+                    .put_key_list(id, encode_list(&manifest))
+                    .await
+                    .map_err(|e| failed(id, &e))?;
+            }
+        }
+        Ok(elsewhere)
+    }
+}
+
+/// Whether the timestamp `id` is later than `other`.
+#[cfg(feature = "log-shipping")]
+fn newer(id: &str, other: &str) -> bool {
+    (id.len(), id) > (other.len(), other)
+}
+
+/// A key list in the blob store: the SHA-256 of a snapshot's `blob-keys.txt`, then its lines.
+#[cfg(feature = "blob-object")]
+fn encode_list(manifest: &str) -> bytes::Bytes {
+    format!("{}\n{manifest}", sha_hex(manifest)).into()
+}
+
+#[cfg(feature = "blob-object")]
+fn decode_list(list: &[u8]) -> io::Result<&str> {
+    let text = std::str::from_utf8(list).map_err(|_| invalid("not a key list"))?;
+    let (checksum, manifest) = text
+        .split_once('\n')
+        .ok_or_else(|| invalid("not a key list"))?;
+    if sha_hex(manifest) != checksum {
+        return Err(invalid("checksum mismatch"));
+    }
+    Ok(manifest)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
