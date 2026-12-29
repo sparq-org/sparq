@@ -121,6 +121,11 @@ mod tests {
             "INSERT { ?s ?p ?o } USING <urn:g> WHERE { ?s ?p ?o }",
             "ADD DEFAULT TO <urn:a>; COPY <urn:a> TO <urn:b>; MOVE <urn:a> TO DEFAULT",
             "INSERT { ?s ?p ?o } WHERE { SELECT * { ?s ?p ?o } LIMIT 1 }",
+            "INSERT { ?s <urn:q> ?y } WHERE { { ?s <urn:p> ?o FILTER(!BOUND(?y)) } BIND(1 AS ?y) }",
+            "INSERT { ?s <urn:q> ?y } WHERE { { ?s <urn:p> ?o FILTER(!BOUND(?y)) } { VALUES ?y { 1 } } }",
+            "INSERT { ?s <urn:q> ?y } WHERE { { ?s <urn:p> ?o FILTER(!BOUND(?y)) } OPTIONAL { VALUES ?y { 1 } } }",
+            "INSERT { ?s <urn:q> 1 } WHERE { SELECT ?s WHERE { SELECT ?s ?p WHERE { ?s ?p ?o } LIMIT 5 } LIMIT 2 }",
+            "WITH <urn:g> INSERT { ?s <urn:q> ?v } WHERE { GRAPH <urn:h> { ?s <urn:p> ?v } }",
         ] {
             update(text);
         }
