@@ -95,6 +95,18 @@ The planner lists the crates in `_FULL_TIER` and shared inputs in `_EVERYTHING_P
 | **full** | Listed crates and shared inputs until a verified repeat. Always for stacked PRs, merge groups, changes to existing external packages in `Cargo.lock` and any uncertainty, including empty diffs and planner errors. | The changed crates and their dependents within the shared suite, including the relevant `[sparq.slow-tests]` binaries. `sparq-lws-core` builds with its SAML suite. Shared inputs and uncertainties select the fixed **everything** set plus every changed member without relying on the dependency graph. An empty full tier is an **error**. |
 | **quick** | Ordinary crate changes and the repeats described below. | Static checks, Clippy with `-D warnings` on affected crates in the shared set plus every changed member, the W3C ratchet when the closure reaches `sparq-conformance`, and tests of the **directly changed** crates under the `quick` nextest profile. |
 
+The full-tier list is: `crates/sparq-core`, `crates/sparq-substrate`; every
+authentication / authorisation / access-control / policy surface (`sparq-lws-authn*`,
+`sparq-policy`, `sparq-trust`, `sparq-wac-oracle`, `sparq-secprop-vocab`, and — **whole,
+with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
+`sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
+format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
+`sparq-parse`, `sparq-jsonld`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
+`sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
+(`sparq-zk*`, `sparq-zkrdf`, `sparq-merkle-suite`, `sparq-vc`, `sparq-canon`,
+`sparq-query-protocol`, `sparq-mpc`). Every entry is a crate directory, so each one
+selects at least the crate it names.
+
 **Repeating a green run.** A full plan for listed crates or shared inputs switches
 to quick tests only after the planner verifies a successful earlier attempt of the
 same PR run, head and workflow. The log and summary name the first success, which
