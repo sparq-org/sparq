@@ -15,7 +15,9 @@
 //! the identities decide what they leave open.
 //!
 //! A string whose digits are not canonical can still lie between two real
-//! ones. A real neighbor would remove the same rows of the other issuers.
+//! ones, where a real neighbor would remove the same rows of other issuers. Or
+//! it lies after the last real one, twelve bytes of the highest character, and
+//! can then also remove a row with that string.
 use super::*;
 use ark_ff::Field;
 use sparq_merkle_suite::columns::{DATE as BIRTH, SCHEMA};
