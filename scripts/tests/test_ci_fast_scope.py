@@ -81,6 +81,8 @@ def would_run(step: dict, values: dict[str, str]) -> bool:
     condition = str(step.get("if", "")).strip()
     if not condition:
         return True
+    if condition == "github.event_name == 'pull_request' && github.run_attempt > 1":
+        return False  # These plan scenarios are first attempts. Rerun tests the other case.
     expr = re.sub(r"!\s*cancelled\(\)", "True", condition)
     expr = re.sub(r"\bcancelled\(\)", "False", expr)
     expr = re.sub(r"\balways\(\)", "True", expr)
@@ -852,6 +854,104 @@ class ConditionReader(unittest.TestCase):
             would_run({"if": "steps.plan.outputs.absent == 'true'"}, self.VALUES)
 
 
+class Rerun(unittest.TestCase):
+    """Run the actual steps from a depth-two checkout of the old merge."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.origin, self.repo = self.tmp / "origin", self.tmp / "checkout"
+        self.origin.mkdir()
+        self.out = self.tmp / "output"
+        _, self.refresh, self.plan = gate_steps()[:3]
+        self.git("init", "-qb", "main")
+        for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml"):
+            target = self.origin / rel
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy(ci_fast_scope.ROOT / rel, target)
+        self.commit("old", "old main")
+        self.git("checkout", "-qb", "topic")
+        self.head = self.commit("note.md", "reviewed")
+        self.git("checkout", "-qb", "preview", "main")
+        self.git("merge", "--no-ff", "-qm", "first run", "topic")
+        self.original = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/pull/7/merge", self.original)
+        self.git("checkout", "-q", "main")
+        self.git("clone", "-q", "--depth=2", "--branch=preview", self.origin.as_uri(),
+                 str(self.repo))
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository", here=True), "true")
+        self.assertEqual(self.git("rev-parse", "HEAD^2", here=True), self.head)
+
+    def git(self, *args, here=False):
+        return subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=t@example.org",
+             "-c", "commit.gpgsign=false", *args], cwd=self.repo if here else self.origin,
+            check=True, text=True, capture_output=True).stdout.strip()
+
+    def commit(self, path, text):
+        (self.origin / path).write_text(text + "\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", text)
+        return self.git("rev-parse", "HEAD")
+
+    def step(self, step, **extra):
+        self.out.write_text("")
+        env = dict(os.environ, PR_HEAD=self.head, GITHUB_OUTPUT=str(self.out),
+                   GITHUB_SHA=self.original, GITHUB_EVENT_NAME="pull_request",
+                   GITHUB_BASE_REF="main", GITHUB_RUN_ATTEMPT="2",
+                   RUNNER_TEMP=str(self.tmp), TMPDIR=str(self.tmp), GIT_ALLOW_PROTOCOL="file")
+        env.update(extra)
+        return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.repo, env=env,
+                              text=True, capture_output=True)
+
+    def test_new_main_and_original_head_are_the_verified_parents_and_the_planner_uses_them(self):
+        # Both the old merge ref and the latest tip of the topic are wrong.
+        self.git("checkout", "-q", "topic")
+        self.commit("note.md", "unreviewed")
+        self.git("checkout", "-q", "main")
+        for i in range(35):
+            newest = self.commit("new", str(i))
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merge = self.git("rev-parse", "HEAD", here=True)
+        self.assertEqual(self.out.read_text(), f"merge={merge}\n")
+        self.assertEqual(self.git("show", "-s", "--format=%P", "HEAD", here=True),
+                         f"{newest} {self.head}")
+        self.assertEqual(self.git("diff", "--name-only", "HEAD^1", "HEAD", here=True), "note.md")
+        self.assertEqual(self.git("status", "--porcelain", here=True), "")
+        self.assertEqual((self.repo / "new").read_text(), "34\n")
+        self.assertEqual((self.repo / "note.md").read_text(), "reviewed\n")
+        planned = self.step(self.plan, REFRESHED_MERGE=merge)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", planned.stdout)
+        self.assertIn("tier=none", self.out.read_text().splitlines())
+
+    def test_conflict_is_a_failed_step(self):
+        self.commit("note.md", "different change to the same line")
+        self.assertNotEqual(self.step(self.refresh).returncode, 0)
+        self.assertEqual(self.out.read_text(), "")
+
+    def test_a_new_main_without_a_common_history_fails(self):
+        self.git("checkout", "--orphan", "replacement")
+        self.commit("unrelated", "replacement")
+        self.git("branch", "-M", "main")
+        result = self.step(self.refresh)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot verify the merge base", result.stderr)
+        self.assertEqual(self.out.read_text(), "")
+
+    def test_an_unverified_head_or_unreadable_main_fails(self):
+        for wrong in ("", "topic", self.original, "a" * 40):
+            with self.subTest(head=wrong):
+                self.assertNotEqual(self.step(self.refresh, PR_HEAD=wrong).returncode, 0)
+                self.assertEqual(self.out.read_text(), "")
+        self.git("branch", "-m", "away")
+        self.assertNotEqual(self.step(self.refresh).returncode, 0)
+        self.assertEqual(self.out.read_text(), "")
+
+
 class Wiring(unittest.TestCase):
     """The required check's file, and the file that runs the same suite after the merge."""
 
@@ -877,9 +977,21 @@ class Wiring(unittest.TestCase):
         swallowing = [s.get("name") for s in self.gate["steps"] if s.get("continue-on-error")]
         self.assertEqual(set(swallowing),
                          {"rustfmt (non-blocking until the workspace reformat lands)"})
-        # ...and no step of it waits on another job or reads the event either.
         self.assertNotIn("needs.", self.text)
-        self.assertNotIn("github.event_name", self.text)
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.gate["permissions"], {"contents": "read"})
+
+    def test_only_a_pull_request_rerun_refreshes_after_checkout_before_the_plan(self):
+        checkout, refresh, plan = self.gate["steps"][:3]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"]["fetch-depth"], 2)
+        self.assertEqual(refresh["name"], "A re-run tests main as it is now")
+        self.assertEqual(refresh["id"], "refresh")
+        self.assertEqual(refresh["if"], "github.event_name == 'pull_request' && github.run_attempt > 1")
+        self.assertEqual(refresh["env"], {"PR_HEAD": "${{ github.event.pull_request.head.sha }}"})
+        self.assertEqual(self.text.count("github.event_name"), 1)
+        self.assertEqual(plan["id"], "plan")
+        self.assertEqual(plan["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))

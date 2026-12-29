@@ -112,6 +112,7 @@ OUTSIDE_THE_LANES = {
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
     "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
     "post-merge.yml:start": "short, one at a time, and it starts the suites",
+    "post-merge.yml:retry": "runs with alerts and shares the suite starter's group",
     "post-merge.yml:alerts": "short, and it reports the suites that have finished",
 }
 # Jobs that can hold a lane for hours: nothing else may wait behind one. (The `forge-suite`
@@ -658,11 +659,24 @@ class Starter(unittest.TestCase):
         jobs = self.doc["jobs"]
         self.assertEqual({job_id: job["permissions"] for job_id, job in jobs.items()}, {
             "start": {"contents": "read", "actions": "write", "checks": "read"},
+            "retry": {"contents": "read", "actions": "write", "checks": "read",
+                      "pull-requests": "read"},
             "alerts": {"contents": "read", "actions": "read", "checks": "read",
                        "issues": "write"}})
         self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")
         self.assertEqual(jobs["alerts"]["if"],
                          "github.ref == 'refs/heads/main' && github.event_name != 'push'")
+        retry = jobs["retry"]
+        self.assertEqual(retry["if"], "github.ref == 'refs/heads/main' && github.event_name != 'push'")
+        self.assertEqual(retry["concurrency"], jobs["start"]["concurrency"])
+        self.assertNotIn("continue-on-error", retry)
+        self.assertNotIn("needs", retry)
+        checkout, step = retry["steps"]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"]["sparse-checkout"], "scripts")
+        self.assertNotIn("if", step)
+        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(step["run"], "python3 scripts/retry_unstarted.py")
         # The whole history, or no commit is an ancestor; and never two at once.
         self.assertEqual(jobs["start"]["steps"][0]["with"]["fetch-depth"], 0)
         self.assertEqual(jobs["start"]["concurrency"], {
@@ -686,6 +700,16 @@ class DocsQualityCostFilter(unittest.TestCase):
 
     def setUp(self):
         self.job = documents()["docs-quality.yml"]["jobs"]["quick-gates"]
+
+    def test_the_queue_and_retry_suites_run_unconditionally_with_the_alerts(self):
+        command = "python3 -m unittest scripts/tests/test_merge_queue.py scripts/tests/test_retry_unstarted.py"
+        self.assertNotIn("if", self.job)
+        self.assertNotIn("continue-on-error", self.job)
+        steps = [s for s in self.job["steps"] if command in s.get("run", "").splitlines()]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("python3 scripts/tests/test_nightly_alerts.py", steps[0]["run"].splitlines())
+        self.assertNotIn("if", steps[0])
+        self.assertNotIn("continue-on-error", steps[0])
 
     def test_the_filter_itself_runs_only_on_a_pull_request(self):
         # So its outputs are empty elsewhere and the disjunct above lets every suite run.

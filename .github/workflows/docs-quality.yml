@@ -657,6 +657,7 @@ jobs:
       - name: Test the nightly failure alerts (every scheduled lane covered)
         run: |
           python3 scripts/tests/test_nightly_alerts.py
+          python3 -m unittest scripts/tests/test_merge_queue.py scripts/tests/test_retry_unstarted.py
           python3 scripts/bench-triage.py --self-test
       # sq-jxeqz / #4559: the bench HARD-ZONE gate's pure logic
       # (scripts/bench_hardzone.py). Its --self-test previously ran ONLY inside bench.yml's

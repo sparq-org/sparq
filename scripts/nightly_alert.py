@@ -87,8 +87,14 @@ def code(text: str) -> str:
     return "`" + text.replace("`", "'") + "`"
 
 
+def attempt_url(run: dict) -> str:
+    # A retry keeps the run id and URL. Its result still needs to reach the issue.
+    url = run["html_url"]
+    return url if run["run_attempt"] == 1 else f"{url}/attempts/{run['run_attempt']}"
+
+
 def link(run: dict) -> str:
-    return f"[{run['created_at'][:10]}]({run['html_url']})"
+    return f"[{run['created_at'][:10]}]({attempt_url(run)})"
 
 
 def read_run(run: dict) -> tuple[dict, dict]:
@@ -321,10 +327,11 @@ def catch_up(dry_run: bool = False) -> bool:
     for lane, runs in lanes.items():
         fresh = issues
         for run in runs:
-            if f"({run['html_url']})" in known:
+            if f"({attempt_url(run)})" in known:
                 break
             age = now - datetime.fromisoformat(run["updated_at"])
-            until = CATCH_UP_PASS_UNTIL if run["conclusion"] == "success" else CATCH_UP_UNTIL
+            plain_pass = run["conclusion"] == "success" and run["run_attempt"] == 1
+            until = CATCH_UP_PASS_UNTIL if plain_pass else CATCH_UP_UNTIL
             if CATCH_UP_AFTER <= age <= until:
                 try:
                     print(handle(run, dry_run, fresh))
