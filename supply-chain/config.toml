@@ -1847,11 +1847,6 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.num-iter]]
-version = "0.1.46"
-criteria = "safe-to-deploy"
-notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
-
 [[exemptions.num_cpus]]
 version = "1.17.0"
 criteria = "safe-to-deploy"
@@ -2059,11 +2054,6 @@ criteria = "safe-to-deploy"
 [[exemptions.pin-project-lite]]
 version = "0.2.19"
 criteria = "safe-to-deploy"
-
-[[exemptions.pkcs1]]
-version = "0.7.5"
-criteria = "safe-to-deploy"
-notes = "Used by the attested-enclave host and tools in proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.pkcs8]]
 version = "0.10.2"
