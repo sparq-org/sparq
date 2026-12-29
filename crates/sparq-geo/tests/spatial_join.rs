@@ -102,6 +102,7 @@ struct Batch {
 enum Action {
     #[default]
     Normal,
+    CompareTargets,
     Repeat,
     Decline,
     BadLength,
@@ -153,12 +154,37 @@ impl SpatialProvider for Observed {
         batch: Range<usize>,
     ) -> Option<Vec<Vec<Id>>> {
         let mut hits = self.inner.join_candidates(q, batch.clone())?;
+        if batch.is_empty() {
+            return Some(hits);
+        }
+        for row in &hits {
+            assert!(row.iter().all(|id| q.targets.contains(id)));
+            assert_eq!(row.iter().collect::<FxHashSet<_>>().len(), row.len());
+        }
         self.calls.lock().unwrap().push(Batch {
             probes: q.probes.len(),
             targets: q.targets.len(),
             range: batch.clone(),
         });
         match &self.action {
+            Action::CompareTargets if q.targets.len() > 1 => {
+                // An unsorted single batch takes the direct path. Compare
+                // candidates before the exact predicate can hide discrepancies.
+                let targets: Vec<_> = q.targets.iter().rev().copied().collect();
+                assert!(!targets.is_sorted());
+                let direct = SpatialJoinQuery {
+                    targets: &targets,
+                    ..*q
+                };
+                let mut expected = self
+                    .inner
+                    .join_candidates(&direct, 0..q.probes.len())
+                    .unwrap();
+                for row in hits.iter_mut().chain(expected.iter_mut()) {
+                    row.sort_unstable();
+                }
+                assert_eq!(hits, expected[batch]);
+            }
             Action::Decline => return None,
             Action::BadLength => return Some(vec![]),
             Action::Repeat => {
@@ -445,6 +471,18 @@ fn stale_and_foreign_ids_never_exclude_a_pair() {
     let delta = [[iri("urn:extra"), iri("urn:left"), wkt("POINT(1 1)")]];
     g.apply_delta(&delta, &[]).unwrap();
     assert!(g.dict().len() > before);
+    assert!(old
+        .inner
+        .join_candidates(
+            &SpatialJoinQuery {
+                dict: g.dict(),
+                relation: sparq_engine::SpatialJoinRelation::CommonPoint,
+                probes: &[],
+                targets: &[],
+            },
+            0..0
+        )
+        .is_none());
     assert_eq!(compare(&g, &old, &q, false).len(), 1);
     assert_eq!(compare(&g, &Observed::on(&g), &q, true).len(), 1);
 
@@ -676,7 +714,7 @@ fn dense_filters_reach_workers_and_limit_does_not_probe_ahead() {
     let index = Observed::on(&g);
     let caller = std::thread::current().id();
     let calls = Arc::new(AtomicUsize::new(0));
-    let worker = Arc::new(AtomicBool::new(false));
+    let worker = Arc::new(AtomicUsize::new(0));
     let mut reg = geof_registry();
     let name = format!("{}sfIntersects", vocab::GEOF_NS);
     let exact = reg.get(&name).unwrap().clone();
@@ -685,7 +723,7 @@ fn dense_filters_reach_workers_and_limit_does_not_probe_ahead() {
     reg.register(name, move |args| {
         count.fetch_add(1, Ordering::Relaxed);
         if std::thread::current().id() != caller {
-            parallel.store(true, Ordering::Relaxed);
+            parallel.fetch_add(1, Ordering::Relaxed);
         }
         exact(args)
     });
@@ -695,18 +733,30 @@ fn dense_filters_reach_workers_and_limit_does_not_probe_ahead() {
     let q = select(INTERSECTS);
     assert_eq!(run(&format!("{q} LIMIT 1")).len(), 1);
     assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
-    assert!(!worker.load(Ordering::Relaxed));
+    assert_eq!(worker.load(Ordering::Relaxed), 0);
     let batches = index.batches();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].range, 0..1);
 
     let result = run(&q.replace("?l ?r", "(COUNT(*) AS ?n)"));
     assert_eq!(result.rows, [vec![Some(Literal::from(131072).into())]]);
-    assert_eq!(calls.load(Ordering::Relaxed), 131072);
-    assert!(worker.load(Ordering::Relaxed));
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 131072);
+    assert!(worker.swap(0, Ordering::Relaxed) > 0);
     let batches = index.batches();
+    assert_eq!(batches.len(), 2, "only the target layer sets the bound");
     assert_eq!(batches.iter().map(|b| b.range.len()).sum::<usize>(), 128);
-    assert!(batches.iter().all(|b| b.range.len() * 1152 <= 65536));
+    assert!(batches.iter().all(|b| b.range.len() * b.targets <= 65536));
+
+    // The known product splits into two full parallel blocks on refusal.
+    let decline = Observed::new(GeoIndex::build(&g), Action::Decline);
+    let fallback = with_spatial_index(decline.clone(), || {
+        with_functions(&reg, || query(&g, &q.replace("?l ?r", "(COUNT(*) AS ?n)")))
+    })
+    .unwrap();
+    assert_eq!(decline.batches().len(), 1);
+    assert_eq!(fallback.rows, result.rows);
+    assert_eq!(calls.load(Ordering::Relaxed), 131072);
+    assert_eq!(worker.load(Ordering::Relaxed), 131072);
 }
 
 #[test]
@@ -930,7 +980,7 @@ fn randomized_bags_and_errors() {
             &[],
         )
         .unwrap();
-        let fresh = Observed::on(&g);
+        let fresh = Observed::new(GeoIndex::build(&g), Action::CompareTargets);
         let mut filters = Vec::new();
         for (x, y) in [("?a", "?b"), ("?b", "?a")] {
             for name in SHARING {
@@ -1109,6 +1159,12 @@ fn provider_declines_bad_ids_units_and_radii() {
             ..request
         };
         assert!(provider.join_candidates(&request, 0..1).is_none());
+        let empty = SpatialJoinQuery {
+            probes: &[],
+            targets: &[],
+            ..request
+        };
+        assert!(provider.join_candidates(&empty, 0..0).is_none());
     }
 }
 

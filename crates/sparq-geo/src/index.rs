@@ -87,7 +87,8 @@ pub struct Entry {
 }
 
 /// An R-tree leaf: the entry's slot plus its precomputed AABB (degree space).
-struct TreeItem {
+#[derive(Clone, Copy)]
+pub(crate) struct TreeItem {
     idx: u32,
     env: AABB<[f64; 2]>,
 }
@@ -122,18 +123,22 @@ impl SelectionFunction<TreeItem> for SelectSlot {
     }
 }
 
-/// A distance join has at least one point operand. The other geometry's
+/// Both the tree and the direct pass use this test. A distance join
+/// has at least one point operand. The other geometry's
 /// great-circle segments can leave their planar box, even across the date
 /// line. A parent box bounds the span of every segment below it.
 #[cfg(feature = "engine")]
-struct DistanceWindow {
+struct JoinWindow {
     probe: AABB<[f64; 2]>,
-    meters: f64,
+    meters: Option<f64>,
 }
 
 #[cfg(feature = "engine")]
-impl SelectionFunction<TreeItem> for DistanceWindow {
-    fn should_unpack_parent(&self, target: &AABB<[f64; 2]>) -> bool {
+impl JoinWindow {
+    fn intersects(&self, target: &AABB<[f64; 2]>) -> bool {
+        let Some(meters) = self.meters else {
+            return self.probe.intersects(target);
+        };
         let span = |env: &AABB<[f64; 2]>| {
             let [x, y] = env.lower();
             let [u, v] = env.upper();
@@ -156,7 +161,7 @@ impl SelectionFunction<TreeItem> for DistanceWindow {
             use geo::{Distance, Haversine};
             let [u, v] = target.lower();
             let distance = Haversine.distance(center, Point::new(u, v));
-            return !distance.is_finite() || distance <= self.meters;
+            return !distance.is_finite() || distance <= meters;
         }
 
         // In radians, a box span s bounds both travel from its corner to
@@ -167,15 +172,46 @@ impl SelectionFunction<TreeItem> for DistanceWindow {
         // angle to the start or its antipode is at most pi/2 * (s+r).
         // Add s to reach the box corner. Endpoints and planar containment
         // need only s+r. Keep out-of-domain coordinates unconditionally.
-        let reach = 3.0 * extent + 2.0 * self.meters;
+        let reach = 3.0 * extent + 2.0 * meters;
         reach >= HALF_EARTH_METERS
             || intersects(center, reach)
             || intersects(Point::new(x - x.signum() * 180.0, -y), reach)
     }
 
-    fn should_unpack_leaf(&self, leaf: &TreeItem) -> bool {
-        self.should_unpack_parent(&leaf.env)
+    // Count branches and rejected leaves too. Counting yielded hits alone
+    // would let a selective query walk the whole tree.
+    fn visit(
+        &self,
+        parent: &rstar::ParentNode<TreeItem>,
+        remaining: &mut usize,
+        emit: &mut impl FnMut(&TreeItem),
+    ) -> bool {
+        for node in parent.children() {
+            if *remaining == 0 {
+                return false;
+            }
+            *remaining -= 1;
+            #[cfg(test)]
+            TREE_VISITS.set(TREE_VISITS.get() + 1);
+            if self.intersects(&node.envelope()) {
+                match node {
+                    rstar::RTreeNode::Leaf(item) => emit(item),
+                    rstar::RTreeNode::Parent(child) => {
+                        if !self.visit(child, remaining, emit) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
+}
+
+#[cfg(all(test, feature = "engine"))]
+thread_local! {
+    static TREE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A spatial index over the geometries of a sparq [`Graph`].
@@ -752,49 +788,63 @@ impl GeoIndex {
     // the true matches is necessary and sufficient for correctness (false positives are
     // removed by the residual FILTER; false negatives would be a bug).
 
-    /// One live slot per default-graph literal. Slots can have gaps after deltas.
+    /// Keep a copy of one precomputed envelope per default-graph literal.
     #[cfg(feature = "engine")]
-    pub(crate) fn literal_slots(&self) -> FxHashMap<Id, usize> {
-        self.slots
+    pub(crate) fn literal_slots(&self) -> FxHashMap<Id, TreeItem> {
+        self.tree
             .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| {
-                let e = entry.as_ref()?;
-                e.graph.is_none().then_some((e.literal_id, slot))
+            .filter_map(|item| {
+                let e = self.entry_at(item);
+                e.graph.is_none().then_some((e.literal_id, *item))
             })
             .collect()
     }
 
     #[cfg(feature = "engine")]
-    pub(crate) fn entry_at(&self, slot: usize) -> &Entry {
-        self.slots[slot].as_ref().expect("live slot")
+    pub(crate) fn entry_at(&self, item: &TreeItem) -> &Entry {
+        self.slots[item.idx as usize].as_ref().expect("live slot")
     }
 
-    /// Only one leaf per literal is needed. The join expands its rows.
     #[cfg(feature = "engine")]
     pub(crate) fn join_window(
         &self,
-        probe: &Entry,
+        probe: &TreeItem,
         meters: Option<f64>,
-        slots: &FxHashMap<Id, usize>,
-    ) -> Vec<Id> {
-        let probe = geometry_env(&probe.geometry);
-        let id = |item: &TreeItem| {
-            let slot = item.idx as usize;
-            let e = self.entry_at(slot);
-            (e.graph.is_none() && slots.get(&e.literal_id) == Some(&slot)).then_some(e.literal_id)
+        slots: &FxHashMap<Id, TreeItem>,
+        targets: &[Id],
+        sorted: bool,
+    ) -> Option<Vec<Id>> {
+        let window = JoinWindow {
+            probe: probe.env,
+            meters,
         };
-        if let Some(meters) = meters {
-            self.tree
-                .locate_with_selection_function(DistanceWindow { probe, meters })
-                .filter_map(id)
-                .collect()
-        } else {
-            self.tree
-                .locate_in_envelope_intersecting(probe)
-                .filter_map(id)
-                .collect()
+        let mut hits = Vec::new();
+        // Small layers can ignore unrelated entries altogether. Otherwise
+        // stop the walk at the cost of one pass over the target layer.
+        if sorted && targets.len() > self.len() / 8 {
+            let mut remaining = targets.len();
+            let complete = window.visit(self.tree.root(), &mut remaining, &mut |item| {
+                let e = self.entry_at(item);
+                if e.graph.is_none()
+                    && slots[&e.literal_id].idx == item.idx
+                    && targets.binary_search(&e.literal_id).is_ok()
+                {
+                    hits.push(e.literal_id);
+                }
+            });
+            if complete {
+                return Some(hits);
+            }
+            hits.clear();
         }
+        for id in targets {
+            #[cfg(test)]
+            DIRECT_VISITS.set(DIRECT_VISITS.get() + 1);
+            if window.intersects(&slots.get(id)?.env) {
+                hits.push(*id);
+            }
+        }
+        Some(hits)
     }
 
     /// The distinct geometry LITERALS whose geometry lies within `meters` great-circle
@@ -917,6 +967,106 @@ mod indexed_ids_tests {
     // `is_indexed` check the spatial pushdown uses; correctness here is
     // ANSWER-SAFETY (a wrong verdict would silently drop or wrongly keep rows).
     use super::*;
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn join_visits_are_bounded_by_targets() {
+        use crate::GeoIndexProvider;
+        use sparq_engine::{SpatialJoinQuery, SpatialJoinRelation, SpatialProvider};
+        use std::fmt::Write;
+        let mut ttl = String::from("@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n");
+        for i in 0..4096 {
+            writeln!(
+                ttl,
+                r#"<urn:p{i}> geo:asWKT "POINT({} {})"^^geo:wktLiteral ."#,
+                i % 64,
+                i / 64
+            )
+            .unwrap();
+        }
+        ttl.push_str(r#"<urn:all> geo:asWKT "LINESTRING(0 0,63 63)"^^geo:wktLiteral ."#);
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let provider = GeoIndexProvider::new(GeoIndex::build(&g));
+        let mut points = Vec::new();
+        let mut line = None;
+        for entry in provider.index().entries() {
+            if matches!(entry.geometry.geometry, geo_types::Geometry::Point(_)) {
+                points.push(entry.literal_id);
+            } else {
+                line = Some(entry.literal_id);
+            }
+        }
+        points.sort_unstable();
+        let run = |probe, targets: &[Id]| {
+            TREE_VISITS.set(0);
+            DIRECT_VISITS.set(0);
+            let q = SpatialJoinQuery {
+                dict: g.dict(),
+                relation: SpatialJoinRelation::CommonPoint,
+                probes: &[probe],
+                targets,
+            };
+            let mut hits = provider.join_candidates(&q, 0..1).unwrap().pop().unwrap();
+            hits.sort_unstable();
+            (hits, TREE_VISITS.take(), DIRECT_VISITS.take())
+        };
+        let all = line.unwrap();
+        assert_eq!(run(all, &points[..5]), (points[..5].to_vec(), 0, 5));
+        // A dense window exhausts the tree allowance, including branches.
+        let targets = &points[..1024];
+        assert_eq!(run(all, targets), (targets.to_vec(), 1024, 1024));
+        // A selective walk completes without scanning the target layer.
+        // One probe is itself a target, the other is outside the layer.
+        for (probe, expected) in [(points[0], vec![points[0]]), (points[3000], vec![])] {
+            let (hits, tree, direct) = run(probe, targets);
+            assert_eq!(hits, expected);
+            assert!((1..1024).contains(&tree));
+            assert_eq!(direct, 0);
+        }
+
+        // Exercise completed tree walks as well as restarts. Small random
+        // graphs alone can exhaust the visit budget even for a single hit.
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7876);
+        for relation in [
+            SpatialJoinRelation::CommonPoint,
+            SpatialJoinRelation::DistanceWithin {
+                radius: 150_000.0,
+                unit_iri: "http://www.opengis.net/def/uom/OGC/1.0/metre",
+            },
+        ] {
+            let mut completed = 0;
+            for _ in 0..16 {
+                let id = points[rng.random_range(0..points.len())];
+                let q = SpatialJoinQuery {
+                    dict: g.dict(),
+                    relation,
+                    probes: &[id],
+                    targets: &points,
+                };
+                DIRECT_VISITS.set(0);
+                let mut tree = provider.join_candidates(&q, 0..1).unwrap().pop().unwrap();
+                if DIRECT_VISITS.take() == 0 {
+                    completed += 1;
+                }
+                let reversed: Vec<_> = points.iter().rev().copied().collect();
+                let direct = SpatialJoinQuery {
+                    targets: &reversed,
+                    ..q
+                };
+                let mut expected = provider
+                    .join_candidates(&direct, 0..1)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                assert_eq!(DIRECT_VISITS.take(), points.len());
+                tree.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(tree, expected);
+            }
+            assert!(completed > 0, "{relation:?}");
+        }
+    }
 
     /// Build a small feature-shaped graph: one indexed geometry per feature.
     fn graph() -> Graph {

@@ -1510,11 +1510,15 @@ SPARQL Update `USING` identity behavior.
   `with_spatial_index` and matching registered functions. For a mandatory filter such
   as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine batches
   the smaller set of distinct indexed IDs. `SpatialProvider::join_candidates`
-  receives a `SpatialJoinQuery` and a probe range. Return one superset of target
-  IDs per probe in order, or `None` (the default) on a dictionary mismatch or
-  unsupported `SpatialJoinRelation`. The engine pairs unindexed values with the
-  entire opposite group, charges candidates before filtering and rechecks the
-  original expression. EXPLAIN shows a conditional plan. ANALYZE records actual use.
+  receives a `SpatialJoinQuery` and a probe range. For `0..0`, return `Some(vec![])`
+  to proceed or `None` (the default) to decline. The engine checks the dictionary
+  and relation with empty ID lists before scans and can check a sample pair for
+  distance. For each real probe return distinct IDs from the sorted target list
+  covering every possible match. If the provider declines after the scans, the
+  engine reuses the evaluated groups. It pairs unindexed values with the entire
+  opposite group and charges candidate rows at their joined width before the
+  original FILTER. This can exceed a budget that admitted a cyclic multiway plan.
+  EXPLAIN shows a conditional plan. ANALYZE labels the join when the index supplied candidates.
   A usable value join takes priority when both edges are present.
 - **Equality-FILTER → value join** is the `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the

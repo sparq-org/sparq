@@ -164,7 +164,10 @@ A mandatory common-point relation between disconnected groups can use the
 R-tree in either argument order. The same applies to
 `geof:distance(?a, ?b, uom:metre) <= 100`, strict bounds and reversed
 comparisons with a finite nonnegative radius, a metric unit and one indexed
-side consisting of single points. The index supplies candidates. The original
+side consisting of single points. For a small target layer the provider tests
+its stored envelopes directly. It switches to the same test if the R-tree
+walk would visit more nodes than there are distinct indexed targets.
+If the rows rule out the index, the engine reuses the evaluated groups. The original
 FILTER checks each pair, including all pairs involving an unindexed binding.
 An absent function registration, a different dictionary or a filter whose
 evaluation order matters keeps the ordinary plan.

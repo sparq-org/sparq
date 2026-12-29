@@ -64,7 +64,7 @@ pub struct GeoIndexProvider {
     /// correct for the provider's lifetime.
     indexed_ids: Arc<FxHashSet<Id>>,
     /// Reuse the geometry in the immutable index even for repeated literals.
-    slots: FxHashMap<Id, usize>,
+    slots: FxHashMap<Id, crate::index::TreeItem>,
 }
 
 impl GeoIndexProvider {
@@ -154,16 +154,7 @@ impl SpatialProvider for GeoIndexProvider {
         if self.index.dict_len != query.dict.len() {
             return None;
         }
-        let entry = |id: &Id| self.slots.get(id).map(|&slot| self.index.entry_at(slot));
-        if batch.start == 0 {
-            // Replacing a graph in place can reuse the address and the length.
-            // Check the actual mappings once while the dictionary is borrowed.
-            for id in query.probes.iter().chain(query.targets) {
-                if query.dict.lookup(&entry(id)?.literal) != *id {
-                    return None;
-                }
-            }
-        }
+        let entry = |id: &Id| self.slots.get(id).map(|slot| self.index.entry_at(slot));
         let meters = match query.relation {
             SpatialJoinRelation::CommonPoint => None,
             SpatialJoinRelation::DistanceWithin { radius, unit_iri } => {
@@ -186,11 +177,34 @@ impl SpatialProvider for GeoIndexProvider {
                 Some(radius * scale + 1e-6)
             }
         };
+        if batch.start == 0 {
+            // Replacing a graph in place can reuse the address and the length.
+            // Check the actual mappings once while the dictionary is borrowed.
+            for id in query.probes.iter().chain(query.targets) {
+                if query.dict.lookup(&entry(id)?.literal) != *id {
+                    return None;
+                }
+            }
+        }
+        // The engine sorts once. A standalone, single-batch request can
+        // also supply unsorted targets and use the direct scan.
+        let sorted = batch.start != 0 || query.targets.is_sorted();
+        if !sorted && batch.end != query.probes.len() {
+            return None;
+        }
         query
             .probes
             .get(batch)?
             .iter()
-            .map(|id| Some(self.index.join_window(entry(id)?, meters, &self.slots)))
+            .map(|id| {
+                self.index.join_window(
+                    self.slots.get(id)?,
+                    meters,
+                    &self.slots,
+                    query.targets,
+                    sorted,
+                )
+            })
             .collect()
     }
 

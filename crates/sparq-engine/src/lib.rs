@@ -617,6 +617,7 @@ pub enum SpatialJoinRelation<'a> {
 
 /// The two distinct sets of indexed literal IDs for one join. The smaller set
 /// supplies the probes. Both sets and the dictionary stay fixed across batches.
+/// The engine sorts the target IDs once so providers can test membership.
 pub struct SpatialJoinQuery<'a> {
     pub dict: &'a sparq_core::dict::Dict,
     pub relation: SpatialJoinRelation<'a>,
@@ -704,11 +705,16 @@ pub trait SpatialProvider: Send + Sync {
     }
 
     /// For each ID in `query.probes[batch]`, in order, return a superset of its
-    /// matching indexed targets. IDs outside the target set are harmless. The
-    /// engine expands IDs to rows, pairs unindexed rows with the entire other
-    /// side, and applies the original FILTER to every candidate.
+    /// matching indexed targets. Return each candidate at most once and only
+    /// if it is in `query.targets`. The engine expands IDs to rows, pairs
+    /// unindexed rows with the entire other side, and applies the original
+    /// FILTER to every candidate.
     ///
-    /// Batches start at zero and run in order. Decline on a stale or different
+    /// A range of `0..0` asks whether the provider can serve the relation.
+    /// Return `Some(vec![])` to proceed or `None` to decline. The engine first
+    /// supplies empty ID lists before scanning. For distance it may also
+    /// supply a sample pair to detect two non-point layers before grouping.
+    /// Real batches start at zero and run in order. Decline on a stale or different
     /// dictionary, unsupported relation, or any doubt. Serving a join assumes
     /// the registered functions are deterministic and agree with this index.
     fn join_candidates(

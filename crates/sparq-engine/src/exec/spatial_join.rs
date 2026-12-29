@@ -20,6 +20,8 @@ use std::sync::Arc;
 const PROBE_BATCH: usize = 64;
 const HIT_BATCH: usize = 64 * 1024;
 const INITIAL_FILTER_BATCH: usize = 1024;
+#[cfg(feature = "parallel")]
+const MAX_FILTER_BATCH: usize = PAR_THRESHOLD.next_power_of_two();
 
 #[derive(Clone, Copy)]
 struct Edge<'a> {
@@ -54,6 +56,27 @@ fn edge(expr: &Expression) -> Option<Edge<'_>> {
     };
     functions::lookup(iri)?;
     Some(Edge { a, b, relation })
+}
+
+// An empty batch checks the relation and dictionary before any scans.
+// For distance, two non-point witnesses can also rule out the join before
+// we build postings for a large layer.
+fn accepts(
+    graph: &Graph,
+    index: &dyn SpatialProvider,
+    edge: Edge,
+    probes: &[Id],
+    targets: &[Id],
+) -> bool {
+    let request = SpatialJoinQuery {
+        dict: graph.dict(),
+        relation: edge.relation,
+        probes,
+        targets,
+    };
+    index
+        .join_candidates(&request, 0..0)
+        .is_some_and(|v| v.is_empty())
 }
 
 pub(crate) struct Plan<'a> {
@@ -128,6 +151,9 @@ pub(crate) fn plan<'a>(
     let mixed = !value_keys.is_empty();
     #[cfg(not(feature = "value-join"))]
     let mixed = false;
+    if !mixed && !accepts(graph, index, edge, &[], &[]) {
+        return None;
+    }
     let (groups, residual) = if mixed {
         (layout.split(patterns, &[]).0, filters.to_vec())
     } else {
@@ -233,11 +259,8 @@ fn execute(
         usize::MAX
     };
     let mut out = JoinOutput::new(graph, local, &left, &right, &pair_filters, pair_cap);
-    if !probe(index, &plan.indexed, plan.edge, &left, &right, &mut out)? {
-        return Ok(None);
-    }
+    out.join(index, &plan.indexed, plan.edge, &left, &right)?;
     let mut joined = out.finish()?;
-    trace::component_join("spatial");
     while let Some(next) = remaining.next() {
         let (filters, cap) = if remaining.peek().is_none() {
             (&later[..], cap)
@@ -245,13 +268,7 @@ fn execute(
             (&[][..], usize::MAX)
         };
         let mut out = JoinOutput::new(graph, local, &joined, &next, filters, cap);
-        'product: for l in &joined.rows {
-            for r in &next.rows {
-                if out.push(l, r)? {
-                    break 'product;
-                }
-            }
-        }
+        out.product(&joined, &next)?;
         joined = out.finish()?;
     }
     Ok(Some(joined))
@@ -294,8 +311,8 @@ impl<'a> Side<'a> {
     }
 }
 
-/// A decline before the first batch leaves the ordinary plan available. A
-/// later decline expands just that batch, without replaying earlier filters.
+/// False means no rows were emitted. A later decline expands only that
+/// batch, without replaying earlier filters.
 fn probe(
     index: &dyn SpatialProvider,
     indexed: &FxHashSet<Id>,
@@ -307,24 +324,37 @@ fn probe(
     let (Some(lc), Some(rc)) = (left.col(edge.a), right.col(edge.b)) else {
         return Ok(false);
     };
+    if matches!(edge.relation, SpatialJoinRelation::DistanceWithin { .. }) {
+        if let (Some(l), Some(r)) = (left.rows.first(), right.rows.first()) {
+            if indexed.contains(&l[lc])
+                && indexed.contains(&r[rc])
+                && !accepts(out.graph, index, edge, &[l[lc]], &[r[rc]])
+            {
+                return Ok(false);
+            }
+        }
+    }
     let a = Side::new(left, lc, indexed)?;
+    if a.ids.is_empty() {
+        return Ok(false);
+    }
     let b = Side::new(right, rc, indexed)?;
     let reverse = a.ids.len() > b.ids.len();
-    let (small, large) = if reverse { (b, a) } else { (a, b) };
+    let (small, mut large) = if reverse { (b, a) } else { (a, b) };
     if small.ids.is_empty() {
         return Ok(false);
     }
+    large.ids.sort_unstable();
     let query = SpatialJoinQuery {
         dict: out.graph.dict(),
         relation: edge.relation,
         probes: &small.ids,
         targets: &large.ids,
     };
-    // The R-tree can return every indexed ID, even outside the target layer.
     // Bound a dense reply to HIT_BATCH IDs or one probe, whichever is larger.
     // A LIMIT can finish on the first hit, so avoid probing ahead there.
     let batch_size = if out.cap == usize::MAX {
-        (HIT_BATCH / indexed.len()).clamp(1, PROBE_BATCH)
+        (HIT_BATCH / query.targets.len()).clamp(1, PROBE_BATCH)
     } else {
         1
     };
@@ -335,7 +365,11 @@ fn probe(
             out.push(l, r)
         }
     };
-    let mut seen = FxHashSet::default();
+    // A target can occur in several overlapping windows. Keep a bit per
+    // probe so we visit it once per small group and the exact filter can
+    // reuse both operands. Repeated provider hits set the same bit.
+    const GROUP: usize = 12;
+    let mut masks = FxHashMap::<Id, u16>::default();
     for start in (0..query.probes.len()).step_by(batch_size) {
         budget::check(0)?;
         let batch = start..(start + batch_size).min(query.probes.len());
@@ -347,51 +381,47 @@ fn probe(
             return Ok(false);
         }
         let ids = &query.probes[batch];
-        let mut i = 0;
-        while i < ids.len() {
-            // Dense probes often have identical hits. Visit each target once
-            // for a small group so the exact filter can reuse both operands.
-            let mut end = i + 1;
-            if let Some(hits) = &hits {
-                while end < ids.len() && end - i < 8 && hits[end] == hits[i] {
-                    end += 1;
-                }
-            }
-            let probes: SmallVec<[_; 8]> = ids[i..end].iter().map(|id| &small.rows[id]).collect();
-            let mut expand = |r: &Row| {
-                for rows in &probes {
-                    for l in *rows {
+        for (group, chunk) in ids.chunks(GROUP).enumerate() {
+            let probes: SmallVec<[_; GROUP]> = chunk.iter().map(|id| &small.rows[id]).collect();
+            let mut expand = |r: &Row, mut mask: u16| {
+                while mask != 0 {
+                    for l in probes[mask.trailing_zeros() as usize] {
                         if push(l, r)? {
                             return Ok(true);
                         }
                     }
+                    mask &= mask - 1;
                 }
                 Ok::<_, String>(false)
             };
+            let all = (1 << chunk.len()) - 1;
             if let Some(hits) = &hits {
-                seen.clear();
-                for target in &hits[i] {
-                    if let Some(rows) = large.rows.get(target).filter(|_| seen.insert(*target)) {
+                for (bit, row) in hits[group * GROUP..].iter().take(chunk.len()).enumerate() {
+                    for &id in row {
+                        *masks.entry(id).or_default() |= 1 << bit;
+                    }
+                }
+                for (target, mask) in masks.drain() {
+                    if let Some(rows) = large.rows.get(&target) {
                         for r in rows {
-                            if expand(r)? {
+                            if expand(r, mask)? {
                                 return Ok(true);
                             }
                         }
                     }
                 }
                 for r in &large.unknown {
-                    if expand(r)? {
+                    if expand(r, all)? {
                         return Ok(true);
                     }
                 }
             } else {
                 for r in large.all {
-                    if expand(r)? {
+                    if expand(r, all)? {
                         return Ok(true);
                     }
                 }
             }
-            i = end;
         }
     }
     // Unknown × unknown belongs only here, never in the indexed probe loop.
@@ -442,6 +472,42 @@ impl<'a> JoinOutput<'a> {
         }
     }
 
+    fn join(
+        &mut self,
+        index: &dyn SpatialProvider,
+        indexed: &FxHashSet<Id>,
+        edge: Edge,
+        left: &Bindings,
+        right: &Bindings,
+    ) -> Result<(), String> {
+        if probe(index, indexed, edge, left, right, self)? {
+            trace::component_join("spatial");
+            Ok(())
+        } else {
+            self.product(left, right)
+        }
+    }
+
+    fn product(&mut self, left: &Bindings, right: &Bindings) -> Result<(), String> {
+        // On a decline the exact number of pairs is known. Avoid a serial
+        // warm-up and split evenly so the last block can use workers too.
+        #[cfg(feature = "parallel")]
+        if self.cap == usize::MAX && !budget::active() {
+            let n = left.rows.len().saturating_mul(right.rows.len());
+            if n >= PAR_THRESHOLD {
+                self.filter_batch = n.div_ceil(n.div_ceil(MAX_FILTER_BATCH)).max(PAR_THRESHOLD);
+            }
+        }
+        for l in &left.rows {
+            for r in &right.rows {
+                if self.push(l, r)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Return true once enough rows have passed every residual filter.
     fn push(&mut self, left: &Row, right: &Row) -> Result<bool, String> {
         self.pairs = self.pairs.saturating_add(1);
@@ -456,8 +522,8 @@ impl<'a> JoinOutput<'a> {
             // Let sustained work reach the parallel FILTER path. Keep short
             // blocks for LIMIT and working-set checks.
             #[cfg(feature = "parallel")]
-            if self.cap == usize::MAX && !self.limited {
-                self.filter_batch = (2 * self.filter_batch).min(PAR_THRESHOLD.next_power_of_two());
+            if self.cap == usize::MAX && !self.limited && self.filter_batch < PAR_THRESHOLD {
+                self.filter_batch = (2 * self.filter_batch).min(MAX_FILTER_BATCH);
             }
         }
         Ok(self.kept.len() >= self.cap)
@@ -470,6 +536,9 @@ impl<'a> JoinOutput<'a> {
                 break;
             }
             apply_filter(self.graph, self.local, &mut self.pending, f)?;
+        }
+        if self.pending.rows.is_empty() {
+            return Ok(());
         }
         if self.kept.is_empty() {
             std::mem::swap(&mut self.kept, &mut self.pending.rows);
@@ -524,15 +593,102 @@ pub(super) fn try_paths(
     let Some(indexed) = index.indexed_ids(std::ptr::from_ref(graph.dict()) as usize) else {
         return Ok(None);
     };
+    if indexed.is_empty() || !accepts(graph, index, edge, &[], &[]) {
+        return Ok(None);
+    }
     let l = eval_graph_pattern(graph, local, left)?;
     let r = eval_graph_pattern(graph, local, right)?;
     let mut out = JoinOutput::new(graph, local, &l, &r, std::slice::from_ref(expr), usize::MAX);
-    if probe(index, &indexed, edge, &l, &r, &mut out)? {
-        trace::component_join("spatial");
-        return out.finish().map(Some);
+    out.join(index, &indexed, edge, &l, &r)?;
+    out.finish().map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wcoj_tests::BINDING_SCANS;
+    use super::*;
+    use crate::{FunctionRegistry, SpatialQuery};
+    use std::sync::Mutex;
+
+    struct Declining {
+        ids: Arc<FxHashSet<Id>>,
+        early: bool,
+        calls: Mutex<Vec<(bool, usize)>>,
     }
-    let mut joined = join_bindings(l, r);
-    budget::check_with_width(joined.rows.len(), joined.vars.len())?;
-    filter_solutions(graph, local, inner, &mut joined, expr)?;
-    Ok(Some(joined))
+
+    impl SpatialProvider for Declining {
+        fn candidates(&self, _: &SpatialQuery) -> Option<Vec<Term>> {
+            None
+        }
+        fn is_indexed(&self, _: &Term) -> bool {
+            true
+        }
+        fn indexed_ids(&self, _: usize) -> Option<Arc<FxHashSet<Id>>> {
+            Some(self.ids.clone())
+        }
+        fn join_candidates(
+            &self,
+            q: &SpatialJoinQuery<'_>,
+            batch: std::ops::Range<usize>,
+        ) -> Option<Vec<Vec<Id>>> {
+            let empty = batch.is_empty();
+            assert_eq!(empty, q.probes.is_empty() && q.targets.is_empty());
+            self.calls
+                .lock()
+                .unwrap()
+                .push((empty, BINDING_SCANS.get()));
+            (empty && !self.early).then(Vec::new)
+        }
+    }
+
+    #[test]
+    fn declined_join_scans_each_component_once() {
+        let g = Graph::load_str(
+            "<urn:l> <urn:left> 1 . <urn:r> <urn:right> 2 . <urn:t> <urn:third> 3 .",
+            "turtle",
+        )
+        .unwrap();
+        let mut reg = FunctionRegistry::new();
+        reg.register(format!("{GEOF_NS}sfIntersects"), |_| {
+            Ok(Literal::from(true).into())
+        });
+        let q = format!("SELECT ?a ?b ?c WHERE {{ ?l <urn:left> ?a . ?r <urn:right> ?b . ?t <urn:third> ?c FILTER(<{GEOF_NS}sfIntersects>(?a,?b)) }}");
+        for early in [true, false] {
+            for suffix in ["", " LIMIT 1"] {
+                let provider = Arc::new(Declining {
+                    ids: Arc::new(
+                        [1, 2]
+                            .map(|n| g.dict().lookup(&Literal::from(n).into()))
+                            .into_iter()
+                            .collect(),
+                    ),
+                    early,
+                    calls: Mutex::default(),
+                });
+                BINDING_SCANS.set(0);
+                let actual = crate::with_spatial_index(provider.clone(), || {
+                    crate::query_with_functions(&g, &format!("{q}{suffix}"), &reg)
+                })
+                .unwrap();
+                assert_eq!(
+                    actual.rows,
+                    [vec![
+                        Some(Literal::from(1).into()),
+                        Some(Literal::from(2).into()),
+                        Some(Literal::from(3).into())
+                    ]]
+                );
+                let calls = provider.calls.lock().unwrap();
+                assert_eq!(
+                    *calls,
+                    if early {
+                        vec![(true, 0)]
+                    } else {
+                        vec![(true, 0), (false, 3)]
+                    }
+                );
+                assert_eq!(BINDING_SCANS.take(), 3, "early={early} {suffix}");
+            }
+        }
+    }
 }
