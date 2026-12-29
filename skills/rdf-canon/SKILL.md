@@ -106,7 +106,7 @@ entry points keep their historical serialization for stored digests and signatur
 
 When you already hold serialized RDF — e.g. across a language boundary — skip the
 oxrdf term plumbing: `canonicalize_nquads(&str) -> Result<String, _>` parses an
-N-Quads document and returns its canonical N-Quads (`parse_nquads` exposes the parse
+N-Quads document and returns its canonical N-Quads (`parse_nquads` and `parse_ntriples` expose the parse
 alone). This is the seam the `@sparq-org/sparq` RDF/JS `Dataset` uses for
 isomorphism-aware `toCanonical` / `equals` / `contains`, surfaced over wasm as the
 `canonicalizeNQuads(nquads)` binding behind `sparq-wasm`'s opt-in `canon` feature.
@@ -177,11 +177,11 @@ crate grew — keep a wildcard arm) and has six variants:
   otherwise. The variant itself is always present (not feature-gated), so
   matching on `CanonError` is identical in both feature states.
 - `TripleTermDepthExceeded` — a triple term nests deeper than the crate-wide
-  `MAX_TRIPLE_TERM_DEPTH` bound (128). Only the opt-in profile's entry points
-  construct it: they pre-check depth **iteratively** before any recursive
-  descent (HNDQ gossip, relabelling, serialization — and oxrdf's own
-  `Drop`/`Clone` recurse), so adversarially deep nesting fails closed instead
-  of risking a stack overflow. Ungated, like `NestedBlankNode`.
+  `MAX_TRIPLE_TERM_DEPTH` bound (128). The entry points that take text
+  (`canonicalize_nquads`, `canonicalize_nquads_bounded`, `parse_nquads`,
+  `parse_ntriples`) scan for it before they parse. The opt-in profile checks
+  parsed terms **iteratively** before any recursive descent. Ungated, like
+  `NestedBlankNode`.
 - `DirectionalLiteral` — an RDF 1.2 directional language-tagged literal
   (`"…"@en--ltr` / `--rtl`) reached a **standard** entry point: RDFC-1.0 is
   RDF-1.1-only and the oxrdf-0.2 bridge cannot carry a base direction, so the

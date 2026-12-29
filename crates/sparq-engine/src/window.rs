@@ -230,6 +230,13 @@ pub struct WindowSpec {
 /// `Err` if a referenced variable (`partition_by` / `order_by` / the aggregate's
 /// `of`) is not a column of `result`.
 pub fn apply_window(result: &QueryResult, spec: &WindowSpec) -> Result<QueryResult, String> {
+    apply_window_ordered::<false>(result, spec)
+}
+
+pub(crate) fn apply_window_ordered<const CANONICAL: bool>(
+    result: &QueryResult,
+    spec: &WindowSpec,
+) -> Result<QueryResult, String> {
     let col = |v: &Variable| -> Result<usize, String> {
         result
             .vars
@@ -281,8 +288,8 @@ pub fn apply_window(result: &QueryResult, spec: &WindowSpec) -> Result<QueryResu
         // Order the partition's rows by the window ORDER BY (stable, so input
         // order breaks ties — required for ROW_NUMBER determinism).
         let mut ordered: Vec<usize> = part.clone();
-        ordered.sort_by(|&a, &b| order_rows(result, &order_cols, a, b));
-        compute_partition(result, spec, part, &ordered, &order_cols, &mut values)?;
+        ordered.sort_by(|&a, &b| order_rows::<CANONICAL>(result, &order_cols, a, b));
+        compute_partition::<CANONICAL>(result, spec, part, &ordered, &order_cols, &mut values)?;
     }
 
     let mut vars = result.vars.clone();
@@ -302,7 +309,7 @@ pub fn apply_window(result: &QueryResult, spec: &WindowSpec) -> Result<QueryResu
 
 /// Computes the window value for one partition, writing into `values` at each
 /// row's input index. `ordered` is the partition's rows in window-ORDER-BY order.
-fn compute_partition(
+fn compute_partition<const CANONICAL: bool>(
     result: &QueryResult,
     spec: &WindowSpec,
     part: &[usize],
@@ -322,7 +329,7 @@ fn compute_partition(
             let mut prev: Option<usize> = None;
             for &ri in ordered {
                 seen += 1;
-                let tie = prev.is_some_and(|p| peers(result, order_cols, p, ri));
+                let tie = prev.is_some_and(|p| peers::<CANONICAL>(result, order_cols, p, ri));
                 if !tie {
                     rank = seen; // gap: jump to the running count
                 }
@@ -334,7 +341,7 @@ fn compute_partition(
             let mut rank: i64 = 0;
             let mut prev: Option<usize> = None;
             for &ri in ordered {
-                let tie = prev.is_some_and(|p| peers(result, order_cols, p, ri));
+                let tie = prev.is_some_and(|p| peers::<CANONICAL>(result, order_cols, p, ri));
                 if !tie {
                     rank += 1; // no gap
                 }
@@ -356,7 +363,7 @@ fn compute_partition(
                 // every row gets the same value. (Cheap path; preserves prior
                 // behaviour exactly.)
                 None => {
-                    let v = eval_window_aggregate(agg, &ordered_cells);
+                    let v = eval_window_aggregate::<CANONICAL>(agg, &ordered_cells);
                     for &ri in part {
                         values[ri] = v.clone();
                     }
@@ -365,12 +372,12 @@ fn compute_partition(
                 // in that row's frame `[lo, hi]` (inclusive, by ordered position).
                 Some(frame) => {
                     for (pos, &ri) in ordered.iter().enumerate() {
-                        let (lo, hi) = frame_bounds(frame, pos, ordered, result, order_cols)?;
+                        let (lo, hi) = frame_bounds::<CANONICAL>(frame, pos, ordered, result, order_cols)?;
                         // An empty frame (`hi < lo`) yields the aggregate of the
                         // empty multiset (e.g. COUNT 0, SUM 0, AVG/MIN/MAX unbound).
                         let slice: &[Option<Term>] =
                             if lo <= hi { &ordered_cells[lo..=hi] } else { &[] };
-                        values[ri] = eval_window_aggregate(agg, slice);
+                        values[ri] = eval_window_aggregate::<CANONICAL>(agg, slice);
                     }
                 }
             }
@@ -464,7 +471,7 @@ fn validate_frame(frame: &WindowFrame) -> Result<(), String> {
 /// ordered position `pos`. `lo > hi` ⇒ an empty frame. For `RANGE` a `CURRENT ROW`
 /// bound extends to the current row's whole PEER group (per the `start`/`end`
 /// side); for `ROWS` a `CURRENT ROW` bound is `pos` itself.  (sq-imj8)
-fn frame_bounds(
+fn frame_bounds<const CANONICAL: bool>(
     frame: &WindowFrame,
     pos: usize,
     ordered: &[usize],
@@ -481,7 +488,7 @@ fn frame_bounds(
         FrameBound::CurrentRow => match frame.unit {
             FrameUnit::Rows => pos,
             // RANGE: the start of the current row's peer group.
-            FrameUnit::Range => peer_group_start(pos as usize, ordered, result, order_cols) as isize,
+            FrameUnit::Range => peer_group_start::<CANONICAL>(pos as usize, ordered, result, order_cols) as isize,
         },
         FrameBound::Following(k) => pos.saturating_add(clamp_offset(k)),
         FrameBound::UnboundedFollowing => {
@@ -496,7 +503,7 @@ fn frame_bounds(
         FrameBound::CurrentRow => match frame.unit {
             FrameUnit::Rows => pos,
             // RANGE: the end of the current row's peer group.
-            FrameUnit::Range => peer_group_end(pos as usize, ordered, result, order_cols) as isize,
+            FrameUnit::Range => peer_group_end::<CANONICAL>(pos as usize, ordered, result, order_cols) as isize,
         },
         FrameBound::Following(k) => pos.saturating_add(clamp_offset(k)),
         FrameBound::UnboundedFollowing => n as isize - 1,
@@ -519,18 +526,18 @@ fn clamp_offset(k: u64) -> isize {
 }
 
 /// The first ordered position that is a PEER of `pos` (same `ORDER BY` keys).
-fn peer_group_start(pos: usize, ordered: &[usize], result: &QueryResult, order_cols: &[(usize, bool)]) -> usize {
+fn peer_group_start<const CANONICAL: bool>(pos: usize, ordered: &[usize], result: &QueryResult, order_cols: &[(usize, bool)]) -> usize {
     let mut lo = pos;
-    while lo > 0 && peers(result, order_cols, ordered[lo - 1], ordered[pos]) {
+    while lo > 0 && peers::<CANONICAL>(result, order_cols, ordered[lo - 1], ordered[pos]) {
         lo -= 1;
     }
     lo
 }
 
 /// The last ordered position that is a PEER of `pos` (same `ORDER BY` keys).
-fn peer_group_end(pos: usize, ordered: &[usize], result: &QueryResult, order_cols: &[(usize, bool)]) -> usize {
+fn peer_group_end<const CANONICAL: bool>(pos: usize, ordered: &[usize], result: &QueryResult, order_cols: &[(usize, bool)]) -> usize {
     let mut hi = pos;
-    while hi + 1 < ordered.len() && peers(result, order_cols, ordered[hi + 1], ordered[pos]) {
+    while hi + 1 < ordered.len() && peers::<CANONICAL>(result, order_cols, ordered[hi + 1], ordered[pos]) {
         hi += 1;
     }
     hi
@@ -538,13 +545,16 @@ fn peer_group_end(pos: usize, ordered: &[usize], result: &QueryResult, order_col
 
 /// Whether rows `a` and `b` are PEERS under the window ORDER BY (compare equal on
 /// every order key). With no `ORDER BY`, all rows are peers.
-fn peers(result: &QueryResult, order_cols: &[(usize, bool)], a: usize, b: usize) -> bool {
-    order_rows(result, order_cols, a, b) == Ordering::Equal
+fn peers<const CANONICAL: bool>(result: &QueryResult, order_cols: &[(usize, bool)], a: usize, b: usize) -> bool {
+    order_rows::<CANONICAL>(result, order_cols, a, b) == Ordering::Equal
 }
 
 /// Compare two rows by the window ORDER BY keys (direction applied), then Equal.
 /// (Stable sort preserves input order for full ties, so ROW_NUMBER is deterministic.)
-fn order_rows(result: &QueryResult, order_cols: &[(usize, bool)], a: usize, b: usize) -> Ordering {
+fn order_rows<const CANONICAL: bool>(result: &QueryResult, order_cols: &[(usize, bool)], a: usize, b: usize) -> Ordering {
+    if CANONICAL {
+        return crate::canonical::key_order(&result.rows[a], &result.rows[b], order_cols);
+    }
     for &(c, desc) in order_cols {
         let ord = cmp_terms(result.rows[a][c].as_ref(), result.rows[b][c].as_ref());
         let ord = if desc { ord.reverse() } else { ord };
@@ -555,7 +565,14 @@ fn order_rows(result: &QueryResult, order_cols: &[(usize, bool)], a: usize, b: u
     Ordering::Equal
 }
 
-fn eval_window_aggregate(agg: &WindowAggregate, cells: &[Option<Term>]) -> Option<Term> {
+fn eval_window_aggregate<const CANONICAL: bool>(agg: &WindowAggregate, cells: &[Option<Term>]) -> Option<Term> {
+    let compare = |a: &&Term, b: &&Term| {
+        if CANONICAL {
+            crate::canonical::minmax_order(a, b)
+        } else {
+            cmp_terms(Some(a), Some(b))
+        }
+    };
     match agg {
         WindowAggregate::Count => Some(int_term(cells.iter().filter(|c| c.is_some()).count() as i64)),
         WindowAggregate::Sum => {
@@ -581,12 +598,12 @@ fn eval_window_aggregate(agg: &WindowAggregate, cells: &[Option<Term>]) -> Optio
         WindowAggregate::Min => cells
             .iter()
             .filter_map(|c| c.as_ref())
-            .min_by(|a, b| cmp_terms(Some(a), Some(b)))
+            .min_by(compare)
             .cloned(),
         WindowAggregate::Max => cells
             .iter()
             .filter_map(|c| c.as_ref())
-            .max_by(|a, b| cmp_terms(Some(a), Some(b)))
+            .max_by(compare)
             .cloned(),
         WindowAggregate::Custom(f) => f(cells),
     }

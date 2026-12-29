@@ -67,6 +67,9 @@ pub(super) fn snapshot() -> Snapshot {
 pub(super) fn policy(s: &Snapshot) -> Request {
     let mut r = request([1; 32]);
     r.checks = Checks {
+        conditions: vec![],
+        pseudonym: None,
+        signed_status: None,
         validity_time: Some(INSTANT),
         earliest_created: Some(INSTANT - 1),
         holder_binding: Some(vec![issuer(1).iri]),
@@ -226,10 +229,13 @@ fn status_bits_and_holder_signature() {
     let r = policy(&s);
     let keys = [keypair_from_seed(&[9; 32])];
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
+        ..Default::default()
     };
     let c = Imported::import(&checked(1, Some(9), 8)).unwrap();
     let proof = relation(&r, &[&c], &inputs);
@@ -427,10 +433,13 @@ fn scoped_shared_keys_and_complete_entries() {
     r.min_credentials = 2;
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
+        ..Default::default()
     };
     let mut full = checked(1, Some(9), 8).document;
     full += &status(3, "c", "revocation");
@@ -561,10 +570,13 @@ fn checked_exchange() {
     drop((bytes, setup));
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let mut inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
+        ..Default::default()
     };
     let w = [
         (1, Some(9), 8),
@@ -691,10 +703,13 @@ fn differential_checked_age() {
     let keys = [keypair_from_seed(&[9; 32])];
     let key = multikey(&keys[0].public_key()).unwrap();
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
+        choose_use: None,
         agreement: None,
+        ..Default::default()
     };
     let matrix = local(req.shape().unwrap());
     let policy_query = format!(
@@ -995,3 +1010,6 @@ fn holder_scope_names_listed_issuers() {
         );
     }
 }
+
+mod pseudonyms;
+mod signed;

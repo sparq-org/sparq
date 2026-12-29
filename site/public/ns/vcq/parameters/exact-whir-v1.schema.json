@@ -8,7 +8,7 @@
   "additionalProperties": false,
   "properties": {
     "profile": {
-      "const": "algebra-bn254-v13"
+      "const": "algebra-bn254-v15"
     },
     "schema": {
       "const": "https://licensing.example/vocab#DrivingLicence"

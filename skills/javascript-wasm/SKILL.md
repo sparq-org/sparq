@@ -9,6 +9,12 @@ sparq is a Rust RDF triplestore + SPARQL engine compiled to WebAssembly. The npm
 
 Use `SparqStore` (the high-level wrapper) by default — it covers SELECT/ASK (`query`/`queryBindings`/`queryBoolean`) and CONSTRUCT/DESCRIBE (`queryQuads`, returning RDF/JS `Quad`s). Drop to the raw `Store` only to skip term materialisation entirely (SPARQL-JSON / N-Triples strings) or for query-plan introspection.
 
+The workbench and site also load two separate workspace bundles on demand.
+[`GeoDataset`](../geosparql/SKILL.md#browser) runs spatial queries and
+[`VectorDataset`](../vector-search/SKILL.md#browser) runs exact cosine scans.
+Label hashing compares spelling, not meaning. These classes are separate from the
+published `@sparq-org/sparq` package.
+
 ## Quickstart
 
 ```js

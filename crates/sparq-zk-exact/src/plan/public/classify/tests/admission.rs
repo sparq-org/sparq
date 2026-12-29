@@ -56,7 +56,6 @@ fn extrema_need_a_unique_identity_or_an_authenticated_tie_order() {
         }
         for source in [
             "?s <urn:payments:category> ?v",
-            "?v <urn:payments:p> ?o",
             "?s ?p ?v",
             "?s <urn:payments:amount> ?v . ?s <urn:payments:p> ?x",
             "GRAPH ?g { ?s <urn:payments:amount> ?v }",
@@ -65,6 +64,19 @@ fn extrema_need_a_unique_identity_or_an_authenticated_tie_order() {
             let q = format!("{prefix} SELECT ({agg}(?v) AS ?m) {{ {source} }}");
             syntax(&q);
             refuse_live(&q);
+        }
+        use crate::Condition::{NoBlankKey, ShortIri};
+        let subject = format!("SELECT ({agg}(?v) AS ?m) {{ ?v <urn:payments:p> ?o }}");
+        for slots in [1, 4] {
+            for schema in SCHEMAS {
+                let plan = Plan::with_schema(&subject, slots, 64, schema).unwrap();
+                let expected: &[_] = if schema == columns::NUMERIC_SCHEMA {
+                    &[ShortIri]
+                } else {
+                    &[NoBlankKey, ShortIri]
+                };
+                assert_eq!(plan.conditions(), expected);
+            }
         }
         let page = "?s <urn:payments:amount> ?v";
         let q = format!("SELECT ({agg}(?v) AS ?m) {{ {page} }}");
@@ -85,9 +97,15 @@ fn extrema_need_a_unique_identity_or_an_authenticated_tie_order() {
         assert_eq!(take_preparation_count(), 0);
         refuse_live(&format!("SELECT ({agg}(?v + 0) AS ?m) {{ {page} }}"));
         refuse_live(&format!("SELECT ?m {{ GRAPH ?g {{ {{ {q} }} }} }}"));
-        refuse_live(&format!(
-            "SELECT ({agg}(?v) AS ?m) ({agg}(?s) AS ?n) {{ {page} }}"
-        ));
+        let both = format!("SELECT ({agg}(?v) AS ?m) ({agg}(?s) AS ?n) {{ {page} }}");
+        for schema in SCHEMAS {
+            let plan = Plan::with_schema(&both, 1, 64, schema);
+            if schema == columns::NUMERIC_SCHEMA {
+                assert_eq!(plan.unwrap().conditions(), [ShortIri]);
+            } else {
+                assert!(matches!(plan, Err(Error::UnsupportedQuery)));
+            }
+        }
     }
     // EXISTS is still a read. No evaluation on the empty graph is allowed.
     let q = "SELECT (MIN(?v) AS ?x) { VALUES ?v {2 1} FILTER EXISTS {} }";

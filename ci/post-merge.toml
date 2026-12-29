@@ -118,6 +118,8 @@ workflow = "zk-exact-engine.yml"
 hours = 24
 paths = [
   "crates/sparq-zk-exact/**",
+  "crates/sparq-zk-exact-wasm/**",
+  "crates/sparq-whir/**",
   "crates/sparq-core/**",
   "crates/sparq-engine/**",
   "crates/sparq-substrate/**",
@@ -190,6 +192,7 @@ paths = [
   "crates/sparq-substrate/**",
   "proof-methods/**",
   "crates/sparq-zk-exact/**",
+  "crates/sparq-whir/**",
   "crates/sparq-merkle-suite/**",
   "crates/sparq-zk-query/**",
   "crates/sparq-zkrdf/**",
@@ -531,6 +534,21 @@ paths = [
   "bench/qlever-olympics/**",
   "scripts/ci-free-disk.sh",
   ".github/workflows/asan.yml",
+]
+
+[[suite]]
+workflow = "miri.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/miri_classify_verdict.py",
+  ".github/workflows/miri.yml",
 ]
 
 [[suite]]

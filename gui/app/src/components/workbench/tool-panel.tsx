@@ -67,6 +67,12 @@ const GraphViewTool = lazyPanel(() =>
 const FullTextTool = lazyPanel(() =>
   import("@/components/workbench/full-text-tool").then((m) => ({ default: m.FullTextTool })),
 );
+const VectorTool = lazyPanel(() =>
+  import("@/components/workbench/vector-tool").then((m) => ({ default: m.VectorTool })),
+);
+const GeoSPARQLTool = lazyPanel(() =>
+  import("@/components/workbench/geosparql-tool").then((m) => ({ default: m.GeoSPARQLTool })),
+);
 const StreamingTool = lazyPanel(() =>
   import("@/components/workbench/streaming-tool").then((m) => ({ default: m.StreamingTool })),
 );
@@ -97,11 +103,7 @@ interface ToolPanelEntry {
   override?: ToolOverride;
 }
 
-/**
- * Static id → panel registry. Tools with no entry (vector / geosparql / zk / mpc — genuinely
- * deferred behind the sq-zeai portability spike and the ZK/MPC audit posture) fall back to the
- * shared honest ToolStub, exactly as before.
- */
+// Any tools without a panel still use the shared stub.
 const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // [FABLE-5] sq-ixc3.14 — blurb override: the Query tool now also runs federated SERVICE
   // (native engine on desktop, allowlist-gated fail-closed; honestly native-only in the browser).
@@ -118,6 +120,8 @@ const TOOL_PANELS: Record<string, ToolPanelEntry> = {
   // OWL 2 RL entailment wired to the engine's forward-chaining reasoner), not an honest stub.
   inference: { Component: InferenceTool },
   "graph-view": { Component: GraphViewTool, override: GRAPH_VIEW_TOOL_OVERRIDE },
+  vector: { Component: VectorTool },
+  geosparql: { Component: GeoSPARQLTool },
   "full-text": { Component: FullTextTool, override: FULL_TEXT_TOOL_OVERRIDE },
   streaming: { Component: StreamingTool, override: STREAMING_TOOL_OVERRIDE },
   server: { Component: ServerTool, override: SERVER_TOOL_OVERRIDE },

@@ -181,7 +181,7 @@ public doc-comment that links to a private item inside a default-OFF feature mod
 | SHACL (`sparq-shacl`) | the W3C SHACL conformance ratchet; `shacl-diff-fuzz.yml` (sparq-shacl vs pySHACL) |
 | an outward ZK/MPC claim (README / `SKILL.md` / site copy / compliance text about `sparq-zk*` / `sparq-mpc` privacy or soundness) | keep every assertion hedged: the v1 ZK verifier is pending external cryptographer sign-off and `sparq-mpc` is honest-majority semi-honest only. `bash scripts/check-privacy-claims.sh` must pass; a legitimate line carries `privacy-claims-allow: <why>`. Weakening the regex or excluding a live doc surface is itself an honesty defect. |
 | storage/encoding (`sparq-core` store/dict/compress, mmap, dict-spill) | the deterministic perf-gate metrics; byte-identity differentials; coverage with `--features dict-spill`; the `graph_open` fuzz target (corrupt store files must give `Err`, never a panic/OOM/UB) |
-| a new `unsafe` block / `unsafe fn` | a `// SAFETY:` justification (lint-required) + a row in `compliance/memsafety/unsafe-register.md`; re-seed `bench/unsafe-snapshot.json`; the crate in the Miri lane |
+| a new `unsafe` block / `unsafe fn` | a lint-required `// SAFETY:` justification and one named row from `python3 scripts/unsafe-gate.py --list` in `compliance/memsafety/unsafe-register.md`. Run `python3 scripts/unsafe-gate.py --check` for site matching and register-derived counts, and exercise the crate in the Miri lane. |
 | an opt-in cargo feature, or a test behind a default-OFF feature | wire it into a `feature-matrix.yml` leg (a per-crate fragment in `.github/feature-matrix.d/` **plus** a line in `scripts/tests/feature-matrix-legnames.golden.txt`). `ci.yml`'s nextest archive builds no other default-OFF feature, so such a test otherwise compiles empty and never runs. Prove it is reached: `cargo nextest list -p <crate> --features <set>`. `scripts/check-feature-test-execution.py --check` (every PR) and `scripts/feature-matrix-tiers.py --enforce` fail on a gated test with no executor. The first also fails on a `scripts/` test suite or an npm test script that no gating workflow step runs. |
 | a new crate (`crates/<x>/Cargo.toml`) | `crates/*` picks it up automatically. Edit `default-members` only for the focused core. Provide a concise `README.md` (≤120 lines, or ≤30 for a `publish = false` stub marked `<!-- internal-stub -->`), a registered bench in `bench/benchmarks.toml` (or stub), and a `skills/<surface>/SKILL.md` for a public surface (`scripts/gate-new-crate.py`). In `scripts/coverage.sh`, add one line to `PER_COMMIT_CRATES` (sorted into its last block) and one to a shard, then a row in both coverage floor files (`scripts/coverage-gate.py --check-tracked`, `scripts/coverage-presence.py --check`). In `scripts/ci_fast_scope.py`, put a crate that handles access control, keys, stored bytes or the network on the full-tier list, and one without a library in `NO_DOCTESTS`. A leftover `crates/<x>/` without a manifest, such as build output from another branch, stops Cargo: delete it. |
 | a new bench suite (`bench/<suite>/`) | register it in `bench/benchmarks.toml` and add a `FEATURED_SUITES` row in `bench/dashboard/dashboard.js` (or `featured = false`) (`scripts/check-new-bench-registered.py`) |
@@ -266,13 +266,19 @@ Changes land on `main` via **pull requests**. For every PR:
    an epic, an issue with open sub-issues, or one waiting for a person. The same rule
    applies to commit messages. Close the matching bead when the fix lands.
 
-**Never merge the release-plz Release PR or a stacked PR by automation.** A stacked PR (base ≠
-`main`) squash-merges into its stacked base, not `main`, when the lower PR lands — retarget it
-to `main` first (`gh pr edit <n> --base main`) and then push to it: a retarget alone starts no
-new `ci-fast` run, and the old one was measured against the old base. A crates.io version can never be
-unpublished, so the Release PR is merged by the maintainer. `scripts/check-pr-arm-base.py` enforces both for
-`gh pr merge … --auto` as a `PreToolUse` hook (`.claude/settings.json`); verify with
-`python3 scripts/check-pr-arm-base.py --self-test`.
+**Only the release train merges its scheduled version PR.** It needs no review.
+People and agents must never approve, merge or arm that PR by hand.
+The designated maintainer can request changes to hold it across refreshes.
+To pause scheduled releases, set `state = "paused"` in `ci/release-train.toml`
+or set `RELEASE_TRAIN` to `paused`. Private security releases stay manual.
+The maintainer decides on those releases and their advisories.
+See the [release controls](docs/release.md#controls).
+
+**Never merge a stacked PR by automation.** A stacked PR targets a branch other
+than `main`. Retarget it first (`gh pr edit <n> --base main`) and then push to it.
+A retarget alone starts no new `ci-fast` run. The old run checked the old base.
+The `scripts/check-pr-arm-base.py` hook blocks `gh pr merge … --auto` for both
+stacked and release PRs. Verify it with `python3 scripts/check-pr-arm-base.py --self-test`.
 
 **Security & quality gating:** new security/quality regressions must not merge. CodeQL (SAST) + `cargo clippy -D warnings` + `cargo-deny` + the coverage/conformance ratchets watch for them. Keep the GitHub **code-scanning** alert count at zero — SHA-pin every action (`uses: owner/action@<full-sha> # vX.Y.Z`), and resolve/triage Scorecard + CodeQL alerts as they appear.
 

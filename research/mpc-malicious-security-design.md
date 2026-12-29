@@ -38,8 +38,12 @@ for a join includes the masks and the shuffle, without external review (`sq-qhy4
 target, not the current state. `MacSession::mac_check_and_open` carries the exact statement.
 
 **Without the dealer (2026-12-28).** `joint_mac.rs` runs the same sessions on a coin toss with
-checked sharings. The parties draw the MAC key and every mask together, each owner shares its own
-inputs, and `t + 1` parties shuffle in turn through authenticated switches. The module docs say what
+checked sharings. Owners send private rows with salts and broadcast SHA-256 commitments. Receivers
+broadcast verdicts in the second round. Up to `t` complaints get checked answers in a third round.
+This adds a random-oracle assumption for hiding and binding, separate from the public challenge
+(see [distributed randomness §3](./mpc-distributed-randomness-design.md#3-checked-sharing-of-a-holders-own-input)).
+The parties draw the MAC key and every mask together, each owner shares its own inputs, and
+`t + 1` parties shuffle in turn through authenticated switches. The module docs say what
 a corrupted party can do at each step and why it does not help. The entry points end in `_through`.
 Still open: separate processes with a real broadcast channel, agreement on the abort, and the external
 review. The registry is unchanged.
@@ -202,7 +206,7 @@ The standard fix (SPDZ family — Damgård et al. CRYPTO'12; the honest-majority
 is "authenticated Shamir", and Goyal–Song eprint 2020/134 "malicious security comes free in
 honest majority"): attach an **information-theoretic MAC** to every secret-shared value, so any
 tampered share/open/re-sharing changes the value *without* changing its MAC consistently, and a
-**single batched MAC-check at output time** catches it with probability `≥ 1 − negl`. Below,
+**batched MAC check before each opening** tests the values and pending operands (§2.5). Below,
 adapted to sparq's Shamir-over-`F_p` (`p = 2^61−1`) in-process simulation.
 
 ### 2.1 What the MAC key is, and how it is shared
@@ -342,12 +346,12 @@ there. Pinned by `shamir::tests::a_wrong_product_aborts_from_either_operand_slot
 `shamir::tests::the_abort_does_not_depend_on_the_other_operand` and
 `auth_compare::tests::a_tampered_second_operand_cannot_flip_the_verdict`.
 
-### 2.5 The batched MAC-check at OUTPUT time (the one place that catches everything)
+### 2.5 The batched MAC check before opening
 
-Authentication is only as good as the check. The check happens **once, just before any value is
-opened** (the equality verdict `m`, the aggregate sum, the comparison boolean — whatever
-`reconstruct_disclosed` / `reconstruct_degree` is about to reveal). The SPDZ batched check,
-adapted to Shamir-over-`F_p`:
+Each batch is checked before the parties open it. For public equality verdicts one batch
+covers at most `MAX_PENDING_OPERANDS / 2` pairs. All parties learn every verdict, so opening
+successive chunks reveals nothing extra. The secret-bit join opens only the shuffled output
+and can check pending operands without opening match bits.
 
 1. Collect the batch: every multiplication operand recorded since the last check (§2.4) and the
    values `y_1..y_k` about to be opened. Write `v_j`, `m_j` for their values and MACs. An honest
@@ -418,7 +422,7 @@ this design at the honest-majority default `t = ⌊(n−1)/2⌋`:
 
 | Operator (`OperatorClass`) | Today (`origin/main`) | With IT-MACs | Residual limit |
 |---|---|---|---|
-| **LinearAggregate** (SUM/COUNT, `run_secure` `shamir.rs:794`) | SemiHonest adversary; RS detect/robust on the degree-`t` open (already has redundancy) | **Malicious, abort** at *every* valid `(n,t)` incl. `n=2t+1`: MAC-check before the single open. The "near-frontier" aggregate becomes malicious-secure end-to-end. | abort (a cheater forces abort); no GOD-vs-malicious unless Goyal–Song–Liu added |
+| **LinearAggregate** (SUM/COUNT, `run_secure` `shamir.rs:794`) | SemiHonest adversary; RS detect/robust on the degree-`t` open (already has redundancy) | The design calls for a MAC check before opening the result, including at `n=2t+1`. This alone does not establish end-to-end security against malicious parties. | abort (a cheater forces abort); no GOD-vs-malicious unless Goyal–Song–Liu added |
 | **EqualityJoin** (`secure_equal`/`HiddenValueJoin` `join.rs:411`) | SemiHonest at `n=2t+1` (Hole 1, the headline); RS detect/abort only at `n>2t+1` | **Malicious, abort** at *minimal* `n=2t+1`: the masked product `m` is authenticated and MAC-checked before open; forged product share / wrong reduce / inconsistent input all caught. **This is sq-km34's core promotion: `SemiHonestOnly → Abort` at minimal N.** | per-pair match-bit leak (L2) is a *confidentiality* axis, orthogonal — fixed by sq-jnkm, not by MACs; abort only |
 | **Comparison** (sq-rrz4, currently `semi_honest_only` `shamir.rs:250`) | not in-crypto (insecure test stand-in `oblivious.rs:962`) | **Malicious, abort** *when built on authenticated mul/reduce*: every gate in the bit-decomp chain authenticated, boolean verdict MAC-checked before open. | depends on sq-rrz4 landing first; abort only; round-per-depth (WAN-wrong, sq-38zk) |
 | **Hidden join (set-returning)** | semi-honest, all-pairs | **Malicious, abort** for *correctness of the match bits*; combine with sq-jnkm (oblivious result-size + match-bit aggregation) for the confidentiality side | obliviousness (L1/L2) is a separate axis; abort only |
@@ -532,15 +536,17 @@ protocol does not count. What the model counts, by mechanism:
 - **Multiplication: two secure multiplications** under route (a) (§2.4), one for the value and
   one for its MAC, whose degree reductions share a round. In each reduction `2t + 1` parties
   re-share to all `n`.
-- **Output: one batched check** (§2.5) for a whole batch of gates and results. It costs three
-  sharings (`ρ`, its MAC, `s`), one coin toss, two masked opens and one reduction, over five
-  rounds, whatever the batch size. The join also runs a check whenever a fixed number of
-  operands is waiting, to bound memory, so its number of checks grows with the number of pairs.
+- **MAC checks (§2.5).** Each costs three sharings (`ρ`, its MAC and `s`), one coin
+  toss, two masked opens and one reduction over five rounds. The SUM has one check.
 
-This record predicted that the malicious form would be close to free at honest majority. The
-counts support that in part for **rounds**: once independent pairs share a round, a query pays
-five rounds per check, which is one check for a small join and one more for every fixed number of
-pairs after that. They do not support it for **bytes**, for two reasons.
+The checked join cell counts the match phase. For `k` candidate pairs it checks
+`c = ceil(k / (MAX_PENDING_OPERANDS / 2))` chunks. Each chunk reduces the products, checks
+them with their operands and opens them before starting the next chunk. This gives
+`k + 2c` opened field elements, `2k + 5c` sequential rounds and `7c` batched rounds.
+An empty match phase takes no rounds. The set-returning join also checks and opens
+the shuffled slot tags, then the payload limbs.
+
+Two things drive the extra bytes in the model.
 
 1. The semi-honest equality test opens its product at degree `2t`, with a sharing of zero added,
    and never reduces it. With MACs, each test takes two reductions, and their traffic grows with
@@ -578,13 +584,13 @@ sq-pwr — ids recorded in the report:
    sq-dvuc (CLOSED).
 4. **Batched MAC-check at open (the catch-everything step).** §2.5: random-challenge batched
    check of both operands of every gate and of the values, before `reconstruct_degree` /
-   `reconstruct_disclosed`; `MpcError::MacCheckFailed` on mismatch; masked opens only. Acceptance: a single batched check amortises `|L|·|R|`
-   equality opens. Depends on (1)–(3).
-5. **Malicious-secure equality / hidden join (sq-km34 core).** Wire (1)–(4) into `secure_equal`
+   `reconstruct_disclosed`. A mismatch returns `MpcError::MacCheckFailed`. Each chunk
+   of public equality verdicts shares a check before opening. Depends on (1)–(3).
+5. **Authenticated equality / hidden join (sq-km34 core).** Wire (1)–(4) into `secure_equal`
    / `HiddenValueJoin` (`join.rs:411`,`:443`): authenticate `m = d·r`, MAC-check before open.
    Acceptance: `secure_equal` promotes `EqualityJoin` from `SemiHonestOnly → Abort` at
    `n=2t+1`; differential parity with plaintext join preserved. Depends on (1)–(4).
-6. **Malicious-secure comparison (depends on sq-rrz4 + this stack).** When the secure
+6. **Authenticated comparison (depends on sq-rrz4 + this stack).** When the secure
    greater-than lands (sq-rrz4), build it on authenticated mul/reduce so the boolean verdict is
    MAC-checked. Acceptance: secure verdict == plaintext `(sum > threshold)`, tamper in any gate
    aborts. Depends on (1)–(4) and **sq-rrz4**.
@@ -616,10 +622,10 @@ scaling for free (apply each existing local linear op to both `[x]` and `[m_x]`)
 each multiplication by a SECOND, independent mult-then-reduce over the input MAC,
 `[α·z] = reduce([α·x]·[y])` (route (a), reusing the now-built BGW `degree_reduce`; *not* by
 multiplying the reduced product by `[α]`, which would make the MAC track a tampered value —
-§2.4) so the trusted re-sharing becomes MAC-covered; then, just before
-any value is opened (the equality verdict, the sum, the comparison boolean), run **one batched
-random-challenge MAC-check** over both operands of every multiplication and the values themselves
-(§2.5), and abort unless it passes. Because soundness comes from the secret `α` (error at most
+§2.4) so the trusted re-sharing becomes MAC-covered. Before opening each batch
+of equality verdicts, sum or comparison result, run a **random-challenge MAC check** over
+both operands of every multiplication since the previous check and the values themselves
+(§2.5). Abort unless it passes. Because soundness comes from the secret `α` (error at most
 `3/p ≈ 2^-59` per check) and **not** from Reed–Solomon over-determination, this works at the minimal `n = 2t+1`
 where the degree-`2t` equality open has zero RS redundancy — closing the one real semi-honest
 hole (and the coZK-2025/1026 confidentiality interaction, by aborting *before* an inconsistent

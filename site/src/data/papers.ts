@@ -10,6 +10,18 @@
 // and must cite sq-qhy4; neither pilot is C-family. Numbers inside each paper are gated to
 // `environment: canonical` by papers/_lib/bench.typ + scripts/build-papers.mjs.
 
+// Playwright loads this file with Node, which wants the type written down.
+import evidence from "@/generated/paper-evidence.json" with { type: "json" };
+
+// The index cards use the same resolved values and headline rule as the papers.
+function headline(key: keyof typeof evidence.records) {
+  const record = evidence.records[key];
+  if (record.environment !== "canonical") {
+    throw new Error(`Paper headline requires canonical evidence for ${key}`);
+  }
+  return record.value;
+}
+
 export type PaperStatus = "publishable-now" | "wip-arxiv" | "draft";
 export type PaperFamily = "A" | "B" | "C";
 
@@ -60,7 +72,7 @@ export const PAPERS: Paper[] = [
     // re-pointed at the path that actually carries it (the SPARQL `vec:` path is ANSWER-EXACT,
     // so pre≡post is unconditional there — the prior "approximate path preconditioned,
     // broad-mask" hedge described a path the SPARQL surface never reaches, and the stated
-    // precondition was necessary-but-not-sufficient anyway); the 0.90 filtered recall floor
+    // precondition was necessary-but-not-sufficient anyway); the filtered recall floor
     // re-attributed to the approximate traversal it actually measures; the
     // sideways-information-passing lineage cited rather than implicitly claimed as novel.
     slug: "filtered-ann",
@@ -75,7 +87,7 @@ export const PAPERS: Paper[] = [
     status: "draft",
     family: "A",
     evidence:
-      "Deterministic only: recall floors (0.95 unfiltered, 0.90 approximate-filtered — sanity checks on a traversal the SPARQL surface does not reach, labelled as such) + asserted pre-filter ≡ post-filter equivalence (single / transitive / cyclic), unconditional because the SPARQL-level filtered path is answer-exact, + the cost-model crossover constant. A canonical invariant record that went false now aborts the paper build rather than rendering blank. No latency/throughput claim; the performance evaluation is specified (not pre-registered — no registry deposit exists) and unexecuted, blocked on the canonical runner.",
+      `The approximate traversal has recall floors of ${headline("ann.recall_at_10_floor")} unfiltered and ${headline("filtered_ann.recall_at_10_floor")} filtered. SPARQL uses the exact path. The paper reports tests of pre-filter and post-filter equivalence for single, transitive and cyclic patterns, plus the cost-model crossover. The performance study awaits the canonical runner. No latency or throughput claim is made.`,
   },
   {
     slug: "solid-acl-conformance",
@@ -128,7 +140,7 @@ export const PAPERS: Paper[] = [
     status: "wip-arxiv",
     family: "C",
     evidence:
-      "Negative result — asserts NO proven security/privacy/soundness/attestation property (the collaborative path is unbuilt: 6 proof/attestation entry points fail closed with NotYetImplemented). Committed structural counts only: 4 re-audit lenses, all RE-OPEN; a 5-clause R-WV witness-validation obligation encoded as a build-time gate; 12 prior single-prover findings under the open external-audit gate. Estate is research-grade and not externally audited; cites the gates sq-qhy4 (external single-prover audit, open) + sq-9hrn (coZK re-audit). No performance claim.",
+      `The collaborative path is unbuilt. All ${headline("cozk.deferred_proof_methods")} proof and attestation entry points fail closed. All ${headline("cozk.reaudit_lenses")} re-audit lenses remain open (sq-9hrn). The build checks a ${headline("cozk.test_obligation_clauses")}-clause witness-validation obligation. The paper also documents ${headline("cozk.single_prover_audit_issues")} prior single-prover findings. The work is research-grade and awaits external audit (sq-qhy4). No security, privacy, attestation or performance property is claimed.`,
   },
   {
     // [FABLE-5] sq-3kd2g.1 (epic sq-3kd2g / #1591) — the PURE SINGLE-PROVER zkSPARQL
@@ -142,20 +154,20 @@ export const PAPERS: Paper[] = [
     // evidence is DETERMINISTIC gate counts (bb ultra_honk from the regression-gated snapshot) +
     // structural verifier facts; NO wall-clock headline (work-box timings are non-canonical — a
     // proving-cost MODEL is published instead). Evidence keys: zkarch.* (canonical) +
-    // cozk.single_prover_audit_issues (the 12 internal-audit findings).
+    // cozk.single_prover_audit_issues (the internal-audit findings).
     slug: "zksparql-architecture",
     source: "zksparql-architecture.typ",
     title:
       "A Single-Prover Zero-Knowledge Architecture for Verifiable SPARQL over Committed RDF Graphs",
     blurb:
-      "The system design of a single-prover zero-knowledge stack that proves a SPARQL result is a genuine evaluation over committed, issuer-attested RDF graphs — without disclosing the graphs. It describes the pieces that make the prover-as-adversary model tractable: per-graph Poseidon2 commitments over the RDFC-1.0 canonical form bound to Schnorr issuer attestations; a fixed, named family of circuit kinds, each compiled at several sizes and proving one operator instance of a monotone, open-world-conforming SPARQL fragment (BGP scans, datatype-bucketed value FILTER, a hidden-credential equality JOIN); a JSON manifest that composes sub-proofs through checkable binding edges; and a verifier that re-derives the circuit identity and the claimed statement from the query text and the relying party's trust anchors — a 12-obligation, 4-audit-gate fail-closed pipeline that trusts nothing the prover declares. Cost is reported as deterministic bb UltraHonk gate counts from the regression-gated snapshot plus a linear proving-cost model over them (no wall-clock headline: development timings are non-canonical, so the missing per-host constant is named rather than quoted). Security is stated under the OPEN external-audit gate: the verifier is internally re-audited (12 findings found and remediated, each pinned closed by a standing forge-negative regression test) but NOT externally audited, so no proven property is claimed and the internal audit is framed as necessary-not-sufficient.",
+      "The system design of a single-prover zero-knowledge stack that proves a SPARQL result is a genuine evaluation over committed, issuer-attested RDF graphs — without disclosing the graphs. It describes the pieces that make the prover-as-adversary model tractable: per-graph Poseidon2 commitments over the RDFC-1.0 canonical form bound to Schnorr issuer attestations; a fixed, named family of circuit kinds, each compiled at several sizes and proving one operator instance of a monotone, open-world-conforming SPARQL fragment (BGP scans, datatype-bucketed value FILTER, a hidden-credential equality JOIN); a JSON manifest that composes sub-proofs through checkable binding edges; and a verifier that re-derives the circuit identity and the claimed statement from the query text and the relying party's trust anchors — a fail-closed pipeline that checks the prover’s declarations. Cost is reported as deterministic bb UltraHonk gate counts from the regression-gated snapshot plus a linear proving-cost model over them (no wall-clock headline: development timings are non-canonical, so the missing per-host constant is named rather than quoted). Security is stated under the OPEN external-audit gate: the verifier is internally re-audited (each remediated finding has a standing negative regression test) but NOT externally audited, so no proven property is claimed and the internal audit is framed as necessary-not-sufficient.",
     authors: "Jesse Wright · the sparq project",
     venue:
       "PoPETs / a security or semantic-web privacy workshop — WIP; C-family, so arXiv-only until the external audit gate (sq-qhy4) closes and a canonical proving-time runner replaces the gate-count cost model",
     status: "draft",
     family: "C",
     evidence:
-      "Deterministic artifact facts only, asserting NO proven security/soundness/privacy/attestation property (external audit gate sq-qhy4 OPEN). Canonical headline evidence: bb UltraHonk gate counts from the regression-gated snapshot (scan lattice 5991–34821; composable filter lanes gate-identical at 17416; join 7025–18681; revocation/hidden-issuer/holder members) + structural verifier facts (circuit kinds, compiled members, 12 fail-closed binding obligations, 4 audit gates) + the internal-audit posture (12 confirmed findings, each pinned by a 1:1 forge-negative regression test). NO wall-clock headline — a linear proving-cost model over the gate counts is published because development timings are non-canonical (no canonical runner for this family). Cites sq-qhy4 throughout; hidden-holder tiers explicitly not-yet-sound; dual-leaf lane an accepted invariant downgrade.",
+      `The regression snapshot reports UltraHonk gate counts for scans (${headline("zkarch.gates_scan_min")}–${headline("zkarch.gates_scan_max")}), composable filters (${headline("zkarch.gates_filter_lane")}) and joins (${headline("zkarch.gates_join_min")}–${headline("zkarch.gates_join_max")}). The verifier has ${headline("zkarch.binding_obligations")} binding obligations and ${headline("zkarch.audit_gates")} audit gates. Regression tests cover ${headline("zkarch.forge_findings_mapped")} internal findings. The cost model uses gate counts only. The hidden-holder tiers remain unverified and the dual-leaf lane weakens an invariant. External audit is pending (sq-qhy4). No proven security, soundness, privacy or attestation property is claimed.`,
   },
   {
     slug: "fo-km-agent",
@@ -163,14 +175,14 @@ export const PAPERS: Paper[] = [
     title:
       "Formal Ontologies for LLM-Agent Knowledge Management: schema.org vs gUFO vs DOLCE",
     blurb:
-      "A controlled pilot asking whether typing a project knowledge graph under a formal upper ontology helps an LLM agent answer knowledge-management questions — and which ontology. Holding instance data, agent, tasks, and grading fixed across four committed typing overlays in a fully-crossed single run, two overlays beat the untyped baseline — schema.org-as-top by the largest margin, DOLCE modestly — while gUFO fell below it. The overlay ranking is consistent with LLM training-data fluency, stated as a correlational hypothesis with its confounds named (overlay verbosity/closure noise, hand-authored overlay quality), not a demonstrated mechanism. Every accuracy figure is an indicative single-run measurement from one small agent model (Claude Haiku); a multi-run scale-up, to be pre-registered before it runs, is the stated gate before any venue submission.",
+      "A controlled pilot asking whether typing a project knowledge graph under a formal upper ontology helps an LLM agent answer knowledge-management questions — and which ontology. Holding instance data, agent, tasks, and grading fixed across the pilot’s typing overlays in a fully-crossed single run, two overlays beat the untyped baseline — schema.org-as-top by the largest margin, DOLCE modestly — while gUFO fell below it. The overlay ranking is consistent with LLM training-data fluency, stated as a correlational hypothesis with its confounds named (overlay verbosity/closure noise, hand-authored overlay quality), not a demonstrated mechanism. Every accuracy figure is an indicative single-run measurement from one small agent model; a multi-run scale-up, to be pre-registered before it runs, is the stated gate before any venue submission.",
     authors: "Jesse Wright · the sparq project",
     venue:
       "ISWC / ESWC research (empirical) after the scale-up (to be pre-registered); K-CAP or an LLM+KG workshop as a pilot",
     status: "draft",
     family: "B",
     evidence:
-      "Indicative-only pilot: deterministically-graded answer accuracy of a non-deterministic LLM agent (Claude Haiku, one fresh instance per condition-task pair) over a committed 16-task corpus fully crossed with 4 committed ontology-overlay conditions (bench/fo-km). The only canonical records are structural corpus counts (16 tasks, 4 conditions); every accuracy/abstention figure is environment=indicative (single run, heuristic gold-key grading, dev work-box) and is structurally barred from headline citation. No latency claim, no significance claim.",
+      `The committed corpus contains ${headline("fo_km.task_count")} tasks and ${headline("fo_km.condition_count")} ontology conditions (bench/fo-km). Only these structural counts are canonical. The pilot used one fresh agent per condition and task, with heuristic grading. Accuracy and abstentions are indicative single-run measurements and cannot appear as headline results. No latency or statistical significance claim is made.`,
   },
   {
     // [FABLE-5] sq-gum8.4 — Paper C-SoK: the systematization paper over the verifiable/
@@ -210,7 +222,7 @@ export const PAPERS: Paper[] = [
     status: "draft",
     family: "A",
     evidence:
-      "Deterministic instrument self-tests only (no campaign results yet): 3 oracle types (TLP, NoREC, differential) each asserting non-vacuity against a seeded wrong-result mutant on the real sparq engine; oracle correctness verified across 50 generated seeds on the pristine engine; grammar exclusion list verified across 200 seeds (no banned non-deterministic construct). Campaign-dependent evidence (bugs confirmed/reported/rejected) is pending bead sq-gum8.11 and is shown as an explicit PLACEHOLDER in the paper. No third-party bug is claimed.",
+      `The instrument tests ${headline("metamorph.selftest_oracles")} oracles (TLP, NoREC and differential) against seeded wrong results. The checks use ${headline("metamorph.selftest_seeds")} generated seeds on the unchanged engine and ${headline("metamorph.grammar_exclusion_seeds")} seeds for grammar exclusions. The campaign tables are placeholders (sq-gum8.11). No third-party bug is claimed.`,
   },
   {
     slug: "sparq-engine-systems",

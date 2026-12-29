@@ -8,6 +8,7 @@ mod budget;
 pub(super) mod classify;
 pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
+mod order;
 mod pattern;
 mod tail;
 use budget::Budget;
@@ -219,9 +220,24 @@ pub(super) fn inspect(
     if order.is_none() && budget.skipped_pattern {
         return Err(NO);
     }
-    let result = evaluate(query, versions)?;
-    if order.is_some() {
+    let mut query = Query::Select {
+        dataset: None,
+        base_iri: base_iri.clone(),
+        pattern: core,
+    };
+    materialize_extrema(&mut query, versions)?;
+    let mut result = evaluate(query, versions)?;
+    if let Some(desc) = order {
         check_order(&result.rows)?;
+        order::sort(&mut result.rows, &[(0, desc)])?;
+    }
+    if let G::Slice { start, length, .. } = pattern {
+        result.rows = result
+            .rows
+            .into_iter()
+            .skip(*start)
+            .take(length.unwrap_or(usize::MAX))
+            .collect();
     }
     Ok(Closed {
         sliced,
@@ -233,11 +249,97 @@ pub(super) fn inspect(
     })
 }
 
-fn evaluate(query: &Query, versions: &[String]) -> Result<sparq_engine::QueryResult> {
-    let prepared =
-        sparq_engine::PreparedQuery::from_query_with_versions(query.clone(), versions.to_vec())
-            .map_err(|_| NO)?;
-    sparq_engine::query_prepared(&sparq_core::Graph::new(), &prepared).map_err(|_| NO)
+// A native MIN or MAX is admitted only on a direct VALUES column of
+// canonical integers. Its only ties are identical terms. The other
+// aggregates on that table read columns, constants or integer arithmetic.
+// Evaluate just this group with ordinary ordering, then put the public
+// bindings back under HAVING and the projection. Boolean spelling ties
+// and every other choice of representative stay in the relation.
+fn materialize_extrema(query: &mut Query, versions: &[String]) -> Result<()> {
+    let Query::Select {
+        pattern, base_iri, ..
+    } = query
+    else {
+        return Err(NO);
+    };
+    let mut node = pattern;
+    loop {
+        match node {
+            G::Group {
+                inner,
+                variables,
+                aggregates,
+            } if aggregates.iter().any(|(_, a)| {
+                matches!(
+                    a,
+                    A::FunctionCall {
+                        name: F::Min | F::Max,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                if !matches!(inner.as_ref(), G::Values { .. }) {
+                    return Err(NO);
+                }
+                let variables = variables
+                    .iter()
+                    .chain(aggregates.iter().map(|(v, _)| v))
+                    .cloned()
+                    .collect();
+                let group = Query::Select {
+                    dataset: None,
+                    base_iri: base_iri.clone(),
+                    pattern: G::Project {
+                        inner: Box::new(std::mem::take(node)),
+                        variables,
+                    },
+                };
+                let result = execute(group, versions, &Default::default())?;
+                let mut bindings = Vec::with_capacity(result.rows.len());
+                for row in result.rows {
+                    bindings.push(
+                        row.into_iter()
+                            .map(|t| t.map(TryInto::try_into).transpose().map_err(|_| NO))
+                            .collect::<Result<_>>()?,
+                    );
+                }
+                *node = G::Values {
+                    variables: result.vars,
+                    bindings,
+                };
+                return Ok(());
+            }
+            G::Group { inner, .. }
+            | G::Filter { inner, .. }
+            | G::Project { inner, .. }
+            | G::Extend { inner, .. }
+            | G::Distinct { inner } => node = inner,
+            _ => return Ok(()),
+        }
+    }
+}
+
+fn evaluate(query: Query, versions: &[String]) -> Result<sparq_engine::QueryResult> {
+    execute(
+        query,
+        versions,
+        &sparq_engine::QueryBudget {
+            canonical_answers: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn execute(
+    query: Query,
+    versions: &[String],
+    budget: &sparq_engine::QueryBudget,
+) -> Result<sparq_engine::QueryResult> {
+    let prepared = sparq_engine::PreparedQuery::from_query_with_versions(query, versions.to_vec())
+        .map_err(|_| NO)?;
+    sparq_engine::query_prepared_with_budget(&sparq_core::Graph::new(), &prepared, budget)
+        .map_err(|_| NO)
 }
 
 pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) -> Result<Node> {
@@ -460,82 +562,10 @@ pub(super) fn sort(mut result: Select, order: Option<bool>) -> Result<Select> {
     if result.rows.len() < 2 {
         return Ok(result);
     }
-    // The checked domain has one total order, including UNDEF. Reorder
-    // these released cells directly, without preparing a helper query.
-    if check_order(&result.rows).is_ok() {
-        result.rows.sort_by(|a, b| {
-            let order = classify::compare_key(&a[0], &b[0]);
-            if desc {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        return Ok(result);
-    }
-    use spargebra::term::GroundTerm;
-    let [value, kind, ordinal] = ["v", "kind", "n"].map(Variable::new_unchecked);
-    let mut bindings = Vec::with_capacity(result.rows.len());
-    for (i, row) in result.rows.iter().enumerate() {
-        let (class, term) = match row.as_slice() {
-            [None] => (0, None),
-            // Never collapse distinct blank labels into one absent key.
-            [Some(Term::BlankNode(_))] => return Err(Error::Encoding),
-            [Some(Term::NamedNode(n))] => (2, Some(GroundTerm::NamedNode(n.clone()))),
-            [Some(Term::Literal(l))] => (3, Some(GroundTerm::Literal(l.clone()))),
-            _ => return Err(Error::Encoding),
-        };
-        let int = |x: i64| Some(GroundTerm::Literal(oxrdf::Literal::from(x)));
-        bindings.push(vec![term, int(class), int(i as i64)]);
-    }
-    let key = |v: Variable| {
-        if desc {
-            OrderExpression::Desc(E::Variable(v))
-        } else {
-            OrderExpression::Asc(E::Variable(v))
-        }
-    };
-    let inner = G::OrderBy {
-        inner: Box::new(G::Values {
-            variables: vec![value.clone(), kind.clone(), ordinal.clone()],
-            bindings,
-        }),
-        expression: vec![
-            key(kind),
-            key(value),
-            OrderExpression::Asc(E::Variable(ordinal.clone())),
-        ],
-    };
-    let query = Query::Select {
-        dataset: None,
-        base_iri: None,
-        pattern: G::Project {
-            inner: Box::new(inner),
-            variables: vec![ordinal],
-        },
-    };
-    let prepared =
-        sparq_engine::PreparedQuery::from_query_with_versions(query, vec![]).map_err(|_| NO)?;
-    let sorted =
-        sparq_engine::query_prepared(&sparq_core::Graph::new(), &prepared).map_err(|_| NO)?;
-    if sorted.rows.len() != result.rows.len() {
+    if result.rows.iter().any(|r| r.len() != 1) {
         return Err(Error::Encoding);
     }
-    let mut rows = std::mem::take(&mut result.rows)
-        .into_iter()
-        .map(Some)
-        .collect::<Vec<_>>();
-    for row in sorted.rows {
-        let [Some(Term::Literal(pos))] = row.as_slice() else {
-            return Err(Error::Encoding);
-        };
-        let i = pos.value().parse::<usize>().map_err(|_| Error::Encoding)?;
-        result.rows.push(
-            rows.get_mut(i)
-                .and_then(Option::take)
-                .ok_or(Error::Encoding)?,
-        );
-    }
+    order::sort(&mut result.rows, &[(0, desc)])?;
     Ok(result)
 }
 
@@ -565,7 +595,7 @@ mod tests {
                 q,
                 parsed.query,
                 4,
-                Compiler::new(&mut report, schema, 1),
+                Compiler::new(&mut report, schema, 1, false, true),
                 None,
                 None,
                 None,

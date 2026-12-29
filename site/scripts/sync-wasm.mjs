@@ -115,6 +115,20 @@ const demoBundles = [
     page: "/surface/federation",
     build: "build:fedplan-wasm",
   },
+  {
+    label: "GeoSPARQL",
+    crate: "sparq-geo-wasm",
+    dir: "geo",
+    page: "/surface/geosparql",
+    build: "build:geo-wasm",
+  },
+  {
+    label: "Vector search",
+    crate: "sparq-vectors-wasm",
+    dir: "vectors",
+    page: "/surface/vector",
+    build: "build:vectors-wasm",
+  },
 ];
 
 for (const { label, crate, dir, page, build } of demoBundles) {

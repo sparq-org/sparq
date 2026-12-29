@@ -3,9 +3,9 @@
 === Status of the implementation
 
 The prototype consists of the module `pq` of `sparq-zk-exact`, the module `columns::registry`
-of `sparq-merkle-suite` and the crate `sparq-whir`, at revision `b2dfb7b08` (pull request 7680,
-not merged). It is research grade and has no external audit. It builds on revision
-`61cd31141` of version 2 of the exact method (profile `algebra-bn254-v13`). `sparq-whir` builds on `provekit-whir` 0.3.0 and on parts of
+of `sparq-merkle-suite` and the crate `sparq-whir`, since revision `bbd22bfb0`. The crate
+`sparq-zk-exact-wasm` binds holder and verifier to JavaScript.
+It is research grade and has no external audit. It builds on version 2 of the exact method (profile `algebra-bn254-v15`). `sparq-whir` builds on `provekit-whir` 0.3.0 and on parts of
 ProveKit 1.2.1. The prototype keeps up to eight compiled shapes in a process-wide cache. A request
 of a cached shape is answered faster, so its timing can show that the holder handled the shape
 before. `pq::forget_keys` empties the cache, which is the only one that holds these shapes. A
@@ -15,11 +15,8 @@ request that is still compiling when it runs keeps its shape afterwards.
 
 - The prototype names the securing mechanism `urn:sparq:vcq:issuance:columns:v1`. The
   specification uses the term `Columns`.
-- For MIN, MAX and a Slice with LIMIT 1 and no OFFSET the matrices of
-  #link("../zksparql-exact-pq-method/#req-pqx-15")[PQX-15] select the extreme by another
-  construction than #link("../zksparql-exact-method/#req-exact-34")[EXACT-34].
 - The prototype reports one refusal for all failures of the holder, including the key digest and
-  admission. The specification maps them to the errors of
+  admission. Only an answer of more than J rows has its own error, which stays with the holder. The specification maps the failures to the errors of
   #link("../zksparql-exact-pq-method/#req-pqx-29")[PQX-29].
 
 === Test vectors

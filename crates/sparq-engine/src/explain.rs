@@ -46,9 +46,12 @@ use crate::QueryBudget;
 /// module docs for the one runtime-dependent caveat).
 pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
     let prepared = crate::PreparedQuery::parse(sparql)?;
-    let q = prepared.query();
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    explain_query(graph, prepared.query())
+}
+
+pub(crate) fn explain_query(graph: &Graph, q: &Query) -> Result<String, String> {
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (form, pattern) = query_form_pattern(q);
@@ -59,7 +62,8 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
         "Cardinalities are index-range estimates; join strategies marked (predicted) depend on actual row counts at run time."
     );
     let _ = writeln!(out, "Plan:");
-    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))?;
+    let ask = matches!(q, Query::Ask { .. });
+    render_pattern(PlanGraphs::new(graph, &pattern, ask), &pattern, &mut out, 1, ask.then_some(1))?;
     Ok(out)
 }
 
@@ -73,8 +77,8 @@ pub fn explain_analyze(graph: &Graph, sparql: &str) -> Result<String, String> {
 pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBudget) -> Result<String, String> {
     let prepared = crate::PreparedQuery::parse(sparql)?;
     let q = prepared.query_for_budget(budget);
-    let active = crate::active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = crate::active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let (form, pattern) = query_form_pattern(q);
@@ -84,10 +88,14 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
 
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let render = || {
+        // The plan of a LIMIT depends on whether ANALYZE runs it in full.
+        let _tguard = exec::trace::install();
         let mut out = String::new();
         let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
         let _ = writeln!(out, "Plan:");
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))?;
+        let ask = matches!(q, Query::Ask { .. });
+        let cap = join_cap(&pattern, ask.then_some(1));
+        render_pattern(PlanGraphs::new(graph, &pattern, ask), &pattern, &mut out, 1, cap)?;
         Ok::<_, String>(out)
     };
     // Replay budget-dependent declines without charging planning to execution.
@@ -115,12 +123,31 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
         let nodes = exec::trace::take();
 
         let _ = writeln!(out, "Execution trace (operator → output rows, wall time):");
-        for n in &nodes {
-            let _ = writeln!(out, "{}{}  rows={}  time={}", indent(n.depth + 1), n.label, n.rows, fmt_nanos(n.nanos));
+        for (idx, n) in nodes.iter().enumerate() {
+            let (label, _) = analyzed_label(n, idx);
+            let _ = writeln!(out, "{}{}  rows={}  time={}", indent(n.depth + 1), label, n.rows, fmt_nanos(n.nanos));
         }
         let _ = writeln!(out, "Total: {} result row(s) in {}", total_rows, fmt_nanos(total_nanos));
         Ok(out)
     })
+}
+
+pub(crate) fn analyzed_label(node: &exec::trace::Node, _idx: usize) -> (Cow<'_, str>, bool) {
+    #[cfg(feature = "value-join")]
+    {
+        let join = exec::join_trace(_idx);
+        if join.leading || join.stopped {
+            let mut label = node.label.clone();
+            if join.leading {
+                label.push_str(" (joined leading blocks first)");
+            }
+            if join.stopped {
+                let _ = write!(label, " (stopped at cap {})", node.rows);
+            }
+            return (Cow::Owned(label), join.stopped);
+        }
+    }
+    (Cow::Borrowed(&node.label), false)
 }
 
 pub(crate) fn query_form_pattern(q: &Query) -> (&'static str, Cow<'_, GraphPattern>) {
@@ -138,18 +165,58 @@ pub(crate) fn query_form_pattern(q: &Query) -> (&'static str, Cow<'_, GraphPatte
 pub(crate) struct PlanGraphs<'a> {
     dataset: &'a Graph,
     pub(crate) active: Option<&'a Graph>,
+    #[cfg(not(target_arch = "wasm32"))]
+    path_groups: bool,
 }
 
 impl<'a> PlanGraphs<'a> {
-    pub(crate) fn new(dataset: &'a Graph) -> Self {
-        Self { dataset, active: Some(dataset) }
+    pub(crate) fn new(dataset: &'a Graph, _pattern: &GraphPattern, _ask: bool) -> Self {
+        Self {
+            dataset,
+            active: Some(dataset),
+            #[cfg(not(target_arch = "wasm32"))]
+            // Only ASK skips the projection check. CONSTRUCT and DESCRIBE
+            // evaluate their WHERE clause through the SELECT entry point.
+            path_groups: (_ask || exec::path_group::projected(_pattern))
+                && exec::path_group::enabled(_pattern),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_plan<'p>(
+        self, p: &'p GraphPattern, capped: bool,
+    ) -> Option<exec::path_group::Plan<'p>> {
+        if !self.path_groups {
+            return None;
+        }
+        exec::path_group::preview(self.active?, p, capped)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_probe(self, p: &GraphPattern, capped: bool) -> Option<&'static str> {
+        let GraphPattern::Join { left, right } = p else { return None };
+        (capped && self.path_groups && self.active.is_some()
+            && exec::path_group::can_plan()
+            && exec::is_conjunctive(left)
+            && matches!(right.as_ref(), GraphPattern::Path { .. }))
+            .then_some("Join (capped left first, path may use its keys)")
+    }
+
+    /// The graph of `GRAPH ?g` supplies the estimates only at execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn path_deferred(self, p: &GraphPattern) -> Option<&'static str> {
+        (self.path_groups
+            && self.active.is_none()
+            && matches!(p, GraphPattern::Join { .. })
+            && exec::path_group::joins_path(p))
+            .then_some("Join (graph-specific plan deferred until execution)")
     }
 
     pub(crate) fn with_graph<T>(
         self,
         name: &NamedNodePattern,
-        render: impl FnOnce(PlanGraphs<'_>) -> T,
-    ) -> T {
+        render: impl FnOnce(PlanGraphs<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let _scope = exec::view::enter_graph();
         let dataset = self.dataset;
         let empty;
@@ -157,7 +224,7 @@ impl<'a> PlanGraphs<'a> {
             NamedNodePattern::Variable(_) => None,
             NamedNodePattern::NamedNode(n) => {
                 let target = oxrdf::Term::NamedNode(n.clone());
-                Some(match exec::view::named_graph(dataset, &target) {
+                Some(match exec::view::named_graph(dataset, &target)? {
                     Some(sub) => sub,
                     None => {
                         empty = Graph::new();
@@ -166,7 +233,7 @@ impl<'a> PlanGraphs<'a> {
                 })
             }
         };
-        render(PlanGraphs { dataset, active })
+        render(PlanGraphs { active, ..self })
     }
 }
 
@@ -194,16 +261,36 @@ fn fmt_est(card: f64) -> String {
 
 // ---- Algebra tree rendering ----------------------------------------------------
 
+fn join_cap(_inner: &GraphPattern, cap: Option<usize>) -> Option<usize> {
+    #[cfg(feature = "value-join")]
+    if cap.is_some() && exec::full_value_join(_inner) {
+        return None;
+    }
+    cap
+}
+
 /// Inputs evaluated through `try_capped` bypass literal seeding. Follow the
 /// cap through transparent modifiers and UNION, and only down the left side
 /// of a join. Operators requiring all rows end the capped path.
-pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
+pub(crate) fn capped_inputs(
+    p: &GraphPattern,
+    cap: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
     use GraphPattern::*;
     match p {
-        Slice { start, length, .. } => (length.and_then(|n| start.checked_add(n)).is_some(), false),
-        Project { .. } | Reduced { .. } | Extend { .. } | Join { .. } | LeftJoin { .. } => (capped, false),
-        Union { .. } => (capped, capped),
-        _ => (false, false),
+        Slice {
+            inner,
+            start,
+            length,
+        } => (
+            join_cap(inner, length.and_then(|n| start.checked_add(n))),
+            None,
+        ),
+        Project { .. } | Reduced { .. } | Extend { .. } | Join { .. } | LeftJoin { .. } => {
+            (cap, None)
+        }
+        Union { .. } => (cap, cap),
+        _ => (None, None),
     }
 }
 
@@ -211,15 +298,15 @@ pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
 /// flattenable FILTERs — exactly the shapes `eval_graph_pattern` routes to the
 /// BGP planner) are rendered as one planned BGP node; everything else mirrors
 /// the evaluator's operator dispatch.
-fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, cap: Option<usize>) -> Result<(), String> {
     if exec::is_conjunctive(p) {
         let Some(graph) = graphs.active else {
             let _ = writeln!(out, "{}BGP (graph-specific scans deferred until execution) {p}", indent(d));
             return Ok(());
         };
-        return render_conjunctive(graph, p, out, d, capped);
+        return render_conjunctive(graph, p, out, d, cap);
     }
-    let (first, second) = capped_inputs(p, capped);
+    let (first, second) = capped_inputs(p, cap);
     let mut line = |s: String| {
         let _ = writeln!(out, "{}{}", indent(d), s);
     };
@@ -230,7 +317,31 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
             render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Join { left, right } => {
-            line("Join (hash/merge on shared variables; compatibility join if optional vars overlap)".into());
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(plan) = graphs.path_plan(p, cap.is_some()) {
+                line(format!("{} (predicted)", plan.label()));
+                for (operand, bound) in plan.operands() {
+                    if let (true, GraphPattern::Path { subject, path, object }) = (bound, operand) {
+                        let _ = writeln!(out, "{}PropertyPath {subject} {path} {object} (bound)", indent(d + 1));
+                    } else {
+                        render_pattern(graphs, operand, out, d + 1, None)?;
+                    }
+                }
+                return Ok(());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(label), GraphPattern::Path { subject, path, object }) =
+                (graphs.path_probe(p, cap.is_some()), right.as_ref())
+            {
+                line(label.into());
+                render_pattern(graphs, left, out, d + 1, first)?;
+                let _ = writeln!(out, "{}PropertyPath {subject} {path} {object}", indent(d + 1));
+                return Ok(());
+            }
+            let label = "Join (hash/merge on shared variables; compatibility join if optional vars overlap)";
+            #[cfg(not(target_arch = "wasm32"))]
+            let label = graphs.path_deferred(p).unwrap_or(label);
+            line(label.into());
             render_pattern(graphs, left, out, d + 1, first)?;
             render_pattern(graphs, right, out, d + 1, second)
         }
@@ -320,25 +431,25 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
 /// Renders a conjunctive subtree as the planned BGP: filter-pushdown split, the
 /// binary-vs-WCOJ dispatch, and (for binary plans) the replayed GOO join order
 /// with estimates and per-step strategy.
-fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, cap: Option<usize>) -> Result<(), String> {
     let mut patterns: Vec<TriplePattern> = Vec::new();
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
     #[cfg(feature = "value-join")]
-    if !capped {
-        if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
-            let _ = writeln!(out, "{}BGP [component value join]", indent(d));
-            for component in plan.components {
-                render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
-            }
-            for f in plan.residual {
-                let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
-            }
-            return Ok(());
+    if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
+        let _ = write!(out, "{}BGP [component value join]", indent(d));
+        plan.describe_cap(graph, cap, out)?;
+        out.push('\n');
+        for component in plan.components {
+            render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
         }
+        for f in plan.residual {
+            let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+        }
+        return Ok(());
     }
-    render_flat(graph, &patterns, &filters, out, d, capped)
+    render_flat(graph, &patterns, &filters, out, d, cap.is_some())
 }
 
 fn render_flat(

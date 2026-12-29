@@ -3,7 +3,6 @@
   "schemaVersion": 2,
   "records": {
     "demo.shacl_floor": {
-      "value": 98,
       "unit": "passing-assertions",
       "environment": "canonical",
       "source": "crates/demo/tests/floors.rs::DEMO_RENAMED_FLOOR",

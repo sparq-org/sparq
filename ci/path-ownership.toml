@@ -89,8 +89,11 @@ wasm = [
   "sparq-text-wasm",
   "sparq-fedplan-wasm",
   "sparq-forms-wasm",
+  "sparq-geo-wasm",
+  "sparq-vectors-wasm",
   "sparq-shacl-wasm",
   "sparq-dl-wasm",
+  "sparq-zk-exact-wasm",
   "sparq-policy-wasm",
   "sparq-introspect",
   "sparq-solid",
@@ -431,6 +434,11 @@ readers = ["sparq-conformance"]
 pattern = "crates/sparq-jsonld-registry/contexts/**"
 readers = ["sparq-conformance"]
 
+# The scan and federated encoders check the same public-input words.
+[[map]]
+pattern = "crates/sparq-mpc/tests/data/scan-public-inputs.txt"
+readers = ["sparq-zk-compose"]
+
 # sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
 # fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
 # a cycle: additional-readers instead.
@@ -553,14 +561,9 @@ safe = true
 pattern = "ci/formal-verification.toml"
 safe = true
 
-# Certification records and the unsafe-site counts. ci-fast's own path-filtered lint step
-# checks the register and the counts; no crate's tests do.
+# ci-fast checks the unsafe register against the source. No crate test reads it.
 [[map]]
 pattern = "compliance/**"
-safe = true
-
-[[map]]
-pattern = "bench/unsafe-snapshot.json"
 safe = true
 
 # Separate workspaces and packages with their own workflows (proof-methods.yml, gui.yml,

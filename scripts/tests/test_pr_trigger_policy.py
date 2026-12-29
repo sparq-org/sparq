@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Which workflows may run on a pull request, and what the rest must do instead.
 
-A pull request should merge quickly. The org has a fixed pool of runners, and the
-ONE required check is `ci-fast`: every other workflow is informational, so running it before
-the merge buys queue time, not a gate. The heavy informational lanes therefore run on main
+The org has a fixed pool of runners. Branch protection requires `ci-fast` and
+the local queue also waits for `docs-quality` when it runs.
+The heavy informational lanes run on main
 after merges, one run for several of them (ci/post-merge.toml, scripts/post_merge_batch.py), and
 this file is the policy that stops that queue growing back unnoticed:
 
@@ -43,17 +43,18 @@ import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from lib import post_merge  # noqa: E402
 import _side_checks  # noqa: E402
-from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from _yaml_seam import workflow_loader, workflow_paths, yaml_or_local_skip  # noqa: E402
 from test_ci_new_failure import COMMANDS, COUNTS  # noqa: E402
 
 yaml = yaml_or_local_skip()
+WorkflowLoader = workflow_loader(yaml)
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 # Every workflow that may start on a pull request, and why.
 ALLOWED_ON_PULL_REQUEST = {
     "ci-fast.yml": "the one required check; docs/branch-protection.md",
     "docs-quality.yml": "the one side job: every check that needs no compiler, each only when "
-                        "the change has a path it reads",
+                        "the change has a path it reads; the merge queue waits for it",
     "pr-title.yml": "the title and which issues the PR would close, after an edit of them",
     "site-preview.yml": "publishes the preview a reviewer opens",
     "bench.yml": "no-ops unless the pull request carries the `bench` label",
@@ -82,7 +83,7 @@ BESIDES_THE_RELEASE_SUITES = frozenset({
 DAILY_CHECKS = dict.fromkeys((
     "asan.yml", "ci.yml", "datalog-souffle.yml", "differential.yml", "differential-update.yml",
     "feature-matrix.yml", "formal-verification.yml", "fuzz.yml", "kani.yml", "metamorph.yml",
-    "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
+    "miri.yml", "nightly-full-sweep.yml", "shacl-diff-fuzz.yml"), 24) | {"mutants.yml": 672}
 # What a daily check reads although no step names it: the build setup, for each that lists paths,
 # and the data of its tests.
 BUILD_SETUP = frozenset({
@@ -126,7 +127,6 @@ KEEPS_A_SCHEDULE = {
     "notation3tests.yml": "the suite it runs is the newest commit of another repository",
     "codeql.yml": "operationally disabled, as above; else GitHub's newest queries",
     "dependency-monitoring.yml": "new advisories and unmaintained dependencies",
-    "miri.yml": "moves to ci/post-merge.toml with the change of how it is split",
     "post-merge.yml": "the clock of the suites in ci/post-merge.toml",
     "scorecard.yml": "the repository's settings on GitHub, and the scorer's own rules",
     "slsa-builder-pin-review.yml": "newer releases of the pinned builder",
@@ -167,10 +167,8 @@ OUTSIDE_THE_LANES = {
     "ci-main.yml:test": "saves the cache pull requests restore, and is ci-main's longest job",
     "release-plz.yml:release-plz-release": RELEASE_PLZ,
     "pages.yml:deploy": "short, and the workflow's own `pages` group already runs one at a time",
-    "nightly-alerts.yml:alert": "seconds long, and it reports the suites that have finished",
-    "post-merge.yml:start": "short, one at a time, and it starts the suites",
-    "post-merge.yml:retry": "short, one at a time, and it repeats only jobs no runner took",
-    "post-merge.yml:alerts": "short, and it reports the suites that have finished",
+    "nightly-alerts.yml:alert": "reports a failed run",
+    "post-merge.yml:start": "one at a time for starts, issue updates and retries",
     "feature-matrix-report.yml:report": "short, and it reports a run that has finished",
     # It would hold a lane for days. `max-parallel` limits it instead: MUTANT_RUNNERS.
     "mutants.yml:mutants-nightly-advisory": "every four weeks, on its own few runners",
@@ -199,8 +197,8 @@ def triggers(doc: dict) -> dict:
 
 
 def documents() -> dict[str, dict]:
-    return {path.name: yaml.safe_load(path.read_text(encoding="utf-8"))
-            for path in sorted(WORKFLOWS.iterdir()) if path.suffix in (".yml", ".yaml")}
+    return {path.name: yaml.load(path.read_text(encoding="utf-8"), Loader=WorkflowLoader)
+            for path in workflow_paths(WORKFLOWS)}
 
 
 class PullRequestQueue(unittest.TestCase):
@@ -739,13 +737,13 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(rows(docs), r"strategy\.job-index", "github.ref")),
             ("waits for its own jobs", lambda docs: docs["gui.yml"].update(concurrency=a_lane)),
             ("no workflow-level group", lambda docs: docs["gui.yml"].pop("concurrency")),
-            ("miri.yml", lambda docs: docs["miri.yml"].update({"on": {"push": None}})),
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update({"on": {"push": None}})),
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"push": {"branches": "main"}}})),
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"workflow_run": {"workflows": "js"}}})),
             # Started by the end of a workflow that itself starts when a suite ends.
-            ("miri.yml", lambda docs: docs["miri.yml"].update(
+            ("slsa-builder-pin-review.yml", lambda docs: docs["slsa-builder-pin-review.yml"].update(
                 {"on": {"workflow_run": {"workflows": ["nightly-alerts"]}}})),
             ("ci-main.yml:ninth: no lane",
              lambda docs: docs["ci-main.yml"]["jobs"].update(ninth={"steps": []})),
@@ -885,49 +883,59 @@ class Starter(unittest.TestCase):
         self.assertEqual(events["push"], {"branches": ["main"]})
         [cron] = events["schedule"]
         self.assertRegex(cron["cron"], r"^[1-9]\d* \* \* \* \*$")
-        self.assertEqual(self.doc["concurrency"], {
-            # Its own group for each event: a merge must not replace a waiting hourly run.
+        self.assertIs(events["workflow_dispatch"]["inputs"]["all"]["default"], False)
+
+    def test_waiting_pushes_coalesce_without_displacing_other_requests(self):
+        self.assertEqual(self.doc.get("concurrency"), {
             "group": "post-merge-${{ github.ref }}-${{ github.event_name }}-"
                      "${{ inputs.all && 'all' || 'due' }}",
             "cancel-in-progress": False})
 
-    def test_its_jobs_hold_only_the_rights_they_need(self):
-        self.assertEqual(self.doc["permissions"], {"contents": "read"})
-        jobs = self.doc["jobs"]
-        self.assertEqual({job_id: job["permissions"] for job_id, job in jobs.items()}, {
-            "start": {"contents": "read", "actions": "write", "checks": "read"},
-            "retry": {"contents": "read", "actions": "write", "checks": "read",
-                      "pull-requests": "read"},
-            "alerts": {"contents": "read", "actions": "read", "checks": "read",
-                       "issues": "write"}})
-        self.assertEqual(jobs["start"]["if"], "github.ref == 'refs/heads/main'")
-        # Also after a merge: the hourly clock is late or absent, and nothing else records a failure.
-        self.assertEqual(jobs["alerts"]["if"], "github.ref == 'refs/heads/main'")
-        # One at a time for every event, or two would open the same issue; a newer one does the
-        # work of one that waits.
-        self.assertEqual(jobs["alerts"]["concurrency"], {
-            "group": "post-merge-alerts-${{ github.ref }}", "cancel-in-progress": False})
-        retry = jobs["retry"]
-        self.assertEqual(retry["if"], "github.ref == 'refs/heads/main'")
-        self.assertEqual(retry["concurrency"], {
-            "group": "post-merge-retry-${{ github.ref }}", "cancel-in-progress": False})
-        self.assertNotIn("continue-on-error", retry)
-        self.assertNotIn("needs", retry)
-        checkout, step = retry["steps"]
-        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
-        self.assertEqual(checkout["with"]["sparse-checkout"], "scripts")
-        self.assertNotIn("if", step)
-        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}"})
-        self.assertEqual(step["run"], "python3 scripts/retry_unstarted.py")
-        # The whole history, or no commit is an ancestor; and never two at once.
-        self.assertEqual(jobs["start"]["steps"][0]["with"]["fetch-depth"], 0)
-        self.assertEqual(jobs["start"]["concurrency"], {
+    def test_one_queue_serializes_starts_across_events(self):
+        self.assertEqual(list(self.doc["jobs"]), ["start"])
+        job = self.doc["jobs"]["start"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(job["concurrency"], {
             "group": "post-merge-start-${{ github.ref }}", "queue": "max"})
-        for job in jobs.values():
-            checkout, step = job["steps"]
-            self.assertIs(checkout["with"]["persist-credentials"], False)
-            self.assertNotIn("${{", step["run"])
-            self.assertNotIn("continue-on-error", step)
+
+    def test_one_checkout_and_only_the_rights_the_steps_need(self):
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        job = self.doc["jobs"]["start"]
+        self.assertEqual(job["permissions"], {
+            "contents": "read", "actions": "write", "checks": "read",
+            "issues": "write", "pull-requests": "read"})
+        self.assertNotIn("needs", job)
+        steps = job["steps"]
+        self.assertEqual(len(steps), 4)
+        checkout, start, alerts, retry = steps
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"]["ref"], "main")
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)
+        self.assertEqual(checkout["with"]["sparse-checkout"].split(), ["ci", "scripts"])
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        token = {"GH_TOKEN": "${{ github.token }}"}
+        self.assertEqual(start["env"], {**token, "ALL": "${{ inputs.all && 'yes' || '' }}"})
+        self.assertEqual(alerts["env"], token)
+        self.assertEqual(retry["env"], token)
+
+    def test_a_failure_does_not_skip_later_steps_or_turn_the_job_green(self):
+        job = self.doc["jobs"]["start"]
+        steps = job["steps"][1:]
+        self.assertEqual([s["run"] for s in steps], [
+            "python3 scripts/post_merge_batch.py ${ALL:+--all}",
+            "python3 scripts/nightly_alert.py --catch-up",
+            "python3 scripts/retry_unstarted.py",
+        ])
+        # The default success() would skip both steps after a failed start.
+        self.assertEqual([s.get("if") for s in steps],
+                         [None, "${{ !cancelled() }}", "${{ !cancelled() }}"])
+        for holder in [job, *job["steps"]]:
+            self.assertNotIn("continue-on-error", holder)
+        # Each shell must pass the script's failure through to the runner.
+        for step in steps:
+            with self.subTest(step=step["name"]):
+                result = subprocess.run(["bash", "-ec", "python3() { return 17; }\n" + step["run"]])
+                self.assertEqual(result.returncode, 17)
 
 
 class OneSideJob(unittest.TestCase):

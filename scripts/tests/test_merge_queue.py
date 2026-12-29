@@ -41,8 +41,12 @@ class Fake:
     def __init__(self):
         self.prs, self.landed, self.reruns, self.stale, self.conflicts = {}, [], [], set(), set()
         self.codes, self.retest, self.main = {}, True, "main"
+        self.docs_reads = []
 
     def pr(self, n, files, check="success", **kw):
+        if check == "rerun":
+            self.reruns.append(n)
+            check = "running"
         self.prs[n] = {
             "files": files,
             "check": check,
@@ -64,17 +68,21 @@ class Fake:
     def files(self, n, count):
         return self.prs[n]["files"]
 
+    def docs_runs(self, head):
+        self.docs_reads.append(head)
+        return []
+
     def newest_run(self, s):
         c = next(p["check"] for p in self.prs.values() if p["pull"]["head"]["sha"] == s)
         if c == "none":
             return None
-        done = c != "running"
+        status = {"running": "in_progress", "queued": "queued"}.get(c, "completed")
         return {
             "id": int(s, 16),
             "run_attempt": 1 + self.reruns.count(int(s, 16)),
             "repeats": self.reruns.count(int(s, 16)),
-            "status": "completed" if done else "in_progress",
-            "conclusion": c if done else None,
+            "status": status,
+            "conclusion": c if status == "completed" else None,
         }
 
     def can_retest(self, run):
@@ -122,6 +130,7 @@ class Order(unittest.TestCase):
         ):
             item.start()
             self.addCleanup(item.stop)
+        os.environ.pop("SIDE_CHECK_OK", None)
         self.gh = Fake()
 
     def add(self, n, at=0):
@@ -135,6 +144,24 @@ class Order(unittest.TestCase):
 
     def left(self):
         return [e["pr"] for e in q.read_queue()]
+
+    def test_only_ready_entries_cost_a_docs_listing(self):
+        for n, crate, check in ((1, "a", "rerun"), (2, "a", "success"),
+                                (3, "b", "failure"), (4, "c", "success")):
+            self.gh.pr(n, [f"crates/{crate}/x.rs"], check)
+            self.add(n, n)
+        self.drain(5)
+        self.assertEqual(self.gh.docs_reads, [sha(4)])
+        self.assertEqual(self.gh.landed, [4])
+
+    def test_side_check_reason_belongs_to_one_reviewed_head(self):
+        self.gh.pr(1, ["docs/x"])
+        with patch.dict(os.environ, {"SIDE_CHECK_OK": "same spelling failure on main"}):
+            self.add(1)
+        self.assertEqual(self.add(1, 1).get("side_check_ok"), "same spelling failure on main")
+        self.gh.prs[1]["pull"]["head"]["sha"] = sha(2)
+        changed = q.add(self.gh, 1, sha(2), "t", "m", T0 + 2 * MIN)
+        self.assertFalse(changed.get("side_check_ok"))
 
     def test_unrelated_green_ones_merge_at_once_past_a_running_check(self):
         self.gh.pr(1, ["crates/a/x.rs"], "running")
@@ -163,19 +190,58 @@ class Order(unittest.TestCase):
         self.assertEqual(seen, [("tip-0/main", sha(1)), ("tip-1/main", sha(2)), ("tip-2/main", sha(3))])
         self.assertEqual(self.gh.landed, [1, 2, 3])
 
-    def test_a_younger_one_in_the_same_crate_waits_then_is_tested_again_and_merges(self):
+    def test_ready_entry_passes_first_check_then_older_entry_retests_and_merges(self):
         self.gh.pr(1, ["crates/a/x.rs"], "running")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(1)
         self.add(2, 1)
-        self.assertIn("waits for #1", self.drain(2))
-        self.assertEqual(self.gh.landed, [])
+        self.drain(2)
+        self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
         self.gh.prs[1]["check"] = "success"
         self.drain(20)
-        self.assertEqual((self.gh.landed, self.gh.reruns, self.left()), ([1], [2], [2]))
-        self.gh.prs[2]["check"] = "success"
+        self.assertEqual((self.gh.landed, self.gh.reruns, self.left()), ([2], [1], [1]))
+        self.gh.prs[1]["check"] = "success"
         self.drain(40)
-        self.assertEqual((self.gh.landed, self.left()), ([1, 2], []))
+        self.assertEqual((self.gh.landed, self.left()), ([2, 1], []))
+
+    def test_first_check_still_blocks_a_conflict_in_the_same_crate(self):
+        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(2, ["crates/a/x.rs"])
+        self.gh.conflicts.add((1, 2))
+        self.add(1)
+        self.add(2, 1)
+        self.assertIn("they conflict", self.drain(2))
+        self.assertEqual(self.gh.landed, [])
+
+    def test_a_queued_check_that_cannot_refresh_reserves_its_crate(self):
+        self.gh.pr(1, ["crates/a/x.rs"], "queued")
+        self.gh.pr(2, ["crates/a/y.rs"])
+        self.add(1)
+        self.add(2, 1)
+        self.gh.retest = False
+        self.assertIn("both change crates/a/", self.drain(2))
+        self.assertEqual(self.gh.landed, [])
+        self.gh.retest = True
+        self.drain(3)
+        self.assertEqual(self.gh.landed, [2])
+
+    def test_a_busy_entry_reports_its_own_check_and_only_holds_conflicts(self):
+        self.gh.pr(1, ["crates/a/x.rs"])
+        self.gh.codes[1] = q.WAITS
+        self.gh.pr(2, ["crates/a/y.rs", "crates/b/y.rs"], "running")
+        self.gh.pr(3, ["crates/b/z.rs"])
+        for n in (1, 2, 3):
+            self.add(n, n)
+        self.drain(4)
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2]))
+        self.assertEqual(q.load(q.entry_path(2))["note"], "waiting for ci-fast to finish")
+        self.gh.prs[2]["check"] = "success"
+        self.gh.pr(4, ["crates/b/x.rs"])
+        self.add(4, 5)
+        self.drain(6)
+        self.assertEqual((self.gh.landed, self.left()), ([3], [1, 2, 4]))
+        self.assertIn("waits for #1", q.load(q.entry_path(2))["note"])
+        self.assertIn("waits for #2", q.load(q.entry_path(4))["note"])
 
     def test_the_one_being_tested_again_is_protected(self):
         self.gh.pr(1, ["crates/a/x.rs"])
@@ -183,8 +249,12 @@ class Order(unittest.TestCase):
         self.gh.stale.add(1)
         self.add(1)
         self.add(2, 1)
-        self.drain(2)
+        self.assertIn("waits for #1", self.drain(2))
+        self.assertIn("waits for #1", self.drain(3))
         self.assertEqual((self.gh.landed, self.gh.reruns), ([], [1]))
+        # The queue knows it requested a repeat even if the run listing lags.
+        with patch.object(self.gh, "reruns", []):
+            self.assertIn("waits for #1", self.drain(4))
 
     def test_a_conflict_with_an_older_one_waits(self):
         self.gh.pr(1, ["README.md"], "running")
@@ -222,7 +292,7 @@ class Order(unittest.TestCase):
                 self.assertIn("cmsg_1", said)
 
     def test_the_hold_ends_but_the_place_stays(self):
-        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(1, ["crates/a/x.rs"], "rerun")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(1)
         self.add(2, 1)
@@ -257,7 +327,7 @@ class Order(unittest.TestCase):
         self.assertEqual(self.gh.reruns, [])
 
     def test_the_fix_of_main_passes_everyone(self):
-        self.gh.pr(1, ["crates/a/x.rs"], "running")
+        self.gh.pr(1, ["crates/a/x.rs"], "rerun")
         self.add(1)
         os.environ["FIXES_MAIN"] = "1"
         self.gh.pr(2, ["crates/a/y.rs"])
@@ -265,11 +335,13 @@ class Order(unittest.TestCase):
         self.drain(2)
         self.assertEqual(self.gh.landed, [2])
 
-    def test_an_unreadable_one_stops_nobody_and_keeps_its_place(self):
+    def test_an_unreadable_run_keeps_its_crate_and_allows_unrelated_work(self):
         self.gh.pr(1, ["crates/a/x.rs"])
         self.gh.pr(2, ["crates/b/y.rs"])
+        self.gh.pr(3, ["crates/a/z.rs"])
         self.add(1)
         self.add(2, 1)
+        self.add(3, 2)
         real = self.gh.newest_run
 
         def broken(s):
@@ -278,8 +350,10 @@ class Order(unittest.TestCase):
             return real(s)
 
         self.gh.newest_run = broken
-        self.assertIn("502", self.drain(2))
-        self.assertEqual((self.gh.landed, self.left()), ([2], [1]))
+        said = self.drain(3)
+        self.assertIn("502", said)
+        self.assertIn("waits for #1", said)
+        self.assertEqual((self.gh.landed, self.left()), ([2], [1, 3]))
 
     def test_closed_and_forgotten_ones_leave(self):
         self.gh.pr(1, ["a.md"], state="open")
@@ -302,7 +376,7 @@ class Order(unittest.TestCase):
         self.assertEqual(self.left(), [])
 
     def test_only_exact_one_bypasses_queue_order_and_time_is_join_time_not_pr_number(self):
-        self.gh.pr(90, ["crates/a/x.rs"], "running")
+        self.gh.pr(90, ["crates/a/x.rs"], "rerun")
         self.gh.pr(2, ["crates/a/y.rs"])
         self.add(90)
         os.environ["FIXES_MAIN"] = "0"
@@ -316,7 +390,7 @@ class Order(unittest.TestCase):
             (2, ["crates/a/x.rs", "crates/b/y.rs"]),
             (3, ["crates/b/y.rs"]),
         ):
-            self.gh.pr(n, paths, "running" if n < 3 else "success")
+            self.gh.pr(n, paths, "rerun" if n < 3 else "success")
             self.add(n, n)
         for minute in (10, 50, 100):
             self.assertIn("waits for #2", self.drain(minute))
@@ -555,6 +629,7 @@ if result is not None:
 """
 
 FAST = "actions/workflows/ci-fast.yml/runs"
+DOCS = "actions/workflows/docs-quality.yml/runs"
 MAIN = "actions/workflows/ci-main.yml/runs"
 REVIEWS = "pulls/7/ccr/review_threads"
 TIP = "git/ref/heads/main"
@@ -637,12 +712,17 @@ class Guard(unittest.TestCase):
         manifest.write_text('[workspace.package]\nversion = "0.1.0"\n')
         (cls.repo / "crates/a/old.rs").write_text("same source\n")
         (cls.repo / "crates/a/kept.rs").write_text("keep the directory\n")
+        workflow = cls.repo / ".github/workflows/ci-fast.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text(f"      # - name: {STEP}\n")
         cls.old = commit(241, "earlier version")
+        workflow.write_text(f"      - name: {STEP}\n")
         manifest.write_text('[workspace.package]\nversion = "0.1.1"\n')
         cls.version = commit(75, "recent version")
         git("mv", "crates/a/old.rs", "moved.txt")
         cls.tip = commit(30, "rename a source away")
         git("checkout", "-qb", "bad-release")
+        workflow.write_text(f"      - name: {STEP}\n" * 2)
         manifest.write_text('[workspace.package]\nversion = ""\n')
         cls.empty_version = commit(25, "unreadable version")
         manifest.write_text('[workspace.package]\nversion = "0.1.2"\n')
@@ -665,7 +745,7 @@ class Guard(unittest.TestCase):
         self.cwd = Path(tmp.name)
         self.copy = self.cwd / "queue tools"
         ignored = shutil.ignore_patterns(
-            "__pycache__", "queue", "landing-slots.tsv", "main-hold.txt", "cancel-stale-runs.py"
+            "__pycache__", "queue", "main-hold.txt", "cancel-stale-runs.py"
         )
         shutil.copytree(MERGE, self.copy, ignore=ignored)
         self.calls, self.routes = self.cwd / "requests", self.cwd / "routes"
@@ -694,7 +774,10 @@ class Guard(unittest.TestCase):
             "created_at": self.when(10),
             "run_started_at": self.when(5),
         }
+        self.docs = {**self.run_info, "id": 99, "path": ".github/workflows/docs-quality.yml"}
+        self.head_runs = f"actions/runs?head_sha={self.head}&event=pull_request&per_page=100&page=1"
         self.data = {
+            DOCS: listing(),
             "pulls/7": self.pull,
             FAST: listing(self.run_info),
             "pulls/7/files": [{"filename": "crates/a/mine.rs"}],
@@ -714,7 +797,13 @@ class Guard(unittest.TestCase):
 
     def invoke(self, code, script="merge-now.sh", args=None, put=False, **env):
         self.calls.write_text("")
-        self.routes.write_text(json.dumps(self.data))
+        routes = self.data.copy()
+        if self.head_runs not in routes:
+            docs = routes[DOCS].get("workflow_runs", []) if isinstance(routes[DOCS], dict) else []
+            routes[self.head_runs] = listing(
+                {**self.run_info, "path": ".github/workflows/ci-fast.yml"},
+                *docs)
+        self.routes.write_text(json.dumps(routes))
         result = subprocess.run(
             [str(self.copy / script), *(args if args is not None else self.args)],
             cwd=self.cwd,
@@ -773,10 +862,131 @@ class Guard(unittest.TestCase):
         self.assertIn("closed without merging", self.invoke(0, "merge-clean.sh", put=True))
         self.assertFalse(list(queue.glob("*.json")))
 
+    def test_docs_success_skip_or_absence_allows_the_squash(self):
+        for result in ("success", "skipped", None):
+            with self.subTest(result=result):
+                self.data[DOCS] = listing({**self.docs, "conclusion": result}) if result else listing()
+                self.invoke(0, "merge-clean.sh", put=True)
+                self.assertEqual([r for r in self.requests if r[0].startswith(DOCS)], [
+                    [f"{DOCS}?head_sha={self.head}&event=pull_request&per_page=100&page=1"]])
+                self.assertEqual(self.requests[-3], [self.head_runs])
+                self.assertFalse(any("/jobs" in r[0] for r in self.requests))
+
+    def test_docs_waits_even_with_a_reason_but_a_main_fix_can_pass(self):
+        for status in ("queued", "in_progress"):
+            self.data[DOCS] = listing({**self.docs, "status": status, "conclusion": None})
+            options = {"SIDE_CHECK_OK": "same on main"} if status == "queued" else {}
+            out = self.invoke(1, "merge-clean.sh", **options)
+            self.assertIn("waiting for docs-quality", out)
+            self.assertFalse(self.writes)
+            self.assertNotIn([self.head_runs], self.requests)
+            self.invoke(0, "merge-clean.sh", FIXES_MAIN="1", put=True)
+
+    def test_docs_failure_timeout_and_cancellation_need_a_fix_even_for_main(self):
+        for result in ("failure", "timed_out", "cancelled"):
+            self.data[DOCS] = listing({**self.docs, "conclusion": result})
+            for fixes in ("", "1"):
+                with self.subTest(result=result, fixes=fixes):
+                    out = self.invoke(1, "merge-clean.sh", FIXES_MAIN=fixes)
+                    self.assertIn(f"stuck: docs-quality ended as {result}", out)
+                    self.assertIn("fix it", out)
+                    self.assertFalse(self.writes)
+                    self.assertNotIn([self.head_runs], self.requests)
+
+    def test_only_the_newest_docs_run_and_attempt_decide(self):
+        old = {**self.docs, "conclusion": "cancelled"}
+        for new in ({**self.docs, "run_number": 10, "id": 100},
+                    {**self.docs, "run_attempt": 2}):
+            self.data[DOCS] = listing(new, old)
+            self.invoke(0, "merge-clean.sh", put=True)
+            self.data[DOCS] = listing(self.docs, {**new, "conclusion": "cancelled"})
+            self.assertIn("ended as cancelled", self.invoke(1, "merge-clean.sh"))
+
+    def test_only_the_stored_reason_can_authorize_another_drain(self):
+        self.data[DOCS] = listing({**self.docs, "conclusion": "failure"})
+        for blank in ("", "   "):
+            self.assertIn("SIDE_CHECK_OK", self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK=blank))
+            self.assertFalse((self.copy / "queue/7.json").exists())
+        self.invoke(1, "merge-clean.sh")
+        self.invoke(0, "merge_queue.py", ["drain"], SIDE_CHECK_OK="some other PR")
+        self.assertFalse(self.writes)
+        self.run_info.update(status="queued", conclusion=None)
+        reason = "same broken link on main"
+        self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK=reason, FIXES_MAIN="1")
+        self.run_info.update(status="completed", conclusion="success")
+        out = self.invoke(0, "merge_queue.py", ["drain"], put=True, SIDE_CHECK_OK="other reason")
+        self.assertIn(reason, out)
+        self.assertNotIn("other reason", out)
+
+    def test_docs_exception_does_not_require_fixes_main(self):
+        self.data[DOCS] = listing({**self.docs, "conclusion": "failure"})
+        reason = "the same link is broken on main"
+        self.assertIn(reason, self.invoke(0, "merge-clean.sh", SIDE_CHECK_OK=reason, put=True))
+
+    def test_docs_result_is_checked_again_under_the_landing_lock(self):
+        fast = {**self.run_info, "path": ".github/workflows/ci-fast.yml"}
+        self.data[DOCS] = listing(self.docs)
+        for change, why in (({"conclusion": "failure"}, "fix it"),
+                            ({"status": "queued", "conclusion": None}, "waiting for docs-quality")):
+            self.data[self.head_runs] = listing(fast, {**self.docs, **change})
+            self.assertIn(why, self.invoke(1, "merge-clean.sh"))
+            self.assertFalse(self.writes)
+        self.data[self.head_runs] = listing(fast, {**self.docs, "conclusion": "failure"})
+        self.assertIn("fix it", self.invoke(1, "merge-clean.sh", FIXES_MAIN="1"))
+        self.data[self.head_runs] = "ERROR"
+        self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK="main", FIXES_MAIN="1")
+
+    def test_unreadable_docs_runs_cannot_be_waived(self):
+        for bad in ("ERROR", {**listing(), "total_count": 1},
+                    listing({**self.docs, "head_sha": sha(12)}),
+                    listing({**self.docs, "pull_requests": []}),
+                    listing(self.docs, self.docs),
+                    listing({**self.docs, "conclusion": None})):
+            self.data[DOCS] = bad
+            self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK="main", FIXES_MAIN="1")
+            self.assertFalse(self.writes)
+            self.assertNotIn([self.head_runs], self.requests)
+
+    def test_ci_fast_refresh_keeps_the_existing_docs_result(self):
+        self.data[DOCS] = listing(self.docs)
+        self.job(1, conclusion="skipped")
+        self.data["actions/runs/81/rerun"] = None
+        self.invoke(1, "merge-clean.sh")
+        self.assertEqual(self.writes, [["actions/runs/81/rerun", "-X", "POST"]])
+        self.job(2)
+        self.invoke(0, "merge_queue.py", ["drain"], put=True)
+        self.assertEqual(self.requests[-3], [self.head_runs])
+
     def test_no_ci_run_waits_without_any_write(self):
         self.data[FAST] = listing()
         self.assertIn("waiting for ci-fast", self.invoke(1, "merge-clean.sh"))
         self.assertEqual(self.writes, [])
+
+    def test_first_check_uses_the_reviewed_workflow_and_one_run_listing(self):
+        queue = self.copy / "queue"
+        queue.mkdir()
+        self.data["pulls/6/files"] = [{"filename": "crates/a/kept.rs"}]
+        for head, passed, allow in (
+            (self.old, False, False),            # The step is commented out.
+            (self.empty_version, False, False),  # The step name is ambiguous.
+            (self.version, True, False),         # A prior run passed on this head.
+            (self.tip, False, True),
+        ):
+            with self.subTest(head=head), patch.object(q, "QUEUE", queue):
+                pull = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}}
+                self.data["pulls/6"] = pull
+                q.add(None, 6, head, "older", "", self.at, pull)
+                path = f"{FAST}?head_sha={head}&event=pull_request&per_page=100&page=1"
+                run = {**self.run_info, "head_sha": head, "head_branch": "older",
+                       "pull_requests": [pull], "id": 62, "status": "queued", "conclusion": None}
+                prior = {**run, "id": 61, "run_number": 8, "status": "completed", "conclusion": "success"}
+                self.data[path] = listing(run, prior) if passed else listing(run)
+                out = self.invoke(0 if allow else 1, "merge-clean.sh", put=allow)
+                if not allow:
+                    self.assertIn("waits for #6", out)
+                reads = [r for r in self.requests
+                         if head in r[0] or r[0].startswith(("pulls/6", "actions/runs/"))]
+                self.assertEqual(reads, [["pulls/6"], ["pulls/6/files?per_page=100&page=1"], [path]])
 
     def test_a_missing_or_unrelated_origin_cannot_be_used(self):
         other = self.cwd / "other-clone"
@@ -998,29 +1208,6 @@ class Guard(unittest.TestCase):
         self.assertIn("fix #92", self.invoke(5))
         self.invoke(0, FIXES_MAIN="1", put=True)
 
-    def test_live_slot_matches_the_old_path_too_and_dies_by_itself(self):
-        slots = self.copy / "landing-slots.tsv"
-        self.data["pulls/7/files"] = [{"filename": "new.md", "previous_filename": "crates/a/mine.rs"}]
-        holder = {"number": 8, "state": "open"}
-        self.data["pulls/8"] = holder
-        active = f"8\t{self.when(-10)}\tcrates/b crates/a/\n"
-        slots.write_text("# comment\n" + active)
-        self.assertIn("#8", self.invoke(5))
-        self.invoke(0, FIXES_MAIN="1", put=True)
-        slots.write_text(active + f"7\t{self.when(-5)}\tdocs\n")
-        self.invoke(0, put=True)
-        slots.write_text(f"8\t{self.when(1)}\tcrates/a\n")
-        self.invoke(0, put=True)
-        slots.write_text(active)
-        holder["state"] = "closed"
-        self.invoke(0, put=True)
-        holder["state"] = "surprise"
-        self.assertIn("verify the landing slot holder", self.invoke(1))
-        slots.write_text(f"0\t{self.when(-10)}\tcrates/a\n")
-        self.assertIn("cannot read landing-slots.tsv", self.invoke(1))
-        slots.write_text("broken")
-        self.invoke(1)
-
     def test_stale_green_uses_rename_sources_on_both_sides_and_a_verified_built_with(self):
         self.run_info["created_at"] = self.when(40)
         self.data["pulls/7/files"] = [{"filename": "docs/x", "previous_filename": "crates/a/test.rs"}]
@@ -1091,6 +1278,8 @@ class Guard(unittest.TestCase):
         self.assertEqual(len(self.writes), 1)
         self.invoke(1, BUILT_WITH=self.head)
         self.job(2, conclusion="skipped")
+        # Even a recent run cannot supersede a stale local build if it skipped the refresh.
+        self.run_info["created_at"] = self.run_info["run_started_at"]
         self.invoke(3, BUILT_WITH=self.version)
 
     def test_the_final_pull_must_still_be_open_reviewed_ready_and_mergeable(self):
@@ -1116,7 +1305,8 @@ class Guard(unittest.TestCase):
         self.data[TIP] = {"then": [ref(self.tip), ref(sha(95))]}
         self.assertIn("main moved", self.invoke(5, FIXES_MAIN="1"))
         self.data[TIP] = ref(self.tip)
-        self.data[FAST] = {"then": [listing(self.run_info), listing({**self.run_info, "id": 83})]}
+        self.data[self.head_runs] = listing(
+            {**self.run_info, "id": 83, "path": ".github/workflows/ci-fast.yml"})
         self.assertIn("ci-fast changed", self.invoke(4))
 
     def test_a_concurrent_landing_has_a_separate_short_lock(self):
@@ -1142,7 +1332,7 @@ class Guard(unittest.TestCase):
         def label(age):
             return {"event": "labeled", "label": {"name": "release:landing"}, "created_at": self.when(age)}
 
-        self.data["issues/88/events"] = [label(400), label(179)]
+        self.data["issues/88/events"] = [label(400), label(120)]
         self.assertIn("release:landing", self.invoke(5, FIXES_MAIN="1"))
         self.assertIn(["issues?state=open&labels=release%3Alanding&per_page=100&page=1"], self.requests)
         self.data["issues/88/events"] = []

@@ -9,7 +9,7 @@ re-review when Fable returns. Date: 2026-07-19. Bead sq-yyro (parent MPC epic sq
 for re-review). Date: 2026-07-19. Bead **sq-yyro** (parent MPC epic **sq-pwr**; issue #2989,
 parent #2629).
 
-**Implementation status (updated 2026-12-24, issues #3531, #3532, #3533).** The record was
+**Implementation status (issues #3531, #3532, #3533, #6116).** The record was
 authored *before* any dealer-less implementation existed and the tier statements below are written
 in that voice. Since then the **PRSS online generator has landed** (`crate::prss`, §5 item 1) on a
 **simulated** seed setup, and so have the **coin-toss source and the checked sharing of a holder's
@@ -19,7 +19,7 @@ own input** (`crate::coin_toss`, §5 items 2 and 3). §4a is the authoritative a
 **Scope.** How sparq-mpc replaces its **single-trusted-dealer randomness simulation** with a
 **dealer-less** correlated-randomness layer suitable for a real federation: (1) the choice
 between **PRSS** (replicated-PRF pseudo-random secret sharing) and **distributed coin-toss** for
-jointly generating masks / correlated randomness non-interactively; (2) **dealer-less VSS** so
+jointly generating masks and correlated randomness; (2) **dealer-less VSS** so
 each holder shares its OWN input verifiably rather than a trusted dealer sharing on everyone's
 behalf; and (3) the **`r = 0` mask-forcing threat** that a semi-honest-only mask generator does
 not defend against. This is the "design + seam" half of sq-yyro; the concrete PRSS/coin-toss/VSS
@@ -173,20 +173,16 @@ know, generated with ZERO online communication.**
   randomness *beyond* a plain random sharing (Beaver triples, random bits) needs the PRSS output
   fed into a further protocol (e.g. the square-protocol bit, or a triple-generation step).
 
-### 2.2 Distributed coin-toss — commit-open joint randomness
+### 2.2 Distributed coin-toss for secret masks
 
-**Construction.** Each party `i` samples `r_i`, **commits** (`Com(r_i)`), broadcasts the
-commitment, then opens; the shared randomness is `r = Σ r_i` (or each `r_i` is VSS-shared and the
-sharing is summed). Malicious hardening uses VSS so a party cannot abort selectively after seeing
-others' openings.
+Each party draws its own contribution, shares it with the checked sharing in §3 and adds the
+shares it received. The contributions stay secret. The accepted rows fix each contribution
+and the commitments hide the evaluations outside the corrupted parties' rows. One honest
+party supplies the randomness in the sum. This construction needs no seed setup.
 
-- **Pros.** *No combinatorial setup* — scales to any `n` with `O(n)` per party. Naturally yields
-  a value **provably unknown** to anyone (additive over all parties, so one honest party
-  randomises it). With VSS-based sharing it upgrades cleanly to malicious-with-abort.
-- **Cons.** *Interactive* — at least one commit+open round **per batch** of randomness (amortised
-  by generating many elements per round). On a WAN (the federation setting, open question §RQ2)
-  rounds dominate. This is the classic PRSS-vs-coin-toss trade: coin-toss pays rounds, PRSS pays
-  setup+seed-count.
+All owners can share a batch in parallel in two rounds, plus a third for answers to complaints.
+PRSS avoids those rounds at the cost of a replicated seed setup. The public challenge of a
+MAC check uses a separate commit-and-reveal coin (`crate::coin`).
 
 ### 2.3 Decision
 
@@ -197,39 +193,50 @@ existing decisions:
 - The driving use case is **small `n`** (four flatmates; capability-matrix). PRSS's seed blow-up
   is a non-issue at `n ≤ ~8`, and its **zero-round** generation is exactly the cost profile the
   honest-majority Shamir backend was chosen for ("linear ops are free"). Masks become free.
-- The crate is **LAN-first** (open question §RQ2 item 2). PRSS's non-interactivity is worth most
-  on the WAN, but even on LAN removing a commit-open round per mask batch is a clean win, and it
-  avoids threading a new interactive round through the in-process simulation.
-- **Coin-toss stays specified** as the fallback for larger `n` (where `C(n,t)` seeds are
-  impractical) and for the setup-averse deployment, and as the VSS-based malicious upgrade path.
+- The crate is **LAN-first** (open question §RQ2 item 2). PRSS saves the interactive rounds
+  of each mask batch, which matters especially on a WAN.
+- **Coin-toss** handles larger `n` where `C(n,t)` seeds are impractical, and deployments
+  without a seed setup. It also supplies the joint MAC session in the simulation.
 - Both sit behind the SAME seam ([`crate::randomness::DistributedRandomness`]); the choice is a
   `RandomnessModel` value a federation inspects, never a hard-coded type — mirroring how
   `MpcBackend` defers the primitive choice.
 
 ---
 
-## 3. Dealer-less VSS — each holder shares its OWN input
+## 3. Checked sharing of a holder’s own input
 
-The `ShamirDealer::share(secret)` simulation has the dealer share every holder's secret. The real
-protocol requires each holder to be the dealer of **its own** input, with the *other* parties able
-to verify the sharing is a consistent degree-`t` polynomial — otherwise a malicious holder can
-distribute inconsistent shares that reconstruct to different values for different quorums (the
-classic VSS attack), silently corrupting the aggregate.
+A holder shares its own values. An ordinary Shamir receiver sees only one point and cannot
+check the other receivers' points. In `crate::vss` the owner draws a symmetric polynomial
+`F(x, y)` for each secret `F(0, 0)`, of degree at most `t = ⌊(n − 1)/2⌋` in each variable.
 
-- **Semi-honest tier — no VSS needed.** A semi-honest holder shares its own input correctly by
-  assumption; `share_private_input` already models "the holder shares its own value". The only
-  change is *labelling*: the holder, not a global dealer, owns that sharing.
-- **Malicious tier — honest-majority VSS.** The standard honest-majority VSS (Feldman/Pedersen
-  for the committed variant, or the BGW/CDN information-theoretic VSS using pairwise consistency
-  checks) lets each holder share its input with a distributed check that the shares lie on ONE
-  degree-`t` polynomial, aborting on a cheater. This is the *input* analogue of the robust
-  reconstruction the crate already has on the *output* side (`crate::robust`, Reed–Solomon /
-  Berlekamp–Welch, sq-m34i): robust reconstruction catches a tampered *open*; VSS catches a
-  tampered *share-out*. Together they close the malicious loop at both ends.
-- **Composition.** Dealer-less VSS produces the `[input]` sharings; PRSS/coin-toss produces the
-  `[r]` masks and degree-reduction randomness; the existing linear ops + `degree_reduce` +
-  `secure_equal` + robust reconstruct run unchanged on top. No join/proof-layer signature changes
-  — the seam absorbs the difference exactly as `MpcBackend::Share` absorbs the primitive change.
+1. **Commit and send.** For every `i < j` the owner broadcasts a SHA-256 commitment to the
+   evaluations `F(i, j)` for the whole batch. It sends receiver `i` the coefficients of
+   `F(i, y)` and the salts of its own pairs privately.
+2. **Vote.** Each receiver checks the batch length, the `t + 1` coefficients per polynomial
+   and the salt for each peer. It evaluates its row at every peer and checks the corresponding
+   commitment. It broadcasts acceptance or an empty complaint.
+3. **Answer complaints.** With a complete commitment list and one to `t` complaints, the
+   owner publishes exactly those receivers' rows and salts. Everyone repeats the checks.
+   Each complainant uses the published row. The complaint limit is checked before publication.
+
+On acceptance, receiver `i` takes `F(i, 0)` as its share. Binding forces honest rows to agree
+at every pair. Any `t + 1` such rows interpolate to a single symmetric polynomial. The others
+agree with it at enough points to lie on it too. With an honest owner, `t` rows leave the
+secret free, and commitments for pairs outside that set hide their values. Only corrupted
+receivers can complain about an honest owner, so the answers repeat rows and salts they have.
+A receiver can still stop a run by withholding its verdict, in which case it is named.
+
+The model assumes synchronous rounds, private authenticated channels, authenticated broadcast
+and at most `t` corrupted receivers. An outside owner can also be corrupt. **Secrecy and
+consistency also rely on SHA-256 as a random oracle for hiding and binding.** Pairwise
+comparisons between the receivers would avoid that assumption, but a complaint then shows only
+that one of two parties is wrong. Feldman
+and Pedersen commitments would require a group of order `p = 2^61 − 1`, too small for
+discrete-log security, or a proof linking this field to a larger group. Hash commitments
+avoid that group requirement but still add a computational assumption.
+
+The check concerns consistency. A holder chooses its own input. Opening a share is a separate
+step governed by the reconstruction or MAC protocol in use.
 
 ---
 
@@ -282,7 +289,7 @@ same trait — swapped in by `RandomnessModel`, never by concrete type.
 
 ---
 
-## 4a. Implementation status (authoritative; updated 2026-12-24)
+## 4a. Implementation status
 
 What has actually landed behind the seam, separated from what the sections above *specify*.
 
@@ -307,37 +314,36 @@ the crate was not already trusting at the computational tier. This is an *engine
 from standard primitives, **not** a proof and **not** an audited reduction — the pseudorandomness
 caveat of §2.1 cons 2 applies unchanged, and `sq-qhy4` external sign-off is pending.
 
-**Implemented — checked sharing of a holder's own input (`crate::vss`, §3, §5 item 3).** The
-holder shares with a symmetric polynomial `F(x, y)` of degree `t` in each variable (BGW). It sends
-party `i` the row `F(i, y)`; each two parties compare `F(i, j)` over their private channel; each
-party broadcasts which comparisons failed. No complaint means acceptance, with `F(i, 0)` as party
-`i`'s share. Any complaint starts one dispute round of broadcast evidence, and then the sharing is
-refused. Decisions:
-- *No Feldman or Pedersen commitments.* The field has 61 bits, so a commitment needs another group
-  whose order matches the field or a proof across groups. The pairwise check needs no further
-  assumption beyond the channels.
-- *What it rests on.* Private authenticated channels between each two parties, an authenticated
-  broadcast, synchronous rounds, and at most `t` corrupted parties. The process simulates all four.
-- *What a refusal says.* It names the pairs in dispute; at least one party of each pair deviated.
-  A party is named alone only when the broadcast messages prove it: it stayed silent, contradicted
-  its own message, or is disputed by more than `t` others.
-- *No completion.* Every detected deviation ends the run, for every `n`.
-- *The threshold matters.* If exactly `t` of `2t + 1` parties are corrupted, any `t + 1` honest
-  shares lie on some polynomial of degree `t`. The check then fixes the value that the honest
-  parties hold; it does not show that this value is what the holder meant.
+**Checked sharing (`crate::vss`, §3, §5 item 3).** The owner draws one 256-bit seed per
+sharing, derives a 256-bit salt for each pair with SHA-256 and erases the seed. The commitment
+hashes a distinct domain tag, `n`, `t`, the value count, the owner (zero for an outside owner),
+`i`, `j`, the salt and the evaluations in value order. Integers and field elements use eight
+bytes each, big endian. Salts and coefficient rows are zeroized on drop.
 
-**Implemented — the coin-toss source (`crate::coin_toss`, §2.2, §5 item 2).**
-`CoinTossRandomness` reports `RandomnessModel::HonestMajorityCoinToss` and has no setup. Each party
-shares a random number with the scheme above and the shares are added (the VSS-summed variant). It
-does not commit to the numbers first: at most `t` shares of an honest number are independent of it,
-so there is nothing for a late party to adapt to, and an accepted sharing already fixes the number.
+For a batch of `v` values, a row carries `v(t + 1)` field elements and `n − 1` salts. Round
+one sends `n` private rows and broadcasts `n(n − 1)/2` digests of 32 bytes each. Round two
+broadcasts `n` verdicts. Each answer in the optional third round repeats one row including
+its salts. These counts treat a broadcast as one message and exclude transport framing.
+
+A missing or wrongly sized commitment list, more than `t` complaints, or any missing or
+invalid answer implicates the owner. `MpcError::Tampered` lists that owner first, then
+receivers that withheld verdicts, each party once. An outside owner appears in the text
+only. Silence never causes publication of that receiver's row. The exact distribution tests
+cover the field coefficients and draws. Salts and hashes of unopened pairs are outside that
+linear argument.
+
+**Coin-toss source (`crate::coin_toss`, §2.2, §5 item 2).** `CoinTossRandomness` reports
+`RandomnessModel::HonestMajorityCoinToss`. It sums contributions shared as above. An
+ordinary batch takes two rounds and complaints can add one. There is no separate commitment
+to the contribution itself.
+
 - *Nonzero mask.* The parties toss `r` and `s`, multiply them, and open only `r·s`.
   Nobody evaluates `r`. The open is `shamir::open_product`, which adds a random sharing of zero,
   built from `t` more masks. It is not authenticated, so this is semi-honest.
 - *Shuffle.* `t + 1` parties in turn apply a permutation of their own through a Waksman network
   with secret-shared control bits. Semi-honest: no step proves that a permutation was applied.
 
-**NOT implemented — the gaps that keep this non-deployable.**
+**Limits of the simulation.**
 - **PRSS setup is a SIMULATED one-time trusted setup, not dealer-less key agreement.** The `C(n, t)`
   replicated seeds are drawn locally from OS entropy. §6 Q3 is still open, and the real
   replicated-seed distribution is not built.
@@ -349,9 +355,9 @@ so there is nothing for a late party to adapt to, and an accepted sharing alread
 - **PRSS does not share inputs.** `PrssRandomness::vss_own_input` returns `NotYetImplemented`:
   PRSS generates correlated randomness, it does not verifiably share a holder's own input (§3,
   §5 item 3).
-- **No malicious-tier property for a whole query.** Only the sharing step detects a party that
-  deviates. Nothing detects a wrong re-share in a multiplication, a wrong share in an open, or a
-  shuffle that is no permutation.
+- **Scope of the check.** The plain coin-toss path assumes parties follow the protocol after
+  sharing. `joint_mac` uses the same checked sharing with experimental authenticated gates,
+  opens and shuffles. Its public challenge relies separately on SHA-512 as a random oracle.
 - **No wire format.** The messages of the checked sharing are typed, but `transport` does not
   carry them.
 - **In-process simulation.** One process plays all `n` parties and holds every seed and generator.
@@ -374,12 +380,11 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    reporting `RandomnessModel::Prss`. Seed-count guard fails closed for large `n`.
    **Status: PARTIALLY LANDED** (#3531) — the generator and the seed-count guard ship; the
    replicated-seed *distribution* is still a simulated trusted setup. See §4a.
-2. **Distributed coin-toss** (general-`n` / setup-free fallback): commit-open (or VSS-summed)
-   joint randomness; `CoinTossRandomness: DistributedRandomness`.
-   **Status: LANDED**, VSS-summed, in one process (#3532). See §4a.
-3. **Dealer-less honest-majority VSS** for `vss_own_input` in the malicious tier (pairwise
-   consistency / Feldman), composing with `crate::robust` on the output side.
-   **Status: LANDED**, pairwise consistency with abort, in one process (#3533). See §4a.
+2. **Distributed coin-toss** (#3532) sums checked contributions without setup in
+   `CoinTossRandomness`. See §2.2 and §4a.
+3. **Dealer-less checked sharing** (#3533, #6116) implements `vss_own_input` in one process.
+   Salted owner commitments allow a checked answer to complaints. See §3 and §4a for the
+   random-oracle assumption and abort attribution.
 4. **`r = 0` active defense**: biasing-resistant joint generation **plus** a distributed nonzero
    zero-test-and-redraw whose opens are IT-MAC-authenticated (`mpc-malicious-security-design.md`
    sq-km34.*) — the two composed (§1), NOT a MAC-checked open alone, which authenticates that `m`
@@ -442,7 +447,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    distinct endpoint pairs, `{0,1}` over a single predicate with no self-loop and no repeated endpoint pair); every shape that needs a holder's own
    input shared — including every non-empty private-input or batched-key sharing — fails closed
    with PRSS's `NotYetImplemented`. The coin-toss source serves every seam method. These are shape checks only: they add no VSS / consistency
-   guarantee, and nothing here is maliciously secure.
+   guarantee. These protocols assume semi-honest parties.
 
    - The **oblivious output stage** — `oblivious_join::oblivious_set_output_through`: the
      selector, tag and payload sharings via `vss_own_input`, a degree reduction of every selected

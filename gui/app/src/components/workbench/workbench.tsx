@@ -39,6 +39,7 @@ import {
   useRegisterPaletteCommands,
 } from "@/components/workbench/command-palette";
 import {
+  PanelVisible,
   WorkbenchProvider,
   type ToolHandoff,
   type WorkbenchActions,
@@ -198,7 +199,9 @@ export function Workbench() {
                     className="h-full"
                     data-tab={tab.id}
                   >
-                    <ToolPanel toolId={tab.id} />
+                    <PanelVisible.Provider value={tab.id === activeId}>
+                      <ToolPanel toolId={tab.id} />
+                    </PanelVisible.Provider>
                   </div>
                 ))}
               </div>

@@ -7,6 +7,7 @@
 #[cfg(feature = "result-cache")]
 pub mod cache;
 pub mod brtpf;
+pub mod canonical;
 // [FABLE-5] (sq-7d3dj.30.14) Membership-cluster pre-materialisation for the greedy BGP
 // planner (SP2Bench q07). NON-DEFAULT `cluster-materialize` feature — when off, zero of
 // this code compiles and the default native + wasm builds are byte-identical. Pure
@@ -319,7 +320,8 @@ pub struct QueryBudget {
     /// composes with `max_rows` (whichever trips first aborts).
     pub max_bytes: Option<usize>,
     /// Inclusive year range for temporal evaluation and construction.
-    /// `None` retains the native parser's checked range. An exceeded range is a
+    /// With `None`, canonical date comparisons also support years beyond the
+    /// native parser's checked range. Exceeding an explicit range is a
     /// sticky query-capacity error, even if FILTER/BIND/COALESCE could absorb an
     /// ordinary expression error. Capacity-constrained expression work stays
     /// on the calling thread; row-only parallel operations may also fall back.
@@ -331,6 +333,13 @@ pub struct QueryBudget {
     /// lexical comparison beyond these lanes without an arithmetic capacity error.
     /// Direct RDF output and numeric lexical/type tests remain independent.
     pub strict_numeric_capacity: bool,
+    /// Use UTC for missing timezones in date and dateTime comparisons, and
+    /// [canonical] ordering for ORDER BY, MIN and MAX. The comparison operators
+    /// recognize numbers, strings, booleans, dateTime, date and language-tagged
+    /// strings. Well-typed literals of two of these kinds are unequal. Distinct
+    /// literals of any other datatype cannot be compared. Defaults to false.
+    /// RDF term identity and the lexical forms of results are unchanged.
+    pub canonical_answers: bool,
     /// Cross-thread cooperative cancellation flag. The executor observes `true`
     /// at the same coarse polling sites as the other limits and aborts with
     /// `"query budget exceeded (cancelled)"`; cancellation is therefore prompt at
@@ -873,9 +882,13 @@ pub fn ask_view_with_budget(v: &DatasetView, sparql: &str, budget: &QueryBudget)
 /// dataset it describes — built from the store's named graphs; see
 /// [`dataset::build_active`]. `None` (the common case) means: evaluate against
 /// the store itself. Every query entry point calls this once after parsing, so
-/// the no-clause path costs exactly one `Option` check.
-pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
-    q.dataset().map(|ds| dataset::build_active(graph, ds))
+/// the no-clause path costs exactly one `Option` check. `Err` when a graph the
+/// clause lists cannot be opened from its store. Boxed so that `None` moves a pointer through the
+/// `Result` rather than a whole `Graph`.
+pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Result<Option<Box<Graph>>, String> {
+    q.dataset()
+        .map(|ds| dataset::build_active(graph, ds).map(Box::new))
+        .transpose()
 }
 
 /// Suspends an installed [`DatasetView`] while a dataset-clause query evaluates:
@@ -884,7 +897,7 @@ pub(crate) fn active_dataset(graph: &Graph, q: &Query) -> Option<Graph> {
 /// non-visible `FROM NAMED` graph distinguishable from an absent one (both must
 /// be the empty active graph, with its unit-row `GRAPH <g> {}` semantics). A
 /// no-op when no view is installed or the query has no dataset clause.
-pub(crate) fn view_scope(active: &Option<Graph>) -> Option<exec::view::Guard> {
+pub(crate) fn view_scope(active: &Option<Box<Graph>>) -> Option<exec::view::Guard> {
     active.is_some().then(exec::view::suspend_all)
 }
 
@@ -938,8 +951,19 @@ impl PreparedQuery {
         Self::from_query_with_versions(query, version)
     }
 
+    /// Applies the same optional algebra rewrite as [`Self::parse`] to a query
+    /// built with [`Self::from_query_with_versions`] or [`Self::with_query`].
+    /// Numeric and temporal capacity checks still use the supplied algebra.
+    /// A second call changes nothing, and `bind` works afterwards as it does after `parse`.
+    /// Without the `algebra-rewrite` feature this returns the query unchanged.
+    #[must_use]
     #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
-    fn optimize(mut self) -> Self {
+    pub fn optimize(mut self) -> Self {
+        // A second call must not replace the original capacity plan.
+        #[cfg(feature = "algebra-rewrite")]
+        if self.unrewritten.is_some() {
+            return self;
+        }
         #[cfg(feature = "algebra-rewrite")]
         if let Some(rewritten) = rewrite::rewrite_query_ref(&self.query) {
             self.unrewritten = Some(Box::new(std::mem::replace(&mut self.query, rewritten)));
@@ -1037,10 +1061,10 @@ impl PreparedQuery {
 
     // Capacity exhaustion is a whole-query failure, even when the ordinary
     // expression result would be false/unbound. Bag equivalence alone does not
-    // preserve those failures, so choose the original plan for these limits.
+    // preserve those failures or the canonical order of ties.
     fn query_for_budget(&self, _budget: &QueryBudget) -> &Query {
         #[cfg(feature = "algebra-rewrite")]
-        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() {
+        if _budget.strict_numeric_capacity || _budget.temporal_year_range.is_some() || _budget.canonical_answers {
             return self.source_query();
         }
         &self.query
@@ -1293,8 +1317,8 @@ pub fn query_prepared_with_budget_detailed(
 ) -> Result<QueryResult, QueryFailure> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics).map_err(QueryFailure::Evaluation)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q).map_err(QueryFailure::Evaluation)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1370,8 +1394,8 @@ pub fn ask_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<bool, Str
 pub fn ask_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<bool, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1409,8 +1433,8 @@ pub fn query_json_prepared_with_budget(
 ) -> Result<String, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1437,8 +1461,8 @@ pub fn query_json_chunks_with_budget(graph: &Graph, sparql: &str, budget: &Query
     let prepared = PreparedQuery::parse(sparql)?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {
@@ -1495,8 +1519,8 @@ pub fn query_json_stream_prepared_with_budget(
 ) -> Result<(), String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let mut sink = |chunk| {
         exec::budget::commit_output();
@@ -1540,8 +1564,8 @@ pub fn count_prepared(graph: &Graph, prepared: &PreparedQuery) -> Result<usize, 
 pub fn count_prepared_with_budget(graph: &Graph, prepared: &PreparedQuery, budget: &QueryBudget) -> Result<usize, String> {
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     let q = prepared.query_for_budget(budget);
-    let active = active_dataset(graph, q);
-    let graph = active.as_ref().unwrap_or(graph);
+    let active = active_dataset(graph, q)?;
+    let graph = active.as_deref().unwrap_or(graph);
     let _view_scope = view_scope(&active);
     let repeatable = exec::budget::repeatable(budget, q);
     exec::budget::with_query_budget(budget, semantics, repeatable, || {

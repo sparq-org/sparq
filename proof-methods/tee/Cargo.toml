@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
 sparq-vcq-disclosed = { path = "../disclosed" }
+# azure-vbs: the identifiers and binding shared with the enclave.
+sparq-vcq-tee-vbs-request = { path = "vbs/request" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -285,6 +285,8 @@ Prioritize by *what PSS actually needs as an oracle*, conservatively:
    public-API/`SKILL.md` cost, demand-driven); **nested `acl:agentGroup` chains is feasible as
    an N3 transitive closure** but gated on first confirming recursive expansion is the CSS/ESS
    reference behaviour (do not over-grant) and bounding expansion to loaded group docs.
+   Both are now decided (issue #5580, see the *Outcome* sections there): any other mode is
+   inert, and group membership stays one hop.
 
 **Verdict:** `CreatorAgent`/`OwnerAgent` and `issuer` are **near-term feasible** (landed);
 within sq-3jtd.7, **custom-modes and nested-groups are near-term feasible** (the latter gated on
@@ -385,6 +387,12 @@ The honest gaps:
    run the same corpus through the JS reference evaluator and diff decisions. Deferred for the
    JS-toolchain cost; the table-driven corpus in `tests/conformance_acp.rs` is the natural input
    for it. Tracked as a follow-up.
+4. **(DONE — issue #5581)** The upstream material itself, at the decision level:
+   `tests/conformance_solid_specification_tests.rs` reads the vendored Karate features and a
+   recording of the older jest suite and asks for the access decision under each request (as WAC
+   and as ACP); `tests/conformance_solid_acp.rs` does so for the ACP reference implementation's
+   tests and the ACP draft's examples. This closes gap 2 above. Status codes and headers remain
+   the server's, and each case that needs one is listed as inapplicable with its reason.
 
 **Verdict: library-level conformance is near-term feasible** (the storage model already matches
 the corpus shape); **CTH-over-HTTP conformance is out-of-scope** for sparq-solid (it is PSS's,

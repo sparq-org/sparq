@@ -119,18 +119,21 @@ pub(crate) fn bgp_estimate(
     graph: &Graph,
     p: &GraphPattern,
     seeds: &[(&Variable, Id)],
-    _capped: bool,
+    cap: Option<usize>,
     _dry_label: Option<&mut String>,
 ) -> Result<f64, String> {
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
     #[cfg(feature = "value-join")]
-    if !_capped && seeds.is_empty() {
+    if seeds.is_empty() {
         if let Some(plan) = component_join_plan(&patterns, &filters) {
             // As in GOO, disconnected inputs multiply before residual filters.
             // Only the filters of each component can seed its scans.
             let mut label = _dry_label;
+            if let Some(out) = label.as_deref_mut() {
+                plan.describe_cap(graph, cap, out)?;
+            }
             let mut total = 1.0;
             for component in plan.components {
                 total *= estimate_flat(
@@ -145,7 +148,7 @@ pub(crate) fn bgp_estimate(
             return Ok(total);
         }
     }
-    estimate_flat(graph, &patterns, &filters, seeds, _capped, _dry_label)
+    estimate_flat(graph, &patterns, &filters, seeds, cap.is_some(), _dry_label)
 }
 
 #[cfg(feature = "explain-json")]
@@ -192,6 +195,12 @@ fn estimate_flat(
 
 #[cfg(feature = "explain-json")]
 fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
+    estimate_block(graph, prepared).0
+}
+
+/// A path group needs both the estimated output and the distinct keys of a block.
+#[cfg(any(feature = "explain-json", not(target_arch = "wasm32")))]
+pub(super) fn estimate_block(graph: &Graph, prepared: &[Prepared]) -> (f64, FxHashMap<Variable, f64>) {
     let mut cs_ctx = CsCtx::new(prepared);
     let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
@@ -207,7 +216,7 @@ fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    cur_card.max(0.0)
+    (cur_card.max(0.0), var_ndv)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.

@@ -2,10 +2,10 @@
 //! prefix. Ordered answers carry their private ranks through the same swaps.
 use super::promotion;
 use super::{
-    eval::{alloc, any, BoundedField},
+    eval::{alloc, BoundedField},
     Construct, Database, Program,
 };
-use crate::{joint::tape::expose, r1cs::*, relation::Slot, Error, Result};
+use crate::{joint::tape::expose, pq::credential::Tree, r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_r1cs_std::prelude::*;
@@ -481,7 +481,7 @@ impl Program {
     /// The result of a query that reads no signed input. Any factor does that
     /// keeps the identities of different terms apart.
     pub fn evaluate_public(&self) -> Result<(bool, Release)> {
-        self.evaluate(&[], crate::statement::dataset(&[], 0))
+        self.evaluate(&[], crate::pq::dataset(&[]), false)
     }
     /// How many released words the query alone fixes.
     pub fn fixed_words(&self) -> usize {
@@ -549,11 +549,13 @@ impl Program {
         }
         dictionary
     }
-    /// `factor` is the dataset digest, as in [`Self::enforce`].
-    pub fn evaluate(&self, slots: &[Slot], factor: Fr) -> Result<(bool, Release)> {
+    /// `factor` is the dataset digest, as in [`Self::enforce`]. The slots are
+    /// of the registry suite if `pq`, else of any other.
+    pub fn evaluate(&self, slots: &[Slot], factor: Fr, pq: bool) -> Result<(bool, Release)> {
         let mut db = Database::default();
         let mut dictionary = self.known();
         for slot in slots {
+            let mut tree = pq.then(|| Tree::new(&Cs::None, slot, self.profile));
             let _ = db.open(
                 &Cs::None,
                 self,
@@ -561,21 +563,25 @@ impl Program {
                 &Bit::constant(slot.selected),
                 Wire::Constant(slot.authorization[7]),
                 &constant(slot.count as u64),
+                tree.as_mut(),
             )?;
             for t in &slot.table.dictionary {
                 dictionary.insert(encode(t).expect("imported")[0], t.clone());
             }
         }
         let constants = self.constants().into_iter().map(Wire::Constant);
-        let rows = db.run(
-            self,
-            &constants.collect::<Vec<_>>(),
-            &Wire::Constant(factor),
-        )?;
-        let answer = any(&rows).value()?;
-        if self.names.is_none() && !self.construct() {
-            return Ok((answer, self.blank()));
-        };
+        let constants = constants.collect::<Vec<_>>();
+        let factor = Wire::Constant(factor);
+        if self.ask() {
+            let answer = db
+                .ask(self, &constants, &factor)
+                .map_err(|e| db.evaluation_error(e))?;
+            return Ok((answer.value()?, self.blank()));
+        }
+        let rows = db
+            .run(self, &constants, &factor)
+            .map_err(|e| db.evaluation_error(e))?;
+        let answer = db.any(&rows)?.value()?;
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {
             variables: self.names.clone().unwrap_or_default(),
@@ -686,13 +692,16 @@ impl Program {
         words: &[Wire],
         factor: &Wire,
     ) -> Synth<Bit> {
+        if self.ask() {
+            return db.ask(self, words, factor);
+        }
         let rows = db.run(self, words, factor)?;
         if (self.text.is_some() && db.images.len() != rows.len())
             || (self.resolver.is_some() && db.references.len() != rows.len())
         {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
-        if self.names.is_some() || self.construct() {
+        if !self.ask() {
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
                 return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
@@ -838,7 +847,7 @@ impl Program {
                     .enforce_equal(&count.is_neq(&constant(0))?)?;
             }
         }
-        Ok(any(&rows))
+        db.any(&rows)
     }
 }
 

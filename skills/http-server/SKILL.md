@@ -637,12 +637,13 @@ curl -G http://127.0.0.1:3030/sparql \
 
 <!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
 
-> **Default-on equality value join (`value-join` feature).** The server's default set also
-> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
-> pattern groups runs as a hash join instead of a cross product, under the query deadline and
-> for ASK and LIMIT too. `--max-query-rows` and `--max-query-bytes` count its inputs, keys and
-> output. If they exceed a cap, eligible queries retry once with the original plan.
-> The original FILTER rechecks every joined row.
+> **Default-on equality value join (`value-join` feature).** A `FILTER(?a = ?b)` across
+> disconnected pattern groups can use a hash join, including for ASK and LIMIT. Date
+> and dateTime keys retain exact fractional seconds and timezone presence. The original
+> FILTER rechecks candidates. Both `--max-query-rows` and `--max-query-bytes` apply to
+> each input, the hash index and the cumulative pairs considered by each join, including
+> exact fallback comparisons and pairs rejected by filters. If they exceed a cap, eligible
+> queries retry once with the original plan. ANALYZE honors the cap under a deadline alone. A count marked `stopped at cap` has no q-error.
 
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
@@ -808,7 +809,7 @@ curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?graph=http://ex/g' \
      --data 'DELETE DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o> } } ;
              INSERT DATA { GRAPH <http://ex/g> { <http://ex/s> <http://ex/p> <http://ex/o2> } }'
 #   2) text/n3 (Solid N3-Patch, OPT-IN: needs the `n3-patch` build feature AND --n3-patch / SPARQ_N3_PATCH=1;
-#      else 415). A solid:InsertDeletePatch translated into ONE atomic graph-scoped DELETE/INSERT … WHERE:
+#      else 415). solid:where must have exactly one solution and every solid:deletes triple must exist, else 409:
 curl -X PATCH 'http://127.0.0.1:3030/sparql/graph?default' \
      -H 'content-type: text/n3' --data '@prefix solid: <http://www.w3.org/ns/solid/terms#>.
 @prefix ex: <http://ex/>.
@@ -908,7 +909,11 @@ compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the 
 **untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
 store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
 restore succeeded. Only if neither works is the durable graph frozen (every later update refused
-until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. A
+until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. If
+the swap completes but a restored named graph cannot be opened, the directory holds the restored
+data while reads keep the data from before it; updates and `/admin/compact` are then `503` until a
+restore succeeds or the server restarts. Every durable-store failure is `503`, and the server log
+says which case it was. A
 store whose parent directory is not writable (no `<dir>.lock` beside it) serves, but its restores
 and compactions are refused: they rename the directory. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for
@@ -1121,7 +1126,8 @@ DATA`) and submit through the SAME sequenced group-commit writer the
 consistency, blocking-on-commit semantics, the `Sparq-Generation` header (default build,
 `sq-ci2d6`), AND its **auth gate** (a GSP write is as powerful as an UPDATE, so `PUT`/`POST`/
 `DELETE`/`PATCH` are gated by `--auth-token` exactly like an UPDATE; `GET`/`HEAD` are reads). A
-malformed body → `400`; an unsupported body Content-Type → `415`.
+malformed body → `400` (an invalid `text/n3` patch → `422`); an unsupported body Content-Type →
+`415`.
 
 **`PATCH` — atomic, graph-scoped in-place modify (`sq-hj4n`, gh-916).** A `PATCH` on a graph
 resource applies an atomic modify to the addressed graph, with two body dialects:
@@ -1135,19 +1141,16 @@ resource applies an atomic modify to the addressed graph, with two body dialects
   *named*-graph PATCH is the §2.2 conflict `400`. For `?default` the scoping is a no-op (the default
   graph is already the WHERE default). Success → `204`.
 - **`text/n3` (OPT-IN — the `n3-patch` build feature AND `--n3-patch` / `SPARQ_N3_PATCH=1`):** a
-  Solid-style **N3-Patch** (`solid:InsertDeletePatch` with `solid:where` / `solid:deletes` /
-  `solid:inserts` formulas), translated into ONE atomic graph-scoped SPARQL Update (every block
-  wrapped in `GRAPH <g> { … }` for a named graph). With a `solid:where` it is a pattern-based
-  `DELETE/INSERT … WHERE`; without one it is ground `DELETE DATA`/`INSERT DATA` — either way one
-  writer submission. Validation: exactly one patch resource, each formula property at most once, at
-  least one of `deletes`/`inserts`, and no blank node in `deletes`/`where` (only `inserts` may mint
-  one) → otherwise `400`. **Double opt-in** (build feature + runtime flag) mirrors `tpf`/`shacl`:
-  with the feature **off** the N3-Patch parser + dispatch are `#[cfg]`-stripped (a `text/n3` body is
-  then a plain `415`, byte-identical to before, and no new dependency / no `sparq-core` /
-  `sparq-engine` / wasm impact); with the feature **on** but the flag **off** a `text/n3` body is
-  also `415`. The N3 parsing rides `oxttl`'s `N3Parser` — already a server dependency — so even
-  feature-on adds NO new crate. Success → `204`. `PATCH` is a WRITE, gated by `--auth-token` like an
-  UPDATE.
+  [Solid N3 Patch](https://solidproject.org/TR/protocol#n3-patch), read by `sparq-n3-patch`, the
+  same code the Solid server uses. The body holds exactly one `solid:InsertDeletePatch` with at most
+  one each of `solid:where`, `solid:deletes` and `solid:inserts`, at least one of the last two, and
+  in those no blank nodes and no variable that `solid:where` lacks; anything else → `422`. All three
+  are about the addressed graph alone. A `solid:where` must have **exactly one** solution, and every
+  `solid:deletes` triple must be in the graph; otherwise → `409` and nothing changes. The check and
+  the change are one writer submission, so no other write comes between: a `409` after someone
+  else's write means read again and retry. For a change to every match, send a SPARQL Update.
+  **Double opt-in** (build feature + runtime flag): without either one a `text/n3` body is `415`.
+  Success → `204`. `PATCH` is a WRITE, gated by `--auth-token` like an UPDATE.
 
 **5b. Container (ghcr.io).** Published on every `vX.Y.Z` release tag as a distroless OCI image
 index at `ghcr.io/sparq-org/sparq-server`, with `linux/amd64` and `linux/arm64` runtime images.
@@ -1707,10 +1710,17 @@ second, with the count shed since the preceding warning.
   and cannot install or serve the old view).
 
 The stateful lane is fail-closed on the same terms, and additionally **refuses** (never silently
-un-enforces) two combinations it cannot evaluate faithfully: under `odrl-authz`, a server store
-carrying ODRL policy rules (`400` — dropping a prohibition would be fail-OPEN); under
-`solid-authz-trust`, a request carrying a `"trust"` block (`400` — that extension decides over its
-own body-derived store).
+un-enforces) a combination it cannot evaluate faithfully: under `odrl-authz`, a server store
+carrying ODRL policy rules (`400` — dropping a prohibition would be fail-OPEN).
+
+Under `solid-authz-trust`, a `"trust"` block on `/authz/decide` composes with `"source":"server"`.
+The facts it admits are added to a fork of the pinned generation, which is materialised for that
+one request and then dropped, so the server's store and its cached view never see them and neither
+does any other request. A block that admits nothing is answered from the cached view. A fact that
+mentions a blank node is left out, because its label could collide with a node of the store. The
+trust rules are the caller's assertion, like the session: the server has no trust policy of its
+own, so expose the route only to a caller you would let assert both. Each request that admits a
+fact pays for a materialisation of the whole store, on the bounded build pool.
 
 ```sh
 curl -s -X POST http://127.0.0.1:3030/authz/decide -H 'Content-Type: application/json' -d '{
@@ -1770,7 +1780,7 @@ env overrides the default.
 | `--shacl-guard` | `SPARQ_SHACL_GUARD` | off | (feature `shacl`) reject non-conforming UPDATE/GSP post-states with `422` + JSON validation report; store unchanged |
 | `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup, in the format of its extension (`.nt`, `.nq`, `.trig`, `.rdf` / `.owl`, else Turtle); required when the guard is on |
 | `--solid-authz` | `SPARQ_SOLID_AUTHZ` | off | (feature `solid-authz`) serve the Solid WAC/ACP authorization endpoints `POST /authz/decide`+`/wac-allow`+`/query` — a fail-closed HTTP shell over `sparq-solid`; POST the pod dataset (or `"source":"server"` for the server's own loaded store, sq-snopa.8) + an already-resolved session, get the decision / `WAC-Allow` value / access-controlled query result; read-only — see "Solid WAC/ACP authorization endpoints" |
-| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset, then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset (the request's own, or a per-request fork of the server's store under `"source":"server"`), then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` | `16384` | (feature `solid-authz-trust`) combined verify budget: `3 × certifications + direct rules + presented credentials + (direct rules + certifications) × presented credentials`. This includes key decodes and per-credential canonicalize-and-commit, even without a matching rule. Checked before key decoding and admission; excess → `403` with `trustDenyReason: "trust verify budget exceeded"`, retaining `trustDenied: true`. A sole override retains the legacy signature/pair ceiling and derives the combined allowance; with both limits explicit, `0` permits none of this work. |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIR_CHECKS` | `4096` | (feature `solid-authz-trust`) certification signatures plus potential rule/credential pairs; checked alongside the combined decode/commit allowance. Preserves the original pairing boundary. Excess → `403` trust deny before verification. |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS` | `2048` | (feature `solid-authz-trust`) maximum certification edges per block, checked before any signature verification; excess → `403` trust deny. `0` permits no certifications. |
@@ -2199,10 +2209,13 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   entry. Use the durable drop methods to change the persisted set. Public named accessors refuse
   moving durable children and refuse inserting in-memory children into a directory-backed root.
   A stale child may be removed from memory without changing the current directories.
-- **Writable opens validate before cleanup.** The complete declared tree, including nested
-  named graphs, must open before undeclared slots are swept. Cleanup preserves separate root
+- **Startup opens every named graph.** One that cannot be opened is a startup error naming its
+  directory, and the store is left as it was.
+- **Cleanup follows validation.** The complete declared tree, including nested
+  named graphs, must open before undeclared slots are swept, by the open itself when it leaves
+  no named graph unopened and otherwise by `/admin/compact` or `sparq-cli compact`. Cleanup preserves separate root
   stores, unmarked store images and directories containing held locks. Linked `named/`
-  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable opener holding the
+  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable handle holding the
   exclusive store lock cleans undeclared slots. Cleanup failures leave the slot in place and
   emit a warning naming its path. Read-only opens perform no sweep. A whole-store rewrite
   (save, compaction or vacuum) produces a fresh layout.

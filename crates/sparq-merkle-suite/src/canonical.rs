@@ -1,5 +1,8 @@
 //! Canonical documents and proof configurations shared by every suite member.
-use crate::{poseidon::SCHNORR_POSEIDON2_MERKLE_2026, sha256::EDDSA_SHA256_MERKLE_2026, Error};
+use crate::{
+    hbs::LMS_POSEIDON2_MERKLE_2026, mldsa::MLDSA44_POSEIDON2_MERKLE_2026,
+    poseidon::SCHNORR_POSEIDON2_MERKLE_2026, sha256::EDDSA_SHA256_MERKLE_2026, Error,
+};
 use oxrdf::{vocab::xsd, Literal, NamedNode, Quad, Term};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 
@@ -65,6 +68,15 @@ pub(crate) fn check_configuration(
         }
     }
     let method = method.ok_or(Error("configuration verification method"))?;
+    if suite == crate::indexed::NAME
+        && created.as_ref().is_some_and(|literal| {
+            literal.datatype() != xsd::DATE_TIME
+                || crate::keys::current_timezone_comparison_key(literal)[0]
+                    != crate::key_class::DATE_TIME
+        })
+    {
+        return Err(Error("indexed creation time"));
+    }
     if created.as_ref().is_some_and(|literal: &Literal| {
         literal.datatype() != xsd::DATE_TIME || !crate::keys::is_date_time_stamp(literal.value())
     }) {
@@ -137,10 +149,16 @@ fn parse(text: &str) -> Result<Vec<Quad>, Error> {
     sparq_canon::parse_nquads(text).map_err(|_| Error("quad parsing rejected"))
 }
 
-/// Parse a canonical document and apply MRK-62, which names two members.
+/// Parse a canonical document and apply MRK-62, which covers every member but the salted one.
 fn document_quads(text: &str, suite: &str) -> Result<Vec<Quad>, Error> {
     let quads = parse(text)?;
-    let restricted = [EDDSA_SHA256_MERKLE_2026, SCHNORR_POSEIDON2_MERKLE_2026].contains(&suite);
+    let restricted = [
+        EDDSA_SHA256_MERKLE_2026,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+        LMS_POSEIDON2_MERKLE_2026,
+        MLDSA44_POSEIDON2_MERKLE_2026,
+    ]
+    .contains(&suite);
     if restricted && quads.iter().any(
         |quad| matches!(&quad.object, Term::Literal(literal) if literal.value().contains(excluded)),
     ) {

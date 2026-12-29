@@ -2360,6 +2360,7 @@ dependencies = [
  "oxttl 0.2.3",
  "sha2",
  "sparq-core",
+ "sparq-jsonld",
  "thiserror 2.0.20",
 ]
 
@@ -2372,6 +2373,10 @@ dependencies = [
  "oxttl 0.2.3",
  "rustc-hash 2.1.3",
 ]
+
+[[package]]
+name = "sparq-jsonld"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-native-composition-spike"

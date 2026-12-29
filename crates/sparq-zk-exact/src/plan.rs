@@ -1,7 +1,7 @@
 //! Bounded algebra. Each physical row is one possible occurrence with a live
 //! bit. Indices refer to lexical variables or to statement-bound term slots.
 //! No RDF value or wallet observation participates in matrix selection.
-use crate::{Error, Result};
+use crate::{Condition, Error, Result};
 use oxrdf::{Term, Variable};
 use spargebra::{
     algebra::{
@@ -12,6 +12,7 @@ use spargebra::{
 };
 use sparq_merkle_suite::columns::table::{self, PAGES};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 mod bounds;
 mod eval;
@@ -50,6 +51,7 @@ type Scope = BTreeSet<Var>;
 const NO: Error = Error::UnsupportedQuery;
 const MAX_QUERY_BYTES: usize = 16_384;
 const MAX_PARAMS: usize = 256;
+const MAX_ROWS: usize = 8192;
 #[derive(Debug, Clone, PartialEq)]
 enum Atom {
     Var(Var),
@@ -81,7 +83,7 @@ enum Test {
     In(Expr, Vec<Expr>),
     Ebv(Expr),
     Bound(Var),
-    Compare(Comparison, Expr, Expr),
+    Compare(Comparison, Expr, Expr, OnceLock<()>),
     Not(Box<Test>),
     And(Box<Test>, Box<Test>),
     Or(Box<Test>, Box<Test>),
@@ -99,6 +101,9 @@ struct Aggregate {
     quantity_page: Option<usize>,
     encounter_ties: bool,
     public_sample: bool,
+    // Only the site whose static bound was relaxed adds the corresponding
+    // constraint. A different group in the same plan can remain unchanged.
+    condition: OnceLock<Condition>,
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Binary {
@@ -173,10 +178,14 @@ struct Node {
     reads: BTreeSet<usize>,
     multiplicity: Multiplicity,
     projection: Vec<Var>,
+    // Checks on the live input to an order or cut, including fused paths.
+    ground_order: OnceLock<()>,
+    ground_columns: OnceLock<Vec<Var>>,
     op: Op,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
+    pub conditions: Vec<Condition>,
     pub profile: u64,
     private: bool,
     root: Node,
@@ -211,6 +220,7 @@ pub(crate) struct Program {
 impl PartialEq for Program {
     fn eq(&self, b: &Self) -> bool {
         self.profile == b.profile
+            && self.conditions == b.conditions
             && self.root == b.root
             && self.ordered == b.ordered
             && self.release_scan == b.release_scan
@@ -246,7 +256,9 @@ impl Test {
             Self::Exists(n) => n.reads_values(),
             Self::Not(t) => t.reads_values(),
             Self::And(a, b) | Self::Or(a, b) => a.reads_values() || b.reads_values(),
-            Self::Bound(_) | Self::Compare(Comparison::Same, Expr::Term(_), Expr::Term(_)) => false,
+            Self::Bound(_) | Self::Compare(Comparison::Same, Expr::Term(_), Expr::Term(_), _) => {
+                false
+            }
             Self::In(..) | Self::Ebv(_) | Self::Compare(..) => true,
         }
     }
@@ -388,6 +400,7 @@ fn structurally_equal_programs_can_have_different_parameters() {
         // Keep this exhaustive. A new field must be classified as
         // structural or covered by the additional parameter comparison.
         let Program {
+            conditions: _,
             profile: _,
             private: _,
             root: _,
@@ -460,6 +473,9 @@ fn structurally_equal_programs_can_have_different_parameters() {
 
 struct Compiler<'a> {
     report: &'a mut ResourceReport,
+    conditional: bool,
+    /// Whether an order over subjects has to name `short-iri`.
+    subject_condition: bool,
     profile: u64,
     slots: usize,
     vars: BTreeMap<String, Var>,
@@ -564,8 +580,16 @@ fn group_rows(keys: &[Var], live: usize) -> usize {
     }
 }
 impl<'a> Compiler<'a> {
-    fn new(report: &'a mut ResourceReport, profile: u64, slots: u8) -> Self {
+    fn new(
+        report: &'a mut ResourceReport,
+        profile: u64,
+        slots: u8,
+        conditional: bool,
+        subject_condition: bool,
+    ) -> Self {
         Self {
+            subject_condition,
+            conditional,
             work: report.work,
             validation_work: 0,
             inspected_closed: false,
@@ -994,7 +1018,7 @@ impl<'a> Compiler<'a> {
                         self.operand(b, ordered, c, n)?,
                     )
                 };
-                Test::Compare(cmp, lhs, rhs)
+                Test::Compare(cmp, lhs, rhs, OnceLock::new())
             }
             _ => Test::Ebv(self.operand(e, false, c, n)?),
         })
@@ -1017,7 +1041,7 @@ impl<'a> Compiler<'a> {
             Op::Binary(Binary::Optional(_) | Binary::Minus, ..) | Op::Group(..) | Op::Slice(..)
         );
         self.charge(bound)?;
-        self.report.check("physical rows", bound, 8192)?;
+        self.report.check("physical rows", bound, MAX_ROWS)?;
         self.report.check("variables", schema.len(), 16)?;
         let mut inputs = vec![];
         let mut reads = BTreeSet::new();
@@ -1119,6 +1143,8 @@ impl<'a> Compiler<'a> {
         };
         self.report.step(&op, bound, live, schema.len());
         Ok(Node {
+            ground_order: OnceLock::new(),
+            ground_columns: OnceLock::new(),
             live,
             projection,
             op,
@@ -1312,7 +1338,7 @@ impl<'a> Compiler<'a> {
             F::GroupConcat { .. } => 129 + rows * 8,
             _ => 1,
         };
-        self.charge(candidates * work)?;
+        self.charge(candidates.saturating_mul(work))?;
         if aggregate.distinct {
             self.charge(rows * rows)?;
         }
@@ -1816,6 +1842,7 @@ impl<'a> Compiler<'a> {
                         && a.inline_order()
                         && public::public_sample_input(inner);
                     let aggregate = Aggregate {
+                        condition: OnceLock::new(),
                         out,
                         solution,
                         name,
@@ -1931,54 +1958,147 @@ impl Node {
         }
     }
 }
+/// What an expression can depend on.
+enum Mention<'a> {
+    Variable(Var),
+    /// The plan of an EXISTS.
+    Plan(&'a Node),
+}
 impl Expr {
     fn reads(&self, set: &mut BTreeSet<usize>) {
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
+            }
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
         match self {
-            Self::Truth(t) => t.reads(set),
-            Self::Plus(a) => a.reads(set),
+            Self::Truth(t) => t.mentions(f),
+            Self::Plus(a) => a.mentions(f),
             Self::If(t, a, b) => {
-                t.reads(set);
-                a.reads(set);
-                b.reads(set);
+                t.mentions(f);
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::Coalesce(args) | Self::Call(_, args) => {
                 for a in args {
-                    a.reads(set);
+                    a.mentions(f);
                 }
             }
             Self::Math(_, a, b, _) => {
-                a.reads(set);
-                b.reads(set);
+                a.mentions(f);
+                b.mentions(f);
             }
-            Self::Term(_) => (),
+            Self::Term(Atom::Var(v)) => f(Mention::Variable(*v)),
+            Self::Term(Atom::Param(_)) => (),
         }
     }
 }
 impl Test {
     fn reads(&self, set: &mut BTreeSet<usize>) {
-        match self {
-            Self::Not(a) => a.reads(set),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.reads(set);
-                b.reads(set);
+        self.nested(&mut |n| set.extend(&n.reads));
+    }
+    fn nested(&self, f: &mut dyn FnMut(&Node)) {
+        self.mentions(&mut |m| {
+            if let Mention::Plan(n) = m {
+                f(n);
             }
-            Self::Exists(n) => set.extend(&n.reads),
-            Self::Compare(_, a, b) => {
-                a.reads(set);
-                b.reads(set);
+        });
+    }
+    fn mentions(&self, f: &mut dyn FnMut(Mention<'_>)) {
+        match self {
+            Self::Not(a) => a.mentions(f),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.mentions(f);
+                b.mentions(f);
+            }
+            Self::Exists(n) => f(Mention::Plan(n)),
+            Self::Compare(_, a, b, _) => {
+                a.mentions(f);
+                b.mentions(f);
             }
             Self::In(a, items) => {
-                a.reads(set);
+                a.mentions(f);
                 for x in items {
-                    x.reads(set);
+                    x.mentions(f);
                 }
             }
-            Self::Ebv(a) => a.reads(set),
+            Self::Ebv(a) => a.mentions(f),
+            Self::Bound(v) => f(Mention::Variable(*v)),
+        }
+    }
+    /// The variables the test depends on, unless it evaluates another plan.
+    fn variables(&self) -> Option<Scope> {
+        let mut set = Some(Scope::new());
+        self.mentions(&mut |m| match m {
+            Mention::Variable(v) => {
+                if let Some(set) = &mut set {
+                    set.insert(v);
+                }
+            }
+            Mention::Plan(_) => set = None,
+        });
+        set
+    }
+}
+impl Node {
+    /// Pages of the default graph whose repeated triples can change the
+    /// result. The rows of several credentials merge into one set of triples,
+    /// so a scan has to skip the copies when `bag` holds: something above
+    /// counts, ranks or releases its rows. Where only the existence of a row
+    /// matters, a copy of a row changes nothing.
+    fn counted(&self, bag: bool, set: &mut BTreeSet<usize>) {
+        let mut nested = |n: &Node| n.counted(false, set);
+        match &self.op {
+            Op::Binary(Binary::Optional(Some(t)), ..) | Op::Filter(t, _) => t.nested(&mut nested),
+            Op::Extend(_, e, _) => e.nested(&mut nested),
+            Op::Order(keys, _) => keys.iter().for_each(|(e, _)| e.nested(&mut nested)),
+            Op::Group(_, aggs, _) => {
+                let args = aggs.iter().filter_map(|a| a.arg.as_ref());
+                args.for_each(|e| e.nested(&mut nested));
+            }
             _ => (),
+        }
+        match &self.op {
+            Op::Values(_) => (),
+            // One named graph is one credential, whose rows are distinct.
+            Op::Graph(..) => (),
+            Op::Scan(page, _) => {
+                if bag {
+                    set.insert(*page);
+                }
+            }
+            Op::Binary(kind, a, b) => {
+                a.counted(bag, set);
+                b.counted(bag && !matches!(kind, Binary::Semi | Binary::Minus), set);
+            }
+            Op::Filter(_, a) | Op::Project(a) | Op::Hide(_, _, a) | Op::Extend(_, _, a) => {
+                a.counted(bag, set)
+            }
+            // The first of equal rows survives. With an order its rank would
+            // count the copies.
+            Op::Distinct(rank, a) => a.counted(rank.is_some() || a.order().is_some(), set),
+            Op::Order(_, a) | Op::Slice(_, _, _, a) | Op::Group(_, _, a) | Op::Construct(_, a) => {
+                a.counted(true, set)
+            }
+            Op::Closure(.., edge) => {
+                edge.counted(true, set);
+                set.insert(0);
+            }
         }
     }
 }
 impl Program {
+    /// See [`Node::counted`]. ASK observes only whether a row exists.
+    fn counted(&self) -> BTreeSet<usize> {
+        let mut set = BTreeSet::new();
+        self.root.counted(!self.ask(), &mut set);
+        set
+    }
     pub(crate) fn ordered_result(&self) -> bool {
         self.ordered
             || self.public_order.is_some()
@@ -1996,6 +2116,7 @@ impl Program {
             slots,
             max,
             profile,
+            false,
             report,
         )
     }
@@ -2005,8 +2126,38 @@ impl Program {
         slots: u8,
         max: u32,
         profile: u64,
+        registry: bool,
         report: &mut ResourceReport,
     ) -> Result<Self> {
+        // Give every ordinary alternative (including a native suffix or
+        // closed fold) priority over any conditional lowering. Never use
+        // the verifier's proposed list to choose a different circuit.
+        let mut retry = report.clone();
+        let source = parsed.source;
+        // The post-quantum method defines no data conditions.
+        let retried = !parsed.inspect && !registry;
+        let ordinary = Self::compile_once(parsed, slots, max, profile, report, false);
+        if retried && matches!(ordinary, Err(NO)) {
+            let parsed = ExactQuery::parse_for(source, profile)?;
+            if let Ok(program) = Self::compile_once(parsed, slots, max, profile, &mut retry, true) {
+                *report = retry;
+                return Ok(program);
+            }
+        }
+        ordinary
+    }
+
+    fn compile_once(
+        parsed: ExactQuery<'_>,
+        slots: u8,
+        max: u32,
+        profile: u64,
+        report: &mut ResourceReport,
+        conditional: bool,
+    ) -> Result<Self> {
+        // One credential sorts by its signed subject words. Over several, the
+        // sort key refuses an IRI above 30 bytes.
+        let subject_condition = slots > 1;
         if !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
@@ -2038,7 +2189,7 @@ impl Program {
                     source,
                     core,
                     max,
-                    Compiler::new(&mut trial, profile, slots),
+                    Compiler::new(&mut trial, profile, slots, conditional, subject_condition),
                     None,
                     None,
                     Some(tail),
@@ -2068,7 +2219,7 @@ impl Program {
                 max,
                 Compiler {
                     inspected_closed: true,
-                    ..Compiler::new(&mut ordinary, profile, slots)
+                    ..Compiler::new(&mut ordinary, profile, slots, false, subject_condition)
                 },
                 public_order,
                 None,
@@ -2097,7 +2248,7 @@ impl Program {
             source,
             query,
             max,
-            Compiler::new(report, profile, slots),
+            Compiler::new(report, profile, slots, conditional, subject_condition),
             closed.as_ref().map_or(public_order, |n| n.order),
             original_rows
                 .as_ref()
@@ -2402,6 +2553,7 @@ impl Program {
             compiler.report.comparisons(root.bound, bits)?;
         }
         let mut program = Self {
+            conditions: vec![],
             resolver,
             product,
             text,
@@ -2425,7 +2577,14 @@ impl Program {
             slots: compiler.slots,
         };
         compiler.charge(program.release_work())?;
-        let (blanks, object_tie) = bounds::check(&mut program, compiler.report, is_folded)?;
+        let (blanks, object_tie) = bounds::check(
+            &mut program,
+            compiler.report,
+            is_folded,
+            compiler.conditional && !public,
+            compiler.subject_condition,
+        )?;
+        program.conditions.clone_from(&compiler.report.conditions);
         program.object_tie = object_tie;
         if !is_folded && !public {
             let blank_columns = blanks.iter().filter(|b| **b).count();
@@ -2459,7 +2618,9 @@ impl Program {
                 program
                     .evaluate_public()
                     .map_err(|e| match e {
-                        Error::TooManyRows | Error::Capacity => Error::Capacity,
+                        Error::TooManyRows | Error::OutsideConditions(_) | Error::Capacity => {
+                            Error::Capacity
+                        }
                         _ => NO,
                     })?
                     .1,

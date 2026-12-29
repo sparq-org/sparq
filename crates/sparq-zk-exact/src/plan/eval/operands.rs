@@ -17,10 +17,7 @@ fn known(b: Result<Bit>) -> bool {
 
 // Whether distinct RDF terms can compare equal to this one.
 fn respelled(x: &Cell) -> bool {
-    known(x.numeric())
-        || [BOOL, DATE, DATETIME, LOCAL_TIME]
-            .iter()
-            .any(|k| known(x.is(*k)))
+    known(x.numeric()) || known(x.date_time()) || known(x.is(BOOL)) || known(x.is(DATE))
 }
 
 fn within_i64(x: &Cell) -> bool {
@@ -122,7 +119,12 @@ impl Rule {
         let mut seen = std::collections::HashMap::new();
         let cell = |t| {
             let [id, kind, value] = promotion::encode(t).expect("admitted").map(Wire::Constant);
-            Cell { id, kind, value }
+            Cell {
+                id,
+                kind,
+                value,
+                sure: true,
+            }
         };
         Self {
             ids: params
@@ -429,14 +431,14 @@ impl Rule {
                 })
             }
             Test::Ebv(a) => decide(&[&eval(a)], &|mut xs| Test::Ebv(xs.remove(0))),
-            Test::Compare(cmp, a, b) => {
+            Test::Compare(cmp, a, b, _) => {
                 let (a, b) = (eval(a), eval(b));
                 if matches!(cmp, Comparison::Same) && !(a.exact() && b.exact()) {
                     return Free;
                 }
                 decide(&[&a, &b], &|mut xs| {
                     let b = xs.pop().expect("two operands");
-                    Test::Compare(cmp.clone(), xs.remove(0), b)
+                    Test::Compare(cmp.clone(), xs.remove(0), b, Default::default())
                 })
             }
             Test::In(a, items) => {
@@ -478,7 +480,7 @@ impl Test {
                 a.uses(out);
                 b.uses(out);
             }
-            Self::Compare(_, a, b) => {
+            Self::Compare(_, a, b, _) => {
                 a.uses(out);
                 b.uses(out);
             }

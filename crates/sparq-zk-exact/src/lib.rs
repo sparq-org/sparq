@@ -3,9 +3,12 @@
 
 mod admission;
 mod artifacts;
+mod conditions;
 pub mod joint;
 mod plan;
+pub mod pq;
 mod prover;
+mod pseudonym;
 mod r1cs;
 mod relation;
 pub mod service;
@@ -15,18 +18,23 @@ mod witness;
 
 pub use admission::{Checks, Issuer, IssuerKey, Plan, Request, StatusPolicy, TrustList};
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
+pub use conditions::{Condition, ConditionSet};
 pub use plan::{
     ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
     Width, WidthEncoding,
 };
 pub use prover::PROVER;
-pub use status::Snapshot;
+pub use pseudonym::{ChooseUse, Pseudonym};
+pub use status::{
+    signed::{SignedSnapshot, SignedStatus, StatusList},
+    Snapshot,
+};
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v2";
 pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v3";
 /// Request and statement profile for bounded release and public SELECT tails.
-pub const PROFILE: &str = "algebra-bn254-v14";
+pub const PROFILE: &str = "algebra-bn254-v15";
 pub type Digest = [u8; 32];
 
 // Compact JSON for exact carriers and statement inputs. RFC 8785 orders
@@ -84,6 +92,8 @@ fn compact_json_orders_keys_by_utf16_code_units() {
 pub enum Error {
     UnsupportedQuery,
     UnsupportedChecks,
+    /// The supplied list differs from the plan's canonical list.
+    NeededConditions(ConditionSet),
     InvalidRequest,
     Issuer,
     Credential,
@@ -94,6 +104,8 @@ pub enum Error {
     Capacity,
     /// The complete answer exceeds the request. Keep this local to the holder.
     TooManyRows,
+    /// A live operand failed a requested check. Keep this local to the holder.
+    OutsideConditions(Condition),
     Window,
     Refused,
     Replay,
@@ -103,6 +115,16 @@ pub enum Error {
     Peer,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+impl Error {
+    // Admission can explain a public list mismatch locally. The scheduled
+    // service still collapses every failure to a single refusal.
+    pub(crate) fn admission_refusal(self) -> Self {
+        match self {
+            Self::NeededConditions(_) => self,
+            _ => Self::Refused,
+        }
+    }
+}
 impl From<ark_relations::gr1cs::SynthesisError> for Error {
     fn from(_: ark_relations::gr1cs::SynthesisError) -> Self {
         Self::Proof

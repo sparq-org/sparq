@@ -168,6 +168,9 @@ PER_COMMIT_CRATES=(
   # sq-97cxm: sparq-jsonld — native JSON-LD 1.1 processing and RDF conversion.
   # No cargo features (whole surface default-compiled), so no measure() case arm.
   sparq-jsonld
+  # The compressed-file readers and writers of sparq-cli and sparq-hdt. Its one feature only
+  # swaps the gzip backend, so no measure() case arm.
+  sparq-codec
   # sq-bif.7: the OPT-IN ODRL usage-control policy crate, untracked by BOTH
   # gates. The STATELESS evaluator (parse/eval/compare/hierarchy) is default-on, but the
   # stateful `odrl:count` counter stores (the `count`/`count_file`/`count_backend` modules
@@ -247,6 +250,7 @@ PER_COMMIT_CRATES=(
   sparq-fedplan-mpc
   sparq-fedplan-wasm
   sparq-forms-wasm
+  sparq-geo-wasm
   sparq-http3
   sparq-jsonld-registry
   sparq-kb
@@ -264,6 +268,7 @@ PER_COMMIT_CRATES=(
   sparq-mcp
   sparq-merkle-suite
   sparq-metamorph
+  sparq-n3-patch
   sparq-query-protocol
   sparq-reason-diff
   sparq-reason-dl
@@ -272,6 +277,7 @@ PER_COMMIT_CRATES=(
   sparq-terse
   sparq-trust
   sparq-vc
+  sparq-vectors-wasm
   sparq-wac-oracle
   sparq-wrapper
   sparq-zk-acir
@@ -340,10 +346,12 @@ SHARD_GROUPS=(
     sparq-fedclient
     sparq-fedplan-mpc
     sparq-geo
+    sparq-geo-wasm
     sparq-jsonld
     sparq-jsonld-registry
     sparq-metamorph
     sparq-mpc
+    sparq-n3-patch
     sparq-nlq
     sparq-policy
     sparq-reason-diff
@@ -356,6 +364,7 @@ SHARD_GROUPS=(
   "
   # shard 2
   "
+    sparq-codec
     sparq-fedplan
     sparq-fedplan-wasm
     sparq-gpu
@@ -370,6 +379,7 @@ SHARD_GROUPS=(
     sparq-substrate
     sparq-terse
     sparq-vectors
+    sparq-vectors-wasm
     sparq-zk
     sparq-zk-acir
     sparq-zk-compose

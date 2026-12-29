@@ -6,8 +6,11 @@ Run: python3 scripts/tests/test_wasm_bundle.py
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -157,6 +160,59 @@ class Wiring(unittest.TestCase):
         self.assertEqual(build["if"], MISS)
         self.assertFalse([step for step in steps if "continue-on-error" in step])
 
+    def test_installers_ship_every_optional_bundle(self) -> None:
+        sync = (ROOT / "gui/app/scripts/sync-wasm.mjs").read_text()
+        listing = sync.split("for (const [dir, tool] of ", 1)[1].split(") {", 1)[0]
+        bundles = {name for name, _ in ast.literal_eval(listing)}
+        self.assertTrue(bundles)
+        jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+        desktop = jobs["gui-bundle"]
+        self.assertIn("gui-wasm", desktop["needs"])
+        source = jobs["gui-wasm"]
+        self.assertEqual(source["needs"], "setup")
+        self.assertEqual(source["runs-on"], "ubuntu-latest")
+        self.assertEqual(source.get("if"), desktop.get("if"))
+        # The installers are optional, so a failure here must not hold up the release.
+        self.assertIs(source["continue-on-error"], True)
+        steps = source["steps"]
+        upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertNotIn("run_attempt", upload["with"]["name"])
+        paths = upload["with"]["path"].splitlines()
+        builds = [s for s in steps[:steps.index(upload)] if s.get("working-directory") == "js"]
+        commands = [line for step in builds for line in step["run"].splitlines()]
+        for bundle in bundles:
+            self.assertIn(f"npm run build:{bundle}-wasm", commands)
+            self.assertIn(f"crates/sparq-{bundle}-wasm/pkg", paths)
+        steps = desktop["steps"]
+        build = next(s for s in steps if s.get("run") == "npm run build:tauri")
+        self.assertEqual(build["env"]["SPARQ_REQUIRE_ALL_BUNDLES"], "1")
+        download = next(
+            s for s in steps[:steps.index(build)]
+            if s.get("uses", "").startswith("actions/download-artifact@")
+        )
+        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "crates/"})
+        for step in (*builds, upload, download, build):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+
+    def test_installer_sync_rejects_missing_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = "gui/app/scripts/sync-wasm.mjs"
+            for path in [script, "packages/sparq-client/scripts/hash-asset.mjs"]:
+                (root / path).parent.mkdir(parents=True)
+                shutil.copyfile(ROOT / path, root / path)
+            (root / "js/wasm").mkdir(parents=True)
+            for name in ["sparq_wasm.js", "sparq_wasm_bg.wasm"]:
+                (root / "js/wasm" / name).touch()
+            for strict in ["0", "1"]:
+                result = subprocess.run(
+                    ["node", root / script], capture_output=True, text=True,
+                    env={**os.environ, "SPARQ_REQUIRE_ALL_BUNDLES": strict},
+                )
+                self.assertIn("Inference unavailable", result.stderr)
+                self.assertEqual(result.returncode, int(strict))
+
     def test_consumers(self) -> None:
         used = {}
         for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
@@ -170,6 +226,9 @@ class Wiring(unittest.TestCase):
         web = next(i for i, step in enumerate(steps) if step.get("with") == {"bundle": "web"})
         self.assertIn("npm run check:wasm-types", [step.get("run") for step in steps[web:]])
         self.assertEqual(used["js.yml"], {"web", "node", "dl", "eye", "lws"})
+        for workflow in ("gui.yml", "pages.yml"):
+            with self.subTest(workflow=workflow):
+                self.assertLessEqual({"geo", "vectors"}, used[workflow])
         for workflow in ("pages.yml", "site-e2e.yml", "nightly-full-sweep.yml"):
             self.assertIn("policy", used[workflow], workflow)
         # A package published or released is always built from source in that run.

@@ -62,7 +62,7 @@ mod eqjoin;
 #[cfg(all(feature = "value-join", feature = "dp-planner"))]
 mod filter_probe;
 #[cfg(feature = "value-join")]
-pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+pub(crate) use eqjoin::{component_join_plan, join_trace, literal_seed_plan};
 
 /// The first ordered read can sort all pending changes without polling.
 #[cfg(any(
@@ -83,7 +83,7 @@ fn filter_reordering_allowed() -> bool {
     if crate::zk::enabled() {
         return false;
     }
-    !budget::evaluation_capacity_active()
+    !budget::evaluation_capacity_active() && !budget::canonical_answers()
 }
 
 #[path = "numeric_capacity.rs"]
@@ -356,7 +356,7 @@ fn is_local(id: Id) -> bool {
 /// byte-accounted budget's local-vocab accounting. The struct itself plus the lexical
 /// bytes of the value/IRI (+ datatype IRI / language tag for a literal). A LOWER bound
 /// (ignores allocator overhead), conservative in the same direction the rest of the cap
-/// is. Only ever called while a budget is installed (from `LocalVocab::intern`).
+/// is. The vocabulary and computed values charge the same estimate under a byte limit.
 fn local_term_bytes(t: &Term) -> usize {
     let base = std::mem::size_of::<Term>();
     match t {
@@ -398,6 +398,9 @@ pub struct LocalVocab<'dataset> {
     /// A surrounding projection or OPTIONAL also governs nested tests,
     /// even if this level has no bound captures to substitute.
     substitute_nested_exists: bool,
+    /// All descendants must respect non-repeatable calls in the enclosing query.
+    #[cfg(not(target_arch = "wasm32"))]
+    path_groups: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
@@ -426,6 +429,8 @@ impl<'dataset> LocalVocab<'dataset> {
             ebv_semantics: self.ebv_semantics,
             dataset: self.dataset,
             blank_nodes: self.blank_nodes.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            path_groups: self.path_groups,
             ..Self::default()
         }
     }
@@ -455,20 +460,14 @@ impl<'dataset> LocalVocab<'dataset> {
         self.ids.insert(t, id);
         id
     }
-    /// The append cursor into the local vocab, paired with [`LocalVocab::rollback_to`]
-    /// to discard a speculative interning burst. (sq-my8wd.4)
-    #[cfg(any(feature = "service", feature = "service-local"))]
+    /// A speculative fold, path group or SERVICE block can discard the terms it interned.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn savepoint(&self) -> usize {
         self.terms.len()
     }
-    /// Drop every term interned since `mark`, so the rows a SILENT SERVICE error
-    /// discards leave the local vocab EXACTLY as if they were never interned — no
-    /// retained memory. Pairs with a `budget::ByteSavepoint` (which refunds the bytes
-    /// those terms charged); together they are the resource twin of dropping the
-    /// discarded id rows, keeping SILENT SERVICE behaviour-neutral with the pre-streaming
-    /// path. Interns BEFORE `mark` — and re-interns that returned an existing id, which
-    /// pushed nothing — are untouched. (sq-my8wd.4)
-    #[cfg(any(feature = "service", feature = "service-local"))]
+    /// Restore the vocabulary alongside the budget's byte savepoint. A repeated term
+    /// already present at the mark did not append an entry, so it keeps its original ID.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "service", feature = "service-local"))]
     fn rollback_to(&mut self, mark: usize) {
         for t in self.terms.drain(mark..) {
             self.ids.remove(&t);
@@ -659,6 +658,12 @@ use self::antijoin::*;
 /// Evaluation seeded from the keys of an already known operand.
 #[cfg(not(target_arch = "wasm32"))]
 mod restrict;
+#[cfg(not(target_arch = "wasm32"))]
+mod path_walk;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod path_group;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod path_group_tests;
 /// Set-at-a-time EXISTS.
 #[cfg(not(target_arch = "wasm32"))]
 mod exists_join;
@@ -683,6 +688,7 @@ mod order_keys_tests;
 
 mod modifiers;
 use self::modifiers::*;
+pub(crate) use self::modifiers::cmp_exact_lex_f64;
 /// sq-7d3dj.30.12 — DIFFERENTIAL property test for the precomputed sort-collation
 /// keys. The `SortCell::Val` arm of `cmp_sort_cells` now hoists the SPARQL total-order class
 /// / literal-kind dispatch to cell-CONSTRUCTION time (`val_ranks`) and only falls back to the
@@ -714,6 +720,10 @@ use self::expr::*;
 mod borrowed;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod borrowed_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod computed;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod computed_tests;
 
 mod compiled;
 pub(crate) use self::compiled::*;
