@@ -94,6 +94,9 @@ struct Domain {
     duration: bool,
     // Can be a literal whose lexical form isn't a string key.
     typed: bool,
+    // The bytes of a typed literal that the query spells out. Signed and
+    // computed ones have at most 128.
+    spelled: usize,
 }
 
 // The rounded AVG remainder is strictly below twice the divisor.
@@ -131,6 +134,7 @@ impl Domain {
             opaque: self.opaque || b.opaque,
             duration: self.duration || b.duration,
             typed: self.typed || b.typed,
+            spelled: self.spelled.max(b.spelled),
         }
     }
     fn typed() -> Self {
@@ -212,6 +216,7 @@ impl Domain {
             opaque: true,
             duration: true,
             typed: true,
+            spelled: 0,
         }
     }
     fn term(t: &Term) -> Result<Self> {
@@ -242,6 +247,7 @@ impl Domain {
                     let n = if v > -v { -n } else { n };
                     Integers { lo: n, hi: n }
                 });
+                number.spelled = l.value().len();
                 number.with_decimal(k != Fr::from(table::INT))
             }
             Term::Literal(l) => {
@@ -257,6 +263,7 @@ impl Domain {
                     opaque,
                     boolean: k == Fr::from(table::BOOL),
                     duration: k == Fr::from(table::DURATION),
+                    spelled: l.value().len() + l.datatype().as_str().len(),
                     ..Self::typed()
                 }
             }
@@ -309,8 +316,67 @@ enum Need {
     Ordered,
 }
 
+// Static guarantees used when a released column becomes a VALUES input.
+#[derive(Clone, Copy)]
+pub(super) struct Column {
+    pub blank: bool,
+    pub unbound: bool,
+    pub unique_key: bool,
+    pub bytes: usize,
+    pub annotation: usize,
+    pub scale: usize,
+    pub unicode: bool,
+}
+
+impl Domain {
+    fn column(self, count: bool) -> Column {
+        let text = if self.text == usize::MAX {
+            128
+        } else {
+            self.text
+        };
+        let iri = if self.iri == usize::MAX {
+            256
+        } else {
+            self.iri
+        };
+        Column {
+            blank: self.blank,
+            unbound: self.unbound,
+            unique_key: count || (!self.blank && !self.typed && !self.tagged),
+            bytes: text
+                .max(iri)
+                .max(self.spelled)
+                .max(if self.typed { 128 } else { 0 }),
+            annotation: if self.opaque {
+                256
+            } else if self.tagged {
+                text.max(64)
+            } else {
+                64
+            },
+            scale: self.scale as usize,
+            unicode: self.unicode || iri > 0,
+        }
+    }
+}
+
+// COUNT emits a canonical integer in the row range. Unlike a signed
+// numeric input, two equal counts always have the same RDF spelling.
+fn count_column(node: &Node, v: Var) -> bool {
+    match &node.op {
+        Op::Project(a) | Op::Filter(_, a) => count_column(a, v),
+        Op::Extend(out, expr, a) if *out == v => {
+            matches!(expr, Expr::Term(Atom::Var(src)) if count_column(a, *src))
+        }
+        Op::Extend(_, _, a) => count_column(a, v),
+        Op::Group(_, aggs, _) => aggs.iter().any(|agg| agg.out == v && agg.name == F::Count),
+        _ => false,
+    }
+}
+
 pub(super) fn check(
-    program: &Program,
+    program: &mut Program,
     report: &mut ResourceReport,
     folded: bool,
 ) -> Result<(Vec<bool>, Option<usize>)> {
@@ -332,7 +398,20 @@ pub(super) fn check(
     } else {
         analysis.node(&program.root, &Domains::new(), need)?
     };
-    let tie = if program.ordered_result() {
+    if let Some(tail) = &mut program.tail {
+        let columns = program
+            .output
+            .iter()
+            .map(|v| {
+                vars.get(v)
+                    .map(|d| d.column(count_column(&program.root, *v)))
+                    .ok_or(NO)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        program.requires_selection |=
+            tail.check(&columns, program.limit, &mut analysis.3.borrow_mut())?;
+    }
+    let tie = if program.ordered || program.public_order.is_some() {
         let (source, key) = match &program.root.op {
             Op::Slice(_, _, scan, a) => (a.as_ref(), *scan),
             _ => (&program.root, None),
