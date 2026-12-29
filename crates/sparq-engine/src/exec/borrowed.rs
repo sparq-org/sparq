@@ -135,6 +135,7 @@ fn read<'a>(graph: &'a Graph, row: &[Id], e: &'a CompiledExpr, plain: bool) -> O
 thread_local! {
     pub(super) static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MATERIALIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CASE_CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -302,13 +303,52 @@ fn constant(e: &CompiledExpr) -> Option<&str> {
     }
 }
 
-/// The value of a function call over stored terms.
-pub(super) fn call(graph: &Graph, row: &[Id], f: &F, args: &[CompiledExpr]) -> Option<Value> {
+/// Sorting and grouping can keep the text of a call without turning it into a term.
+pub(super) enum Computed<'a> {
+    Text(Cow<'a, str>, Option<&'a str>),
+    Iri(&'a str),
+    Value(Value),
+}
+
+impl From<Computed<'_>> for Value {
+    #[inline]
+    fn from(result: Computed<'_>) -> Value {
+        #[cfg(test)]
+        if matches!(result, Computed::Text(..) | Computed::Iri(_)) {
+            MATERIALIZED.set(MATERIALIZED.get() + 1);
+        }
+        match result {
+            Computed::Text(value, lang) => to_value(Text { value, lang }),
+            Computed::Iri(iri) => Value::Term(to_term(&F::Datatype, iri.into())),
+            Computed::Value(v) => v,
+        }
+    }
+}
+
+impl Computed<'_> {
+    /// The vector already accounts for the value itself. Dictionary slices cost no extra space.
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Text(Cow::Owned(s), _) => s.capacity(),
+            Self::Value(Value::Term(t)) => local_term_bytes(t) - size_of::<Term>(),
+            _ => 0,
+        }
+    }
+}
+
+/// Construct the caller's result in each arm. Ordinary filters can return a boolean directly
+/// while sorts and grouped folds keep the borrowed text of a string call.
+pub(super) fn call<'a, T: From<Computed<'a>>>(
+    graph: &'a Graph,
+    row: &[Id],
+    f: &F,
+    args: &'a [CompiledExpr],
+) -> Option<T> {
     if !enabled() {
         return None;
     }
     let [arg, rest @ ..] = args else { return None };
-    Some(Value::Bool(match f {
+    let result = match f {
         F::Contains | F::StrStarts | F::StrEnds => {
             let part = text(graph, row, rest.first()?)?;
             let whole = text(graph, row, arg)?;
@@ -357,23 +397,51 @@ pub(super) fn call(graph: &Graph, row: &[Id], f: &F, args: &[CompiledExpr]) -> O
             _ => false,
         },
         F::StrLen => {
-            return Some(Value::Num(Num::Int(
-                text(graph, row, arg)?.value.chars().count() as i64,
-            )))
+            let n = text(graph, row, arg)?.value.chars().count() as i64;
+            return Some(Computed::Value(Value::Num(Num::Int(n))).into());
         }
-        F::Datatype => {
-            let iri = datatype(graph, row, args)?;
-            return Some(Value::Term(to_term(f, iri.into())));
+        F::Datatype => return Some(Computed::Iri(datatype(graph, row, args)?).into()),
+        _ => {
+            let Text { value, lang } = text_call(graph, row, f, args, false)?;
+            return Some(Computed::Text(value, lang).into());
         }
-        _ => return text_call(graph, row, f, args, false).map(to_value),
-    }))
+    };
+    Some(Computed::Value(Value::Bool(result)).into())
 }
 
 /// A comparison may have already tried the left call. Only that case suppresses a retry.
 #[derive(PartialEq, Eq)]
 pub(super) enum Declined {
     LeftRead,
+    /// The string check already saw a stored term that cannot be a number.
+    NonLiteral,
     Other,
+}
+
+// Keep the borrowed slice and the reason for a miss in the calling comparison.
+#[inline(always)]
+fn plain_string<'a>(
+    graph: &'a Graph,
+    row: &[Id],
+    e: &'a CompiledExpr,
+) -> Result<&'a str, Declined> {
+    if let CompiledExpr::Literal(l, _) = e {
+        return (l.datatype() == xsd::STRING)
+            .then(|| l.value())
+            .ok_or(Declined::Other);
+    }
+    match graph
+        .dict()
+        .term_parts(stored_operand(row, e).ok_or(Declined::Other)?)
+    {
+        dict::TermParts::Lit {
+            value,
+            datatype,
+            lang: None,
+        } if datatype == xsd::STRING.as_str() => Ok(value),
+        dict::TermParts::Lit { .. } => Err(Declined::Other),
+        _ => Err(Declined::NonLiteral),
+    }
 }
 
 /// Both operands of a comparison, if each is a stored or constant plain string.
@@ -383,12 +451,8 @@ pub(super) fn plain_strings<'a>(
     row: &[Id],
     a: &'a CompiledExpr,
     c: &'a CompiledExpr,
-) -> Option<(&'a str, &'a str)> {
-    let read = |e: &'a CompiledExpr| match e {
-        CompiledExpr::Literal(l, _) if l.datatype() == xsd::STRING => Some(l.value()),
-        _ => graph.dict().plain_string_value(stored_operand(row, e)?),
-    };
-    Some((read(a)?, read(c)?))
+) -> Result<(&'a str, &'a str), Declined> {
+    Ok((plain_string(graph, row, a)?, plain_string(graph, row, c)?))
 }
 
 /// Whether two operands of `=` are equal.
@@ -406,19 +470,20 @@ pub(super) fn equal(
     match (a, c) {
         (NamedNode(iri), FunctionCall(F::Datatype, args))
         | (FunctionCall(F::Datatype, args), NamedNode(iri)) => {
-            Ok(datatype(graph, row, args).ok_or(Declined::Other)? == iri.as_str())
+            Ok(datatype(graph, row, args).ok_or(Declined::NonLiteral)? == iri.as_str())
         }
         (NamedNode(iri), expr) | (expr, NamedNode(iri)) => {
             // Compare both pieces without allocating a joined IRI.
-            let id = stored_operand(row, expr).ok_or(Declined::Other)?;
+            let id = stored_operand(row, expr).ok_or(Declined::NonLiteral)?;
             let dict::TermParts::Iri { prefix, suffix } = graph.dict().term_parts(id) else {
-                return Err(Declined::Other);
+                return Err(Declined::NonLiteral);
             };
             Ok(iri.as_str().strip_prefix(prefix) == Some(suffix))
         }
         _ => match plain_strings(graph, row, a, c) {
-            Some((left, right)) => Ok(left == right),
-            None => strings(graph, row, a, c).map(|(left, right)| left == right),
+            Ok((left, right)) => Ok(left == right),
+            Err(Declined::Other) => strings(graph, row, a, c).map(|(left, right)| left == right),
+            Err(reason) => Err(reason),
         },
     }
 }

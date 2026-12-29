@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
 sparq-vcq-disclosed = { path = "../disclosed" }
+# azure-vbs: the identifiers and binding shared with the enclave.
+sparq-vcq-tee-vbs-request = { path = "vbs/request" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -41,6 +43,8 @@ x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 # The test certificate builder still uses the signature 2 key traits.
 signature = "2"
+# azure-vbs tests: a test certificate authority with RSA keys, as MAA's has.
+rsa = { version = "0.9", features = ["sha2"] }
 
 [[bin]]
 name = "sparq-vcq-tee-enclave"

@@ -1061,7 +1061,7 @@ pub(crate) struct Amounts {
     sides: [AmountSide; 2],
 }
 
-fn digit(words: &[u64], at: usize, width: usize) -> u64 {
+pub(super) fn digit(words: &[u64], at: usize, width: usize) -> u64 {
     let (word, shift) = (at / 64, at % 64);
     let mut value = words[word] >> shift;
     if shift + width > 64 {
@@ -1072,7 +1072,7 @@ fn digit(words: &[u64], at: usize, width: usize) -> u64 {
 
 /// Replace each random digit r by the corresponding bit of s minus r.
 /// Flip just the changed bits so adjacent digits stay intact.
-fn share_digits(words: &mut [u64], s: u64, bits: usize) {
+pub(super) fn share_digits(words: &mut [u64], s: u64, bits: usize) {
     let mut at = 0;
     for j in 0..bits {
         let width = bits + 1 - j;
@@ -1167,7 +1167,7 @@ impl Party {
 
 /// h*x + (1−2h)*y for a bit h.
 #[inline]
-fn select(h: u64, x: u64, y: u64) -> u64 {
+pub(super) fn select(h: u64, x: u64, y: u64) -> u64 {
     if h == 1 {
         sub(x, y)
     } else {

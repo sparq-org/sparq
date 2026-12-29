@@ -1631,12 +1631,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive-where"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e2b94854e8576378ccda7c8de8a66ed8b4e8acbd2c50ec3418ea6c8aaf4b567"
+dependencies = [
+ "proc-macro2",
+ "quote 1.0.45",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
+ "const-oid 0.9.6",
  "crypto-common 0.1.7",
  "subtle",
 ]
@@ -2458,6 +2470,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hex-literal"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fe2267d4ed49bc07b63801559be28c718ea06c4738b7a03c94df7386d2cde46"
+
+[[package]]
 name = "hickory-net"
 version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2940,7 +2958,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c619cdaa30bb84088963968bee12a45ea5fbbf355f2c021bcd15589f5ca494a"
 dependencies = [
  "num_cpus",
- "ordered-float",
+ "ordered-float 3.9.2",
  "parking_lot",
  "rand 0.8.6",
  "rayon",
@@ -3559,6 +3577,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b33dce847b8623c1f2e473ed3a05e43d0c395e3b93fab62378b6ae94b0a1c42c"
 
 [[package]]
+name = "multiversion"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4ca4bea16ffc3f443cf7d866912118196bfef4c6a1556ca00f9f9b00bb43f7c"
+dependencies = [
+ "multiversion-macros",
+]
+
+[[package]]
+name = "multiversion-macros"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d416831a7317ef4b08bee00b69cbbb9c8763da7959a7026244d6266869f9c83"
+dependencies = [
+ "proc-macro2",
+ "quote 1.0.45",
+ "rustversion",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "naga"
 version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3900,6 +3939,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1e1c390732d15f1d48471625cd92d154e66db2c56645e29a9cd26f4699f72dc"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
+ "rand 0.8.6",
+ "serde",
 ]
 
 [[package]]
@@ -4481,6 +4531,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "provekit-whir"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa307557f74f40d83a3bf638f83a1a779ba6a5384eb6d3dad4220f3509f21e80"
+dependencies = [
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+ "arrayvec",
+ "blake3",
+ "ciborium",
+ "clap",
+ "const-oid 0.9.6",
+ "derive-where",
+ "digest 0.10.7",
+ "hex",
+ "hex-literal",
+ "num-bigint 0.4.6",
+ "ordered-float 5.5.1",
+ "rayon",
+ "serde",
+ "sha2 0.10.9",
+ "sha3",
+ "spongefish",
+ "static_assertions",
+ "thiserror 2.0.24",
+ "zerocopy",
+ "zeroize",
+]
+
+[[package]]
 name = "pyo3"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4691,6 +4772,7 @@ dependencies = [
  "libc",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "serde",
 ]
 
 [[package]]
@@ -4741,6 +4823,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
+ "serde",
 ]
 
 [[package]]
@@ -5247,6 +5330,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd29631678d6fb0903b69223673e122c32e9ae559d0960a38d574695ebc0ea15"
 
 [[package]]
+name = "safe_arch"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5491,6 +5580,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
 ]
 
 [[package]]
@@ -5502,6 +5592,25 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak 0.1.6",
 ]
 
 [[package]]
@@ -5809,6 +5918,7 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "serde_json",
+ "sparq-codec",
  "sparq-core",
  "sparq-engine",
  "sparq-engine-service",
@@ -5821,6 +5931,16 @@ dependencies = [
  "sparq-spargebra",
  "sparq-terse",
  "ureq",
+ "zstd",
+]
+
+[[package]]
+name = "sparq-codec"
+version = "0.1.10"
+dependencies = [
+ "bzip2",
+ "flate2",
+ "tempfile",
  "zstd",
 ]
 
@@ -6143,6 +6263,7 @@ dependencies = [
  "proptest",
  "rayon",
  "serde_json",
+ "sparq-codec",
  "sparq-core",
  "tempfile",
  "zstd",
@@ -6487,10 +6608,13 @@ dependencies = [
  "chacha20 0.10.2",
  "ed25519-dalek",
  "getrandom 0.4.2",
+ "multiversion",
  "oxrdf 0.3.3",
  "rayon",
  "regex",
  "regex-syntax",
+ "rustversion",
+ "safe_arch",
  "sha2 0.11.0",
  "sparq-core",
  "sparq-engine",
@@ -7001,6 +7125,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-whir"
+version = "0.1.10"
+dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+ "ciborium",
+ "getrandom 0.4.2",
+ "provekit-whir",
+ "rayon",
+ "serde_json",
+ "sha2 0.11.0",
+ "spongefish",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "sparq-wrapper"
 version = "0.1.10"
 dependencies = [
@@ -7103,8 +7245,31 @@ dependencies = [
  "sparq-merkle-suite",
  "sparq-spargebra",
  "sparq-substrate",
+ "sparq-whir",
  "sparq-zk",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "sparq-zk-exact-wasm"
+version = "0.1.10"
+dependencies = [
+ "ark-bn254",
+ "ark-ff",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.2",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sparq-merkle-suite",
+ "sparq-zk-exact",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "zeroize",
 ]
 
@@ -7247,6 +7412,19 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "spongefish"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06eeb04b73f24a722226c9375e111cc3f3a4ea4ee7383c5b0e05ace654672d4f"
+dependencies = [
+ "digest 0.11.3",
+ "getrandom 0.4.2",
+ "shake",
+ "turboshake",
  "zeroize",
 ]
 
@@ -7810,6 +7988,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "turboshake"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f892c6904b0bd5a9241eac848347abcbbbd2b9f3892bad23ac3e6efab8d6f06a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8335,7 +8524,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "once_cell",
- "ordered-float",
+ "ordered-float 3.9.2",
  "parking_lot",
  "portable-atomic",
  "portable-atomic-util",

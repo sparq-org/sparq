@@ -3,7 +3,7 @@ use super::*;
 
 /// Odd-numbered holders own facts. Each pair overlaps on identities 0 and 1.
 /// The other identities repeat join keys and groups but have different values.
-fn example(n: usize, weights: &[Weight], distinct: bool, groups: usize) -> (Tables, Query) {
+pub(super) fn example(n: usize, weights: &[Weight], distinct: bool, groups: usize) -> (Tables, Query) {
     let mut tables = Tables {
         fact: vec![vec![]; 2 * n + 1],
         registers: vec![vec![vec![]; 2 * n + 1]; weights.len()],

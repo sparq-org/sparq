@@ -122,7 +122,12 @@ impl Rule {
         let mut seen = std::collections::HashMap::new();
         let cell = |t| {
             let [id, kind, value] = promotion::encode(t).expect("admitted").map(Wire::Constant);
-            Cell { id, kind, value }
+            Cell {
+                id,
+                kind,
+                value,
+                sure: true,
+            }
         };
         Self {
             ids: params

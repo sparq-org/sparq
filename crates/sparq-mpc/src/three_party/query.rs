@@ -44,20 +44,20 @@ pub struct Phase {
 
 /// XOR parts of one register store.
 pub(super) struct Register {
-    matches: Field,
-    amounts: Option<(usize, Field)>,
+    pub(super) matches: Field,
+    pub(super) amounts: Option<(usize, Field)>,
 }
 
 /// The shares of one fact table.
 pub(super) struct Fact {
     /// For each join, two XOR words per bin.
-    rows: Vec<Option<Field>>,
-    values: Field,
+    pub(super) rows: Vec<Option<Field>>,
+    pub(super) values: Field,
     /// Local pair counts, per bin or already multiplied into totals.
-    own: Vec<(usize, Field)>,
+    pub(super) own: Vec<(usize, Field)>,
     /// For each join, the spread and last maps.
-    maps: Vec<Option<[SplitMap; 2]>>,
-    markers: Option<SplitMap>,
+    pub(super) maps: Vec<Option<[SplitMap; 2]>>,
+    pub(super) markers: Option<SplitMap>,
 }
 
 /// The result of a run at one party.
@@ -107,6 +107,17 @@ pub fn run(party: &mut Party, plan: &Plan, holders: &mut [Link]) -> Result<Outco
 
     let (registers, facts, commitments) = receive_inputs(party, plan, holders)?;
     done("input", party);
+    if plan.is_checked() {
+        let answer = super::checked::compute(
+            party, plan, &registers, &facts, &commitments, done,
+        )?;
+        return Ok(Outcome {
+            plan: plan.digest(),
+            answer,
+            commitments,
+            phases,
+        });
+    }
     let matches = match_keys(party, plan, registers, &facts)?;
     let parts = test_matches(party, plan, matches, &facts)?;
     let mut totals = if plan.sums_with_tests() {
@@ -713,7 +724,7 @@ fn sum_bins(plan: &Plan, weights: &Field, facts: &[Fact]) -> Vec<u64> {
         .collect()
 }
 
-fn running_sums(part: &[u64]) -> Vec<u64> {
+pub(super) fn running_sums(part: &[u64]) -> Vec<u64> {
     let mut sum = 0;
     part.iter()
         .map(|&x| {
@@ -723,7 +734,7 @@ fn running_sums(part: &[u64]) -> Vec<u64> {
         .collect()
 }
 
-fn differences(part: &[u64]) -> Vec<u64> {
+pub(super) fn differences(part: &[u64]) -> Vec<u64> {
     let before = std::iter::once(&0).chain(part);
     part.iter().zip(before).map(|(&x, &b)| sub(x, b)).collect()
 }

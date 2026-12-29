@@ -95,7 +95,7 @@ The commitment covers the same hashes. The model places each
 canonical document in its own named graph, named by a blank node, with a
 per-credential blank-node scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
 its authenticated issuer, makes the default graph the merge of the credential
-graphs and evaluates the V3 query over that dataset.
+graphs and evaluates the query with canonical answers.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no
 JSON-LD expansion or context handling, no `proofValue` multibase decoding and no DID or
@@ -225,7 +225,8 @@ authorization. `prepare` then requires the credentials to open an agreed anchor 
 7. journal decoding and `bind_journal`;
 8. anchor or provenance: `VerifierAgreedAuthenticated` plus an equal commitment, or
    `HolderSelectedAuthenticated`;
-9. the result contract and released-row bound;
+9. the result contract, the [canonical bag form](authenticated-rdf-model.md#select-results)
+   for SELECT and the released-row bound;
 10. the claim.
 
 Only then does the reused crate-private bridge consume the ORIGINAL challenge once through the

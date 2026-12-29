@@ -947,8 +947,19 @@ impl PreparedQuery {
         Self::from_query_with_versions(query, version)
     }
 
+    /// Applies the same optional algebra rewrite as [`Self::parse`] to a query
+    /// built with [`Self::from_query_with_versions`] or [`Self::with_query`].
+    /// Numeric and temporal capacity checks still use the supplied algebra.
+    /// A second call changes nothing, and `bind` works afterwards as it does after `parse`.
+    /// Without the `algebra-rewrite` feature this returns the query unchanged.
+    #[must_use]
     #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
-    fn optimize(mut self) -> Self {
+    pub fn optimize(mut self) -> Self {
+        // A second call must not replace the original capacity plan.
+        #[cfg(feature = "algebra-rewrite")]
+        if self.unrewritten.is_some() {
+            return self;
+        }
         #[cfg(feature = "algebra-rewrite")]
         if let Some(rewritten) = rewrite::rewrite_query_ref(&self.query) {
             self.unrewritten = Some(Box::new(std::mem::replace(&mut self.query, rewritten)));

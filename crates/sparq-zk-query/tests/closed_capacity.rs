@@ -34,8 +34,8 @@ fn selected_table_buckets_change_hash_and_source() {
 fn table_overflow_refuses_below_the_program_row_ceiling() {
     let p = graphs::lower("SELECT ?x {?s <urn:p> ?x}", bounds(4)).unwrap();
     let p = with_row_bounds(p.clone(), bounds(32), &vec![4; p.nodes().len()]).unwrap();
-    let data = CredentialCells {
-        quads: (0..5)
+    let data = CredentialCells::supplied(
+        (0..5)
             .map(|i| {
                 [
                     SuiteEncoder
@@ -51,7 +51,7 @@ fn table_overflow_refuses_below_the_program_row_ceiling() {
                 ]
             })
             .collect(),
-    };
+    );
     let error = graphs::evaluate_cells(&p, std::slice::from_ref(&data), &SuiteEncoder).unwrap_err();
     assert!(matches!(error,Error::Capacity(ref why) if why=="per-table operator output"));
     let wide = with_row_bounds(p.clone(), bounds(32), &vec![32; p.nodes().len()]).unwrap();
@@ -203,14 +203,12 @@ fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
             .encode(&oxrdf::Literal::from(n).into())
             .unwrap()
     };
-    let data = [CredentialCells {
-        quads: vec![
-            [iri("urn:s1"), iri("urn:p"), number(1), Default::default()],
-            [iri("urn:s1"), iri("urn:q"), number(2), Default::default()],
-            [iri("urn:s2"), iri("urn:p"), number(3), Default::default()],
-            [iri("urn:s2"), iri("urn:q"), number(4), Default::default()],
-        ],
-    }];
+    let data = [CredentialCells::supplied(vec![
+        [iri("urn:s1"), iri("urn:p"), number(1), Default::default()],
+        [iri("urn:s1"), iri("urn:q"), number(2), Default::default()],
+        [iri("urn:s2"), iri("urn:p"), number(3), Default::default()],
+        [iri("urn:s2"), iri("urn:q"), number(4), Default::default()],
+    ])];
     let trace = graphs::evaluate_cells_for_request(&p, &data, &SuiteEncoder, [7; 32]).unwrap();
     let ResultValue::Select { rows, .. } = &trace.result else {
         panic!("SELECT")

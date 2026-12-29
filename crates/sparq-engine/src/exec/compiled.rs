@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ── Expression compilation (sq-7d3dj.4) ──────────────────────────────────────────────────
 //
@@ -752,6 +753,28 @@ pub(super) fn eval_compiled_approx_temporal(graph: &Graph, row: &[Id], e: &Compi
     }
 }
 
+/// Borrow the digits only after checking the original datatype, including integer subtype facets.
+/// Inline integers have no dictionary record and are handled by the caller.
+fn exact_digits<'a>(graph: &'a Graph, local: &'a LocalVocab, id: Id) -> Option<&'a str> {
+    if id == NO_ID {
+        return None;
+    }
+    if is_local(id) {
+        let Term::Literal(l) = local.term(id) else {
+            return None;
+        };
+        return exact_lexical_of_literal(l);
+    }
+    match graph.dict().term_parts(id) {
+        dict::TermParts::Lit {
+            value,
+            datatype,
+            lang: None,
+        } if sparq_core::exact_numeric_literal_valid(value, datatype) => Some(value),
+        _ => None,
+    }
+}
+
 /// Exact decimal evaluation on a pre-compiled expression. Mirrors [`eval_dec`]. sq-7d3dj.4.
 pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e: &CompiledExpr) -> Option<Dec> {
     use CompiledExpr::*;
@@ -759,12 +782,13 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
         Var(col) => {
             let c = (*col)?;
             let id = row[c];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id)).and_then(|s| Dec::parse(&s))
+            if dict::is_inline(id) {
+                Some(Dec {
+                    mant: (id - dict::INLINE_BASE).into(),
+                    scale: 0,
+                })
             } else {
-                Dec::parse(&graph.exact_numeric_lexical(id)?)
+                Dec::parse(exact_digits(graph, local, id)?)
             }
         }
         Literal(l, exact) => if *exact { Dec::parse(l.value()) } else { None },
@@ -782,26 +806,29 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
 }
 
 /// Exact lexical form for precise decimal/integer comparison. Mirrors [`eval_exact_lexical`]. sq-7d3dj.4.
-pub(super) fn eval_compiled_exact_lexical(graph: &Graph, local: &LocalVocab, row: &[Id], e: &CompiledExpr) -> Option<String> {
+pub(super) fn eval_compiled_exact_lexical<'a>(
+    graph: &'a Graph,
+    local: &'a LocalVocab,
+    row: &[Id],
+    e: &'a CompiledExpr,
+) -> Option<Cow<'a, str>> {
     use CompiledExpr::*;
     match e {
         Var(col) => {
             let c = (*col)?;
             let id = row[c];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id))
+            if dict::is_inline(id) {
+                Some(Cow::Owned((id - dict::INLINE_BASE).to_string()))
             } else {
-                graph.exact_numeric_lexical(id)
+                exact_digits(graph, local, id).map(Cow::Borrowed)
             }
         }
-        Literal(l, exact) => exact.then(|| l.value().to_owned()),
+        Literal(l, exact) => exact.then(|| Cow::Borrowed(l.value())),
         UnaryPlus(a) => eval_compiled_exact_lexical(graph, local, row, a),
-        UnaryMinus(a) => eval_compiled_exact_lexical(graph, local, row, a).map(|s| match s.strip_prefix('-') {
+        UnaryMinus(a) => eval_compiled_exact_lexical(graph, local, row, a).map(|s| Cow::Owned(match s.strip_prefix('-') {
             Some(r) => r.to_string(),
-            None => format!("-{}", s),
-        }),
+            None => format!("-{s}"),
+        })),
         _ => None,
     }
 }
@@ -2006,6 +2033,48 @@ pub(super) fn eval_function(
 
 // Compiled comparisons and arithmetic use pre-resolved columns (sq-7d3dj.4).
 
+/// Even when neither exact operand fits the arithmetic tower, the two sets of digits decide
+/// the comparison. A unary sign can overflow, so leave it to the typed evaluator here.
+#[cfg(not(target_arch = "wasm32"))]
+fn exact_pair(
+    graph: &Graph,
+    local: &LocalVocab,
+    row: &[Id],
+    a: &CompiledExpr,
+    b: &CompiledExpr,
+) -> Option<Ordering> {
+    let direct = |e: &CompiledExpr| matches!(e, CompiledExpr::Var(_) | CompiledExpr::Literal(..));
+    if !direct(a) || !direct(b) || !borrowed::enabled() {
+        return None;
+    }
+    let x = eval_compiled_exact_lexical(graph, local, row, a)?;
+    let y = eval_compiled_exact_lexical(graph, local, row, b)?;
+    cmp_decimal_str(&x, &y)
+}
+
+/// A valid numeric operand keeps its promotion tier. Invalid literals still need their
+/// original terms because equality can hold by term identity alone.
+#[inline]
+fn comparison_operand(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &CompiledExpr,
+    skip_call: bool,
+    numeric: bool,
+) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if numeric {
+        if let Some(Some(number)) = stored_number(graph, row, e) {
+            return Ok(Value::Num(number));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = numeric;
+    eval_compiled_inner(graph, local, b, row, e, skip_call)
+}
+
 pub(super) fn cmp_compiled(
     graph: &Graph,
     local: &LocalVocab,
@@ -2069,18 +2138,24 @@ pub(super) fn cmp_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((left, right)) = borrowed::plain_strings(graph, row, a, c) {
-        return Ok(Value::Bool(f(left.cmp(right))));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let skip_left = match borrowed::strings(graph, row, a, c) {
-        Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(&right)))),
-        Err(reason) => reason == borrowed::Declined::LeftRead,
+    let (skip_left, numeric) = match borrowed::plain_strings(graph, row, a, c) {
+        Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(right)))),
+        Err(borrowed::Declined::NonLiteral) => (false, false),
+        Err(_) => match borrowed::strings(graph, row, a, c) {
+            Ok((left, right)) => return Ok(Value::Bool(f(left.cmp(&right)))),
+            Err(reason) => (reason == borrowed::Declined::LeftRead, true),
+        },
     };
     #[cfg(target_arch = "wasm32")]
-    let skip_left = false;
-    let x = eval_compiled_inner(graph, local, b, row, a, skip_left)?;
-    let y = eval_compiled(graph, local, b, row, c)?;
+    let (skip_left, numeric) = (false, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    if numeric {
+        if let Some(order) = exact_pair(graph, local, row, a, c) {
+            return Ok(Value::Bool(f(order)));
+        }
+    }
+    let x = comparison_operand(graph, local, b, row, a, skip_left, numeric)?;
+    let y = comparison_operand(graph, local, b, row, c, false, numeric)?;
     Ok(relational_value(&x, &y, arith, f))
 }
 
@@ -2119,6 +2194,7 @@ pub(super) fn equal_idfast(graph: &Graph, row: &[Id], a: &IdOperand, c: &IdOpera
     Value::Bool(ida == idc)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn equal_compiled(
     graph: &Graph,
     local: &LocalVocab,
@@ -2186,14 +2262,21 @@ pub(super) fn equal_compiled(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let skip_left = match borrowed::equal(graph, row, a, c) {
+    let (skip_left, numeric) = match borrowed::equal(graph, row, a, c) {
         Ok(eq) => return Ok(Value::Bool(eq)),
-        Err(reason) => reason == borrowed::Declined::LeftRead,
+        Err(borrowed::Declined::NonLiteral) => (false, false),
+        Err(reason) => (reason == borrowed::Declined::LeftRead, true),
     };
     #[cfg(target_arch = "wasm32")]
-    let skip_left = false;
-    let x = eval_compiled_inner(graph, local, b, row, a, skip_left)?;
-    let y = eval_compiled(graph, local, b, row, c)?;
+    let (skip_left, numeric) = (false, false);
+    #[cfg(not(target_arch = "wasm32"))]
+    if numeric {
+        if let Some(order) = exact_pair(graph, local, row, a, c) {
+            return Ok(Value::Bool(order == Ordering::Equal));
+        }
+    }
+    let x = comparison_operand(graph, local, b, row, a, skip_left, numeric)?;
+    let y = comparison_operand(graph, local, b, row, c, false, numeric)?;
     Ok(match values_equal(&x, &y) {
         Some(eq) => Value::Bool(eq),
         None => Value::Error,
@@ -2211,11 +2294,35 @@ fn stored_number(graph: &Graph, row: &[Id], e: &CompiledExpr) -> Option<Option<N
         CompiledExpr::Var(Some(c)) if dict::is_inline(row[*c]) => {
             Some(Some(Num::Int((row[*c] - dict::INLINE_BASE).into())))
         }
-        CompiledExpr::Var(_) => Some(match graph.dict().term_parts(stored_operand(row, e)?) {
-            dict::TermParts::Lit { value, datatype, lang: None } => Num::of_parts(value, datatype),
-            dict::TermParts::Triple(_) => return None,
-            _ => None,
-        }),
+        CompiledExpr::Var(_) => {
+            let id = stored_operand(row, e)?;
+            #[cfg(test)]
+            borrowed_tests::NUMBER_READS.set(borrowed_tests::NUMBER_READS.get() + 1);
+            Some(match graph.dict().term_parts(id) {
+                dict::TermParts::Lit {
+                    value,
+                    datatype,
+                    lang: None,
+                } => {
+                    // The cache holds the exact floating value, including the single rounding
+                    // of xsd:float. Its missing sentinel also represents NaN.
+                    if datatype == xsd::DOUBLE.as_str() || datatype == xsd::FLOAT.as_str() {
+                        if let Some(n) = graph.numeric_value(id) {
+                            #[cfg(test)]
+                            borrowed_tests::FLOAT_HITS.set(borrowed_tests::FLOAT_HITS.get() + 1);
+                            return Some(Some(if datatype == xsd::DOUBLE.as_str() {
+                                Num::Double(n)
+                            } else {
+                                Num::Float(n as f32)
+                            }));
+                        }
+                    }
+                    Num::of_parts(value, datatype)
+                }
+                dict::TermParts::Triple(_) => return None,
+                _ => None,
+            })
+        }
         CompiledExpr::Literal(l, _) => Some(numeric_capacity::operand(l)),
         _ => None,
     }
@@ -2284,6 +2391,24 @@ pub(super) fn eval_compiled(
     e: &CompiledExpr,
 ) -> Result<Value, String> {
     eval_compiled_inner(graph, local, b, row, e, false)
+}
+
+/// Keep a borrowed result when the consumer only needs its value. After a declined read the
+/// compiled evaluator resumes at the same call without walking the text chain a second time.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn eval_computed<'a>(
+    graph: &'a Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &'a CompiledExpr,
+) -> Result<borrowed::Computed<'a>, String> {
+    if let CompiledExpr::FunctionCall(f, args) = e {
+        if let Some(value) = borrowed::call(graph, row, f, args) {
+            return Ok(value);
+        }
+    }
+    eval_compiled_inner(graph, local, b, row, e, true).map(borrowed::Computed::Value)
 }
 
 /// Only adjacent calls that walk their arguments propagate a failed text attempt.

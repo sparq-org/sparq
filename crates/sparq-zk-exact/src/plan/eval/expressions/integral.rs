@@ -64,6 +64,7 @@ fn promoted(v: Wire) -> Cell {
         id: &v + promotion::base(),
         kind: constant(promotion::DOUBLE),
         value: v,
+        sure: true,
     }
 }
 

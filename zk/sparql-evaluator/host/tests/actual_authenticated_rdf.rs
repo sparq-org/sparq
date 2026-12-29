@@ -157,6 +157,32 @@ fn actual_authrdf_guest_evaluates_the_published_vector_under_both_authorities() 
 
 #[test]
 #[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_commits_the_native_canonical_select_bytes() {
+    let query = r#"SELECT ?v ?g {
+        GRAPH ?g { ?c <https://schema.org/name> ?name }
+        VALUES ?v { "A"@EN <urn:z> UNDEF }
+    }"#;
+    let witness = fixture::witness(query, DatasetAuthority::HolderDeclared, NONCE);
+    let native = auth::evaluate(&witness).unwrap();
+    let graph = Some("_:b0".to_owned());
+    assert_eq!(
+        native.result,
+        v3::CanonicalResult::Select {
+            variables: vec!["v".into(), "g".into()],
+            order: sparq_proved_evaluator_model::RowOrder::Bag,
+            rows: vec![
+                vec![None, graph.clone()],
+                vec![Some("<urn:z>".into()), graph.clone()],
+                vec![Some("\"A\"@en".into()), graph],
+            ],
+        }
+    );
+    let journal = accepted(&bytes(&words(&witness)), embedded_authrdf_artifact(), query);
+    assert_eq!(journal.bytes, bytes(&words(&native)));
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
 fn actual_authrdf_guest_rejects_forged_spliced_and_unauthorized_credentials() {
     positive_control();
     let holder = DatasetAuthority::HolderDeclared;

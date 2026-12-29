@@ -204,7 +204,7 @@ server_env() {
 # ALL harness traffic shares ONE source IP (the socat sidecar's Docker-VM gateway, or loopback on a
 # native-Linux host netns). The WAC suite's rapid parallel setup bursts would otherwise drain that
 # single IP's token bucket → 429s → false WAC failures. The CTH is a trusted single-source load
-# generator; the limiter itself is covered by the unit + tests/rate_limit_http.rs suites.
+# generator; the limiter itself is covered by the unit + tests/suite/rate_limit_http.rs suites.
 
 server_ready() {
   [ "$(curl -sk --max-time 2 -o /dev/null -w '%{http_code}' "$BASE_URL/alice/profile/card")" = 200 ]

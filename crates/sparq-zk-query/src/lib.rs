@@ -16,6 +16,7 @@ pub mod driver;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ecdsa;
 pub mod envelope_policy;
+mod indexed;
 pub mod interp;
 pub mod interp_closed_group;
 mod interp_closed_group_plan;
