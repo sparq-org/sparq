@@ -139,3 +139,60 @@ fn nested_graph_evaluation_obeys_row_budget_and_expression_reentry() {
         .unwrap()
     );
 }
+
+#[test]
+fn a_graph_without_a_solution_does_not_hide_variables_of_later_graphs() {
+    let person = |graph: &str, n: u32, pay: u32| {
+        format!(
+            "<http://ex/p{n}> <http://ex/pay> \"{pay}\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://ex/{graph}> .\n\
+             <http://ex/p{n}> <http://ex/group> <http://ex/x{n}> <http://ex/{graph}> .\n\
+             <http://ex/p{n}> <http://ex/employer> <http://ex/e{n}> <http://ex/{graph}> .\n"
+        )
+    };
+    // The filter leaves nothing of one graph. It is the first, the middle or the last one.
+    for none in 1..=3 {
+        let data: String = (1..=3)
+            .map(|n| person(&format!("g{n}"), n, if n == none { 10 } else { 20 }))
+            .collect();
+        let graph = Graph::load_dataset(&data, "nquads").unwrap();
+        let pattern = "{ GRAPH ?w { ?p ex:pay ?v . ?p ex:group ?g . ?p ex:employer ?e FILTER(?v > 10) } }";
+        let expected: Vec<Vec<Option<String>>> = (1..=3)
+            .filter(|&n| n != none)
+            .map(|n| ["g", "p", "x", "e"].map(|k| iri(&format!("{k}{n}"))).to_vec())
+            .collect();
+        assert_eq!(select(&graph, &format!("SELECT ?w ?p ?g ?e {pattern}")), expected);
+        let counted = select(&graph, &format!("SELECT (COUNT(?e) AS ?n) {pattern}"));
+        assert!(counted[0][0].as_ref().unwrap().starts_with("\"2\""), "{counted:?}");
+        let all = query(&graph, &format!("PREFIX ex: <http://ex/> SELECT * {pattern}")).unwrap();
+        assert_eq!(all.vars.len(), 5);
+        assert!(all.rows.iter().flatten().all(Option::is_some));
+    }
+}
+
+#[test]
+fn a_variable_that_only_a_later_graph_binds_is_unbound_in_the_rows_of_earlier_graphs() {
+    // In g1 the optional part ends before `ex:r`, but the person stays in the answer.
+    let g1 = [("p1", "pay", "v"), ("p1", "group", "x1"), ("y", "q", "z"), ("z2", "r", "e")];
+    let g2 = [("p2", "pay", "v"), ("p2", "group", "x2"), ("x2", "q", "z3"), ("z3", "r", "e2")];
+    let data: String = [("g1", g1), ("g2", g2)]
+        .iter()
+        .flat_map(|(graph, triples)| {
+            triples.iter().map(move |(s, p, o)| {
+                format!("<http://ex/{s}> <http://ex/{p}> <http://ex/{o}> <http://ex/{graph}> .\n")
+            })
+        })
+        .collect();
+    let graph = Graph::load_dataset(&data, "nquads").unwrap();
+    let pattern = "GRAPH ?w { ?p ex:pay ex:v OPTIONAL { ?p ex:group ?x . ?x ex:q ?z . ?z ex:r ?e } }";
+    let bound = |names: [&str; 5]| names.map(iri).to_vec();
+    let expected = vec![
+        vec![iri("g1"), iri("p1"), None, None, None],
+        bound(["g2", "p2", "x2", "z3", "e2"]),
+    ];
+    for filter in ["", "FILTER(STRSTARTS(STR(?w), \"http://ex/\"))"] {
+        let rows = select(&graph, &format!("SELECT ?w ?p ?x ?z ?e {{ {pattern} {filter} }}"));
+        assert_eq!(rows, expected, "{filter}");
+        let ends = select(&graph, &format!("SELECT ?e {{ {pattern} {filter} FILTER(BOUND(?e)) }}"));
+        assert_eq!(ends, [[iri("e2")]], "{filter}");
+    }
+}
