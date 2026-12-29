@@ -176,6 +176,7 @@ jobs:
 
           # needs: tools Cargo.lock crates/*/Cargo.toml crates/*/src/lib.rs
           # needs: crates/sparq-lws-core/src/** crates/sparq-server/src/** crates/sparq-solid/src/**
+          # needs: crates/sparq-zk-exact/src/**
           python3 scripts/tests/test_ci_fast_scope.py
 
           # SUITES THAT ALSO READ A PART OF THE TREE.
