@@ -2,47 +2,59 @@
 """Is `main` green, and may this commit be released? Read-only, `gh api` REST only.
 
 Only `ci-fast` gates a merge. Every other suite runs AFTER the merge, on the push to main,
-so a regression those suites catch reaches main before anyone sees it. Two callers need the
-same answer from here:
+so a regression those suites catch reaches main before anyone sees it. Two callers need an
+answer from here, and they are asking different questions:
 
   * the merge script, before it merges the next pull request — `scripts/main_health.py`
-    reports every suite's newest finished run on main, the commit it ran on, and the merges
-    that landed since that suite last passed (the suspects for a revert);
-  * the release path — `scripts/main_health.py --commit <sha>` refuses a tag whose source
-    commit is not covered by green runs of every suite.
+    reports, per suite, the newest run on `main` itself, whatever its status, and when that
+    run has reached no verdict, the last verdict before it and the merges since the last
+    green one (the suspects for a revert);
+  * the release path — `scripts/main_health.py --commit <sha>` allows a tag only when every
+    suite has a PASSING RUN ON THAT EXACT COMMIT.
+
+THE RELEASE RULE IS DELIBERATELY BLUNT: a passing run whose `head_sha` IS the commit, from
+this repository, started by `push`, `schedule` or `workflow_dispatch`, on any branch. No
+ancestry, no path filters, no "an earlier run covers it". The clever version asked whether
+each suite's inputs had moved since its last pass, and it was wrong in a way that could not
+be fixed from the outside: when a version commit's run was replaced, failed, or never
+started, NOTHING anyone could do would make that commit green, because every remedy runs a
+later commit. A run can always be put on an exact commit — dispatch the suite on a branch
+that points at it — so this rule can always be satisfied, and `dispatch_commands()` prints
+the commands that satisfy it.
 
 RULES THIS FILE KEEPS:
-  * UNKNOWN IS NOT GREEN. No finished run, a listing this script could not read, or a
-    workflow whose filters it cannot parse all exit non-zero. A release is refused on an
-    unknown exactly as on a red.
-  * A CANCELLED RUN IS NOT A VERDICT. The post-merge concurrency groups keep only the
-    newest waiting run, so a replaced run concludes `cancelled` with nothing to say; this
-    script reads back to the newest run that actually reached a verdict.
-  * BUT READING BACK MUST NOT PRESENT AN OLD ANSWER AS THE CURRENT ONE. A job asking for a
-    runner label GitHub no longer provides is never scheduled and ends `cancelled`, which
-    looks the same on the run. `unscheduled_job()` tells the two apart from the jobs, and
-    such a run is reported as `no verdict since <commit>` over whatever verdict lies below
-    it — so a red from weeks ago cannot read as this week's news, and a pass below one
-    cannot read as green.
-  * A PATH-FILTERED SUITE NEEDS NO RUN ON EVERY COMMIT. zk-toolchain only runs when the ZK
-    tree moves. A commit counts as covered when the newest verdict at or before it passed
-    AND no later commit up to it touched that workflow's `on.push.paths`. A suite whose
-    push leg has NO paths filter needs a passing run on the commit itself.
-
-  * NOT FINISHED IS NOT BROKEN. The version commit lands on main and the tag job starts at
-    once, while the suites need an hour or more, so the release gate always refuses the
-    first time. With nothing red and only unfinished suites, `--commit` says NOT READY YET
-    and prints the one call that runs the tag job again. It still exits non-zero.
+  * UNKNOWN IS NOT GREEN. No run, a listing this script could not read, a run still
+    queued or in progress: all exit non-zero. A release is refused on an unknown exactly
+    as on a red.
+  * `cancelled` HAS THREE MEANINGS AND ONLY THE JOB'S ANNOTATIONS TELL THEM APART. GitHub
+    writes `cancelled` for a run a newer push replaced (no verdict, nothing to do), for a job
+    that ran out of time (red: the lane is hanging) and for a job no runner ever accepted
+    (no verdict, and the remedy is to start the run again — not to wait and not to fix the
+    code). `lib/run_outcomes.py` holds those checks; the timeout one is shared with
+    `scripts/nightly_alert.py` so the alert that opens an issue and the report the merge
+    script trusts cannot disagree about whether a lane is failing. A report that names the
+    third case also prints the command that clears it.
+  * ONLY THIS REPOSITORY'S OWN RUNS COUNT. `branch=main` matches the head branch NAME, so a
+    `pull_request` run from a fork whose branch is called `main` appears in that list — and
+    on a pull request the workflow file comes from the fork. Only `push`, `schedule` and
+    `workflow_dispatch` runs whose head repository is this one are read.
+  * A RUN BEING RE-RUN IS NOT A PASS. Listing only `completed` runs would drop a failing
+    run the moment someone re-ran it and let the previous pass answer in its place, so no
+    status filter is used and an unfinished newest run reads as unknown.
+  * NOT FINISHED IS NOT BROKEN. The version commit lands on main and the tag job starts
+    within seconds, while the suites need an hour or more, so the release gate always
+    refuses the first time. With nothing red it says NOT READY YET and prints what to do.
 
 Exit codes: 0 every suite passed · 1 at least one suite is red · 2 nothing red but at least
 one answer is unknown. `--commit` uses the same codes for the commit it is asked about.
 
-    scripts/main_health.py [--commit <sha>] [--json]
+    scripts/main_health.py [--commit <sha>] [--release-plz] [--json]
 
 GITHUB_REPOSITORY names the repository; outside a workflow the `origin` remote of this
 checkout is used instead, so the merge script needs no environment.
 
-This script never writes: no issue, no dispatch, no tag. It only reads.
+This script never writes: no issue, no dispatch, no tag, no branch. It only reads, and it
+prints the commands for a person or an agent to run.
 """
 from __future__ import annotations
 
@@ -57,16 +69,20 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib.bot_issues import gh  # noqa: E402
-from lib.workflow_triggers import trigger_paths  # noqa: E402
+from lib.release_tags import Unreadable as TagUnreadable  # noqa: E402
+from lib.release_tags import release_tag_exists, workspace_version  # noqa: E402
+from lib.run_outcomes import (job_timed_out, no_runner_took_it,  # noqa: E402
+                             stopped_from_outside)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 
-# The suites whose green-ness defines a healthy main. `ci-fast` is the one required check,
-# so it is here too: a merge that reds it on main is the same emergency. Advisory lanes
-# (deploy-lint, deploy-terraform-lint) are deliberately absent — their findings are
-# swallowed by design, so they cannot be red. scripts/tests/test_pr_trigger_policy.py keeps
-# this list inside the set of workflows that run post-merge.
+# The suites whose green-ness defines a healthy main, and which a release commit must have
+# a passing run of. `ci-fast` is the one required check, so it is here too: a merge that
+# reds it on main is the same emergency. scripts/tests/test_pr_trigger_policy.py keeps this
+# list inside the set of workflows that run post-merge, and
+# scripts/tests/test_main_health.py requires every one of them to accept a
+# `workflow_dispatch` — without that, a commit with no run could never be made releasable.
 SUITES = (
     "ci-fast.yml",
     "zk-toolchain.yml",
@@ -89,18 +105,20 @@ SUITES = (
     "zk-sparql-lean.yml",
     "vc-api-interop.yml",
 )
-# A run that reached a verdict. `cancelled` is not one of these: see the header.
-VERDICTS = ("success", "failure", "timed_out", "startup_failure")
+# Events that are this repository's own answer about a commit. A `pull_request` run is the
+# contributor's answer about their merge preview, and its workflow file is theirs.
+TRUSTED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch"})
+# Conclusions that are a plain verdict. `cancelled` is not one: see the header.
+RED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 # How many suspects to print. A suite that has not passed for weeks has hundreds, and a
 # wall of them is not a triage aid; the count and the newest are what say how bad it is.
 SUSPECT_LIMIT = 10
-# How many newer cancelled runs to look inside before giving up on finding a stalled one.
-STALL_SCAN_LIMIT = 10
 PASSED, RED, UNKNOWN = "passed", "red", "unknown"
-# How far back this script will walk main, and how many of a workflow's runs it reads. Past
-# either bound every answer is unknown, never green.
-COMMIT_LIMIT, RUN_LIMIT = 300, 100
+# How many of a workflow's runs this script reads. Past that bound the answer is unknown,
+# never green.
+RUN_LIMIT = 100
 SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+EXIT = {PASSED: 0, RED: 1, UNKNOWN: 2}
 
 
 class Unreadable(RuntimeError):
@@ -149,102 +167,41 @@ def rest(path: str):
         raise Unreadable(f"could not read {path}: {error}") from error
 
 
-def rest_pages(path: str, key: str | None, limit: int) -> list[dict]:
+def rest_pages(path: str, key: str, limit: int) -> list[dict]:
     """At most `limit` items of a paginated list, oldest page first."""
     items: list[dict] = []
     for page in range(1, limit // 100 + 2):
         sep = "&" if "?" in path else "?"
-        batch = rest(f"{path}{sep}per_page=100&page={page}")
-        batch = batch[key] if key else batch
+        batch = rest(f"{path}{sep}per_page=100&page={page}")[key]
         if not isinstance(batch, list):
-            raise Unreadable(f"{path}: expected a list of {key or 'items'}")
+            raise Unreadable(f"{path}: expected a list of {key}")
         items += batch
         if len(batch) < 100 or len(items) >= limit:
             break
     return items[:limit]
 
 
-# ---------------------------------------------------------------- pure logic
+# ---------------------------------------------------------------- reading a run
 
 
-def as_regex(pattern: str) -> re.Pattern:
-    """A workflow path filter as a regex, or refuse what this reader cannot translate.
+def ours(run: dict) -> bool:
+    """Is this run this repository's own answer, rather than a contributor's preview?"""
+    return (run.get("event") in TRUSTED_EVENTS
+            and (run.get("head_repository") or {}).get("full_name") == repository())
 
-    Refusing is the point: a pattern translated too narrowly would call a commit inert and
-    release an untested one. `!`, character classes and `+` are refused rather than guessed.
+
+def suite_runs(workflow: str, *, head_sha: str | None = None,
+               limit: int | None = None) -> list[dict]:
+    """This repository's own runs of one workflow, newest first.
+
+    With `head_sha`, every branch counts — a suite dispatched on a branch that points at
+    the commit is exactly how a commit with no run is made releasable. Without it, only
+    `main`. No status filter either way: see the header.
     """
-    if not pattern or pattern[0] == "!" or set("[]+") & set(pattern):
-        raise Unreadable(f"unsupported workflow path filter: {pattern!r}")
-    out, index = "", 0
-    while index < len(pattern):
-        if pattern.startswith("**/", index):
-            out, index = out + "(?:.*/)?", index + 3
-        elif pattern.startswith("**", index):
-            out, index = out + ".*", index + 2
-        elif pattern[index] == "*":
-            out, index = out + "[^/]*", index + 1
-        elif pattern[index] == "?":
-            out, index = out + "[^/]", index + 1
-        else:
-            out, index = out + re.escape(pattern[index]), index + 1
-    return re.compile(f"{out}\\Z")
-
-
-def touches(globs: list[str], files: list[str]) -> bool:
-    """Whether a change to `files` is an input of a workflow filtered by `globs`.
-
-    No filter means every file is an input, so an unfiltered lane needs a run on the commit
-    itself. That is the safe reading, not an oversight.
-    """
-    if not globs:
-        return True
-    matchers = [as_regex(glob) for glob in globs]
-    return any(matcher.match(f) for f in files for matcher in matchers)
-
-
-def newest_verdict(runs: list[dict], rank: dict[str, int] | None = None) -> dict | None:
-    """The newest run that reached a verdict, newest first by commit rank then run id.
-
-    `rank` maps a commit to its distance from the head being judged; runs on a commit it
-    does not name are not on the history in question and are ignored.
-    """
-    eligible = [r for r in runs if r.get("conclusion") in VERDICTS
-                and (rank is None or r.get("head_sha") in rank)]
-    if not eligible:
-        return None
-    return max(eligible, key=lambda r: (-rank[r["head_sha"]] if rank else 0, r["id"]))
-
-
-def state_of(run: dict | None) -> str:
-    if run is None:
-        return UNKNOWN
-    return PASSED if run["conclusion"] == "success" else RED
-
-
-def worst(states) -> str:
-    states = list(states)
-    return RED if RED in states else UNKNOWN if UNKNOWN in states else PASSED
-
-
-EXIT = {PASSED: 0, RED: 1, UNKNOWN: 2}
-
-
-# ---------------------------------------------------------------- the forge
-
-
-def suite_runs(workflow: str, limit: int | None = None) -> list[dict]:
-    """Completed runs of one workflow on main, newest first, bounded by RUN_LIMIT."""
-    return rest_pages(f"actions/workflows/{workflow}/runs?branch=main&status=completed",
+    query = f"head_sha={head_sha}" if head_sha else "branch=main"
+    runs = rest_pages(f"actions/workflows/{workflow}/runs?{query}",
                       "workflow_runs", limit or RUN_LIMIT)
-
-
-# Cached: with every suite asked about one commit, the history and the per-commit file lists
-# are the same reads over and over, and a release run that made one call per suite per commit
-# would spend the token's rate limit on the question rather than answering it.
-@functools.lru_cache(maxsize=None)
-def main_commits(head: str, limit: int | None = None) -> tuple[dict, ...]:
-    """`head` and its ancestors, newest first, bounded by COMMIT_LIMIT."""
-    return tuple(rest_pages(f"commits?sha={head}", None, limit or COMMIT_LIMIT))
+    return sorted((r for r in runs if ours(r)), key=lambda r: r["id"], reverse=True)
 
 
 @functools.lru_cache(maxsize=None)
@@ -257,144 +214,239 @@ def run_jobs(run_id: int) -> tuple[dict, ...]:
     return tuple(jobs)
 
 
-# A job that got as far as an answer of its own. `skipped` counts: a conditional job that
-# did not apply is settled, not outstanding.
-SETTLED = frozenset({"success", "failure", "timed_out", "skipped"})
+@functools.lru_cache(maxsize=None)
+def job_notes(job_id: int) -> tuple[str, ...]:
+    """The failure annotations of one job."""
+    data = rest(f"check-runs/{job_id}/annotations?per_page=100")
+    if not isinstance(data, list):
+        raise Unreadable(f"job {job_id}: no annotation list")
+    return tuple(a["message"] for a in data if a.get("annotation_level") == "failure")
 
 
-def unscheduled_job(run: dict) -> str | None:
-    """The job of a cancelled run that no runner ever took, if that is what happened.
+# Job conclusions that are something going wrong, as opposed to a pass or a skip.
+BAD_JOBS = frozenset({"failure", "cancelled", "timed_out", "startup_failure"})
 
-    A replaced run and a run holding an unschedulable job both conclude `cancelled`, and
-    the run itself does not say which. The jobs do. A run is stalled when:
 
-      * at least one job SUCCEEDED, so the run was really progressing and not just queued;
-      * at least one job was cancelled having never been assigned a runner; and
-      * every OTHER job settled — nothing was cancelled while a runner was executing it.
+def job_summary(run: dict) -> dict:
+    """What actually went wrong in this run, job by job.
 
-    The last clause is what rules out a replacement, and it is not optional: a run replaced
-    ten minutes in has a finished job or two and a pile of never-assigned ones, and without
-    it `gui.yml` reported such a run as stalled. When a push supersedes a run, whatever is
-    executing is killed WITH its runner recorded; when an image no longer exists, the rest
-    of the run finishes normally and that one job is all that is left.
+    Three outcomes matter and a run's own conclusion does not distinguish them:
+
+      * `timed_out` — a job hit its limit. GitHub ends that job, and often the whole run, as
+        `cancelled`, the same word it uses for a replacement; only the annotation separates
+        them. Without this a hanging suite reads as "replaced" forever and never alerts.
+      * `unscheduled` — no runner ever accepted the job. GitHub says so outright in a failure
+        annotation, for a retired runner image and for a plain capacity shortage alike. The
+        run's own conclusion for this is `cancelled` sometimes and `failure` other times
+        (v0.1.10's release run concluded `failure` with two such jobs and nothing else wrong),
+        so it has to be read from the jobs.
+      * `failed` — anything else that went wrong: a real verdict on the code.
+      * `collateral` — a job the run's own cancellation killed, or one that simply never
+        started and left no annotation. Not a verdict either way.
+
+    An unreadable job or annotation list yields nothing, which leaves the run's own
+    conclusion standing — never green.
     """
+    found = {"timed_out": [], "unscheduled": [], "failed": [], "collateral": [],
+             "passed": [], "readable": True}
     try:
         jobs = run_jobs(run["id"])
     except Unreadable:
-        return None  # no evidence either way; the run's own verdict stands
-    unscheduled = [j for j in jobs
-                   if j.get("conclusion") == "cancelled" and not j.get("runner_name")]
-    if not unscheduled or not any(j.get("conclusion") == "success" for j in jobs):
-        return None
-    outstanding = [id(j) for j in unscheduled]
-    if not all(j.get("conclusion") in SETTLED for j in jobs if id(j) not in outstanding):
-        return None  # something was killed mid-flight: an ordinary replacement
-    return unscheduled[0].get("name") or "an unnamed job"
-
-
-def stalled_since(runs: list[dict], verdict: dict | None) -> tuple[dict, str] | None:
-    """The newest run above `verdict` that ended cancelled with a job no runner took."""
-    scanned = 0
-    for run in runs:
-        if verdict is not None and run["id"] == verdict["id"]:
-            break
-        if run.get("conclusion") != "cancelled":
+        found["readable"] = False
+        return found
+    for job in jobs:
+        name = job.get("name") or "an unnamed job"
+        conclusion = job.get("conclusion")
+        if conclusion == "success":
+            found["passed"].append(name)
+        if conclusion not in BAD_JOBS:
             continue
-        scanned += 1
-        if scanned > STALL_SCAN_LIMIT:
-            break
-        job = unscheduled_job(run)
-        if job:
-            return run, job
-    return None
+        try:
+            notes = job_notes(job["id"])
+        except Unreadable:
+            found["readable"] = False
+            notes = ()
+        if job_timed_out(conclusion, notes):
+            found["timed_out"].append(name)
+        elif no_runner_took_it(notes):
+            found["unscheduled"].append(name)
+        elif conclusion == "cancelled":
+            found["collateral"].append(name)
+            if not job.get("runner_name") and not stopped_from_outside(notes):
+                # Structural fallback for when annotations are gone or were never written:
+                # cancelled with NO runner recorded. A run a newer push replaced kills
+                # whatever is EXECUTING, with its runner recorded, which is what keeps this
+                # from reading gui.yml's genuinely replaced runs as stalled.
+                found.setdefault("never_started", []).append(name)
+        else:
+            found["failed"].append(name)
+    return found
 
 
-@functools.lru_cache(maxsize=None)
-def commit_files(sha: str) -> tuple[str, ...]:
-    """Every path the commit changed, or refuse when the forge truncated the list."""
-    data = rest(f"commits/{sha}")
-    files = data.get("files")
-    if not isinstance(files, list):
-        raise Unreadable(f"{sha}: no file list")
-    if len(files) >= 300:  # GitHub caps a commit's file list; past it, assume it touches all
-        raise Unreadable(f"{sha}: file list is capped at {len(files)} entries")
-    return tuple(f["filename"] for f in files)
+def ran_out_of_time(run: dict) -> bool:
+    """Did a job of this run hit its time limit?"""
+    return bool(job_summary(run)["timed_out"])
+
+
+def unscheduled_job(run: dict) -> str | None:
+    """A job no runner took, when that is the ONLY thing that went wrong in this run.
+
+    "Only" is the load-bearing word. A run where a test genuinely failed AND a job went
+    unacquired is still a verdict on the code, and saying "just run it again" about it would
+    be telling someone to ignore a real failure.
+    """
+    found = job_summary(run)
+    if found["timed_out"] or found["failed"]:
+        return None
+    if found["unscheduled"]:
+        return found["unscheduled"][0]
+    stalled = found.get("never_started") or []
+    if not stalled or not found["passed"]:
+        return None
+    # The fallback needs every other job settled; `collateral` beyond the stalled ones means
+    # something was killed mid-flight, which is what a replacement looks like.
+    if set(found["collateral"]) - set(stalled):
+        return None
+    return stalled[0]
+
+
+def run_state(run: dict) -> str:
+    """PASSED, RED or UNKNOWN for one run."""
+    if run.get("status") != "completed":
+        return UNKNOWN  # queued or in progress: not ready, and certainly not green
+    conclusion = run.get("conclusion")
+    if conclusion == "success":
+        return PASSED
+    if needs_a_rerun(run):
+        # Nothing about the code is in question; the run simply never happened.
+        return UNKNOWN
+    if conclusion in RED_CONCLUSIONS:
+        return RED
+    if conclusion == "cancelled":
+        return RED if ran_out_of_time(run) else UNKNOWN
+    return UNKNOWN  # neutral, action_required, skipped, or anything GitHub adds later
+
+
+def describe(run: dict) -> str:
+    """Why this run is in the state it is, in words, so the report can be acted on."""
+    status, conclusion = run.get("status"), run.get("conclusion")
+    if status != "completed":
+        return f"{status.replace('_', ' ')} since {run['created_at'][:16].replace('T', ' ')}"
+    if conclusion == "success":
+        return ""
+    if ran_out_of_time(run):
+        return "a job exceeded its time limit (GitHub records that as cancelled)"
+    job = unscheduled_job(run)
+    if job:
+        return (f"{conclusion}: no runner ever took {job} — no verdict on the code; "
+                "run it again")
+    if conclusion == "cancelled":
+        return "cancelled, most likely replaced by a newer run — no verdict"
+    if conclusion == "startup_failure":
+        return "the run could not start"
+    if conclusion == "failure":
+        return "failed"
+    return f"concluded {conclusion} — no verdict"
+
+
+def needs_a_rerun(run: dict) -> bool:
+    """Is this run's silence something a re-run fixes, rather than waiting or a code fix?
+
+    One shape qualifies: a finished run whose only trouble was a job no runner accepted. The
+    run's own conclusion for that is `cancelled` sometimes and `failure` other times, so both
+    are considered, and `unscheduled_job` refuses whenever anything else also went wrong.
+    Every caller that reports an unknown for such a run owes the reader that command.
+    """
+    return (run.get("status") == "completed"
+            and run.get("conclusion") in ("cancelled", "failure")
+            and unscheduled_job(run) is not None)
+
+
+def worst(states) -> str:
+    states = list(states)
+    return RED if RED in states else UNKNOWN if UNKNOWN in states else PASSED
+
+
+# ---------------------------------------------------------------- main's health
+
+
+def suspects(runs: list[dict], newest: dict) -> tuple[int, list[dict]]:
+    """(how many merges since the last green run, the first SUSPECT_LIMIT of them)."""
+    green = next((r for r in runs if run_state(r) == PASSED), None)
+    if green is None:
+        return 0, []
+    try:
+        compared = rest(f"compare/{green['head_sha']}...{newest['head_sha']}")
+    except Unreadable:
+        return 0, []
+    merges = [{"sha": c["sha"], "title": c["commit"]["message"].split("\n")[0]}
+              for c in compared.get("commits", [])]
+    # `total_commits` counts them all; `commits` stops at 250, so prefer the count.
+    return max(int(compared.get("total_commits") or 0), len(merges)), merges[:SUSPECT_LIMIT]
 
 
 def health(workflow: str) -> dict:
-    """One suite's newest verdict on main, and the merges since it last passed."""
+    """One suite's newest run on main, and what to look at when it is not green."""
     report = {"workflow": workflow, "state": UNKNOWN, "commit": None, "run": None,
-              "suspects": [], "note": ""}
+              "note": "", "suspects": [], "suspect_count": 0, "rerun": None}
     try:
         runs = suite_runs(workflow)
     except Unreadable as error:
         report["note"] = str(error)
         return report
-    latest = newest_verdict(runs)
-    report["state"] = state_of(latest)
-    if latest is None:
-        report["note"] = "no finished run on main reached a verdict"
+    if not runs:
+        report["note"] = "no run of this suite on main"
         return report
-    report.update(commit=latest["head_sha"], run=latest["html_url"])
-    if report["state"] == RED:
-        passing = next((r for r in runs if r.get("conclusion") == "success"), None)
-        if passing is None:
-            report["note"] = "no passing run on main to compare against"
+    newest = runs[0]
+    report.update(commit=newest["head_sha"], run=newest["html_url"],
+                  state=run_state(newest), note=describe(newest))
+    if report["state"] == UNKNOWN and needs_a_rerun(newest):
+        report["rerun"] = newest["id"]
+    if report["state"] == UNKNOWN:
+        # The newest run says nothing, so say what the last thing to say anything said.
+        previous = next((r for r in runs[1:] if run_state(r) in (PASSED, RED)), None)
+        if previous is None:
+            report["note"] += "; no earlier verdict on main either"
         else:
-            try:
-                compared = rest(f"compare/{passing['head_sha']}...{latest['head_sha']}")
-                merges = [{"sha": c["sha"], "title": c["commit"]["message"].split("\n")[0]}
-                          for c in compared.get("commits", [])]
-                report["suspect_count"] = len(merges)
-                report["suspects"] = merges[:SUSPECT_LIMIT]
-            except Unreadable as error:
-                report["note"] = str(error)
-    stalled = stalled_since(runs, latest)
-    if stalled:
-        run, job = stalled
-        report["state"] = worst([report["state"], UNKNOWN])
-        report["stalled"] = {"commit": run["head_sha"], "job": job, "run": run["html_url"]}
-        report["note"] = (
-            f"no verdict since {run['head_sha'][:12]}: {job} was never assigned a runner, "
-            "so the run ended cancelled" + (
-                f" and the newest verdict below it is {latest['head_sha'][:12]}"
-                if latest is not None else ""))
+            state = run_state(previous)
+            report["last_verdict"] = {"state": state, "commit": previous["head_sha"],
+                                      "run": previous["html_url"]}
+            report["note"] += (f"; the last verdict was {state} at "
+                               f"{previous['head_sha'][:12]}")
+    if report["state"] != PASSED:
+        report["suspect_count"], report["suspects"] = suspects(runs, newest)
     return report
 
 
-def coverage(workflow: str, commit: str) -> dict:
-    """Whether `commit` is covered by a green run of `workflow`, failing closed.
+# ---------------------------------------------------------------- release coverage
 
-    Covered means: the newest verdict at or before `commit` on main passed, AND no commit
-    between that run's commit and `commit` touched this workflow's `on.push.paths`.
-    """
-    report = {"workflow": workflow, "state": UNKNOWN, "commit": None, "run": None, "note": ""}
+
+def release_state(workflow: str, commit: str) -> dict:
+    """Does `workflow` have a passing run on exactly this commit?"""
+    report = {"workflow": workflow, "state": UNKNOWN, "commit": commit, "run": None,
+              "note": "", "missing": False, "rerun": None}
     try:
-        globs = trigger_paths(WORKFLOWS / workflow, "push")
-        history = main_commits(commit)
-        if not history or history[0]["sha"] != commit:
-            raise Unreadable(f"the forge did not answer about {commit}")
-        # Bounded: a run older than COMMIT_LIMIT commits is not in `rank`, so it cannot
-        # cover this commit and the answer below is unknown rather than green.
-        rank = {c["sha"]: index for index, c in enumerate(history)}
-        run = newest_verdict(suite_runs(workflow), rank)
-        if run is None:
-            raise Unreadable("no finished run on main reached a verdict at or before this commit")
-        report.update(commit=run["head_sha"], run=run["html_url"], state=state_of(run))
-        if report["state"] != PASSED:
-            report["note"] = "the newest run at or before this commit did not pass"
-            return report
-        later = [c["sha"] for c in history[:rank[run["head_sha"]]]]
-        # A passing run ON the commit itself needs no further argument, whatever the filters.
-        changed = [path for sha in later for path in commit_files(sha)]
-        if later and touches(globs, changed):
-            report["state"] = UNKNOWN
-            report["note"] = (f"{len(later)} commit(s) since {run['head_sha'][:12]} touched this "
-                             f"workflow's inputs and no later run passed")
+        runs = suite_runs(workflow, head_sha=commit)
     except Unreadable as error:
-        report["state"] = UNKNOWN
         report["note"] = str(error)
+        return report
+    if not runs:
+        report["note"] = "no run of this suite on this commit"
+        report["missing"] = True
+        return report
+    newest = runs[0]  # the newest run at this commit decides; re-runs keep the run id
+    report.update(run=newest["html_url"], state=run_state(newest), note=describe(newest))
+    if report["state"] == UNKNOWN and needs_a_rerun(newest):
+        report["rerun"] = newest["id"]
     return report
+
+
+def main_is_at(commit: str) -> bool:
+    """Is `main` still pointing at this commit?"""
+    try:
+        return rest("commits/main")["sha"] == commit
+    except (Unreadable, KeyError, TypeError):
+        return False  # assume it moved: the branch recipe works either way
 
 
 # ---------------------------------------------------------------- reporting
@@ -408,76 +460,147 @@ def named_repository() -> str:
         return "<owner/repo>"
 
 
-def rerun_command() -> str:
-    """The exact call that runs this workflow's failed jobs again.
+def rerun_command(run_id: str | None = None) -> str:
+    """The call that runs a run's failed jobs again."""
+    target = run_id or os.environ.get("GITHUB_RUN_ID") or "<run id>"
+    return f"gh api -X POST repos/{named_repository()}/actions/runs/{target}/rerun-failed-jobs"
 
-    Inside a workflow GITHUB_RUN_ID names this very run, so the command is literal and can
-    be pasted. Outside one there is no run to name.
+
+def rerun_whole_command(run_id: int | str) -> str:
+    """The call that starts a whole run again.
+
+    Not `rerun-failed-jobs`: a job no runner ever took is `cancelled`, not failed, so the
+    failed-jobs endpoint has nothing to re-run and the lane would stay silent.
     """
-    run_id = os.environ.get("GITHUB_RUN_ID") or "<run id>"
-    return f"gh api -X POST repos/{named_repository()}/actions/runs/{run_id}/rerun-failed-jobs"
+    return f"gh api -X POST repos/{named_repository()}/actions/runs/{run_id}/rerun"
+
+
+def dispatch_commands(workflows: list[str], commit: str) -> list[str]:
+    """Exactly what to run so these suites have a run on this commit.
+
+    This is the half of the blunt release rule that makes it fair: the rule can always be
+    satisfied, and these are the commands that satisfy it.
+    """
+    repo = named_repository()
+    if main_is_at(commit):
+        return [f"gh api -X POST repos/{repo}/actions/workflows/{w}/dispatches -f ref=main"
+                for w in workflows]
+    branch = f"release-check-{commit[:12]}"
+    return (
+        [f"# main has moved on, so point a branch at {commit[:12]} and dispatch there:",
+         f"gh api -X POST repos/{repo}/git/refs -f ref=refs/heads/{branch} "
+         f"-f sha={commit}"]
+        + [f"gh api -X POST repos/{repo}/actions/workflows/{w}/dispatches -f ref={branch}"
+           for w in workflows]
+        + [f"# then, once they have all passed and the tag job has run again:",
+           f"gh api -X DELETE repos/{repo}/git/refs/heads/{branch}"]
+    )
 
 
 def render(reports: list[dict], commit: str | None) -> str:
     mark = {PASSED: "PASS", RED: "RED ", UNKNOWN: "????"}
-    subject = f"commit {commit}" if commit else "main"
+    subject = f"commit {commit[:12]}" if commit else "main"
     lines = [f"Full-suite health for {subject}:"]
     for report in reports:
-        at = f" at {report['commit'][:12]}" if report["commit"] else ""
+        at = f" at {report['commit'][:12]}" if report["commit"] and not commit else ""
         note = f" — {report['note']}" if report["note"] else ""
         lines.append(f"  {mark[report['state']]} {report['workflow']}{at}{note}")
-        shown = report.get("suspects") or []
-        total = report.get("suspect_count", len(shown))
+        shown, total = report.get("suspects") or [], report.get("suspect_count", 0)
         if total:
             lines.append(f"         {total} merge(s) since this suite last passed")
         for suspect in shown:
             lines.append(f"         suspect {suspect['sha'][:12]} {suspect['title']}")
         if total > len(shown):
-            lines.append(f"         ... and {total - len(shown)} more, "
-                         f"up to {report['commit'][:12]}")
-        if report.get("stalled"):
-            lines.append(f"         stalled run {report['stalled']['run']}")
+            lines.append(f"         ... and {total - len(shown)} more, up to "
+                         f"{report['commit'][:12]}")
         if report["state"] != PASSED and report["run"]:
             lines.append(f"         run {report['run']}")
     overall = worst(r["state"] for r in reports)
     if overall == PASSED:
-        lines.append("Every suite passed.")
+        lines.append("Every suite passed." if not commit else
+                     f"Every suite has a passing run on {commit[:12]}. It may be released.")
         return "\n".join(lines)
-    unresolved = [r["workflow"] for r in reports if r["state"] != PASSED]
-    if overall == UNKNOWN and commit:
-        # The ordinary release shape: the version commit lands, the tag job starts at
-        # once, and the suites need an hour or more. Nothing is wrong — the answer is not
-        # in yet. Saying so, with the one call that asks again, is the difference between
-        # a release that waits and a release someone thinks is broken.
-        lines.append(f"NOT READY YET: {', '.join(unresolved)} "
-                     "— no suite is red, these have not finished on this commit.")
-        lines.append(f"Wait for them, then run the tag job again:\n  {rerun_command()}")
-        lines.append(f"Refusing to treat {commit} as a release source until then.")
+    red = [r for r in reports if r["state"] == RED]
+    unknown = [r for r in reports if r["state"] == UNKNOWN]
+    if not commit:
+        lines.append("NOT GREEN: " + ", ".join(r["workflow"] for r in red + unknown) + ".")
+        lines.append("Fix or revert on main; re-run a suite with "
+                     f"`gh api -X POST repos/{named_repository()}/actions/workflows/"
+                     "<workflow>/dispatches -f ref=main`.")
+        for report in (r for r in unknown if r.get("rerun")):
+            lines.append(f"  {report['workflow']} only needs its run started again: "
+                         f"{rerun_whole_command(report['rerun'])}")
         return "\n".join(lines)
-    lines.append(f"NOT GREEN: {', '.join(unresolved)}.")
-    lines.append("Fix or revert on main; re-run a suite with "
-                 f"`gh api -X POST repos/{named_repository()}/actions/workflows/"
-                 "<workflow>/dispatches -f ref=main`.")
-    if commit:
-        lines.append(f"Refusing to treat {commit} as a release source.")
-        lines.append(f"Once it is green, run the tag job again:\n  {rerun_command()}")
+    if red:
+        lines.append("RED AT THIS COMMIT: "
+                     + ", ".join(r["workflow"] for r in red) + ".")
+        lines.append(f"{commit[:12]} cannot be released. Land a new version commit carrying "
+                     "the fix, and release that one.")
+        lines.append("Only if the failure was not this commit's fault — an infrastructure "
+                     "failure, a flake, a timeout with no cause in the diff — re-run that "
+                     "suite and ask again:")
+        for report in red:
+            lines.append(f"  {report['workflow']}: "
+                         f"{rerun_command(str(report['run']).rsplit('/', 1)[-1])}")
+    if unknown:
+        restart = [r for r in unknown if r.get("rerun")]
+        waiting = [r["workflow"] for r in unknown
+                   if not r.get("missing") and not r.get("rerun")]
+        gone = [r["workflow"] for r in unknown if r.get("missing")]
+        lines.append("NOT READY YET: " + ", ".join(r["workflow"] for r in unknown) + ".")
+        if restart:
+            lines.append("  No runner ever took a job of these, so they never judged "
+                         "the commit. Start each run again, then run the tag job again:")
+            for report in restart:
+                lines.append(f"    {report['workflow']}: "
+                             f"{rerun_whole_command(report['rerun'])}")
+            lines.append(f"    {rerun_command()}")
+        if waiting:
+            lines.append("  Running or without a verdict (each suite's state is above): "
+                         + ", ".join(waiting) + " — wait, then run the tag job again:")
+            lines.append(f"    {rerun_command()}")
+        if gone:
+            lines.append("  No run at all on this commit: " + ", ".join(gone) + ".")
+            lines += [f"    {line}" for line in dispatch_commands(gone, commit)]
+            lines.append(f"    {rerun_command()}")
+    if not red:
+        lines.append(f"Refusing to treat {commit[:12]} as a release source until then.")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--commit", help="judge this commit as a release source, not main's tip")
+    parser.add_argument("--commit", help="may this exact commit be released?")
+    parser.add_argument("--release-plz", action="store_true",
+                        help="exit 0 when the workspace version is already tagged")
     parser.add_argument("--json", action="store_true", help="print the reports as JSON")
     parser.add_argument("--workflow", action="append", metavar="FILE",
                         help="only this suite (repeatable); defaults to every suite")
     args = parser.parse_args(argv)
     suites = args.workflow or list(SUITES)
-    unknown = [w for w in suites if not (WORKFLOWS / w).is_file()]
-    if unknown:
-        parser.error(f"no such workflow: {', '.join(unknown)}")
+    missing = [w for w in suites if not (WORKFLOWS / w).is_file()]
+    if missing:
+        parser.error(f"no such workflow: {', '.join(missing)}")
     if args.commit and not SHA_RE.fullmatch(args.commit):
         parser.error("--commit takes a full commit SHA")
-    reports = [coverage(w, args.commit) if args.commit else health(w) for w in suites]
+    if args.release_plz:
+        # The tag job runs on EVERY push to main with the last version commit as target.
+        # Between releases there is nothing to tag, and the cadence guard above it passes
+        # quietly in that case; this has to as well, or release-plz is red on ordinary
+        # merges and its first real refusal looks like all the others. Inside the script,
+        # not as a step `if:`, so the gate itself cannot be switched off from the workflow.
+        try:
+            version = workspace_version(ROOT)
+            if release_tag_exists(named_repository(), version):
+                print(f"v{version} is already tagged, so there is nothing to release from "
+                      f"this push and no suite to require. Exiting 0.")
+                return 0
+            print(f"v{version} is not tagged yet: a release of {version} is pending, so "
+                  f"every suite must have a passing run on the commit to be tagged.")
+        except TagUnreadable as error:
+            print(f"Cannot tell whether this version is tagged ({error}); "
+                  f"judging the commit rather than assuming there is nothing to do.")
+    reports = [release_state(w, args.commit) if args.commit else health(w) for w in suites]
     print(json.dumps(reports, indent=2) if args.json else render(reports, args.commit))
     return EXIT[worst(r["state"] for r in reports)]
 

@@ -21,6 +21,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import answer_pin_release_state as pin  # noqa: E402
+from lib import release_tags  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/zk-exact-evaluator.yml"
 EXAMPLE = ROOT / "zk/sparql-evaluator/host/examples/answer_receipt.rs"
@@ -114,7 +115,7 @@ class Decision(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             enforced, reason = pin.decide(self.root, forge(["refs/tags/v0.1.9"]))
         self.assertTrue(enforced, reason)
-        self.assertIn("GITHUB_REPOSITORY", reason)
+        self.assertIn("repository name", reason)
 
     def test_a_manifest_without_a_workspace_version_enforces(self):
         self.write_version(None)

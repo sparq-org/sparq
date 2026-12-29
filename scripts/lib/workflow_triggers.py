@@ -1,7 +1,8 @@
 """Read a workflow's `on.<event>.paths` list without PyYAML.
 
-Stdlib only: the zk path-classifier suites and scripts/main_health.py (which runs in the
-release path, where only the standard library is guaranteed) both need this.
+Stdlib only: the zk path-classifier suites read it from scripts/tests/, and
+scripts/ci_exact_evaluator_paths.py reads it inside a CI job, where only the standard
+library is guaranteed.
 
 The reader is deliberately strict — it raises rather than return a partial list — because
 every caller uses the answer to decide whether a change is covered, and a silently short

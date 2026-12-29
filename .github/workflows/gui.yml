@@ -311,13 +311,20 @@ jobs:
 
   # sq-bu69 — per-platform Tauri build + clippy matrix.
   #
-  # ADVISORY (see the header): every matrix row's NAME carries the `advisory` keyword (declared
-  # in the registry), and `continue-on-error: true` keeps a macOS/Windows webview or
-  # runner-image flake from failing the run. The
-  # Linux rows build green today (reproduced locally on arm64 with the same clippy/build/test
-  # commands); the macOS/Windows rows are documented-untested in CI this pass — they stay
-  # advisory until proven across the full matrix (bead sq-var9 promotes the leg to a hard
-  # gate then). The TS + site-build jobs above remain GATING.
+  # PART ADVISORY, BY ROW. The lane no longer runs on pull requests, so an advisory row's
+  # failure is seen by nobody: `continue-on-error` leaves the RUN green, and the health
+  # report the merge script reads calls the lane green with it. Which rows may still be
+  # advisory is therefore an evidence question, and ADVISORY_ROWS below is the answer, with
+  # the evidence in the pull request text. The two Linux rows have passed every main run in
+  # which they reached a verdict, as has the Windows row, and all three are now GATING;
+  # the two macOS rows stay advisory, each for a reason sq-var9's criterion ("proven stable
+  # across main") does not yet admit. A failure in a row that is still advisory is no longer silent either:
+  # scripts/nightly_alert.py now opens the lane's issue for it.
+  #
+  # Both expressions name the rows by `matrix.label`, NOT by `matrix.os`: the runner images
+  # move (macos-14 was retired), and keying on the image would silently promote a row the
+  # next time one is renamed. scripts/tests/test_advisory_rows.py keeps the two expressions,
+  # the job name and .github/advisory-registry.json in step with each other.
   #
   # Runner labels are the EXACT set proven in release.yml's desktop build matrix
   # (macos-14 = Apple silicon, macos-15-intel = Intel Mac, ubuntu-latest = x86_64 Linux,
@@ -325,9 +332,9 @@ jobs:
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
-    name: "GUI build + clippy (${{ matrix.label }}, advisory)"
+    name: "GUI build + clippy (${{ matrix.label }}${{ (matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin') && ', advisory' || '' }})"
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
+    continue-on-error: ${{ matrix.label == 'arm64-darwin' || matrix.label == 'x64-darwin' }}
     timeout-minutes: 45
     strategy:
       # Do not let one platform's failure cancel the others — each row is independent

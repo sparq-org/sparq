@@ -1,8 +1,9 @@
 """The workflow trigger reader, plus the globs a path classifier implies.
 
-`trigger_paths` moved to scripts/lib/workflow_triggers.py when scripts/main_health.py
-started reading the same filters; it is re-exported here so the classifier suites keep
-importing it from one place.
+`trigger_paths` lives in scripts/lib/workflow_triggers.py, because
+scripts/ci_exact_evaluator_paths.py reads it from inside a CI job and cannot import from
+scripts/tests/; it is re-exported here so the classifier suites keep importing it from one
+place.
 """
 
 import sys

@@ -38,6 +38,7 @@ import json
 import re
 
 from lib.bot_issues import BOT, api, api_pages, fence, open_bot_issues
+from lib.run_outcomes import job_timed_out, stopped_from_outside
 
 # Lanes that try new inputs every night.
 MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.yml"}
@@ -46,9 +47,8 @@ WATCHED_EVENTS = ("schedule", "push")
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
-# Annotation wording, from runs of this repository.
-TIMED_OUT = "exceeded the maximum execution time"
-STOPPED = ("Canceling since a higher priority", "The run was canceled by")
+# TIMED_OUT and the stopped-from-outside wording live in lib/run_outcomes.py: the health
+# report must read a timeout exactly as this script does.
 NOISE = re.compile(r"Process completed with exit code \d+\.?|The operation was canceled\.?")
 VERDICTS = ("success", "failure", "timed_out", "startup_failure")
 SHARD = re.compile(r"\d+/\d+|\bg\d+\b")  # "shard 7/24", and feature-matrix's "g12"
@@ -81,18 +81,27 @@ def read_run(run: dict) -> tuple[dict, dict]:
             verdicts.setdefault(name, {"state": "passed", "run": run["id"]})
         if outcome not in ("failure", "timed_out", "cancelled"):
             continue
-        if run["conclusion"] == "success":  # only `continue-on-error` lets a run survive it
-            verdicts[name] = {**entry, "state": "advisory"}
-            continue
         notes = [a["message"] for a in api_pages(f"check-runs/{job['id']}/annotations")
                  if a["annotation_level"] == "failure"]
-        timed_out = outcome == "timed_out" or any(TIMED_OUT in n for n in notes)
-        if timed_out or (outcome == "failure" and not any(n.startswith(STOPPED) for n in notes)):
+        timed_out = job_timed_out(outcome, notes)
+        if run["conclusion"] == "success":
+            # `continue-on-error` let the run survive this job, so the run is green and
+            # the health report calls the lane green. On a pull request the author at
+            # least saw the failed job; these lanes no longer run on pull requests, so on
+            # main nobody sees it at all. Record it, so the lane's issue names it. The run
+            # stays green and nothing is blocked — that is what advisory means — but the
+            # failure is no longer silent.
+            if outcome == "cancelled" and not timed_out:
+                continue  # replaced or never scheduled inside a surviving run: no news
+            verdicts[name] = {**entry, "advisory": True}
+        elif timed_out or (outcome == "failure" and not stopped_from_outside(notes)):
             verdicts[name] = entry
-            steps = [s["name"] for s in job.get("steps") or [] if s["conclusion"] == "failure"]
-            errors.setdefault(name, []).extend(
-                [n for n in notes if not NOISE.fullmatch(n.strip())]
-                or [f"Failed step: {step}" for step in steps])
+        else:
+            continue
+        steps = [s["name"] for s in job.get("steps") or [] if s["conclusion"] == "failure"]
+        errors.setdefault(name, []).extend(
+            [n for n in notes if not NOISE.fullmatch(n.strip())]
+            or [f"Failed step: {step}" for step in steps])
     if run["conclusion"] != "cancelled":
         verdicts[WHOLE_RUN] = {"state": "passed", "run": run["id"]}
         if run["conclusion"] != "success" and not errors:
@@ -138,7 +147,11 @@ def open_jobs(jobs: dict) -> dict:
 
 def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) -> str:
     failing = open_jobs(state["jobs"])
-    if failing and latest["conclusion"] == "success":
+    if failing and all(job.get("advisory") for job in failing.values()):
+        status = (f"`{lane}` is failing on `main` in ADVISORY jobs only. The run itself is "
+                  f"green, so nothing is blocked and the health report reads this lane as "
+                  f"passing — which is why this issue exists.")
+    elif failing and latest["conclusion"] == "success":
         status = (f"The latest run of `{lane}` on `main` passed, but without every "
                   f"job that had failed.")
     elif failing:
@@ -164,7 +177,8 @@ def render(lane: str, latest: dict, state: dict, errors: dict, findings: int) ->
         lines += ["", "### Failing jobs", ""]
     for name, job in sorted(failing.items())[:MAX_JOBS]:
         since = "" if job["run"] == latest["id"] else f" on {job['day']}, not run since"
-        lines.append(f"- [{code(name)}]({job['url']}) failed{since}")
+        mark = " (advisory: the run stayed green)" if job.get("advisory") else ""
+        lines.append(f"- [{code(name)}]({job['url']}) failed{since}{mark}")
     if len(failing) > MAX_JOBS:
         lines.append(f"- and {len(failing) - MAX_JOBS} more, on {link(latest)}")
 
@@ -192,9 +206,9 @@ def handle(run: dict, dry_run: bool = False) -> str:
     if run["conclusion"] not in (*VERDICTS, "cancelled"):
         return f"{lane}: conclusion {run['conclusion']}, nothing to record"
     issue, old = find_issue(lane)
-    if issue is None and run["conclusion"] == "success":
-        return f"{lane}: passing, no open issue"
     verdicts, errors = read_run(run)
+    if issue is None and run["conclusion"] == "success" and not open_jobs(verdicts):
+        return f"{lane}: passing, no open issue"
     if run["conclusion"] == "cancelled" and not errors:
         return f"{lane}: superseded or stopped, not a failure"
     newer = newer_runs(run)
@@ -216,7 +230,7 @@ def handle(run: dict, dry_run: bool = False) -> str:
                 continue
             if job["state"] == "failed" and SHARD.sub("", name) not in known:
                 new.append(name)
-        elif before["run"] > run["id"] or (before["state"], job["state"]) == ("advisory", "failed"):
+        elif before["run"] > run["id"]:
             continue
         jobs[name] = job
 
