@@ -25,7 +25,7 @@ encodings and APIs unchanged. It enables `graph-results` and an optional exact
 
 ## Relation
 
-`Request` binds the V3 query, `v3::Policy` (as `Policy::evaluation`), a
+`Request` binds the query, `v3::Policy` (as `Policy::evaluation`), a
 `DatasetAuthority` and a nonce. It also binds a verifier-owned table of 1–16
 `AuthorizedKey { issuer, verification_method, public_key }` entries. `Policy::new(table)`
 defaults to `Cryptosuite::EddsaRdfc2022`, hidden signatures and default V3 capacities.
@@ -130,16 +130,47 @@ boolean value, so `FILTER(!?x)` drops a row where `?x` is `"abc"^^xsd:boolean`.
 A `VERSION` declaration must be `"1.2"`. `MINUS` anywhere inside
 `EXISTS` or `NOT EXISTS` is refused, because the engine evaluates that combination
 under the 2013 substitution reading. `DESCRIBE` and dataset clauses (`FROM`,
-`FROM NAMED`) are refused, because the relation defines the dataset. `ORDER BY`
-compares two blank nodes in an unspecified order, as SPARQL allows, so a query
-should not rely on it. `authenticated_rdf::check_query` applies these
+`FROM NAMED`) are refused, because the relation defines the dataset.
+`authenticated_rdf::check_query` applies these
 rules on the host and in the guest, and `authenticated_rdf::query_shape` applies
 them, with the `GRAPH` rule above, to a protocol request.
 
 Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical
-forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal
-`HolderDeclared` authority, and only its result is kept.
+forms are kept, for example `"018"^^xsd:integer`. V5 sets
+`QueryBudget::canonical_answers`. Comparisons in FILTER and ORDER BY use UTC
+for a date or dateTime with no time zone.
+
+## SELECT results
+
+`authenticated_rdf::canonical_select(table, pattern, policy)` takes the engine
+result, outer SELECT pattern and canonicalization limits.
+
+- Without an outer `ORDER BY`, compare projected cells from left to right.
+  Unbound comes first, then blank nodes, IRIs and literals. Within a kind
+  compare canonical N-Triples with blank labels left empty. Keep duplicates.
+  Rows that differ solely in blank nodes tie. Order them by where each of
+  their nodes occurs in the table. Bounded RDFC-1.0 table labels break ties
+  that remain between nodes occurring more than once, and a table beyond its
+  limits is refused. Any other tie cannot show. This keeps the credential's
+  label order out of the bag. The output byte limit always applies.
+- With `ORDER BY`, keep the engine's sequence. It compares key values in
+  the requested directions, then projected terms in ascending order. When
+  every key ties and only blank nodes differ, the credential's own labels
+  decide the order. That order is visible.
+- After ordering, scan rows and then columns in projection order. Give each
+  new blank node the next label starting at `_:b0`. Reuse it across the table.
+
+On the host, `authenticated_rdf::check_select(&query, &variables, &rows)`
+checks the parsed projection, unique names, row widths, canonical term
+spellings, lowercase language tags and first-use labels. `SELECT *` lists
+names in code-point order. The check accepts either order for rows that
+differ only in blank nodes. It checks adjacent rows for
+bags and for `ORDER BY` on projected variables. An expression or a hidden
+key leaves only the order check to the method's evidence.
+`check_select_with_method_order` leaves the order of every `ORDER BY` query to
+that evidence. Use it for a method that declares its own sequence, such as the
+exact method.
 
 ## Commitment and journal
 

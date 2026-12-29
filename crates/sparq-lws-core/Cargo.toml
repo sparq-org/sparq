@@ -269,7 +269,7 @@ sparq-policy = { path = "../sparq-policy", optional = true }
 # Native-only, like the ODRL gate: the wasm request core keeps them out of its graph.
 sparq-solid = { path = "../sparq-solid", optional = true }
 sparq-trust = { path = "../sparq-trust", optional = true }
-# Behind `trust-graph` only: `tests/lws_trust_admit.rs` MINTS the issuer-signed credential the
+# Behind `trust-graph` only: `tests/suite/lws_trust_admit.rs` MINTS the issuer-signed credential the
 # seam admits (a real RDFC-1.0 commitment, so the negative cases are genuinely negative), which
 # needs sparq-zk's SIGNING primitives (sparq-trust re-exports only the verify side). It is
 # already a transitive dep of sparq-trust, so the feature adds no crate; making it an optional

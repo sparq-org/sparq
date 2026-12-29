@@ -29,9 +29,10 @@ an oblivious sort, which this record leaves for later.
 - **Computing parties** `P0`, `P1`, `P2`. A holder may run one of them.
 - **Recipient**: gets the opened result. All three computing parties are recipients.
 
-The adversary is semi-honest. It sees everything at **at most one computing party and at any set of
+In the default mode the adversary is semi-honest. It sees everything at **at most one computing party and at any set of
 holders**, which may work together. A holder that runs a computing party counts as both. Two
-computing parties that work together learn every input.
+computing parties that work together learn every input. The optional [checked mode](#checked-mode)
+is designed for one computing party that deviates.
 
 The parties trust holders to supply well-formed input and consistent identities. A holder that breaks this
 rule can change the result. The parties also trust the network links to be private and
@@ -462,7 +463,8 @@ that case and variables shared only with later blocks. Registers are numbered in
 order, with those of EXISTS and NOT EXISTS after all others. The identity register takes
 no extra input. `SumQuery::table` describes its key last on the fact table.
 
-Filters take the effective boolean value of SPARQL 1.2. A `VERSION` other than "1.2" is refused.
+Filters take the effective boolean value of SPARQL 1.2 and read a date or dateTime
+without a time zone as UTC. A `VERSION` other than "1.2" is refused.
 
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in
@@ -727,6 +729,123 @@ Each takes six planes and 41 table words. The two sides each send seven count
 words per target. Including the two summands and the public opening gives
 `124G + 2P(64)` words.
 
+## Checked mode
+
+The optional plan line `security checked` selects a second protocol for the same inputs and the same answer.
+Without the line nothing changes. The code is in `three_party/checked` and `three_party/proof`. It is
+experimental and nobody outside the project has reviewed it.
+
+### What it is designed to give
+
+The attacker controls **at most one computing party**, together with any number of holders and recipients, and may
+deviate in any way. The recipient gets the answer that belongs to the shares the holders sent, or the run stops
+before the answer opens. Whether and where a run stops depends only on what the attacker did.
+
+It does not cover:
+
+- two computing parties that work together;
+- a holder that gives wrong data or a wrong encoding. The parties check ranges, permutations and equal
+  copies, not the meaning. An amount above the plan's limit goes unnoticed, and an opened total can then
+  tell such a holder which of its keys the others have. The input proof is the tool against this;
+- fairness and a guaranteed answer. The attacker can always stop the run, and can keep an opened answer from others;
+- the error terms of [Failure](#failure), which stay. In addition a cheating dealer can write zero as `p` when it shares the bits
+  of a summand. That changes the bit of a group with probability at most `2/p`.
+
+### Idea
+
+Everything that a computing party `C` uses is also known to one of the other two: each input part, each seed and
+each message it received. So all messages of `C` are a fixed function of data that the other two hold between
+them. After the last computing round `C` proves to both that it sent exactly these messages. This is a distributed
+zero-knowledge proof [16, 17], which is short compared with the run (see [Batches](#the-proof)).
+
+Every relation is written as a sum of products `x·y`, where one verifier knows `x` and the other knows `y`, plus
+terms that one of them computes alone. Two identities do most of the work. If one verifier has a bit `b1` and the
+other has `b2`, then `b1 ⊕ b2 = b1 + b2 − 2 b1 b2` is a bit in every field. And a permutation can move to the
+coefficients: `Σ_j α_j x[s[j]] = Σ_l α_{s⁻¹(l)} x[l]`.
+
+### The proof
+
+Each party makes two proofs for the whole run: one over `GF(2^128)` for binary steps, one over
+`GF(p²)` for the others. `V1 = C+1` and `V2 = C−1` are the verifiers. The statement is `⟨P, Q⟩ = Z1 + Z2`, where `V1` knows
+`P, Z1` and `V2` knows `Q, Z2`. Independent random coefficients join all relations into it.
+
+- **Binding.** `C` sends each verifier a salted hash of its whole link with the other verifier, in both directions. Each
+  verifier checks the hash of its own link. The coefficients come from the plan digest, the input commitments, the
+  field, the number of `C` and both hashes.
+- **Folding.** Cut `P` and `Q` into `k` blocks and take `p(X) = Σ_a X^a P_a` and `q(X) = Σ_b X^(k−1−b) Q_b`. The coefficient of
+  `X^(k−1)` in `⟨p, q⟩` is `⟨P, Q⟩`. `C` shares the other `2k−2` coefficients, `V2`'s shares from their seed. The next challenge is a hash
+  over the previous one and these messages. Each verifier folds its own vector. Repeat until one element is left. One
+  fold in each proof takes more blocks, 64 for the tables and ten for the digits of pair amounts, all others take two.
+- **Batches.** The vectors are never in memory as a whole. A fold works on one batch of rows at a time: all other rows count
+  as part of a single block whose partner is zero, so they only pick up a known factor. A batch is generated
+  from the tape, folded to one element and dropped. There is still one claim and one pair of pads, but there are more folds than
+  without batches: `log2 S` for each batch of `S` rows, and `log2` of the number of batches at the end. `S` is a power of two, at least
+  `2^17`. It grows with the input so that a proof has at most about 97, 65 or 33 batches, depending on the number of rows. So the size of a
+  proof grows with the input up to that limit and with `log2 S` beyond it.
+- **Pads.** `P` ends in `(π, 0)` and `Q` in `(0, θ)`, with `π` and `θ` from the seeds that `C` shares with `V1` and `V2`. The product
+  doesn't change and the last elements are uniform for the other verifier.
+- **Check.** The verifiers exchange their last element, their share of the claim and the last challenge. Both check them.
+
+A false statement passes with probability at most `(4 + Σ(2k−2)) / |K|` for each try at the hash, which is
+modelled as a random oracle. The sum goes over all folds of all batches. Two of the four come from the coefficients that join the relations: each is one random element or a
+product of two, and no two relations share the same product. The limits on the number of batches keep the bound below `2^-110`.
+
+The arithmetic uses carry-less multiplication and 512-bit integer instructions where the processor has them, chosen at run time. The
+portable code gives the same results and is tested against them.
+
+### Steps that differ
+
+| Step | Difference |
+|---|---|
+| Setup | two rounds: commitments to fresh seed contributions, then the contributions and the input commitments, which are compared before any other message |
+| Binary product | messages of the same number and size, but the products are in `GF(2^64) = GF(2)[x]/(x^64 + x^4 + x^3 + x + 1)`, the subfield of `GF(2^128)`. A product is again zero exactly when a factor is |
+| Zero test | tables on 16, four and one groups of four bits, and only XOR; four rounds instead of three |
+| Amounts for pairs | the dealer also sends its masked summand and carries, a side its low bits and quotient, all as XOR shares; amounts have at most 53 bits |
+| Map | party `C` also shares its intermediate column: one more vector |
+| Threshold, group presence | the dealer shares the bits of its target; tables on pairs of bits (equal, greater); four rounds before the opening |
+| Total | the shares are first remasked, one round |
+| End | three rounds: the proofs, the check values, the opening |
+
+The extra shares that only the proof needs travel with the proofs. An opened value comes from two parties. The recipient stops if they
+differ.
+
+### Rules against leaks through a stop
+
+Checks that come after an error can reveal a secret if two honest parties compare values that the error
+made different [18]. The protocol follows these rules.
+
+1. Every message up to the check values is masked by a number that its receiver doesn't know, or is a hash with a secret
+   256-bit salt. If a value is split for the two verifiers, the part sent to one is masked by the seed that `C` shares with the other. The plan
+   alone fixes how much of each seed a step uses.
+2. The statement of an honest party says that it computed its messages from what it really received. It is
+   true for *every* message of the right length and range that the attacker can send. See below.
+3. Both holders of a value got it from one message between them, from their seed, or compared it first.
+4. A verifier takes the challenge only from the prover's messages.
+5. Before the proof no honest party rejects a value that it computed from received messages and its own data.
+   It reduces or cuts the value and goes on. Checks on a received message alone are fine, because its sender
+   knows the result.
+
+A corrupted party gets check values only about the proof of an honest party, from the other honest one. The last
+element there is uniform for it, and the share of the claim follows from that element and data it has. The check
+about its own proof goes between the two honest parties. So public coefficients are enough.
+
+**Why rule 2 holds.** This carries the argument: if a received message could make an honest statement false, the share
+of the claim would contain an error that depends on secrets. The relations for XOR shares and tables hold for any bits. Those for products and
+sums hold for any field elements. Table indices are groups of four bits, and maps are checked with the input. The only relation over the
+integers is the one for pair amounts. With an amount width `a`, prover and verifiers both cut each received share to its width before they
+use it. Then `X + 2^M o(t)` lies between zero and `(a+1) 2^M`, where `M = a+1`, so the quotient always fits its bits. The tests replace each kind of message by random
+words and require that both honest proofs pass at every verifier and only the attacker's fails.
+
+At the opening every part has to arrive from both other parties. A missing copy stops the run like a different one.
+
+A stopped run may start again with new seeds. The error terms count for each attempt, so a deployment should limit the attempts.
+
+### Memory and tests
+
+A party keeps what it received until the proof. It drops its own proof-only messages once they are sent. The tests predict the words of every round from the public sizes
+and compare them with the measured ones. They change messages of each step and party and require a stop before
+the opening. They also compare the vectors of prover and verifiers with a slow reference.
+
 ## Messages of a holder and the relation `Enc`
 
 A proof that a holder's input follows from its credentials has to speak about what it sent. This section
@@ -932,7 +1051,7 @@ computing party misses one stage.
 
 - **Oblivious sort** for keys that no holder knows, and for hidden group keys: shuffle with three
   random permutations, then sort in the open by comparison bits.
-- **Input that proves itself** and **active security**: out of scope here, see
+- **Two deviating parties, fairness and guaranteed output**: out of scope here, see
   [`mpc-malicious-security-design.md`](./mpc-malicious-security-design.md).
 
 ## References
@@ -970,3 +1089,9 @@ The numbered references cover sharing, binning, reordering and related systems.
 15. M. Dietzfelbinger, C. Weidling. Balanced allocation and dictionaries with tightly packed
     constant size bins. Theoretical Computer Science 380(1–2), 2007, pp. 47–68.
     <https://www.sciencedirect.com/science/article/pii/S0304397507001570>
+16. Boneh, Boyle, Corrigan-Gibbs, Gilboa, Ishai. Zero-Knowledge Proofs on Secret-Shared Data via Fully
+    Linear PCPs. CRYPTO 2019. <https://doi.org/10.1007/978-3-030-26954-8_3>
+17. Boyle, Gilboa, Ishai, Nof. Practical Fully Secure Three-Party Computation via Sublinear Distributed <!-- privacy-claims-allow: title of a cited paper -->
+    Zero-Knowledge Proofs. CCS 2019. <https://doi.org/10.1145/3319535.3363227>
+18. Brüggemann, Schneider. When Trying to Catch Cheaters Breaks the MPC. EUROCRYPT 2026, LNCS 16543,
+    pp. 457–487. <https://eprint.iacr.org/2026/234>

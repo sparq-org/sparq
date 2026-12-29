@@ -1,4 +1,4 @@
-//! ORDER BY on plain variables, sorted by one integer per row and column.
+//! ORDER BY uses one integer key per row for each stored or computed column.
 //!
 //! The general sort in `modifiers` builds every key of every row and compares through them.
 //! Here each column gets a `u64` that never contradicts the full comparison: a smaller key
@@ -7,6 +7,7 @@
 //! ones. With a row limit, the rows past the cutoff are dropped before the others are sorted.
 //!
 //! The order is exactly that of [`cmp_sort_cells`], with ties kept in input order.
+use super::borrowed::Computed;
 use super::modifiers::reorder_rows;
 use super::*;
 use sparq_core::temporal::TemporalKind;
@@ -51,11 +52,40 @@ enum Body<'a> {
     Text(Text<'a>),
 }
 
+/// Stored columns stay in the input table. Computed columns retain the exact value of each row.
+enum Source<'a> {
+    Stored(usize),
+    Computed(Vec<Computed<'a>>),
+}
+
+#[derive(Clone, Copy)]
+enum Cell<'a> {
+    Id(Id),
+    Computed(&'a Computed<'a>),
+}
+
+impl Cell<'_> {
+    /// Skip a run only if equality is certain. Equal floating images can hide different digits.
+    fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Cell::Id(a), Cell::Id(b)) => a == b,
+            (Cell::Computed(Computed::Value(a)), Cell::Computed(Computed::Value(b))) => {
+                match (a, b) {
+                    (Value::Num(Num::Int(x)), Value::Num(Num::Int(y))) => x == y,
+                    (Value::Unbound | Value::Error, Value::Unbound | Value::Error) => true,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Column<'a> {
     graph: &'a Graph,
     local: &'a LocalVocab<'a>,
     rows: &'a [Row],
-    col: usize,
+    source: &'a Source<'a>,
     desc: bool,
     /// For each rank, the leading bytes most of the column's texts share. They would fill the
     /// key without telling rows apart.
@@ -91,12 +121,25 @@ fn text_key(shared: &[u8], [head, tail]: Text) -> u64 {
 }
 
 impl<'a> Column<'a> {
-    fn new(graph: &'a Graph, local: &'a LocalVocab<'a>, rows: &'a [Row], col: usize, desc: bool) -> Self {
-        let mut column = Column { graph, local, rows, col, desc, shared: Default::default() };
+    fn new(
+        graph: &'a Graph,
+        local: &'a LocalVocab<'a>,
+        rows: &'a [Row],
+        source: &'a Source<'a>,
+        desc: bool,
+    ) -> Self {
+        let mut column = Column {
+            graph,
+            local,
+            rows,
+            source,
+            desc,
+            shared: Default::default(),
+        };
         // Any choice of shared bytes keeps the keys in order, so a sample will do.
         let mut texts: [Vec<Text>; OTHER as usize + 1] = Default::default();
-        for row in rows.iter().step_by(rows.len().div_ceil(64).max(1)) {
-            if let Some((rank, Body::Text(text))) = column.read(row[col]) {
+        for row in (0..rows.len()).step_by(rows.len().div_ceil(64).max(1)) {
+            if let Some((rank, Body::Text(text))) = column.read(column.cell(row as u32)) {
                 texts[rank as usize].push(text);
             }
         }
@@ -104,18 +147,21 @@ impl<'a> Column<'a> {
         column
     }
 
-    fn id(&self, row: u32) -> Id {
-        self.rows[row as usize][self.col]
+    fn cell(&self, row: u32) -> Cell<'a> {
+        match self.source {
+            Source::Stored(col) => Cell::Id(self.rows[row as usize][*col]),
+            Source::Computed(values) => Cell::Computed(&values[row as usize]),
+        }
     }
 
     fn key(&self, row: u32) -> Option<u64> {
-        let key = self.term_key(self.id(row))?;
+        let key = self.cell_key(self.cell(row))?;
         Some(if self.desc { !key } else { key })
     }
 
     /// Never decreases along the order of `cmp_sort_cells`.
-    fn term_key(&self, id: Id) -> Option<u64> {
-        let (rank, body) = self.read(id)?;
+    fn cell_key(&self, cell: Cell<'a>) -> Option<u64> {
+        let (rank, body) = self.read(cell)?;
         let body = match body {
             Body::Unbound => 0,
             Body::Number(f) => number_key(f) >> (64 - BODY),
@@ -125,15 +171,42 @@ impl<'a> Column<'a> {
         Some(rank << BODY | body)
     }
 
-    /// A term's rank and what decides its order within that rank. `None` if it has no key.
-    fn read(&self, id: Id) -> Option<(u64, Body<'a>)> {
+    /// A computed or query-local term needs no dictionary lookup.
+    fn term(&self, cell: Cell<'a>) -> Option<&'a Term> {
+        match cell {
+            Cell::Id(id) => is_local(id).then(|| self.local.term(id)),
+            Cell::Computed(Computed::Value(Value::Term(term))) => Some(term),
+            Cell::Computed(_) => None,
+        }
+    }
+
+    /// Return the rank and tie breaker, or decline a cell without a key.
+    fn read(&self, cell: Cell<'a>) -> Option<(u64, Body<'a>)> {
         #[cfg(test)]
         READS.set(READS.get() + 1);
-        if id == NO_ID {
-            return Some((0, Body::Unbound));
-        }
-        let (value, datatype, tagged) = if is_local(id) {
-            match self.local.term(id) {
+        let id = match cell {
+            Cell::Id(NO_ID) | Cell::Computed(Computed::Value(Value::Unbound | Value::Error)) => {
+                return Some((0, Body::Unbound))
+            }
+            Cell::Computed(Computed::Text(text, lang)) => {
+                return Some((
+                    if lang.is_some() { LANG } else { STRING },
+                    Body::Text([text.as_bytes(), &[]]),
+                ))
+            }
+            Cell::Computed(Computed::Iri(iri)) => {
+                return Some((IRI, Body::Text([iri.as_bytes(), &[]])))
+            }
+            Cell::Computed(Computed::Value(Value::Num(n))) => {
+                return Some((NUMERIC, Body::Number(n.f64())))
+            }
+            Cell::Computed(Computed::Value(Value::Bool(_))) => return None,
+            Cell::Computed(Computed::Value(Value::Term(_))) => NO_ID,
+            Cell::Id(id) => id,
+        };
+        let term = self.term(cell);
+        let (value, datatype, tagged) = if let Some(term) = term {
+            match term {
                 Term::NamedNode(n) => return Some((IRI, Body::Text([n.as_str().as_bytes(), &[]]))),
                 Term::BlankNode(b) => return Some((BLANK, Body::Text([b.as_str().as_bytes(), &[]]))),
                 Term::Literal(l) => (l.value(), l.datatype().as_str(), l.language().is_some()),
@@ -162,9 +235,9 @@ impl<'a> Column<'a> {
         if datatype == xsd::BOOLEAN.as_str() {
             return None;
         }
-        let time = match is_local(id) {
-            true => ExactTemporal::of_lit(value, datatype),
-            false => temporal_of_id(self.graph, id),
+        let time = match term {
+            Some(_) => ExactTemporal::of_lit(value, datatype),
+            None => temporal_of_id(self.graph, id),
         };
         if let Some(t) = time {
             let kind = match t.kind {
@@ -173,10 +246,18 @@ impl<'a> Column<'a> {
             };
             return Some((LITERAL + kind as u64, Body::Time(t)));
         }
-        // Computed numbers, the few that no cache holds, and other or ill-formed literals.
-        let term = sort_cell_term(self.graph, self.local, id);
-        if term.literal_kind() == LiteralKind::Numeric {
-            return Some((NUMERIC, Body::Number(term.as_f64().unwrap_or(f64::NAN))));
+        // Numbers outside the cache still need a numeric key. Invalid literals keep their text.
+        let stored;
+        let value = match cell {
+            Cell::Computed(Computed::Value(value)) => value,
+            Cell::Computed(_) => unreachable!("text already has a key"),
+            Cell::Id(id) => {
+                stored = sort_cell_term(self.graph, self.local, id);
+                &stored
+            }
+        };
+        if value.literal_kind() == LiteralKind::Numeric {
+            return Some((NUMERIC, Body::Number(value.as_f64().unwrap_or(f64::NAN))));
         }
         Some((OTHER, text))
     }
@@ -184,17 +265,17 @@ impl<'a> Column<'a> {
     /// Sorts rows whose keys are equal by the values behind them, each read once.
     fn sort_ties(&self, entries: &mut [Entry], sort: Sort, start: u32, ties: &mut Vec<Run>) -> Result<(), Stop> {
         // Often it is one term that repeats, and the rows already are in input order.
-        let first = self.id(entries[0].1);
-        if entries[1..].iter().all(|e| self.id(e.1) == first) {
+        let first = self.cell(entries[0].1);
+        if entries[1..].iter().all(|e| self.cell(e.1).same(first)) {
             if !sort.last {
                 ties.push((start, entries.len() as u32));
             }
             return Ok(());
         }
         // Equal keys mean equal ranks.
-        let body = |row| self.read(self.id(row)).map(|(_, body)| body).ok_or(None);
+        let body = |row| self.read(self.cell(row)).map(|(_, body)| body).ok_or(None);
         match body(entries[0].1)? {
-            Body::Unbound => unreachable!("one id"),
+            Body::Unbound => unreachable!("one value"),
             Body::Time(_) => {
                 let times = read_all(entries, sort.limits, |row| match body(row)? {
                     Body::Time(t) => Ok(t),
@@ -217,16 +298,38 @@ impl<'a> Column<'a> {
                 }
                 let texts = read_all(entries, sort.limits, |row| {
                     let text = text(row)?;
-                    Ok((text_key(&shared, text), self.id(row), text))
+                    Ok((text_key(&shared, text), self.cell(row), text))
                 })?;
-                let cmp = |a: &(u64, Id, Text), b: &(u64, Id, Text)| {
-                    a.0.cmp(&b.0).then_with(|| if a.1 == b.1 { Ordering::Equal } else { cmp_joined(a.2, b.2) })
+                let cmp = |a: &(u64, Cell, Text), b: &(u64, Cell, Text)| {
+                    a.0.cmp(&b.0).then_with(|| {
+                        if a.1.same(b.1) {
+                            Ordering::Equal
+                        } else {
+                            cmp_joined(a.2, b.2)
+                        }
+                    })
                 };
                 self.sort_values(entries, texts, cmp, sort, start, ties)
             }
+            Body::Number(_) if matches!(self.source, Source::Computed(_)) => {
+                // The exact integer or decimal is still in the value. Only a floating tie
+                // needs the same exact comparison as the general sort.
+                let numbers = read_all(entries, sort.limits, |row| match self.cell(row) {
+                    Cell::Computed(Computed::Value(value)) => {
+                        Ok((value.as_f64().ok_or(None)?, value))
+                    }
+                    _ => Err(None),
+                })?;
+                let cmp = |(x, a): &(f64, &Value), (y, b): &(f64, &Value)| {
+                    number_key(*x)
+                        .cmp(&number_key(*y))
+                        .then_with(|| a.exact_cmp(b).unwrap_or(Ordering::Equal))
+                };
+                self.sort_values(entries, numbers, cmp, sort, start, ties)
+            }
             Body::Number(_) => {
                 let numbers = read_all(entries, sort.limits, |row| match body(row)? {
-                    Body::Number(f) => Ok((f, self.digits(self.id(row)))),
+                    Body::Number(f) => Ok((f, self.digits(self.cell(row)))),
                     _ => Err(None),
                 })?;
                 self.sort_values(entries, numbers, cmp_numbers, sort, start, ties)
@@ -278,17 +381,14 @@ impl<'a> Column<'a> {
 
     /// The digits of an integer or decimal that its float may round away. A small integer and
     /// a float or double have none: the float is their value.
-    fn digits(&self, id: Id) -> Option<Digits<'a>> {
-        let (value, datatype) = if dict::is_inline(id) {
-            return None;
-        } else if is_local(id) {
-            let Term::Literal(l) = self.local.term(id) else { return None };
-            (l.value(), l.datatype().as_str())
-        } else {
-            match self.graph.dict().term_parts(id) {
+    fn digits(&self, cell: Cell<'a>) -> Option<Digits<'a>> {
+        let (value, datatype) = match (self.term(cell), cell) {
+            (Some(Term::Literal(l)), _) => (l.value(), l.datatype().as_str()),
+            (None, Cell::Id(id)) if !dict::is_inline(id) => match self.graph.dict().term_parts(id) {
                 dict::TermParts::Lit { value, datatype, .. } => (value, datatype),
                 _ => return None,
-            }
+            },
+            _ => return None,
         };
         let rounded = datatype == xsd::DOUBLE.as_str() || datatype == xsd::FLOAT.as_str();
         if rounded { None } else { split_decimal(value) }
@@ -361,15 +461,19 @@ fn has_key(graph: &Graph, local: &LocalVocab, id: Id) -> bool {
         return true;
     }
     if is_local(id) {
-        return match local.term(id) {
-            Term::Literal(l) => l.datatype() != xsd::BOOLEAN,
-            Term::Triple(_) => false,
-            _ => true,
-        };
+        return term_has_key(local.term(id));
     }
     match graph.dict().term_parts(id) {
         dict::TermParts::Lit { datatype, .. } => datatype != xsd::BOOLEAN.as_str(),
         dict::TermParts::Triple(_) => false,
+        _ => true,
+    }
+}
+
+fn term_has_key(term: &Term) -> bool {
+    match term {
+        Term::Literal(l) => l.datatype() != xsd::BOOLEAN,
+        Term::Triple(_) => false,
         _ => true,
     }
 }
@@ -512,8 +616,8 @@ fn for_runs(
     slices.try_fold(Default::default(), polled).map(|(ties, _)| ties)
 }
 
-/// Sorts the rows, or picks the first `limit` in order. `false` leaves them to the general
-/// path: another expression may fail, or give a new value each time it is evaluated.
+/// Sort the rows or select the first `limit` in order. Leave expressions that can return
+/// a boolean or a different value on each call to the general evaluator.
 pub(super) fn try_order_ids(
     graph: &Graph,
     local: &LocalVocab,
@@ -526,15 +630,59 @@ pub(super) fn try_order_ids(
         return Ok(false);
     }
     // A column that is never bound, or that an earlier key has settled, orders nothing.
-    let mut cols: Vec<(usize, bool)> = Vec::new();
+    let mut keys = SmallVec::<[(&CompiledExpr, bool); 4]>::new();
+    let mut stored = SmallVec::<[usize; 4]>::new();
     let mut seen = FxHashSet::default();
     for (desc, e) in order {
         match e {
-            CompiledExpr::Var(Some(col)) if seen.insert(*col) => cols.push((*col, *desc)),
-            CompiledExpr::Var(_) => {}
+            CompiledExpr::Var(Some(col)) if !seen.insert(*col) => continue,
+            CompiledExpr::Var(Some(col)) => stored.push(*col),
+            CompiledExpr::Var(None) => continue,
+            e if computed::order_key(e) => {}
             _ => return Ok(false),
         }
+        keys.push((e, *desc));
     }
+    // For a stored-only sort the first column checks itself as it makes its keys. If a
+    // computed column follows, check even the first column before doing any evaluation.
+    let computed = keys.len() - stored.len();
+    let check = if computed == 0 {
+        stored.get(1..).unwrap_or_default()
+    } else {
+        &stored
+    };
+    if !all_have_keys(graph, local, &b.rows, check)? {
+        return Ok(false);
+    }
+    let Some(cols) = budget::with_computed_scratch(computed != 0, || {
+        let mut bytes = None;
+        if computed != 0 && budget::replanned() {
+            budget::check_with_width(n, 1)?;
+            let slots = computed
+                .saturating_mul(n)
+                .saturating_mul(size_of::<Computed>());
+            bytes = Some(slots);
+            budget::charge_scratch(slots);
+            budget::check(0)?;
+        }
+        let mut cols = Vec::with_capacity(keys.len());
+        for (e, desc) in keys {
+            let source = match e {
+                CompiledExpr::Var(Some(col)) => Source::Stored(*col),
+                e => {
+                    let Some(values) = evaluate_column(graph, local, b, e, &mut bytes)? else {
+                        return Ok(None);
+                    };
+                    Source::Computed(values)
+                }
+            };
+            cols.push((source, desc));
+        }
+        Ok(Some(cols))
+    })?
+    else {
+        return Ok(false);
+    };
     let limit = limit.unwrap_or(n).min(n);
     let mut entries: Vec<Entry> = (0..n as u32).map(|i| (0, i)).collect();
     match sort_columns(graph, local, &b.rows, &cols, &mut entries, limit) {
@@ -547,39 +695,82 @@ pub(super) fn try_order_ids(
     Ok(true)
 }
 
-/// Sorts `entries` by each column in turn, looking only at the rows that still tie.
+fn all_have_keys(
+    graph: &Graph,
+    local: &LocalVocab,
+    rows: &[Row],
+    cols: &[usize],
+) -> Result<bool, String> {
+    if cols.is_empty() {
+        return Ok(true);
+    }
+    let limits = budget::snapshot();
+    let check = |block: &[Row]| {
+        poll(&limits)?;
+        block
+            .iter()
+            .all(|row| cols.iter().all(|&col| has_key(graph, local, row[col])))
+            .then_some(())
+            .ok_or(None)
+    };
+    #[cfg(feature = "parallel")]
+    let checked = if rows.len() >= PAR_THRESHOLD {
+        use rayon::prelude::*;
+        rows.par_chunks(computed::BLOCK).try_for_each(check)
+    } else {
+        rows.chunks(computed::BLOCK).try_for_each(check)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let checked = rows.chunks(computed::BLOCK).try_for_each(check);
+    match checked {
+        Ok(()) => Ok(true),
+        Err(None) => Ok(false),
+        Err(Some(why)) => Err(budget::worker_error(why)),
+    }
+}
+
+fn evaluate_column<'a>(
+    graph: &'a Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    e: &'a CompiledExpr,
+    bytes: &mut Option<usize>,
+) -> Result<Option<Vec<Computed<'a>>>, String> {
+    let eval = |row: &Row| eval_computed(graph, local, b, row, e);
+    let mut values = Vec::with_capacity(b.rows.len());
+    let taken = computed::evaluate(&b.rows, eval, bytes, |value, live| {
+        // A later column might never see this row during the sort, even if it has no key.
+        match &value {
+            Computed::Value(Value::Bool(_)) => return false,
+            Computed::Value(Value::Term(t)) if !term_has_key(t) => return false,
+            _ => {}
+        }
+        if let Some(bytes) = live {
+            *bytes = bytes.saturating_add(value.heap_bytes());
+        }
+        values.push(value);
+        true
+    })?;
+    Ok(taken.then_some(values))
+}
+
+/// Only rows that still tie need the next column.
 fn sort_columns(
     graph: &Graph,
     local: &LocalVocab,
     rows: &[Row],
-    cols: &[(usize, bool)],
+    cols: &[(Source, bool)],
     entries: &mut [Entry],
     limit: usize,
 ) -> Result<(), Stop> {
     let limits = &budget::snapshot();
-    // The first column's keys show at once whether it has them all. For the others, sorting
-    // the first would be wasted if they do not.
-    let later = cols.get(1..).unwrap_or_default();
-    let has_keys = |row: &Row| later.iter().all(|&(col, _)| has_key(graph, local, row[col]));
-    #[cfg(feature = "parallel")]
-    let all = if rows.len() >= PAR_THRESHOLD {
-        use rayon::prelude::*;
-        rows.par_iter().all(has_keys)
-    } else {
-        rows.iter().all(has_keys)
-    };
-    #[cfg(not(feature = "parallel"))]
-    let all = rows.iter().all(has_keys);
-    if !all {
-        return Err(None);
-    }
     let mut runs: Vec<Run> = vec![(0, entries.len() as u32)];
-    for (i, &(col, desc)) in cols.iter().enumerate() {
+    for (i, (source, desc)) in cols.iter().enumerate() {
         if runs.is_empty() {
             break;
         }
         poll(limits)?;
-        let column = Column::new(graph, local, rows, col, desc);
+        let column = Column::new(graph, local, rows, source, *desc);
         let sort = Sort { limit, limits, last: i + 1 == cols.len() };
         let ties = for_runs(entries, &runs, limits, |start, run, ties| sort_keys(run, &column, sort, start, ties))?;
         runs = for_runs(entries, &ties, limits, |start, run, ties| column.sort_ties(run, sort, start, ties))?;
@@ -596,5 +787,34 @@ thread_local! {
 
 #[cfg(test)]
 pub(super) fn term_key_for_test(graph: &Graph, local: &LocalVocab, rows: &[Row], id: Id) -> Option<u64> {
-    Column::new(graph, local, rows, 0, false).term_key(id)
+    Column::new(graph, local, rows, &Source::Stored(0), false).cell_key(Cell::Id(id))
+}
+
+/// Check the runtime guard independently of the static restriction on result types.
+#[cfg(test)]
+#[test]
+fn a_computed_boolean_or_triple_cannot_be_hidden_in_a_later_key() {
+    let graph = Graph::load_str(
+        "<urn:s> <urn:p> true, <<( <urn:x> <urn:p> 1 )>> .",
+        "turtle",
+    )
+    .unwrap();
+    let local = LocalVocab::for_dataset(&graph);
+    let mut b = Bindings::unsorted(
+        vec![Variable::new_unchecked("x")],
+        vec![Row::from_slice(&[NO_ID]); 300],
+    );
+    let read = |b: &Bindings, e| {
+        evaluate_column(&graph, &local, b, &e, &mut None)
+            .unwrap()
+            .is_some()
+    };
+    assert!(read(&b, CompiledExpr::Var(Some(0))));
+    assert!(!read(&b, CompiledExpr::BoundCol(Some(0))));
+    #[cfg(feature = "parallel")]
+    b.rows.resize(PAR_THRESHOLD, Row::from_slice(&[NO_ID]));
+    for t in graph.iter_ids() {
+        b.rows.last_mut().unwrap()[0] = t[2];
+        assert!(!read(&b, CompiledExpr::Var(Some(0))));
+    }
 }

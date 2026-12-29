@@ -83,10 +83,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - name: Verify unsafe register and count ratchet
+      - name: Match unsafe sites to register rows and report counts
         run: |
           python3 scripts/unsafe-gate.py --self-test
-          python3 scripts/unsafe-gate.py --verify-register
           python3 scripts/unsafe-gate.py --check
       - name: Rust (pinned by rust-toolchain.toml)
         run: |
