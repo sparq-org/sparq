@@ -66,7 +66,13 @@ fn pattern(rng: &mut SplitMix64, depth: u8) -> String {
 
 fn select(rng: &mut SplitMix64, body: &str, index: u8) -> String {
     let mode = ["", "DISTINCT", "REDUCED"][rng.below(3) as usize];
-    let suffix = ["", "GROUP BY ?s", "GROUP BY ?s HAVING (BOUND(?s))"][rng.below(3) as usize];
+    let suffix = match rng.below(5) {
+        0 => String::new(),
+        1 => "GROUP BY ?s".to_owned(),
+        2 => "GROUP BY ?s HAVING (BOUND(?s))".to_owned(),
+        3 => format!("GROUP BY (STR(?v) AS ?g{index}) ?s ?g{index}"),
+        _ => format!("GROUP BY ?s (?v AS ?g{index}) (STR(?g{index}) AS ?h{index}) ?h{index} ?g{index}"),
+    };
     let projection = if rng.below(2) == 0 {
         String::new()
     } else {

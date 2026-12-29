@@ -138,7 +138,13 @@ mod tests {
             "SELECT ?b ?a { BIND(1 AS ?a) BIND(?a + 1 AS ?b) }",
             "SELECT (?x AS ?a) (?a + 1 AS ?b) { ?x ?p ?y } GROUP BY ?x",
             "SELECT ?x ?b { BIND(?x AS ?a) BIND(?a AS ?b) }",
-            "SELECT ?x WHERE { ?x ?p ?o } GROUP BY (STR(?o) AS ?x)",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY (STR(?o) AS ?k)",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY (?x AS ?k)",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY (STR(?x) AS ?k) ?k",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY (STR(?x) AS ?k) ?p ?k (STR(?k) AS ?l) ?k",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY ?x (?x AS ?k) (STR(?k) AS ?l) (?l AS ?m)",
+            "SELECT ?k WHERE { ?x ?p ?o } GROUP BY (?x AS ?k) ?k (?k AS ?l)",
+            "SELECT ?l WHERE { ?x ?p ?o } GROUP BY (?x AS ?k) (?o AS ?l) HAVING(?k = ?l)",
             "SELECT ?x WHERE { ?x ?p ?o } GROUP BY (STR(?o) AS ?k) ?x (STR(?x) AS ?z)",
         ] {
             query(text);

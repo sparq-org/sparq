@@ -2108,7 +2108,8 @@ fn take_extensions<'a>(
         expression,
     } = *child
     {
-        let Some(index) = columns[..end].iter().rposition(|v| v == variable) else {
+        // An alias must be new where it is introduced. Repeated columns read it later.
+        let Some(index) = columns.iter().position(|v| v == variable).filter(|&i| i < end) else {
             break;
         };
         if !accepts(variable, expression) {
