@@ -1,0 +1,9 @@
+PREFIX wsdbm: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX sorg: <http://schema.org/>
+PREFIX gr: <http://purl.org/goodrelations/>
+PREFIX rev: <http://purl.org/stuff/rev#>
+PREFIX foaf: <http://xmlns.com/foaf/>
+PREFIX dc: <http://purl.org/dc/terms/>
+PREFIX og: <http://ogp.me/ns#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?s WHERE { ?s rev:rating ?r BIND(xsd:integer(?r) AS ?n) FILTER((?n + 1) * 2 > 12) }

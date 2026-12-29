@@ -1,0 +1,4 @@
+PREFIX w: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX s: <http://schema.org/>
+PREFIX f: <http://xmlns.com/foaf/>
+SELECT ?u ?country WHERE { ?u (s:nationality|w:gender) ?country . VALUES ?country { w:Country3 } }

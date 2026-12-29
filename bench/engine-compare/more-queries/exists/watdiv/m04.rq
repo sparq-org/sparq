@@ -1,0 +1,10 @@
+PREFIX w: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX sorg: <http://schema.org/>
+PREFIX foaf: <http://xmlns.com/foaf/>
+PREFIX og: <http://ogp.me/ns#>
+PREFIX rev: <http://purl.org/stuff/rev#>
+PREFIX gr: <http://purl.org/goodrelations/>
+PREFIX dc: <http://purl.org/dc/terms/>
+PREFIX gn: <http://www.geonames.org/ontology#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+SELECT ?a ?b WHERE { ?a sorg:jobTitle ?j . ?a w:follows ?b . ?b sorg:nationality w:Country3 FILTER NOT EXISTS { ?b w:follows ?a } }

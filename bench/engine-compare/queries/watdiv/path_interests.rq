@@ -1,0 +1,4 @@
+PREFIX w: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX s: <http://schema.org/>
+PREFIX f: <http://xmlns.com/foaf/>
+SELECT ?u ?item WHERE { ?u (w:likes|w:subscribes) ?item . ?u w:userId "9990320" }

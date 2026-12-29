@@ -1,0 +1,9 @@
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX dc: <http://purl.org/dc/elements/1.1/>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX swrc: <http://swrc.ontoware.org/ontology#>
+PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+PREFIX bench: <http://localhost/vocabulary/bench/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?i (COUNT(*) AS ?n) WHERE { ?p foaf:name ?n1 BIND(SUBSTR(?n1, 1, 1) AS ?i) } GROUP BY ?i ORDER BY ?i

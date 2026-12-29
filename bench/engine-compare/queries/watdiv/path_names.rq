@@ -1,0 +1,4 @@
+PREFIX w: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX s: <http://schema.org/>
+PREFIX f: <http://xmlns.com/foaf/>
+SELECT ?u ?name WHERE { ?u (f:givenName|f:familyName) ?name . ?u w:userId "9990320" } ORDER BY ?u ?name

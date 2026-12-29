@@ -1,0 +1,4 @@
+PREFIX w: <http://db.uwaterloo.ca/~galuc/wsdbm/>
+PREFIX s: <http://schema.org/>
+PREFIX f: <http://xmlns.com/foaf/>
+SELECT ?u ?place WHERE { ?u s:nationality+ ?place . ?u w:userId "4172125" }

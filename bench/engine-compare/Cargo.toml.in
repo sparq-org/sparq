@@ -1,0 +1,14 @@
+[workspace]
+[package]
+name = "compare"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+spargebra = { package = "sparq-spargebra", path = "@SPARQ@/vendor/spargebra", features = ["sparql-12", "sep-0006"] }
+sparq-core = { path = "@SPARQ@/crates/sparq-core", features = ["mmap", "untrusted-rdf"] }
+sparq-engine = { path = "@SPARQ@/crates/sparq-engine", features = ["dp-planner", "algebra-rewrite", "value-join"] }
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
