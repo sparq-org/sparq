@@ -43,6 +43,7 @@ thread_local! {
     static ASK_WITNESS: Cell<bool> = const { Cell::new(false) };
     static PROBE_EDGES: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PUSHED: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -454,9 +455,6 @@ fn execute_component_join(
         if parts.iter().all(Option::is_some) {
             break;
         }
-        if trace::enabled() {
-            JOIN_TRACE.with_borrow_mut(|joins| joins.last_mut().unwrap().leading = true);
-        }
         let mut blocks = Vec::with_capacity(parts.len());
         for (i, part) in parts.iter().enumerate() {
             blocks.push(match part {
@@ -465,7 +463,10 @@ fn execute_component_join(
             });
         }
         if blocks.iter().all(|b| !b.rows.is_empty()) {
-            let found = join_components(graph, local, &plan, blocks, cap, ask)?;
+            if trace::enabled() {
+                JOIN_TRACE.with_borrow_mut(|joins| joins.last_mut().unwrap().leading = true);
+            }
+            let found = join_components(graph, local, &plan, blocks, cap, ask, true)?;
             if found.rows.len() >= cap {
                 return Ok(found);
             }
@@ -478,6 +479,7 @@ fn execute_component_join(
         parts.into_iter().flatten().collect(),
         cap,
         ask,
+        false,
     )
 }
 
@@ -524,6 +526,7 @@ fn leading_block(
 /// Merges the relations along the equality edges, then multiplies any left over.
 /// An edge inside one merged relation is only rechecked by the residual filters,
 /// which run on the output of the last step. `cap` also applies to that step.
+/// A `trial` that reaches a row or byte limit returns the rows found so far.
 fn join_components(
     graph: &Graph,
     local: &LocalVocab,
@@ -531,6 +534,7 @@ fn join_components(
     parts: Vec<Rc<Bindings>>,
     cap: usize,
     ask: bool,
+    trial: bool,
 ) -> Result<Bindings, String> {
     let ComponentJoin {
         residual,
@@ -542,9 +546,13 @@ fn join_components(
     let mut relations: Vec<_> = parts.into_iter().map(Some).collect();
     let mut steps = relations.len() - 1;
     loop {
+        // Smallest inputs first, so the order of the filters cannot decide
+        // whether an intermediate result fits the budget.
+        let size = |v| relations[relation_of[var_comp[v]]].as_ref().map_or(0, |r| r.rows.len());
         let edge = edges
             .iter()
-            .find(|(a, b)| relation_of[var_comp[a]] != relation_of[var_comp[b]]);
+            .filter(|(a, b)| relation_of[var_comp[a]] != relation_of[var_comp[b]])
+            .min_by_key(|(a, b)| size(a).saturating_mul(size(b)));
         let (l, r) = match edge {
             Some((a, b)) => (relation_of[var_comp[a]], relation_of[var_comp[b]]),
             None => {
@@ -596,6 +604,7 @@ fn join_components(
             (&[][..], usize::MAX)
         };
         let mut out = JoinOutput::new(graph, local, vars, filters, cap);
+        out.trial = trial;
         match on {
             Some(on) => value_join(&left, &right, on, &mut out)?,
             None => product(&left, &right, &mut out)?,
@@ -1036,6 +1045,8 @@ struct JoinOutput<'a> {
     /// so charging them all bounds the work as well as the output.
     pairs: usize,
     limited: bool,
+    /// Stop at a row or byte limit instead of failing.
+    trial: bool,
     polls: usize,
 }
 
@@ -1061,6 +1072,7 @@ impl<'a> JoinOutput<'a> {
             kept: vec![],
             pairs: 0,
             limited: budget::working_set_limited(),
+            trial: false,
             polls: 0,
         }
     }
@@ -1083,7 +1095,9 @@ impl<'a> JoinOutput<'a> {
     fn next_pair(&mut self) -> Result<bool, String> {
         let next = self.pairs.saturating_add(1);
         if self.limited && !budget::fits(next, self.pending.vars.len()) {
-            if self.cap != usize::MAX && !self.pending.rows.is_empty() && self.flush()? {
+            if self.trial
+                || (self.cap != usize::MAX && !self.pending.rows.is_empty() && self.flush()?)
+            {
                 return Ok(false);
             }
             budget::check_with_width(next, self.pending.vars.len())?;
@@ -1096,6 +1110,8 @@ impl<'a> JoinOutput<'a> {
     /// Adds a pair that is already counted. `true` once the cap is reached.
     #[inline]
     fn push(&mut self, left: &Row, right: &Row) -> Result<bool, String> {
+        #[cfg(test)]
+        PUSHED.set(PUSHED.get() + 1);
         let mut row = left.clone();
         row.extend_from_slice(right);
         self.pending.rows.push(row);
@@ -1222,7 +1238,7 @@ fn value_join(
         }
     }
 
-    if out.limited && out.cap == usize::MAX {
+    if out.limited && !out.trial && out.cap == usize::MAX {
         table.check_fanout(left, lc, out)?;
     }
     hard.reverse();
@@ -2339,9 +2355,11 @@ mod tests {
                     (rows_budget(199), "max-rows"),
                 ] {
                     let before = fired();
+                    PUSHED.set(0);
                     let err = query_with_budget(&g, &q, &budget).unwrap_err();
                     assert!(err.contains(cause), "{err}");
                     assert!(fired() > before);
+                    assert_eq!(PUSHED.get(), 0, "refused before building rows");
                 }
                 assert!(query_with_budget(&g, &q, &rows_budget(40_000)).is_ok());
             }
@@ -2517,6 +2535,54 @@ mod tests {
             3
         );
         assert!(query_with_budget(&g, &q.replace(" LIMIT 3", ""), &rows_budget(1200)).is_err());
+    }
+
+    #[test]
+    fn leading_blocks_that_reach_a_budget_leave_the_answer_to_the_full_join() {
+        // The match lies past the first block of ?b. The full join reaches it with
+        // its first ?a, but the two blocks have more pairs than the budget.
+        let g = two_sides(5000, |_| "1".into(), |_| "1".into());
+        let filter = "FILTER(?b = ex:r4000 || ?a = ?b)";
+        let q = format!("{PFX} ASK {{ {TWO_SIDES} {filter} }}");
+        let r = query_with_budget(&g, &q, &rows_budget(20_000)).unwrap();
+        assert_eq!(r.rows.len(), 1);
+        let q = format!("{PFX} ASK {{ {TWO_SIDES} FILTER(?a = ?b) }}");
+        assert!(query_with_budget(&g, &q, &rows_budget(20_000)).is_err());
+    }
+
+    #[test]
+    fn the_order_of_the_filters_does_not_decide_whether_a_join_fits() {
+        let mut ttl = format!("{PFX} ex:c ex:r \"2\" .\n");
+        for i in 0..300 {
+            ttl.push_str(&format!("ex:l{i} ex:p \"1\" . ex:r{i} ex:q \"1\" .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for filters in [
+            "FILTER(?x = ?y) FILTER(?y = ?z)",
+            "FILTER(?y = ?z) FILTER(?x = ?y)",
+        ] {
+            let q = format!("{PFX} SELECT * {{ ?a ex:p ?x . ?b ex:q ?y . ?c ex:r ?z {filters} }}");
+            let r = query_with_budget(&g, &q, &rows_budget(10_000)).unwrap();
+            assert!(r.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn analyze_mentions_leading_blocks_only_when_they_were_joined() {
+        // The first block of ?a holds no subject with ex:s.
+        let mut ttl = PFX.to_owned();
+        for i in 0..5000 {
+            ttl.push_str(&format!("ex:l{i} ex:p \"v{i}\" . ex:r{i} ex:q \"v{i}\" .\n"));
+        }
+        for i in 0..12_000 {
+            ttl.push_str(&format!("ex:l{} ex:s \"w{i}\" .\n", 3000 + i % 2000));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for (extra, joined) in [("", true), ("?a ex:s ?w", false)] {
+            let q = format!("{PFX} SELECT * {{ {TWO_SIDES} {extra} }} LIMIT 1");
+            let plan = crate::explain_analyze_with_budget(&g, &q, &rows_budget(1_000_000)).unwrap();
+            assert_eq!(plan.contains("joined leading blocks first"), joined, "{plan}");
+        }
     }
 
     #[test]
