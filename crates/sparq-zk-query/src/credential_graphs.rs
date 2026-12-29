@@ -421,11 +421,14 @@ mod tests {
         let key = sparq_zk::sig::SecretKey::from_seed(7);
         let source =
             "<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n";
-        let config =
-            "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
+        let config = sparq_merkle_suite::configuration(
+            sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+            &oxrdf::NamedNode::new_unchecked("urn:method"),
+            None,
+        );
         let credential = sparq_merkle_suite::poseidon::issue(
             source,
-            config,
+            &config,
             &key,
             sparq_merkle_suite::Fr::from(19u64),
         )

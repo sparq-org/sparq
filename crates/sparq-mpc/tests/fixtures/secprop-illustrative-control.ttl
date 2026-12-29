@@ -17,6 +17,7 @@
 
 mpc:illustrative-spdz-dishonest-majority
   rdfs:comment "ILLUSTRATIVE ONLY — sparq-mpc does NOT implement this. A hypothetical SPDZ-style malicious, dishonest-majority protocol, present so the secx:AdversaryModel / secx:CorruptionThreshold orders have a positive control in the admissibility tests. Selecting a dishonest-majority-malicious backend from sparq-mpc's registry is refused (MpcError::NoBackendSatisfies); the regime is deferred (bead sq-j5ok)."@en-GB ;
+  secx:doesNotAssume secx:SemiHonest , secx:HonestMajority ;
   secx:hasProperty
     [ secx:property secx:AdversaryModel ; secx:level secx:Malicious ;
       secx:assurance secx:Conjectured ] ,

@@ -417,4 +417,15 @@ mod tests {
             assert_eq!(reduce_mersenne(prod) as u128, prod % (P as u128));
         }
     }
+
+    // A non-zero multiple of P folds to P itself, which only the final subtraction turns
+    // into the canonical zero.
+    #[test]
+    fn reduce_maps_multiples_of_the_modulus_to_zero() {
+        for k in [1u64, 2, 3, 1 << 60, P - 1, P] {
+            assert_eq!(reduce_mersenne(P as u128 * k as u128), 0, "k={k}");
+        }
+        assert_eq!(reduce_mersenne(P as u128 + 1), 1);
+        assert_eq!(reduce_mersenne(P as u128 - 1), P - 1);
+    }
 }

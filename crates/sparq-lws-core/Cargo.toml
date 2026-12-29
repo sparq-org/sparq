@@ -14,6 +14,7 @@ publish = false
 
 [dependencies]
 sparq-lws-blob-key = { path = "../sparq-lws-blob-key" }
+sparq-control-name = { path = "../sparq-control-name" }
 futures-util = "0.3"
 # HTTP framework: axum on hyper 1.x + tokio (spike §4). The closest structural analogue to the
 # framework-agnostic LDP handler seam in prod-solid-server. The `ws` feature enables the
@@ -150,10 +151,9 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # sq-r1ei8: the query-only Solid endpoint is a separately removable
-# surface. All three direct dependency edges stay inactive in the core tier.
+# surface. Both direct dependency edges stay inactive in the core tier.
 form_urlencoded = { version = "1", optional = true }
 spargebra = { workspace = true, optional = true }
-async-lock = { version = "3", optional = true }
 # Cryptographically-strong OS randomness for the unique-per-write blob-key suffix (the root fix that
 # retires the deterministic-key race class — see `store::CompositeStore::mint_blob_key`). `getrandom`
 # is the de-facto OS-RNG crate and is ALREADY resolved in the non-dev tree (transitively via
@@ -426,7 +426,6 @@ embedded-sparq = ["dep:sparq-core", "dep:sparq-engine", "dep:fs4"]
 # protocol parser, and engine dependencies are all compiled out together; this
 # is independent of `embedded-sparq`, which remains an internal LDP store backend.
 sparql-endpoint = [
-    "dep:async-lock",
     "dep:form_urlencoded",
     "dep:spargebra",
     "dep:sparq-core",
