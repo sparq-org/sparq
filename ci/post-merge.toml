@@ -186,6 +186,7 @@ paths = [
   "crates/sparq-substrate/**",
   "proof-methods/**",
   "crates/sparq-zk-exact/**",
+  "crates/sparq-whir/**",
   "crates/sparq-merkle-suite/**",
   "crates/sparq-zk-query/**",
   "crates/sparq-zkrdf/**",
