@@ -7,6 +7,7 @@ Hermetic: a small in-memory GitHub answers in place of `gh`.
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -25,7 +26,7 @@ import ci_report_finding  # noqa: E402
 import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
-from lib import bot_issues  # noqa: E402
+from lib import bot_issues, post_merge  # noqa: E402
 
 REAL_GH = bot_issues.gh
 yaml = yaml_or_local_skip()
@@ -43,6 +44,15 @@ def job(name, conclusion, *errors, step=None):
     return {"name": name, "conclusion": conclusion, "errors": errors, "step": step}
 
 
+NOW = datetime(2026, 12, 30, 12, tzinfo=timezone.utc)
+
+
+class FixedClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
 class GitHub:
     """Enough of the REST API for nightly_alert, two items to a page."""
 
@@ -50,6 +60,7 @@ class GitHub:
         self.runs, self.jobs, self.issues, self.comments = {}, {}, [], []
         self.refuse = set()  # path suffixes of writes that fail
         self.commenter = bot_issues.BOT
+        self.asked = []  # the listings of issues that were read
 
     def run(self, run_id, conclusion, *jobs, attempt=1, lane="kani.yml", listed=True,
             event="schedule"):
@@ -57,6 +68,7 @@ class GitHub:
         run = {"id": run_id, "run_attempt": attempt, "conclusion": conclusion, "event": event,
                "path": f".github/workflows/{lane}", "workflow_id": lane.split(".")[0],
                "created_at": f"2026-12-{run_id:02}T03:17:00Z", "head_sha": "0" * 40,
+               "updated_at": f"2026-12-{run_id:02}T05:00:00Z",
                "html_url": f"https://x.test/{run_id}"}
         if listed:
             self.runs[run_id] = run
@@ -94,8 +106,16 @@ class GitHub:
     def listing(self, path, query):
         match path.split("/"):
             case ["issues"]:
-                assert "state=open" in query
-                return self.issues[::-1]  # newest first, like GitHub
+                self.asked.append(path)
+                closed = "state=closed" in query
+                assert closed or "state=open" in query
+                return [i for i in self.issues[::-1]  # newest first, like GitHub
+                        if (i.get("state") == "closed") is closed]
+            case ["actions", "runs"]:
+                assert "branch=main&event=workflow_dispatch&status=completed" in query
+                since = query.split("created=%3E%3D")[1].split("&")[0]
+                return [r for r in reversed(self.runs.values())
+                        if r["event"] == "workflow_dispatch" and r["created_at"] >= since]
             case ["issues", number, "comments"]:
                 return [{"user": {"login": self.commenter}, "body": body}
                         for n, body in self.comments if n == int(number)]
@@ -106,7 +126,7 @@ class GitHub:
                 assert "branch=main&status=completed" in query
                 since = query.split("created=%3E%3D")[1].split("&")[0]
                 return [r for r in reversed(self.runs.values())
-                        if r["workflow_id"] == lane and r["created_at"] >= since]
+                        if r["workflow_id"] == lane.split(".")[0] and r["created_at"] >= since]
             case ["actions", "runs", number, "jobs"]:
                 return [{"id": int(number) * 100 + i, "name": j["name"],
                          "conclusion": j["conclusion"],
@@ -410,6 +430,96 @@ class Cancelled(AlertCase):
                         event="workflow_dispatch")
         self.handle(1, "failure", job("a", "failure"), lane="kani.yml")
         self.assertIn("is failing on `main`", self.body)
+        self.handle(3, "success", job("a", "success"), lane="kani.yml",
+                    event="workflow_dispatch")
+        self.assertIn("is failing on `main`", self.body)
+        self.handle(4, "failure", job("b", "failure"), lane="fuzz.yml",
+                    event="workflow_dispatch")
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_a_suite_started_after_merges_files_and_clears_its_issue(self):
+        for run_id, conclusion, words in ((1, "failure", "is failing on `main`"),
+                                          (2, "success", "passes again")):
+            self.handle(run_id, conclusion, job("a", conclusion), lane="ci-main.yml",
+                        event="workflow_dispatch")
+            self.assertIn(words, self.body)
+        self.assertEqual(len(self.github.issues), 1)
+
+    def finished(self, run_id, conclusion, minutes, lane="ci-main.yml"):
+        end = NOW - timedelta(minutes=minutes)
+        self.github.run(run_id, conclusion, job("a", conclusion), lane=lane,
+                        event="workflow_dispatch").update(
+            created_at=f"{end - timedelta(hours=2):%Y-%m-%dT%H:%M:%SZ}",
+            updated_at=f"{end:%Y-%m-%dT%H:%M:%SZ}")
+
+    def catch_up(self, *runs, whole=True):
+        """`runs`: (id, conclusion, minutes since it finished); returns what was printed."""
+        for run_id, conclusion, minutes in runs:
+            self.finished(run_id, conclusion, minutes)
+        out = io.StringIO()
+        with mock.patch.object(nightly_alert, "datetime", FixedClock), \
+                contextlib.redirect_stdout(out):
+            self.assertIs(nightly_alert.catch_up(), whole)
+        return out.getvalue()
+
+    def test_the_catch_up_records_a_failure_that_no_alert_recorded(self):
+        self.catch_up((29, "failure", 45))
+        self.assertIn("`ci-main.yml` is failing on `main`.", self.body)
+        self.assertEqual(self.catch_up(), "")  # recorded now
+        self.catch_up((30, "success", 40))
+        self.assertIn("passes again", self.body)
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_the_catch_up_judges_a_suite_by_its_newest_verdict(self):
+        out = self.catch_up((28, "failure", 100), (29, "success", 45), (30, "cancelled", 40))
+        self.assertEqual(out.count("ci-main.yml:"), 2, out)  # not the older failure
+        self.assertEqual(self.github.issues, [])
+
+    def test_the_catch_up_leaves_fresh_and_old_runs_alone(self):
+        self.assertEqual(self.catch_up((29, "failure", 10)), "")
+        self.assertEqual(self.catch_up((29, "failure", 25 * 60)), "")
+        self.assertEqual(self.catch_up((29, "success", 3 * 60)), "")
+        self.assertEqual(self.github.issues, [])
+
+    def test_the_catch_up_records_a_failure_after_hours_without_a_scheduled_run(self):
+        self.catch_up((29, "failure", 23 * 60))
+        self.assertIn("`ci-main.yml` is failing on `main`.", self.body)
+
+    def test_the_catch_up_does_not_reopen_a_closed_issue(self):
+        self.catch_up((29, "failure", 45))
+        self.github.issues[0]["state"] = "closed"
+        self.assertEqual(self.catch_up(), "")
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_the_catch_up_handles_the_other_suites_when_one_cannot_be_read(self):
+        listing = self.github.listing
+
+        def broken(path, query):
+            if path == "actions/runs/29/jobs":
+                raise subprocess.CalledProcessError(1, "gh")
+            return listing(path, query)
+        self.finished(28, "failure", 45, lane="js.yml")
+        self.finished(29, "failure", 45)
+        with mock.patch.object(self.github, "listing", broken):
+            self.assertIn("::error::ci-main.yml", self.catch_up(whole=False))
+        self.assertEqual(len(self.github.issues), 1)
+
+    def test_the_catch_up_reads_the_issues_once(self):
+        for run_id, lane in enumerate(("js.yml", "gui.yml", "python.yml", "ci-main.yml"), 26):
+            self.finished(run_id, "success" if run_id < 29 else "failure", 45, lane=lane)
+        self.catch_up()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertEqual(self.github.asked, ["issues", "issues"])  # the open and the closed ones
+
+    def test_the_catch_up_opens_one_issue_for_two_failures(self):
+        self.finished(28, "failure", 100)
+        self.github.run(29, "cancelled", job("slow", "cancelled", self.TIMEOUT),
+                        lane="ci-main.yml", event="workflow_dispatch").update(
+            created_at=f"{NOW - timedelta(hours=2):%Y-%m-%dT%H:%M:%SZ}",
+            updated_at=f"{NOW - timedelta(minutes=45):%Y-%m-%dT%H:%M:%SZ}")
+        self.catch_up()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertIn("`slow`", self.body)
 
     def test_a_job_timeout_is_a_failure_although_github_says_cancelled(self):
         self.handle(1, "cancelled", job("slow", "cancelled", self.TIMEOUT))
@@ -626,16 +736,6 @@ class Finding(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     OWN_ISSUE = {"dependency-monitoring"}  # keeps its advisories in an issue it maintains
-    # Watched although they are neither scheduled nor one of the release suites: each runs
-    # on a push to main, can fail there, and reaches nobody otherwise. A reason per entry,
-    # so the list cannot grow by accident.
-    ALSO_WATCHED = {
-        "docs-quality": "holds the checker tests for the release gate itself, and three of "
-                        "them now run unconditionally only on main",
-        "vectorized-feature-off": "a feature-off build break on main is invisible otherwise",
-        "actionlint": "a workflow this lane edits can only be linted on main after a merge",
-        "pages": "a failed site publish on main is otherwise silent",
-    }
 
     def test_every_scheduled_workflow_and_main_suite_is_watched(self):
         scheduled = {doc["name"] for doc in WORKFLOWS.values() if "schedule" in triggers(doc)}
@@ -644,9 +744,9 @@ class Wiring(unittest.TestCase):
             self.assertIn({"contents": "read", "issues": "write"}, [
                 j.get("permissions") for j in WORKFLOWS[f"{name}.yml"]["jobs"].values()])
         # The full suites moved off pull requests, so a red main push must reach an issue too.
-        suites = {WORKFLOWS[f]["name"] for f in main_health.SUITES}
+        suites = {WORKFLOWS[f]["name"] for f in {*main_health.SUITES, *post_merge.suites()}}
         self.assertGreater(len(suites), 10)
-        expected = (scheduled | suites | set(self.ALSO_WATCHED)) - self.OWN_ISSUE
+        expected = (scheduled | suites) - self.OWN_ISSUE
         watched = triggers(ALERTS)["workflow_run"]["workflows"]
         self.assertEqual(expected - set(watched), set(),
                          "a workflow is silent when it fails on main: add its name to the "
@@ -654,18 +754,6 @@ class Wiring(unittest.TestCase):
         self.assertEqual(set(watched) - expected, set(),
                          "listed, but neither scheduled nor a main suite")
         self.assertGreater(len(expected), 10)
-
-    def test_every_extra_watched_workflow_exists_and_runs_on_main(self):
-        for name, reason in self.ALSO_WATCHED.items():
-            with self.subTest(workflow=name):
-                self.assertTrue(reason.strip(), name)
-                doc = WORKFLOWS.get(f"{name}.yml")
-                self.assertIsNotNone(doc, f"{name}.yml does not exist")
-                self.assertEqual(doc["name"], name)
-                push = triggers(doc).get("push") or {}
-                self.assertIn("main", push.get("branches", []),
-                              f"{name} does not run on a push to main, so watching it is "
-                              f"pointless")
 
     def test_workflow_names_are_unique(self):
         names = [doc["name"] for doc in WORKFLOWS.values()]
@@ -678,11 +766,13 @@ class Wiring(unittest.TestCase):
         [alert] = ALERTS["jobs"].values()
         self.assertEqual(
             alert["if"],
-            'contains(fromJSON(\'["schedule", "push"]\'), github.event.workflow_run.event)')
+            'contains(fromJSON(\'["schedule", "push", "workflow_dispatch"]\'), github.event.workflow_run.event)')
         self.assertEqual(alert["permissions"], {
             "contents": "read", "actions": "read", "checks": "read", "issues": "write"})
         checkout, step = alert["steps"]
         self.assertFalse({"ref", "repository"} & set(checkout["with"]))
+        # nightly_alert.py reads ci/post-merge.toml.
+        self.assertEqual(checkout["with"]["sparse-checkout"].split(), ["ci", "scripts"])
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual(step["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
         # One group per lane, so two alerts of one lane never race and a burst of runs of the

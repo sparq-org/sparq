@@ -51,9 +51,9 @@ final-status-level = "flaky"
 # this list may stop being run before a merge. scripts/check-nextest-slow-list.py
 # proves all three stay in step, and FAILS if an entry has no reason, if the quick
 # profile's filter and this list disagree, or if `main_step` is not a step of
-# ci-main.yml, which runs on a push to main.
+# ci-main.yml, which runs on main after merges.
 #
-# An entry is justified by MEASUREMENT, not by guesswork. The two below are the tests
+# An entry is justified by MEASUREMENT, not by guesswork. Those below are the tests
 # ci-fast already segregates into a step of their own because they fork real Unix
 # processes and must run single-threaded; the quick tier is the first tier that can
 # leave them out entirely.
@@ -67,8 +67,9 @@ final-status-level = "flaky"
 # ---------------------------------------------------------------------------
 [sparq.slow-tests]
 entries = [
-  { filter = "package(=sparq-lws-core) & binary(=durable_restart)", reason = "forks a real server, SIGKILLs it and restarts it in each protocol mode; must run with --test-threads=1, so ci-fast has always run it outside nextest", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
-  { filter = "package(=sparq-lws-core) & binary(=backup_restore)", reason = "takes a backup and restores it offline against a stopped server; same single-threaded real-process constraint as durable_restart", main_step = "Durable restart, SIGKILL and offline restore (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=durable_restart)", reason = "forks a real server, SIGKILLs it and restarts it in each protocol mode; must run with --test-threads=1, so ci-fast has always run it outside nextest", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=backup_restore)", reason = "takes a backup and restores it offline against a stopped server; same single-threaded real-process constraint as durable_restart", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
+  { filter = "package(=sparq-lws-core) & binary(=lockdown)", reason = "restarts a real server on the port it released, so it runs beside the two above. That step builds default features; the key-maintenance routes are also checked in the `crypt` legs of feature-matrix.yml", main_step = "Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)" },
 ]
 
 # The quick tier. `inherits` is deliberately NOT used: the retry policy is repeated
@@ -78,7 +79,7 @@ entries = [
 retries = 2
 final-status-level = "flaky"
 # Exactly the union of the `[sparq.slow-tests]` filters above.
-default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore))'
+default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore) + package(=sparq-lws-core) & binary(=lockdown))'
 
 [profile.default-miri]
 # The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job

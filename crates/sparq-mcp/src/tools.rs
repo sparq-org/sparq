@@ -501,13 +501,11 @@ pub(crate) const COMPLETE_MAX: usize = 100;
 #[cfg(feature = "text")]
 pub const COMPLETE: ToolSpec = ToolSpec {
     name: "complete",
-    description: "Find the IRIs whose full IRI, local name (the part after the last # or /) \
-                  or label (rdfs:label, skos:prefLabel) starts with the given text, ignoring \
-                  case. Use it to turn a name into the exact IRI to put in a query. Each \
-                  candidate gives the `iri`, the lower-cased `key` that matched and its `kind` \
-                  (iri, localName or label), in key order; `truncated` says that `limit` cut \
-                  the list, so give a longer prefix. A candidate may no longer occur in any triple: \
-                  deleted IRIs stay listed.",
+    description: "Find IRIs used in default graph triples by the start of their full IRI, \
+                  local name or label (rdfs:label, skos:prefLabel), ignoring case. Blank nodes \
+                  are excluded. Each candidate gives the exact `iri` to use in a query, the \
+                  folded `key` that matched and its `kind` (iri, localName or label). Results \
+                  are in key order. If `truncated` is true, try a longer prefix.",
     input_schema: || {
         json!({
             "type": "object",
