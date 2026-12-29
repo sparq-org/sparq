@@ -218,7 +218,8 @@ fn expanded_frame(frame_doc: &Json, options: &JsonLdOptions, loader: &dyn Docume
     let expanded = Rc::new(expand(frame_doc, &fr_opts, loader)?);
     if cacheable {
         FRAME_CACHE.with(|cache| {
-            cache.borrow_mut().insert((frame_doc.clone(), options.clone(), Rc::clone(&expanded)));
+            let entry = (frame_doc.clone(), options.clone(), Rc::clone(&expanded));
+            cache.borrow_mut().insert(entry, frame_doc.size());
         });
     }
     Ok(expanded)
