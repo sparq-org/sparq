@@ -181,8 +181,8 @@ fn a_complex_filler_of_a_subclass_existential_is_matched_semantically() {
 
 #[test]
 fn rl_incompleteness_witness_is_complete_under_el() {
-    // The exact spike §1.3 ontology that OWL 2 RL classifies INCOMPLETELY. Under EL the full
-    // closure includes A ⊑ D — the subsumption RL silently omits.
+    // EL derives A ⊑ D via CR4. RL also derives it via scm-svf1 and subclass transitivity
+    // because both restrictions are present. The conjunction in spike §1.3 separates them.
     let ttl = format!(
         "{PRE}
          :A rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :B ] .

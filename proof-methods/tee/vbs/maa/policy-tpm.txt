@@ -1,0 +1,25 @@
+version=1.0;
+authorizationrules
+{
+    => permit();
+};
+issuancerules
+{
+    c:[type=="aikValidated"] => issue(type="aikValidated", value=c.value);
+    c:[type=="aikPubHash"] => issue(type="aikPubHash", value=c.value);
+    c:[type=="tpmVersion"] => issue(type="tpmVersion", value=c.value);
+    c:[type=="secureBootEnabled"] => issue(type="secureBootEnabled", value=c.value);
+    c:[type=="iommuEnabled"] => issue(type="iommuEnabled", value=c.value);
+    c:[type=="bootDebuggingDisabled"] => issue(type="bootDebuggingDisabled", value=c.value);
+    c:[type=="notSafeMode"] => issue(type="notSafeMode", value=c.value);
+    c:[type=="notWinPE"] => issue(type="notWinPE", value=c.value);
+    c:[type=="vbsEnabled"] => issue(type="vbsEnabled", value=c.value);
+    c:[type=="vbsReportPresent"] => issue(type="vbsReportPresent", value=c.value);
+    c:[type=="enclaveAuthorId"] => issue(type="enclaveAuthorId", value=c.value);
+    c:[type=="enclaveImageId"] => issue(type="enclaveImageId", value=c.value);
+    c:[type=="enclaveOwnerId"] => issue(type="enclaveOwnerId", value=c.value);
+    c:[type=="enclaveFamilyId"] => issue(type="enclaveFamilyId", value=c.value);
+    c:[type=="enclaveSvn"] => issue(type="enclaveSvn", value=c.value);
+    c:[type=="enclavePlatformSvn"] => issue(type="enclavePlatformSvn", value=c.value);
+    c:[type=="enclaveFlags"] => issue(type="enclaveFlags", value=c.value);
+};

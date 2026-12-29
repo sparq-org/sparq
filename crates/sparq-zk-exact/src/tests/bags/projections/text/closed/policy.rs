@@ -387,7 +387,7 @@ fn registered_matrix_pins_survive_closed_folding() {
         conflicting.min_credentials = minimum;
         before_preparation(&conflicting, "UnsupportedQuery");
     }
-    // Pin the v13 rows before factor ordering, then the local templates
+    // Pin the v14 rows before factor ordering, then the local templates
     // separately against ordered, arkworks-finalized rows.
     // The artifact source is the original unprefixed query in each case.
     let (mut got, mut want) = (vec![], vec![]);

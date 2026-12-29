@@ -65,6 +65,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-reason** now shares one id-level rules kernel across the opt-in
+  `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
+  rules directly and reuses N3's fast path for transitive rules. Newly derived
+  facts can bind a function output for a value check, as in exported N3. IRIs
+  beginning with `=` pass through the N3 parser. Datalog `NOT` groups stop at
+  the first match for each distinct outer key. The public APIs and compiled N3
+  limits are unchanged.
+- **zk/sparql-evaluator:** the RISC Zero SDK moves to 3.2.0, with `risc0-build` 3.0.8 and the
+  matching circuit crates. Some of the versions used before are yanked from crates.io. The guest images
+  have new identities, the backend identifiers of the zkVM methods name 3.2.0, and `r0vm` 3.2.0 is
+  required. Receipts made with an earlier version no longer verify and have to be made again.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

@@ -233,15 +233,15 @@ const EQUAL: &str = "{ :l :p ?x . :r :q ?y FILTER(?x = ?y) }";
 fn value_join_holds_its_inputs_and_keys_instead_of_the_product() {
     let g = numbers(100, 300);
     let bytes = assert_needs_rows(&g, &format!("SELECT ?x ?y WHERE {EQUAL}"), 300);
-    // Each of the 400 keys and its table entry take more than one word.
-    assert!((400 * 16..100 * 300 * 2 * 4).contains(&bytes), "{bytes}");
+    // The smaller side has an index entry of several words for each row.
+    assert!((100 * 24..100 * 300 * 2 * 4).contains(&bytes), "{bytes}");
 }
 
 #[test]
 fn every_query_form_repeats_with_the_ordinary_plan() {
-    // The product has fewer bytes than the keys of the join.
-    let g = numbers(1, 300);
-    let budget = capped(Cap::Bytes, 300 * 2 * 4);
+    // The product has fewer bytes than the index of the join.
+    let g = numbers(4, 4);
+    let budget = capped(Cap::Bytes, 4 * 4 * 2 * 4);
     let unlimited = QueryBudget::unlimited();
     let select = format!("PREFIX : <urn:> SELECT ?x ?y WHERE {EQUAL}");
     let form = |form: &str| select.replace("SELECT ?x ?y", form);
@@ -276,7 +276,7 @@ fn every_query_form_repeats_with_the_ordinary_plan() {
         assert_eq!(run(&budget), expected, "{i}");
         assert_eq!(RESTARTS.take(), 1, "{i}");
         // One byte less is too little for the ordinary plan as well.
-        let below = capped(Cap::Bytes, 300 * 2 * 4 - 1);
+        let below = capped(Cap::Bytes, 4 * 4 * 2 * 4 - 1);
         assert_eq!(
             run(&below),
             crate::with_ordinary_plans(|| run(&below)),
@@ -292,9 +292,9 @@ fn every_query_form_repeats_with_the_ordinary_plan() {
 
 #[test]
 fn explain_analyze_shows_the_plan_that_decided() {
-    let g = numbers(1, 300);
+    let g = numbers(4, 4);
     let q = format!("PREFIX : <urn:> SELECT ?x ?y WHERE {EQUAL}");
-    for (bytes, join) in [(300 * 2 * 4, false), (1 << 20, true)] {
+    for (bytes, join) in [(4 * 4 * 2 * 4, false), (1 << 20, true)] {
         let plan = crate::explain_analyze_with_budget(&g, &q, &capped(Cap::Bytes, bytes)).unwrap();
         assert_eq!(plan.contains("component value join"), join, "{plan}");
         assert_eq!(plan.matches("Plan:").count(), 1, "{plan}");
@@ -533,19 +533,31 @@ fn fast_joins_charge_their_output() {
 fn parallel_filter_retries_a_worker_value_join() {
     use super::PAR_THRESHOLD;
 
-    // Only one FILTER row evaluates the subquery. Its product fits, but
-    // the value join needs more space for keys. The outer scan has no join.
-    let g = numbers(1, PAR_THRESHOLD);
+    // Only one FILTER row evaluates the pattern. Its two parts look equally
+    // small. The product plan starts with the first small scan, and finds that
+    // :r leads to no values. The value join starts with the part of the first
+    // pattern, and has to hold the values of :l. The outer scan has no join.
+    let mut ttl = String::new();
+    for i in 0..10 {
+        writeln!(ttl, ":l :a :l{i} . :r :b :r{i} . :other :q {i}, 1{i} .").unwrap();
+    }
+    for i in 0..3 * PAR_THRESHOLD {
+        writeln!(ttl, ":l{} :p {i} .", i % 10).unwrap();
+    }
+    for i in 0..PAR_THRESHOLD {
+        writeln!(ttl, ":o :v {i} .").unwrap();
+    }
+    let g = load(ttl);
     // One computed term in the worker's local vocabulary. Charging it
     // twice would exhaust even the ordinary attempt when the worker joins.
     let text = "x".repeat(PAR_THRESHOLD * 4);
     let term = size_of::<oxrdf::Term>() + text.len() + oxrdf::vocab::xsd::STRING.as_str().len();
     let q = prepare(&format!(
-        "SELECT ?i WHERE {{ :r :q ?i
-          FILTER(IF(?i = 0, EXISTS {{ BIND('{text}' AS ?k)
-            {{ SELECT ?x ?y WHERE {EQUAL} }} }}, false)) }}"
+        "SELECT ?i WHERE {{ :o :v ?i
+          FILTER(IF(?i = 0, NOT EXISTS {{ BIND('{text}' AS ?k)
+            {{ ?s :p ?x . :r :b ?t . ?t :q ?y . :l :a ?s FILTER(?x = ?y) }} }}, false)) }}"
     ));
-    let budget = capped(Cap::Bytes, PAR_THRESHOLD * 2 * 4 + 2 * term);
+    let budget = capped(Cap::Bytes, PAR_THRESHOLD * 4 * 4 + term);
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
@@ -584,18 +596,23 @@ fn successful_workers_can_exceed_the_byte_cap_together() {
     assert_eq!(RESTARTS.take(), 1);
 }
 
-/// The left side is evaluated before a join whose keys exceed this cap.
+/// The left side is evaluated before a join whose index exceeds this cap.
 /// The ordinary product fits. A retry would run the callback twice.
 fn assert_single_evaluation(parser: spargebra::SparqlParser, left: &str, calls: &AtomicUsize) {
-    let g = numbers(1, 300);
-    let budget = capped(Cap::Bytes, 300 * 2 * 4 + 100);
+    let g = numbers(4, 4);
     for first in [left.to_owned(), format!("FILTER EXISTS {{ {left} }}")] {
         let text = format!(
             "PREFIX : <urn:> SELECT ?x WHERE {{ {{ {first} }} {{ SELECT ?x ?y WHERE {EQUAL} }} }}"
         );
         let q = PreparedQuery::from(parser.clone().parse_query(&text).unwrap());
+        // The left side can leave a term behind, which takes space as well.
+        let budget = (4 * 4 * 2 * 4..)
+            .map(|bytes| capped(Cap::Bytes, bytes))
+            .find(|budget| ordinary(&g, &q, budget).is_ok())
+            .unwrap();
+        calls.store(0, Ordering::Relaxed);
         let expected = ordinary(&g, &q, &budget).unwrap();
-        assert_eq!(expected.len(), 1);
+        assert_eq!(expected.len(), 2);
         let count = calls.swap(0, Ordering::Relaxed);
         assert_eq!(count, 1);
         assert_eq!(run(&g, &q, &budget).unwrap(), expected);

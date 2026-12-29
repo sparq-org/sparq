@@ -442,7 +442,7 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
    distinct endpoint pairs, `{0,1}` over a single predicate with no self-loop and no repeated endpoint pair); every shape that needs a holder's own
    input shared — including every non-empty private-input or batched-key sharing — fails closed
    with PRSS's `NotYetImplemented`. The coin-toss source serves every seam method. These are shape checks only: they add no VSS / consistency
-   guarantee, and nothing here is maliciously secure.
+   guarantee. These protocols assume semi-honest parties.
 
    - The **oblivious output stage** — `oblivious_join::oblivious_set_output_through`: the
      selector, tag and payload sharings via `vss_own_input`, a degree reduction of every selected

@@ -55,6 +55,19 @@ fn an_unused_row_never_joins_a_group() {
 }
 
 #[test]
+fn an_unused_row_never_joins_a_live_one() {
+    let fact = "<urn:s> <urn:payments:category> <urn:g> .\n";
+    // The multiples that unused rows take as keys on either side of a join.
+    for key in [1u64 << 20, (1 << 20) + 1] {
+        for side in [0, 3] {
+            let c = forge(1, fact, |t| t.pages[CATEGORY][0][side] = -Fr::from(key));
+            assert!(!answer("ASK { ?s :category ?g . ?g :account ?a }", &[&c]));
+            assert!(!answer("ASK { ?s :account ?g . ?s :category ?a }", &[&c]));
+        }
+    }
+}
+
+#[test]
 fn a_scoped_word_is_neither_unbound_nor_unused() {
     let fact = "<urn:s> <urn:payments:account> <urn:a> .\n";
     let regular = Imported::import(&credential(1, fact)).unwrap();
@@ -216,6 +229,7 @@ fn a_released_term_covers_its_value() {
         ("SELECT ?c { ?s :category ?c FILTER NOT EXISTS { ?t :q ?c } }", 0),
         ("SELECT DISTINCT ?o { { ?s :next ?o } UNION { ?o :returned true } }", 1),
         ("SELECT DISTINCT ?v { ?s :amount ?v }", 1),
+        ("SELECT ?v { ?s :amount ?v FILTER(?v < 10) }", 0),
         ("SELECT ?v (COUNT(*) AS ?n) { ?s :amount ?v } GROUP BY ?v", 1),
         ("SELECT ?n { ?s <https://schema.org/name> ?n } ORDER BY DESC(?n) LIMIT 1", 1),
         ("CONSTRUCT { <urn:r> <urn:o> ?o } WHERE { ?s :next ?o FILTER NOT EXISTS { ?o :returned true } }", 0),
@@ -241,6 +255,81 @@ fn a_released_term_covers_its_value() {
             // No released bag stands for the odd credential.
             let odd = Relation::select(&r, &plan, &wallet(&odd), &Inputs::default());
             assert!(!odd.is_ok_and(|p| valid(&template, p)), "{q}");
+        }
+    }
+}
+
+// The number of blank nodes, and the rows without their labels.
+fn unlabelled(rows: &[Vec<Option<Term>>]) -> (usize, Vec<Vec<Option<String>>>) {
+    let mut labels = std::collections::HashSet::new();
+    let mut rows = bag(rows);
+    for term in rows.iter_mut().flatten().flatten() {
+        if term.starts_with("_:") {
+            labels.insert(std::mem::replace(term, "_:".into()));
+        }
+    }
+    rows.sort();
+    (labels.len(), rows)
+}
+
+#[test]
+fn regular_terms_of_two_credentials_are_released() {
+    let typed = |v: &str, t: &str| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#{t}>");
+    let facts = |s: &str| {
+        let objects = [
+            typed("5", "integer"),
+            typed("5.50", "decimal"),
+            typed("05", "integer"),
+            typed("true", "boolean"),
+            typed("2009-05-23", "date"),
+            typed("2009-05-23T02:02:03+01:00", "dateTime"),
+            typed("2009-05-23T01:02:03", "dateTime"),
+            typed("PT1H", "dayTimeDuration"),
+            "\"abc\"".into(),
+            "\"abc\"@en".into(),
+            "\"a long name with a tag\"@en".into(),
+            "\"a name of many letters\"".into(),
+            "<urn:abc>".into(),
+            "_:o".into(),
+        ];
+        let rows = objects.iter().enumerate();
+        rows.map(|(i, o)| format!("<urn:{s}> <urn:p{i}> {o} .\n"))
+            .collect::<String>()
+            + &format!(
+                "<urn:{s}> <urn:payments:category> \"abc\"@en .\n\
+                 <urn:{s}> <urn:payments:account> _:q .\n\
+                 _:q <urn:payments:account> <urn:w> .\n"
+            )
+    };
+    let next = "<urn:x> <urn:payments:next> <urn:y> .\n";
+    let docs = [(1, facts("x") + next), (2, facts("y"))].map(|(i, d)| credential(i, &d));
+    let wallet = docs.each_ref().map(|d| Imported::import(d).unwrap());
+    let data = columns::dataset(&[&docs[0], &docs[1]], &[8; 32], METHOD).unwrap();
+    let nq = data.iter().map(|q| format!("{q} .\n")).collect::<String>();
+    let graph = sparq_core::Graph::load_dataset(&nq, "nquads").unwrap();
+    for q in [
+        "SELECT ?p ?o { ?s ?p ?o }",
+        "SELECT DISTINCT ?o { ?s ?p ?o }",
+        "SELECT ?p ?o { <urn:x> ?p ?o FILTER(!ISBLANK(?o)) }",
+        "SELECT ?s (YEAR(?o) AS ?y) { ?s <urn:p5> ?o }",
+        "SELECT ?a { ?s :account ?a }",
+        "SELECT ?n { ?s :next ?y OPTIONAL { ?s :amount ?n } }",
+        "SELECT ?a ?c { { ?s :next ?a } UNION { ?s :category ?c } }",
+        "SELECT ?c (COUNT(*) AS ?n) { ?s :category ?c } GROUP BY ?c",
+        "SELECT ?g (COUNT(*) AS ?n) { GRAPH ?g { ?s :category ?c } } GROUP BY ?g",
+        "CONSTRUCT { ?s <urn:c> ?o } WHERE { ?s :category ?o }",
+        "CONSTRUCT { <urn:s> <urn:c> ?o } WHERE { ?s :account ?o }",
+    ] {
+        let r = req(q, 2);
+        for order in [[0, 1], [1, 0]] {
+            let p = evaluate(&r, &order.map(|i| &wallet[i]));
+            if let Some(select) = &p.statement.release.select {
+                let plain = sparq_engine::query(&graph, &labelled(&r.query)).unwrap();
+                assert_eq!(unlabelled(&select.rows), unlabelled(&plain.rows), "{q}");
+            } else {
+                compare(&r, &graph, &p);
+            }
+            assert!(valid(&local(r.shape().unwrap()), p), "{q}");
         }
     }
 }
@@ -434,8 +523,8 @@ fn stays(q: &str, honest: &Imported, odd: &Imported) {
     let plan = r.admit(r.verification_key).unwrap();
     for slots in [[honest, odd], [odd, honest]] {
         let p = Relation::select(&r, &plan, &slots, &Inputs::default());
-        let removed = p
-            .is_ok_and(|p| p.statement.answer && valid(&local(r.shape().unwrap()), p.clone()));
+        let removed =
+            p.is_ok_and(|p| p.statement.answer && valid(&local(r.shape().unwrap()), p.clone()));
         assert!(!removed, "{q}");
     }
 }
@@ -473,8 +562,8 @@ fn no_signed_string_comes_before_the_empty_one() {
 #[test]
 fn no_signed_boolean_or_tagged_string_leaves_its_range() {
     let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
-    let [no, yes] = ["false", "true"]
-        .map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+    let [no, yes] =
+        ["false", "true"].map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
     let [empty, b, last] = ["", "b", &"\u{10ffff}".repeat(3)].map(|v| format!("\"{v}\"@en"));
     let one = Fr::from(1);
     let beyond = Fr::from(1u128 << 108);
@@ -498,4 +587,37 @@ fn no_signed_boolean_or_tagged_string_leaves_its_range() {
             stays(&q, &honest, &odd);
         }
     }
+}
+
+#[test]
+fn no_signed_tagged_string_takes_the_value_of_another() {
+    let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
+    let row = ":category ?v FILTER(?v = \"a\"@en || ?v = \"b\"@en) \
+        BIND(IF(sameTerm(?v, \"a\"@en), \"second\", \"first\") AS ?x)";
+    let q = format!(
+        "ASK {{ <urn:9> {row} MINUS {{ SELECT ?x {{ ?s {row} }} ORDER BY ?v ?x LIMIT 1 }} }}"
+    );
+    let honest = Imported::import(&credential(1, &fact(9, "\"a\"@en"))).unwrap();
+    for other in ["\"a\"@en", "\"b\"@en", "\"\"@en", "\"a\"@fr"] {
+        let regular = Imported::import(&credential(2, &fact(1, other))).unwrap();
+        assert!(!answer(&q, &[&honest, &regular]), "{other}");
+    }
+    let value = honest.table().pages[CATEGORY][0][5];
+    let odd = forge(2, &fact(1, "\"b\"@en"), |t| t.pages[CATEGORY][0][5] = value);
+    stays(&q, &honest, &odd);
+    // The tie also holds inside one credential.
+    let both = fact(9, "\"a\"@en") + &fact(1, "\"b\"@en");
+    let one = |edit: &dyn Fn(&mut Table)| {
+        let wallet = forge(1, &both, edit);
+        let r = req(&q, 1);
+        let plan = r.admit(r.verification_key).unwrap();
+        Relation::select(&r, &plan, &[&wallet], &Inputs::default())
+            .is_ok_and(|p| valid(&local(r.shape().unwrap()), p))
+    };
+    assert!(one(&|_| ()));
+    assert!(!one(&|t| {
+        for row in 0..2 {
+            t.pages[CATEGORY][row][5] = value;
+        }
+    }));
 }

@@ -54,7 +54,7 @@ reports that bincode is unmaintained and has no patched version; it does not
 report a vulnerability. This does not establish that every use is safe.
 
 The locked `bincode 1.3.3` paths include `sparq-hdt -> hdt 0.7.3 -> qwt 0.4.0`
-and the detached evaluator host's `risc0-zkvm 3.0.6/client` feature. The nested
+and the detached evaluator host's `risc0-zkvm 3.2.0/client` feature. The nested
 guest graph has no bincode. This was checked against the locked metadata and
 the exact registry source, rather than inferred from the prior HDT-only note.
 
@@ -62,10 +62,10 @@ Sparq's host explicitly constructs `ExternalProver`. Its ordinary `prove` respon
 passes through `ApiClient::prove` and protobuf decoding. The same SDK's
 `DefaultProver` uses bincode RPC, API asset conversions serialize receipts with
 bincode, and prover server/session paths deserialize assets or stored segments.
-The reviewed SDK source is the registry release whose VCS metadata names commit
+The SDK source was reviewed at the 3.0.6 registry release, whose VCS metadata names commit
 `8c215e2f4ccdd935f0517bf05d90f1ae032840a9` (`risc0/zkvm`), including
 `src/host/client/prove/{external,default}.rs`, `src/host/api/{client,convert,server}.rs`
-and `src/host/server/session.rs`. These paths do not establish an attacker-controlled
+and `src/host/server/session.rs`. These files are unchanged in 3.2.0. These paths do not establish an attacker-controlled
 bincode input in Sparq's normal presentation verifier, but they do invalidate a
 blanket statement that the dependency is only internal qwt code or unreachable.
 

@@ -11,7 +11,8 @@ pub(super) fn open(
     op: &Transform,
     columns: &Columns,
     live: &Bit,
-    roots: &[Wire],
+    root: &Wire,
+    registry: bool,
     rows: &[Triple],
 ) -> Result<Vec<Vec<Wire>>> {
     let view = op.view();
@@ -35,7 +36,12 @@ pub(super) fn open(
         images.push(words[start..].to_vec());
     }
     if !cs.is_none() {
-        sponge(&words)?.conditional_enforce_equal(&roots[PAGES.len() + index], live)?;
+        let digest = if registry {
+            chain(&words[3..])?
+        } else {
+            sponge(&words)?
+        };
+        digest.conditional_enforce_equal(root, live)?;
     }
     Ok(images)
 }
