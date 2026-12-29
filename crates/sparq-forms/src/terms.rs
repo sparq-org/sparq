@@ -15,6 +15,11 @@ impl TermRef {
     /// triple-term text that is not exactly one RDF 1.2 triple term, or an
     /// unknown `kind`.
     pub fn to_term(&self) -> Result<Term, String> {
+        if self.kind != "literal"
+            && (self.language.is_some() || self.direction.is_some() || self.datatype.is_some())
+        {
+            return Err("Only literals can have a language, direction or datatype".into());
+        }
         match self.kind.as_str() {
             "iri" => NamedNode::new(&self.value)
                 .map(Term::from)
@@ -30,8 +35,36 @@ impl TermRef {
         }
     }
 
+    /// A reified triple can mention the very same nodes as the rest of the form.
+    pub(crate) fn map_blank_nodes(&mut self, mut map: impl FnMut(&str) -> String) {
+        if self.kind == "bnode" {
+            self.value = map(&self.value);
+        } else if self.kind == "triple" && self.value.contains("_:") {
+            let Ok(mut term) = self.to_term() else { return };
+            let mut current = &mut term;
+            while let Term::Triple(triple) = current {
+                if let NamedOrBlankNode::BlankNode(node) = &mut triple.subject {
+                    *node = BlankNode::new_unchecked(map(node.as_str()));
+                }
+                current = &mut triple.object;
+            }
+            if let Term::BlankNode(node) = current {
+                *node = BlankNode::new_unchecked(map(node.as_str()));
+            }
+            self.value = term.to_string();
+        }
+    }
+
     fn to_literal(&self) -> Result<Literal, String> {
         if let Some(language) = &self.language {
+            let expected = if self.direction.is_some() {
+                RDF_DIR_LANG_STRING
+            } else {
+                RDF_LANG_STRING
+            };
+            if self.datatype.as_deref().is_some_and(|dt| dt != expected) {
+                return Err("The datatype does not match the language and direction".into());
+            }
             let direction = match self.direction.as_deref() {
                 None => {
                     return Literal::new_language_tagged_literal(&self.value, language)

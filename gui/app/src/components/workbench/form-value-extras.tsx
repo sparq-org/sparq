@@ -35,13 +35,19 @@ export function ValueAnnotations({ field, value, position, onChange, onRemove, r
 }) {
   const annotations = value.annotations ?? [];
   const canAdd = onChange && field.annotation_shape && !value.placeholder;
-  if (annotations.length === 0 && !canAdd) return null;
+  const missing = field.annotation_required && !value.placeholder && annotations.length === 0;
+  if (annotations.length === 0 && !canAdd && !missing) return null;
   const of = `${field.label} value ${position}`;
   return (
     <div className="ml-2 space-y-1.5 border-l-2 pl-2" data-form-annotations>
+      {missing ? <p className="text-xs text-muted-foreground">This value needs an annotation.</p> : null}
       {annotations.map((annotation, index) => {
         const { focus, label } = annotation;
         const name = label ?? (focus.kind === "bnode" ? null : termLabel(focus));
+        // The host hides the current link in the Other properties group.
+        const shared = annotation.groups.some((group) => group.fields.some((field) =>
+          field.path === "<http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies>" &&
+          field.values.length > (group.kind === "other" ? 0 : 1)));
         return (
           <section
             key={termKey(focus)} aria-label={`Annotation ${index + 1} of ${of}`}
@@ -62,7 +68,12 @@ export function ValueAnnotations({ field, value, position, onChange, onRemove, r
                 </Button>
               ) : null}
             </div>
-            {annotation.groups.length > 0 ? (
+            {shared ? (
+              <p className="text-xs text-muted-foreground" data-shared-annotation>
+                This annotation also describes another triple. Removing it here keeps its other fields.
+              </p>
+            ) : null}
+            {annotation.groups.length > 0 || annotation.validation?.length ? (
               <div className="mt-1.5">
                 {renderForm(annotation, annotation.mode, onChange && ((next) =>
                   onChange(annotations.map((other) => (other === annotation ? next : other)))))}
@@ -116,18 +127,21 @@ export function ComputedValues({ computed }: { computed: Computed }) {
   );
 }
 
-/** Creates an unnamed node, as an instance of a class the field's sh:class allows. */
-export function CreateNode({ field, accessible, onCreate }: {
+/** Creates a resource of a class the field allows. */
+export function CreateNode({ field, named, accessible, onCreate }: {
   field: FormField;
+  named: boolean;
   accessible: React.AriaAttributes;
   onCreate: (value: FormValue) => void;
 }) {
   const [picked, setPicked] = React.useState("");
+  const [iri, setIri] = React.useState("");
   const { classes, cut } = field.instantiable ?? { classes: [], cut: false };
   if (field.instantiable && classes.length === 0) {
     return (
       <p className="py-1.5 text-xs text-muted-foreground" data-form-no-class {...accessible}>
-        Nothing can be created here: every class this field allows is abstract.
+        {cut ? "No concrete class was found before the search limit."
+          : "Nothing can be created here. This field has no concrete class."}
       </p>
     );
   }
@@ -135,6 +149,13 @@ export function CreateNode({ field, accessible, onCreate }: {
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-center gap-1.5">
+        {named ? (
+          <input
+            className="h-8 min-w-0 flex-1 rounded-md border bg-background px-2 text-xs"
+            placeholder="IRI for the new resource" aria-label={`New ${field.label} IRI`}
+            spellCheck={false} value={iri} onChange={(event) => setIri(event.currentTarget.value)}
+          />
+        ) : null}
         {classes.length > 1 ? (
           <select
             className="h-8 min-w-0 max-w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -149,11 +170,14 @@ export function CreateNode({ field, accessible, onCreate }: {
               </option>
             ))}
           </select>
+        ) : choice ? (
+          <span className="text-xs" title={choice.class.value}>{choice.label ?? termLabel(choice.class)}</span>
         ) : null}
         <Button
           type="button" variant="outline" size="sm"
+          disabled={named && !iri.trim()}
           onClick={() => onCreate({
-            term: newBlankNode(),
+            term: named ? { kind: "iri", value: iri.trim() } : newBlankNode(),
             ...(choice ? { instance_of: choice.class } : {}),
           })}
           data-create-node {...accessible}

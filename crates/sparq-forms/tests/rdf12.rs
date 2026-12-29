@@ -717,3 +717,299 @@ proptest! {
         prop_assert_eq!(count(&after, "?r ex:source ?s FILTER NOT EXISTS { ?r rdf:reifies ?t }"), 0);
     }
 }
+
+#[test]
+fn a_required_annotation_is_reported_at_the_asserted_value() {
+    let shapes = graph(&SHAPES.replace(
+        "sh:reifierShape",
+        "sh:reificationRequired true ; sh:reifierShape",
+    ));
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:salary 100 .
+        ex:r rdf:reifies <<( ex:alice ex:salary 200 )>> ; ex:source "HR" ."#,
+    );
+    let mut missing = edit(&data, &shapes, |_| {}).description;
+    let salary = field(&mut missing, "Salary");
+    assert!(salary.annotation_required);
+    assert_eq!(salary.values.len(), 1);
+    assert!(salary.values[0].annotations.is_empty());
+    assert_eq!(salary.validation.len(), 1);
+    let hint = &salary.validation[0];
+    assert!(hint
+        .source_component
+        .ends_with("ReifierShapeConstraintComponent"));
+    assert_eq!(hint.value.as_ref(), Some(&salary.values[0].term));
+
+    let mut example = form(&graph(ALICE), &shapes);
+    let annotation = annotations(&mut example, "Salary").remove(0);
+    let fixed = edit(&data, &shapes, |form| {
+        field(form, "Salary").values[0].annotations.push(annotation);
+    });
+    assert_eq!(fixed.guard.unwrap().resolved, 1);
+    let after = apply(&data, &fixed.update.unwrap());
+    let removed = edit(&after, &shapes, |form| {
+        field(form, "Salary").values[0].annotations.clear()
+    });
+    assert!(!removed.guard.unwrap().passes);
+    assert_eq!(
+        count(&after, "ex:r rdf:reifies <<( ex:alice ex:salary 200 )>>"),
+        1
+    );
+}
+
+#[test]
+fn an_applicable_shape_names_and_edits_an_existing_annotation() {
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        ex:Source sh:targetNode ex:r ; sh:property [ sh:path ex:by ; sh:name "Author" ;
+            dash:propertyRole dash:LabelRole ] .
+        ex:PersonShape sh:property [ sh:path ex:part ; sh:name "Part" ; sh:node ex:Source ] ."#
+    ));
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:friend ex:bob ; ex:part ex:p .
+        ex:p ex:by "Editor" . ex:r rdf:reifies <<( ex:alice ex:friend ex:bob )>> ; ex:by "Writer" ."#,
+    );
+    let mut derived = form(&data, &shapes);
+    let part = &field(&mut derived, "Part").values[0];
+    assert_eq!(part.label.as_deref(), Some("Editor"));
+    assert_eq!(
+        part.nested.as_ref().unwrap().label.as_deref(),
+        Some("Editor")
+    );
+    assert!(field(&mut derived, "Friend").annotation_shape.is_none());
+    let mut annotation = annotations(&mut derived, "Friend").remove(0);
+    assert_eq!(annotation.label.as_deref(), Some("Writer"));
+    assert!(field(&mut annotation, "Author").editable);
+    let mut result = edit(&data, &shapes, |form| {
+        let annotation = &mut field(form, "Friend").values[0].annotations[0];
+        set(annotation, "Author", &[text("Reader")]);
+    });
+    assert_eq!(
+        annotations(&mut result.description, "Friend")[0]
+            .label
+            .as_deref(),
+        Some("Reader")
+    );
+    assert_eq!(
+        count(
+            &apply(&data, &result.update.unwrap()),
+            r#"ex:r ex:by "Reader""#
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_declared_replacement_moves_the_annotation_in_the_preview_and_commit() {
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        ex:PersonShape sh:property [ sh:path ex:code ; sh:name "Code" ; sh:maxLength 3 ;
+            dash:suggestionGenerator [ a dash:SPARQLUpdateSuggestionGenerator ;
+              sh:update """DELETE {{ $focusNode $predicate $value }}
+                           INSERT {{ $focusNode $predicate "new" }} WHERE {{}}""" ] ] ."#
+    ));
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:code "original" .
+        ex:r rdf:reifies <<( ex:alice ex:code "original" )>> ; ex:source "HR" ."#,
+    );
+    let mut current = edit(&data, &shapes, |_| {}).description;
+    let suggestion = &field(&mut current, "Code").validation[0].suggestions[0];
+    assert_eq!(suggestion.kind, SuggestionKind::SparqlUpdate);
+    let edit = FormEdit {
+        patch: suggestion.changes.clone(),
+        ..FormEdit::default()
+    };
+    let result = send(
+        &data,
+        &shapes,
+        &edit,
+        &ReviewOptions {
+            rederive: true,
+            ..common::guarded()
+        },
+    );
+    assert_eq!(suggestion.changes, result.changes);
+    for update in [
+        suggestion.update.as_ref().unwrap(),
+        result.update.as_ref().unwrap(),
+    ] {
+        let after = apply(&data, update);
+        assert_eq!(
+            count(
+                &after,
+                r#"ex:r rdf:reifies <<( ex:alice ex:code "new" )>> ; ex:source "HR""#
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_read_only_annotation_does_not_offer_a_declared_repair() {
+    let shapes = graph(&format!(
+        r#"{SHAPES}
+        ex:Source sh:targetNode ex:r ; sh:property [ sh:path ex:by ; sh:minCount 1 ;
+            dash:suggestionGenerator [ a dash:SPARQLUpdateSuggestionGenerator ;
+              sh:update "INSERT {{ <urn:other> <urn:name> 'other' }} WHERE {{}}" ] ] ."#
+    ));
+    let data = graph(
+        r#"ex:alice a ex:Person ; ex:nick "Al" .
+        ex:r rdf:reifies <<( ex:alice ex:nick "Al" )>> ; ex:source "HR" ."#,
+    );
+    let mut derived = edit(&data, &shapes, |_| {}).description;
+    let hint = &annotations(&mut derived, "Nick")[0].validation[0];
+    assert!(hint.suggestions.is_empty());
+}
+
+#[test]
+fn an_excess_computed_field_explains_why_it_has_no_results() {
+    let mut ttl = "ex:S a sh:NodeShape ; sh:targetNode ex:alice .".to_string();
+    for n in 0..201 {
+        ttl.push_str(&format!(
+            "ex:S sh:property [ sh:path ex:p{n} ; sh:order {n} ; sh:values {n} ] ."
+        ));
+    }
+    let derived = form(&graph(""), &graph(&ttl));
+    let fields = &derived.groups[0].fields;
+    assert_eq!(fields.len(), 201);
+    for field in &fields[..200] {
+        assert_eq!(field.computed.as_ref().unwrap().values.len(), 1);
+    }
+    let last = fields[200].computed.as_ref().unwrap();
+    assert!(last.values.is_empty());
+    assert!(last.error.as_deref().unwrap().contains("too many"));
+}
+
+#[test]
+fn only_the_first_concrete_classes_from_the_data_are_listed() {
+    let shapes = graph(
+        r#"ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+        sh:property [ sh:path ex:pet ; sh:name "Pet" ; sh:class ex:Animal ] .
+        ex:Animal dash:abstract true .
+        ex:ShapeOnly <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Animal .
+        ex:Abstract dash:abstract "1"^^xsd:boolean ."#,
+    );
+    let mut ttl =
+        "ex:Abstract <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Animal .".to_string();
+    for n in 1..=201 {
+        ttl.push_str(&format!(
+            "ex:Class{n:03} <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:Animal ."
+        ));
+        if n >= 200 {
+            let mut derived = form(&graph(&ttl), &shapes);
+            let choices = field(&mut derived, "Pet").instantiable.as_ref().unwrap();
+            assert_eq!(choices.cut, n > 200);
+            assert_eq!(choices.classes.len(), 200);
+            assert_eq!(choices.classes.first().unwrap().class, iri("Class001"));
+            assert_eq!(choices.classes.last().unwrap().class, iri("Class200"));
+        }
+    }
+}
+
+#[test]
+fn a_created_value_cannot_claim_a_class_the_form_did_not_offer() {
+    let (data, shapes) = (graph(HIERARCHY), graph(CLASSES));
+    let before = form(&data, &shapes);
+    let mut after = before.clone();
+    field(&mut after, "Pet").values.push(FormValue {
+        term: iri("pet1"),
+        instance_of: Some(iri("Animal")),
+        ..Default::default()
+    });
+    let result = edit(&data, &shapes, |edited| *edited = after.clone());
+    assert!(result.update.is_none());
+    assert_eq!(result.refusals[0].reason, RefusalReason::UnwritableField);
+    assert_eq!(
+        try_sparql_update(&before, &after).unwrap_err().reason,
+        RefusalReason::UnwritableField
+    );
+}
+
+#[test]
+fn removing_a_new_named_part_undoes_its_class_after_rederiving() {
+    let data = graph(HIERARCHY);
+    let shapes = graph(&CLASSES.replace("sh:path ex:pet", "sh:path ex:pet ; sh:nodeKind sh:IRI"));
+    let before = form(&data, &shapes);
+    let mut edited = before.clone();
+    field(&mut edited, "Pet").values.push(FormValue {
+        term: iri("newPet"),
+        instance_of: Some(iri("Otter")),
+        ..FormValue::default()
+    });
+    let options = ReviewOptions {
+        rederive: true,
+        ..common::guarded()
+    };
+    let mut request = FormEdit {
+        before: Some(before),
+        edited: Some(edited),
+        ..FormEdit::default()
+    };
+    let mut created = send(&data, &shapes, &request, &options);
+    assert!(created.guard.unwrap().passes);
+    assert_eq!(created.changes.added.len(), 2);
+    field(&mut created.description, "Pet").values.clear();
+    request.edited = Some(created.description);
+    request.patch = created.outside;
+    let undone = send(&data, &shapes, &request, &options);
+    assert!(undone.changes.is_empty(), "{:?}", undone.changes);
+    assert!(undone.update.is_none() && undone.outside.is_empty());
+}
+
+#[test]
+fn choosing_a_class_for_a_new_value_cannot_retype_an_existing_resource() {
+    let (data, shapes) = (graph(HIERARCHY), graph(CLASSES));
+    let result = edit(&data, &shapes, |edited| {
+        field(edited, "Pet").values.push(FormValue {
+            term: iri("alice"),
+            instance_of: Some(iri("Cat")),
+            ..Default::default()
+        });
+    });
+    assert!(result.update.is_none());
+    assert_eq!(result.refusals[0].reason, RefusalReason::UnwritableField);
+}
+
+#[test]
+fn a_patch_and_a_draft_get_the_same_guard_for_an_unnamed_reifier() {
+    let (data, shapes) = (graph(ALICE), graph(SHAPES));
+    let before = form(&data, &shapes);
+    let draft = edit(&data, &shapes, |form| {
+        let salary = &mut field(form, "Salary").values[0];
+        set(&mut salary.annotations[1], "Source", &[]);
+    });
+    let (patch, violations) = sparq_forms::review_changes(
+        &data,
+        &shapes,
+        &node("alice"),
+        &options(),
+        Some(&before),
+        draft.changes.clone(),
+    )
+    .unwrap();
+    assert!(patch.refusals.is_empty());
+    assert_eq!(patch.guard, draft.guard);
+    assert_eq!(violations, draft.guard.unwrap().new);
+    assert_eq!(violations.len(), 1);
+    assert_eq!(patch.changes, draft.changes);
+    assert_eq!(patch.update, draft.update);
+}
+
+#[test]
+fn only_an_explicit_false_unlocks_a_computed_field() {
+    let shapes = graph(
+        r#"
+        ex:S a sh:NodeShape ; sh:targetNode ex:alice ;
+            sh:property [ sh:path ex:lock ; sh:name "Locked" ; dash:readOnly "1"^^xsd:boolean ] ;
+            sh:property [ sh:path ex:write ; sh:name "Writable" ; sh:values 1 ;
+                dash:readOnly "0"^^xsd:boolean ; dash:singleLine "1"^^xsd:boolean ] ;
+            sh:property [ sh:path ex:bad ; sh:name "Bad" ; sh:values 2 ; dash:readOnly "unknown" ] .
+    "#,
+    );
+    let mut description = form(&graph(ALICE), &shapes);
+    assert!(!field(&mut description, "Locked").editable);
+    assert!(!field(&mut description, "Bad").editable);
+    let writable = field(&mut description, "Writable");
+    assert!(writable.editable);
+    assert_eq!(writable.constraints.single_line, Some(true));
+}

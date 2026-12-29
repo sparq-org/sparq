@@ -23,6 +23,9 @@ use crate::prompts;
 use crate::resources::{self, ReadError};
 use crate::tools;
 
+#[cfg(feature = "shacl")]
+mod forms;
+
 /// The newest MCP protocol revision this server implements — the version offered in
 /// the `initialize` result when the client proposes an unsupported (or no) revision,
 /// per the MCP versioning rules. sq-bvnqm
@@ -79,8 +82,8 @@ pub(crate) fn timeout_duration(secs: Option<u64>, ms: Option<u64>) -> Option<Dur
 /// and never advertises or accepts the mutating `update` tool.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    /// Whether the mutating `update` tool is exposed. **OFF by default.** When
-    /// `false` the tool is neither advertised in `tools/list` nor callable via
+    /// Whether `update` and (with `shacl`) `apply_form_edit` are exposed. **OFF by default.**
+    /// When `false` neither tool is advertised in `tools/list` or callable via
     /// `tools/call` (a call returns a `METHOD_NOT_FOUND`-class tool error), so a
     /// default server cannot mutate the dataset at all. Turn it on only when the
     /// MCP client is trusted to issue writes — see the crate-level trust model.
@@ -355,20 +358,19 @@ impl McpServer {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call requires a string `name`"))?;
+        if !self.allow_update() && tools::WRITE.iter().any(|tool| tool.name == name) {
+            return Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!(
+                    "tool `{name}` is not available: this server is read-only \
+                         (start it with update enabled to allow writes)"
+                ),
+            ));
+        }
         let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
         // Some clients send null for an optional argument that they leave out.
         if let Value::Object(args) = &mut args {
             args.retain(|_, value| !value.is_null());
-        }
-
-        // Reject the mutating tool up front when it is not enabled, *before* parsing
-        // args — so a disabled `update` is never even attempted.
-        if name == tools::UPDATE.name && !self.allow_update() {
-            return Err(RpcError::new(
-                METHOD_NOT_FOUND,
-                "tool `update` is not available: this server is read-only \
-                 (start it with update enabled to allow writes)",
-            ));
         }
 
         let result = match name {
@@ -397,6 +399,8 @@ impl McpServer {
             "validate" => self.tool_validate(&args),
             #[cfg(feature = "shacl")]
             "describe_form" => self.tool_describe_form(&args),
+            #[cfg(feature = "shacl")]
+            "apply_form_edit" => self.tool_apply_form_edit(&args),
             "update" => self.tool_update(&args),
             other => {
                 return Err(RpcError::new(
@@ -650,7 +654,7 @@ impl McpServer {
         // through the SAME budgeted engine entry points as the raw query/update tools.
         let rendered = bound.render();
         if bound.is_update() {
-            self.apply_update(&rendered)
+            self.apply_update(&rendered, &self.budget())
         } else if bound.is_graph_form() {
             sparq_engine::construct_ntriples_with_budget(&self.graph, &rendered, &self.budget())
         } else {
@@ -815,9 +819,7 @@ impl McpServer {
             };
         }
         if let Some(shape) = args.get("shape").and_then(Value::as_str) {
-            let iri = oxrdf::NamedNode::new(shape)
-                .map_err(|error| format!("invalid shape IRI: {}", error))?;
-            opts.shape = Some(oxrdf::Term::NamedNode(iri));
+            opts.shape = Some(parse_shape(shape)?);
         }
 
         let form = if args.get("validate").and_then(Value::as_bool) == Some(true) {
@@ -838,16 +840,15 @@ impl McpServer {
 
     /// `update`: apply a SPARQL 1.1 Update atomically (only reachable when enabled).
     fn tool_update(&mut self, args: &Value) -> Result<String, String> {
-        self.apply_update(arg_str(args, "sparql")?)
+        self.apply_update(arg_str(args, "sparql")?, &self.budget())
     }
 
-    fn apply_update(&mut self, sparql: &str) -> Result<String, String> {
+    fn apply_update(&mut self, sparql: &str, budget: &QueryBudget) -> Result<String, String> {
         #[cfg(feature = "text")]
         {
             self.completion_index = None;
         }
-        let budget = self.budget();
-        sparq_engine::update_in_place_atomic_with_budget(&mut self.graph, sparql, &budget)?;
+        sparq_engine::update_in_place_atomic_with_budget(&mut self.graph, sparql, budget)?;
         Ok(format!("ok; graph now has {} triples", self.graph.len()))
     }
 }
@@ -866,6 +867,13 @@ fn parse_focus_term(focus: &str) -> Result<oxrdf::Term, String> {
             .map(oxrdf::Term::NamedNode)
             .map_err(|error| format!("invalid focus IRI: {}", error))
     }
+}
+
+#[cfg(feature = "shacl")]
+fn parse_shape(shape: &str) -> Result<oxrdf::Term, String> {
+    oxrdf::NamedNode::new(shape)
+        .map(oxrdf::Term::NamedNode)
+        .map_err(|error| format!("invalid shape IRI: {error}"))
 }
 
 /// Loads a shapes graph that the caller wrote, refusing one that expands out of proportion.

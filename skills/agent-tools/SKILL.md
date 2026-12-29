@@ -1,6 +1,6 @@
 ---
 name: agent-tools
-description: Use when an LLM/agent should access a sparq RDF dataset over the Model Context Protocol (MCP) as first-class tools — run SPARQL queries, mine the dataset schema, list class profiles or namespace prefixes, read stats or a VoID descriptor, count facets over a filtered set of subjects, complete an IRI from the start of its name or label, optionally SHACL-validate against caller-supplied shapes or derive a shape-aware describe_form FormDescription for a focus node, and (gated, off by default) apply SPARQL updates. Covers the opt-in sparq-mcp crate — a JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call, plus the default-build read-only resources/list, resources/read, prompts/list and prompts/get surfaces that expose the dataset VoID descriptor, the default graph and each named graph as N-Triples resources and serve four canned query prompts — explore-dataset, count-by-class, class-overview, predicate-usage — whose IRI arguments are RFC-3987-validated before they reach a SPARQL IRIREF) exposing query (SELECT/ASK to SPARQL-JSON), construct (CONSTRUCT/DESCRIBE to N-Triples), introspect (effective schema as JSON or token-budgeted text), stats, classes (class IRIs with instance and predicate counts), prefixes (namespace declarations and term counts), void (W3C VoID N-Triples), facets (type, predicate and value counts under a class and value filters), opt-in complete and text_search tools (feature text), an opt-in read-only validate tool, and a gated update tool that is OFF by default; the transport-agnostic handle_message dispatch core plus the optional stdio feature; and the honest trust model (a local agent-tool server with no built-in auth, read-only by default, queries bounded by a QueryBudget). Also covers the opt-in solid feature — SolidMcpServer, a pod-backed server over sparq-solid's PodStore with WAC/ACP-authorized session-scoped query plus LDP resource tools (resource_get, container_list from stored ldp:contains data, and gated resource_put/resource_delete/container_create with existence non-disclosure and atomic ACL write-through) and session-scoped introspect/shapes/stats mined only from the documents the session may read (closing the whole-graph aggregate leak the base server's versions would open in a multi-principal deployment), plus the MCP resources capability with subscribe:true — resources/list, resources/read, resources/subscribe and content-free notifications/resources/updated bound to Solid Notifications semantics, authorized at subscribe time and again at every delivery. Also covers the opt-in nlq feature's two natural-language tools — ask (NL to SPARQL, validated and executed server-side, returning the executed query plus its real result rows) and nl_query (the translate-only variant — the same grounding and validation, but the query is returned unexecuted with executed:false and no rows, for review before you run it with query). Complements genai-retrieval (sparq-nlq/sparq-introspect) — that is the NL-to-SPARQL loop; this is the MCP front door.
+description: Use when an LLM/agent should access a sparq RDF dataset over the Model Context Protocol (MCP) as first-class tools — run SPARQL queries, mine the dataset schema, list class profiles or namespace prefixes, read stats or a VoID descriptor, count facets over a filtered set of subjects, complete an IRI from the start of its name or label, optionally SHACL-validate against caller-supplied shapes or inspect a form with describe_form, and (with writes enabled) review and commit a suggestion or a set of triples with apply_form_edit or run a SPARQL update. Covers the opt-in sparq-mcp crate — a JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call, plus the default-build read-only resources/list, resources/read, prompts/list and prompts/get surfaces that expose the dataset VoID descriptor, the default graph and each named graph as N-Triples resources and serve four canned query prompts — explore-dataset, count-by-class, class-overview, predicate-usage — whose IRI arguments are RFC-3987-validated before they reach a SPARQL IRIREF) exposing query (SELECT/ASK to SPARQL-JSON), construct (CONSTRUCT/DESCRIBE to N-Triples), introspect (effective schema as JSON or token-budgeted text), stats, classes (class IRIs with instance and predicate counts), prefixes (namespace declarations and term counts), void (W3C VoID N-Triples), facets (type, predicate and value counts under a class and value filters), opt-in complete and text_search tools (feature text), opt-in validate and describe_form tools, and gated update and apply_form_edit tools that are OFF by default; the transport-agnostic handle_message dispatch core plus the optional stdio feature; and the honest trust model (a local agent-tool server with no built-in auth, read-only by default, queries bounded by a QueryBudget). Also covers the opt-in solid feature — SolidMcpServer, a pod-backed server over sparq-solid's PodStore with WAC/ACP-authorized session-scoped query plus LDP resource tools (resource_get, container_list from stored ldp:contains data, and gated resource_put/resource_delete/container_create with existence non-disclosure and atomic ACL write-through) and session-scoped introspect/shapes/stats mined only from the documents the session may read (closing the whole-graph aggregate leak the base server's versions would open in a multi-principal deployment), plus the MCP resources capability with subscribe:true — resources/list, resources/read, resources/subscribe and content-free notifications/resources/updated bound to Solid Notifications semantics, authorized at subscribe time and again at every delivery. Also covers the opt-in nlq feature's two natural-language tools — ask (NL to SPARQL, validated and executed server-side, returning the executed query plus its real result rows) and nl_query (the translate-only variant — the same grounding and validation, but the query is returned unexecuted with executed:false and no rows, for review before you run it with query). Complements genai-retrieval (sparq-nlq/sparq-introspect) — that is the NL-to-SPARQL loop; this is the MCP front door.
 ---
 
 # sparq agent-tools (MCP)
@@ -35,6 +35,7 @@ heavy MCP-SDK dependency.
 | `complete` *(feature `text`, OFF by default)* | `sparq_text::CompletionIndex` (lazily built, rebuilt after an update) | `{candidates: [{iri, key, kind}], truncated}` JSON |
 | `validate` *(feature `shacl`, OFF by default)* | `sparq_shacl::validate` | `{conforms, results}` JSON |
 | `describe_form` *(feature `shacl`, OFF by default)* | `sparq_forms::derive_form` | `FormDescription` JSON, verbatim |
+| `apply_form_edit` *(feature `shacl`, writes enabled)* | `sparq_forms::review_changes` | reviewed update, validation results and resulting form |
 
 ### SHACL validation (feature `shacl`, OFF by default) — sq-lsp7k.22
 
@@ -46,18 +47,44 @@ string returns an MCP tool result with `isError: true`, not a JSON-RPC protocol 
 
 ### Shape-aware forms (feature `shacl`, OFF by default) — sq-lsp7k.1.6
 
-Call `describe_form` with `{"focus": "<IRI or _:label>", "shapes": "...Turtle..."}`,
-optionally `format` (defaults to `turtle`), `mode` (`"edit"`, the default, or `"view"`),
-`shape` (an explicit node-shape IRI instead of the first applicable one), and
-`validate` (`true` adds SHACL results to the fields, each with suggested repairs as
-added/removed triples and the SPARQL update that makes them). The tool
-parses the shapes with the same path `validate` uses, runs `sparq_forms::derive_form`
-over the served data graph, and returns the **`FormDescription` JSON verbatim** — the
-same contract the GUI renderer consumes (see `skills/shacl-forms/SKILL.md`), so an agent
-gets a shape-directed, widget-scored view/editor description instead of guessing
-predicates. Read-only: neither graph is mutated (form *editing*, `sparq_forms::review`,
-is a separate gated surface, sq-lsp7k.1.4/F6b, not shipped here). Bad focus IRIs,
-malformed shapes, and unknown modes are tool errors (`isError: true`), fail-closed.
+Call `describe_form` with `focus` (IRI or `_:label`) and `shapes` (RDF text). The optional
+`format` defaults to `turtle`, `mode` to `edit` (also `view`), and `shape` selects a node-shape IRI.
+The [form](../shacl-forms/SKILL.md) includes RDF 1.2 annotations, computed values, labels,
+direction and class choices. Set `validate: true` for repairs.
+
+With writes enabled, send a repair's `changes` with the same `focus`, `shapes` and optional
+`format` and `shape`. Here `call` returns the JSON parsed from the MCP text content.
+
+```js
+const args = { focus, shapes };
+const before = await call("describe_form", { ...args, validate: true });
+const repair = before.groups[0]?.fields[0]?.validation?.[0]?.suggestions?.[0];
+if (repair) {
+  const edit = { ...args, changes: repair.changes, based_on: before };
+  const preview = await call("apply_form_edit", { ...edit, dry_run: true });
+  if (!preview.stale && !preview.new_violations.length && preview.update) {
+    const result = await call("apply_form_edit", edit);
+    console.log(result.applied, result.form);
+  }
+}
+```
+
+For manual edits, `changes` has two arrays, `added` and `removed`. Each entry has
+`subject` and `object` term references and a bare predicate IRI string in `predicate`.
+Reuse blank-node labels from the description. The server checks the current form under
+its query budget and sends only the generated update through its atomic update path.
+The pod server omits this tool because form edits lack per-resource permission checks.
+
+- `violations` lists blocking results after the edit. With `guard: true` (default),
+  only `new_violations` block the write. `guard: false` still reports both lists.
+- `applied` records a write. `dry_run: true` (default false) previews the same `form`,
+  `notes` and `update`. An unchanged graph needs no update (`null`).
+- Optional `based_on` detects changed values. Expect `stale: true`, `applied: false`
+  and the current form. Refresh the edit before trying again.
+- Invalid terms, ambiguous blank nodes, read-only fields and excessive edits are tool
+  errors. The request byte limit covers all inputs. Shapes have RDF expansion and
+  nesting checks. `changes` and `based_on` allow 64 levels of JSON nesting and check
+  embedded triple terms separately. One edit can change at most 10,000 triples.
 
 ### Named templates + full-text search (features `templates` / `text`, OFF by default) — sq-lsp7k.10
 
@@ -405,8 +432,8 @@ A later rebuild refusal restores the slot and rematerializes the previous view.
 
 ## Running the server binary
 
-The same feature ships a ready-made server, so an MCP client can launch sparq as a
-subprocess without you writing a `main`:
+The `stdio` feature ships a server that an MCP client can launch as a subprocess.
+For form edits, use `--features stdio,shacl` and pass `--allow-update` after `--`.
 
 ```bash
 cargo run -p sparq-mcp --features stdio -- [--allow-update] [--format FMT] \
@@ -417,7 +444,7 @@ cargo run -p sparq-mcp --features stdio -- [--allow-update] [--format FMT] \
   taken from `--format`, else inferred from the extension (`.nt` → ntriples, `.nq` →
   nquads, `.trig` → trig, anything else turtle). N-Quads/TriG keep their named graphs.
 - `--allow-update` is the write switch — **without it the process is read-only** and
-  `update` is neither advertised nor callable. `--query-timeout 0` / `--max-rows 0`
+  neither `update` nor `apply_form_edit` is advertised or callable. `--query-timeout 0` / `--max-rows 0`
   disable the corresponding bound.
 - Startup lines go to **stderr**; stdout carries nothing but JSON-RPC responses. A bad
   flag or an unreadable/malformed data file exits non-zero instead of serving.
@@ -433,13 +460,8 @@ This is a **local agent-tool server, not a hardened multi-tenant endpoint**. The
 you, the operator, establish, and whoever can speak to the server has exactly the access it
 was configured with.
 
-- **Read-only by default** — a default `McpServer` advertises and accepts only
-  `query` / `construct` / `introspect` / `shapes` / `stats` / `classes` / `prefixes` / `void` /
-  `facets`; it
-  cannot mutate the dataset.
-- **`update` is a mutation surface**, exposed **only** when `ServerConfig::allow_update`
-  is set (the `sparq-mcp` binary's `--allow-update` flag). It is the single write switch;
-  there is no finer per-tool ACL.
+- **Read-only by default.** `update` and `apply_form_edit` require `ServerConfig::allow_update`
+  (the binary's `--allow-update` flag). There is no finer per-tool ACL.
 - **Queries are bounded** by a `QueryBudget` (deadline + row cap; default 30 s / 1M rows)
   so one `tools/call` cannot run the server unbounded — a blunt anti-DoS ceiling, not a
   fairness quota. For a sub-second deadline set `query_timeout_ms` (on `ServerConfig` and
@@ -457,8 +479,8 @@ Tested by a real in-memory MCP round-trip (default features), a real stdio serve
 round-trip, and a spawned-process session against the shipped binary (feature `stdio`,
 2026-07-28, sq-5xgxe). Only the **stdio** transport plus the embeddable
 `handle_message` ship today; SSE/HTTP transports are **not implemented** (follow-up beads).
-The read-only default is proven fail-closed (a disabled `update` returns `-32601` and does
-not mutate the graph).
+The read-only default is proven fail-closed (a disabled `update` or `apply_form_edit`
+returns `-32601` and leaves the graph unchanged).
 
 ## Learn more
 

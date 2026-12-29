@@ -1,10 +1,13 @@
 //! Checking an edited form against the data before anything is written.
 
 use crate::cascade::{cascade, composite_fields, Composite};
-use crate::changes::{write_update, ChangeSet, Changes};
+use crate::changes::{write_update, ChangeSet, Changes, TripleRef};
 use crate::derive::{pick_literal, render_path};
 use crate::description::{FormDescription, Refusal, RefusalReason, TermRef, ValidationHint};
-use crate::diff::{check_paths, resolve, unwritable_edits, FieldValueDiff, FormDiff};
+use crate::diff::{
+    check_paths, fields, new_resource, offers_class, resolve, unwritable_edits, FieldValueDiff,
+    FormDiff,
+};
 use crate::{decorate, validate, working_copy, BlankNodeLabels, FormOptions, WidgetRegistry};
 use oxrdf::{NamedNode, Term};
 use serde::{Deserialize, Serialize};
@@ -156,28 +159,223 @@ pub fn review(
     edit: &FormEdit,
     opts: &ReviewOptions,
 ) -> Result<Review, Refusal> {
-    // One fork up front makes the forks below cheap.
-    let data = &data.fork();
+    sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        let context = Context::new(data, shapes, focus, form);
+        let mut baseline = context.derive(&context.data);
+        if edit.before.is_some() && !opts.rebase {
+            decorate::attach(&mut baseline, &context.data, shapes, &context.model);
+        }
+        review_inner(&context, baseline, edit, opts, Input::Draft)
+    })
+    .map_err(|message| Refusal::new(RefusalReason::TooLarge, message))?
+}
+
+/// Reviews a standalone set of changes to an edit form, including a suggestion
+/// copied from a description. Returns the guard review and all blocking results
+/// after the edit. The caller decides whether to enforce the guard.
+///
+/// Unlike a renderer's patch, these triples have no accompanying edited fields.
+/// Check them against the actual form and resolve its display labels here.
+/// A stale review describes the current data and carries no update.
+///
+/// # Errors
+/// Returns a refusal for malformed changes, a different focus or an exhausted
+/// budget. As with [`review`], check [`Review::refusals`] before writing.
+pub fn review_changes(
+    data: &Graph,
+    shapes: &Graph,
+    focus: &Term,
+    form: &FormOptions,
+    based_on: Option<&FormDescription>,
+    mut changes: ChangeSet,
+) -> Result<(Review, Vec<Violation>), Refusal> {
+    sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        let context = Context::new(data, shapes, focus, form);
+        let baseline = context.derive(&context.data);
+        let mut current = baseline.clone();
+        decorate::attach(&mut current, &context.data, shapes, &context.model);
+        validate::attach(&mut current, &context.data, shapes, &context.model);
+        let renamed = form.blank_nodes == BlankNodeLabels::Renamed;
+        let names = if renamed {
+            crate::derive::rename_blank_nodes(&mut current)
+        } else {
+            HashMap::new()
+        };
+        if based_on.is_some_and(|before| before.focus != current.focus) {
+            return Err(focus_mismatch());
+        }
+        let stale = based_on.is_some_and(|before| !same_values(before, &current));
+        let suggested = offered(&current, &changes);
+        if stale {
+            Changes::from_set(&changes)?;
+            changes = ChangeSet::default();
+        } else if renamed {
+            let source: HashMap<_, _> = names.into_iter().map(|(a, b)| (b, a)).collect();
+            for term in changes.refs_mut() {
+                term.map_blank_nodes(|label| {
+                    source.get(label).cloned().unwrap_or_else(|| label.into())
+                });
+            }
+        }
+        let edit = FormEdit {
+            patch: changes,
+            ..FormEdit::default()
+        };
+        let opts = ReviewOptions {
+            guard: true,
+            rederive: true,
+            ..ReviewOptions::default()
+        };
+        let mut all = Vec::new();
+        let mut result = review_inner(&context, baseline, &edit, &opts, Input::Patch(&mut all))?;
+        if stale {
+            result.refusals.push(stale_edit());
+        } else if result.refusals.is_empty()
+            && !suggested
+            && (!result.outside.removed.is_empty()
+                || result
+                    .outside
+                    .added
+                    .iter()
+                    .any(|triple| created_value(data, &mut result.description, triple).is_none()))
+        {
+            return Err(Refusal::new(
+                RefusalReason::UnwritableField,
+                "A read-only field or a triple outside this form cannot be edited",
+            ));
+        }
+        if renamed {
+            let mut names = crate::derive::rename_blank_nodes(&mut result.description);
+            let new = result.guard.iter_mut().flat_map(|guard| &mut guard.new);
+            for violation in all.iter_mut().chain(new) {
+                crate::derive::normalize_ref(&mut violation.focus, &mut names);
+                crate::derive::normalize_ref(&mut violation.source_shape, &mut names);
+                if let Some(term) = &mut violation.value {
+                    crate::derive::normalize_ref(term, &mut names);
+                }
+            }
+        }
+        Ok((result, all))
+    })
+    .map_err(|message| Refusal::new(RefusalReason::TooLarge, message))?
+}
+
+/// A declared repair can include changes outside the fields. Only the server's
+/// own suggestion can establish that, never one supplied in `based_on`.
+fn offered(form: &FormDescription, changes: &ChangeSet) -> bool {
+    let hints = form
+        .validation
+        .iter()
+        .chain(fields(form).flat_map(|f| &f.validation));
+    hints
+        .flat_map(|hint| &hint.suggestions)
+        .any(|s| s.changes == *changes)
+        || fields(form)
+            .flat_map(|field| &field.values)
+            .flat_map(|value| value.sub_forms())
+            .any(|nested| offered(nested, changes))
+}
+
+/// Find the new resource for which the field offers this class.
+fn created_value<'a>(
+    data: &Graph,
+    form: &'a mut FormDescription,
+    triple: &TripleRef,
+) -> Option<&'a mut crate::FormValue> {
+    if triple.predicate != oxrdf::vocab::rdf::TYPE.as_str() {
+        return None;
+    }
+    for field in form.groups.iter_mut().flat_map(|group| &mut group.fields) {
+        let offered = offers_class(field, &triple.object);
+        for value in &mut field.values {
+            if offered && value.term == triple.subject && new_resource(data, &value.term) {
+                return Some(value);
+            }
+            for sub in value.sub_forms_mut() {
+                if let Some(found) = created_value(data, sub, triple) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn focus_mismatch() -> Refusal {
+    Refusal::new(
+        RefusalReason::FocusMismatch,
+        "The edited form is about another resource",
+    )
+}
+
+fn stale_edit() -> Refusal {
+    Refusal::new(
+        RefusalReason::Stale,
+        "The data changed after this form was derived",
+    )
+}
+
+/// Parse the shapes once for both sides of a review.
+struct Context<'a> {
+    data: Graph,
+    shapes: &'a Graph,
+    focus: &'a Term,
+    model: ShapesModel,
+    registry: WidgetRegistry,
+    form: FormOptions,
+}
+
+impl<'a> Context<'a> {
+    fn new(data: &Graph, shapes: &'a Graph, focus: &'a Term, form: &FormOptions) -> Self {
+        Self {
+            data: data.fork(),
+            shapes,
+            focus,
+            model: ShapesModel::parse(shapes),
+            registry: WidgetRegistry::dash(),
+            form: FormOptions {
+                blank_nodes: BlankNodeLabels::Source,
+                ..form.clone()
+            },
+        }
+    }
+
+    fn derive(&self, data: &Graph) -> FormDescription {
+        crate::derive_raw(
+            data,
+            self.shapes,
+            &self.model,
+            self.focus,
+            &self.form,
+            &self.registry,
+        )
+    }
+}
+
+enum Input<'a> {
+    Draft,
+    /// A standalone patch also needs every blocking result after the edit.
+    Patch(&'a mut Vec<Violation>),
+}
+
+fn review_inner(
+    context: &Context,
+    baseline: FormDescription,
+    edit: &FormEdit,
+    opts: &ReviewOptions,
+    input: Input,
+) -> Result<Review, Refusal> {
+    let data = &context.data;
+    let (shapes, focus, model) = (context.shapes, context.focus, &context.model);
     let view = GraphView::new(data);
     let shapes_view = GraphView::new(shapes);
-    let model = ShapesModel::parse(shapes);
-    let registry = WidgetRegistry::dash();
-    let form = FormOptions {
-        blank_nodes: BlankNodeLabels::Source,
-        ..form.clone()
-    };
-    let derive = |data: &Graph| crate::derive_raw(data, shapes, &model, focus, &form, &registry);
-    let baseline = derive(data);
     let edited = edit.edited.as_ref().unwrap_or(&baseline);
     if [Some(edited), edit.before.as_ref()]
         .into_iter()
         .flatten()
         .any(|description| description.focus != baseline.focus)
     {
-        return Err(Refusal::new(
-            RefusalReason::FocusMismatch,
-            "The edited form is about another resource",
-        ));
+        return Err(focus_mismatch());
     }
 
     let mut refusals = Vec::new();
@@ -187,14 +385,11 @@ pub fn review(
         .as_ref()
         .is_some_and(|before| rebase.is_none() && !same_values(before, &baseline))
     {
-        refusals.push(Refusal::new(
-            RefusalReason::Stale,
-            "The data changed after this form was derived",
-        ));
+        refusals.push(stale_edit());
     }
     refusals.extend(check_paths(edited).err());
     let start = rebase.unwrap_or(&baseline);
-    refusals.extend(unwritable_edits(start, edited, true));
+    refusals.extend(unwritable_edits(start, edited, Some(data)));
 
     // ---- the triples the edit changes ----
     let diff = FormDiff::between(start, edited);
@@ -247,15 +442,22 @@ pub fn review(
         changes = effective.then(changes);
     }
     match Changes::from_set(&edit.patch) {
-        Ok(patch) => changes = changes.then(patch),
+        Ok(mut patch) => {
+            if matches!(input, Input::Patch(_)) {
+                crate::cascade::move_annotations(&mut patch, &view)?;
+            }
+            changes = changes.then(patch);
+        }
         Err(refusal) => refusals.push(refusal),
     }
     let mut direct = changes.effective(&view);
     let mut patch = edit.patch.clone();
-    drop_unused_nodes(&view, &mut direct, &mut patch);
+    if matches!(input, Input::Draft) {
+        drop_unused_nodes(&view, &mut direct, &mut patch);
+    }
     let mut composite = Composite::new();
     composite_fields(&baseline, &mut composite);
-    let (parts, part_notes) = cascade(&direct, &composite, &view, &shapes_view, &model);
+    let (parts, part_notes) = cascade(&direct, &composite, &view, &shapes_view, model);
     notes.extend(part_notes);
     let mut removed = direct.removed.clone();
     removed.extend(parts);
@@ -270,7 +472,7 @@ pub fn review(
         }
     };
     let (mut description, outside) = if opts.rederive || opts.rebase || opts.load_working_copy {
-        let fresh = derive(&after);
+        let mut fresh = context.derive(&after);
         let diff = FormDiff::between(&baseline, &fresh);
         let carried = |changes: &[FieldValueDiff]| {
             changes
@@ -281,17 +483,31 @@ pub fn review(
         let fields = Changes::new(carried(&diff.added), carried(&diff.removed));
         // What follows from the fields need not be carried either, and must not be:
         // it would still apply after the person has undone the edit.
-        let (implied, _) = cascade(&fields, &composite, &view, &shapes_view, &model);
+        let (implied, _) = cascade(&fields, &composite, &view, &shapes_view, model);
         let rest = Changes {
             added: without(&direct.added, &fields.added),
             removed: without(&without(&direct.removed, &fields.removed), &implied),
         };
-        (fresh, rest.to_set())
+        let mut outside = rest.to_set();
+        if matches!(input, Input::Draft) {
+            // Undoing creation must undo the type too, even after a rederivation.
+            outside.added.retain(|triple| {
+                let Some(value) = created_value(data, &mut fresh, triple) else {
+                    return true;
+                };
+                if value.instance_of.is_some() {
+                    return true;
+                }
+                value.instance_of = Some(triple.object.clone());
+                false
+            });
+        }
+        (fresh, outside)
     } else {
         (edited.clone(), patch)
     };
-    decorate::attach(&mut description, &after, shapes, &model);
-    validate::attach(&mut description, &after, shapes, &model);
+    decorate::attach(&mut description, &after, shapes, model);
+    validate::attach(&mut description, &after, shapes, model);
     for refusal in &refusals {
         mark(&mut description, refusal);
     }
@@ -326,9 +542,13 @@ pub fn review(
     };
     let guard = opts.guard.then(|| {
         guard(
-            &model,
-            &validate_with_model(data, &model),
-            &validate_with_model(&after, &model),
+            model,
+            &validate_with_model(data, model),
+            &validate_with_model(&after, model),
+            match input {
+                Input::Draft => None,
+                Input::Patch(violations) => Some(violations),
+            },
         )
     });
     Ok(Review {
@@ -377,33 +597,44 @@ fn drop_unused_nodes(data: &GraphView, changes: &mut Changes, patch: &mut Change
 
 /// Whether two derivations show the same values, whatever their order.
 fn same_values(a: &FormDescription, b: &FormDescription) -> bool {
-    fn rows(form: &FormDescription, prefix: &str, out: &mut Vec<String>) {
-        for field in crate::diff::fields(form) {
-            // An empty field is a row too: a shape edit can add or drop one.
-            let shape = field.property_shape.as_ref().map(|shape| &shape.value);
-            let head = format!("{prefix}{:?}{}", shape, field.path);
-            out.push(head.clone());
-            for value in &field.values {
-                let row = format!("{head} {:?}", value.term);
-                if let Some(nested) = &value.nested {
-                    rows(nested, &format!("{row}/"), out);
-                }
-                for annotation in &value.annotations {
-                    let row = format!("{row}~{:?}", annotation.focus);
-                    rows(annotation, &format!("{row}/"), out);
-                    out.push(row);
-                }
-                out.push(row);
-            }
-        }
+    fn ordered<'a, T: 'a, K: Ord>(
+        iter: impl Iterator<Item = &'a T>,
+        key: impl Fn(&'a T) -> K,
+    ) -> Vec<&'a T> {
+        let mut items: Vec<_> = iter.collect();
+        items.sort_unstable_by_key(|item| key(item));
+        items
     }
-    let sorted = |form| {
-        let mut out = Vec::new();
-        rows(form, "", &mut out);
-        out.sort_unstable();
-        out
-    };
-    a.shape == b.shape && sorted(a) == sorted(b)
+    fn values_match(a: &[crate::FormValue], b: &[crate::FormValue]) -> bool {
+        let left = ordered(a.iter(), |value| &value.term);
+        let right = ordered(b.iter(), |value| &value.term);
+        left.len() == right.len()
+            && left.into_iter().zip(right).all(|(a, b)| {
+                let left = ordered(a.sub_forms(), |form| &form.focus);
+                let right = ordered(b.sub_forms(), |form| &form.focus);
+                a.term == b.term
+                    && a.label == b.label
+                    && left.len() == right.len()
+                    && left.into_iter().zip(right).all(|(a, b)| same_values(a, b))
+            })
+    }
+    fn fields_match(a: &crate::FormField, b: &crate::FormField) -> bool {
+        a.path == b.path
+            && a.property_shape == b.property_shape
+            && values_match(&a.values, &b.values)
+            && match (&a.computed, &b.computed) {
+                (None, None) => true,
+                (Some(a), Some(b)) => values_match(&a.values, &b.values),
+                _ => false,
+            }
+    }
+    let left = ordered(fields(a), |field| (&field.path, &field.property_shape));
+    let right = ordered(fields(b), |field| (&field.path, &field.property_shape));
+    a.focus == b.focus
+        && a.shape == b.shape
+        && a.label == b.label
+        && left.len() == right.len()
+        && left.into_iter().zip(right).all(|(a, b)| fields_match(a, b))
 }
 
 fn without(all: &[oxrdf::Triple], known: &[oxrdf::Triple]) -> Vec<oxrdf::Triple> {
@@ -444,7 +675,12 @@ fn mark(form: &mut FormDescription, refusal: &Refusal) {
     }
 }
 
-fn guard(model: &ShapesModel, before: &ValidationReport, after: &ValidationReport) -> GuardReport {
+fn guard(
+    model: &ShapesModel,
+    before: &ValidationReport,
+    after: &ValidationReport,
+    mut violations: Option<&mut Vec<Violation>>,
+) -> GuardReport {
     let blocks = |result: &&ValidationResult| match model.conformance_disallows() {
         Some(severities) => severities.contains(&result.severity),
         None => result.severity == "http://www.w3.org/ns/shacl#Violation",
@@ -470,21 +706,25 @@ fn guard(model: &ShapesModel, before: &ValidationReport, after: &ValidationRepor
     let mut remaining = 0;
     let mut new = Vec::new();
     for result in after.results.iter().filter(blocks) {
+        let violation = || Violation {
+            focus: TermRef::from_term(&result.focus_node),
+            path: result.path.as_ref().map(render_path),
+            value: result.value.as_ref().map(TermRef::from_term),
+            source_shape: TermRef::from_term(&result.source_shape),
+            source_component: result.source_component.clone(),
+            severity: result.severity.clone(),
+            message: pick_literal(result.messages.clone())
+                .unwrap_or_else(|| result.default_message.clone()),
+        };
+        if let Some(all) = &mut violations {
+            all.push(violation());
+        }
         match known.get_mut(&key(result)) {
             Some(count) if *count > 0 => {
                 *count -= 1;
                 remaining += 1;
             }
-            _ => new.push(Violation {
-                focus: TermRef::from_term(&result.focus_node),
-                path: result.path.as_ref().map(render_path),
-                value: result.value.as_ref().map(TermRef::from_term),
-                source_shape: TermRef::from_term(&result.source_shape),
-                source_component: result.source_component.clone(),
-                severity: result.severity.clone(),
-                message: pick_literal(result.messages.clone())
-                    .unwrap_or_else(|| result.default_message.clone()),
-            }),
+            _ => new.push(violation()),
         }
     }
     let mut unchecked: Vec<String> = after

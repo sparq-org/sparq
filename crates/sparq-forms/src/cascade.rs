@@ -8,10 +8,62 @@ use crate::diff::fields;
 use oxrdf::{NamedNode, Term, Triple};
 use sparq_shacl::view::GraphView;
 use sparq_shacl::{Path, ShapesModel, Target};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// `(node, predicate)` of the composite fields a form shows.
 pub(crate) type Composite = HashSet<(Term, NamedNode)>;
+
+/// A patch has no value rows to pair up. Only infer a replacement for one
+/// removal and one addition at the same field. An explicit removal wins.
+pub(crate) fn move_annotations(
+    changes: &mut Changes,
+    data: &GraphView,
+) -> Result<(), crate::Refusal> {
+    if changes.removed.is_empty() || changes.added.is_empty() {
+        return Ok(());
+    }
+    let unique = |triples: &[Triple]| {
+        let mut fields = HashMap::new();
+        for (index, triple) in triples.iter().enumerate() {
+            let key = (triple.subject.clone(), triple.predicate.clone());
+            fields
+                .entry(key)
+                .and_modify(|row| *row = None)
+                .or_insert(Some(index));
+        }
+        fields
+    };
+    let pairs = unique(&changes.removed);
+    let added = unique(&changes.added);
+    let mut moved = Vec::new();
+    let predicate = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
+    // Keep the order stable when an agent sends a suggested repair back.
+    for old in &changes.removed {
+        let key = (old.subject.clone(), old.predicate.clone());
+        let (Some(_), Some(Some(new))) = (pairs[&key], added.get(&key).copied()) else {
+            continue;
+        };
+        if !data.contains(&key.0.into(), key.1.as_str(), &old.object) {
+            continue;
+        }
+        let old = Term::from(old.clone());
+        for reifier in data.subjects(RDF_REIFIES, &old) {
+            let Some(mut link) = triple_from_terms([reifier, predicate.clone(), old.clone()])
+            else {
+                continue;
+            };
+            if !changes.removed.contains(&link) {
+                link.object = changes.added[new].clone().into();
+                moved.push(link);
+                if moved.len() > MAX_CHANGES {
+                    return Err(crate::changes::too_large());
+                }
+            }
+        }
+    }
+    changes.added.extend(moved);
+    Ok(())
+}
 
 /// The removals that follow from `changes`, and notes on nodes that were kept.
 ///

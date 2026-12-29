@@ -56,9 +56,22 @@ export function normalizeBooleanLexical(value: string): "true" | "false" | "" {
 const XSD = "http://www.w3.org/2001/XMLSchema#";
 const RDF_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 const RDF_DIR_LANG = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+/** A class choice may accompany either a link editor or a nested form. */
+export function creationKind(field: FormField, editor: EditorKind): "iri" | "bnode" | undefined {
+  if (!isWritable(field) || !["iri-ref", "nested", "blank-node"].includes(editor)) return;
+  if (editor === "iri-ref" && !field.instantiable) return;
+  const kinds = field.constraints.node_kind ?? [];
+  if (!kinds.length || kinds.some((kind) => kind.includes("BlankNode"))) return "bnode";
+  if (field.instantiable && kinds.some((kind) => kind.includes("IRI"))) return "iri";
+}
+
 export function emptyTermFor(field: FormField, widgetIri = field.widget.editor): TermRef {
   switch (editorKind(widgetIri)) {
-    case "iri-ref": return { kind: "iri", value: "" };
+    case "iri-ref": {
+      const blankOnly = creationKind(field, "iri-ref") === "bnode"
+        && field.constraints.node_kind?.some((kind) => !kind.includes("IRI"));
+      return { kind: blankOnly ? "bnode" : "iri", value: "" };
+    }
     case "blank-node": case "nested": {
       // A part that must have an IRI is typed; any other is created as an unnamed node.
       const kinds = field.constraints.node_kind ?? [];

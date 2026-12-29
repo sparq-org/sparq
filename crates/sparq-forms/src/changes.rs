@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One triple, structured for JSON consumers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TripleRef {
     pub subject: TermRef,
     /// The predicate IRI, without angle brackets.
@@ -20,6 +21,7 @@ pub struct TripleRef {
 
 /// Triples to add to and remove from the default graph.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeSet {
     #[serde(default)]
     pub added: Vec<TripleRef>,
@@ -42,7 +44,7 @@ impl ChangeSet {
 
 /// Bound on the triples one edit may change, so a cascade or a hostile request
 /// cannot produce an update of unbounded size.
-pub(crate) const MAX_CHANGES: usize = 10_000;
+pub const MAX_CHANGES: usize = 10_000;
 
 pub(crate) fn too_large() -> Refusal {
     Refusal::new(
@@ -151,6 +153,9 @@ impl Changes {
     }
 
     pub(crate) fn from_set(set: &ChangeSet) -> Result<Self, Refusal> {
+        if set.added.len() + set.removed.len() > MAX_CHANGES {
+            return Err(too_large());
+        }
         let triples = |refs: &[TripleRef]| refs.iter().map(to_triple).collect::<Result<_, _>>();
         Ok(Changes::new(triples(&set.added)?, triples(&set.removed)?))
     }
@@ -372,7 +377,10 @@ fn makes_exactly(data: &Graph, text: &str, changes: &Changes, graph: Option<&Nam
     let Ok(update) = sparq_engine::parse_update_rec2013(text) else {
         return false;
     };
-    let Ok(Some(effects)) = sparq_engine::where_update_effects(data, &update, None, &budget) else {
+    let preview = sparq_shacl::with_query_budget(budget, |limits| {
+        sparq_engine::where_update_effects(data, &update, None, limits)
+    });
+    let Ok(Ok(Some(effects))) = preview else {
         return false;
     };
     let slot = graph.map(|graph| Term::from(graph.clone()));

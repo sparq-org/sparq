@@ -27,7 +27,8 @@ pub enum Mode {
 }
 
 /// A reference to an RDF term, structured for JSON consumers.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TermRef {
     /// `"iri"`, `"bnode"`, `"literal"` or `"triple"` (RDF 1.2 triple term,
     /// carried as its N-Triples text; annotations of a value are structured, see

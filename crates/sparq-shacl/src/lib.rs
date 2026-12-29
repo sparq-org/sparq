@@ -7,6 +7,7 @@
 mod eval;
 mod expansion;
 mod functions;
+pub use functions::with_query_budget;
 // (sq-uz0) sh:shapesGraph / owl:imports shapes-graph ASSEMBLY
 // (W3C SHACL §§3.1/3.3 (shapes-graph)) — OPT-IN behind the `imports` cargo feature so the base
 // validation path carries zero assembly code when off. Zero new dependencies:

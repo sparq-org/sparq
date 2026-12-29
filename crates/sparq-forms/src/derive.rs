@@ -182,10 +182,13 @@ pub(crate) fn derive(
 /// description becomes DETERMINISTIC for identical inputs (the golden-file
 /// contract), and no meaningless parser ids leak to renderers. Validation comes
 /// last, so that attaching it cannot renumber the rest.
-pub(crate) fn rename_blank_nodes(form: &mut FormDescription) {
+pub(crate) fn rename_blank_nodes(
+    form: &mut FormDescription,
+) -> std::collections::HashMap<String, String> {
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     normalize_form(form, &mut names);
     normalize_validation(form, &mut names);
+    names
 }
 
 fn normalize_validation(
@@ -291,11 +294,17 @@ fn normalize_constraints(
     }
 }
 
-fn normalize_ref(r: &mut TermRef, names: &mut std::collections::HashMap<String, String>) {
-    if r.kind == "bnode" {
-        let next = format!("b{}", names.len());
-        r.value = names.entry(r.value.clone()).or_insert(next).clone();
-    }
+pub(crate) fn normalize_ref(
+    r: &mut TermRef,
+    names: &mut std::collections::HashMap<String, String>,
+) {
+    r.map_blank_nodes(|label| {
+        let next = names.len();
+        names
+            .entry(label.to_owned())
+            .or_insert_with(|| format!("b{next}"))
+            .clone()
+    });
 }
 
 #[allow(clippy::too_many_arguments)] // internal recursion seam, not public API
@@ -519,9 +528,10 @@ fn build_field(
     // ---- dash presentation flags (additive; absent statements leave the ----
     // ---- description exactly as before). sq-lsp7k.1.5           ----
     let hidden = bool_object(shapes, &prop.node, &dash("hidden"));
-    let read_only = match literal_object(shapes, &prop.node, &dash("readOnly")) {
-        Some(declared) => declared == "true",
-        None => shapes.object(&prop.node, &sh("values")).is_some(),
+    let read_only = match literal_object(shapes, &prop.node, &dash("readOnly")).as_deref() {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => shapes.object(&prop.node, &sh("values")).is_some(),
     };
     let editable = opts.mode == Mode::Edit && !read_only;
     let default_value = shapes
@@ -887,7 +897,7 @@ fn constraints_of(
     }
     // dash:singleLine on the property shape (sh:singleLine already mapped above).
     if let Some(v) = literal_object(shapes, &prop.node, &dash("singleLine")) {
-        c.single_line = Some(v == "true");
+        c.single_line = Some(matches!(v.as_str(), "true" | "1"));
     }
     // dash:rootClass (the SHACL 1.2 sh:rootClass component already mapped above).
     if c.root_class.is_none() {
@@ -973,10 +983,9 @@ pub(crate) fn literal_object(g: &GraphView, node: &Term, pred: &str) -> Option<S
     pick_literal(g.objects(node, pred))
 }
 
-/// `true` iff the node declares `<pred> true` (lexical `true`, matching the
-/// `dash:singleLine` handling in `constraints_of`). sq-lsp7k.1.5
+/// Both lexical forms of the boolean true count.
 pub(crate) fn bool_object(g: &GraphView, node: &Term, pred: &str) -> bool {
-    literal_object(g, node, pred).is_some_and(|v| v == "true")
+    matches!(literal_object(g, node, pred).as_deref(), Some("true" | "1"))
 }
 
 fn iri_object(g: &GraphView, node: &Term, pred: &str) -> Option<String> {

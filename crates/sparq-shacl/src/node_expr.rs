@@ -409,12 +409,12 @@ impl<'a> NodeExpressions<'a> {
             variables: scope.clone(),
             ..Default::default()
         };
-        crate::functions::with_budget(self.budget.clone(), || {
+        crate::with_query_budget(self.budget.clone(), |_| {
             crate::functions::with_validation(data, self.shapes, severity, || {
                 let view = GraphView::new(data);
                 parsed.try_eval(data, &view, &self.model, focus, &scope, severity)
             })
-        })
+        })?
         .0
     }
 }

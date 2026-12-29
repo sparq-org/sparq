@@ -7,7 +7,7 @@ const SEED = `${PREFIXES}
 DELETE WHERE { ?s ?p ?o } ;
 INSERT DATA {
   ex:StaffShape a sh:NodeShape ; sh:targetClass ex:Staff ;
-    sh:property ex:nameShape , ex:initialShape , ex:salaryShape , ex:bossShape , ex:mottoShape , ex:petShape .
+    sh:property ex:nameShape , ex:initialShape , ex:salaryShape , ex:bossShape , ex:mottoShape , ex:petShape , ex:defaultShape .
   ex:nameShape sh:path ex:name ; sh:name "Name" ; sh:order 1 ; sh:maxCount 1 ;
     sh:datatype xsd:string ; dash:propertyRole dash:LabelRole .
   ex:initialShape sh:path ex:initial ; sh:name "Initial" ; sh:order 2 ;
@@ -18,6 +18,7 @@ INSERT DATA {
   ex:mottoShape sh:path ex:motto ; sh:name "Motto" ; sh:order 5 ; sh:maxCount 1 ;
     sh:datatype rdf:langString .
   ex:petShape sh:path ex:pet ; sh:name "Pet" ; sh:order 6 ; sh:class ex:Animal ; sh:node ex:PetShape .
+  ex:defaultShape sh:path ex:def ; sh:name "Default" ; sh:order 7 ; sh:maxCount 1 ; sh:defaultValue "local" .
   ex:SourceShape a sh:NodeShape ; sh:property ex:sourceShape .
   ex:sourceShape sh:path ex:source ; sh:name "Source" ; sh:minCount 1 ; sh:maxCount 1 ;
     sh:message "Say where this comes from" .
@@ -82,6 +83,7 @@ test("labels and computed values follow an edit and are not part of it", async (
   const panel = await openForm(page, "nora");
   await expect(panel.locator("[data-form-label]")).toHaveText("Nora");
   await expect(panel.locator('[data-form-field="Boss"] [data-value-label]')).toHaveText("Zoe");
+  await expect(panel.locator('[data-form-field="Boss"] [data-add-annotation]')).toHaveCount(0);
   const initial = panel.locator('[data-form-field="Initial"]');
   await expect(initial.locator("[data-form-computed]")).toContainText("N");
   await expect(initial.locator("[data-field-editor]")).toHaveCount(0);
@@ -90,6 +92,11 @@ test("labels and computed values follow an edit and are not part of it", async (
   await expect(initial.locator("[data-form-computed] li")).toHaveText("E");
   await expect(panel.locator("[data-form-label]")).toHaveText("Eleonora");
   await expect(panel.locator("[data-form-draft-state]")).toHaveText("2 changed triples");
+
+  const defaultField = panel.locator('[data-form-field="Default"]');
+  await defaultField.locator("[data-use-default]").click();
+  await expect(defaultField).toBeFocused();
+  await expect(defaultField.getByRole("textbox", { name: "Default", exact: true })).toHaveValue("local");
 });
 
 test("a text has a language and a base direction", async ({ page }) => {
@@ -123,6 +130,7 @@ test("a new value is an instance of a concrete class", async ({ page }) => {
 
   // Taking it out again leaves nothing of it behind.
   await panel.getByRole("button", { name: "Remove Pet value 1" }).click();
+  await expect(panel.locator('[data-form-field="Pet"]')).toBeFocused();
   await expect(panel.locator("[data-form-draft-state]")).toHaveText("No unsaved edits");
   await panel.locator("[data-create-node]").click();
   await panel.getByRole("textbox", { name: "Pet name" }).fill("Minka");

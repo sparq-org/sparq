@@ -7,6 +7,7 @@ use crate::field_path::parse_field_path;
 use crate::{FormDescription, FormField, FormValue, Refusal, RefusalReason, TermRef};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
+use sparq_core::Graph;
 use std::collections::{HashMap, HashSet};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -242,7 +243,7 @@ pub fn try_sparql_update(
     }
     check_paths(before)?;
     check_paths(after)?;
-    if let Some(refusal) = unwritable_edits(before, after, false).into_iter().next() {
+    if let Some(refusal) = unwritable_edits(before, after, None).into_iter().next() {
         return Err(refusal);
     }
     if let Some(refusal) = dropped_annotation(before, after) {
@@ -319,19 +320,31 @@ pub(crate) fn check_paths(form: &FormDescription) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Refusals for values that changed in a field [`FormDiff`] cannot write. With
-/// `strict`, `before` is authoritative: a field it does not have, or has as
-/// read-only, cannot become editable in `after`.
+pub(crate) fn offers_class(field: &FormField, class: &TermRef) -> bool {
+    writable_predicate(field).is_some()
+        && field
+            .instantiable
+            .as_ref()
+            .is_some_and(|choices| choices.classes.iter().any(|choice| choice.class == *class))
+}
+
+pub(crate) fn new_resource(data: &Graph, term: &TermRef) -> bool {
+    matches!(term.kind.as_str(), "iri" | "bnode")
+        && term.to_term().is_ok_and(|node| data.id_of(&node).is_none())
+}
+
+/// When reviewing with the data, the freshly derived fields are authoritative.
+/// Only a new resource can be assigned a class via the create control.
 pub(crate) fn unwritable_edits(
     before: &FormDescription,
     after: &FormDescription,
-    strict: bool,
+    data: Option<&Graph>,
 ) -> Vec<Refusal> {
     let mut out = Vec::new();
     for field in fields(after) {
         let same_path = |old: &&FormField| old.path == field.path;
         let writable = writable_predicate(field).is_some()
-            && (!strict || fields(before).filter(same_path).any(|old| old.editable));
+            && (data.is_none() || fields(before).filter(same_path).any(|old| old.editable));
         let before_values = || {
             fields(before)
                 .filter(same_path)
@@ -367,16 +380,36 @@ pub(crate) fn unwritable_edits(
         }
         for value in &field.values {
             let prior = values_at(Some(before), &field.path).find(|old| old.term == value.term);
+            if value.instance_of.as_ref().is_some_and(|class| {
+                prior.is_some()
+                    || data.is_some_and(|data| !new_resource(data, &value.term))
+                    || !fields(before)
+                        .filter(same_path)
+                        .any(|old| offers_class(old, class))
+            }) {
+                out.push(Refusal {
+                    path: Some(field.path.clone()),
+                    subject: Some(after.focus.clone()),
+                    value: Some(value.term.clone()),
+                    ..Refusal::new(
+                        RefusalReason::UnwritableField,
+                        format!(
+                            "Choose a class offered for a new value of “{}”",
+                            field.label
+                        ),
+                    )
+                });
+            }
             let nested = prior.and_then(|old| old.nested.as_deref());
             if let (Some(prior), Some(nested)) = (nested, value.nested.as_deref()) {
-                out.extend(unwritable_edits(prior, nested, strict));
+                out.extend(unwritable_edits(prior, nested, data));
             }
             for annotation in &value.annotations {
                 let prior = values_at(Some(before), &field.path)
                     .flat_map(|old| &old.annotations)
                     .find(|old| old.focus == annotation.focus);
                 if let Some(prior) = prior {
-                    out.extend(unwritable_edits(prior, annotation, strict));
+                    out.extend(unwritable_edits(prior, annotation, data));
                 }
             }
         }

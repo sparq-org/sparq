@@ -6,11 +6,11 @@
 //! `DELETE`/`INSERT … WHERE` and changes nothing; the resolved triples are the
 //! suggestion. Applying a suggestion therefore never runs the generator's text.
 
-use crate::cascade::{cascade, Composite};
-use crate::changes::{triple_from_terms, write_update, Changes};
-use crate::derive::{bool_object, dash, literal_object, local_name, sh, RDF_REIFIES};
-use crate::description::{FormField, Suggestion, SuggestionKind};
-use crate::diff::writable_predicate;
+use crate::cascade::{cascade, composite_fields, move_annotations, Composite};
+use crate::changes::{write_update, Changes};
+use crate::derive::{bool_object, dash, literal_object, local_name, sh};
+use crate::description::{FormDescription, FormField, Suggestion, SuggestionKind};
+use crate::diff::{bare_predicate, fields, writable_predicate};
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_core::Graph;
 use sparq_engine::QueryBudget;
@@ -37,6 +37,7 @@ pub(crate) struct Suggester<'a> {
     shapes: GraphView<'a>,
     model: &'a ShapesModel,
     composite: Composite,
+    read_only: std::collections::HashSet<(Term, Term)>,
     offered: usize,
     generator_runs: usize,
     /// Shared by all generator runs of one form. wasm32 has no clock.
@@ -52,19 +53,41 @@ struct Draft {
     removed: Vec<[Term; 3]>,
 }
 
+/// A declared repair must respect read-only fields anywhere in the form.
+fn read_only_fields(form: &FormDescription, out: &mut std::collections::HashSet<(Term, Term)>) {
+    let Ok(focus) = form.focus.to_term() else {
+        return;
+    };
+    for field in fields(form) {
+        if !field.editable {
+            if let Some(iri) = bare_predicate(&field.path) {
+                out.insert((focus.clone(), NamedNode::new_unchecked(iri).into()));
+            }
+        }
+        for sub in field.values.iter().flat_map(|value| value.sub_forms()) {
+            read_only_fields(sub, out);
+        }
+    }
+}
+
 impl<'a> Suggester<'a> {
     pub(crate) fn new(
         data: &'a Graph,
         shapes: &'a Graph,
         model: &'a ShapesModel,
-        composite: Composite,
+        form: &FormDescription,
     ) -> Self {
+        let mut composite = Composite::new();
+        composite_fields(form, &mut composite);
+        let mut read_only = std::collections::HashSet::new();
+        read_only_fields(form, &mut read_only);
         Suggester {
             graph: data,
             data: GraphView::new(data),
             shapes: GraphView::new(shapes),
             model,
             composite,
+            read_only,
             offered: 0,
             generator_runs: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -89,9 +112,12 @@ impl<'a> Suggester<'a> {
             if out.len() == MAX_PER_RESULT || self.offered == MAX_PER_FORM {
                 break;
             }
-            let Some(changes) = Changes::from_terms(draft.added, draft.removed) else {
+            let Some(mut changes) = Changes::from_terms(draft.added, draft.removed) else {
                 continue; // a generator built a literal subject
             };
+            if move_annotations(&mut changes, &self.data).is_err() {
+                continue;
+            }
             let mut changes = changes.effective(&self.data);
             // The preview shows what applying it deletes, also the parts of a value.
             let (parts, _) = cascade(
@@ -118,21 +144,6 @@ impl<'a> Suggester<'a> {
             });
         }
         out
-    }
-
-    /// The annotations of a replaced value, made to annotate the new one. Removing
-    /// the old triple removes them there.
-    fn moved_annotations(&self, old: [Term; 3], new: [Term; 3]) -> Vec<[Term; 3]> {
-        let term = |triple| triple_from_terms(triple).map(Term::from);
-        let (Some(old), Some(new)) = (term(old), term(new)) else {
-            return Vec::new();
-        };
-        let reifies = Term::from(NamedNode::new_unchecked(RDF_REIFIES));
-        self.data
-            .subjects(RDF_REIFIES, &old)
-            .into_iter()
-            .map(|reifier| [reifier, reifies.clone(), new.clone()])
-            .collect()
     }
 
     fn shape_of(&self, result: &ValidationResult) -> Option<&'a Shape> {
@@ -175,9 +186,7 @@ impl<'a> Suggester<'a> {
         let replace = |kind, old: &Term, new: &Term| Draft {
             kind,
             message: format!("Replace {} with {}", shown(old), shown(new)),
-            added: std::iter::once(row(new))
-                .chain(self.moved_annotations(row(old), row(new)))
-                .collect(),
+            added: vec![row(new)],
             removed: vec![row(old)],
         };
         let values = || self.data.objects(&result.focus_node, predicate.as_str());
@@ -325,15 +334,24 @@ impl<'a> Suggester<'a> {
         }
         self.generator_runs += 1;
         let bound: Vec<(&str, &Term)> = bindings.iter().map(|(n, t)| (n.as_str(), t)).collect();
-        let changes = sparq_shacl::prebound_update_changes(
-            self.graph,
-            self.model,
-            generator,
-            &text,
-            &bound,
-            &self.budget(),
-        )
+        let changes = sparq_shacl::with_query_budget(self.budget(), |budget| {
+            sparq_shacl::prebound_update_changes(
+                self.graph, self.model, generator, &text, &bound, budget,
+            )
+        })
+        .ok()?
         .ok()?;
+        if changes
+            .added
+            .iter()
+            .chain(&changes.removed)
+            .any(|[subject, predicate, _]| {
+                self.read_only
+                    .contains(&(subject.clone(), predicate.clone()))
+            })
+        {
+            return None;
+        }
         let message = literal_object(&self.shapes, generator, &sh("message"))
             .or_else(|| {
                 literal_object(

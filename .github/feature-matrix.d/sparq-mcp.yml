@@ -81,9 +81,9 @@
   features: "templates,text"
   test: true
 
-# sq-lsp7k.22: the opt-in read-only SHACL validation tool. Exercises real
-# JSON-RPC round trips for malformed, non-conforming, and conforming shapes graphs.
+# SHACL validation and form edits over JSON-RPC. Check that a commit refreshes
+# completion and that even writable pods omit whole-graph form edits.
 - name: "sparq-mcp (shacl — caller-supplied shapes validation tool)"
   crate: "sparq-mcp"
-  features: "shacl"
+  features: "shacl,text,solid"
   test: true

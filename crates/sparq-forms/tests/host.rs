@@ -106,3 +106,62 @@ fn derive_and_review_check_both_documents_before_loading() {
         }
     }
 }
+
+#[test]
+fn the_snapshot_and_the_store_review_the_same_annotated_edit() {
+    let fixture = concat!(
+        include_str!("fixtures/annotated.data.ttl"),
+        "\n",
+        include_str!("fixtures/annotated.shapes.ttl")
+    );
+    let store = Graph::load_dataset(fixture, "turtle").unwrap();
+    let snapshot =
+        sparq_engine::construct_ntriples(&store, "CONSTRUCT WHERE { ?s ?p ?o }").unwrap();
+    let focus = "http://example.org/nora";
+    let options = json!({ "mode": "edit", "validate": true, "blank_nodes": "source" });
+    let text = derive(
+        &snapshot,
+        &snapshot,
+        focus,
+        "nquads",
+        &HostOptions::from_json(&options).unwrap(),
+    )
+    .unwrap();
+    let before: Value = serde_json::from_str(&text).unwrap();
+    let mut edited = before.clone();
+    let fields = &mut edited["groups"][0]["fields"];
+    fields[0]["values"][0]["term"]["value"] = "Maria".into();
+    let salary = &mut fields[1]["values"][0];
+    assert_eq!(salary["annotations"].as_array().unwrap().len(), 3);
+    salary["term"]["value"] = "120".into();
+    fields[2]["values"][0]["term"]["direction"] = "rtl".into();
+    let mut request = json!({
+        "focus": focus,
+        "form": options,
+        "edit": { "before": before, "edited": edited },
+        "options": { "guard": true, "rederive": true }
+    });
+    let live = run(request.clone(), Some(&store)).unwrap();
+    request["data"] = snapshot.into();
+    assert_eq!(run(request, None).unwrap(), live);
+    assert_eq!(live["guard"]["passes"], true, "{live:#}");
+    let form = &live["description"];
+    assert_eq!(form["label"], "Maria");
+    let fields = &form["groups"][0]["fields"];
+    assert_eq!(fields[3]["computed"]["values"][0]["term"]["value"], "M");
+    assert_eq!(
+        fields[1]["values"][0]["annotations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let after = sparq_engine::update(&store, live["update"].as_str().unwrap()).unwrap();
+    assert!(sparq_engine::ask(&after, r#"
+        PREFIX ex: <http://example.org/>
+        ASK {
+            ex:nora ex:salary 120 ; ex:motto "Onward"@en--rtl .
+            ex:claim <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ex:nora ex:salary 120 )>> .
+            FILTER NOT EXISTS { ex:nora ex:initial ?i }
+        }"#).unwrap());
+}

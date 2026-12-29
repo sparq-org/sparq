@@ -761,3 +761,46 @@ fn one_shapes_graph_evaluates_many_expressions_under_a_budget() {
         3
     );
 }
+
+#[test]
+fn a_host_limit_survives_nested_calls_and_ends_with_the_review() {
+    use sparq_shacl::with_query_budget;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let shapes = graph(r#"ex:Decl ex:all [sh:select "SELECT ?o { ?s ?p ?o }"] ."#);
+    let all = GraphView::new(&shapes)
+        .object(&iri("Decl"), "urn:ex:all")
+        .unwrap();
+    let data = graph("ex:a ex:p 1, 2, 3 .");
+    let mut expressions = NodeExpressions::new(&shapes);
+    let mut read = || expressions.eval(&data, &all, &iri("focus"), &Scope::default());
+    for (budget, expected) in [
+        (
+            QueryBudget {
+                max_rows: Some(1),
+                ..QueryBudget::default()
+            },
+            "max-rows",
+        ),
+        (
+            QueryBudget {
+                max_bytes: Some(1),
+                ..QueryBudget::default()
+            },
+            "max-bytes",
+        ),
+    ] {
+        let error = with_query_budget(budget, |_| {
+            let _ = read(); // Even a host that discards the error must see the failure.
+            assert!(with_query_budget(QueryBudget::default(), |_| ()).is_err());
+        })
+        .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(read().unwrap().len(), 3);
+    }
+
+    let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
+    let error = with_query_budget(cancelled, |_| panic!("cancelled before review")).unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(read().unwrap().len(), 3);
+}

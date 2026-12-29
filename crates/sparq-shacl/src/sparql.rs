@@ -927,10 +927,10 @@ impl PreparedSelectExpr {
     pub(crate) fn build_select(prefixes: &str, select: &str) -> Option<PreparedSelectExpr> {
         let text = format!("{}\n{}", prefixes, select);
         let query = parse_prepared(&text)?;
-        if !matches!(query.query(), Query::Select { .. }) {
+        let Query::Select { pattern, .. } = query.query() else {
             return None;
-        }
-        Some(PreparedSelectExpr { query })
+        };
+        reads_local_graphs(pattern, false).then_some(PreparedSelectExpr { query })
     }
 
     /// Builds from a `sh:sparqlExpr` SPARQL EXPRESSION string. The SHACL-1.2
@@ -1110,6 +1110,33 @@ pub(crate) fn construct_bound(
         },
     };
     sparq_engine::construct(data, &bound.to_string())
+}
+
+/// Even a host with federation enabled must keep shapes queries local.
+/// Repair generators are further restricted to the default graph.
+pub(crate) fn reads_local_graphs(pattern: &GraphPattern, default_only: bool) -> bool {
+    struct Scan {
+        default_only: bool,
+        allowed: bool,
+    }
+    impl AlgebraVisitor for Scan {
+        fn pattern(&mut self, pattern: &mut GraphPattern) {
+            if matches!(pattern, GraphPattern::Service { .. })
+                || (self.default_only && matches!(pattern, GraphPattern::Graph { .. }))
+            {
+                self.allowed = false;
+            } else if self.allowed {
+                walk_pattern(pattern, self);
+            }
+        }
+    }
+    let mut scan = Scan {
+        default_only,
+        allowed: true,
+    };
+    // The same walker visits EXISTS and subqueries in binding rewrites.
+    scan.pattern(&mut pattern.clone());
+    scan.allowed
 }
 
 /// Check admission rules in the author's algebra, including nested expressions.
@@ -3346,6 +3373,18 @@ mod tests {
         assert!(PreparedSelectExpr::build_select("", "ASK { ?s ?p ?o }").is_none());
         assert!(PreparedSelectExpr::build_select("", "SELECT ??? nope").is_none());
         assert!(PreparedSelectExpr::build_select("", "SELECT ?x WHERE { ?x ?p ?o }").is_some());
+    }
+
+    #[test]
+    fn select_expressions_reject_service_even_when_hidden_in_exists() {
+        for select in [
+            "SELECT ?o { SERVICE <urn:remote> { ?s ?p ?o } }",
+            "SELECT ?s { ?s ?p ?o FILTER EXISTS { SERVICE SILENT <urn:remote> { ?s ?p ?o } } }",
+        ] {
+            assert!(PreparedSelectExpr::build_select("", select).is_none());
+        }
+        let local = "SELECT ?s { GRAPH <urn:g> { ?s ?p ?o } }";
+        assert!(PreparedSelectExpr::build_select("", local).is_some());
     }
 
     #[test]

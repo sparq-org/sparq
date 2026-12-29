@@ -3,11 +3,11 @@
 
 use crate::model::{collect_prefixes_from, sh, ShapesModel};
 use crate::report::SeverityPolicy;
-use crate::sparql::{check_pre_binding, inject_values, pre_bind_values, walk_pattern, Binding};
-use crate::sparql::{walk_expr, AlgebraVisitor};
+use crate::sparql::{
+    check_pre_binding, inject_values, pre_bind_values, reads_local_graphs, Binding,
+};
 use crate::view::GraphView;
 use oxrdf::Term;
-use spargebra::algebra::{Expression, GraphPattern};
 use spargebra::term::GraphNamePattern;
 use spargebra::GraphUpdateOperation;
 use sparq_core::Graph;
@@ -61,7 +61,7 @@ pub fn prebound_update_changes(
         .map(|quad| &quad.graph_name)
         .chain(insert.iter().map(|quad| &quad.graph_name))
         .all(|name| *name == GraphNamePattern::DefaultGraph);
-    if !default_only || !reads_default_graph_only(pattern) {
+    if !default_only || !reads_local_graphs(pattern, true) {
         return Err("The update may only read and write the default graph".into());
     }
     let names: Vec<&str> = bindings.iter().map(|(name, _)| *name).collect();
@@ -91,29 +91,6 @@ pub fn prebound_update_changes(
         }
     }
     Ok(changes)
-}
-
-/// No `GRAPH` or `SERVICE` anywhere, including inside `EXISTS` and subqueries.
-fn reads_default_graph_only(pattern: &GraphPattern) -> bool {
-    struct Scan(bool);
-    impl AlgebraVisitor for Scan {
-        fn expression(&mut self, expr: &mut Expression) {
-            walk_expr(expr, self);
-        }
-        fn pattern(&mut self, pattern: &mut GraphPattern) {
-            if matches!(
-                pattern,
-                GraphPattern::Graph { .. } | GraphPattern::Service { .. }
-            ) {
-                self.0 = false;
-            }
-            walk_pattern(pattern, self);
-        }
-    }
-    let mut scan = Scan(true);
-    // The walker takes a mutable pattern; the caller's algebra stays untouched.
-    scan.pattern(&mut pattern.clone());
-    scan.0
 }
 
 #[cfg(test)]

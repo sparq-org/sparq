@@ -266,6 +266,7 @@ test("a base direction needs a language, and is part of the term", () => {
   const none = withDirection(hebrew, undefined);
   assert.equal("direction" in none, false);
   assert.notEqual(termKey(none), termKey(hebrew));
+  assert.notEqual(termKey(withDirection(hebrew, "ltr")), termKey(hebrew));
   assert.equal("direction" in withLanguage(hebrew, "", plain), false);
 });
 
@@ -274,9 +275,62 @@ test("the parser checks what surrounds a value", () => {
     form("urn:a", field("<urn:p>", [{ term: text("1"), ...value }], extra))));
   assert.throws(() => parse({ annotations: [{}] }), /values\[0\]\.annotations\[0\]\.focus/);
   assert.throws(() => parse({ term: { ...text("1"), direction: "up" } }), /values\[0\]\.term/);
+  assert.throws(() => parse({ term: { ...text("1"), language: "en", direction: "up" } }), /values\[0\]\.term/);
   assert.throws(() => parse({}, { computed: {} }), /computed\.values/);
   assert.throws(() => parse({}, { instantiable: { classes: [{}] } }), /classes\[0\]\.class/);
   parse({ annotations: [form("urn:r")], label: "One", instance_of: iri("urn:C") },
     { computed: { values: [], error: "no" }, annotation_shape: iri("urn:S"),
       instantiable: { classes: [{ class: iri("urn:C"), label: "C" }] } });
+});
+
+test("a reordered annotation or computed list leaves the same form", () => {
+  const original = form("urn:a", field("<urn:p>", [{
+    term: iri("urn:b"), label: "B", annotations: [form("urn:r1"), form("urn:r2")],
+  }], { computed: { values: [{ term: text("1") }, { term: text("2") }] } }));
+  const changed = structuredClone(original);
+  const shown = changed.groups[0].fields[0];
+  shown.values[0].annotations?.reverse();
+  shown.computed?.values.reverse();
+  assert.equal(isDirty(original, changed, NO_CHANGES), false);
+  assert.equal(sameValues(original, changed), true);
+  shown.values[0].label = "Changed";
+  assert.equal(sameValues(original, changed), false);
+  shown.values[0].label = "B";
+  shown.computed = { values: [{ term: text("3") }] };
+  assert.equal(sameValues(original, changed), false);
+  assert.equal(isDirty(original, changed, NO_CHANGES), false);
+  assert.equal(sameValues(original, { ...original, label: "New label" }), false);
+  assert.equal(sameValues(form("urn:a"), form("urn:a", field("<urn:p>", []))), false);
+});
+
+test("a part and an annotation on the same node keep their own results", () => {
+  const description = (nested: FormDescription, annotation: FormDescription) =>
+    form("urn:a", field("<urn:p>", [{ term: iri("urn:b"), nested, annotations: [annotation] }]));
+  const draft = description(form("urn:b"), form("urn:b"));
+  const reviewed = description(
+    { ...form("urn:b"), label: "Part" },
+    { ...form("urn:b"), label: "Source", validation: [hint()] },
+  );
+  const value = withValidation(draft, reviewed).groups[0].fields[0].values[0];
+  assert.equal(value.nested?.label, "Part");
+  assert.equal(value.annotations?.[0].label, "Source");
+  assert.deepEqual(value.annotations?.[0].validation, [hint()]);
+});
+
+test("a direction belongs to a language-tagged literal", () => {
+  for (const term of [{ ...iri("urn:a"), direction: "rtl" }, { ...text("A"), direction: "ltr" }]) {
+    const malformed = form("urn:a", field("<urn:p>", [{ term: text("A") }]));
+    Object.assign(malformed.groups[0].fields[0].values[0], { term });
+    assert.throws(() => parseFormDescription(JSON.stringify(malformed)), /values\[0\]\.term/);
+  }
+});
+
+test("a new named part needs the fields of its shape too", () => {
+  const draft = (value: FormValue) => form("urn:a", field("<urn:p>", [value], {
+    constraints: { node_shape: iri("urn:S") },
+  }));
+  const part = { term: iri("urn:new"), instance_of: iri("urn:C") };
+  assert.equal(needsRederive(draft(part)), true);
+  assert.equal(needsRederive(draft({ ...part, nested: form("urn:new") })), false);
+  assert.equal(needsRederive(draft({ term: iri("urn:existing") })), false);
 });

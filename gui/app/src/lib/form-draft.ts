@@ -150,17 +150,28 @@ export function isDirty(stored: FormDescription, draft: FormDescription, patch: 
 
 /** Whether two derivations show the same values, whatever their order. */
 export function sameValues(a: FormDescription, b: FormDescription): boolean {
-  return valueRows(a).join("\n") === valueRows(b).join("\n");
+  return valueRows(a, true).join("\n") === valueRows(b, true).join("\n");
 }
 
-function valueRows(form: FormDescription): string[] {
-  return form.groups
-    .flatMap((group) => group.fields)
-    .flatMap((field) => field.values.map((value) => JSON.stringify([
-      field.path, termKey(value.term), value.nested ? valueRows(value.nested) : [],
-      (value.annotations ?? []).map((form) => [termKey(form.focus), valueRows(form)]),
-    ])))
-    .sort();
+// Labels and computed values can signal a stale form, but are never edits.
+function valueRows(form: FormDescription, display = false): string[] {
+  const rows: string[] = [];
+  if (display) rows.push(JSON.stringify([termKey(form.focus), form.shape && termKey(form.shape), form.label]));
+  for (const field of form.groups.flatMap((group) => group.fields)) {
+    if (display) {
+      const computed = field.computed?.values.map(({ term, label }) => JSON.stringify([termKey(term), label]));
+      rows.push(JSON.stringify([field.path, field.property_shape && termKey(field.property_shape), computed?.sort()]));
+    }
+    for (const value of field.values) {
+      const annotations = (value.annotations ?? []).map((annotation) =>
+        JSON.stringify([termKey(annotation.focus), valueRows(annotation, display)])).sort();
+      rows.push(JSON.stringify([
+        field.path, termKey(value.term), display ? value.label : undefined,
+        value.nested && valueRows(value.nested, display), annotations,
+      ]));
+    }
+  }
+  return rows.sort();
 }
 
 /**
@@ -179,9 +190,9 @@ export function withValidation(draft: FormDescription, reviewed: FormDescription
       values: field.values.map((value) => {
         const match = other.values.find((candidate) => termKey(candidate.term) === termKey(value.term));
         if (!match) return value;
-        const forms = subForms(match);
         return mapSubForms({ ...value, label: match.label }, (form) => {
-          const same = forms.find((candidate) => termKey(candidate.focus) === termKey(form.focus));
+          const same = form === value.nested ? match.nested
+            : match.annotations?.find((candidate) => termKey(candidate.focus) === termKey(form.focus));
           return same ? withValidation(form, same) : form;
         });
       }),
@@ -195,7 +206,7 @@ export function needsRederive(form: FormDescription): boolean {
   return form.groups.flatMap((group) => group.fields).some((field) =>
     field.values.some((value) =>
       (value.annotations ?? []).some((annotation) => !annotation.shape && isNew(annotation.focus)) ||
-      (!value.nested && !!field.constraints.node_shape && isNew(value.term)) ||
+      (!value.nested && !!field.constraints.node_shape && (!!value.instance_of || isNew(value.term))) ||
       subForms(value).some(needsRederive)));
 }
 

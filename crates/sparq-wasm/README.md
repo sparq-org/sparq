@@ -49,9 +49,11 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   npm bundles enable all three.
 - **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing links `oxjsonld` and is **OFF by default** to keep the
   lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
-  `Store.validate(data, shapes, format)` (a drop-in for `rdf-validate-shacl`) and the store-backed
-  `Store.validateStore(shapes, format)`, which validates the triples the store ALREADY holds (repeat validation
-  re-parses only the shapes). The `count()` family is **lazy** — counted from the sorted indexes, no per-row work.
+  `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for the live store.
+  The `count()` family reads the sorted indexes lazily.
+- **Forms** (feature `forms`, included in the full npm bundles). `Store.deriveForm` shows annotations,
+  labels, computed values, direction and concrete classes. Use `store.reviewForm` to validate a draft
+  against the live store before committing. See the [shared host contract](../../skills/shacl-forms/SKILL.md).
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)
@@ -103,8 +105,7 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
 ## 📚 Learn more
 
 - **How-to** — [`skills/javascript-wasm/SKILL.md`](../../skills/javascript-wasm/SKILL.md).
-- **SHACL binding** — [`skills/shacl-validation/SKILL.md`](../../skills/shacl-validation/SKILL.md)
-  and the standalone showcase bundle [`sparq-shacl-wasm`](../sparq-shacl-wasm/README.md).
+- **SHACL binding** — [usage](../../skills/shacl-validation/SKILL.md) and [standalone bundle](../sparq-shacl-wasm/README.md).
 - **Performance** — bundle size (`wasm_bundle_*`) and store/dict footprint
   (`store_bytes_per_triple` / `dict_bytes_per_term`) are tracked per-commit on the
   [benchmarks dashboard](https://sparq.jeswr.org/dev/bench), not in docs.

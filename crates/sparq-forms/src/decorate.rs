@@ -17,7 +17,7 @@ const MAX_EVALUATIONS: usize = 200;
 
 /// A shapes graph is untrusted, so its queries share these bounds per form. wasm32
 /// has no clock.
-fn budget() -> QueryBudget {
+pub(crate) fn budget() -> QueryBudget {
     QueryBudget {
         max_rows: Some(100_000),
         max_bytes: Some(64 << 20),

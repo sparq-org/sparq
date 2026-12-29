@@ -564,7 +564,11 @@ The node-expression evaluation APIs are available in both feature states.
 `Err` signals an evaluation failure. For many expressions of one shapes graph,
 `NodeExpressions::new(shapes)` parses it once; its `eval(data, expr, focus, &scope)`
 behaves the same, and `with_budget(QueryBudget)` bounds the SPARQL queries of
-expressions you do not trust. The existing `eval_node_expression` and
+expressions you do not trust. SELECT expressions reject `SERVICE`, including in `EXISTS`.
+Use `sparq_shacl::with_query_budget(budget, |effective| { … })` around a validation
+or form review. Inner queries inherit the tighter row and memory limits and native
+deadline. A limit failure returns `Err` even when validation skips that query.
+The existing `eval_node_expression` and
 `eval_node_expression_with_scope` wrappers return `None` on failure. Output lists
 preserve order and duplicates where the operator does; they are not universally
 deduplicated. Custom expression bodies and SPARQL function calls use the same

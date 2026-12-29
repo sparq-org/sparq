@@ -73,7 +73,8 @@ function isTermRef(value: unknown): value is TermRef {
     typeof value.value === "string" &&
     (value.datatype === undefined || typeof value.datatype === "string") &&
     (value.language === undefined || typeof value.language === "string") &&
-    (value.direction === undefined || value.direction === "ltr" || value.direction === "rtl");
+    (value.direction === undefined || (value.kind === "literal" && !!value.language &&
+      (value.direction === "ltr" || value.direction === "rtl")));
 }
 function invalid(path: string, expectation: string): never {
   throw new Error(`${path} ${expectation}`);

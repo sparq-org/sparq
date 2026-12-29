@@ -4,7 +4,9 @@ use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
-use sparq_engine::{FunctionRegistry, PreparedQuery, QueryBudget, QueryResult};
+use sparq_engine::{
+    BudgetExceeded, FunctionRegistry, PreparedQuery, QueryBudget, QueryFailure, QueryResult,
+};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -23,7 +25,8 @@ struct Context {
     model: std::sync::OnceLock<Arc<crate::ShapesModel>>,
 }
 thread_local! {
-    static BUDGET: RefCell<QueryBudget> = RefCell::new(QueryBudget::default());
+    static BUDGET: RefCell<Option<QueryBudget>> = const { RefCell::new(None) };
+    static EXHAUSTED: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
@@ -204,20 +207,63 @@ fn with_dataset<T>(data: &Graph, shapes_graph: bool, f: impl FnOnce(&Graph) -> T
     }
 }
 
-/// Runs `f` with every SHACL-SPARQL query on this thread bounded by `budget`.
-pub(crate) fn with_budget<T>(budget: QueryBudget, f: impl FnOnce() -> T) -> T {
-    struct Restore(QueryBudget);
+/// Bounds SHACL-SPARQL queries on this thread, including nested node expressions.
+/// The closure receives the effective limits for any previews it evaluates itself.
+/// Nested calls can tighten the row, memory and deadline limits.
+///
+/// # Errors
+/// Reports a budget failure even when a lenient validator would skip the query.
+pub fn with_query_budget<T>(
+    mut budget: QueryBudget,
+    run: impl FnOnce(&QueryBudget) -> T,
+) -> Result<T, String> {
+    struct Restore(Option<QueryBudget>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            BUDGET.with(|b| b.replace(std::mem::take(&mut self.0)));
+            if self.0.is_none() {
+                EXHAUSTED.set(None);
+            }
+            BUDGET.set(self.0.take());
         }
     }
-    let _restore = Restore(BUDGET.with(|b| b.replace(budget)));
-    f()
-}
-
-fn budget() -> QueryBudget {
-    BUDGET.with(|b| b.borrow().clone())
+    let _restore = BUDGET.with_borrow_mut(|current| {
+        if let Some(outer) = current {
+            budget.max_rows = budget.max_rows.into_iter().chain(outer.max_rows).min();
+            budget.max_bytes = budget.max_bytes.into_iter().chain(outer.max_bytes).min();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                budget.deadline = budget.deadline.into_iter().chain(outer.deadline).min();
+            }
+            if budget.cancel.is_none() {
+                budget.cancel.clone_from(&outer.cancel);
+            }
+        }
+        Restore(current.replace(budget.clone()))
+    });
+    let check = || {
+        if budget
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            EXHAUSTED.set(Some(BudgetExceeded::Cancelled));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if budget
+            .deadline
+            .is_some_and(|end| std::time::Instant::now() >= end)
+        {
+            EXHAUSTED.set(Some(BudgetExceeded::Deadline));
+        }
+        match EXHAUSTED.get() {
+            Some(cause) => Err(QueryFailure::Budget(cause).to_string()),
+            None => Ok(()),
+        }
+    };
+    check()?;
+    let result = run(&budget);
+    check()?;
+    Ok(result)
 }
 
 pub(crate) fn query(
@@ -226,14 +272,25 @@ pub(crate) fn query(
     shapes_graph: bool,
 ) -> Result<QueryResult, String> {
     with_dataset(data, shapes_graph, |data| {
-        sparq_engine::query_prepared_with_budget(data, query, &budget())
+        let budget = BUDGET.with_borrow(Clone::clone);
+        let Some(budget) = budget else {
+            return sparq_engine::query_prepared(data, query);
+        };
+        if let Some(cause) = EXHAUSTED.get() {
+            return Err(QueryFailure::Budget(cause).to_string());
+        }
+        sparq_engine::query_prepared_with_budget_detailed(data, query, &budget).map_err(|error| {
+            if let QueryFailure::Budget(cause) = error {
+                EXHAUSTED.set(Some(cause));
+            }
+            error.to_string()
+        })
     })
 }
 
-pub(crate) fn ask(data: &Graph, query: &PreparedQuery) -> Result<bool, String> {
-    with_dataset(data, false, |data| {
-        sparq_engine::ask_prepared_with_budget(data, query, &budget())
-    })
+pub(crate) fn ask(data: &Graph, prepared: &PreparedQuery) -> Result<bool, String> {
+    // The typed query entry point encodes a true ASK as one empty row.
+    query(data, prepared, false).map(|result| !result.rows.is_empty())
 }
 
 #[cfg(feature = "sparql-rl")]

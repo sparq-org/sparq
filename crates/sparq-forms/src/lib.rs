@@ -23,7 +23,7 @@ mod validate;
 pub mod widgets;
 pub mod working_copy;
 
-pub use changes::{ChangeSet, TripleRef};
+pub use changes::{ChangeSet, TripleRef, MAX_CHANGES};
 pub use description::{
     ClassChoice, ComputedValues, Constraints, FormDescription, FormField, FormGroup, FormValue,
     GroupKind, Instantiable, Mode, Refusal, RefusalReason, ShapeChoice, ShapeVia, Suggestion,
@@ -31,8 +31,8 @@ pub use description::{
 };
 pub use diff::{to_sparql_update, try_sparql_update, FieldValueDiff, FormDiff};
 pub use review::{
-    review, FormEdit, GuardReport, Review, ReviewOptions, Violation, WorkingCopyUpdates,
-    INVALID_VALUE,
+    review, review_changes, FormEdit, GuardReport, Review, ReviewOptions, Violation,
+    WorkingCopyUpdates, INVALID_VALUE,
 };
 pub use widgets::{Resolution, Scorer, Suitability, WidgetContext, WidgetRegistry, DASH};
 
@@ -156,8 +156,18 @@ pub fn derive_form_validated(
     registry: &WidgetRegistry,
 ) -> FormDescription {
     let mut form = derive_raw(data, shapes, model, focus, opts, registry);
-    decorate::attach(&mut form, data, shapes, model);
-    validate::attach(&mut form, data, shapes, model);
+    if let Err(message) = sparq_shacl::with_query_budget(decorate::budget(), |_| {
+        decorate::attach(&mut form, data, shapes, model);
+        validate::attach(&mut form, data, shapes, model);
+    }) {
+        form.validation.push(ValidationHint {
+            source_component: "urn:sparq:forms:QueryBudget".into(),
+            message,
+            severity: "http://www.w3.org/ns/shacl#Violation".into(),
+            value: None,
+            suggestions: Vec::new(),
+        });
+    }
     if opts.blank_nodes == BlankNodeLabels::Renamed {
         derive::rename_blank_nodes(&mut form);
     }
