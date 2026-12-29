@@ -829,6 +829,74 @@ pub(crate) mod exact {
         }
     }
 
+    /// The first number in a row: the receiver's share of the first value.
+    pub(crate) fn first_share(row: &Row) -> Fp {
+        row.0[0][0]
+    }
+
+    /// One wrong message of a corrupted owner or receiver.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Deviation {
+        /// The owner sends this receiver a row that does not fit the others.
+        WrongRow(u64),
+        /// The owner sends this receiver a polynomial of a higher degree.
+        LongRow(u64),
+        /// The owner sends this receiver nothing.
+        NoRow(u64),
+        /// The first receiver sends the second one a wrong cross-check.
+        WrongCheck(u64, u64),
+        /// The first receiver sends the second one no cross-check.
+        NoCheck(u64, u64),
+        /// The first receiver complains about the second without a reason.
+        Complaint(u64, u64),
+        /// This receiver broadcasts no verdict.
+        NoVerdict(u64),
+    }
+
+    impl Wire for Deviation {
+        fn row(&mut self, to: u64, mut message: Row) -> Option<Row> {
+            match *self {
+                Deviation::WrongRow(x) if x == to => {
+                    for p in message.0.iter_mut() {
+                        p[0] = p[0].add(Fp::one());
+                    }
+                }
+                Deviation::LongRow(x) if x == to => {
+                    message.0.iter_mut().for_each(|p| p.push(Fp::one()));
+                }
+                Deviation::NoRow(x) if x == to => return None,
+                _ => {}
+            }
+            Some(message)
+        }
+        fn cross_check(
+            &mut self,
+            from: u64,
+            to: u64,
+            mut message: Option<CrossCheck>,
+        ) -> Option<CrossCheck> {
+            match *self {
+                Deviation::WrongCheck(a, b) if (a, b) == (from, to) => {
+                    for x in message.iter_mut().flat_map(|m| m.0.iter_mut()) {
+                        *x = x.add(Fp::one());
+                    }
+                }
+                Deviation::NoCheck(a, b) if (a, b) == (from, to) => return None,
+                _ => {}
+            }
+            message
+        }
+        fn verdict(&mut self, from: u64, message: Verdict) -> Option<Verdict> {
+            match *self {
+                Deviation::Complaint(a, b) if a == from => Some(Verdict::Checked {
+                    mismatched: BTreeSet::from([b]),
+                }),
+                Deviation::NoVerdict(a) if a == from => None,
+                _ => Some(message),
+            }
+        }
+    }
+
     /// The matrix of a linear function of `inputs` field elements, one row for each output.
     pub(crate) fn matrix(inputs: usize, f: impl Fn(Vec<Fp>) -> Vec<Fp>) -> Vec<Vec<Fp>> {
         let columns: Vec<Vec<Fp>> = (0..inputs)
