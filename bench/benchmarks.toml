@@ -1196,6 +1196,21 @@ records_to  = "stdout; sparq-geo crate README"
 status      = "ok"
 
 [[benchmark]]
+id          = "codec-decode-bench"
+crates      = ["sparq-codec"]
+name        = "sparq-codec decode throughput"
+category    = "ingest"
+measures    = "streaming decode wall-clock and decoded MB/s per codec (plain, gzip, bzip2, zstd) on 1M synthetic N-Triples lines"
+invoke      = "cargo run --release -p sparq-codec --example bench_codec"
+source      = "crates/sparq-codec/examples/bench_codec.rs"
+dataset     = "1M synthetic N-Triples lines, generated and compressed in memory"
+quiet_box_sensitive = true
+pinning     = "LINES const = 1_000_000; best of RUNS = 5"
+records_to  = "stdout"
+featured    = false
+status      = "ok"
+
+[[benchmark]]
 id          = "hdt-load-bench"
 name        = "sparq-hdt load throughput (HDT vs gzipped N-Triples)"
 category    = "ingest"

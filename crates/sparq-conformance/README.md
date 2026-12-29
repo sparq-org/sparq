@@ -3,7 +3,7 @@
 
 Internal W3C conformance harness for [sparq](../../README.md), not published.
 `sparq-conformance` runs SPARQL; `sparq-inference-conformance` runs inference; `sparq-conformance-scoreboard` indexes all ratchets. Other binaries cover served SPARQL Protocol and advisory notation3tests.
-The `scoreboard` rustdoc documents scope, floors and divergences; `bench/conformance-scoreboard.generated.json` mirrors the registry and `tests/scoreboard_export.rs` guards drift.
+The `scoreboard` rustdoc documents scope, floors and divergences; `bench/conformance-scoreboard.generated.json` mirrors the registry and `tests/scoreboard_export.rs` guards drift. For standards totals, count the suites with `is_extension: false` and sum their `ratchet_floor` values.
 Opt-in lanes include `jsonld-suite`, `service`, `http-protocol`, `federation-descriptors` and inference/geo/syntax features. Fixtures use `scripts/fetch-conformance.sh` and siblings.
 Contributing: [`AGENTS.md`](../../AGENTS.md); [grouped-MIN fixture discrepancy](../../docs/upstream-proposals.md#issue-5--sparql11aggregates-agg-min-02-expected-min-changes-the-selected-term).
 

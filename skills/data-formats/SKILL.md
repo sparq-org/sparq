@@ -61,6 +61,9 @@ in the same microsecond still need the full comparison. Legacy `Timeline`/`Tempo
 and `Graph::temporal_value` contain approximate floating values; vector/cache consumers
 retain them, but query equality/order must use the exact keys. `year_within_capacity`
 checks an explicit year range separately from ordinary datatype validity.
+For a parsed `ExactTemporal` value `t`, use `(t.kind as u8, t.timeline.equality_key())`
+as a hash key for equality. It includes timezone presence, whole seconds adjusted for
+any offset, and fractional digits with trailing zeros removed.
 Malformed Unicode returns `None` without slicing panics. `dateTimeStamp` requires a timezone.
 Raw RDF temporal literals undergo no XML preprocessing; string casts are separate constructors.
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
@@ -102,8 +105,22 @@ and using bounds. Forks and rebuilt indexes start without bounds.
 
 ## Named graph access
 
-`Graph::named` is private. Read `graph.named()` (an ordered slice) or
-`graph.named_graph(&name)`. Exact lookups use an in-memory side index;
+`Graph::named` is private. Read `graph.named()` (an ordered slice of
+`(Term, NamedGraph)`; `NamedGraph` derefs to `Graph`, so write `&**g` where a
+`&Graph` value is needed) or `graph.named_graph(&name)`. A store's named graph opens
+its slot (layout check, swap recovery, log replay) on first access, so `Graph::open`
+reads the manifest and does no file work per named graph.
+Names and `named_graph_index` never open a slot; `NamedGraph::is_open()` reports whether one
+has opened. A slot that cannot open fails alone: it stays unopened, the next access tries it
+again, writes to it are refused before anything is logged, and the rest of the store stays
+usable. `NamedGraph::try_graph()`, `graph.try_named_graph(&name)` and
+`graph.for_named_graphs_with_prefix` (which passes a `&NamedGraph`) let you handle that error;
+`named_graph(&name)` and dereferencing a `NamedGraph` panic. Call `graph.open_all_named()?`
+to open every slot now, and before `snapshot` or a `TransactionManager`, which read them all
+and cannot return an error; `graph.try_fork()?` is `fork` with that error. `compact`, `vacuum` and `save` open every slot
+themselves and return the error. A store with no unopened slot removes undeclared slot
+residue as it opens; otherwise `compact` or `vacuum` removes it.
+Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
 Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
@@ -139,6 +156,8 @@ to checkpoint. Direct
 frames first. `finish_txn()` checkpoints when retained journal bytes reach the internal
 `JOURNAL_CHECKPOINT_BYTES` limit (128 KiB), bounding recovery work while amortizing
 checkpoint writes across small updates. A single frame can exceed that limit.
+Until `finish_txn()`, `check_writable()`, a second commit and the engine's update entry
+points all refuse. After an interrupted materialization, reopen the store.
 
 For an actor or other serial writer, call `begin_group()?`, run journaled updates
 with their usual materialization and `finish_txn()`, then `commit_group()?` before
@@ -160,13 +179,14 @@ slot directories and manifest changes before truncating the journal. The first l
 checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
 append slot changes and fold history once the manifest grows beyond a bounded share of the
 live image. Compaction folds manifest history on rewrite and packs eligible small named
-graphs while preserving their dictionary IDs. When the outside lock is held, compaction
+graphs while preserving their dictionary IDs. A rewritten base, with every named graph in it, is
+opened and checked in staging before it replaces the old one; if that fails the store is unchanged. When the outside lock is held, compaction
 can also migrate full bases in a clean image and preserve the permutation encoding of
 bases that stay full. For downgrade,
 open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
 writable open checks access to existing logs, checks that missing logs can be created,
-and checkpoints after ordered replay. Missing logs for compact child bases are retained
+and checkpoints after ordered replay; a named graph's slot does this when it first opens. Missing logs for compact child bases are retained
 from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;
@@ -188,6 +208,7 @@ Add the dependency (HDT is a separate, native-only crate):
 # Cargo.toml
 [dependencies]
 sparq-core = "0.1"            # default features include `parallel` (native)
+sparq-codec = "0.1"           # OPTIONAL — only if you load .gz / .bz2 / .zst files
 sparq-hdt  = "0.1"            # OPTIONAL — only if you load .hdt archives
 # To filter an HDT during its SPO decode instead of building the full Graph:
 # sparq-hdt = { version = "0.1", features = ["load-filter"] }
@@ -488,6 +509,25 @@ pub fn graph_from_reader_timed<R: BufRead>(reader: R, t: &mut StageTimings) -> R
 pub fn save(graph: &Graph, path: impl AsRef<Path>) -> Result<(), Error>
 ```
 
+`sparq-codec`, compressed files for any loader that takes a reader:
+
+```rust
+#[non_exhaustive] pub enum Codec { Gzip, Bzip2, Zstd }
+impl Codec { pub fn from_path(path: impl AsRef<Path>) -> Option<Codec> }  // .gz .bz2 .zst .zstd, any case
+pub fn split_extension(path: &str) -> (&str, Option<Codec>)               // "a.nt.gz" -> ("a.nt", Gzip)
+
+// READ: the codec is detected by content. `open` also takes `zstd --long` frames, and reports
+// an empty or cut-off file as truncated when its name says it is compressed.
+pub fn open(path: impl AsRef<Path>) -> io::Result<Reader<File>>
+impl<R: Read> Reader<R> { pub fn new(inner: R) -> io::Result<Self>; pub fn codec(&self) -> Option<Codec> }
+
+// WRITE: `None` passes bytes through. `finish` writes the trailer.
+impl<W: Write> Writer<W> {
+    pub fn new(inner: W, codec: Option<Codec>) -> io::Result<Self>;
+    pub fn finish(self) -> io::Result<W>;
+}
+```
+
 ## Common recipes
 
 **1. Load a compressed N-Triples dump with the fast parallel streaming path.**
@@ -495,9 +535,7 @@ Decompress on the fly and parse in parallel without ever holding the full text:
 
 ```rust
 use sparq_core::Graph;
-let file = std::fs::File::open("dump.nt.gz")?;
-let reader = flate2::read::MultiGzDecoder::new(file);     // .bz2 -> bzip2::read::MultiBzDecoder
-                                                          // .zst -> zstd::stream::read::Decoder::new
+let reader = sparq_codec::open("dump.nt.gz")?;            // gzip, bzip2, zstd or plain, by content
 let g = Graph::load_reader_parallel(reader, "ntriples")?; // N-Triples gets the pipelined parser
 ```
 
@@ -541,7 +579,7 @@ assert_eq!(label_stats.triples, labels.len());
 
 ```rust
 use std::path::Path;
-let reader = flate2::read::MultiGzDecoder::new(std::fs::File::open("huge.nt.gz")?);
+let reader = sparq_codec::open("huge.nt.gz")?;
 // stream-parse + external-sort the six permutations onto disk; ~16M triples per spill run:
 sparq_core::Graph::build_external(reader, "ntriples", Path::new("/data/idx"), 16_000_000)?;
 let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexes memory-mapped
@@ -904,7 +942,8 @@ Rules that follow:
   directory already holds `g`'s state: `g.restore_in_place(other)` replaces it with another
   image (the supported in-place rewrite), `g.compact()` folds the log into its base, and
   `g.is_backed_by(dir)` tells the case apart. A fork of `g` cannot save over `g`'s directory
-  either.
+  either. A save or external build over another store's directory replaces it, write-ahead
+  log included; an unreplayed transaction journal there still refuses it.
 - **Ownership is per root, checked when a directory is claimed.** Every store directory
   carries a marker file, `sparq-store` (`root <id>` or `child <id>`, the id a random identity
   kept for the store's life), written before anything else. Opening, saving or building at a

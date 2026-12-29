@@ -66,10 +66,9 @@ fn eval_modifiers(
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            // A value join's cost is linear in its inputs and output, whereas the
-            // capped path probes seed blocks against the whole cross product.
+            // Only an unbudgeted ANALYZE can afford to request full counts.
             #[cfg(feature = "value-join")]
-            let value_join = eq_component_join_shape(local, inner);
+            let value_join = !local.substitute_exists_domains && full_value_join(inner);
             #[cfg(not(feature = "value-join"))]
             let value_join = false;
             if let (Some(len), false) = (length, value_join) {
@@ -140,15 +139,17 @@ fn eval_modifiers(
     }
 }
 
-/// Whether a LIMIT's inner pattern (through a projection) is a conjunctive group
-/// that the equality value join will evaluate.
+/// Unbudgeted ANALYZE reports full counts for a direct value join.
 #[cfg(feature = "value-join")]
-fn eq_component_join_shape(local: &LocalVocab, p: &GraphPattern) -> bool {
+pub(crate) fn full_value_join(p: &GraphPattern) -> bool {
+    if !trace::enabled() || budget::active() {
+        return false;
+    }
     let p = match p {
         GraphPattern::Project { inner, .. } => inner.as_ref(),
         other => other,
     };
-    if local.substitute_exists_domains || !is_conjunctive(p) {
+    if !is_conjunctive(p) {
         return false;
     }
     let (mut patterns, mut filters) = (Vec::new(), Vec::new());
@@ -1440,6 +1441,10 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
+            #[cfg(feature = "value-join")]
+            if let Some(b) = eqjoin::try_capped_component_join(graph, local, p, &patterns, &filters, cap)? {
+                return Ok(Some(b));
+            }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
             // capped join chain.
             if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
@@ -2421,7 +2426,7 @@ pub(super) fn eval_graph_named_pref(
             // A graph outside an installed dataset view takes the absent-graph
             // branch below: non-visible must be INDISTINGUISHABLE from absent
             // (the L1 view's security property).
-            match view::named_graph(dataset, &target) {
+            match view::named_graph(dataset, &target)? {
                 Some(sub) => eval_translated(
                     graph,
                     local,
@@ -2532,7 +2537,7 @@ pub(super) fn eval_graph_named_pref(
             };
             let captured = local.correlation.get(v).filter(|_| local.substitute_exists_domains);
             if let Some(target) = captured.cloned() {
-                if let Some(sub) = dataset.named_graph(&target).filter(|_| view::allows(&target)) {
+                if let Some(sub) = view::named_graph(dataset, &target)? {
                     per_graph(graph, local, &target, sub)?;
                 }
                 let vars = out_vars.unwrap_or_else(|| vec![v.clone()]);
@@ -2542,26 +2547,35 @@ pub(super) fn eval_graph_named_pref(
                 // Indexed range scan over only the prefix-matching graphs (O(log G + matches)).
                 // The view-visibility (L1) check stays — a non-visible graph is still skipped.
                 Some(pref) => {
-                    let mut err: Option<String> = None;
+                    let mut failed: Result<(), String> = Ok(());
+                    // Unopened matches open together first, as below, and only they.
                     dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
-                        if err.is_some() || !view::allows(gname) {
-                            return;
-                        }
-                        if let Err(e) = per_graph(graph, local, gname, sub) {
-                            err = Some(e);
+                        if failed.is_ok() && !sub.is_open() && view::allows(gname) {
+                            failed = view::open(sub).map(|_| ());
                         }
                     });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
+                    dataset.for_named_graphs_with_prefix(pref, |gname, sub| {
+                        if failed.is_ok() && view::allows(gname) {
+                            failed =
+                                view::open(sub).and_then(|sub| per_graph(graph, local, gname, sub));
+                        }
+                    });
+                    failed?;
                 }
                 // Full enumeration (no prefix restriction).
                 None => {
+                    // Unopened graphs open together first: they outlive this query, and opened
+                    // one by one below they would be scattered between its short-lived rows.
+                    for (gname, sub) in dataset.named() {
+                        if !sub.is_open() && view::allows(gname) {
+                            view::open(sub)?;
+                        }
+                    }
                     for (gname, sub) in dataset.named() {
                         if !view::allows(gname) {
                             continue; // not visible under the installed dataset view (L1)
                         }
-                        per_graph(graph, local, gname, sub)?;
+                        per_graph(graph, local, gname, view::open(sub)?)?;
                     }
                 }
             }
@@ -2613,6 +2627,8 @@ fn eval_graph_pattern_traced(
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
     let idx = trace::enter(trace_label(p, _seeds.is_empty()));
+    #[cfg(feature = "value-join")]
+    eqjoin::trace_enter(idx);
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2620,7 +2636,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate(_graph, p, _seeds, false, None) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, None, None) {
             trace::set_est(idx, est);
         }
     }
@@ -2636,7 +2652,7 @@ fn eval_graph_pattern_traced(
     r
 }
 
-/// Shared by the dry plan and the execution trace. Capped and externally
+/// Shared by the dry plan and the execution trace. Externally
 /// seeded evaluations bypass the component-join dispatch.
 pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
     if is_conjunctive(p) {

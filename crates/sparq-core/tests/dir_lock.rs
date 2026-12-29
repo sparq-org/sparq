@@ -444,6 +444,9 @@ fn a_legacy_store_without_markers_is_still_a_store() {
     assert_eq!(g.named().len(), 2);
     let marker = std::fs::read_to_string(dir.join("sparq-store")).unwrap();
     assert!(marker.starts_with("root "), "{marker}");
+    // A named graph's slot is marked when it opens, on first access.
+    assert!(!dir.join("named/0/sparq-store").exists());
+    g.named()[0].1.try_graph().unwrap();
     let marker = std::fs::read_to_string(dir.join("named/0/sparq-store")).unwrap();
     assert!(marker.starts_with("child "), "{marker}");
     std::fs::remove_dir_all(&root).ok();

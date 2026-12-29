@@ -188,8 +188,8 @@ const ACBENCH_ACL_WRITE: &str = "https://sparq.dev/vocab/acl#Write";
 
 // ── Policy N-Quads helpers ────────────────────────────────────────────────────────────
 
-/// Derive an ACL/ACR graph name from a compiled policy's model and the resource IRI
-/// embedded in its first triple's subject. WAC -> `.acl`; ACP -> `.acr`.
+/// The ACL/ACR document of a compiled policy: the one its first triple's subject is named
+/// in, for WAC (`.acl`) and ACP (`.acr`).
 fn derive_acl_graph(policy: &sparq_acbench::CompiledPolicy) -> String {
     let suffix = match policy.model {
         AcModel::Wac => ".acl",
@@ -200,7 +200,11 @@ fn derive_acl_graph(policy: &sparq_acbench::CompiledPolicy) -> String {
     if let Some(rest) = first.strip_prefix('<') {
         if let Some((iri, _)) = rest.split_once('>') {
             let base = iri.split_once('#').map_or(iri, |(b, _)| b);
-            return format!("{base}{suffix}");
+            return if base.ends_with(suffix) {
+                base.to_string()
+            } else {
+                format!("{base}{suffix}")
+            };
         }
     }
     format!("urn:sparq:bench:policy-fallback{suffix}")
@@ -495,7 +499,7 @@ fn odrl_store_for_request(
     let mut granted = 0usize;
     for policy in policies {
         let request = with_group_memberships(request.clone(), policy, group_memberships);
-        if store.materialize_odrl_policy(policy, &request).granted {
+        if store.materialize_odrl_policy(policy, &request)?.granted {
             granted += 1;
         }
     }
@@ -702,7 +706,9 @@ fn run_w4_odrl_live(
         let request = odrl_request_for(ed);
         for p in &policies {
             let request = with_group_memberships(request.clone(), p, group_memberships);
-            store.materialize_odrl_policy(p, &request);
+            if let Err(e) = store.materialize_odrl_policy(p, &request) {
+                return Outcome::Failed { mismatch: format!("W4 live {uc}/ODRL: {e}") };
+            }
         }
     }
 
@@ -894,6 +900,7 @@ fn run_w2_live(
 
     let start = std::time::Instant::now();
     let mut checked = 0usize;
+    let mut allowed_with_rows = 0usize;
     let mut under_share_advisory = 0usize; // oracle=Allow but engine=Deny (not a failure)
     let mut group_fp_advisory = 0usize; // ACP group-oracle FP (engine=Allow, oracle=Deny but engine is correct)
 
@@ -926,6 +933,8 @@ fn run_w2_live(
                 // Not a failure — see function-level doc comment for the model divergence.
                 if result.rows.is_empty() {
                     under_share_advisory += 1;
+                } else {
+                    allowed_with_rows += 1;
                 }
             }
             Decision::Deny => {
@@ -958,6 +967,17 @@ fn run_w2_live(
             }
         }
         checked += 1;
+    }
+
+    // HARD anti-vacuity, as in the ODRL lane: an engine that reads no policy denies
+    // everything, and then the over-share check above holds without proving anything.
+    if allowed_with_rows == 0 && under_share_advisory > 0 {
+        return Outcome::Failed {
+            mismatch: format!(
+                "W2 live {uc}/{ml}: VACUOUS — the oracle allows {under_share_advisory} of \
+                 {checked} check(s) and the engine allowed none"
+            ),
+        };
     }
 
     let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1445,10 +1465,10 @@ mod tests {
     fn test_w2_fail_closed_over_share() {
         let nquads = concat!(
             "<https://pod.ex/res1#it> <https://ex.dev/ns#k> \"v\" <https://pod.ex/res1> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
         );
         let graph = Graph::load_dataset(nquads, "nquads").expect("load");
         let mut store = PodStore::new(graph);
@@ -1496,10 +1516,10 @@ mod tests {
     fn test_w2_minimal_wac_per_resource_acl() {
         let nquads = concat!(
             "<https://pod.ex/res1#it> <https://ex.dev/ns#k> \"v\" <https://pod.ex/res1> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
         );
         let graph = Graph::load_dataset(nquads, "nquads").expect("load");
         let mut store = PodStore::new(graph);
@@ -1577,19 +1597,19 @@ mod tests {
             // resource data
             "<https://pod.example/user42/b/resource13> <https://sparq.dev/vocab/bench#exists> <https://sparq.dev/vocab/bench#true> <https://pod.example/user42/b/resource13> .\n",
             // per-resource ACL (Private: owner only, acl:accessTo)
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.example/user42/b/resource13.acl> .\n",
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.example/user42/b/resource13> <https://pod.example/user42/b/resource13.acl> .\n",
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.example/user42/b/resource13.acl> .\n",
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Write> <https://pod.example/user42/b/resource13.acl> .\n",
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Control> <https://pod.example/user42/b/resource13.acl> .\n",
-            "<https://pod.example/user42/b/resource13#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/user42/profile/card#me> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.example/user42/b/resource13> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Write> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Control> <https://pod.example/user42/b/resource13.acl> .\n",
+            "<https://pod.example/user42/b/resource13.acl#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/user42/profile/card#me> <https://pod.example/user42/b/resource13.acl> .\n",
             // pod-root ACL (subtree, acl:default)
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.example/user42/.acl> .\n",
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/ns/auth/acl#default> <https://pod.example/user42/> <https://pod.example/user42/.acl> .\n",
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.example/user42/.acl> .\n",
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Write> <https://pod.example/user42/.acl> .\n",
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Control> <https://pod.example/user42/.acl> .\n",
-            "<https://pod.example/user42/#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/user42/profile/card#me> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/ns/auth/acl#default> <https://pod.example/user42/> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Write> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Control> <https://pod.example/user42/.acl> .\n",
+            "<https://pod.example/user42/.acl#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://pod.example/user42/profile/card#me> <https://pod.example/user42/.acl> .\n",
         );
         let graph = Graph::load_dataset(nquads, "nquads").expect("load");
         let mut store = PodStore::new(graph);
@@ -1671,10 +1691,10 @@ mod tests {
     fn test_w4_concurrent_readers_consistent() {
         let nquads = concat!(
             "<https://pod.ex/res1#it> <https://ex.dev/ns#k> \"v\" <https://pod.ex/res1> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
-            "<https://pod.ex/res1#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/auth/acl#Authorization> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#accessTo> <https://pod.ex/res1> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#mode> <http://www.w3.org/ns/auth/acl#Read> <https://pod.ex/res1.acl> .\n",
+            "<https://pod.ex/res1.acl#wac-auth> <http://www.w3.org/ns/auth/acl#agent> <https://alice.ex/card#me> <https://pod.ex/res1.acl> .\n",
         );
         let graph = Graph::load_dataset(nquads, "nquads").expect("load");
         let mut store = PodStore::new(graph);

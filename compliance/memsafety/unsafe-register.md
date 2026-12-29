@@ -7,9 +7,9 @@
 Modelled on the `unsafe-rust-attestation` pattern and the prod-solid-server
 compliance discipline: every `unsafe` site in the workspace's first-party crates is
 enumerated here with the invariant it relies on, why that invariant holds, and how it
-is tested or bounded. `scripts/unsafe-gate.py --check` mechanically bounds the per-crate
-**count**, while `--verify-register` checks that each live site has exactly one row and
-each Site cell names a live site — see [§ Ratchet](#ratchet--how-this-stays-honest).
+is tested or bounded. `python3 scripts/unsafe-gate.py --check` requires one row per live
+site and one live site per row. The rows set the per-crate ceilings and the total
+(see [§ Ratchet](#ratchet--how-this-stays-honest)).
 Sites are named by file, enclosing item and operation, so an edit elsewhere in a file
 does not touch this register. Stale names, missing rows and duplicate rows fail even when
 counts stay unchanged.
@@ -45,22 +45,18 @@ register distinguishes two trust classes of `unsafe`:
 | `miri` lane (`.github/workflows/miri.yml`, sq-fo28) | pure-Rust unsafe in `sparq-core` reachable without `mmap`/`dict-spill`: the parallel scatter writes, POD↔bytes reinterprets, `from_utf8_unchecked` over in-memory buffers, `MaybeUninit`+`set_len`. Runs nightly under Tree-Borrows for aliasing/provenance/data-race UB. |
 | `mmap_corruption_oracle` test (`crates/sparq-core/tests/`, run under `--features mmap,dict-spill`) + `fuzz` lane's mmap-loader target | the **B5** mmap sites Miri structurally cannot run (file-backed mappings): hostile/corrupt index → loader must reject or stay in-bounds, never UB. |
 | `#![forbid(unsafe_code)]` across the safe-only crates (sq-emay) | proves the unsafe surface is confined; a new `unsafe` in those crates fails to compile. |
-| `scripts/unsafe-gate.py --check` + `--verify-register` (GX-5) | the count **ratchet** and one-to-one site check — `ci-fast` and the nightly/dispatch job fail on a count increase without re-seeding, a stale site name, a missing row or a duplicate row. |
+| `scripts/unsafe-gate.py --check` (GX-5) | Matches registered and live sites. Stale names, missing rows and duplicate rows fail the check even when counts stay unchanged. |
 | `vectors-aarch64` lane (`.github/workflows/vectors-aarch64.yml`, #5028) [SONNET-4.6] | the **aarch64/NEON** `#[target_feature]` sites in `sparq-vectors`' `simd.rs`. Their guard (`simd::tests`) calls the *dispatcher*, so it is arch-generic and verifies whichever kernel the HOST selects — and every other lane that runs these tests is `ubuntu-latest` (x86_64). Before this lane the NEON kernels were compile-checked but never EXECUTED in CI, so their numeric-agreement argument rested on a test that had not run on the arch it was about. The lane runs the crate's suite on `ubuntu-24.04-arm` and fails closed if the host is not aarch64+`asimd` or if `mod simd` was not compiled into the run. |
-| `// SAFETY:` argument on every site, **enforced by `clippy::undocumented_unsafe_blocks`** | the per-site argument lives next to the code. The lint is set at crate root on unsafe-bearing library crates (including `sparq-engine`) and locally on unsafe-bearing test/example crates, so the existing `clippy --all-targets -D warnings` gate **mechanically** rejects any `unsafe` block/impl that lacks a literal `// SAFETY:` comment. Combined with the **register + review + count ratchet** (a new `unsafe` cannot land without a register row, the `// SAFETY:` comment, and a re-seed). Closes gap MS-G2 (sq-8wbn) in [`gap-register.md`](./gap-register.md). [OPUS-4.8] |
+| `// SAFETY:` argument on every site, **enforced by `clippy::undocumented_unsafe_blocks`** | the per-site argument lives next to the code. The lint is set at crate root on unsafe-bearing library crates (including `sparq-engine`) and locally on unsafe-bearing test/example crates, so the existing `clippy --all-targets -D warnings` gate **mechanically** rejects any `unsafe` block/impl that lacks a literal `// SAFETY:` comment. Review checks the argument against the registered site. See MS-G2 (sq-8wbn) in [`gap-register.md`](./gap-register.md). |
 
 ## Register
 
-Run `python3 scripts/unsafe-gate.py --list` for current locations and the total.
-`--check` reports each crate's live count alongside its ceiling in
-`bench/unsafe-snapshot.json`. Two crates are special allocator cases:
-**`sparq-lws-core`** (sq-gg0qq.2) ships a `forbid(unsafe_code)` lib + bin
-with its 12 sites confined to the counting allocators of two **example benchmark harnesses** and
-one **integration test**, which
-a custom `#[global_allocator]` unavoidably requires; **`sparq-lws-wasm`** (sq-wubkf) is the one
-crate whose 4 allocator sites are **SHIPPING** — a `#[global_allocator]` is the only way to bound
-wasm32 linear memory, so that crate's root is `deny(unsafe_code)` with a single
-`#[allow(unsafe_code)]` module rather than `forbid` (see each crate's subsection below).
+Run `python3 scripts/unsafe-gate.py --list` for live locations and `--check` for
+register and live counts by crate and in total. Two allocator cases merit special
+attention. **`sparq-lws-core`** (sq-gg0qq.2) ships a `forbid(unsafe_code)` library and
+binary. Its counting allocators are confined to examples and tests.
+**`sparq-lws-wasm`** (sq-wubkf) ships a bounded `#[global_allocator]` for wasm32
+linear memory. Its root uses `deny(unsafe_code)` with one `#[allow(unsafe_code)]` module.
 
 Recurring invariant shorthands used below:
 - **POD-bytes** — `[u32;3]` / `u32` / `u64` / `f64` are plain-old-data with no invalid
@@ -72,7 +68,7 @@ Recurring invariant shorthands used below:
   borrow's duration and is not mutated by us; external concurrent mutation is explicitly
   out of contract (documented stance, same as the rest of the mmap surface).
 
-### `sparq-core` — 50 sites (the unsafe core: mmap loaders, zero-copy dict, parallel build, N-Triples span decode)
+### `sparq-core` — the unsafe core: mmap loaders, zero-copy dict, parallel build, N-Triples span decode
 
 | Site | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
@@ -127,12 +123,10 @@ Recurring invariant shorthands used below:
 | `src/compress.rs tests::corrupt_magic_is_loud_error_never_misdecode map` | `Mmap::map` | own-for-lifetime (TEST) | TEST-only (`#[test] corrupt_magic_is_loud_error_never_misdecode`, sq-7d3dj.32.2.7): read-only map of a temp perm file the test itself just created and owns; `File`/`Mmap` live for the map's whole scope and nothing else mutates it during the test, so the loud-error `from_mmap` read stays in-bounds over a stable region. |
 | `src/compress.rs tests::corrupt_magic_is_loud_error_never_misdecode map #2` | `Mmap::map` | own-for-lifetime (TEST) | TEST-only (`#[test] corrupt_magic_is_loud_error_never_misdecode`, sq-7d3dj.32.2.7): read-only map of a second temp perm file the same test created and owns; `File`/`Mmap` live for the map's whole scope and nothing else mutates it during the test, so the `from_mmap` read stays in-bounds over a stable region. |
 
-### `sparq-vectors` — 15 sites (aligned vector blobs + the ONE shared mmap backing for `.spqv`/`.spqg` + the SIMD ANN kernel)
+### `sparq-vectors` — aligned vector blobs + the ONE shared mmap backing for `.spqv`/`.spqg` + the SIMD ANN kernel
 
-(sq-vopxw.) This section previously listed **13** rows against a live/snapshot count of **12**.
-The extra row was a stale duplicate: `VectorStore::open` and `DiskAnnIndex::open` used to each
-carry their own `Mmap::map`, and sq-98c unified both behind the single `store::open_backing`
-helper + the `Bytes` backing enum, so the `.spqv` and `.spqg` loaders now share **one** map site.
+`VectorStore::open` and `DiskAnnIndex::open` share a map site through the
+`store::open_backing` helper and the `Bytes` backing enum (sq-98c, sq-vopxw).
 On `wasm32` (memmap2 target-gated out) `open_backing` takes the owned
 `AlignedBytes` branch instead, which contains no `unsafe` of its own. Every site below was
 re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
@@ -155,7 +149,7 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 | `src/simd.rs l2_sq_neon fn` (`approx-ann`) | `unsafe fn l2_sq_neon` (NEON L2² kernel) | caller confirmed `neon`; `a.len()==b.len()` | 16-wide FMA body + 4-wide drain + scalar tail (`get_unchecked` only for `i<len`), so every `vld1q_f32` load is in-bounds. Verified vs an f64 reference for dim 0..=257 (`simd::tests`), **executed on a real aarch64 host** by the `vectors-aarch64` lane (#5028) — before that lane this kernel was compile-checked only, since every test lane was x86_64. sq-lfo84 #5028 |
 | `src/simd.rs l2_sq_avx2 fn` (`approx-ann`) | `unsafe fn l2_sq_avx2` (AVX2+FMA L2² kernel) | caller confirmed `avx2`+`fma`; `a.len()==b.len()` | 16-wide FMA body + 8-wide drain + scalar tail (`get_unchecked` only for `i<len`); `_mm256_loadu_ps` is unaligned so no alignment precondition. Numeric output verified by `simd::tests` on the x86_64 CI runner — `ci.yml`'s nextest matrix is `ubuntu-latest` (the aarch64 work box sq-lfo84 was authored on cannot execute AVX2). Those guards are arch-GENERIC and the scalar fallback satisfies them, so that evidence was previously compatible with the kernel never having run; `simd::tests::avx2_kernel_is_the_one_the_dispatcher_actually_ran` now asserts `active_kernel() == Avx2` and **fails closed under `CI`**, so a runner without AVX2+FMA reds the lane instead of silently supplying scalar-path evidence. sq-lfo84 #5065 |
 
-### `sparq-cli` — 3 sites (the `dump-perm` debug command and load completion)
+### `sparq-cli` — the `dump-perm` debug command and load completion
 
 | Site | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
@@ -163,7 +157,7 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 | `src/main.rs cmd_probe_compress from_raw_parts` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
 | `src/main.rs - extern` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
 
-### `sparq-zk-compose` — 3 sites (cross-process advisory file locks)
+### `sparq-zk-compose` — cross-process advisory file locks
 
 | Site | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
@@ -171,17 +165,17 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 | `src/verifier.rs FileSeenNonces::record_fresh flock #2` | `libc::flock(LOCK_UN)` | same valid, locked fd | unlock helper run on every return path so the advisory lock is never leaked (a leak would deadlock the next caller). |
 | `src/driver.rs NargoCacheLock::acquire flock` | `libc::flock(LOCK_EX)` | the private `NargoCacheLock` exclusively owns the valid open file descriptor across the call | no pointer arguments or descriptor ownership transfer; errors reject, and scope-owned `File` closure releases the lock on return/unwind. Four-process exclusion and real concurrent compilation regressions exercise OS behavior; Miri does not model this external OS lock. |
 
-### `sparq-bench` — 1 site (peak-RSS measurement; non-shipping bench binary)
+### `sparq-bench` — peak-RSS measurement; non-shipping bench binary
 
 | Site | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
 | `src/main.rs peak_rss_bytes zeroed` | `getrusage` FFI | `rusage` is a plain C struct (sound to zero-init); `getrusage(RUSAGE_SELF, &mut ru)` writes only into the valid out-param | return checked before any field read. Bench-only binary, not shipped. |
 
-### `sparq-py` — 4 sites (opt-in PyO3 binding; the Arrow C-Data-Interface stream-capsule bridge) [OPUS-4.8]
+### `sparq-py` — opt-in PyO3 binding; the Arrow C-Data-Interface stream-capsule bridge
 
 (sq-lt1ml, gh-910.) The whole crate is `#![forbid(unsafe_code)]` **except**
 `src/arrow_export.rs`, which is `#![allow(unsafe_code)]` with module docs and a `// SAFETY:`
-comment on every site. The 4 sites are the single, canonical **Arrow C Data Interface**
+comment on every site. These sites implement the canonical **Arrow C Data Interface**
 producer pattern — exporting one already-materialised `RecordBatch` as an
 `FFI_ArrowArrayStream` behind a `PyCapsule` named `arrow_array_stream` so `pyarrow.table(obj)`
 ingests it directly (no re-serialise). The pattern is line-for-line the upstream
@@ -201,7 +195,7 @@ capsule destructor's drop is idempotent.
 | `src/arrow_export.rs release_stream_capsule PyCapsule_GetPointer` | `ffi::PyCapsule_GetPointer` (CPython FFI) | `capsule` is the live capsule CPython passes; name matches the `'static` CStr it was created under | returns the leaked `*mut FFI_ArrowArrayStream` (or null on a name mismatch — guarded by the `!ptr.is_null()` check below). Raw CPython call, GIL held inside the destructor. |
 | `src/arrow_export.rs release_stream_capsule from_raw` | `Box::from_raw` (reclaim) | `ptr` is exactly the pointer leaked at :107 via `Box::into_raw`, of the same type, same allocator | reconstitutes and drops the `Box<FFI_ArrowArrayStream>` exactly once per capsule (null-guarded, so never on a name mismatch). `FFI_ArrowArrayStream::Drop` is idempotent on an already-released stream (`release` is set `None` after the first call), so no double free / no leak whether or not pyarrow consumed it. |
 
-### `sparq-engine` — 8 sites (cancellation pointer + test-only byte-counting allocator)
+### `sparq-engine` — cancellation pointer + test-only byte-counting allocator
 
 (sq-kq9ia.) Four shipped sites form one narrow cooperative-cancellation boundary. The
 thread-local/rayon `Limits` snapshot must remain `Copy`, so it carries `CancelPtr`, a
@@ -224,7 +218,7 @@ pointer cleanup. [GPT-5.6]
 | `src/exec/budget.rs Limits::why as_ref` | `NonNull::as_ref` in `Limits::why` (called by `Limits::worker_check`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
 | `src/exec/budget.rs exhausted as_ref` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
 
-(sq-my8wd.4.) The other 4 sites live entirely in one integration test,
+(sq-my8wd.4.) The allocator sites live entirely in one integration test,
 `tests/federation_features/service_stream_bounded.rs`, which pins the DoS-relevant invariant of streaming
 SERVICE consumption: a large/duplicate-heavy remote SPARQL result must be consumed in
 memory **O(body)**, not O(parsed DOM + a term-level relation copy) — the old
@@ -250,10 +244,10 @@ Miri does not cover it (Miri supplies its own allocator and does not model a
 | `tests/federation_features/service_stream_bounded.rs Counting::dealloc fn` | `unsafe fn dealloc` | `ptr` came from this allocator with this `layout` | `System.dealloc(ptr, layout)` unchanged; holds because every `alloc`/`realloc` also forwarded to `System`. |
 | `tests/federation_features/service_stream_bounded.rs Counting::realloc fn` | `unsafe fn realloc` | caller's `ptr`/`layout`/`new_size` contract forwarded | `System.realloc(ptr, layout, new_size)` unchanged; only the returned pointer's nullness is inspected before recording the delta. |
 
-### `sparq-reason` — 14 sites (test-only byte-counting allocators)
+### `sparq-reason` — test-only byte-counting allocators
 
-The library is `#![forbid(unsafe_code)]` and ships **zero** `unsafe`. All 14 sites are in
-two **integration tests**, 7 apiece. `tests/n3_builtin_alloc.rs` (GH #6771 / #6833) installs a
+The library is `#![forbid(unsafe_code)]` and ships **zero** `unsafe`. The sites are in
+**integration tests**. `tests/n3_builtin_alloc.rs` (GH #6771 / #6833) installs a
 counting `#[global_allocator]` to check that the N3 text engine sizes a derived term before
 it builds it: a refused term must not show in the run's peak live bytes.
 `tests/n3_input_fact_memory.rs` (GH #7173) installs the same shape of allocator to check that
@@ -288,10 +282,10 @@ forward-to-`System` argument, enforced by the file-local
 | `tests/n3_input_fact_memory.rs Counting::realloc fn` | `unsafe fn realloc` | caller's `ptr` / `layout` / `new_size` contract forwarded | the method body is the inner call at :57. |
 | `tests/n3_input_fact_memory.rs Counting::realloc realloc` | `System.realloc(ptr, layout, new_size)` | caller's `ptr` / `layout` / `new_size` contract forwarded | unchanged arguments; the returned pointer is only null-checked before the counters move. |
 
-### `sparq-solid` — 7 sites (test-only byte-counting allocator)
+### `sparq-solid` — test-only byte-counting allocator
 
-The library is `#![forbid(unsafe_code)]` and ships **zero** `unsafe`. All 7 sites are in
-one **integration test**, `tests/auth_resource_enumeration_memory.rs` (GH #7175), which
+The library is `#![forbid(unsafe_code)]` and ships **zero** `unsafe`. The sites are in
+the **integration test** `tests/auth_resource_enumeration_memory.rs` (GH #7175), which
 installs a counting `#[global_allocator]` to check that the resource enumeration of an
 authorization materialization is bounded in MEMORY and not only in its verdict: the peak
 live bytes of a materialization refused under `AuthBudget::max_resource_iri_bytes` /
@@ -315,9 +309,9 @@ forward-to-`System` argument, enforced by the file-local
 | `tests/auth_resource_enumeration_memory.rs Counting::realloc fn` | `unsafe fn realloc` | caller's `ptr` / `layout` / `new_size` contract forwarded | the method body is the `System.realloc(ptr, layout, new_size)` call below. |
 | `tests/auth_resource_enumeration_memory.rs Counting::realloc realloc` | `System.realloc(ptr, layout, new_size)` | caller's `ptr` / `layout` / `new_size` contract forwarded | unchanged arguments; the returned pointer is only null-checked before the counters move. |
 
-### `sparq-mpc` — 7 sites (test-only counting global allocator)
+### `sparq-mpc` — test-only counting global allocator
 
-The library remains `#![forbid(unsafe_code)]`. All seven sites are confined to
+The library remains `#![forbid(unsafe_code)]`. The allocator sites are confined to
 `tests/federated_binding_allocation.rs`, a separate integration test binary that
 measures capacity and proof-length refusals and observes an explicit reconstruction
 as a positive control. Each allocation operation forwards identical arguments to
@@ -337,10 +331,10 @@ the forwarding argument and the allocation guard test cover this test-only seam.
 | `tests/federated_binding_allocation.rs Counting::realloc fn` | `unsafe fn realloc` | caller's pointer/layout/new-size contract | The inner call at :53 forwards all three arguments unchanged. |
 | `tests/federated_binding_allocation.rs Counting::realloc realloc` | `System.realloc(ptr, layout, new_size)` | caller's reallocation contract | A null result preserves the old live-byte count; success updates only the size delta. |
 
-### `sparq-lws-core` — 12 sites (example- and test-only counting global allocators) [FABLE-5]
+### `sparq-lws-core` — example- and test-only counting global allocators
 
 (sq-gg0qq.2 — crate imported whole from jeswr/solid-server-rs.) The **library and the
-server binary** are `#![forbid(unsafe_code)]` and ship **zero** `unsafe`. These 12 sites
+server binary** are `#![forbid(unsafe_code)]` and ship **zero** `unsafe`. These sites
 live entirely in two **example** benchmark harnesses and one **integration test** (never the
 shipped server): the linkset parse-amplification test `tests/linkset_parse_amplification.rs`
 (measures peak live bytes while a PATCH body is read, the bound `LINKSET_PATCH_BODY` rests on), the
@@ -375,7 +369,7 @@ the examples run on the standard toolchain.
 | `tests/linkset_parse_amplification.rs Counting::dealloc fn` | `unsafe fn dealloc` | `ptr` came from this allocator with this `layout` | `System.dealloc(ptr, layout)` unchanged; holds because every `alloc`/`realloc` also forwarded to `System`. |
 | `tests/linkset_parse_amplification.rs Counting::realloc fn` | `unsafe fn realloc` | caller's `ptr`/`layout`/`new_size` contract forwarded | `System.realloc(ptr, layout, new_size)` unchanged; the returned pointer is only null-checked to keep the counter right. |
 
-### `sparq-lws-wasm` — 4 sites (the SHIPPING bounded `#[global_allocator]`) [SONNET-4.6]
+### `sparq-lws-wasm` — the SHIPPING bounded `#[global_allocator]`
 
 (sq-wubkf.) The only **shipping** `#[global_allocator]` sites in the register. On `wasm32` the
 whole Solid pod lives in one linear memory; when growth fails, the allocation-error handler aborts,
@@ -417,39 +411,26 @@ block or implementation is enforced by
 at crate root on unsafe-bearing libraries (including `sparq-lws-wasm`, sq-wubkf)
 and file-local on the `sparq-engine`, `sparq-reason`, `sparq-solid` and `sparq-mpc`
 integration tests and the `sparq-lws-core` example files that carry counting
-allocators. The 6 sites that
-previously relied on an adjacent block comment — the two `unsafe impl Send`/`Sync for
-SlotPtr` pairs (`dict.rs` + `dictspill.rs`), the `MmapMut` `from_raw_parts_mut` view, and
-the test `remove_var` — were reworded so the `// SAFETY:` token sits on the line directly
-above each `unsafe`; the `from_utf8_unchecked` TRUSTED fast path already led with the
-token. Should a future site lack any argument, mark it `NEEDS-REVIEW` here and open a bead
-(`bd create`) rather than fabricating a justification — do **not** re-seed the snapshot
-over an unjustified `unsafe` (and clippy will now also reject it at compile time).
+allocators. If a site lacks a safety argument, mark it `NEEDS-REVIEW` here and open
+a bead (`bd create`). Review the justification alongside the `// SAFETY:` comment.
 
 ## Ratchet — how this stays honest
 
-`scripts/unsafe-gate.py` counts the first-party `unsafe` sites per crate (the same
-comment-/string-stripped keyword scan used to build this table) and compares against the
-committed snapshot `bench/unsafe-snapshot.json`:
+`scripts/unsafe-gate.py` compares the first-party source scan with the rows in this
+register. Add the row and the inline `// SAFETY:` comment in the same change.
+There is no separate count to update.
 
 ```sh
-scripts/unsafe-gate.py --check        # FAIL if any crate rose above its snapshot
-scripts/unsafe-gate.py --verify-register # FAIL on stale cells, missing/duplicate rows
-scripts/unsafe-gate.py --self-test    # fixtures + the real register must pass
-scripts/unsafe-gate.py --seed         # re-seed AFTER a reviewed register update
-scripts/unsafe-gate.py --list         # file:line: and the register cell of every site
+python3 scripts/unsafe-gate.py --check           # match sites and show counts
+python3 scripts/unsafe-gate.py --verify-register # same match without the count table
+python3 scripts/unsafe-gate.py --self-test       # fixtures and the live register
+python3 scripts/unsafe-gate.py --list            # locations and Site cells
 ```
 
-The **`unsafe-register (count ratchet)`** CI lane (`.github/workflows/ci.yml`) runs
-`--self-test`, `--verify-register` and `--check` nightly (and on `workflow_dispatch`);
-the required `ci-fast` check runs the same commands as a step of its single job, on
-pull requests changing `crates/**/*.rs`, this register, the snapshot, the checker or
-either workflow, and `ci-main.yml`'s `lint` job runs them after every merge. All Rust
-paths are included so tests, examples and newly unsafe-bearing crates are covered.
-A failure reds the required check itself (there is no aggregator between them);
-the separate `unsafe report (cargo-geiger, informational)` lane remains visibility-only.
-A change that adds an `unsafe` site requires a register row here, a `// SAFETY:` comment
-in source, and a snapshot re-seed — all three changes land in the same reviewable diff.
+The required `ci-fast` job runs `--self-test` and `--check` on changes to Rust files
+under `crates/`, this register, the checker and its helpers, or the fast and main
+workflows. The `ci-main.yml` lint job repeats them after merges. The `unsafe-register`
+job in `ci.yml` runs nightly and on dispatch. The cargo-geiger report is informational.
 
 The site check uses the exact census printed by `--list`. Give each site its own row
 in a `Site` table. Leave a blank line after any preceding prose. Follow the header
@@ -473,5 +454,4 @@ name that swap places, also between two items with one name (such as `from` in t
 
 The check reports all mismatches in one run. Moving a site to another item, renaming that
 item or changing the first call requires updating the Site cell, and removing a site
-requires removing its row, even when the count ratchet still passes. Inserting or moving
-other code requires nothing.
+requires removing its row. Inserting or moving unrelated code requires no register change.

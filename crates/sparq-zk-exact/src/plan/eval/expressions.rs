@@ -14,6 +14,7 @@ fn fixed(t: Term) -> Cell {
         id: Wire::Constant(id),
         kind: Wire::Constant(kind),
         value: Wire::Constant(value),
+        sure: true,
     }
 }
 fn boolean(t: Truth) -> Result<Cell> {
@@ -166,6 +167,7 @@ fn temporal(f: &Function, x: &Cell, id: &Wire, live: &Bit) -> Result<Cell> {
                     id: &value + Fr::from(DURATION_BASE),
                     kind: constant(DURATION),
                     value,
+                    sure: true,
                 };
                 Cell::choose(&zoned, &d, &Cell::empty())?
             } else {
@@ -231,6 +233,9 @@ impl Database {
         Ok((cell, error))
     }
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
+        Ok(self.settle(self.value(e, row, graph)?))
+    }
+    fn value(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         let get = |x| self.expr(x, row, graph);
         match e {
             Expr::Term(a) => Ok(self.atom(a, row)),
@@ -260,7 +265,13 @@ impl Database {
             // The only function here that gives an IRI. It adds the scope.
             Expr::Call(Function::Datatype, args) => {
                 let x = get(&args[0])?;
-                text::call(&Function::Datatype, &[x], &row.live, &self.iri_scope())
+                text::call(
+                    &Function::Datatype,
+                    &[x],
+                    None,
+                    &row.live,
+                    &self.iri_scope(),
+                )
             }
             Expr::Call(f, args) => Ok(self.literal(self.call(f, args, row, graph)?)),
         }
@@ -294,7 +305,15 @@ impl Database {
             Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
                 return temporal(f, x, &self.bare(x), &row.live)
             }
-            _ => return text::call(f, &cells, &row.live, &self.iri_scope()),
+            Contains | StrStarts | StrEnds | StrBefore | StrAfter => {
+                let needle = match &args[1] {
+                    _ if !self.registry => None,
+                    Expr::Term(Atom::Param(i)) => Some(text::needle(&self.needles, *i, &cells[1])?),
+                    _ => Some(text::Needle::new(&cells[1], &row.live)?),
+                };
+                return text::call(f, &cells, needle, &row.live, &self.iri_scope());
+            }
+            _ => return text::call(f, &cells, None, &row.live, &self.iri_scope()),
         };
         boolean(Truth(x.bound()?, b))
     }

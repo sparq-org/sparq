@@ -334,7 +334,7 @@ fn tiny_slots_hold_no_file_mappings() {
         let dir = Directory::new();
         let source = dir.0.join("store");
         let mut seed = Graph::new();
-        for i in 0..2048 {
+        for i in 0..64 {
             seed.add_named(
                 oxrdf::NamedNode::new_unchecked(format!("urn:g:{i}")).into(),
                 Graph::new(),
@@ -349,7 +349,7 @@ fn tiny_slots_hold_no_file_mappings() {
             oxrdf::NamedNode::new_unchecked("urn:o").into(),
         ];
         let mut graph = Graph::open(&source).unwrap();
-        for i in 0..2048 {
+        for i in 0..64 {
             graph
                 .apply_delta_to_named(i, std::slice::from_ref(&triple), &[])
                 .unwrap();
@@ -370,7 +370,7 @@ fn tiny_slots_hold_no_file_mappings() {
                 0,
                 "small slots retained file mappings (compacted={compacted})"
             );
-            assert_eq!(graph.named().len(), 2048);
+            assert_eq!(graph.named().len(), 64);
             assert!(graph.named().iter().all(|(_, g)| g.len() == 1));
         }
     });

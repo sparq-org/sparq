@@ -51,13 +51,17 @@ fn encoded_bytes(
         .ok_or(Error::Capacity)?
         .size();
     let source = shape.program.as_ref().map_or(0, |p| p.source.len());
-    Ok(479 + source + 160 * variables + 64 * n)
+    // Saturate: a wrapped size on a 32-bit target would pass the limit.
+    let fixed = source.saturating_add(479);
+    Ok(fixed
+        .saturating_add(variables.saturating_mul(160))
+        .saturating_add(n.saturating_mul(64)))
 }
 
 impl Shape {
     // Compare all public inputs to Relation::template. Structural equality
     // alone allows the request to supply different statement parameters.
-    fn same_template(&self, other: &Self) -> bool {
+    pub(crate) fn same_template(&self, other: &Self) -> bool {
         self == other
             && match (&self.program, &other.program) {
                 (Some(a), Some(b)) => a.same_parameters(b),
@@ -82,6 +86,10 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
     // Synthesis can wait for the pool. This thread may then start another
     // call, so hold no borrow here.
     let bytes = preview_bytes(&shape, &synthesize(shape.clone())?)?;
+    // Post-quantum shapes stay only in the cache that `forget_keys` clears.
+    if shape.pq {
+        return Ok(bytes);
+    }
     SIZES.with_borrow_mut(|sizes| {
         if find(sizes).is_none() {
             if sizes.len() == 8 {
@@ -315,6 +323,20 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
 #[cfg(test)]
 pub(crate) fn raw_matrix_digest(shape: Shape) -> Digest {
     extract(compile(shape)).digest()
+}
+
+/// The matrices of a post-quantum shape and their size under the rule that
+/// bounds a setup. The size is checked before the rows are expanded.
+pub(crate) fn pq_template(shape: &Shape) -> crate::Result<(usize, Template)> {
+    let cs = synthesize(shape.clone())?;
+    let sized = finalize_for_generation(shape, cs, MAX_ARTIFACT)?;
+    #[cfg(test)]
+    LOCAL_SOURCES.with_borrow_mut(|trace| {
+        if let Some(sources) = trace {
+            sources.push(shape.program.as_ref().map(|p| p.source.clone()));
+        }
+    });
+    Ok(sized)
 }
 
 fn local_template(shape: &Shape, key: Option<&ProvingKey<Bn254>>) -> crate::Result<Arc<Template>> {
@@ -655,8 +677,8 @@ impl VerifierKey {
         }
         Ok(Self {
             // Recompute e(alpha, beta) locally. Never decode prepared pairings.
-            shape,
             fixed_setup_bytes: 7 + artifact.compressed_size(),
+            shape,
             prepared: prepare_verifying_key(vk),
             inputs: Arc::new(inputs::Table::new(&vk.gamma_abc_g1[1..])),
             digest: vk_digest(vk),
@@ -696,8 +718,9 @@ impl Setup {
     fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
-            self.1.holder as u8,
+            self.1.holder as u8 | ((self.1.pseudonym as u8) << 1),
             self.1.status as u8
+                | ((self.1.signed as u8) << 7)
                 | ((self.1.linkable as u8) << 1)
                 | match self.1.schema {
                     sparq_merkle_suite::columns::WIDE_SCHEMA => 4,
@@ -729,7 +752,7 @@ impl Setup {
         Self::decode_with_pin(bytes, None)
     }
     fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, flags @ 0..=127, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=2, flags, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -738,6 +761,8 @@ impl Setup {
         let (query, rest) = payload
             .split_at_checked(u16::from_be_bytes([a, b]) as usize)
             .ok_or(Error::Key)?;
+        let signed = flags & 128 != 0;
+        let status = flags & 1 != 0;
         let schema = match flags & 116 {
             0 => sparq_merkle_suite::columns::SCHEMA,
             4 => sparq_merkle_suite::columns::WIDE_SCHEMA,
@@ -763,9 +788,12 @@ impl Setup {
             schema,
             subject: flags & 8 != 0,
             slots,
-            holder: holder != 0,
-            status: flags & 1 != 0,
+            holder: holder == 1,
+            pseudonym: holder == 2,
+            status,
+            signed,
             linkable: flags & 2 != 0,
+            pq: false,
         }
         .check()?;
         // Every accepted body round-trips to its canonical bytes, starting
@@ -792,6 +820,9 @@ impl Setup {
     /// Compile the public algebra, page selection, capacities and check flags.
     /// Constants can vary when the structural plan is unchanged.
     pub fn generate_for(req: &Request) -> crate::Result<Self> {
+        if req.is_pq() {
+            return Err(Error::Plan);
+        }
         Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {

@@ -141,7 +141,9 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
             allow_linkable: false,
             keys: &keys,
             snapshots: &snapshots,
+            choose_use: None,
             agreement: agreement.as_ref(),
+            ..Default::default()
         };
         let start = Instant::now();
         let setup = g16::Setup::generate_for(&template).unwrap();

@@ -8,6 +8,7 @@ Public bounds select the smallest fitting credential, quad and table buckets. Th
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
+[Indexed openings](../../skills/zk-query-proofs/SKILL.md) use `OpeningProfile::Indexed { run, presence }` and the provisional `request::INDEXED_METHOD`. `Plan::opens_scans_by_index` reports whether the plan uses paths or sorted ranges. Other eligible plans open the whole credential.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
@@ -30,6 +31,7 @@ For two distinct literal terms, an ill-typed literal or an unsupported datatype 
 
 Present one suite in holder order. Each default graph needs one VerifiableCredential root with one issuer IRI and at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
 Both modes reject equal issuer and content pairs (`Error::DuplicateCredential`), even with fresh Merkle salts or ECDSA proof times. Revealed ECDSA exposes the document hash. Merkle content digests stay private.
+Indexed profiles require the canonical envelope. Presence and range scans admit one credential per issuer and enforce `run` per scan and credential. Full indexed openings apply the shared issuer and content check.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
@@ -40,8 +42,7 @@ Nonempty negated property sets deduplicate endpoint pairs per direction and foll
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
-Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
-path length before bounded padding. The public accepted-snapshot set depth is separate.
+Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks path length before bounded padding. The public accepted-snapshot set depth is separate.
 
 ## 🚀 Host contracts
 

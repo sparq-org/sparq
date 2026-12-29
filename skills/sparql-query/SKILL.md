@@ -67,7 +67,8 @@ explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
 
-Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
+derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).
@@ -345,7 +346,7 @@ An empty pair of templates prints as `INSERT { }` before `WHERE` or `USING`.
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  Durable application syncs one journal frame, with graph creations and removals, before materialization and calls `finish_txn()`;
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
@@ -360,6 +361,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- After rewriting parsed algebra, use `PreparedQuery::from_query_with_versions(query, versions)?.optimize()`
+  to validate VERSION labels and apply the same optional pass as `parse`. Numeric and temporal
+  capacity checks use the supplied algebra before optimization. Without `algebra-rewrite`,
+  `optimize()` leaves the query unchanged. For a restricted dataset, execute with
+  `with_view(&view, || query_prepared(view.base, &prepared))`.
 - `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
   `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
   pass and retains VERSION announcements. With `params` enabled, each `bind`
@@ -414,7 +420,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
-q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+q-error is `None` when either count is zero or a value join stopped at its cap.
+`nanos` are always zero on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
@@ -1236,8 +1243,8 @@ SPARQL Update `USING` identity behavior.
   extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
   Supported unary XSD constructors run before extension lookup and allow both strategies.
   The optimizer preserves the original `OPTIONAL` for captured bindings,
-  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  active `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers`, and conditions
+  containing `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
@@ -1577,13 +1584,24 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
-  flag. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can probe from one anchor through a
-  shared endpoint to the other anchor before evaluating both components. A candidate
-  must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. LIMIT retains the value join.
+  EXISTS, no triple-term patterns, no strict numeric capacity, temporal year range or
+  canonical answers, and no proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  for offsets and preserve every significant fractional digit. Float comparisons include
+  candidates from numeric promotion. The join polls deadlines and cancellation flags.
+  Row and byte limits apply to each component and the cumulative candidate pairs of each
+  join, including fallback comparisons and pairs rejected by filters. This can be stricter
+  than a product that checks separate blocks, so an eligible query that exceeds a limit
+  retries once with the original plan. Literal seeding declines correlated evaluation and
+  constants without a safe key, including floats and dates. ASK can probe
+  from one anchor through a shared endpoint to the other before evaluating both
+  components. A candidate must pass SPARQL value comparison. A miss resumes the
+  component plan because distinct RDF terms can denote equal values. ASK and LIMIT
+  can stop the join early, including below UNION, OPTIONAL and BIND. EXPLAIN shows
+  the cap (one for ASK, otherwise OFFSET plus LIMIT) and when the plan tries leading
+  blocks before reading full components.
+  Budgeted ANALYZE keeps that cap, even with only a deadline or cancellation flag.
+  Unbudgeted ANALYZE can count a direct join in full. A join marked `stopped at cap`
+  retains its estimate but contributes no q-error.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
