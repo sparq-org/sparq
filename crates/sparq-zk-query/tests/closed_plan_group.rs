@@ -49,6 +49,65 @@ fn suite_constants_for_closed_profile_match() {
     )));
     assert!(source.contains("crate::term::iri_issuer().identity()"));
 }
+/// The assertion that refuses a group node without rows.
+fn hidden_group(plan: &sparq_zk_query::plan::Plan, group: usize) -> &'static str {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    match &plan.nodes()[group].operator {
+        Operator::Closed(ClosedOperator::Group { keys, .. }) if keys.is_empty() => "global group",
+        Operator::Closed(ClosedOperator::Group { .. }) => "missing group",
+        _ => "concat group count",
+    }
+}
+
+/// Another term for one aggregate, in every table and in the answer, and the
+/// assertion that refuses it.
+fn other_aggregate(
+    plan: &sparq_zk_query::plan::Plan,
+    group: usize,
+    trace: &sparq_zk_query::interp::Trace,
+) -> (sparq_zk_query::interp::Trace, &'static str) {
+    use sparq_zk_query::interp::{Cell, ResultValue};
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let (first, diagnostic) = match &plan.nodes()[group].operator {
+        Operator::Closed(ClosedOperator::Group { keys, .. }) => (keys.len(), "aggregate value"),
+        _ => (
+            plan.nodes()[group].output.variables.len() - 1,
+            "concat text",
+        ),
+    };
+    let mut trace = trace.clone();
+    let cells = trace.tables[group].rows.iter().flat_map(|r| &r[first..]);
+    let from = *cells.clone().find(|c| c.bound).expect("bound aggregate");
+    // Prefer a term of the trace, which later consumers can open.
+    let mut other = trace.tables.iter().flat_map(|t| t.rows.iter().flatten());
+    let other = other.find(|c| c.bound && c.kind == 3 && c.enc != from.enc);
+    let to = other.copied().unwrap_or_else(|| {
+        let mut cell = from;
+        cell.enc[31] ^= 1;
+        cell
+    });
+    let released = Cell {
+        key_class: 0,
+        key: [0; 32],
+        ..to
+    };
+    let answer = match &mut trace.result {
+        ResultValue::Ask(_) => None,
+        ResultValue::Select { rows, .. } | ResultValue::Construct(rows) => Some(rows),
+    };
+    let tables = trace.tables.iter_mut().skip(group).map(|t| &mut t.rows);
+    let tables = tables.flatten().map(|row| (row, to));
+    let answer = answer.into_iter().flatten().map(|row| (row, released));
+    for (row, to) in tables.chain(answer) {
+        for cell in row {
+            if cell.bound && cell.kind == from.kind && cell.enc == from.enc {
+                *cell = to;
+            }
+        }
+    }
+    (trace, diagnostic)
+}
+
 #[test]
 fn groups_having_subquery_and_empty_sum_execute() {
     let Some(gate) = support::gate(
@@ -69,7 +128,7 @@ fn groups_having_subquery_and_empty_sum_execute() {
         let pkg=generate_operator_fixture(&p).unwrap();let workspace=closed_native::Workspace::new(&pkg);let driver=ProgramProver::new(workspace.0.path(),&pkg.name).unwrap();
         let input=prover_toml(&p,&[],&SuiteEncoder,&trace,[7;32],[3;32]).unwrap();driver.execute(&input,"group").unwrap_or_else(|e|panic!("{query}: {e}"));
         let group=p.nodes().iter().position(|n|matches!(n.operator,sparq_zk_query::plan::Operator::Closed(sparq_zk_query::plan_closed::ClosedOperator::Group{..}))).unwrap();
-        let mut bad=trace.clone();bad.tables[group].rows.clear();let input=prover_toml(&p,&[],&SuiteEncoder,&bad,[7;32],[3;32]).unwrap();assert!(driver.execute(&input,"missing_group").is_err());
+        let mut bad=trace.clone();bad.tables[group].rows.clear();let input=prover_toml(&p,&[],&SuiteEncoder,&bad,[7;32],[3;32]).unwrap();fixture_support::assert_execution_refused(&driver,&input,"missing_group",hidden_group(&p,group));
     }
     support::complete(gate);
 }
@@ -180,19 +239,19 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
             })
             .unwrap();
         bad.tables[group].rows.clear();
-        assert!(driver
-            .execute(&render(&bad), "aggregate_hidden_group")
-            .is_err());
-        let mut bad = trace.clone();
-        match &mut bad.result {
-            ResultValue::Ask(v) => *v = !*v,
-            ResultValue::Select { rows, .. } | ResultValue::Construct(rows) => {
-                rows[0][0].enc[31] ^= 1
-            }
-        };
-        assert!(driver
-            .execute(&render(&bad), "aggregate_wrong_result")
-            .is_err());
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&bad),
+            "aggregate_hidden_group",
+            hidden_group(&p, group),
+        );
+        let (bad, diagnostic) = other_aggregate(&p, group, &trace);
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&bad),
+            "aggregate_wrong_result",
+            diagnostic,
+        );
     }
     support::complete(gate);
 }
@@ -267,8 +326,19 @@ fn numeric_promotion_and_decimal_sum_bind_execute() {
         let p=lower(query,B).unwrap();let trace=evaluate(&p,&[],&SuiteEncoder).unwrap();fixture_support::assert_engine(query,"",&trace.result);
         let pkg=generate_operator_fixture(&p).unwrap();let root=closed_native::Workspace::new(&pkg);let driver=ProgramProver::new(root.0.path(),&pkg.name).unwrap();
         let render=|t|prover_toml(&p,&[],&SuiteEncoder,t,[7;32],[3;32]).unwrap();driver.execute(&render(&trace),"decimal_honest").unwrap();
-        let mut wrong=trace.clone();match &mut wrong.result{sparq_zk_query::interp::ResultValue::Ask(v)=>*v = !*v,sparq_zk_query::interp::ResultValue::Select{rows,..}|sparq_zk_query::interp::ResultValue::Construct(rows)=>rows[0][0].enc[31]^=1};
-        assert!(driver.execute(&render(&wrong),"decimal_wrong_result").is_err());
+        let group=p.nodes().iter().position(|n|matches!(n.operator,sparq_zk_query::plan::Operator::Closed(sparq_zk_query::plan_closed::ClosedOperator::Group{..})));
+        if let Some(group)=group{
+            let(wrong,diagnostic)=other_aggregate(&p,group,&trace);
+            fixture_support::assert_execution_refused(&driver,&render(&wrong),"decimal_wrong_result",diagnostic);
+        }else{
+            let mut wrong=trace.clone();
+            match &mut wrong.result {
+                sparq_zk_query::interp::ResultValue::Ask(v) => *v = !*v,
+                sparq_zk_query::interp::ResultValue::Select { rows, .. }
+                | sparq_zk_query::interp::ResultValue::Construct(rows) => rows[0][0].enc[31] ^= 1,
+            }
+            assert!(driver.execute(&render(&wrong),"decimal_wrong_result").is_err());
+        }
     }
     support::complete(gate);
 }

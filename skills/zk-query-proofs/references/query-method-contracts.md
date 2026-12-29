@@ -407,7 +407,9 @@ The verifier selects `capacity::OpeningProfile::{Solid, LongObjects, Extended, W
 creation and verification-method bounds. `Solid` is the default. Choose
 `LongObjects` for holder Multikey lexical forms with compact resource/metadata
 bounds, or `Extended` for longer identifiers. `Wide` admits 256-byte resource,
-object and datatype spellings and 128-byte language tags. The compiler
+object and datatype spellings and 128-byte language tags. The other profiles
+admit objects with a datatype of 64 bytes and a language tag of 16, and every
+value read of a credential column opens those widths. The compiler
 never resizes a profile from private data. Admission through
 `Credential::cells_with_profile` and witness rendering refuse excess bytes.
 Use `Plan::with_opening_profile` for portable generation, or
@@ -449,8 +451,9 @@ literal has an unsupported datatype or its lexical form is invalid for its
 datatype. Negation preserves that error. Well-typed literals compare by value
 with numeric promotion. Language strings require identical text and language tag.
 An IRI or blank node compares unequal to a literal. A language string compares
-unequal to a plain string or number. Comparing a plain string with a number,
-date or boolean raises an expression error. These rules apply to FILTER, IN,
+unequal to a plain string or number. A plain string, a number, a date and a
+boolean with a value are unequal to each other, and ordering two of different
+kinds raises an expression error. These rules apply to FILTER, IN,
 BIND and released expressions. Identity tokens cannot supply lexical input
 to string functions.
 
@@ -935,8 +938,9 @@ the operand and a separate unary minus computes a numeric RDF term.
 Expression errors leave the target unbound. A Boolean expression binds a
 Boolean. Inside an EXISTS body or a GRAPH with a variable name, BIND stores the
 value of its expression as a term. This covers constant expressions, `IF`,
-`COALESCE`, comparisons and string functions. Arithmetic over variables, such as
-`BIND(?x + 1 AS ?n)`, refuses there with `Error::Unsupported`.
+`COALESCE` and comparisons. Arithmetic and functions that compute a term from a variable, such as
+`BIND(?x + 1 AS ?n)` or `BIND(STR(?x) AS ?n)`, refuse there with
+`Error::Unsupported`.
 
 Each candidate table, body and combined output must fit. Keep the unrolled
 left input's row bucket fixed when using

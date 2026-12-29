@@ -266,8 +266,15 @@ pub(crate) fn check_profile(
     metadata: &sparq_merkle_suite::metadata::Metadata,
     profile: crate::capacity::OpeningProfile,
 ) -> Result<(), Error> {
-    let limits = profile.limits();
+    let limits = crate::plan_reads::operand_limits(profile.limits());
     for quad in quads {
+        if let Term::Literal(l) = &quad.object {
+            if l.datatype().as_str().len() > limits.datatype as usize
+                || l.language().unwrap_or("").len() > limits.language as usize
+            {
+                return Err(Error::Capacity("opening profile literal bytes".into()));
+            }
+        }
         if lexical_len(&quad.subject.clone().into())? > limits.resource as usize
             || quad.predicate.as_str().len() > limits.resource as usize
             || lexical_len(&quad.object)? > limits.object as usize

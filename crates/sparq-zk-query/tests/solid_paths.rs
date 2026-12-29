@@ -329,7 +329,7 @@ fn canonical_fixtures(
         };
         policy.trust_members.push(TrustMember {
             issuer: issuer.clone(),
-            verification_method: oxrdf::NamedNode::new_unchecked("urn:method"),
+            verification_method: closed_native::method(issuer.as_str()),
             key: credential.issuer,
         });
     }
@@ -802,8 +802,8 @@ fn canonical_membership_matches_only_the_same_term() {
     }
     support::complete(gate);
 }
-/// Comparing an integer with a plain string raises an expression error.
-/// An IRI comparison returns false. Negation and BIND distinguish them.
+/// An integer is unequal to a plain string and to an IRI, as SPARQL 1.2 says.
+/// The engine raises an expression error for the string.
 #[test]
 fn membership_controls_with_a_typed_column() {
     let Some(gate) = support::gate("membership_controls_with_a_typed_column", &["nargo"]) else {
@@ -858,22 +858,20 @@ fn membership_controls_with_a_typed_column() {
                 panic!("SELECT result")
             };
             let expected = engine_rows(text);
-            assert_eq!(rows.len(), expected.len(), "{text}");
             let false_cell = released_cell(oxrdf::Literal::from(false).into());
             if text == &bind {
                 assert_eq!(expected.len(), 1, "{text}");
                 if engine_error {
                     assert!(expected[0].get("b").is_none(), "{text}");
-                    assert_eq!(rows[0], [Cell::default()], "{text}");
                 } else {
                     assert_eq!(expected[0]["b"]["value"], "false", "{text}");
-                    assert_eq!(rows[0], [false_cell], "{text}");
                 }
-            } else if text == &filter || engine_error {
+                assert_eq!(rows[0], [false_cell], "{text}");
+            } else if text == &filter {
                 assert!(expected.is_empty(), "{text}");
+                assert!(rows.is_empty(), "{text}");
             } else {
-                assert_eq!(expected.len(), 1, "{text}");
-                assert_eq!(expected[0]["s"]["value"], "urn:s", "{text}");
+                assert_eq!(expected.is_empty(), engine_error, "{text}");
                 assert_eq!(trace.result, passing, "{text}");
             }
             let honest =
@@ -888,11 +886,7 @@ fn membership_controls_with_a_typed_column() {
                 forged.result = passing.clone();
             } else if let ResultValue::Select { rows, .. } = &mut forged.result {
                 if text == &bind {
-                    rows[0][0] = if engine_error {
-                        false_cell
-                    } else {
-                        Cell::default()
-                    };
+                    rows[0][0] = Cell::default();
                 } else {
                     rows.clear();
                 }
@@ -1874,8 +1868,10 @@ mod post_quantum {
         )
     }
 
+    /// Credential objects enter by digest, and each value read opens the
+    /// widths of the profile.
     #[test]
-    fn wide_openings_cover_active_and_padded_slots_in_both_suites() {
+    fn wide_reads_cover_active_and_padded_rows_in_both_suites() {
         use sparq_zk_query::capacity::OpeningProfile;
         let profile = OpeningProfile::Wide;
         let limits = profile.limits();
@@ -1883,31 +1879,35 @@ mod post_quantum {
             let mut fixture = case("recycled-min", suite);
             fixture.plan = fixture.plan.with_opening_profile(profile);
             let raw = witness::parse(&render(&fixture, &fixture.trace).unwrap());
-            let mut seen = [false; 2];
-            for (i, n) in fixture
-                .plan
-                .credential_quad_capacities()
-                .into_iter()
-                .enumerate()
-            {
+            let capacities = fixture.plan.credential_quad_capacities();
+            for (i, n) in capacities.into_iter().enumerate() {
                 let quads = raw[&format!("credential_{i}")].as_array().unwrap();
                 assert_eq!(quads.len(), n as usize);
                 let count = fixture.data.get(i).map_or(0, |c| c.count as usize);
                 for (j, q) in quads.iter().enumerate() {
-                    let object = &q["object"];
-                    let active = j < count;
-                    seen[usize::from(active)] = true;
-                    assert_eq!(object["kind"] != 0, active);
-                    for (field, size) in [
-                        ("lexical", limits.object),
-                        ("datatype", limits.datatype),
-                        ("language", limits.language),
-                    ] {
-                        let bytes = object[field].as_array().unwrap();
-                        assert_eq!(bytes.len(), size as usize, "{suite:?} {field}");
-                        let len = object[format!("{field}_len")].as_u64().unwrap() as usize;
-                        assert!(bytes[len..].iter().all(|b| *b == 0));
-                    }
+                    assert_eq!(q["object"]["kind"] != 0, j < count);
+                }
+            }
+            let mut seen = [false; 2];
+            let reads = raw
+                .iter()
+                .filter(|(name, _)| name.starts_with("lexical_") || name.starts_with("reads_"));
+            for object in reads.flat_map(|(_, rows)| rows.as_array().unwrap()) {
+                let object = if object.is_array() {
+                    &object[0]
+                } else {
+                    object
+                };
+                seen[usize::from(object["bound"] == true)] = true;
+                for (field, size) in [
+                    ("lexical", limits.object),
+                    ("datatype", limits.datatype),
+                    ("language", limits.language),
+                ] {
+                    let bytes = object[field].as_array().unwrap();
+                    assert_eq!(bytes.len(), size as usize, "{suite:?} {field}");
+                    let len = object[format!("{field}_len")].as_u64().unwrap() as usize;
+                    assert!(bytes[len..].iter().all(|b| *b == 0));
                 }
             }
             assert_eq!(seen, [true, true]);

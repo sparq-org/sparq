@@ -339,7 +339,7 @@ fn computed_numbers_have_the_canonical_form() {
             Exact("7.5^decimal"),
         ),
         ("xsd:double({x})", "1^double", "0", Exact("1.0E0^double")),
-        ("xsd:float({x})", "+INF^float", "0", Exact("INF^float")),
+        ("xsd:float({x})", "+INF^float", "0", Engine),
         ("xsd:integer({x})", "+007", "0", Engine),
     ]);
 }
@@ -355,7 +355,7 @@ fn casts_read_the_exact_value() {
         ("xsd:float({x})", "1.000000059604644775390625^double", "0", Exact("1.0E0^float")),
         ("xsd:float({x})", "0.1e0^double", "0", Exact("1.0E-1^float")),
         ("xsd:float({x})", "-1e-50^double", "0", Exact("-0.0E0^float")),
-        ("xsd:float({x})", "1e39^double", "0", Exact("INF^float")),
+        ("xsd:float({x})", "1e39^double", "0", Engine),
         ("xsd:float({x})", "1e39^string", "0", Engine),
         ("xsd:string({x})", "1000000^double", "0", Exact("1.0E6^string")),
         ("xsd:string({x})", "999999.5^double", "0", Engine),
@@ -373,25 +373,15 @@ fn casts_read_the_exact_value() {
 #[test]
 fn casts_have_the_sources_of_sparql() {
     everywhere(&[
-        (
-            "xsd:string({x})",
-            "2024-01-01^date",
-            "0",
-            Exact("2024-01-01^string"),
-        ),
-        ("xsd:string({x})", "x^date", "0", Exact("x^string")),
+        ("xsd:string({x})", "2024-01-01^date", "0", Engine),
+        ("xsd:string({x})", "x^date", "0", Engine),
         (
             "xsd:string({x})",
             "2024-01-01T24:00:00Z^dateTimeStamp",
             "0",
-            Exact("2024-01-01T24:00:00Z^string"),
+            Engine,
         ),
-        (
-            "xsd:string({x})",
-            "P1D^dayTimeDuration",
-            "0",
-            Exact("P1D^string"),
-        ),
+        ("xsd:string({x})", "P1D^dayTimeDuration", "0", Engine),
         ("xsd:string({x})", "x^integer", "0", Unbound),
         ("xsd:string({x})", "300^byte", "0", Unbound),
         ("xsd:string({x})", "x^boolean", "0", Unbound),

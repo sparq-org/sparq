@@ -134,7 +134,7 @@ evaluates itself.
   casts to `xsd:integer` are exact and keep the type `xsd:integer` in the
   signed 128-bit range. A decimal has a signed 128-bit mantissa.
 - An exact operand or result outside that range refuses with `exact number
-  range`. This covers `/`, AVG and casts to decimal, float, double and boolean.
+  outside the signed 128-bit range`. This covers `/`, AVG and casts to decimal, float, double and boolean.
   The decimal value of a float or a double always fits. The
   refusal applies where a consumer needs the value. A type error of the same
   operation takes precedence, as in `?x + "a"`.
@@ -145,7 +145,7 @@ evaluates itself.
 - The engine prints computed numbers in shorter forms, such as `"2"^^xsd:decimal`.
   It also reads the calendar fields of an `xsd:dateTimeStamp`.
 - A valid date, dateTime or dateTimeStamp without a 64-bit instant refuses
-  with `calendar range` when a comparison in its own family, ORDER BY, MIN,
+  with `date or dateTime outside the 64-bit timeline` when a comparison in its own family, ORDER BY, MIN,
   MAX, a calendar accessor or a dateTime cast needs the instant. Term identity,
   `STR`, `DATATYPE` and comparisons with other families need none.
 

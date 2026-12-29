@@ -68,9 +68,9 @@ impl Source {
 }
 
 // Operator scans can supply any supported XSD subtype or language literal.
-// Use the same public minimum for grouped and scalar operands as order keys.
-// Profiled reads of signed statements retain the credential ABI.
-fn operand_limits(mut limits: OpeningLimits) -> OpeningLimits {
+// Every read of a scanned column has these widths, and a credential is
+// admitted up to them.
+pub(crate) fn operand_limits(mut limits: OpeningLimits) -> OpeningLimits {
     limits.object = limits.object.max(limits.resource);
     limits.datatype = limits.datatype.max(64);
     limits.language = limits.language.max(16);
@@ -202,6 +202,9 @@ impl Plan {
                     };
                     output.insert(*variable, src);
                 }
+                Operator::Closed(C::BindBoolean { variable, .. }) => {
+                    output.insert(*variable, Source::computed(limits)?);
+                }
                 Operator::Closed(C::GraphScan {
                     selector, pattern, ..
                 }) => {
@@ -314,6 +317,8 @@ impl Plan {
                             AggregateKind::Min | AggregateKind::Max | AggregateKind::Sample
                         ) {
                             output.insert(a.variable, operand);
+                        } else {
+                            output.insert(a.variable, Source::computed(limits)?);
                         }
                     }
                 }
@@ -380,7 +385,7 @@ impl Plan {
             // Include ordinary scan columns even when they need no wider
             // opening. A later UNION must still see that possible source.
             for &v in &node.output.variables {
-                let src = output.entry(v).or_default();
+                let src = output.entry(v).or_insert(base);
                 src.other |= !src.concat;
             }
             let columns = node

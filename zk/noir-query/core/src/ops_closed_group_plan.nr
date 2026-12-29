@@ -147,3 +147,27 @@ fn distinct_members_keep_the_first_of_equal_terms_per_group() {
     let all = members(input, [0], Aggregate { kind: 1, column: 1, distinct: false });
     assert_eq(all.selected, [true, true, true, true, true, false]);
 }
+
+// Two input groups, with keys 1 and 2, against the given output keys.
+fn grouped(keys: [Field; 3], len: u32) {
+    let id = |n: Field| {
+        let mut c = crate::table::unbound();
+        if n != 0 {
+            c.bound = true;
+            c.kind = 1;
+            c.enc = n;
+        }
+        c
+    };
+    let input = Table { rows: [[id(1)], [id(1)], [id(2)], [id(0)]], len: 3 };
+    let groups = partitions(input, Table { rows: [[id(keys[0])], [id(keys[1])], [id(keys[2])]], len }, [0]);
+    assert_eq(groups, [[true, true, false, false], [false, false, true, false], [false; 4]]);
+}
+#[test]
+fn each_key_has_one_group() { grouped([1, 2, 0], 2); }
+#[test(should_fail_with="duplicate group")]
+fn a_repeated_group_is_refused() { grouped([1, 2, 2], 3); }
+#[test(should_fail_with="unknown group")]
+fn an_invented_group_is_refused() { grouped([1, 2, 3], 3); }
+#[test(should_fail_with="missing group")]
+fn an_omitted_group_is_refused() { grouped([1, 0, 0], 1); }

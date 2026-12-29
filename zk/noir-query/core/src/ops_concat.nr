@@ -78,9 +78,11 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
     for key in keys { assert(key < V, "concat key"); }
     let members = crate::ops_sequence::permuted(input, permutation);
     for i in 0..A {
-        // Only a string literal is read. Any other member is padding here.
+        // Open every literal. Its datatype decides whether the group has a
+        // value, and only the opening establishes a datatype.
         let member = members.rows[i][column];
-        let operand = if string_literal(member) { member } else { crate::table::unbound() };
+        let literal = member.bound & (member.kind == 3);
+        let operand = if literal { member } else { crate::table::unbound() };
         crate::ops_lexical::check_read(operand, reads[i]);
         if inline {
             assert(permutation[i] == i, "concat public sequence");
@@ -204,3 +206,27 @@ fn a_string_filter_refuses_an_omitted_literal() {
     let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
     let _strings = string_column(Table { len: 1, rows: [[cell]] }, 0, [crate::ops_core_profile::empty::<65>()]);
 }
+
+// The leaf of a credential object binds the lexical form and the datatype by
+// digest. The table cell only repeats the holder's claim of the datatype.
+fn concat_member(claimed: Field, open: bool) {
+    let mut raw = crate::ops_core_reads::integer(1);
+    let dt = "http://www.w3.org/2001/XMLSchema#string".as_bytes();
+    raw.datatype = [0; 41];
+    for i in 0..39 { raw.datatype[i] = dt[i]; }
+    raw.datatype_len = 39;
+    let (_, key) = crate::term_key::recompute(BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len), crate::suite_constants::DT_STRING);
+    raw.key = key.to_be_bytes::<31>();
+    let mut cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    let text = if claimed == cell.dt { string_cell(BoundedVec::<u8,65>::from_parts_unchecked(raw.lexical, raw.lexical_len)) } else { crate::table::unbound() };
+    cell.dt = claimed;
+    let read = if open { raw } else { crate::ops_core_profile::empty::<65>() };
+    let unit = Table { len: 1, rows: [[crate::table::unbound()]] };
+    concat(Table { len: 1, rows: [[cell]] }, unit, [], 0, false, [32], false, [0], [read], Table { len: 1, rows: [[text]] });
+}
+#[test]
+fn concat_reads_a_string_member() { concat_member(crate::suite_constants::DT_STRING, true); }
+#[test(should_fail_with="lexical opening differs from input cell")]
+fn concat_refuses_an_unopened_literal_as_an_error() { concat_member(99, false); }
+#[test(should_fail_with="lexical opening differs from input cell")]
+fn concat_refuses_a_false_datatype_as_an_error() { concat_member(99, true); }

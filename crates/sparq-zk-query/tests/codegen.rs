@@ -258,7 +258,7 @@ fn expression_reads_cover_the_entire_consumer_input_before_filtering() {
         })
         .unwrap();
     assert!(source.contains(&format!(
-        "reads_{i}: [[core::suite_entry::BoundedTermOpening<65, 41, 1>; 1]; 32]"
+        "reads_{i}: [[core::suite_entry::BoundedTermOpening<65, 64, 16>; 1]; 32]"
     )));
     let check = source
         .find(&format!(

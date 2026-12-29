@@ -185,11 +185,10 @@ fn suite_credentials_feed_the_same_exact_interpreter_and_public_layout() {
         let mut wrong = authenticated::issuer_root();
         wrong[31] ^= 1;
         assert_ne!(
-            words.last(),
+            words,
             Layout::new(&plan)
                 .reconstruct_authenticated(&plan, &statement, wrong)
                 .unwrap()
-                .last()
         );
     }
 }

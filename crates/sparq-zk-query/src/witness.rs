@@ -233,12 +233,7 @@ fn prover_toml_with_scan_dataset(
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                let c = if c.string_literal() {
-                    c
-                } else {
-                    Cell::default()
-                };
-                lexical_read(c, widths[i].widths, &trace.lexical)
+                lexical_read(c.literal_operand(), widths[i].widths, &trace.lexical)
             }))?;
             writeln!(out, "members_{i} = {reads}").unwrap();
         }

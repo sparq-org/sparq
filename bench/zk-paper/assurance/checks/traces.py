@@ -133,12 +133,28 @@ def relation(p, t, i):
     return [[x[v] for v in vs] for x in a]
 
 
+def join_pairs(p, t, i):
+    # Row r names its pair of input rows in slot r, and an unused slot holds zeros.
+    n = p["nodes"][i]
+    a, b = ([dict(zip(p["nodes"][j]["vars"], row)) for row in active(t[f"t{j}"])] for j in n["op"][1:])
+    pairs = [
+        (key([(y | x)[v] for v in n["vars"]]), [j, k])
+        for j, x in enumerate(a)
+        for k, y in enumerate(b)
+        if compatible(x, y)
+    ]
+    pairs = [pair for _, pair in sorted(pairs)]
+    return pairs + [[0, 0]] * (n["capacity"] - len(pairs))
+
+
 def model(p, t, replace=None):
     calc = deepcopy(t)
     for i, n in enumerate(p["nodes"]):
         vals = relation(p, calc, i)
         if replace and replace[0] == i:
             vals = replace[1]
+        elif n["op"][0] == "join":
+            calc[f"closed_pairs_{i}"] = join_pairs(p, calc, i)
         calc[f"t{i}"] = table(vals, len(n["vars"]), n["capacity"])
     calc["result"] = release(p, calc)
     return calc
@@ -185,6 +201,8 @@ def load(case):
     expected = model(p, t)
     for i in range(len(p["nodes"])):
         eq(t[f"t{i}"], expected[f"t{i}"], f"{case} t{i}")
+        if p["nodes"][i]["op"][0] == "join":
+            eq(t[f"closed_pairs_{i}"], expected[f"closed_pairs_{i}"], f"{case} join pairs {i}")
     eq(t["result"], expected["result"], case + " public answer")
     want = SITES[case]
     if isinstance(want, list):
@@ -232,7 +250,6 @@ def wrong(p, t, i, action):
             src[old_len] = src[old_len - 1]
         src[len(vals) :] = [0] * (len(src) - len(vals))
     elif node["op"][0] == "join":
-        # Row r names its pair of input rows in slot r, and an unused slot holds zeros.
         old = t[f"t{i}"]["len"]
         pairs = alt[f"closed_pairs_{i}"][:old]
         pairs = (pairs + pairs[-1:] * (len(vals) - old))[: len(vals)]
@@ -242,8 +259,10 @@ def wrong(p, t, i, action):
     eq(model(p, alt, (i, active(alt[f"t{i}"]))), alt, "downstream consistency")
     require(
         all(
-            k in ("result", f"target_{i}", f"source_{i}", f"closed_pairs_{i}")
-            or (k.startswith("t") and k[1:].isdigit() and int(k[1:]) >= i)
+            k in ("result", f"target_{i}", f"source_{i}")
+            or any(
+                (j := k.removeprefix(name)).isdigit() and int(j) >= i for name in ("t", "closed_pairs_")
+            )
             for k in changes(t, alt)
         ),
         "fixed inputs",

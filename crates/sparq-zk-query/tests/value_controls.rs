@@ -558,3 +558,71 @@ fn string_functions_have_the_errors_of_sparql() {
     );
     support::complete(gate);
 }
+
+/// A group with a member that is no string has no concatenation. The holder
+/// cannot reach that answer by a false claim of the datatype of a string.
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn a_string_member_cannot_be_claimed_to_be_no_string() {
+    let Some(gate) = support::gate(
+        "a_string_member_cannot_be_claimed_to_be_no_string",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let program = Program::new("SELECT (GROUP_CONCAT(?x) AS ?r) { ?s <urn:p> ?x }");
+    // The members of each group keep the order of their lexical forms.
+    let french = Literal::new_language_tagged_literal("b", "fr").unwrap();
+    program.exact(&[&french.into(), &text("a")], &text("a b"), &text("b a"));
+    for (a, b) in [("2", "10"), ("b", "10"), ("", "10")] {
+        program.reads(&[&text(a), &typed(b, "integer")], None);
+    }
+    program.reads(
+        &[&text("a"), &NamedNode::new_unchecked("urn:a").into()],
+        None,
+    );
+
+    let objects = [text("a"), text("b")];
+    let (credential, mut trace) = program.trace(&objects.each_ref());
+    let mut input = program.input(&credential, &trace);
+    program.prover.execute(&input, "honest").unwrap();
+    let joined = SuiteEncoder.encode(&text("a b")).unwrap();
+    replace(&mut trace, joined, Cell::default());
+    for object in &objects {
+        let from = SuiteEncoder.encode(object).unwrap();
+        let mut to = trace
+            .tables
+            .iter()
+            .flat_map(|t| t.rows.iter().flatten())
+            .find(|c| c.bound && c.same_term(from))
+            .copied()
+            .unwrap();
+        let claimed = |word: [u8; 32]| {
+            let digits: String = word.iter().map(|b| format!("{b:02x}")).collect();
+            format!("0x{digits}")
+        };
+        let honest = claimed(to.dt);
+        to.dt = [0; 32];
+        to.dt[31] = 99;
+        for cell in trace
+            .tables
+            .iter_mut()
+            .flat_map(|t| t.rows.iter_mut().flatten())
+        {
+            if cell.bound && cell.same_term(from) {
+                *cell = to;
+            }
+        }
+        input = program.input(&credential, &trace);
+        let digest = format!("datatype = \"{honest}\"");
+        assert!(input.contains(&digest), "{input}");
+        input = input.replace(&digest, &format!("datatype = \"{}\"", claimed(to.dt)));
+    }
+    assert_execution_refused(
+        &program.prover,
+        &input,
+        "claimed",
+        "lexical opening differs from input cell",
+    );
+    support::complete(gate);
+}

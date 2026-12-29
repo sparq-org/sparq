@@ -140,7 +140,7 @@ impl Integer {
                     return Err(Error::Capacity("numeric capacity".into()));
                 }
                 if c.key_class == key_class::DOUBLE {
-                    return Err(Error::Unsupported("floating-point arithmetic".into()));
+                    return Err(Error::Capacity("floating-point arithmetic".into()));
                 }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);
                 let number = integer || c.dt == *DECIMAL_DATATYPE;

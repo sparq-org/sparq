@@ -448,7 +448,7 @@ def obligations(p):
                 )
                 col = variables.index(left["v"])
                 if auth:
-                    private(f"reads_{i}", f"[[core::suite_entry::BoundedTermOpening<65,41,1>;1];{r}]")
+                    private(f"reads_{i}", f"[[core::suite_entry::BoundedTermOpening<65,64,16>;1];{r}]")
                     check(
                         "core::ops_core_reads::check_profiled",
                         f"t{a}",

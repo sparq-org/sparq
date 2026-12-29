@@ -645,8 +645,9 @@ fn values(rows: &[Vec<Option<ParameterId>>], params: &[Option<Cell>]) -> Vec<Row
         .collect()
 }
 
-/// Preserve direct public VALUES order. In a private bag, equal lexical
-/// forms contribute identical bytes regardless of their relative order.
+/// Preserve direct public VALUES order. A private bag is in the order of the
+/// lexical forms of its literals. Equal forms contribute identical bytes
+/// regardless of their relative order.
 pub(crate) fn concat_members<'a>(
     plan: &Plan,
     input: NodeId,
@@ -661,7 +662,7 @@ pub(crate) fn concat_members<'a>(
     } else {
         order.sort_by_key(|&i| {
             let cell = &rows[i][column];
-            if cell.string_literal() {
+            if cell.kind == 3 {
                 cell.lexical(derived)
             } else {
                 ""
@@ -830,7 +831,7 @@ impl Value<'_> {
         };
         let term = spelled(*c, terms)?;
         if crate::value::opaque(&term) {
-            return Err(Error::Unsupported(
+            return Err(Error::Capacity(
                 "effective boolean value of a value without a comparison key".into(),
             ));
         }
