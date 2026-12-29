@@ -2,6 +2,7 @@
 // ported from the query crate's native target driver: same facts, issuers, trust
 // members, holder binding, status entries, validity and creation instants.
 import { testIssuerKeygen, testIssue, testHolderKeygen, statusSnapshot } from '../index.js';
+import { proofConfiguration } from './test-credentials.mjs';
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const CRED = 'https://www.w3.org/2018/credentials#';
 const STATUS = 'https://www.w3.org/ns/credentials/status#';
@@ -68,11 +69,7 @@ export function targetFixture(target, kase = 'honest', transformClaims = claims 
 <urn:holder:key> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#Multikey> .
 <urn:holder:key> <https://w3id.org/security#publicKeyMultibase> "${holder.multikey}" .
 `;
-    const proofConfigNQuads = `<urn:proof> <https://w3id.org/security#cryptosuite> "schnorr-poseidon2-merkle-2026" .
-<urn:proof> <https://w3id.org/security#verificationMethod> <urn:method:${k}> .
-<urn:proof> <http://purl.org/dc/terms/created> "2026-11-13T00:00:00Z"^^<${XSD}dateTime> .
-`;
-    return testIssue({ issuer: key, graphNQuads: graph, seedHex: (i + 0x60).toString(16).repeat(32), status: { proofConfigNQuads } });
+    return testIssue({ issuer: key, graphNQuads: graph, seedHex: (i + 0x60).toString(16).repeat(32), status: proofConfiguration(`urn:method:${k}`, '2026-11-13T00:00:00Z') });
   });
   // The verifier accepts the honest (unset) snapshot of each issuer's list.
   const members = [...issuers.values()];

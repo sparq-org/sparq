@@ -1476,13 +1476,23 @@ worked example is the golden test: empty under Alice's strict preference, non-em
 chains — `secx:AdversaryModel` (`Malicious ⊐ Covert ⊐ SemiHonest`) and `secx:CorruptionThreshold`
 (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how much corruption is
 *tolerated*) — with `secx:requiresAdversaryModel` / `secx:requiresCorruptionThreshold` as their
-leftOperands. `secx:assumption` stays human-facing PROVENANCE: this reasoner keys only on
-`(dimension, level)`, so an `secx:assumption secx:SemiHonest` triple alone can never be discharged.
+leftOperands.
 `sparq-mpc` ships its per-protocol levels as `crates/sparq-mpc/ontologies/secprop-mpc-methods.ttl`
 (behind its default-OFF `secprop-annotations` feature, surfaced as `sparq_mpc::secprop::annotations_n3()`),
 so `requiresAdversaryModel gteq secx:Malicious` mechanically excludes **every** `sparq-mpc` protocol
 while `gteq secx:SemiHonest` admits them — the exclusion is computed by THIS reasoner, not by a
 crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibility.rs`).
+
+**Forbidding an assumption (#3610).** `secx:forbidsAssumption odrl:eq X` requires that the method does
+not rest on assumption `X` (`secx:SemiHonest`, `secx:HonestMajority`, `secx:IssuerHonesty`, …); write one
+constraint per assumption. It is met only if the annotations state `M secx:doesNotAssume X` and no
+assertion of `M` records `secx:assumption X`. `admissible` also refuses any constraint that has more
+than one left operand, operator or right operand. A method that says nothing about `X` is refused, because a
+missing annotation does not show that the assumption is absent; so is one whose annotations contradict
+each other. Any operator but `odrl:eq` is refused. The rules are `ASSUMPTION_RULES`. No method in the
+bundled sparq-zk and `sparq-mpc` graphs states `secx:doesNotAssume` yet, so such a constraint excludes
+all of them. The dual-leaf methods record `secx:IssuerHonesty`, and every `sparq-mpc` protocol records `secx:SemiHonest` and
+`secx:HonestMajority`. These are recorded claims, not proofs.
 
 ### Property-admissibility PRE-CHECK in the admission gate — opt-in `secprop-precheck` (sq-dt5hv Phase 5 + sq-nrwqs Phase 5.1, design §5b)
 
@@ -1491,8 +1501,9 @@ crate-local predicate (end-to-end test `crates/sparq-mpc/tests/secprop_admissibi
 wires the admissibility reduction above into the REAL admission path as an **optional pre-admission check**.
 The `preference: Option<&AdmissibilityPreference>` carries the requester's machine-reasonable **ODRL privacy
 preference** — the presented proof's `method_iri` (the `zk:scheme`/`zk:cryptosuite` the registry records)
-and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** `gteq` constraint of two validated
-IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level).
+and a `constraints: Vec<AdmissibilityConstraint>`, each a **structured** constraint of two validated
+IRIs (`left_operand` = a `secx:requires…` operand, `right_operand` = the required level, compared with
+`gteq`; or `left_operand` = `secx:forbidsAssumption`, `right_operand` = the assumption, with `eq`).
 
 **Phase 5.1 (sq-nrwqs) — bundled annotations + structured policy = tamper-resistant.** The caller supplies
 **no raw N3 at all**: the method's `secprop` property annotations are resolved from the bundled, drift-pinned
