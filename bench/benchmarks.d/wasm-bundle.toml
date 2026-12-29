@@ -1,0 +1,29 @@
+# sq-ncvq.12 (drift catch-up A) — sparq-wasm browser-bundle size.
+# Closes the bench-missing drift item for sparq-wasm. The wasm crate is a thin
+# #[wasm_bindgen] glue layer over sparq-engine (load/query/count/ask/update); its
+# QUERY logic is ALREADY measured by the CLI/operator-coverage suites over the same
+# engine, so the crate's distinct, measurable surface is its BROWSER BUNDLE SIZE —
+# a DETERMINISTIC byte count that gates the "zero wasm bundle impact" rule for
+# opt-in features. This is exactly the wasm_bundle_bytes metric ci-bench.sh already
+# emits per-commit (records_to below); this entry registers that measurement under
+# the wasm crate so the drift-scanner + CATALOG see it.
+[[benchmark]]
+id          = "wasm-bundle"
+name        = "sparq-wasm browser bundle size (deterministic byte count)"
+category    = "compression"
+measures    = "release wasm32-unknown-unknown bundle size in bytes (deterministic) — the 'zero wasm bundle impact' gate: any opt-in feature that leaks into the browser build shows up here per commit"
+invoke      = "cargo build --profile release-wasm -p sparq-wasm --target wasm32-unknown-unknown && wc -c < \"${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release-wasm/sparq_wasm.wasm\""
+source      = "crates/sparq-wasm/src/lib.rs (the #[wasm_bindgen] Store glue measured); scripts/ci-bench.sh (wasm_bundle_bytes emitter)"
+dataset     = "none — the artifact under test is the compiled wasm binary itself"
+quiet_box_sensitive = false  # byte count is fully deterministic (runner-noise-immune)
+pinning     = "Stripped release-wasm profile on wasm32-unknown-unknown before bindgen and the unstripped SIMD probe"
+records_to  = "stdout (wc -c); CI emits wasm_bundle_bytes into benchmark-data (dev/bench) via scripts/ci-bench.sh (a DETERMINISTIC regression gate, NOT trend-only)"
+status      = "ok"
+# sq-5o5.9: featured = false records that this is a deterministic
+# browser-bundle-size BYTE GATE, NOT a query-perf head-to-head FEATURED_SUITES
+# competitor card — sparq-wasm's query logic is already measured via the
+# CLI/operator-coverage suites over the same engine. The `wasm_bundle_bytes` metric
+# routes to the Core family on the dashboard and remains the per-commit DETERMINISTIC
+# regression gate it already is (see records_to above); `featured = false` only means
+# "no competitor card". See wasm-runtime for the separate load and query trends.
+featured    = false

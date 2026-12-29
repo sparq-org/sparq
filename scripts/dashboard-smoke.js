@@ -11,10 +11,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const DASH = path.join(ROOT, 'bench', 'dashboard', 'dashboard.js');
 const LABELS = path.join(ROOT, 'bench', 'dashboard', 'metric-labels.json');
+// The same command writes competitors.json when bench.yml publishes the dashboard.
+const COMPETITORS = JSON.parse(execFileSync('python3',
+  [path.join(ROOT, 'scripts', 'lib', 'bench_registry.py'), 'competitors'], { encoding: 'utf8' }));
 
 let failures = 0;
 function ok(cond, msg) {
@@ -473,7 +477,7 @@ eq(D.familyOf('introspect_build_s').key, 'genai', 'unlabelled introspection metr
 eq(D.familyOf('gpu_filter_us').key, 'gpu', 'unlabelled GPU-kernel metric -> GPU family');
 // sq-5o5.5-.9: the featured=false trend-only dispositions. NL→SPARQL (nlq) is part of the
 // GenAI estate; MPC gets its OWN caveated trend family (modelled counting tier, semi-honest). The
-// sim/introspect/nlq/mpc benches are flagged `featured = false` in bench/benchmarks.toml (trend-only,
+// sim/introspect/nlq/mpc benches are flagged `featured = false` in bench/benchmarks.d/ (trend-only,
 // NO competitor card), and route to a real dashboard family so coverage is HONEST, not silent.
 ok(D.FAMILIES.some(function (f) { return f.key === 'mpc'; }), 'FAMILIES includes the new mpc family (trend-only, featured=false)');
 eq(D.familyOf('nlq_ground_us').key, 'genai', 'unlabelled NL→SPARQL (nlq) metric -> GenAI family');
@@ -673,7 +677,8 @@ ok(!undefThrew, 'buildFamilies(undefined) does not throw either');
         ]
       }] }
     },
-    METRIC_LABELS: labelsFile
+    METRIC_LABELS: labelsFile,
+    COMPETITORS: COMPETITORS
   };
   // a no-op Chart constructor so renderCharts doesn't blow up.
   global.Chart = function () { return {}; };
@@ -692,10 +697,11 @@ ok(!undefThrew, 'buildFamilies(undefined) does not throw either');
 
   ok(hosts.featured.children.length > 0, 'DOM: #featured populated (sq-xvow rendered)');
   ok(hosts.scaling.children.length > 0, 'DOM: #scaling populated (sq-viby rendered)');
-  // sq-ays7: the same-box SPARQL comparison card renders from the embedded
-  // COMPETITORS_DATA.same_box_comparisons (the shim has no fetch, so boot() uses the mirror).
-  // It renders a section when the mirror carries a comparison, else a graceful hint.
-  ok(hosts['same-box'].children.length > 0, 'DOM: #same-box populated (sq-ays7 rendered)');
+  // sq-ays7: the same-box SPARQL comparison card renders one section per comparison (the shim
+  // has no fetch, so boot() uses the data set on window above).
+  ok(COMPETITORS.same_box_comparisons.length > 0, 'the comparison data has same-box comparisons');
+  eq(hosts['same-box'].querySelectorAll('section.same-box-suite').length,
+     COMPETITORS.same_box_comparisons.length, 'DOM: #same-box has one section per comparison');
 
   // ---- sq-rltn: summary-first FAMILIES render — first paint covers ALL query types -------------
   ok(hosts.families.children.length > 0, 'DOM: #families populated (sq-rltn summary-first render)');

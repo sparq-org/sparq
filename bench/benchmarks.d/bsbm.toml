@@ -1,0 +1,13 @@
+# sq-13i family — BSBM (Berlin SPARQL Benchmark) Explore mix at CI scale; e-commerce graph.
+[[benchmark]]
+id          = "bsbm"
+name        = "BSBM (Berlin SPARQL Benchmark) — Explore mix, e-commerce graph"
+category    = "query"
+measures    = "per-query min-of-iters result-size + latency (us) across count/materialize/json for the 11 per-commit Explore queries (the official mix: 1-5, 7-12): navigational lookups, DISTINCT + ORDER BY + LIMIT/OFFSET, UNION, OPTIONAL-heavy left joins, negation-by-OPTIONAL+!bound, numeric-range + langMatches FILTERs, a self-join similarity query, a DESCRIBE (query09), a CONSTRUCT (query12). Carries a HARD expected-rows correctness diff (MATERIALIZE mode — graph-valued forms report produced-triple counts)"
+invoke      = "cargo build --release -p sparq-cli && CORPUS=$(bench/bsbm/gen.sh 300) && ./target/release/sparq-cli bench \"$CORPUS\" ntriples bench/bsbm/queries 3 materialize   # also count|json; self-contained runner: bench/bsbm/run.sh; heavy tier: bench/bsbm/queries-heavy (query06 regex); CI runs the subset via scripts/ci-bench.sh -> bsbm_<query>_<mode>_us"
+source      = "bench/bsbm/{gen.sh,run.sh,queries/*.rq,queries-heavy/*.rq,expected-rows.tsv,README.md}; scripts/ci-bench.sh (bsbm hook); crates/sparq-cli/src/main.rs (run_query_suite)"
+dataset     = "REAL bsbmtools v0.2 generator (Bizer/Schultz; GPL-family — fetched + cached PREBUILT jars by gen.sh, sha256-pinned zip 40f5e59b…0aaa, JRE-only, NO mvn/ant/compile). Per-commit: -fc -pc 300 (~115,987 deterministic N-Triples; -fc materialises the rdfs:subClassOf product-type closure into the data). gitignored + regenerable (/tmp/bsbm)"
+quiet_box_sensitive = true  # wall-clock latency trend-only, NOT in scripts/perf-gate.py; the expected-rows diff IS a hard correctness gate (deterministic, load-robust)
+pinning     = "bsbmtools zip sha256 (gen.sh ZIP_SHA256); BSBM_PC (300 per-commit); the generator is deterministic at a fixed -pc (seeded RNG, sha256-verified); queries are the official Explore templates instantiated with constants pinned to -pc 300 entities (see bench/bsbm/README.md)"
+records_to  = "stdout (TSV); CI emits bsbm_<query>_<mode>_us into benchmark-data (dev/bench) via scripts/ci-bench.sh; expected sizes in bench/bsbm/expected-rows.tsv"
+status      = "ok"

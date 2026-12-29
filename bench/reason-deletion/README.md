@@ -1,7 +1,7 @@
 # reason-deletion — deletion-workload correctness + timing for incremental reasoning
 
 > 🤖 SPARQ agent — written by **Claude Fable 5** (bead `sq-31fza`; parent `sq-6tykl.4`;
-> comparative axis registered under `sq-hmd7l` in `bench/benchmarks.toml`).
+> comparative axis registered under `sq-hmd7l` in `bench/benchmarks.d/reason-deletion.toml`).
 
 The CORRECTNESS + MEASUREMENT half of the FBF/DRed-grade retraction program: randomized
 insert/**delete** batches at several deletion ratios over a LUBM-class materialized

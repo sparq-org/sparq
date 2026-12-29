@@ -1,0 +1,15 @@
+[[benchmark]]
+id          = "inference-conformance"
+name        = "RDF-MT / OWL2-RL / N3 / SPARQL-entailment conformance"
+category    = "conformance"
+measures    = "four-bucket pass/fail scoreboard against the reasoning suites; --strict ratchet"
+invoke      = "scripts/fetch-inference-suites.sh && cargo run -p sparq-conformance --bin sparq-inference-conformance [-- --strict]"
+source      = "crates/sparq-conformance/src/bin/inference.rs; scripts/fetch-inference-suites.sh"
+dataset     = "RDF Semantics rdf-mt / OWL 2 RL / N3 / SPARQL entailment suites, fetched to tests/w3c/ (gitignored)"
+quiet_box_sensitive = false
+pinning     = "fetched suite revisions (see fetch-inference-suites.sh)"
+records_to  = "stdout + inference-conformance-report.md"
+# sq-5o5.2: conformance scoreboard (correctness, not perf) in the inference family;
+# trend-only — featured = false is a dashboard DISPOSITION (no perf claim). Promotion deferred to a maintainer.
+featured    = false
+status      = "ok"

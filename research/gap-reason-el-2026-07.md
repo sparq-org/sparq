@@ -21,7 +21,7 @@ presented as canonical. Every timing row this harness collects is flagged NON-ca
 `sparq-reason-el`'s only bench was `examples/snomed_go_scale_bench.rs` — a **synthetic**,
 in-process, closed-form scaling probe (a no-hidden-quadratic doubling-ratio assertion on a
 generated SNOMED/GO-shaped slice). It never touches a real ontology and has no competitor
-column. `bench/benchmarks.toml` carried a `reason-el-real` registry stub (from sq-hmd7l.1)
+column. `bench/benchmarks.d/` carried a `reason-el-real` registry stub (from sq-hmd7l.1)
 with every field `TBD`. This bead delivers the durable comparison harness + a real-ontology
 classification example + a pinned hermetic acceptance fixture, and fills the stub in.
 
