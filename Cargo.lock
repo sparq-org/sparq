@@ -5810,6 +5810,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "thiserror 2.0.24",
 ]
 
@@ -7284,6 +7285,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparq-core",
  "sparq-engine",
+ "sparq-jsonld",
  "sparq-spargebra",
  "subtle",
 ]

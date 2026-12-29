@@ -157,10 +157,7 @@ fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Resul
         parse_multikey
     };
     let cap = capacity(schema).ok_or(INVALID)?;
-    let rows = oxttl::NQuadsParser::new()
-        .for_slice(document.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| INVALID)?;
+    let rows = sparq_canon::parse_nquads(document).map_err(|_| INVALID)?;
     let mut roots = rows.iter().filter(|q| q.predicate.as_str()=="http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
         && matches!(&q.object,Term::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#VerifiableCredential"));
     let root = &roots.next().ok_or(INVALID)?.subject;
