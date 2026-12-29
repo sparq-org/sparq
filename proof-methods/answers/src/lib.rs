@@ -67,6 +67,7 @@ pub enum Rejection {
     Issuer,
     Credential,
     UnsupportedChecks,
+    NeededConditions(sparq_zk_exact::ConditionSet),
     UnsupportedQuery,
     RequiresCompleteDataset,
     /// Native zkRDF refusals such as a false ASK over an open-world view.
@@ -109,6 +110,7 @@ impl Mode {
 #[serde(rename_all = "camelCase")]
 pub enum Disclosure {
     OnlyResult,
+    ResultAndConditions,
     Signatures,
     Credentials,
     MatchingStatements,
@@ -147,6 +149,7 @@ impl Declaration {
         match self.disclosure {
             Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
             Disclosure::OnlyResult
+            | Disclosure::ResultAndConditions
             | Disclosure::Signatures
             | Disclosure::Credentials
             | Disclosure::OpenedScans
@@ -168,6 +171,8 @@ pub struct Wallet {
     pub circuit: Vec<Credential>,
     pub indexed: Vec<Credential>,
     pub columns: Vec<sparq_zk_exact::Imported>,
+    /// Opt in to the exact method's explicitly declared data conditions.
+    pub allow_conditions: bool,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 
@@ -199,6 +204,14 @@ pub struct AnswerPresentation {
     pub commitment: Digest,
     pub result_kind: ResultKind,
     pub result: Answer,
+    /// Conditions proved alongside an exact answer, absent on other methods.
+    #[serde(
+        default,
+        rename = "dataConditions",
+        skip_serializing_if = "Vec::is_empty",
+        with = "exact::conditions"
+    )]
+    pub conditions: Vec<sparq_zk_exact::Condition>,
     /// Multibase base64url, without padding.
     pub proof: String,
 }
@@ -247,6 +260,7 @@ pub struct Options<'a> {
 
 pub struct Evidence {
     pub result: Answer,
+    pub conditions: Vec<sparq_zk_exact::Condition>,
     pub commitment: Digest,
     pub proof: Vec<u8>,
 }
@@ -306,6 +320,9 @@ fn check_statement(
     if p.result_kind != declaration.result_kind {
         return Err(Rejection::ResultForm);
     }
+    if !p.conditions.is_empty() && declaration.iri != sparq_zk_exact::METHOD {
+        return Err(Rejection::Malformed);
+    }
     query::check(request, declaration, Some(&p.result))?;
     Ok(())
 }
@@ -326,6 +343,7 @@ fn envelope(
         commitment: evidence.commitment,
         result_kind: declaration.result_kind,
         result: evidence.result,
+        conditions: evidence.conditions,
         proof: multibase(&evidence.proof),
     }
 }

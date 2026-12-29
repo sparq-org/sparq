@@ -67,6 +67,7 @@ pub(super) fn snapshot() -> Snapshot {
 pub(super) fn policy(s: &Snapshot) -> Request {
     let mut r = request([1; 32]);
     r.checks = Checks {
+        conditions: vec![],
         pseudonym: None,
         signed_status: None,
         validity_time: Some(INSTANT),
@@ -228,6 +229,7 @@ fn status_bits_and_holder_signature() {
     let r = policy(&s);
     let keys = [keypair_from_seed(&[9; 32])];
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
@@ -431,6 +433,7 @@ fn scoped_shared_keys_and_complete_entries() {
     r.min_credentials = 2;
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
@@ -567,6 +570,7 @@ fn checked_exchange() {
     drop((bytes, setup));
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let mut inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
@@ -699,6 +703,7 @@ fn differential_checked_age() {
     let keys = [keypair_from_seed(&[9; 32])];
     let key = multikey(&keys[0].public_key()).unwrap();
     let inputs = Inputs {
+        allow_conditions: false,
         allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),

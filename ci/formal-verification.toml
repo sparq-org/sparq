@@ -97,7 +97,9 @@ harnesses = [
   "reduce_min_id_equals_reference",
   "reduce_max_id_equals_reference",
   "narrow_sum_to_i64_iff_in_range",
-  "domain_reducer_slice_is_adversarial_and_survives_the_bound",
+  "domain_reducer_slice_is_adversarial",
+  "domain_reaches_a_full_inline_slice",
+  "domain_reaches_a_slice_with_only_a_late_non_inline_id",
 ]
 # The reducer proofs re-derive the inline-id encoding from sparq-core's dict
 # constants (`use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID}`), so a

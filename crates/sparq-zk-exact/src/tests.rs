@@ -754,6 +754,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             check(&first),
             Ok(Acceptance {
+                conditions: vec![],
                 pseudonym: None,
                 graph: None,
                 select: None,
@@ -776,6 +777,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
             Ok(Acceptance {
+                conditions: vec![],
                 pseudonym: None,
                 graph: None,
                 select: None,
@@ -1308,8 +1310,15 @@ mod differential;
 fn generated_assignments() {
     differential::run(20, |req, plan, wallet| {
         let selected = wallet.iter().collect::<Vec<_>>();
-        let relation = match Relation::select(req, plan, &selected, &Inputs::default()) {
-            Err(Error::Capacity) => return None,
+        let inputs = Inputs {
+            allow_conditions: true,
+            ..Default::default()
+        };
+        let relation = match Relation::select(req, plan, &selected, &inputs) {
+            Err(e @ (Error::Capacity | Error::TooManyRows | Error::OutsideConditions(_))) => {
+                eprintln!("local refusal {e:?}");
+                return None;
+            }
             relation => relation.unwrap(),
         };
         let answer = (

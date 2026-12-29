@@ -270,6 +270,8 @@ A cut result can reveal the order of private rows. EXACT-46 and EXACT-47 admit i
 
 *Pseudonyms.* The equation of EXACT-55 fixes n from key, scope and use number, so under STORE one key gets at most `uses` acceptances per scope. A limit per person also needs issuers that sign one holder key per person. Pseudonyms for different scopes or use numbers are unlinkable to each other if P with secret first argument a is a pseudorandom function and a has high entropy. This is assumed and holds only against classical adversaries, because a discrete logarithm of the holder key gives a. Two equal pseudonyms link their presentations, also across issuers and verifiers with the same domain. Proving needs a itself, so the use of the key cannot be delegated without it. Request binding then rests on WSE-G16 alone, without a holder signature.
 
+An entry with `dataConditions` also shows that the operands read in the credentials met these conditions (EXACT-53).
+
 Privacy covers openings, selected rows, directory groups, holder keys and status paths subject to the result. It excludes selection, approvals, query history, refusals, timing, transport and remote prover access.
 
 = Post-quantum exact method <sec-sec-pqx>

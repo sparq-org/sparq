@@ -312,9 +312,10 @@ pub fn decode_template(text: &str) -> Result<Request> {
         issuers,
         trust_list,
         checks: Checks {
-            // The post-quantum method defines neither.
+            // The post-quantum method defines none of these.
             pseudonym: None,
             signed_status: None,
+            conditions: vec![],
             validity_time: checks.validity_time,
             earliest_created: checks.earliest_created,
             holder_binding: checks.holder_binding,

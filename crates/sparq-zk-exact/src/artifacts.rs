@@ -412,7 +412,10 @@ impl Approved {
                 }
             }
         }
-        let plan = Arc::new(req.admit_for(&self.verifier).map_err(|_| Error::Refused)?);
+        let plan = Arc::new(
+            req.admit_for(&self.verifier)
+                .map_err(Error::admission_refusal)?,
+        );
         // Admission above rechecks the new policy and challenge. Reuse
         // only a matrix comparison for the identical query source, public
         // capacities and complete circuit shape under this approval.
@@ -701,6 +704,11 @@ impl VerifierKey {
         self.digest
     }
 
+    /// Data conditions pinned by this setup, in canonical order.
+    pub fn conditions(&self) -> &[crate::Condition] {
+        self.shape.program.as_ref().map_or(&[], |p| &p.conditions)
+    }
+
     // Allocated bytes of the prepared input windows. Registration builds
     // them from the key alone. Their size depends only on the input count.
     #[cfg(test)]
@@ -716,9 +724,16 @@ impl VerifierKey {
 
 impl Setup {
     fn header(&self) -> Vec<u8> {
+        // The two low bits select holder binding. Four formerly unused
+        // bits pin the list independently rederived from the template.
+        let conditions = self
+            .1
+            .program
+            .as_ref()
+            .map_or(0, |p| crate::ConditionSet::new(&p.conditions).bits());
         let mut bytes = vec![
             self.1.slots,
-            self.1.holder as u8 | ((self.1.pseudonym as u8) << 1),
+            self.1.holder as u8 | ((self.1.pseudonym as u8) << 1) | (conditions << 2),
             self.1.status as u8
                 | ((self.1.signed as u8) << 7)
                 | ((self.1.linkable as u8) << 1)
@@ -752,9 +767,13 @@ impl Setup {
         Self::decode_with_pin(bytes, None)
     }
     fn decode_with_pin(bytes: &[u8], pin: Option<Digest>) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=2, flags, ref rest @ ..] = bytes else {
+        let &[slots, binding, flags, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
+        let holder = binding & 3;
+        if holder == 3 {
+            return Err(Error::Key);
+        }
         let &[a, b, c, d, ref payload @ ..] = rest else {
             return Err(Error::Key);
         };
@@ -783,6 +802,13 @@ impl Setup {
                 &mut Default::default(),
             )?))
         };
+        if binding >> 2
+            != program
+                .as_ref()
+                .map_or(0, |p| crate::ConditionSet::new(&p.conditions).bits())
+        {
+            return Err(Error::Key);
+        }
         let shape = Shape {
             program,
             schema,

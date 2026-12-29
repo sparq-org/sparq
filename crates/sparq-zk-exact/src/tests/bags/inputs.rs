@@ -193,7 +193,7 @@ fn fixture_rows_and_domains() {
         ("group-4", req(D, 4).shape().unwrap()),
         ("join", req(join, 1).shape().unwrap()),
         ("ordered", numeric(1).shape().unwrap()),
-        ("ordered-4", numeric(4).shape().unwrap()),
+        ("ordered-4", short_iris(numeric(4)).shape().unwrap()),
         ("wide result", req(WIDE, 1).shape().unwrap()),
     ] {
         let (rows, inputs, domain) = crate::artifacts::dimensions(shape.check().unwrap());
