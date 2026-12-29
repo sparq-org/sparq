@@ -94,7 +94,7 @@ Recurring invariant shorthands used below:
 | `src/lib.rs:14127` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
 | `src/lib.rs:14131` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
 | `src/store.rs:109` | slice reinterpret (read) | page-align; whole `[u32;3]` triples | `n = len/12`; mmap base ≥ 4-byte u32 align. |
-| `src/store.rs:1388` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
+| `src/store.rs:1406` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
 | `src/backing.rs:78` | `MmapOptions::map` | own-for-lifetime | Shared read-only map site for dictionary, cache and permutation files above the internal threshold; existing directory pins retain ownership. Small files are decoded into owned typed vectors. |
 | `src/dict.rs:581` | `from_utf8_unchecked` | bytes came from a `&str` we wrote / a validated dict | TRUSTED path only — the untrusted mmap path uses `rd_str_checked` and is validated at open (sq-znld). |
 | `src/dict.rs:830` | slice reinterpret (read) | page-align; LE u64 array | `len/8`; mmap base ≥ 8. **B5** (validated at open). |
@@ -156,9 +156,9 @@ re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
 | File:line | Kind | Invariant relied on | Why sound / how bounded |
 |---|---|---|---|
-| `src/main.rs:1066` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
-| `src/main.rs:1069` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
-| `src/main.rs:1874` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
+| `src/main.rs:1068` | `Mmap::map` | own-for-lifetime | read-only map of a perm file held open for the call. |
+| `src/main.rs:1071` | slice reinterpret (read) | page-align; whole `[u32;3]` rows | `n = len/12`; `n==0` handled. CLI utility over a file the operator named. |
+| `src/main.rs:1933` (`mimalloc`) | C declaration of `mi_collect` | `void mi_collect(bool force)` in `mimalloc.h` | The same feature links the global allocator. The call takes a boolean by value, accepts no pointers and leaves live allocations valid. |
 
 ### `sparq-zk-compose` — 3 sites (cross-process advisory file locks)
 
@@ -439,10 +439,11 @@ scripts/unsafe-gate.py --list         # file:line:text of every counted site
 
 The **`unsafe-register (count ratchet)`** CI lane (`.github/workflows/ci.yml`) runs
 `--self-test`, `--verify-register` and `--check` nightly (and on `workflow_dispatch`);
-the required `ci-fast` workflow runs the same commands in its `lint` job on PRs
-changing `crates/**/*.rs`, this register, the snapshot, checker or either workflow.
-All Rust paths are included so tests, examples and newly unsafe-bearing crates are
-covered. Non-PR `ci-fast` runs always check. A failure blocks the `ci-fast` aggregator;
+the required `ci-fast` check runs the same commands as a step of its single job, on
+pull requests changing `crates/**/*.rs`, this register, the snapshot, the checker or
+either workflow, and `ci-main.yml`'s `lint` job runs them after every merge. All Rust
+paths are included so tests, examples and newly unsafe-bearing crates are covered.
+A failure reds the required check itself (there is no aggregator between them);
 the separate `unsafe report (cargo-geiger, informational)` lane remains visibility-only.
 A change that adds an `unsafe` site requires a register row here, a `// SAFETY:` comment
 in source, and a snapshot re-seed — all three changes land in the same reviewable diff.

@@ -1582,9 +1582,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "ring",
  "rustls-pki-types",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-canon"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base16ct 1.0.0",
  "digest 0.10.7",
@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown",
  "memchr",
@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "md-5",
  "oxiri",
@@ -1844,11 +1844,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-merkle-suite"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ark-ff",
  "ed25519-dalek",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-query-protocol"
-version = "0.1.9"
+version = "0.1.10"
 
 [[package]]
 name = "sparq-spargebra"
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "hashbrown",
  "oxrdf 0.3.3",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-vc"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64",
  "bs58",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-compose"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "libc",
@@ -2071,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zk-query"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "base64",
  "blake3",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-zkrdf"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "bls12_381",
  "bls12_381_plus",

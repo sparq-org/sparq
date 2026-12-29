@@ -13,9 +13,6 @@ use std::time::{Duration, Instant};
 
 use crate::partial::MpcError;
 
-/// Most words of one message.
-const MAX_WORDS: usize = 1 << 32;
-
 enum Incoming {
     Tcp(BufReader<TcpStream>),
     Local(Receiver<Vec<u64>>),
@@ -96,10 +93,13 @@ impl Link {
                 let mut word = [0; 8];
                 stream.read_exact(&mut word).map_err(closed)?;
                 let announced = u64::from_le_bytes(word);
-                if announced != len as u64 || len > MAX_WORDS {
+                if announced != len as u64 {
                     return Err(wrong_length(announced, len));
                 }
-                let mut message = Vec::with_capacity(len);
+                let mut message = Vec::new();
+                message.try_reserve_exact(len).map_err(|e| {
+                    MpcError::Protocol(format!("cannot allocate a message of {len} words: {e}"))
+                })?;
                 let mut bytes = vec![0; 1 << 16];
                 while message.len() < len {
                     let part = &mut bytes[..(8 * (len - message.len())).min(1 << 16)];
@@ -164,6 +164,44 @@ impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.close();
     }
+}
+
+/// Does `task` for every item, each on its own thread, and returns the results in order. If some
+/// fail, returns the error of the first of them, after all have ended.
+///
+/// Reading several links takes this: a link that nobody reads stalls as soon as the buffers of the
+/// system are full, also while another link has nothing to send.
+///
+/// On a worker thread of rayon the tasks run one after another. Otherwise they could wait for a free
+/// worker while this one waits for them.
+pub(crate) fn at_the_same_time<I: Send, T: Send>(
+    items: impl IntoIterator<Item = I>,
+    task: impl Fn(I) -> Result<T, MpcError> + Sync,
+) -> Result<Vec<T>, MpcError> {
+    if rayon::current_thread_index().is_some() {
+        return items.into_iter().map(task).collect();
+    }
+    let task = &task;
+    let results: Vec<Result<T, MpcError>> = std::thread::scope(|scope| {
+        let mut items = items.into_iter();
+        // The first item needs no thread of its own.
+        let Some(first) = items.next() else {
+            return vec![];
+        };
+        let others: Vec<_> = items
+            .map(|item| std::thread::Builder::new().spawn_scoped(scope, move || task(item)))
+            .collect();
+        let others = others.into_iter();
+        std::iter::once(task(first))
+            .chain(others.map(|thread| {
+                thread
+                    .map_err(closed)?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }))
+            .collect()
+    });
+    results.into_iter().collect()
 }
 
 /// Whether a deadline, if there is one, is over.
@@ -313,6 +351,27 @@ mod tests {
         let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (b, _) = listener.accept().unwrap();
         exchange(Link::tcp(a).unwrap(), Link::tcp(b).unwrap());
+    }
+
+    #[test]
+    fn the_plan_length_is_checked_before_reserving_the_message() {
+        // One word beyond the maximum byte capacity of a vector.
+        let words = isize::MAX as usize / 8 + 1;
+        let receive = |len| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (receiver, _) = listener.accept().unwrap();
+            sender.write_all(&(words as u64).to_le_bytes()).unwrap();
+            drop(sender);
+            Link::tcp(receiver)
+                .unwrap()
+                .receive(len)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(receive(1).contains("different plans"));
+        let error = receive(words);
+        assert!(error.contains(&format!("cannot allocate a message of {words} words")));
     }
 
     #[test]

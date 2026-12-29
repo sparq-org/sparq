@@ -32,7 +32,8 @@ POLICY = {
     "freshness_required": "bool",
     "earliest_created": "u64",
 }
-DISCLOSURE = {"revealed_count": "u32", "revealed_messages": "[Field;1]", "revealed_keys": "[Field;1]"}
+BLOCKS = ("revealed_messages", "revealed_keys", "revealed_methods", "revealed_issuers")
+DISCLOSURE = {"revealed_count": "u32", **{block: "[Field;1]" for block in BLOCKS}}
 TOKEN = re.compile(r"//[^\n]*|[ \t\r\n]+|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|::|[.,;:={}()<>\[\]]")
 ID = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 
@@ -215,6 +216,7 @@ def public_types(p):
     out = p["nodes"][p["result"]]
     types["result"] = "bool" if p["form"] == "Ask" else f"Table<{out['capacity']},{len(out['vars'])}>"
     if p["mode"] == "CanonicalEnvelope":
+        types.update(result_digest="[u8;32]")
         types.update(POLICY, credential_quad_bounds="[u32;1]", **DISCLOSURE)
     types["statement_binding"] = "Field"
     return types
@@ -297,8 +299,7 @@ def obligations(p):
             "credential_index_0",
             "request_digest",
             "signature_mode",
-            at("revealed_messages", 0),
-            at("revealed_keys", 0),
+            [at(block, 0) for block in BLOCKS],
             "policy",
             "envelope_0",
             "holder_evidence",
@@ -467,6 +468,7 @@ def obligations(p):
             "envelope",
             "credential_quad_bounds",
             *PUBLIC,
+            "result_digest",
             *DISCLOSURE,
             "statement_binding",
         )

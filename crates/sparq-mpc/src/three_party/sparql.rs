@@ -24,6 +24,7 @@
 use std::collections::{HashMap, HashSet};
 
 use oxrdf::{Literal, Term, Variable};
+use sha2::{Digest, Sha256};
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
 };
@@ -32,7 +33,9 @@ use spargebra::{Query as Sparql, SparqlParser};
 use sparq_core::Graph;
 use sparq_engine::{query_prepared, PreparedQuery, QueryResult};
 
-use super::{Answer, FactRow, HolderRows, Join, JoinKey, Output, Plan, Query, RegisterRow, Weight};
+use super::{
+    Answer, FactRow, HolderRows, Join, JoinKey, Layout, Output, Plan, Query, RegisterRow, Weight,
+};
 use crate::partial::MpcError;
 
 const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -40,6 +43,7 @@ const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 /// A SPARQL query that the engine can answer.
 #[derive(Debug, Clone)]
 pub struct SumQuery {
+    text: String,
     /// Binds the join keys, the group and the value.
     fact: Sparql,
     registers: Vec<Register>,
@@ -87,6 +91,8 @@ pub struct Limits {
     pub max_value: u64,
     /// The terms that the group variable can have. Empty for a query without groups.
     pub groups: Vec<Term>,
+    /// Requested layout. Use [`Layout::Cheapest`] to choose by cost.
+    pub layout: Layout,
 }
 
 fn refuse<T>(what: impl Into<String>) -> Result<T, MpcError> {
@@ -234,6 +240,7 @@ impl SumQuery {
         };
         let columns: Vec<Variable> = fact.variables.iter().filter(wanted).cloned().collect();
         Ok(SumQuery {
+            text: text.to_owned(),
             fact: select(&whole, &fact.pattern, &columns, false),
             registers,
             group,
@@ -271,7 +278,23 @@ impl SumQuery {
         self.counts
     }
 
-    /// The plan of a run. See [`Plan::new`] for the run identifier.
+    /// Hashes the query text as it is and the group terms in order. All holders
+    /// must use the same bytes, including the same white space.
+    pub fn source(&self, limits: &Limits) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"sparq-mpc/three-party-sparql/1\0");
+        hash.update((self.text.len() as u64).to_le_bytes());
+        hash.update(self.text.as_bytes());
+        hash.update((limits.groups.len() as u64).to_le_bytes());
+        for group in &limits.groups {
+            let term = group.to_string();
+            hash.update((term.len() as u64).to_le_bytes());
+            hash.update(term.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    /// The plan of a run, including [`Self::source`]. See [`Plan::new`] for the run identifier.
     pub fn plan(&self, limits: &Limits, run: [u8; 32]) -> Result<Plan, MpcError> {
         if limits.register_rows.len() != self.registers.len() {
             return refuse("the limits have another number of register tables than the query");
@@ -287,8 +310,9 @@ impl SumQuery {
         };
         numbered(&limits.groups)?;
         let joins = self.registers.iter().zip(&limits.register_rows);
-        Plan::new(
+        let plan = Plan::new(
             Query {
+                layout: limits.layout,
                 fact_rows: limits.fact_rows.clone(),
                 joins: joins
                     .map(|(register, rows)| Join {
@@ -301,13 +325,15 @@ impl SumQuery {
                 output: self.output,
             },
             run,
-        )
+        )?;
+        Ok(plan.with_source(self.source(limits)))
     }
 
     /// Evaluates the input tables on the named graphs of one holder. Triples in the default graph are
     /// not used, so load the data with [`Graph::load_dataset`]. Refuses data that the engine cannot
     /// use, such as a value that is not an `xsd:integer` or a join key that is a blank node.
-    /// [`super::share_rows`] checks the limits of the plan.
+    /// Fix these rows before learning the run identifier. [`super::share_rows`] checks
+    /// their source and the limits of the plan.
     pub fn rows(&self, graph: &Graph, limits: &Limits) -> Result<HolderRows, MpcError> {
         let numbers = numbered(&limits.groups)?;
         let table = evaluate(graph, &self.fact)?;
@@ -352,11 +378,23 @@ impl SumQuery {
             });
             registers.push(rows.collect::<Result<_, MpcError>>()?);
         }
-        Ok(HolderRows { fact, registers })
+        Ok(HolderRows {
+            source: Some(self.source(limits)),
+            fact,
+            registers,
+        })
     }
 
     /// The solutions of the query that an opened answer stands for.
-    pub fn solutions(&self, answer: &Answer, limits: &Limits) -> Result<QueryResult, MpcError> {
+    /// Refuses a plan without the source of this query and group list. `answer` does not say which
+    /// plan it came from, so compare [`super::Outcome::plan`] with [`Plan::digest`] first.
+    pub fn solutions(
+        &self,
+        plan: &Plan,
+        answer: &Answer,
+        limits: &Limits,
+    ) -> Result<QueryResult, MpcError> {
+        plan.check_source(Some(&self.source(limits)))?;
         let number = |n: u64| {
             Term::from(Literal::new_typed_literal(
                 n.to_string(),

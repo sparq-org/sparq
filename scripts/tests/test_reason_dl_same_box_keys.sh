@@ -147,6 +147,7 @@ done
 # --------------------------------------------------------------------------- #
 if grep -q 'OWL_SHA:0:12' "$SRC"; then note_pass; else
   note_fail "per-input key no longer embeds a content-SHA prefix in the source"; fi
+# shellcheck disable=SC2016  # a literal match on the script's source
 if grep -q '\$GATHER/\$ONT' "$SRC"; then
   note_fail "source regressed to basename-derived \$GATHER/\$ONT.* paths"
 else

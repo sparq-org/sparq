@@ -36,7 +36,7 @@ permissions:
 - **Verify:** `gh attestation verify sparq-cli-vX.Y.Z-x64-v3.tar.gz --repo sparq-org/sparq`
   (succeeds only if the artifact's digest matches a signed attestation from this repo's
   release workflow).
-- **Hosted platform (SL-B2-a):** `runs-on:` is GitHub-hosted (`ubuntu-latest`, `macos-14`,
+- **Hosted platform (SL-B2-a):** `runs-on:` is GitHub-hosted (`ubuntu-latest`, `macos-15`,
   `macos-15-intel`, `ubuntu-24.04-arm`, `windows-latest`) across the matrix — no self-hosted
   runners.
 
