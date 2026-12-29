@@ -11,7 +11,7 @@ name: ci-fast
 # carries NO `if:` and NO `needs:`: it cannot be skipped, and nothing about it survives a
 # cancellation. Everything that used to share this file — lint, test, test-zkrdf,
 # test-reason, conformance, the backing matrix, the evaluator docs — is ci-main.yml now and
-# runs on the push to main. NOTHING on main produces a check of this name.
+# runs on main after merges. NOTHING on main produces a check of this name.
 #
 # TIERS (scripts/ci_fast_scope.py is the one place that decides):
 #   * `none`  — no crate reads anything in the diff. No toolchain, no cache, no cargo.
@@ -159,7 +159,7 @@ jobs:
       # The selection in this job is only as sound as the ownership map. `!cancelled()`
       # so a clippy or test failure below still gets this reported in the same run. It
       # shells out to `cargo metadata`, so it is keyed on the plan too: a prose-only
-      # change moves nothing it reads, and the push to main runs it on every merge.
+      # change moves nothing it reads, and ci-main.yml runs it on main after merges.
       - name: Every out-of-crate test input is declared
         if: steps.plan.outputs.audit == 'true' && !cancelled()
         run: python3 -I scripts/ci_audit_inputs.py

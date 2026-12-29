@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -178,9 +179,12 @@ class GraphCoverage(unittest.TestCase):
 
     def test_workflow_selector_and_watchdog_cover_nested_locks(self):
         workflow = (REPO / ".github/workflows/supply-chain.yml").read_text()
-        # The workflow runs on every push to main and nightly (no path filter), so
+        # The workflow runs on main after every change and nightly (no path filter), so
         # every nested lock is covered by the graph actions below.
-        self.assertIn("  push:\n    branches: [main]", workflow)
+        table = tomllib.loads((REPO / "ci/post-merge.toml").read_text(encoding="utf-8"))
+        self.assertEqual([set(suite) for suite in table["suite"]
+                          if suite["workflow"] == "supply-chain.yml"], [{"workflow", "hours"}])
+        self.assertIn("  schedule:\n", workflow)
         self.assertNotIn("    paths:", workflow)
         for action in ["deny-integrity", "deny-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy"]:
             self.assertIn(f"scripts/rust-dependency-graphs.py {action}", workflow)

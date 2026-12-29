@@ -22,7 +22,7 @@ selector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(selector)
 BASE, HEAD = "a" * 40, "b" * 40
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _workflow_trigger_paths import classifier_globs, trigger_paths  # noqa: E402
+from _workflow_trigger_paths import classifier_globs, suite_paths, trigger_paths  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
                 "crates/sparq-vc/src/ecdsa.rs",
@@ -242,8 +242,8 @@ class EvaluatorDocumentationGate(unittest.TestCase):
 
 
 class ExactEngine(unittest.TestCase):
-    def test_push_covers_engine_and_adapter_inputs(self):
-        paths = trigger_paths(ENGINE_WORKFLOW, "push")
+    def test_the_run_on_main_covers_engine_and_adapter_inputs(self):
+        paths = suite_paths("zk-exact-engine.yml")
         self.assertFalse(any(path.startswith("!") for path in paths))
         for crate in ("sparq-zk-exact", "sparq-core", "sparq-engine", "sparq-substrate",
                       "sparq-merkle-suite", "sparq-zk", "sparq-canon"):
@@ -254,9 +254,9 @@ class ExactEngine(unittest.TestCase):
             self.assertIn(path, paths)
         for script in re.findall(r"(?:python3|bash) (scripts/\S+)", ENGINE_WORKFLOW.read_text()):
             self.assertIn(script, paths)
-        for event in ("pull_request", "push"):
-            self.assertIn(".github/workflows/**",
-                          trigger_paths(ROOT / ".github/workflows/actionlint.yml", event))
+        for lint in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
+                     suite_paths("actionlint.yml")):
+            self.assertIn(".github/workflows/**", lint)
 
     def test_whole_suite_on_each_backend(self):
         jobs = workflow_jobs(ENGINE_WORKFLOW)
@@ -506,15 +506,13 @@ class ExactEvaluatorSelection(unittest.TestCase):
         ])
         clippy_input = action.split("  clippy:\n", 1)[1].split("runs:\n", 1)[0]
         self.assertIn("    default: 'false'\n", clippy_input)
-        for event in ("pull_request", "push"):
-            self.assertIn(".github/actions/zk-exact-setup/**",
-                          trigger_paths(ROOT / ".github/workflows/zk-exact-evaluator.yml", event))
+        for paths in (trigger_paths(ROOT / ".github/workflows/zk-exact-evaluator.yml",
+                                    "pull_request"), suite_paths("zk-exact-evaluator.yml")):
+            self.assertIn(".github/actions/zk-exact-setup/**", paths)
         self.assertTrue(selector.relevant_path(".github/actions/zk-exact-setup/action.yml"))
-        lint = (ROOT / ".github/workflows/actionlint.yml").read_text()
-        for event in ("pull_request", "push"):
-            trigger = re.search(rf"^  {event}:\n(.*?)(?=^  \S|\Z)", lint, re.M | re.S)
-            self.assertIsNotNone(trigger)
-            self.assertIn('      - ".github/actions/**"', trigger.group(1).splitlines())
+        for paths in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
+                      suite_paths("actionlint.yml")):
+            self.assertIn(".github/actions/**", paths)
 
     def test_workflow_always_creates_the_gate_and_checks_classification(self):
         workflow = (Path(__file__).parents[2] / ".github/workflows/zk-exact-evaluator.yml").read_text()
@@ -538,7 +536,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
         ]
         for event in ("push", "merge_group", "workflow_dispatch"):
             cases.append((event, "crates/sparq-engine/src/exec.rs", (True, True)))
-        # A merge_group diff can still be proven inert. A push to main cannot: see
+        # A merge_group diff can still be proven inert. A run on main cannot: see
         # execution_requirements, which runs it in full so a replaced batch loses nothing.
         cases.append(("merge_group", "docs/design.md", (False, False)))
         cases.append(("push", "docs/design.md", (True, True)))
@@ -602,12 +600,12 @@ class ExactEvaluatorSelection(unittest.TestCase):
                     self.assertEqual(trace.read_text().splitlines(), expected)
 
     def test_trigger_paths_filters_equal_the_classifier(self):
-        # The push filter only spares a runner; it must never drop an input the classifier
+        # The filter on main only spares a runner; it must never drop an input the classifier
         # keeps. The pull_request leg runs the short guards job alone and classifies nothing,
         # so its filter is the harness that job reads, and main's filter is a superset of it.
         workflow = ROOT / ".github/workflows/zk-exact-evaluator.yml"
-        push = trigger_paths(workflow, "push")
-        self.assertEqual(push, classifier_globs(selector.EXACT_PREFIXES, selector.EXACT_FILES))
+        main = suite_paths("zk-exact-evaluator.yml")
+        self.assertEqual(main, classifier_globs(selector.EXACT_PREFIXES, selector.EXACT_FILES))
         self.assertEqual(trigger_paths(workflow, "pull_request"), [
             "zk/sparql-evaluator/**",
             ".github/actions/zk-exact-setup/**",
@@ -621,7 +619,7 @@ class ExactEvaluatorSelection(unittest.TestCase):
             "scripts/tests/test_ci_exact_evaluator_evidence.py",
             "scripts/tests/test_ci_exact_evaluator_paths.py",
         ])
-        self.assertLessEqual(set(trigger_paths(workflow, "pull_request")), set(push))
+        self.assertLessEqual(set(trigger_paths(workflow, "pull_request")), set(main))
         self.assertEqual(trigger_paths(workflow, "merge_group"), [])
 
     def test_the_guards_job_is_the_only_pull_request_leg(self):
@@ -639,19 +637,18 @@ class ExactEvaluatorSelection(unittest.TestCase):
 
     def test_detached_proof_tests_cover_native_zkrdf_changes(self):
         # Only the detached workspace exercises the full answer envelope budget, and
-        # a pull request runs proof-methods.yml only for its own tree, so the push filter
+        # a pull request runs proof-methods.yml only for its own tree, so the filter on main
         # is what covers a change to a crate it depends on.
         answers = ROOT / "proof-methods/answers"
         native = (answers / _manifest(answers)["dependencies"]["sparq-zkrdf"]["path"]).resolve()
-        workflow = ROOT / ".github/workflows/proof-methods.yml"
-        paths = trigger_paths(workflow, "push")
+        paths = suite_paths("proof-methods.yml")
         # A later exclusion can cancel either required inclusion.
         self.assertEqual([path for path in paths if path.startswith("!")], [])
         self.assertIn(f"{native.relative_to(ROOT).as_posix()}/**", paths)
         self.assertIn("proof-methods/**", paths)
 
     def test_engine_changes_on_main_run_the_mpc_input_tests(self):
-        paths = trigger_paths(ROOT / ".github/workflows/proof-methods.yml", "push")
+        paths = suite_paths("proof-methods.yml")
         closure = path_closure([ROOT / "proof-methods/mpc-input"])
         for crate in ("crates/sparq-core", "crates/sparq-engine", "crates/sparq-substrate"):
             self.assertIn((ROOT / crate).resolve(), closure)

@@ -10,23 +10,15 @@
 #              never blanket-suppressed). SARIF is also uploaded to the code-scanning dashboard.
 #
 # WHEN: nightly (a newly-disclosed, now-fixable CVE in the unchanged base is caught without
-# anyone touching the Dockerfile), on manual dispatch, and on push-to-main when the
-# Dockerfile or its lint/scan configs change. It does not run on pull requests: the only
-# required PR check is ci-fast (docs/branch-protection.md).
+# anyone touching the Dockerfile), on manual dispatch, and after merges that change the
+# Dockerfile or its lint/scan configs, started by post-merge.yml (ci/post-merge.toml). It does
+# not run on pull requests: the only required PR check is ci-fast (docs/branch-protection.md).
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening; Scorecard
 # PinnedDependencies); the trailing `# vX.Y.Z` is what Dependabot follows to bump the pin.
 name: container-scan
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "Dockerfile"
-      - ".dockerignore"
-      - ".trivyignore"
-      - ".hadolint.yaml"
-      - ".github/workflows/container-scan.yml"
   schedule:
     - cron: "41 5 * * *" # nightly 05:41 UTC
   workflow_dispatch:
@@ -35,17 +27,17 @@ on:
 permissions:
   contents: read
 
-# The event is in the key so a scheduled run and a push to main never cancel each other.
+# The event is in the key so a nightly run and one after a merge never replace each other.
 concurrency:
   group: container-scan-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   # ---- Dockerfile lint (fast, deterministic) ----
   hadolint:
     name: hadolint (Dockerfile lint, CIS Docker §4)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-hadolint', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-hadolint', github.run_id) }}
       queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +58,7 @@ jobs:
     name: trivy (container image vuln scan, CIS Docker §4.4)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-trivy', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-5' || format('{0}-trivy', github.run_id) }}
       queue: max
     permissions:
       contents: read

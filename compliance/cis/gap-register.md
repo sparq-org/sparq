@@ -64,7 +64,7 @@ These are **not** CIS-owned; they back CIS rows and are already closed/tracked e
   is waived by rule code with a documented reason), and `trivy` builds the server image and scans
   its OS+library layers, failing on **fixable HIGH/CRITICAL** (`ignore-unfixed`), with a checked-in
   `.trivyignore` allowlist and a SARIF upload to code-scanning.
-  Runs on push-to-main (path-filtered), nightly and on dispatch to re-scan the
+  Runs after merges to main (path-filtered), nightly and on dispatch to re-scan the
   unchanged base. Covers Docker Bench **§4.4** and the image-OS half of CIS v8 **7.5/7.6**.
   The `.trivyignore` allowlist carries the **unfixable** distroless-base OS CVEs (7 glibc
   findings, all LOW with no Debian 13 fix and non-reachable in sparq-server's code path —

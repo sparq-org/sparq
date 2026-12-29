@@ -603,7 +603,7 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the
         # audit reads crate sources and the ownership map, and a change to either has
-        # rust=true. (`ci-main.yml`'s `lint` job runs it after every merge regardless.)
+        # rust=true. (`ci-main.yml`'s `lint` job runs it after merges regardless.)
         "audit": str(p.rust).lower(),
     }
 
