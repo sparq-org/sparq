@@ -119,8 +119,8 @@ fn identical_blank_labels_belong_to_different_holders() {
     let query = SumQuery::parse(&text).unwrap();
     let limits = limits(&query, 2);
     let plan = query.plan(&limits, [8; 32]).unwrap();
-    let rows = query.rows(&load(&data[0]), &limits).unwrap();
-    let [outcome, ..] = run_in_process(&plan, &[rows.clone(), rows]).unwrap();
+    let rows = [0, 1].map(|_| query.rows(&load(&data[0]), &limits).unwrap());
+    let [outcome, ..] = run_in_process(&plan, &rows).unwrap();
     assert_eq!(outcome.answer, Answer::Totals(vec![Some(8)]));
 }
 
@@ -439,21 +439,12 @@ fn a_blank_in_a_triple_term_also_scopes_the_identity() {
         oxrdf::BlankNode::new_unchecked("b"),
     );
     let term = oxrdf::Triple::new(iri.clone(), iri, Term::Triple(Box::new(triple)));
-    let identity = row_identity(&[Some(Term::Triple(Box::new(term)))], &[0]);
-    let query = SumQuery::parse(&sum(DISTINCT)).unwrap();
-    let limits = limits(&query, 2);
-    let rows = HolderRows {
-        source: Some(query.source(&limits)),
-        fact: vec![FactRow {
-            keys: vec![identity],
-            value: 1,
-            group: 0,
-        }],
-        registers: vec![],
-    };
-    let plan = query.plan(&limits, [27; 32]).unwrap();
-    let [outcome, ..] = run_in_process(&plan, &[rows.clone(), rows]).unwrap();
-    assert_eq!(outcome.answer, Answer::Totals(vec![Some(2)]));
+    let same = |row: &[Option<Term>]| row_identity(row, &[0], "a") == row_identity(row, &[0], "b");
+    assert!(!same(&[Some(Term::Triple(Box::new(term)))]));
+    assert!(same(&[Some(
+        oxrdf::NamedNode::new_unchecked("urn:x").into()
+    )]));
+    assert!(same(&[None]));
 }
 
 #[test]

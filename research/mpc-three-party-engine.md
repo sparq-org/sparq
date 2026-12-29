@@ -440,8 +440,8 @@ A plain graph register counts pairs. A DISTINCT register returns only join keys 
 counts once. A DISTINCT block selects from one GRAPH or one triple pattern on the merge.
 As a fact table it returns all projected variables in projection order, including those
 that no join uses. Unbound values have their own marker. An identity containing a
-blank node also includes the holder number. Join keys must be bound and may contain
-only IRIs and literals. Holders stop on bad keys.
+blank node also includes random digits of its holder, so it equals no identity of
+another holder. Join keys must be bound and may contain only IRIs and literals. Holders stop on bad keys.
 
 Each outer FILTER conjunct without EXISTS moves to one input block exposing its
 variables, preferring the fact block. Only returned variables are visible for DISTINCT.
@@ -809,9 +809,9 @@ Reconstruct `v` and the local amount or sum columns by addition modulo `p`.
 Reconstruct the binary columns by XOR.
 For key text `k` use the N-Triples form of the terms with one space between terms.
 For identities write `UNDEF` for each unbound variable in its own place.
-Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. If an identity contains a blank node,
-replace `K` by `H("sparq-mpc/three-party-local-identity/1" ‖ holder ‖ K)` before
-building the store or placing the key. For step number `J` compute
+If an identity contains a blank node, its text starts with 64 random hexadecimal digits and a
+space. The holder draws the digits once for each table.
+Let `K = H("sparq-mpc/three-party-key/1" ‖ k)`. For step number `J` compute
 
 `h = SHA-512("sparq-mpc/three-party-run-key/3" ‖ run ‖ J ‖ K)`.
 

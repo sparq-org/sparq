@@ -13,11 +13,7 @@ use crate::partial::MpcError;
 
 /// The hash of a join key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct JoinKey {
-    digest: [u64; 4],
-    // Only unresolved SPARQL identities with a blank node are holder-local.
-    local: bool,
-}
+pub struct JoinKey([u64; 4]);
 
 impl JoinKey {
     /// The key of an RDF term, written as in N-Triples.
@@ -25,31 +21,7 @@ impl JoinKey {
         let mut hash = Sha256::new();
         hash.update(b"sparq-mpc/three-party-key/1\0");
         hash.update(term.as_bytes());
-        Self {
-            digest: words(&hash.finalize()),
-            local: false,
-        }
-    }
-
-    pub(super) fn identity(terms: &str, local: bool) -> Self {
-        Self {
-            local,
-            ..Self::of_term(terms)
-        }
-    }
-
-    /// Blank-node labels from different holders have separate scopes.
-    fn scope(&mut self, holder: usize) {
-        if self.local {
-            let mut hash = Sha256::new();
-            hash.update(b"sparq-mpc/three-party-local-identity/1\0");
-            hash.update((holder as u64).to_le_bytes());
-            for word in self.digest {
-                hash.update(word.to_le_bytes());
-            }
-            self.digest = words(&hash.finalize());
-            self.local = false;
-        }
+        JoinKey(words(&hash.finalize()))
     }
 
     /// The two equations of this key, before adding its amount.
@@ -63,7 +35,7 @@ impl JoinKey {
         let mut hash = Sha512::new();
         hash.update(b"sparq-mpc/three-party-run-key/3\0");
         hash.update(run);
-        for word in [join as u64].iter().chain(&self.digest) {
+        for word in [join as u64].iter().chain(&self.0) {
             hash.update(word.to_le_bytes());
         }
         let h = hash.finalize();
@@ -475,14 +447,12 @@ fn prepare(
     if rows.fact.iter().any(|row| row.keys.len() != keys) {
         return refuse("a fact row needs one key for each join and an identity for distinct facts");
     }
-    let mut facts = std::borrow::Cow::Borrowed(&rows.fact);
     if query.distinct {
-        if facts.iter().any(|r| r.keys[keys - 1].local) {
-            for row in facts.to_mut() {
-                row.keys[keys - 1].scope(holder);
-            }
-        }
-        let mut identities: Vec<_> = facts.iter().map(|row| (row.keys[keys - 1], 0)).collect();
+        let mut identities: Vec<_> = rows
+            .fact
+            .iter()
+            .map(|row| (row.keys[keys - 1], 0))
+            .collect();
         identities.par_sort_unstable();
         if identities.windows(2).any(|pair| pair[0] == pair[1]) {
             return refuse("a holder has the same fact identity twice");
@@ -511,7 +481,7 @@ fn prepare(
                 .collect::<Result<Vec<_>, _>>()
         },
         || {
-            let merged = merge_facts(plan, &facts)?;
+            let merged = merge_facts(plan, &rows.fact)?;
             plan.facts_of(holder)
                 .into_par_iter()
                 .enumerate()
@@ -964,10 +934,7 @@ mod tests {
     fn merging_orders_keys_and_groups_and_keeps_local_amounts() {
         use super::super::plan::{Join, Layout, Output, Query};
 
-        let key = |n| JoinKey {
-            digest: [n; 4],
-            local: false,
-        };
+        let key = |n| JoinKey([n; 4]);
         let register = |rows: &[(u64, u64)]| {
             rows.iter()
                 .map(|&(n, amount)| RegisterRow {
@@ -1066,10 +1033,7 @@ mod tests {
 
     #[test]
     fn key_numbers_use_sorted_distinct_keys_for_each_join() {
-        let key = |n| JoinKey {
-            digest: [n; 4],
-            local: false,
-        };
+        let key = |n| JoinKey([n; 4]);
         let pairs = [[1, 9], [1, 10], [2, 3], [3, 9]].map(|row| row.map(key));
         let rows = pairs.each_ref().map(|keys| Fact {
             keys,

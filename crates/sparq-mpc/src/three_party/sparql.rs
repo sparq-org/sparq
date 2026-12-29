@@ -21,7 +21,7 @@
 //! pairs. A DISTINCT register projects just its keys and counts once.
 //!
 //! A DISTINCT fact uses all returned variables for identity, including unbound
-//! positions. A blank node makes the identity local to its holder. A holder
+//! positions. A blank node makes the identity differ from those of all other holders. A holder
 //! stops on an unbound, blank or triple-valued join key. Several fact holders
 //! can run a DISTINCT fact without another join.
 //!
@@ -56,6 +56,7 @@ use spargebra::{Query as Sparql, SparqlParser};
 use sparq_core::Graph;
 use sparq_engine::{query_prepared, PreparedQuery, QueryResult};
 
+use super::party::random_seed;
 use super::{
     Answer, FactRow, HolderRows, Join, JoinKey, Layout, Output, Plan, Query, RegisterRow, Weight,
 };
@@ -334,6 +335,7 @@ impl SumQuery {
             .as_ref()
             .map(|vars| columns(&table, vars))
             .transpose()?;
+        let own: String = random_seed()?.map(|w| format!("{w:016x}")).concat();
         let group = self.group.as_ref().map(|v| column(&table, v)).transpose()?;
         let value = self.value.as_ref().map(|v| column(&table, v)).transpose()?;
         let mut fact = Vec::with_capacity(table.rows.len());
@@ -344,7 +346,7 @@ impl SumQuery {
                 .map(|at| key(row, at))
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(at) = &identity {
-                row_keys.push(row_identity(row, at));
+                row_keys.push(row_identity(row, at, &own));
             }
             fact.push(FactRow {
                 keys: row_keys,
@@ -557,9 +559,10 @@ fn key(row: &[Option<Term>], at: &[usize]) -> Result<JoinKey, MpcError> {
     Ok(JoinKey::of_term(&text))
 }
 
-/// UNDEF is separate from every N-Triples term. A blank node, even in a
-/// triple term, is local to the holder whose number is known at sharing time.
-fn row_identity(row: &[Option<Term>], at: &[usize]) -> JoinKey {
+/// The identity of a row: like a key, with `UNDEF` for a variable without a value. With a blank node,
+/// even inside a triple term, no row of another holder is the same, so the text starts with `own`,
+/// which is random.
+fn row_identity(row: &[Option<Term>], at: &[usize], own: &str) -> JoinKey {
     fn blank(term: &Term) -> bool {
         match term {
             Term::BlankNode(_) => true,
@@ -567,20 +570,15 @@ fn row_identity(row: &[Option<Term>], at: &[usize]) -> JoinKey {
             _ => false,
         }
     }
-    let mut text = String::new();
-    let mut local = false;
-    for &i in at {
-        if !text.is_empty() {
-            text.push(' ');
-        }
-        if let Some(term) = &row[i] {
-            text += &term.to_string();
-            local |= blank(term);
-        } else {
-            text += "UNDEF";
-        }
+    let terms = at.iter().map(|&i| match &row[i] {
+        Some(term) => term.to_string(),
+        None => "UNDEF".to_owned(),
+    });
+    let mut text = terms.collect::<Vec<_>>().join(" ");
+    if at.iter().any(|&i| row[i].as_ref().is_some_and(blank)) {
+        text = format!("{own} {text}");
     }
-    JoinKey::identity(&text, local)
+    JoinKey::of_term(&text)
 }
 
 /// The value of an `xsd:integer` that is not negative.
