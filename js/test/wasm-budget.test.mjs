@@ -5,11 +5,10 @@ import { gzipSync } from 'node:zlib';
 
 // Solid Suite SDK ADR-007, amended installed browser Wasm limits.
 // https://github.com/jeswr/solid-sdk/blob/92f36c622007834c355b859c37853c93891db157/packages/rdf-engine/src/bundle.test.ts
-// Keep headroom for differences between build hosts and compression libraries.
-// Those stay near one percent: Node's zlib compresses this file a little less
-// than the gzip command does.
+// Keep some headroom under them for builds on other hosts. Two percent also covers
+// the gzip command, whose output differs from Node's zlib by a little over one percent.
 const sdkBudget = { raw: 4_194_304, gzip: 1_572_864 };
-const headroom = 0.03;
+const headroom = 0.02;
 
 for (const target of ['wasm', 'wasm-node']) {
   const file = `${target}/sparq_wasm_bg.wasm`;
