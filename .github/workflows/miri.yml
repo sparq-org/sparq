@@ -36,7 +36,8 @@
 #   -Zmiri-ignore-leaks      : rayon's global pool keeps its worker threads alive at exit.
 #   -Zmiri-disable-isolation : some in-memory tests read the clock or temp paths.
 #
-# TRIGGER: nightly, and on demand through workflow_dispatch, which runs exactly the same jobs.
+# TRIGGER: on main, once a day at most, when a crate changed since the last run
+# (ci/post-merge.toml), and on demand through workflow_dispatch, which runs the same jobs.
 # There is deliberately no `pull_request` / `merge_group` / `push` trigger.
 #
 # Third-party actions are pinned by full commit SHA; Dependabot follows the `# vX.Y.Z` comment.
@@ -44,10 +45,6 @@ name: miri
 
 on:
   workflow_dispatch:
-  # Nightly safety net at 05:11 UTC — offset from ci.yml (03:17), fuzz/zk-toolchain (04:23)
-  # so the heavy nightly lanes do not contend for the same runner window.
-  schedule:
-    - cron: "11 5 * * *"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -55,7 +52,7 @@ permissions:
 
 concurrency:
   group: miri-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -68,6 +65,9 @@ jobs:
   miri:
     name: miri (sparq-core unsafe surface, UB, shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-miri-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     # Backstop only. The per-test cap in .config/nextest.toml reports a stuck test by name well
     # before this fires; it bounds a job that hangs outside the tests.
     timeout-minutes: 45
@@ -150,6 +150,9 @@ jobs:
   miri-doctests:
     name: miri doctests (sparq-core)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-miri-doctests', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     # PINNED-TOOLCHAIN ESCAPE — see the identical note on the `miri` job above.
     env:
