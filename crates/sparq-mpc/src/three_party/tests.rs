@@ -799,6 +799,128 @@ fn programs_find_each_other_over_tcp() {
     });
 }
 
+/// The two ends of a link over TCP. The second is the plain stream.
+fn tcp_pair() -> (Link, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let far = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (Link::tcp(listener.accept().unwrap().0).unwrap(), far)
+}
+
+/// More words than the buffers of a TCP connection take while nobody reads it.
+const MANY: usize = 1 << 21;
+
+#[test]
+fn tasks_at_the_same_time_keep_their_order_and_the_first_error() {
+    use net::at_the_same_time;
+    // Every task waits for all others, so they have to run together.
+    let barrier = std::sync::Barrier::new(4);
+    let ended = std::sync::atomic::AtomicUsize::new(0);
+    let run = |failing: &[usize]| {
+        at_the_same_time(0..4, |i| {
+            barrier.wait();
+            ended.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match failing.contains(&i) {
+                true => Err(MpcError::Protocol(format!("task {i}"))),
+                false => Ok(10 * i),
+            }
+        })
+    };
+    assert_eq!(run(&[]).unwrap(), [0, 10, 20, 30]);
+    assert!(run(&[3, 1]).unwrap_err().to_string().contains("task 1"));
+    assert!(run(&[0, 2]).unwrap_err().to_string().contains("task 0"));
+    assert_eq!(ended.into_inner(), 12);
+    assert!(at_the_same_time(0..0, |_| Ok(())).unwrap().is_empty());
+}
+
+/// One neighbour sends nothing until the other has written a long message.
+#[test]
+fn a_silent_neighbour_does_not_hold_up_the_other() {
+    use std::io::{Read, Write};
+    for silent in [0, 1] {
+        let ((next, a), (previous, b)) = (tcp_pair(), tcp_pair());
+        let mut far = [a, b];
+        for (stream, id) in far.iter_mut().zip([1u64, 2]) {
+            let hello = [9, 5, 5, 5, 5, id, 1, 2, 3, 4];
+            stream
+                .write_all(&hello.map(u64::to_le_bytes).concat())
+                .unwrap();
+        }
+        let mut party = Party::connect(0, next, previous, [5; 4]).unwrap();
+        for stream in &mut far {
+            stream.read_exact(&mut [0; 80]).unwrap();
+            stream.set_write_timeout(Some(SOON)).unwrap();
+        }
+        let round = Round {
+            from_next: [1, MANY][silent],
+            from_previous: [MANY, 1][silent],
+            ..Round::default()
+        };
+        std::thread::scope(|scope| {
+            let heard = scope.spawn(|| party.exchange(round));
+            let long = [&[MANY as u64][..], &vec![6; MANY]].concat();
+            let long: Vec<u8> = long.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let written = far[1 - silent].write_all(&long);
+            if written.is_err() {
+                // Ends the exchange, so that the test fails and does not hang.
+                far[1 - silent].shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            far[silent]
+                .write_all(&[1u64, 7].map(u64::to_le_bytes).concat())
+                .unwrap();
+            written.expect("the party reads the long message meanwhile");
+            let mut heard = heard.join().unwrap().unwrap();
+            let words = [heard.next(MANY), heard.previous(MANY)];
+            assert_eq!(words[silent], [7]);
+            assert_eq!(words[1 - silent], vec![6; MANY]);
+        });
+    }
+}
+
+/// The first holder sends nothing until the second has written all its shares.
+#[test]
+fn a_silent_holder_does_not_hold_up_the_others() {
+    let tables = Tables {
+        fact: vec![vec![(vec![1], 0, 5)], vec![]],
+        registers: vec![vec![vec![], vec![(1, 0)]]],
+    };
+    let mut query = tables.query(&[Weight::Once], 1, Output::Total);
+    query.joins[0].register_rows[1] = MANY / 2;
+    let plan = Plan::new(query, [3; 32]).unwrap();
+    let rows = tables.rows();
+    let (plan, rows) = (&plan, &rows);
+    // The part that a holder sends word by word goes to parties 1 and 2.
+    let (first, first_far) = tcp_pair();
+    let (second, second_far) = tcp_pair();
+    let [(next, mut at_next), (previous, mut at_previous)] = [(); 2].map(|()| Link::pair());
+    let hello = |id| [&plan.digest()[..], &[id, 1, 2, 3, 4]].concat();
+    at_next.send(hello(2)).unwrap();
+    at_previous.send(hello(0)).unwrap();
+    let mut party = Party::connect(1, next, previous, plan.digest()).unwrap();
+    std::thread::scope(|scope| {
+        let received = scope.spawn(move || {
+            query::receive_inputs(&mut party, plan, &mut [first, second])
+                .map(|(registers, facts, _)| (registers[0].len(), facts.len()))
+        });
+        let share = |holder: usize, stream| {
+            let [(a, _x), (b, _y)] = [(); 2].map(|()| Link::pair());
+            let mut links = [a, Link::tcp(stream).unwrap(), b];
+            share_rows(plan, holder, &rows[holder], &mut links).unwrap();
+            let [_, link, _] = links;
+            assert!(link.sent_bytes() > 0);
+            link.finish().unwrap();
+        };
+        let (done, second_done) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            share(1, second_far);
+            done.send(()).unwrap();
+        });
+        let in_time = second_done.recv_timeout(SOON);
+        share(0, first_far);
+        assert_eq!(received.join().unwrap().unwrap(), (1, 1));
+        in_time.expect("the party reads the second holder meanwhile");
+    });
+}
+
 #[test]
 fn a_party_does_not_wait_for_ever_or_for_the_wrong_programs() {
     use std::io::Write;

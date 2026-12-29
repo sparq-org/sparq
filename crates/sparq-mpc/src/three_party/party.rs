@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha512};
 
 use super::math::{add, sub, Stream, CHUNK};
-use super::net::Link;
+use super::net::{at_the_same_time, Link};
 use crate::partial::MpcError;
 
 /// Two parts of a column. Store inputs use XOR. Arithmetic on values uses the prime field.
@@ -198,9 +198,15 @@ impl Party {
             0 => Ok(vec![]),
             _ => link.receive(len),
         };
+        // At the same time: a link that nobody reads stalls once its buffers are full.
+        let links = [
+            (&mut self.next, round.from_next),
+            (&mut self.previous, round.from_previous),
+        ];
+        let mut heard = at_the_same_time(links, |(link, len)| hear(link, len))?.into_iter();
         let mut heard = Heard {
-            next: hear(&mut self.next, round.from_next)?.into_iter(),
-            previous: hear(&mut self.previous, round.from_previous)?.into_iter(),
+            next: heard.next().expect("two links").into_iter(),
+            previous: heard.next().expect("two links").into_iter(),
         };
         if let Some((hash, otherwise)) = comparison {
             // Everybody compares with both others, so all three notice any difference.

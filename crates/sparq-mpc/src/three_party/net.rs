@@ -166,6 +166,38 @@ impl Drop for Link {
     }
 }
 
+/// Does `task` for every item, each on its own thread, and returns the results in order. If some
+/// fail, returns the error of the first of them, after all have ended.
+///
+/// Reading several links takes this: a link that nobody reads stalls as soon as the buffers of the
+/// system are full, also while another link has nothing to send.
+pub(crate) fn at_the_same_time<I: Send, T: Send>(
+    items: impl IntoIterator<Item = I>,
+    task: impl Fn(I) -> Result<T, MpcError> + Sync,
+) -> Result<Vec<T>, MpcError> {
+    let task = &task;
+    let results: Vec<Result<T, MpcError>> = std::thread::scope(|scope| {
+        let mut items = items.into_iter();
+        // The first item needs no thread of its own.
+        let Some(first) = items.next() else {
+            return vec![];
+        };
+        let others: Vec<_> = items
+            .map(|item| std::thread::Builder::new().spawn_scoped(scope, move || task(item)))
+            .collect();
+        let others = others.into_iter();
+        std::iter::once(task(first))
+            .chain(others.map(|thread| {
+                thread
+                    .map_err(closed)?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }))
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
 /// Whether a deadline, if there is one, is over.
 fn passed(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() > deadline)
