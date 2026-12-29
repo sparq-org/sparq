@@ -899,6 +899,34 @@ mod tests {
         }
     }
 
+    /// Rows and commitments that agree everywhere, but with polynomials of a higher degree or
+    /// with one value too few. Every honest receiver sees that in its own row.
+    #[test]
+    fn a_consistent_sharing_of_another_shape_names_the_owner() {
+        let params = VssParams::new(5, 2, Some(3)).unwrap();
+        let higher = VssParams { t: 3, ..params };
+        let higher = Owner::new(higher, &[Fp::one(); 2], &mut InsecureTestRng::new(1)).unwrap();
+        let mut fewer = owner_of(5, &[1, 2], Some(3), 1);
+        fewer.matrices.pop();
+        for other in [higher, fewer] {
+            let list = params
+                .pairs()
+                .zip(other.salts.iter())
+                .map(|((i, j), salt)| other.row(i).commitment(params, i, j, salt))
+                .collect();
+            let mut list = Some(Commitments(list));
+            let mut wire = Cheat {
+                commitments: Box::new(|_| list.take()),
+                row: Box::new(|to, _| Some(other.row(to))),
+                ..Default::default()
+            };
+            let owner = owner_of(5, &[1, 2], Some(3), 1);
+            let (text, named) = rejected(&owner, &mut wire);
+            assert!(text.contains("more than t complaints"), "{text}");
+            assert_eq!(named, [3]);
+        }
+    }
+
     /// The published row goes through the same check as a private one.
     #[test]
     fn a_missing_or_wrong_answer_names_the_owner() {
