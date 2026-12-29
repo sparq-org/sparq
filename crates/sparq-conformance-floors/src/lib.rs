@@ -82,10 +82,10 @@ pub mod geo {
     pub const OGC_QUERY_REWRITE_FLOOR: usize = 48;
 }
 
-/// Solid WAC / ACP ratchets — enforced by `sparq-solid`'s
-/// `tests/common/mod.rs` (the shared parity corpus, read by both
-/// `conformance_wac` and `conformance_acp`) and `tests/differential_oracle.rs`
-/// (CI job `solid-conformance`).
+/// Solid ratchets — enforced by `sparq-solid`'s `tests/common/mod.rs` (the
+/// shared WAC / ACP parity corpus, read by both `conformance_wac` and
+/// `conformance_acp`), `tests/differential_oracle.rs` and
+/// `tests/conformance_solid_sparql_query.rs` (CI job `solid-conformance`).
 pub mod solid {
     /// Scenario-count floor for the minimal per-construct WAC `.acl` corpus.
     /// Enforced as `WAC_SCENARIO_FLOOR` in `sparq-solid/tests/common/mod.rs`.
@@ -101,6 +101,11 @@ pub mod solid {
     /// count is **zero**, so the floor is the hard `0`. Enforced as
     /// `DIVERGENCE_FLOOR` in `sparq-solid/tests/differential_oracle.rs`.
     pub const DIVERGENCE_FLOOR: usize = 0;
+
+    /// Pass floor for the vendored query-semantics suite of the
+    /// *Access-Controlled SPARQL Query over a Solid Pod* Editor's Draft. Enforced
+    /// by `sparq-solid/tests/conformance_solid_sparql_query.rs`.
+    pub const SPARQL_QUERY_FLOOR: usize = 15;
 }
 
 /// SolidLab ODRL Test Suite ratchet — enforced by `sparq-policy`'s
@@ -152,6 +157,7 @@ mod tests {
             ("geo::OGC_QUERY_REWRITE_FLOOR", geo::OGC_QUERY_REWRITE_FLOOR),
             ("solid::WAC_SCENARIO_FLOOR", solid::WAC_SCENARIO_FLOOR),
             ("solid::ACP_SCENARIO_FLOOR", solid::ACP_SCENARIO_FLOOR),
+            ("solid::SPARQL_QUERY_FLOOR", solid::SPARQL_QUERY_FLOOR),
             ("policy::ODRL_SUITE_FLOOR", policy::ODRL_SUITE_FLOOR),
             ("text::BM25_ORACLE_FLOOR", text::BM25_ORACLE_FLOOR),
             ("rsp::EXPRESSIVITY_FLOOR", rsp::EXPRESSIVITY_FLOOR),

@@ -57,6 +57,8 @@ secprop-annotations = ["dep:sparq-secprop-vocab"]
 # locally via this engine and ships only partial results, never raw graphs.
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
+# Reads the queries that `three_party::sparql` turns into runs.
+spargebra = { workspace = true }
 # Term model — local partial results are carried as oxrdf terms (the same
 # row shape sparq-engine's QueryResult uses), so a holder never has to
 # re-encode its own data to hand a partial to the join layer.
@@ -102,12 +104,15 @@ sha2 = "0.11"
 # feature overwrites the signing key on drop. Other crates in the workspace already use it.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 
+# Threads for the local work of a party in `three_party`. Other crates already use it.
+rayon = { workspace = true }
+
 # OPTIONAL — `secprop-annotations` feature only (#3275/#6186). The shared
 # `sec-prop:`/`secx:` IRI constants, single-sourced in a ZERO-dependency leaf so the
 # annotation graph's dimension/level IRIs are pinned to the canonical
 # `secprop-ext.ttl` by a real crate edge rather than a copied string table. The
 # default build pulls nothing.
-sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.9", optional = true }
+sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.10", optional = true }
 
 # Test-only: the SHARED N3 admissibility reasoner the per-protocol annotation graph
 # is meant to be discharged by (#6186). The end-to-end test runs a real ODRL
@@ -117,6 +122,6 @@ sparq-secprop-vocab = { path = "../sparq-secprop-vocab", version = "0.1.9", opti
 # sparq-mpc's shipping graph depends on sparq-trust, and the edge direction is
 # cycle-free (sparq-trust does not depend on sparq-mpc).
 [dev-dependencies]
-sparq-trust = { path = "../sparq-trust", version = "0.1.9", features = [
+sparq-trust = { path = "../sparq-trust", version = "0.1.10", features = [
     "secprop-admissibility",
 ] }

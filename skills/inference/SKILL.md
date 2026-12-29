@@ -63,11 +63,14 @@ pub fn materialize(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id;3]>)
 pub fn materialize_rdfs (dict: &mut Dict, triples: &mut Vec<[Id;3]>) -> usize;
 pub fn materialize_owl_rl(dict: &mut Dict, triples: &mut Vec<[Id;3]>) -> usize;
 
-// Opt-in `profile` feature: closure growth/time by stable rule group.
+// Opt-in `profile` feature: what each RDFS / OWL-RL rule cost. Same closure as `materialize`,
+// but rules run one at a time on the calling thread, so it is slower. `Report::stats()` /
+// `top(n)` give `RuleStat { rule, fired_count, derived_count, wall_time }`: conclusions reached,
+// new facts credited (these sum to the returned count), time. CLI: `reason --profile`.
 pub fn materialize_profiled(profile: Profile, dict: &mut Dict, triples: &mut Vec<[Id;3]>)
     -> (usize, profile::Report);
 // Pass `profile::Profiler::with_progress(callback)` to `materialize_profiled_with`
-// when progress notifications are required.
+// for a `Progress { round, derived_count }` after each evaluation round.
 
 // D-entailment (datatype / value-space) — opt-in `d-entail` feature, `sparq_reason::dtype`.
 // rdfD1 datatype-typing under a recognized datatype map; CORRECT TYPED value equality
@@ -407,8 +410,10 @@ counter, preserving the original source-byte cap.
 
 **Closure deadline.** `ClosureLimits::deadline: Option<std::time::Instant>` defaults
 to `None`. On native targets, every forward closure samples the absolute deadline
-once at the start of each round, including nested closures, which inherit the same
-instant. A round already in progress completes before the next sample. On wasm32,
+at the start of each round, including nested closures, which inherit the same
+instant. A round in progress also samples it as binding rows and search work are
+counted; the text engine's joins that run without counting rows (both row limits
+unbounded) and the compilation or search of a single regex complete before the next sample. On wasm32,
 the field is ignored and no clock is read. A metered deadline cut returns
 `MeteredError::Ledger(Exceeded { dim: Dim::Deadline, .. })` without debiting the
 ledger. `Dim::Deadline` is a refusal tag with no `Limits` field; consumers supply
@@ -1167,7 +1172,7 @@ the profile.
   - the document's own parse, which is not charged: its memory is bounded by its input text. A `log:parsedAsN3` / `log:semantics` parse is charged; beyond its allowance it holds only a scratch copy of one token, or an error message quoting one, at a time (each bounded by the length of the source token), the spare capacity of its strings, vectors and maps, its fixed-size state, and the text it parses;
   - the text a resolver supplies (`log:content`, `log:semantics`), which the caller allocates before it is sized (the literal or formula built from it is refused);
   - total memory: the rows of one round are bounded only by `max_join_rows` (below), which is unbounded unless set; set it, as `max_facts`, to bound a run's memory;
-  - the steps of a formula-scope search beyond its matches (`CONTAINMENT_BUDGET`) and
+  - under unbounded row limits, the steps of a formula-scope search beyond its matches (`CONTAINMENT_BUDGET`) and
     the pairings tried during formula unification (`UNIFICATION_BUDGET`). Each unification
     gets an additional allowance for a scan without backtracking. A fact join or quantified
     implication shares one budget across its formulas and charges each match as a join row.
@@ -1175,6 +1180,8 @@ the profile.
     so negation or aggregation cannot read an incomplete search ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
 
   **Join work per round (GH #6938).** `ClosureLimits::max_join_rows` bounds the binding rows and rule firings one round may produce, counted together; each round (and each nested closure) gets it afresh. **The default is unbounded (`usize::MAX`)**: that sentinel turns the accounting off entirely, so the default never refuses. It is opt-in, like a lowered `max_facts`. Without it a premise of k unconstrained patterns over n facts builds n^k rows in one round however few facts it concludes. Every engine (text, `compiled-rules`, the incremental counting path) charges the same things: a **row** for each binding row a step that can multiply rows produces (a join atom's stored-fact matches, backward proofs and semi-naive delta seeds; `list:member` / `list:in` / `list:iterate`; each match a formula-scope search finds, for `log:includes` / `log:notIncludes` / `log:collectAllIn` / `log:forAllIn` over a written formula; the rows of store-scoped clauses such as a `log:notIncludes` body), and a **firing** for each conclusion triple a complete binding instantiates (the transitivity fast path included), new or not. Filters and functional builtins keep at most one row per input row and are not charged. The text and counting engines charge each row before storing it; the compiled hash join checks the allowance once per probed candidate and charges its output in one batch; every engine charges a rule's firings in one batch before instantiating any. Past a set allowance the call returns `Err("n3: forward closure limit exceeded: … max_join_rows …")` and records a cut. An N3 query charges its premise rows over the closure as one more round. The text and compiled engines charge the same per round on `tests/n3_join_work_limits.rs`'s fixtures (the compiled evaluator's first round of a stratum is naive, as the text engine's is); in general their schedules differ (debug builds' closing naive round, the transitivity fast path), so near a boundary they can refuse differently. The counting engine's rounds are propagation waves: past the allowance it rebuilds through the batch engine under the same limits, so it never refuses a closure the batch engine accepts, but a mutation whose wave fits is kept even when a from-scratch batch round over the new facts would not fit.
+
+  **Search work.** A finite `max_join_rows` / `max_total_join_rows` also bounds the text engine's work that need not produce a row: every attempt of a backward (`<=`) rule, repeated goals included (by the size of the terms it copies), each fact tried inside a backward proof, each step of a formula match or containment search, each cell of a data list walked, each run-time regex by its character classes and compiled size and by the text it searches, each premise atom by the size of its operands, and the statements and rows of nested closures (`log:conclusion`, `log:supports`), which spend the enclosing closure's allowance. A closure may do 32 rule attempts, or as much other work, per row the limit admits, plus 4096. Past that it returns the same `n3: forward closure limit exceeded` error, naming the limit to raise. Unbounded row limits count none of it.
 
   The opt-in `compiled-rules` evaluator is covered ([GH #6855](https://github.com/sparq-org/sparq/issues/6855)): see "Compiled-rules limits" above.
 

@@ -263,8 +263,22 @@ class AuditUnitTests(unittest.TestCase):
         self.assertTrue(any("UNMAPPED" in f for f in r.findings))
 
     def test_trigger_path_is_covered(self):
-        r = self._audit([_ref("crate-a", "scripts/gen.sh")], [])
+        r = self._audit([_ref("crate-a", "Cargo.lock")], [])
         self.assertTrue(r.ok, r.findings)
+
+    def test_a_trigger_the_required_check_may_narrow_is_not_a_proof(self):
+        """`.github/**`, `scripts/**`, `deny.toml` and `supply-chain/**` force the full
+        matrix here but may count as having no Rust effect for the one required check
+        (scripts/ci_fast_scope.py), so a crate read of one must be ATTRIBUTED — that
+        attribution is also what keeps the path out of that check's inert set."""
+        for path in ("scripts/gen.sh", ".github/workflows/x.yml", "deny.toml",
+                     "supply-chain/audits.toml"):
+            with self.subTest(path):
+                r = self._audit([_ref("crate-a", path)], [])
+                self.assertFalse(r.ok)
+                self.assertTrue(any("UNMAPPED" in f for f in r.findings), r.findings)
+                attributed = [{"pattern": path, "crates": ["crate-a"]}]
+                self.assertTrue(self._audit([_ref("crate-a", path)], attributed).ok)
 
     def test_cross_crate_read_in_closure_is_covered(self):
         # crate-b reads a file inside crate-c; b in closure(c) -> covered.
@@ -422,13 +436,180 @@ class ScanRefsTests(unittest.TestCase):
             (root / "crates" / "crate-a" / "tests" / "t.rs").write_text(
                 'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/data");\n'
             )
+            # Source shared with `#[path]`: at the top level, inside an inline module (one
+            # directory deeper) and in an example, whose runtime reads do not count.
+            for name in ("top", "nested", "example"):
+                (root / "crates" / "crate-b" / f"{name}.rs").write_text("")
+            (root / "crates" / "crate-a" / "src" / "shared.rs").write_text(
+                '#[path = "../../crate-b/top.rs"]\nmod top;\n'
+                'mod inline {\n    #[path = "../../../crate-b/nested.rs"]\n    mod nested;\n}\n'
+            )
+            (root / "crates" / "crate-a" / "examples").mkdir()
+            (root / "crates" / "crate-a" / "examples" / "e.rs").write_text(
+                '#[path = "../../crate-b/example.rs"]\nmod example;\n'
+                'let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/only");\n'
+            )
+            # Reads the join scan does not follow: through a variable, from a directory above
+            # the crate, relative to the working directory, and other attribute spellings.
+            shapes = {
+                "variable": 'let root = Path::new(env!("CARGO_MANIFEST_DIR"));\nroot.join("../crate-b/variable.txt");',
+                "parent": 'let r = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();\nr.join("crate-b/parent.txt");',
+                "ancestors": 'let r = std::env::var("CARGO_MANIFEST_DIR").ancestors().nth(2).unwrap();\n'
+                             'r.join("notes/ancestors.txt");',
+                "climb": 'let r = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");\nr.join("notes/climb.txt");',
+                "cwd": 'std::fs::read_to_string("../crate-b/cwd.txt");',
+                "holder": 'let r = env!("CARGO_MANIFEST_DIR");\nformat!("{r}/../crate-b/holder.txt");',
+                "slash": 'let p = env!("CARGO_MANIFEST_DIR").to_string() + dir + "/../crate-b/slash.txt";',
+                "plain": 'include!("../../crate-b/plain.txt");',
+                "raw": 'include_str! [r"../../crate-b/raw.txt"];',
+                "cfg": '#[cfg_attr(feature = "x", path = "../../crate-b/cfg.txt")]\nmod cfg;',
+            }
+            (root / "notes").mkdir()
+            for name, code in shapes.items():
+                (root / ("notes" if "notes/" in code else "crates/crate-b") / f"{name}.txt").write_text("")
+                (root / "crates" / "crate-a" / "tests" / f"{name}.rs").write_text(code + "\n")
+            (root / "crates" / "crate-a" / "tests" / "quiet.rs").write_text(
+                '// see "../crate-b/quiet.txt"\nlet a = ["../..", "../../../etc/passwd", "../crate-b/absent.txt", "a/../.."];\n')
+            # The crate's own README, whose path would name the root one from the crate directory.
+            (root / "README.md").write_text("")
+            (root / "crates" / "crate-a" / "src" / "inner").mkdir()
+            (root / "crates" / "crate-a" / "src" / "inner" / "quiet.rs").write_text(
+                'const R: &str = include_str!("../../README.md");\n')
+            (root / "crates" / "crate-b" / "quiet.txt").write_text("")
             roots = audit.enumerate_crates(str(root))
             refs = audit.scan_refs(str(root), roots)
             resolved = {(r.crate, r.resolved) for r in refs}
+            for name, code in shapes.items():
+                where = "notes" if "notes/" in code else "crates/crate-b"
+                self.assertIn(("crate-a", f"{where}/{name}.txt"), resolved)
+            self.assertFalse({r.resolved for r in refs if r.src.endswith("quiet.rs")})
+            for name in ("top", "nested", "example"):
+                self.assertIn(("crate-a", f"crates/crate-b/{name}.rs"), resolved)
+            self.assertNotIn(("crate-a", "runtime/only"), resolved)
             self.assertIn(("crate-a", "crates/crate-b/data.ttl"), resolved)
             self.assertIn(("crate-a", "corpus/data"), resolved)
             # The in-crate README include must NOT be reported.
             self.assertNotIn(("crate-a", "crates/crate-a/README.md"), resolved)
+
+
+class SymlinkScanTests(unittest.TestCase):
+    """m5: a path inside a crate only BY NAME is read from wherever it really is."""
+
+    def _refs(self, build) -> set[tuple[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates/crate-a/src").mkdir(parents=True)
+            (root / "crates/crate-a/Cargo.toml").write_text('name = "crate-a"\n')
+            (root / "crates/crate-a/src/lib.rs").write_text("")
+            (root / "shared").mkdir()
+            build(root)
+            return {(r.crate, r.resolved)
+                    for r in audit.scan_refs(str(root), audit.enumerate_crates(str(root)))}
+
+    def test_a_source_file_linked_in_from_outside_is_an_out_of_crate_input(self):
+        def build(root: Path) -> None:
+            (root / "shared/net.rs").write_text("pub fn f() {}\n")
+            (root / "crates/crate-a/src/net.rs").symlink_to("../../../shared/net.rs")
+        self.assertIn(("crate-a", "shared/net.rs"), self._refs(build))
+
+    def test_a_linked_directory_is_walked_and_its_reads_are_found(self):
+        """`os.walk` does not open a directory symlink by default, so everything a
+        linked-in module reads would go unaudited."""
+        def build(root: Path) -> None:
+            (root / "shared/mod").mkdir()
+            (root / "shared/mod/read.rs").write_text(
+                'const X: &str = include_str!("../../../../corpus/data.ttl");\n')
+            (root / "corpus").mkdir()
+            (root / "corpus/data.ttl").write_text("")
+            (root / "crates/crate-a/src/linked").symlink_to("../../../shared/mod")
+        refs = self._refs(build)
+        self.assertIn(("crate-a", "shared/mod/read.rs"), refs)
+        self.assertIn(("crate-a", "corpus/data.ttl"), refs)
+
+    def test_a_link_that_stays_inside_the_crate_is_not_an_input(self):
+        def build(root: Path) -> None:
+            (root / "crates/crate-a/src/real.rs").write_text("")
+            (root / "crates/crate-a/src/alias.rs").symlink_to("real.rs")
+        self.assertEqual(self._refs(build), set())
+
+    def test_a_link_that_points_at_its_own_parent_does_not_loop(self):
+        def build(root: Path) -> None:
+            (root / "crates/crate-a/src/loop").symlink_to("..")
+        self._refs(build)  # returns at all
+
+
+class RootLiteralScanTests(unittest.TestCase):
+    """Reads of the four roots a full-run trigger does NOT prove coverage for.
+
+    `.github/`, `scripts/`, `supply-chain/` and `deny.toml` are the roots the required
+    check may treat as having no Rust effect, so a crate that reads one of them must be
+    attributed in the map — and the scan that finds such a read has to see the shapes a
+    `..`-climbing literal scan cannot: a bare join segment, a path inside a shell line
+    with spaces in it, a path behind a format placeholder, and a build script the
+    manifest renamed.
+    """
+
+    def _scan(self, sources: dict[str, str], manifest: str = 'name = "crate-a"\n',
+              extra: tuple[str, ...] = ()) -> set[tuple[str, str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crates" / "crate-a").mkdir(parents=True)
+            (root / "crates" / "crate-a" / "Cargo.toml").write_text(manifest)
+            for name in ("scripts", ".github/workflows", "supply-chain"):
+                (root / name).mkdir(parents=True)
+            (root / "scripts" / "fetch-x.sh").write_text("")
+            (root / ".github" / "workflows" / "nightly.yml").write_text("")
+            (root / "supply-chain" / "audits.toml").write_text("")
+            (root / "deny.toml").write_text("")
+            for rel, code in sources.items():
+                path = root / "crates" / "crate-a" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(code)
+            for rel in extra:
+                (root / "crates" / "crate-a" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / "crates" / "crate-a" / rel).write_text("")
+            roots = audit.enumerate_crates(str(root))
+            return {(r.crate, r.resolved) for r in audit.scan_refs(str(root), roots)}
+
+    def test_bare_join_segment_is_a_read_of_the_root(self):
+        found = self._scan({"tests/t.rs": 'let p = repo_root().join("scripts").join(name);\n'})
+        self.assertIn(("crate-a", "scripts"), found)
+
+    def test_path_inside_a_shell_line_is_found(self):
+        found = self._scan({"tests/t.rs":
+                            'Command::new("bash").current_dir("../..")\n'
+                            '    .args(["-c", "cd ../.. && ./scripts/fetch-x.sh --check"]);\n'})
+        self.assertIn(("crate-a", "scripts/fetch-x.sh"), found)
+
+    def test_placeholder_prefixed_path_is_found(self):
+        found = self._scan({"tests/t.rs": 'format!("{root}/.github/workflows/nightly.yml");\n'})
+        self.assertIn(("crate-a", ".github/workflows/nightly.yml"), found)
+
+    def test_supply_chain_and_deny_are_found(self):
+        found = self._scan({"tests/t.rs": 'read("supply-chain/audits.toml"); read("deny.toml");\n'})
+        self.assertIn(("crate-a", "supply-chain/audits.toml"), found)
+        self.assertIn(("crate-a", "deny.toml"), found)
+
+    def test_renamed_build_script_is_scanned(self):
+        """`build = "build/main.rs"`: a build script the `build.rs` scan never opens."""
+        found = self._scan({"build/main.rs": 'println!("cargo:rerun-if-changed=scripts/fetch-x.sh");\n',
+                            "build/helper.rs": 'let _ = "supply-chain/audits.toml";\n'},
+                           manifest='name = "crate-a"\nbuild = "build/main.rs"\n')
+        self.assertIn(("crate-a", "scripts/fetch-x.sh"), found)
+        self.assertIn(("crate-a", "supply-chain/audits.toml"), found)
+
+    def test_a_renamed_build_script_is_invisible_without_the_manifest_key(self):
+        """The same file, with no `build =` key: outside every scanned sub-tree."""
+        found = self._scan({"build/main.rs": 'let _ = "scripts/fetch-x.sh";\n'})
+        self.assertNotIn(("crate-a", "scripts/fetch-x.sh"), found)
+
+    def test_comments_and_absent_paths_are_not_reads(self):
+        found = self._scan({"tests/t.rs":
+                            '//! see scripts/fetch-x.sh for the pin\n'
+                            '// run .github/workflows/nightly.yml\n'
+                            'let _ = "scripts/absent.sh";\n'
+                            'let _ = "my-scripts/fetch-x.sh";\n'})
+        self.assertFalse({r for r in found if r[1] != "crates/crate-a"}, found)
 
 
 class RealWorkspaceAuditTests(unittest.TestCase):

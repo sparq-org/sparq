@@ -133,7 +133,10 @@ pub enum MpcError {
     /// [`crate::robust::reconstruct_robust_attributed`]. NOTE: at exactly `t+1`
     /// shares (no redundancy) tampering is information-theoretically undetectable
     /// and this is NEVER returned there — see
-    /// [`crate::robust::reconstruct_robust`].
+    /// [`crate::robust::reconstruct_robust`]. A checked input sharing
+    /// ([`crate::coin_toss`]) that is refused also returns this error. There
+    /// `cheaters` holds only the parties that the broadcast messages prove to have
+    /// deviated, and `detail` names the pairs in dispute.
     Tampered { detail: String, cheaters: Vec<u64> },
     /// **No registered backend satisfies the stated security requirement** — the
     /// fail-closed result of [`crate::backend::BackendRegistry::select`] (sq-a6p1).

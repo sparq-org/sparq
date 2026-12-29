@@ -63,6 +63,7 @@ use crate::bench::QueryClass;
 use crate::field::{Fp, P};
 use crate::metrics::FIELD_BYTES;
 use crate::partial::MpcError;
+use crate::randomness::DistributedRandomness;
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
 
 // =============================================================================
@@ -126,8 +127,8 @@ pub enum StepCode {
     /// Cumulative-sum aggregate: locally ADD all share-points you hold (free,
     /// non-interactive) and send the single summed share back to open.
     SumAndOpen,
-    /// Hidden-value equality: you hold `(d_share, r_share)` per candidate pair;
-    /// locally multiply them (degree-`2t` product) and send each product share
+    /// Hidden-value equality: you hold `(d_share, r_share, z_share)` per candidate
+    /// pair, where `z` is a random sharing of zero of degree `2t`; send `d·r + z`
     /// back to open. The match bit is `product == 0`.
     MulAndOpen,
     /// Oblivious shuffle / sort (sq-bdbv): you hold ONE share-point per row (a
@@ -713,6 +714,17 @@ impl<S: Read + Write> Channel<S> {
 // The PARTY side — a thin protocol executor over one channel.
 // =============================================================================
 
+/// The dealer's part of one equality test in the harness: sharings of the difference `d`, of a
+/// fresh nonzero mask, and of zero at degree `2t`.
+fn deal_equality_triple(dealer: &mut ShamirDealer, d: Fp) -> Result<[Vec<Share>; 3], MpcError> {
+    let mask = dealer.draw_nonzero_fp();
+    Ok([
+        dealer.share(d),
+        dealer.share(mask),
+        dealer.shared_zero_2t()?,
+    ])
+}
+
 /// Run one party's side of the network protocol over an already-connected
 /// channel: receive a [`StepCode`] + the share batch, do the local computation,
 /// and send the share contributions back to open. This is what each party PROCESS
@@ -765,8 +777,8 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                 chan.send(&Message::Open(vec![Share { x, y: acc }]))?;
             }
             Message::Step(StepCode::MulAndOpen) => {
-                // Next frame: interleaved (d_share, r_share) pairs, one pair per
-                // candidate equality. Local degree-2t product per pair.
+                // Next frame: interleaved (d_share, r_share, z_share) triples, one per
+                // candidate equality. Local degree-2t product plus zero share.
                 let shares = match chan.recv()? {
                     Message::Shares(v) => v,
                     other => {
@@ -776,18 +788,22 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                         )))
                     }
                 };
-                if shares.len() % 2 != 0 {
-                    return Err(MpcError::Protocol("MulAndOpen expects (d,r) pairs".into()));
+                if shares.len() % 3 != 0 {
+                    return Err(MpcError::Protocol(
+                        "MulAndOpen expects (d,r,z) triples".into(),
+                    ));
                 }
-                let mut products = Vec::with_capacity(shares.len() / 2);
-                for pair in shares.chunks_exact(2) {
-                    let (d, r) = (pair[0], pair[1]);
-                    if d.x != r.x {
-                        return Err(MpcError::Protocol("MulAndOpen pair point mismatch".into()));
+                let mut products = Vec::with_capacity(shares.len() / 3);
+                for triple in shares.chunks_exact(3) {
+                    let (d, r, z) = (triple[0], triple[1], triple[2]);
+                    if d.x != r.x || d.x != z.x {
+                        return Err(MpcError::Protocol(
+                            "MulAndOpen triple point mismatch".into(),
+                        ));
                     }
                     products.push(Share {
                         x: d.x,
-                        y: d.y.mul(r.y),
+                        y: d.y.mul(r.y).add(z.y),
                     });
                 }
                 chan.send(&Message::Open(products))?;
@@ -1023,11 +1039,11 @@ impl<S: Read + Write> Coordinator<S> {
 
     /// Run the **hidden-value equi-join** over two `scale`-row tables (keys
     /// `0..scale` on both sides ⇒ exactly `scale` matches). For each of the
-    /// `scale²` candidate pairs the coordinator deals `(d, r)` shares (d = keyL −
-    /// keyR done in cleartext-then-shared here — the dealer plays the holders, as
-    /// the in-process `secure_equal` does), the parties multiply-and-open, and the
-    /// match bit is `product == 0`. Returns the match count. Mirrors
-    /// `bench::check_hidden_join`.
+    /// `scale²` candidate pairs the coordinator deals `(d, r, z)` shares, where
+    /// d = keyL − keyR is computed in the clear and then shared (the dealer plays the
+    /// holders, as the in-process `secure_equal` does) and z is a random sharing of zero.
+    /// The parties multiply and open, and the match bit is `product == 0`. Returns the
+    /// match count. Mirrors `bench::check_hidden_join`.
     pub fn hidden_join(
         &mut self,
         dealer: &mut ShamirDealer,
@@ -1041,29 +1057,26 @@ impl<S: Read + Write> Coordinator<S> {
                 t
             )));
         }
-        // Build all candidate (d, r) sharings. d = keyL - keyR; r = fresh nonzero
-        // mask. Keys 0..scale on both sides. Pair count = scale², which is a product
-        // of a caller-chosen number with itself: counted with checked arithmetic and
-        // capped before either vector is reserved or a single mask is drawn.
+        // Build all candidate (d, r, z) sharings. d = keyL - keyR; r = fresh nonzero
+        // mask; z = random degree-2t sharing of zero. Keys 0..scale on both sides. The
+        // pair count is scale², a product of a caller-chosen number with itself: counted
+        // with checked arithmetic and capped before any vector is reserved or a single
+        // mask is drawn.
         let pairs = crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
-        let mut d_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
-        let mut r_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
+        let mut triples: Vec<[Vec<Share>; 3]> = Vec::with_capacity(pairs);
         for lkey in 0..scale {
             for rkey in 0..scale {
                 let d = Fp::new(lkey as u64).sub(Fp::new(rkey as u64));
-                let mask = dealer.draw_nonzero_fp();
-                d_sharings.push(dealer.share(d));
-                r_sharings.push(dealer.share(mask));
+                triples.push(deal_equality_triple(dealer, d)?);
             }
         }
-        let pairs = d_sharings.len();
-        // Deal each party its interleaved (d_share, r_share) column, then mul-open.
+        let pairs = triples.len();
+        // Deal each party its interleaved (d_share, r_share, z_share) column, then mul-open.
         for (p, chan) in self.channels.iter_mut().enumerate() {
             chan.send(&Message::Step(StepCode::MulAndOpen))?;
-            let mut column = Vec::with_capacity(pairs * 2);
-            for k in 0..pairs {
-                column.push(d_sharings[k][p]);
-                column.push(r_sharings[k][p]);
+            let mut column = Vec::with_capacity(pairs * 3);
+            for triple in &triples {
+                column.extend(triple.iter().map(|sharing| sharing[p]));
             }
             chan.send(&Message::Shares(column))?;
         }
@@ -1658,6 +1671,77 @@ mod tests {
             }
             let err = run_party(&mut Channel::new(std::io::Cursor::new(bytes))).unwrap_err();
             assert!(matches!(err, MpcError::Protocol(msg) if msg.contains(reason)));
+        }
+    }
+
+    /// Each pair gets its own sharing of zero, of degree `2t` and no less.
+    #[test]
+    fn every_equality_triple_has_a_fresh_sharing_of_zero() {
+        for n in [3usize, 5, 7] {
+            let backend = ShamirBackend::new_seeded(n, 0x7219).unwrap();
+            let t = backend.threshold();
+            let mut dealer = backend.dealer();
+            let mut seen = Vec::new();
+            for d in [0, 5] {
+                let [ds, rs, zs] = deal_equality_triple(&mut dealer, Fp::new(d)).unwrap();
+                let open = |s: &[Share], degree| shamir::reconstruct_degree(s, degree);
+                assert_eq!(open(&ds, t).unwrap(), Fp::new(d));
+                assert_ne!(open(&rs, t).unwrap(), Fp::zero());
+                assert_eq!(open(&zs, 2 * t).unwrap(), Fp::zero());
+                // The first 2t shares would give the same value if the degree were lower.
+                assert_ne!(open(&zs[..2 * t], 2 * t - 1).unwrap(), Fp::zero());
+                seen.push(zs);
+            }
+            assert_ne!(seen[0], seen[1]);
+        }
+    }
+
+    /// A party answers each `(d, r, z)` triple with `d·r + z`, and refuses anything else.
+    #[test]
+    fn mul_and_open_adds_the_zero_share() {
+        use std::io::{Cursor, Read, Write};
+        /// Reads from one buffer and writes to another.
+        struct Pipe(Cursor<Vec<u8>>, Vec<u8>);
+        impl Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Pipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.1.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |points: &[(u64, u64)]| -> Result<Message, MpcError> {
+            let shares = points
+                .iter()
+                .map(|&(x, y)| Share { x, y: Fp::new(y) })
+                .collect();
+            let mut bytes = Vec::new();
+            for msg in [
+                Message::Step(StepCode::MulAndOpen),
+                Message::Shares(shares),
+                Message::Done,
+            ] {
+                bytes.extend(msg.encode().unwrap());
+            }
+            let mut pipe = Pipe(Cursor::new(bytes), Vec::new());
+            run_party(&mut Channel::new(&mut pipe))?;
+            Channel::new(Cursor::new(pipe.1)).recv()
+        };
+        let Message::Open(opened) =
+            run(&[(2, 3), (2, 5), (2, 7), (2, 11), (2, 13), (2, 17)]).unwrap()
+        else {
+            panic!("expected an Open message");
+        };
+        let ys: Vec<_> = opened.iter().map(|s| (s.x, s.y.value())).collect();
+        assert_eq!(ys, [(2, 3 * 5 + 7), (2, 11 * 13 + 17)]);
+        // A pair, as a triple without its zero share, and a triple at two points.
+        for bad in [&[(2, 3), (2, 5)][..], &[(2, 3), (2, 5), (1, 7)]] {
+            assert!(run(bad).is_err());
         }
     }
 

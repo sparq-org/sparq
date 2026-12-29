@@ -130,3 +130,6 @@ metrics/runtime/
 
 # External GeoSPARQL Compliance Benchmark (fetch-geosparql-benchmark.sh).
 /crates/sparq-geo/tests/fixtures/geosparql-benchmark/
+
+# Instrumented test binaries spawned without LLVM_PROFILE_FILE write these beside the crate.
+*.profraw
