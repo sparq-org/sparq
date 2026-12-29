@@ -362,7 +362,7 @@ assert!(matches!(refused, Err(MpcError::NoBackendSatisfies { .. })));
 
 ### 5b. A private join and sum with three separate programs (`three_party`)
 
-The three-party engine assumes semi-honest participants and at most one corrupt computing party. Use private authenticated links. A stop is visible. The parties open totals and group presence, or just threshold bits. They do not open matches or duplicate flags.
+By default the three-party engine assumes semi-honest participants and at most one corrupt computing party. Use private authenticated links. A stop is visible. The parties open totals and group presence, or just threshold bits. They do not open matches or duplicate flags.
 By default a row at two holders counts twice. Set `Query::distinct` for one copy per identity. Append one `JoinKey` after the join keys of every `FactRow`. Equal identities must have the same keys, group and value. Each holder rejects local repeats. With two or more fact holders, the plan adds a final `Weight::Absent` register of identities. Each holder keeps the contribution if no earlier holder has that identity. The last holder sends no identity store. With one holder only the local check runs.
 `Weight::Once` counts a fact row once for any match. `Weight::Absent` counts it once for no match. Both ignore amounts. `Weight::Pairs` adds the matching amounts. Use `register absent LIMITS…` and the optional line `distinct facts` in a plan. For that line add the identity column before the group and value in `fact.tsv`. The derived register takes no file or `HolderRows::registers` entry.
 
@@ -415,6 +415,8 @@ The word limits bound the number of groups. Build the statement with
 The fact opening gives one bin per distinct key in key order. Each bin belongs to one
 of the key's two buckets. The proof checks the stores, bins, group values and local
 zero rows or sums. A local-only register stays in the statement and has no opening.
+
+**Checked mode (experimental, no external review).** Use `plan.with_checks()?`, or the line `security checked` in the plan or limits file. Each computing party then proves to the other two that it sent the messages the protocol prescribes, before anything opens. It is designed to stop the run when one computing party deviates. It does not cover two that work together, a holder with wrong data, or a party that stops the run or withholds the answer. The answer, holder programs and input encoding stay the same. The plan digest changes, so all programs need the same plan. `Plan::is_checked()` tells which mode a plan has. Pair counting needs amounts of at most 53 bits. Expect more rounds, computing time and memory. See "Checked mode" in `research/mpc-three-party-engine.md`.
 
 ```sh
 cargo build --release -p sparq-mpc --example three_party
