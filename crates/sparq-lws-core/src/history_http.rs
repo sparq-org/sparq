@@ -560,8 +560,7 @@ impl<S: Store> Context for Solid<'_, S> {
                 && entry.fields.deleted_by == self.token.web_id))
     }
     async fn purge(&self, entry: &TrashEntry) -> ServerResult<()> {
-        #[cfg(feature = "sparql-endpoint")]
-        let _snapshot_guard = self.state.sparql_snapshot_write().await;
+        let _change = self.state.writes.change().await;
 
         if !self.trash(entry).await? {
             return Err(ServerError::Forbidden);
@@ -569,8 +568,7 @@ impl<S: Store> Context for Solid<'_, S> {
         self.store().purge_trash(&entry.member).await
     }
     async fn restore(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
-        #[cfg(feature = "sparql-endpoint")]
-        let _snapshot_guard = self.state.sparql_snapshot_write().await;
+        let _change = self.state.writes.change().await;
 
         self.state
             .authorize_iri(
@@ -581,7 +579,7 @@ impl<S: Store> Context for Solid<'_, S> {
             )
             .await?;
         self.state
-            .authorize_iri(
+            .authorize_write(
                 target,
                 crate::authz::AccessMode::Write,
                 self.token,
@@ -762,8 +760,7 @@ pub(crate) fn spawn_solid_sweep<S: Store + 'static>(
     spawn_sweep(state.drain.clone(), move || {
         let state = weak.upgrade()?;
         Some(async move {
-            #[cfg(feature = "sparql-endpoint")]
-            let _snapshot_guard = state.sparql_snapshot_write().await;
+            let _change = state.writes.change().await;
             let _ = state
                 .store
                 .sweep_history(crate::clock::now(), HISTORY_SWEEP_BATCH)
@@ -919,7 +916,7 @@ mod tests {
     #[tokio::test]
     async fn solid_restore_waits_for_sparql_snapshot() {
         let (state, token, member) = trashed_resource().await;
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         let source = public_url(BASE, false, &member, false);
         let req = axum::http::Request::builder()
             .method(Method::POST)
@@ -967,7 +964,7 @@ mod tests {
     async fn solid_purge_waits_for_sparql_snapshot() {
         let (state, token, member) = trashed_resource().await;
         let entry = state.store.trash_entry(&member).await.unwrap().unwrap();
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         let path = public_url(BASE, false, &member, false);
         let req = axum::http::Request::builder()
             .method(Method::DELETE)
@@ -1005,7 +1002,7 @@ mod tests {
     async fn solid_history_sweep_waits_for_sparql_snapshot() {
         let (state, _, member) = trashed_resource().await;
         let entry = state.store.trash_entry(&member).await.unwrap().unwrap();
-        let read = state.sparql_snapshot_read().await;
+        let read = state.writes.snapshot(true).await;
         spawn_solid_sweep(&state);
         // Paused time lets the actual maintenance task reach its first tick.
         tokio::time::sleep(HISTORY_SWEEP_EVERY + std::time::Duration::from_millis(1)).await;

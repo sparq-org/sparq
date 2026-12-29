@@ -5,8 +5,11 @@ use sparq_zk::sig;
 mod solid_profile;
 
 const DOC: &str = "_:a <urn:p> \"1\" .\n_:a <urn:q> <urn:o> .\n";
-const CONFIG: &str =
-    "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
+
+fn config(created: Option<&str>) -> String {
+    let method = oxrdf::NamedNode::new_unchecked("urn:method");
+    sparq_merkle_suite::configuration(p::SCHNORR_POSEIDON2_MERKLE_2026, &method, created)
+}
 
 // Compare every credential field through its canonical byte representation;
 // this test framing does not define another credential wire format.
@@ -41,18 +44,18 @@ fn keypair_from_seed_is_deterministic_and_distinct_across_seeds() {
 #[test]
 fn deterministic_issuance_is_byte_identical() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let a = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
-    let b = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
+    let a = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
+    let b = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
     assert_eq!(bytes(&a), bytes(&b));
 }
 
 #[test]
 fn canonical_equivalent_inputs_are_reproducible() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let a = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
+    let a = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
     let b = p::issue_deterministic(
         "_:renamed <urn:q> <urn:o> .\n_:renamed <urn:p> \"1\" .\n",
-        &format!("\n  {CONFIG}"),
+        &format!("\n  {}", config(None).replace("_:c14n0", "_:proof")),
         &key,
         &[9; 32],
     )
@@ -63,8 +66,8 @@ fn canonical_equivalent_inputs_are_reproducible() {
 #[test]
 fn different_salt_seeds_change_salts_and_roots() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let a = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
-    let b = p::issue_deterministic(DOC, CONFIG, &key, &[10; 32]).unwrap();
+    let a = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
+    let b = p::issue_deterministic(DOC, &config(None), &key, &[10; 32]).unwrap();
     assert_ne!(a.salt, b.salt);
     assert_ne!(a.root, b.root);
 }
@@ -72,42 +75,50 @@ fn different_salt_seeds_change_salts_and_roots() {
 #[test]
 fn different_document_changes_derived_salt() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let a = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
-    let b = p::issue_deterministic(&DOC.replace("\"1\"", "\"2\""), CONFIG, &key, &[9; 32]).unwrap();
+    let a = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
+    let b = p::issue_deterministic(
+        &DOC.replace("\"1\"", "\"2\""),
+        &config(None),
+        &key,
+        &[9; 32],
+    )
+    .unwrap();
     assert_ne!(a.salt, b.salt);
 }
 
 #[test]
 fn different_configuration_changes_derived_salt() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let a = p::issue_deterministic(
-        DOC,
-        &format!("{CONFIG}<urn:proof> <urn:option> \"first\" .\n"),
-        &key,
-        &[9; 32],
-    )
-    .unwrap();
-    let b = p::issue_deterministic(
-        DOC,
-        &format!("{CONFIG}<urn:proof> <urn:option> \"other\" .\n"),
-        &key,
-        &[9; 32],
-    )
-    .unwrap();
+    let a =
+        p::issue_deterministic(DOC, &config(Some("2026-01-01T00:00:00Z")), &key, &[9; 32]).unwrap();
+    let b =
+        p::issue_deterministic(DOC, &config(Some("2026-01-02T00:00:00Z")), &key, &[9; 32]).unwrap();
     assert_ne!(a.salt, b.salt);
 }
 
 #[test]
 fn different_signer_changes_derived_salt() {
-    let a = p::issue_deterministic(DOC, CONFIG, &p::keypair_from_seed(&[7; 32]), &[9; 32]).unwrap();
-    let b = p::issue_deterministic(DOC, CONFIG, &p::keypair_from_seed(&[8; 32]), &[9; 32]).unwrap();
+    let a = p::issue_deterministic(
+        DOC,
+        &config(None),
+        &p::keypair_from_seed(&[7; 32]),
+        &[9; 32],
+    )
+    .unwrap();
+    let b = p::issue_deterministic(
+        DOC,
+        &config(None),
+        &p::keypair_from_seed(&[8; 32]),
+        &[9; 32],
+    )
+    .unwrap();
     assert_ne!(a.salt, b.salt);
 }
 
 #[test]
 fn deterministic_credentials_verify_and_open() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let c = p::issue_deterministic(DOC, CONFIG, &key, &[9; 32]).unwrap();
+    let c = p::issue_deterministic(DOC, &config(None), &key, &[9; 32]).unwrap();
     assert!(p::verify(&c, &key.public_key()));
     let opened = p::verify_and_open(&c, &key.public_key()).unwrap();
     assert_eq!(
@@ -196,6 +207,6 @@ fn solid_app_suite_profile_issues_and_verifies() {
 #[test]
 fn randomised_issuance_verifies() {
     let key = p::keypair_from_seed(&[7; 32]);
-    let c = sparq_merkle_suite::random::issue(DOC, CONFIG, &key).unwrap();
+    let c = sparq_merkle_suite::random::issue(DOC, &config(None), &key).unwrap();
     assert!(p::verify(&c, &key.public_key()));
 }

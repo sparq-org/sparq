@@ -6,7 +6,7 @@
 
 #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
 use super::acp;
-use super::mode::{is_acl_auxiliary_suffix, is_acl_resource, ACL_SUFFIX};
+use super::mode::{is_acl_resource, ACL_SUFFIX};
 use super::wac::{acl_candidates, AclCandidate};
 use crate::auth::VerifiedToken;
 use crate::store::ReadPlan;
@@ -70,15 +70,6 @@ impl AccessControl {
         }
     }
 
-    /// Whether a create that needs only Append must refuse the child name `name`.
-    pub fn reserves_name(&self, name: &str) -> bool {
-        match self {
-            Self::Wac => is_acl_auxiliary_suffix(name),
-            #[cfg(all(feature = "acp", not(target_arch = "wasm32")))]
-            Self::Acp(_) => sparq_solid::is_control_document_name(name),
-        }
-    }
-
     /// The access control document advertised for `iri` (`Link: rel="acl"`). An `.acr` is
     /// governed by itself, so under ACP it is its own.
     pub fn control_document_of(&self, iri: &str) -> String {
@@ -129,6 +120,7 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn caller<'a>(&'a self, origin: Option<&'a str>) -> Caller<'a> {
         Caller {
             web_id: Some(&self.web_id),

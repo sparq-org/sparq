@@ -1,159 +1,23 @@
-//! Differential fuzzer: generates random small graphs (with **mixed datatypes** on
-//! a numeric predicate — the case that stresses inline-integer range-pruning — and, since
-//! sq-qcnn.6, **typed-literal columns**: timezoned and bare dateTimes/dates, the three
-//! duration datatypes incl. the incomparable pair, booleans in both lexical forms,
-//! integers beyond `i128`, and doubles incl. `INF`/`-INF`/`NaN`) and
-//! random queries across every plan shape **and every result form**, then checks that
-//!   sparq `query().len()`  ==  Oxigraph solution count            (full differential)
-//!   sparq's ANSWER          ==  Oxigraph's ANSWER, by VALUE       (`compare_select` …)
-//!   sparq `count()`         ==  sparq `query().len()`             (count-path differential)
+//! Deterministic query differential. Each seed produces one Turtle graph and one query.
+//! `oracle` runs the references, `triage` compares each pair via `sparq-difftest`, and
+//! `review` independently reconstructs the two readings of a registered divergence.
+//! `run` retains the separate sparq JSON and count checks and prints reproducible failures.
 //!
-//! The VALUE-level check is what makes a same-cardinality WRONG ANSWER visible: a count
-//! differential cannot see a property path landing on the wrong endpoints, a `COUNT` /
-//! `MIN` / `MAX` returning the wrong number, or a `BIND` / `VALUES` / sub-select binding
-//! the wrong term. It runs through **`sparq-difftest`** (bead `sq-qcnn.4`), the
-//! engine-INDEPENDENT comparator library — solution-multiset equality, `ORDER BY`
-//! sort-key-equivalence-class equality, RDFC-1.0 blank-node isomorphism, `ASK` booleans and
-//! `CONSTRUCT` triple sets — so that no value decision is made by the engine under test.
-//! See the VALUE-LEVEL CROSS-ORACLE COMPARISON section below for the per-result-form table,
-//! the load-bearing independence constraint, and the one deliberate exclusion (arbitrary row
-//! CHOICE under `LIMIT` / `OFFSET` without a total order), which is counted in the summary
-//! line rather than silently skipped.
-//!
-//! Oxigraph is an independent, mature SPARQL implementation, so an agreement over
-//! thousands of random cases is strong evidence the optimizations (tagged ValueIds,
-//! range-pruning, count-only joins, lazy count, filter pushdown, sort-merge OPTIONAL,
-//! LIMIT early-termination) preserve SPARQL semantics. A mismatch prints a full
-//! deterministic repro (seed + query + the graph).
-//!
-//! The ADJUDICATED cross-engine divergence classes are exempt from blind Oxigraph
-//! agreement — and they live machine-readably in `bench/differential-divergences.json`
-//! (bead sq-0iqzw), which this comparator CONSUMES (see `DivergenceAllowlist`):
-//!   * `cross-family-eq-type-error` (sq-eibog): `=` / `!=` between literals of
-//!     DIFFERENT comparison families (numeric vs string, xsd:integer vs `"s2"`, …).
-//!     SPARQL 1.1 §17.4.1.7 makes such a comparison a TYPE ERROR (the row is filtered
-//!     out); Oxigraph leniently resolves it to a boolean and KEEPS the row. sparq
-//!     follows the spec (it passes all 15 W3C `sparql10/expr-equals` tests). For that
-//!     shape the oracle re-derives the SPEC-CORRECT count itself (see
-//!     `spec_filter_count`) and flags only a residual, genuine divergence — not
-//!     Oxigraph's leniency.
-//!   * `bnode-iri-inequality` (sq-ai2wa): `=` / `!=` pairing a blank node with an
-//!     IRI — identity vs type-error reading (inert for this generator; see the JSON).
-//!
-//! A known-class mismatch is SKIPPED-WITH-COUNT (surfaced in the summary line); any
-//! mismatch outside the listed classes FAILS. A missing/empty allowlist runs STRICT.
-//!
-//! Usage: `sparq-bench fuzz <seed_start> <count> [category]`
-//! category ∈ `CATEGORIES` (below) or `all` (default) — lets a workflow shard the
-//! space across agents (`.github/workflows/differential.yml` runs one shard per
-//! category).
+//! Usage: `sparq-bench fuzz [seed_start] [count] [category] [--jena]`.
+//! `all` samples one category per seed. The nightly workflow exercises each category.
 
-use std::collections::BTreeSet;
-
-// Structured replay reuses this generator and these independent comparators.
+mod jena;
+mod oracle;
 pub(crate) mod replay;
+mod review;
+mod run;
+mod summary;
+mod triage;
 
-use oxigraph::store::Store;
-// The ENGINE-INDEPENDENT comparators (bead sq-qcnn.4). See the VALUE-LEVEL CROSS-ORACLE
-// COMPARISON section below for why every value decision has to be made here rather than by
-// sparq's own numeric tower / term comparator.
-use sparq_difftest::{
-    canonical_key, graph_isomorphic, multiset_equal, order_by_equal, solutions_have_blank_nodes,
-    solutions_isomorphic, Solution,
-};
+use sparq_difftest::answer::{Answer, Table};
 
 use crate::neutral::{neutral_solution, neutral_triple};
-
-// ── ADJUDICATED-DIVERGENCE ALLOWLIST (bead sq-0iqzw) ─────────────────────────────
-//
-// The adjudicated cross-engine divergence classes live machine-readably in
-// `bench/differential-divergences.json` (id + adjudication bead + spec clause). The
-// comparator CONSUMES that file: a mismatch inside a listed class is SKIPPED-WITH-
-// COUNT (surfaced in the summary line), anything else FAILS. Removing an entry from
-// the file re-enables the strict differential for that class, so the JSON — not this
-// code — is the source of truth for WHAT is adjudicated (the code only carries the
-// per-class detectors). A missing/unreadable/malformed file runs STRICT (toward
-// flagging, never toward skipping). [FABLE-5]
-
-struct DivergenceAllowlist {
-    /// sq-eibog: cross-family literal `=`/`!=` type errors (Oxigraph is lenient;
-    /// handled by the spec-re-derivation sub-oracle, NOT a blind skip).
-    cross_family_eq_type_error: bool,
-    /// sq-ai2wa: blank-node-vs-IRI `=`/`!=` (identity vs type-error reading).
-    bnode_iri_inequality: bool,
-    /// Where the allowlist was loaded from (for the summary line).
-    source: String,
-}
-
-impl DivergenceAllowlist {
-    fn strict(source: String) -> Self {
-        DivergenceAllowlist {
-            cross_family_eq_type_error: false,
-            bnode_iri_inequality: false,
-            source,
-        }
-    }
-
-    /// Load from `SPARQ_FUZZ_DIVERGENCES` (a CI/agent override), else the committed
-    /// repo default resolved relative to this crate's manifest (works from any cwd).
-    fn load() -> Self {
-        let path = std::env::var("SPARQ_FUZZ_DIVERGENCES").unwrap_or_else(|_| {
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../bench/differential-divergences.json"
-            )
-            .to_string()
-        });
-        match std::fs::read_to_string(&path) {
-            Ok(s) => Self::from_json(&s, &path),
-            Err(e) => {
-                eprintln!(
-                    "warning: divergence allowlist {path} unreadable ({e}) — running \
-                     STRICT (every mismatch fails)"
-                );
-                Self::strict(path)
-            }
-        }
-    }
-
-    /// Parse the allowlist JSON. An unknown class id is IGNORED with a loud warning
-    /// (fail-STRICT: the comparator has no detector for it, so that class keeps
-    /// failing rather than being silently "absorbed" by nothing); malformed JSON is
-    /// also strict.
-    fn from_json(s: &str, source: &str) -> Self {
-        let mut out = Self::strict(source.to_string());
-        let v: serde_json::Value = match serde_json::from_str(s) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!(
-                    "warning: divergence allowlist {source} is not valid JSON ({e}) — \
-                     running STRICT"
-                );
-                return out;
-            }
-        };
-        for class in v["classes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            match class["id"].as_str() {
-                Some("cross-family-eq-type-error") => out.cross_family_eq_type_error = true,
-                Some("bnode-iri-inequality") => out.bnode_iri_inequality = true,
-                // `update-*` is the UPDATE differential's namespace in this shared
-                // registry: update_fuzz.rs owns those detectors and pins them with its
-                // own committed-allowlist test. Not unknown — just not this
-                // comparator's, so no warning and (correctly) no effect here.
-                Some(other) if other.starts_with("update-") => {}
-                Some(other) => eprintln!(
-                    "warning: divergence allowlist {source} lists unknown class id \
-                     {other:?} — no detector for it; that class stays STRICT"
-                ),
-                None => eprintln!(
-                    "warning: divergence allowlist {source} has a class without a \
-                     string `id` — ignored (strict)"
-                ),
-            }
-        }
-        out
-    }
-}
+pub(crate) use run::run;
 
 /// Deterministic SplitMix64 — no clock/entropy, so every case is reproducible from
 /// its seed (`Date::now`/`rand` are unavailable in the wasm sibling crate too).
@@ -182,7 +46,7 @@ impl Rng {
 /// (xsd:int / xsd:decimal / negative / non-canonical integer / string) → the
 /// range-pruning guard must fall back to a full scan and still be correct.
 ///
-/// [SONNET-4.6] sq-qcnn.6 — the TYPED-LITERAL columns (`ex:when` / `ex:day` / `ex:dur` /
+/// sq-qcnn.6 — the TYPED-LITERAL columns (`ex:when` / `ex:day` / `ex:dur` /
 /// `ex:flag` / `ex:huge` / `ex:dbl`) extend the data generator past the numeric-and-string
 /// space the columns above cover, into the datatype families where the two engines'
 /// STORES legitimately disagree about the lexical they hand back. That disagreement is the
@@ -370,13 +234,27 @@ fn gen_filter(rng: &mut Rng, var: &str) -> String {
 /// Every query category the generator can emit. `all` picks one uniformly at
 /// random per seed; `.github/workflows/differential.yml` runs ONE NIGHTLY SHARD PER
 /// ENTRY (running only `all` hides category-dense bugs — see that workflow's header),
-/// so adding a category here means adding a shard there too. `categories_have_a_shard`
-/// (below) pins the two lists together.
+/// so adding a category here also requires a shard and a Jena run there.
+/// `every_category_has_a_nightly_shard` checks both lists.
 const CATEGORIES: &[&str] = &[
-    "bgp", "filter", "equality", "optional", "union", "minus", "limit", "distinct", "order",
+    "bgp",
+    "filter",
+    "equality",
+    "optional",
+    "union",
+    "minus",
+    "limit",
+    "distinct",
+    "order",
     // sq-j80vk: the SPARQL 1.1 surfaces that previously had ZERO standing
     // wrong-answer differential vs the Oxigraph oracle.
-    "path", "aggregate", "subquery", "exists", "values", "bind", "graph",
+    "path",
+    "aggregate",
+    "subquery",
+    "exists",
+    "values",
+    "bind",
+    "graph",
     // sq-avd75: the `OPTIONAL … FILTER(!bound(?v))` negation idiom — the TRIGGER
     // shape of rewrite (b) of the `algebra-rewrite` pass (#1735), which this crate
     // builds ON (see Cargo.toml). Without it the pass's anti-join half had no
@@ -384,9 +262,11 @@ const CATEGORIES: &[&str] = &[
     "antijoin",
     // sq-qcnn.6: the TYPED-LITERAL surfaces (`gen_graph`'s dateTime/date/duration/
     // boolean/beyond-i128-integer/double-with-specials columns), the SPARQL 1.1 string
-    // functions (§17.4.3), and the two non-`SELECT` RESULT FORMS — which `compare_ask` /
-    // `compare_graph` were wired for by sq-qcnn.5 but which nothing generated.
-    "typed", "strfn", "ask", "construct",
+    // functions (§17.4.3), and the boolean and graph result forms.
+    "typed",
+    "strfn",
+    "ask",
+    "construct",
 ];
 
 /// A random query in the chosen category. **Every category must keep these
@@ -399,12 +279,12 @@ const CATEGORIES: &[&str] = &[
 ///   `LIMIT`/`OFFSET` whose `ORDER BY` is absent *or* non-total unless the shape is
 ///   deliberately cardinality-only: SPARQL leaves the row CHOICE arbitrary there, so two
 ///   conformant engines may legitimately return different (equally valid) rows.
-///   `compare_select` routes such a query to the COUNTED `skipped(row-choice)` bucket, so a
+///   `Table::compare` routes such a query to the COUNTED `skipped(row-choice)` bucket, so a
 ///   new shape that needs a window either carries a total tiebreaker (and stays
 ///   value-checked, as the `limit` category's second shape does) or knowingly gives up its
 ///   value-level oracle.
 /// * **No `=` / `!=` outside the `equality` / `filter` categories.** Those exact
-///   texts are what `parse_eq_filter` recognises as the adjudicated sq-eibog shape;
+///   texts are what `parse_filter` recognises as the adjudicated sq-eibog shape;
 ///   a look-alike elsewhere would be re-derived by a sub-oracle that does not model
 ///   the surrounding query.
 /// * **Every `ORDER BY` must be MODELLED by `order_by_vars`** — a list of plain variables,
@@ -590,7 +470,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
             _ => "?s ex:p ?x . ?x ex:p? ?o".to_string(),
         },
         // AGGREGATES / GROUP BY / HAVING (§11). The aggregate's VALUE is compared
-        // directly — `compare_select` matches the full solution multiset, so a bare
+        // directly — `Table::compare` matches the full solution multiset, so a bare
         // `COUNT(*)`'s single row is checked for the right NUMBER, not merely for being
         // one row. `HAVING` additionally makes the value visible to the CARDINALITY
         // differential (the number of surviving groups is a function of the aggregated
@@ -744,7 +624,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
         //   * The TOTAL-TIEBREAKER window appends every projected variable to `ORDER BY`. With
         //     the order total, two rows in one sort-key-equivalence class are the SAME row, so
         //     which of them the window keeps cannot change the answer — the surviving rows ARE
-        //     determined and `compare_select` value-checks the window itself rather than merely
+        //     determined and `Table::compare` value-checks the window itself rather than merely
         //     counting it.
         //
         // Emitting only the bare form would leave every `LIMIT` shape value-unchecked forever;
@@ -827,8 +707,11 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 2000 + rng.below(40)
             ),
             // Doubles, where the constant straddles zero and the column carries
-            // `INF`/`-INF`/`NaN` (`NaN` compares false against everything, in both).
-            8 => format!("?s ex:dbl ?d FILTER(?d > {}.0)", rng.below(200) as i64 - 100),
+            // `INF`/`-INF`/`NaN`. The NaN filter has a reviewed ARQ departure.
+            8 => format!(
+                "?s ex:dbl ?d FILTER(?d > {}.0)",
+                rng.below(200) as i64 - 100
+            ),
             // `DATATYPE` over the duration column, which is the one column carrying three
             // DIFFERENT datatypes over a shared value space: this projects the datatype
             // IRI as a TERM, so the subtype has to survive the store round-trip and come
@@ -852,9 +735,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 4 => format!("?s ex:name ?n FILTER(STRLEN(STR(?n)) > {k})"),
                 5 => "?s ex:name ?n BIND(UCASE(?n) AS ?u) FILTER(STRSTARTS(STR(?u), \"NM\"))"
                     .to_string(),
-                6 => format!(
-                    "?s ex:name ?n BIND(LCASE(STR(?n)) AS ?u) FILTER(STRLEN(?u) > {k})"
-                ),
+                6 => format!("?s ex:name ?n BIND(LCASE(STR(?n)) AS ?u) FILTER(STRLEN(?u) > {k})"),
                 7 => "?s ex:name ?n BIND(SUBSTR(STR(?n), 2, 2) AS ?u) \
                       FILTER(STRSTARTS(?u, \"m\"))"
                     .to_string(),
@@ -872,26 +753,20 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 _ => "?s ex:name ?n BIND(LANG(?n) AS ?l) FILTER(STRLEN(?l) > 0)".to_string(),
             }
         }
-        // ASK (§16.3) — compared by its BOOLEAN through `compare_ask`. The thresholds
+        // ASK (§16.3) compares the returned boolean. The thresholds
         // straddle the data range so a shard sees both answers; an `ASK` category whose
         // every seed answered `true` would be a differential that cannot fail.
         "ask" => {
             let t = rng.below(120);
             return match rng.below(6) {
                 0 => format!("{pfx}ASK WHERE {{ ?s ex:age ?a FILTER(?a > {t}) }}"),
-                1 => format!(
-                    "{pfx}ASK WHERE {{ ?s ex:p ?o . ?o ex:age ?a FILTER(?a > {t}) }}"
-                ),
+                1 => format!("{pfx}ASK WHERE {{ ?s ex:p ?o . ?o ex:age ?a FILTER(?a > {t}) }}"),
                 2 => format!(
                     "{pfx}ASK WHERE {{ ?s ex:name ?n \
                      FILTER NOT EXISTS {{ ?s ex:age ?a . FILTER(?a < {t}) }} }}"
                 ),
-                3 => format!(
-                    "{pfx}ASK WHERE {{ ?s ex:p+ ?o . ?o ex:age ?a FILTER(?a > {t}) }}"
-                ),
-                4 => format!(
-                    "{pfx}ASK WHERE {{ ?s ex:when ?w . ?s ex:age ?a FILTER(?a > {t}) }}"
-                ),
+                3 => format!("{pfx}ASK WHERE {{ ?s ex:p+ ?o . ?o ex:age ?a FILTER(?a > {t}) }}"),
+                4 => format!("{pfx}ASK WHERE {{ ?s ex:when ?w . ?s ex:age ?a FILTER(?a > {t}) }}"),
                 _ => format!(
                     "{pfx}ASK WHERE {{ {{ SELECT ?s (COUNT(?o) AS ?c) WHERE {{ ?s ex:p ?o }} \
                      GROUP BY ?s }} FILTER(?c > {}) }}",
@@ -899,8 +774,7 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
                 ),
             };
         }
-        // CONSTRUCT / DESCRIBE (§16.2, §16.4) — compared as a canonical TRIPLE SET
-        // through `compare_graph`, never as a triple tally.
+        // CONSTRUCT / DESCRIBE (§16.2, §16.4) use graph isomorphism.
         //
         // `DESCRIBE`'s graph is explicitly left to the query service to determine, so
         // its agreement is not something the spec guarantees. It is
@@ -939,403 +813,6 @@ fn gen_query(rng: &mut Rng, category: &str) -> String {
     format!("{pfx}SELECT * WHERE {{ {body} }}")
 }
 
-/// Oxigraph's solution CARDINALITY, for the count differential. `SELECT` only.
-///
-/// [OPUS-5] sq-qcnn.5: the non-`SELECT` arms deliberately REFUSE rather than return a count.
-/// They used to read `Boolean(_) => 1` and `Graph(g) => g.count()`, which made an `ASK`
-/// oracle doubly blind (`false` and `true` are both "one") and reduced a `CONSTRUCT` to a
-/// triple tally that cannot see a graph landing on the wrong triples. `run` dispatches those
-/// forms to `compare_ask` / `compare_graph` BEFORE this is reached, and refusing them here is
-/// what keeps that routing the only way they can ever be compared.
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn oxi_count(store: &Store, q: &str) -> Result<usize, String> {
-    match store.query(q).map_err(|e| e.to_string())? {
-        oxigraph::sparql::QueryResults::Solutions(s) => Ok(s.count()),
-        oxigraph::sparql::QueryResults::Boolean(_) => {
-            Err("an ASK result is compared by its BOOLEAN, not a count (see compare_ask)".into())
-        }
-        oxigraph::sparql::QueryResults::Graph(_) => Err(
-            "a graph result is compared by its canonical TRIPLE SET, not a count (see \
-             compare_graph)"
-                .into(),
-        ),
-    }
-}
-
-// ── DOCUMENTED-DIVERGENCE ORACLE: cross-family `=` / `!=` type errors (sq-eibog) ──
-//
-// Oxigraph and sparq DISAGREE, by design, on `=` / `!=` between two literals whose
-// datatypes are in different comparison families (e.g. `"71"^^xsd:integer != "s2"`,
-// or `?age != "s4"` where `?age` is `xsd:integer`). This is NOT a sparq bug: it is a
-// KNOWN leniency in Oxigraph's reference behaviour.
-//
-// SPARQL 1.1 §17.3 (Operator Mapping) + §17.4.1.7 (RDFterm-equal): when no
-// type-specific `=` operator applies (both numeric / both xsd:string / both boolean /
-// both dateTime), `A = B` falls back to `RDFterm-equal`, which **"produces a type
-// error if the arguments are both literal but are not the same RDF term"**. `A != B`
-// is `fn:not(RDFterm-equal(A, B))`, so it errors too, and a FILTER whose expression
-// errors on a row DROPS that row (§17.4, effective boolean value of an error is
-// undefined → the row is eliminated). sparq implements this (it PASSES all 15 W3C
-// `sparql10/expr-equals` evaluation tests, incl. `eq-3`/`eq-4`/`eq2-1`, whose
-// authoritative `!=` result `result-eq2-2.ttl` EXCLUDES every numeric-vs-string pair).
-// Oxigraph instead resolves cross-family `=` to FALSE (so `!=` to TRUE) and KEEPS the
-// row — a lenient, non-conformant reading. Blindly trusting Oxigraph's count here
-// would flag spec-correct sparq output as a mismatch.
-//
-// The oracle stays sound: when the two counts differ, we RE-DERIVE the spec-correct
-// count independently — take the ORIGINAL query with only its `FILTER(...)` clause
-// removed (so the exact pre-filter solution multiset, incl. any join and duplicates,
-// is preserved), read each solution's bound term, and re-apply the spec's `=`/`!=`
-// rule term-by-term here (a self-contained reference, NOT sparq's evaluator). We flag
-// a mismatch ONLY when sparq disagrees with THAT spec-correct count. A genuine
-// over/under-exclusion bug therefore still trips the fuzzer; only the Oxigraph-leniency
-// delta is absorbed.
-
-/// The single-variable `=` / `!=` FILTER shape the generator emits over the mixed
-/// column: the filtered variable, the operator, and the constant right-hand side.
-struct EqFilter {
-    var: String,   // "v" or "a" (the graph variable under test)
-    negated: bool, // true for `!=`, false for `=`
-    rhs: String,   // the literal/IRI constant, verbatim from the query
-}
-
-/// Parse the generated `filter` / `equality` query IFF it is a single-variable
-/// `=` / `!=` over the mixed column against a CONSTANT — the only shape on which
-/// Oxigraph's cross-family leniency can diverge. Returns `None` for any other query
-/// (those keep the strict Oxigraph-count differential).
-fn parse_eq_filter(q: &str) -> Option<EqFilter> {
-    let (op, negated) = if q.contains("!=") {
-        ("!=", true)
-    } else if q.contains(" = ") {
-        ("=", false)
-    } else {
-        return None;
-    };
-    // Only the equality/filter shapes bind the tested var to ex:val / ex:age.
-    let var = if q.contains("ex:val ?v") {
-        "v"
-    } else if q.contains("ex:age ?a") {
-        "a"
-    } else {
-        return None;
-    };
-    // Extract `FILTER(?var OP RHS)` — the generator always emits exactly this text.
-    let needle = format!("FILTER(?{var} {op} ");
-    let start = q.find(&needle)? + needle.len();
-    let rest = &q[start..];
-    let end = rest.find(')')?;
-    let rhs = rest[..end].trim().to_string();
-    Some(EqFilter {
-        var: var.to_string(),
-        negated,
-        rhs,
-    })
-}
-
-/// The bound `?var` term of EVERY pre-FILTER solution of the ORIGINAL query — i.e. the
-/// query with its `FILTER(...)` clause removed — so the spec-correct FILTER can be
-/// re-applied per solution independently of both engines. Removing only the FILTER (not
-/// rebuilding a fresh pattern) preserves the exact solution MULTISET, including any join
-/// to a second pattern (`?s ex:name ?n`) and duplicate rows, so the re-derived count is
-/// exact for every generated equality shape — single-pattern or 2-pattern-join.
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn all_var_terms(store: &Store, q: &str, f: &EqFilter) -> Option<Vec<oxigraph::model::Term>> {
-    // Delete the `FILTER(...)` clause from the original query text (the generator emits
-    // exactly one, always well-formed and balanced), keeping all patterns intact.
-    let fstart = q.find("FILTER(")?;
-    let after = &q[fstart + "FILTER(".len()..];
-    let close = after.find(')')?; // the generated FILTER body has no nested parens
-    let stripped = format!("{}{}", &q[..fstart], &after[close + 1..]);
-    // Widen the projection to `*` so the filtered variable is exposed even when the
-    // original query only projects `?s` (`SELECT ?s WHERE …`). This preserves the
-    // solution MULTISET/cardinality of the WHERE clause exactly (SELECT projection
-    // does not deduplicate without DISTINCT), so the per-row count stays exact.
-    let star_projected = stripped.replacen("SELECT ?s WHERE", "SELECT * WHERE", 1);
-    match store.query(&star_projected).ok()? {
-        oxigraph::sparql::QueryResults::Solutions(s) => Some(
-            s.filter_map(|sol| sol.ok())
-                .filter_map(|sol| sol.get(f.var.as_str()).cloned())
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-/// The comparison FAMILY of an Oxigraph literal term for spec-correct `=`: two
-/// literals decide (TRUE/FALSE) only within the same family; anything else that is
-/// not the same term is a TYPE ERROR. `None` = not a literal (IRI / bnode / triple).
-fn oxi_family(t: &oxigraph::model::Term) -> Option<&'static str> {
-    use oxigraph::model::Term;
-    let lit = match t {
-        Term::Literal(l) => l,
-        _ => return None, // IRI / bnode — handled by identity in `spec_eq`
-    };
-    let dt = lit.datatype().as_str().to_string();
-    if lit.language().is_some() {
-        return Some("lang");
-    }
-    Some(match dt.as_str() {
-        "http://www.w3.org/2001/XMLSchema#integer"
-        | "http://www.w3.org/2001/XMLSchema#decimal"
-        | "http://www.w3.org/2001/XMLSchema#double"
-        | "http://www.w3.org/2001/XMLSchema#float"
-        | "http://www.w3.org/2001/XMLSchema#int"
-        | "http://www.w3.org/2001/XMLSchema#long"
-        | "http://www.w3.org/2001/XMLSchema#short"
-        | "http://www.w3.org/2001/XMLSchema#byte"
-        | "http://www.w3.org/2001/XMLSchema#nonNegativeInteger"
-        | "http://www.w3.org/2001/XMLSchema#nonPositiveInteger"
-        | "http://www.w3.org/2001/XMLSchema#negativeInteger"
-        | "http://www.w3.org/2001/XMLSchema#positiveInteger"
-        | "http://www.w3.org/2001/XMLSchema#unsignedInt"
-        | "http://www.w3.org/2001/XMLSchema#unsignedLong"
-        | "http://www.w3.org/2001/XMLSchema#unsignedShort"
-        | "http://www.w3.org/2001/XMLSchema#unsignedByte" => "num",
-        "http://www.w3.org/2001/XMLSchema#string" => "str",
-        "http://www.w3.org/2001/XMLSchema#boolean" => "bool",
-        "http://www.w3.org/2001/XMLSchema#dateTime"
-        | "http://www.w3.org/2001/XMLSchema#dateTimeStamp" => "dateTime",
-        "http://www.w3.org/2001/XMLSchema#date" => "date",
-        d if d.starts_with("http://www.w3.org/2001/XMLSchema#") => "otherXsd",
-        _ => "unknown",
-    })
-}
-
-/// SPARQL 1.1 `A = B` as three values: `Some(true)`, `Some(false)`, or `None` (type
-/// error). Self-contained reference for the generated constant-vs-term comparison —
-/// deliberately independent of sparq's evaluator so it is a real oracle. Only the
-/// families the generator can produce (num / str / bool / dateTime / date / otherXsd
-/// / lang / IRI) need be decided; every genuinely cross-family literal pair is a
-/// type error per §17.4.1.7.
-fn spec_eq(a: &oxigraph::model::Term, b: &oxigraph::model::Term) -> Option<bool> {
-    // sameTerm decides even for unknown datatypes.
-    if a == b {
-        return Some(true);
-    }
-    let (fa, fb) = (oxi_family(a), oxi_family(b));
-    // At least one non-literal (IRI / bnode) and not the same term → known different.
-    if fa.is_none() || fb.is_none() {
-        return Some(false);
-    }
-    let (fa, fb) = (fa.unwrap(), fb.unwrap());
-    if fa != fb {
-        return None; // cross-family literals, not same term → TYPE ERROR
-    }
-    use oxigraph::model::Term::Literal;
-    let (la, lb) = match (a, b) {
-        (Literal(x), Literal(y)) => (x, y),
-        _ => unreachable!("both are literals (families matched)"),
-    };
-    match fa {
-        // EXACT numeric value equality — NOT via f64. The generator deliberately emits
-        // integers/decimals beyond 2^53 (e.g. 9007199254740992..994) that collapse to a
-        // single f64; sparq compares them exactly and an f64 oracle would wrongly report
-        // them equal and flag sparq. `numeric_eq_exact` compares the decimal expansions.
-        "num" => numeric_eq_exact(la.value(), lb.value()),
-        "str" => Some(la.value() == lb.value()),
-        "bool" => {
-            let norm = |v: &str| matches!(v, "true" | "1");
-            let ok = |v: &str| matches!(v, "true" | "false" | "0" | "1");
-            if ok(la.value()) && ok(lb.value()) {
-                Some(norm(la.value()) == norm(lb.value()))
-            } else {
-                None
-            }
-        }
-        // The remaining families (dateTime / date / otherXsd / lang / unknown) never
-        // occur in the mixed FILTER columns (`ex:val` / `ex:age`) or as a generated
-        // equality constant, so no same-family, non-identical pair of them ever reaches
-        // this oracle. A value-equal-and-identical pair was already decided by the
-        // `a == b` early return; anything else here is left UNDECIDED (`None`), which is
-        // the conservative choice — it can only ever DROP a row this oracle never sees.
-        _ => None,
-    }
-}
-
-/// EXACT numeric value equality of two XSD numeric lexicals (integer / decimal /
-/// double), compared as arbitrary-precision decimal expansions — never through f64.
-/// This matches SPARQL `op:numeric-equal` after XPath type promotion (int/decimal/double
-/// share a value space) WITHOUT the f64-collapse that would wrongly equate distinct
-/// integers/decimals above 2^53 (the very case the fuzzer stresses). Returns `None` on
-/// an ill-formed lexical (a SPARQL type error).
-fn numeric_eq_exact(x: &str, y: &str) -> Option<bool> {
-    Some(decimal_expansion(x)? == decimal_expansion(y)?)
-}
-
-/// Normalize an XSD numeric lexical to a canonical `(negative, integer_digits,
-/// fraction_digits)` with no leading/trailing insignificant zeros, so two expansions
-/// are equal IFF the values are equal. Handles a leading sign, a fraction point, and a
-/// decimal exponent (`e`/`E`, for xsd:double/float). Signed zero normalizes to `+0`.
-fn decimal_expansion(lex: &str) -> Option<(bool, String, String)> {
-    let lex = lex.trim();
-    // Split off a decimal exponent (xsd:double / float).
-    let (mantissa, exp) = match lex.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i64>().ok()?),
-        None => (lex, 0),
-    };
-    let (neg, digits) = match mantissa.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
-    };
-    let (int_part, frac_part) = match digits.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (digits, ""),
-    };
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    if !int_part.chars().all(|c| c.is_ascii_digit())
-        || !frac_part.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    // Build the full digit string and the position of the decimal point (from the left).
-    let mut all: String = int_part.chars().chain(frac_part.chars()).collect();
-    // point index within `all` counting from the start of int_part, then shift by exp.
-    let point = int_part.len() as i64 + exp;
-    // Reconstruct integer/fraction around the (possibly shifted) point.
-    let (new_int, new_frac) = if point <= 0 {
-        let zeros = "0".repeat((-point) as usize);
-        (String::from("0"), format!("{zeros}{all}"))
-    } else if (point as usize) >= all.len() {
-        all.push_str(&"0".repeat(point as usize - all.len()));
-        (all, String::new())
-    } else {
-        let f = all.split_off(point as usize);
-        (all, f)
-    };
-    // Strip insignificant zeros.
-    let int_norm = new_int.trim_start_matches('0');
-    let int_norm = if int_norm.is_empty() { "0" } else { int_norm };
-    let frac_norm = new_frac.trim_end_matches('0');
-    let is_zero = int_norm == "0" && frac_norm.is_empty();
-    Some((neg && !is_zero, int_norm.to_string(), frac_norm.to_string()))
-}
-
-/// Parse the generated RHS constant (verbatim query text) into an Oxigraph `Term`.
-/// Handles the exact spellings `gen_filter` / the `equality` category emit: a bare
-/// integer, a `"…"`-quoted string, a `"…"^^xsd:TYPE` typed literal, and an `ex:` IRI.
-fn parse_rhs_term(rhs: &str) -> Option<oxigraph::model::Term> {
-    use oxigraph::model::{Literal, NamedNode, Term};
-    let xsd = |t: &str| NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{t}")).unwrap();
-    if let Some(rest) = rhs.strip_prefix('"') {
-        // "lex" or "lex"^^xsd:TYPE
-        let close = rest.find('"')?;
-        let lex = &rest[..close];
-        let after = &rest[close + 1..];
-        if let Some(dt) = after.strip_prefix("^^xsd:") {
-            return Some(Term::Literal(Literal::new_typed_literal(lex, xsd(dt))));
-        }
-        return Some(Term::Literal(Literal::new_simple_literal(lex)));
-    }
-    if let Some(local) = rhs.strip_prefix("ex:") {
-        return Some(Term::NamedNode(
-            NamedNode::new(format!("http://ex/{local}")).unwrap(),
-        ));
-    }
-    // bare integer / boolean keyword
-    if rhs.parse::<i64>().is_ok() {
-        return Some(Term::Literal(Literal::new_typed_literal(
-            rhs,
-            xsd("integer"),
-        )));
-    }
-    None
-}
-
-/// The SPEC-CORRECT solution count for a single-variable `=` / `!=` FILTER over the
-/// mixed column — the spec's own answer, computed independently of both engines.
-/// `None` when the shape is not a recognised constant equality filter (caller keeps
-/// the strict Oxigraph differential in that case).
-fn spec_filter_count(store: &Store, q: &str) -> Option<usize> {
-    let f = parse_eq_filter(q)?;
-    let rhs = parse_rhs_term(&f.rhs)?;
-    let terms = all_var_terms(store, q, &f)?;
-    let kept = terms
-        .iter()
-        .filter(|t| match spec_eq(t, &rhs) {
-            // `=` keeps eq==true; `!=` keeps eq==false; a type error drops the row.
-            Some(eq) => eq != f.negated,
-            None => false,
-        })
-        .count();
-    Some(kept)
-}
-
-/// sq-ai2wa detector — deliberately NARROW (never widen beyond the adjudication in
-/// bench/differential-divergences.json): the mismatching case must be the recognised
-/// single-variable constant `=`/`!=` FILTER shape AND pair a BLANK NODE on one side
-/// with an IRI on the other. The current generator emits no blank nodes and Oxigraph
-/// shares sparq's identity reading of non-literal `=`/`!=`, so this cannot fire
-/// today; it exists so generator/oracle growth (or an Oxigraph behaviour change)
-/// surfaces as an ADJUDICATED skip-with-count instead of a false positive. [FABLE-5]
-fn is_bnode_iri_inequality(store: &Store, q: &str) -> bool {
-    use oxigraph::model::Term;
-    let Some(f) = parse_eq_filter(q) else {
-        return false;
-    };
-    let Some(rhs) = parse_rhs_term(&f.rhs) else {
-        return false;
-    };
-    let Some(terms) = all_var_terms(store, q, &f) else {
-        return false;
-    };
-    terms.iter().any(|t| {
-        matches!(
-            (t, &rhs),
-            (Term::BlankNode(_), Term::NamedNode(_)) | (Term::NamedNode(_), Term::BlankNode(_))
-        )
-    })
-}
-
-// ── VALUE-LEVEL CROSS-ORACLE COMPARISON (bead sq-qcnn.5) ─────────────────────────
-//
-// Every comparator below routes BOTH engines' answers through `sparq-difftest` (bead
-// sq-qcnn.4) — the ENGINE-INDEPENDENT comparator library that depends on no sparq crate
-// and owns every value decision: exact arbitrary-precision integer / decimal equality
-// (num-bigint / bigdecimal), canonical `xsd:double` incl. INF / NaN, UTC-normalised
-// temporals, and RDFC-1.0 blank-node canonical labelling. That independence is
-// load-bearing: canonicalising BOTH sides through sparq's own numeric tower or term
-// comparator would apply any bug there identically to both sides, where it CANCELS — the
-// differential would go blind exactly where it must see. `crate::neutral` is a purely
-// structural carrier→model bridge and decides no equality (see its module docs, which also
-// document the one harness-forced datatype fold Oxigraph's store makes necessary).
-//
-// What each result FORM is compared BY. Reducing any of them to a COUNT is precisely the
-// blindness this bead removes:
-//
-//   * `SELECT` (no modelled ORDER BY)  → solution MULTISET equality (`multiset_equal`) —
-//                                        duplicates significant (SPARQL is bag semantics).
-//   * `SELECT … ORDER BY`              → equality up to permutation WITHIN each
-//                                        sort-key-equivalence class (`order_by_equal`).
-//                                        `ORDER BY` is a PARTIAL order, so demanding
-//                                        element-for-element sequence equality is WRONG in
-//                                        general: rows tied on every sort key may appear in
-//                                        any relative order across two conformant engines.
-//                                        Where the sort key IS total over the projection,
-//                                        `order_by_equal` degrades to exactly that strict
-//                                        sequence equality on its own.
-//   * `SELECT` projecting a bnode      → blank-node ISOMORPHISM (`solutions_isomorphic`):
-//                                        bnode labels are engine-local, so equal answers
-//                                        can carry different ones and only a bijection is
-//                                        well defined.
-//   * `ASK`                            → the BOOLEAN itself. A count maps `true` AND
-//                                        `false` to one row, so an ASK oracle built on
-//                                        `oxi_count` was DOUBLY blind.
-//   * `CONSTRUCT` / `DESCRIBE`         → the canonical TRIPLE SET up to blank-node
-//                                        isomorphism (`graph_isomorphic`), never a triple
-//                                        count (which cannot see a graph landing on the
-//                                        wrong triples).
-//
-// The one deliberate non-comparison is `LIMIT` / `OFFSET` WITHOUT a total order over the
-// projected variables: SPARQL leaves the row CHOICE arbitrary there (§2.2 of the design
-// record), so only the cardinality is a function of the query. Such a case stays
-// cardinality-only and is COUNTED as `skipped(row-choice)` — never silently green. The
-// generator also emits the same shape WITH a total tiebreaker, which is fully value-checked
-// (see the `limit` category).
-
 /// The SPARQL result FORM of a generated query — what decides which comparator is SOUND.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
@@ -1373,7 +850,7 @@ fn query_form(q: &str) -> Form {
 ///
 /// * `Some(vars)` — the whole clause is a list of plain variables, each optionally wrapped in
 ///   `ASC(…)` / `DESC(…)`, so the sort-key equivalence classes are exactly the distinct value
-///   tuples of `vars` and [`order_by_equal`] applies. Sort DIRECTION is deliberately dropped:
+///   tuples of `vars` and [`sparq_difftest::order_by_equal`] applies. Sort DIRECTION is deliberately dropped:
 ///   the equivalence classes are the same either way, and both engines' sequences are compared
 ///   in the order they were produced, so a wrong direction still shows up as a mismatch.
 /// * `Some(vec![])` — there is no `ORDER BY` at all (the un-ordered multiset comparison).
@@ -1408,786 +885,35 @@ fn order_by_vars(q: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The PROJECTION the two answers agree on — or the header mismatch, as a repro message.
-///
-/// The result header is part of the answer, not metadata about it: a projected-but-unbound
-/// variable appears ONLY there (`rows` records bound pairs), so two answers with identical row
-/// maps but different headers are DIFFERENT answers — one engine projected a variable the other
-/// did not. Comparing the rows alone cannot see that, which is why the header sets are required
-/// to match here, BEFORE any window classification or row comparison. Projection ORDER is not
-/// compared: `SELECT *` leaves it to the implementation, and the row maps this harness compares
-/// are keyed by variable name, so order cannot affect any verdict it reaches.
-///
-/// The agreed header, not the bound pairs of the returned rows, is the right set for
-/// [`is_total_order`]. The rows reaching that decision have already been SLICED by
-/// `LIMIT`/`OFFSET`, so a projected variable that happens to be unbound in every SURVIVING row
-/// has vanished from them — even though it may be bound, to different values, on the tied
-/// candidate rows the window chose between. Reading coverage off the sliced rows would
-/// therefore call such a window "totally ordered" and value-compare a row choice SPARQL leaves
-/// implementation-defined, recording a non-testable case as a passing value comparison.
-///
-/// The bound pairs are folded in afterwards only as a defensive consistency check — a row
-/// binding a variable its own header omits is an engine defect this comparator has no verdict
-/// for, and widening the coverage set can only route MORE windows to the honest
-/// `skipped(row-choice)` bucket, never fewer.
-fn result_vars(a: &Answer, b: &Answer) -> Result<BTreeSet<String>, String> {
-    let header = |ans: &Answer| -> BTreeSet<String> { ans.vars.iter().cloned().collect() };
-    let (ha, hb) = (header(a), header(b));
-    if ha != hb {
-        let only = |x: &BTreeSet<String>, y: &BTreeSet<String>| -> Vec<String> {
-            x.difference(y).cloned().collect()
-        };
-        return Err(format!(
-            "result HEADER differs (sparq {:?} / oxigraph {:?})\n  only in sparq: {:?}\n  \
-             only in oxi  : {:?}",
-            a.vars,
-            b.vars,
-            only(&ha, &hb),
-            only(&hb, &ha)
-        ));
-    }
-    Ok(ha
-        .into_iter()
-        .chain(
-            a.rows
+/// sparq is the engine under test. Its internal count and serialization checks stay separate.
+fn sparq_answer(g: &sparq_core::Graph, q: &str) -> Result<Answer, String> {
+    Ok(match query_form(q) {
+        Form::Ask => Answer::Boolean(sparq_engine::ask(g, q)?),
+        Form::Graph => Answer::Graph(
+            sparq_engine::construct_or_describe(g, q)?
                 .iter()
-                .chain(&b.rows)
-                .flat_map(|sol| sol.keys().cloned()),
-        )
-        .collect())
-}
-
-/// Is the sort key TOTAL over the projection — i.e. does it cover every variable either engine
-/// projects (see [`result_vars`])?
-///
-/// If it does, any two rows in the same sort-key-equivalence class agree on every projected
-/// variable and are therefore the SAME row, so WHICH of them a `LIMIT` / `OFFSET` window keeps
-/// cannot change the answer: the windowed result becomes a function of the query and the full
-/// value-level comparison applies (§2.2 of the design record — the "total tiebreaker" option).
-/// An empty sort key over a non-empty projection is not total.
-fn is_total_order(sort_vars: &[String], projected: &BTreeSet<String>) -> bool {
-    !projected.is_empty() && projected.iter().all(|v| sort_vars.contains(v))
-}
-
-/// One engine's `SELECT` answer in the neutral model: the solution SEQUENCE with its ORDER
-/// preserved, because the `ORDER BY` comparison needs it (the multiset comparator does not
-/// care, and sorts internally).
-type Solutions = Vec<Solution>;
-
-/// One engine's `SELECT` answer together with its result HEADER.
-///
-/// The header is carried alongside the rows because it is the only place a
-/// PROJECTED-BUT-UNBOUND variable survives: such a variable is invisible in `rows`, yet it can
-/// still distinguish the tied candidate rows a `LIMIT` window chose between, so
-/// [`is_total_order`] must see it. See [`result_vars`].
-struct Answer {
-    /// Every variable the engine reports in the result header, in projection order.
-    vars: Vec<String>,
-    /// The solutions, in the order the engine produced them.
-    rows: Solutions,
-}
-
-/// sparq's `SELECT` answer, bridged into the neutral model. `None` when sparq declines the
-/// query (an unsupported surface — fair to skip; a WRONG ANSWER is not).
-fn sparq_solutions(g: &sparq_core::Graph, q: &str) -> Option<Answer> {
-    let r = sparq_engine::query(g, q).ok()?;
-    Some(Answer {
-        vars: r.vars.iter().map(|v| v.as_str().to_string()).collect(),
-        rows: r
-            .rows
-            .iter()
-            .map(|row| {
-                neutral_solution(
-                    r.vars
-                        .iter()
-                        .zip(row.iter())
-                        .filter_map(|(v, t)| t.as_ref().map(|t| (v.as_str(), t))),
-                )
-            })
-            .collect(),
-    })
-}
-
-/// Oxigraph's `SELECT` answer, bridged into the neutral model. `None` when the query did not
-/// produce a solution sequence (an `ASK` / `CONSTRUCT`, which the form dispatch routes
-/// elsewhere) or a solution failed to decode.
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn oxi_solutions(store: &Store, q: &str) -> Option<Answer> {
-    match store.query(q).ok()? {
-        oxigraph::sparql::QueryResults::Solutions(s) => {
-            // The header must be read BEFORE the iterator is consumed.
-            let vars: Vec<String> = s.variables().iter().map(|v| v.as_str().to_string()).collect();
-            let mut rows: Solutions = Vec::new();
-            for sol in s {
-                let sol = sol.ok()?;
-                rows.push(neutral_solution(sol.iter().map(|(v, t)| (v.as_str(), t))));
-            }
-            Some(Answer { vars, rows })
-        }
-        _ => None,
-    }
-}
-
-/// What the value-level cross-oracle comparison actually DID for one case. Every variant gets
-/// its OWN counter in the summary line, because these outcomes mean different things: a
-/// row-choice skip is a case that is not value-differential-testable at all, whereas a triage
-/// outcome is an answer nobody compared. Folding them together would report a coverage gap as
-/// if it were the documented non-testable case.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Compared {
-    /// `SELECT` without a modelled `ORDER BY`: the solution MULTISET was compared.
-    Multiset,
-    /// `SELECT … ORDER BY`: compared up to permutation within each sort-key-equivalence class.
-    Ordered,
-    /// `SELECT` projecting a blank node: compared up to blank-node ISOMORPHISM (RDFC-1.0), and
-    /// under a modelled `ORDER BY` also in order (blank nodes masked).
-    Isomorphic,
-    /// `ASK`: the boolean itself was compared.
-    AskBoolean,
-    /// `CONSTRUCT` / `DESCRIBE`: the canonical triple SET was compared.
-    GraphIsomorphic,
-    /// `LIMIT` / `OFFSET` without a total order over the projected variables — cardinality-only
-    /// BY DESIGN, since SPARQL leaves the row CHOICE arbitrary there.
-    SkippedRowChoice,
-    /// An engine declined the query, or its answer was not the expected result form: nothing
-    /// was compared (the caller counts this as `skipped(unsupported)`).
-    Unsupported,
-    /// RDFC-1.0 canonical labelling DECLINED — an RDF-1.2 triple term (which the RDFC-1.0
-    /// implementation has no model for), a non-RDF term, or the HNDQ call limit on a poison
-    /// graph. Counted triage carrying the reason; NEVER read as agreement.
-    TriageIso(String),
-}
-
-/// The value-canonical `(variable, key)` pairs `sparq-difftest`'s comparators key a solution
-/// on, rendered for the repro message — so the printed diff is stated in exactly the terms the
-/// verdict was reached in.
-fn solution_keys(sol: &Solution) -> Vec<(String, String)> {
-    sol.iter()
-        .map(|(v, t)| (v.clone(), canonical_key(t)))
-        .collect()
-}
-
-/// The first solution present in `a` but not in `b` **as a multiset**, for the repro message.
-fn first_extra_row(a: &Solutions, b: &Solutions) -> Option<String> {
-    let mut rest: Vec<Vec<(String, String)>> = b.iter().map(solution_keys).collect();
-    for sol in a {
-        let key = solution_keys(sol);
-        match rest.iter().position(|r| *r == key) {
-            Some(i) => {
-                rest.remove(i);
-            }
-            None => return Some(format!("{key:?}")),
-        }
-    }
-    None
-}
-
-/// A repro-sized multiset diff: the row counts plus one row unique to each side.
-fn multiset_detail(what: &str, sparq: &Solutions, oxi: &Solutions) -> String {
-    format!(
-        "{what} (sparq {} rows / oxi {} rows)\n  only in sparq: {}\n  only in oxi  : {}",
-        sparq.len(),
-        oxi.len(),
-        first_extra_row(sparq, oxi).unwrap_or_else(|| "-".to_string()),
-        first_extra_row(oxi, sparq).unwrap_or_else(|| "-".to_string())
-    )
-}
-
-/// A repro-sized `ORDER BY` diff. The multisets may well AGREE here (the divergence being the
-/// ORDER alone), so the first row whose sort key differs is named explicitly.
-fn order_detail(sparq: &Solutions, oxi: &Solutions, sort_vars: &[&str]) -> String {
-    let keys = |rows: &Solutions| -> Vec<Vec<Option<String>>> {
-        rows.iter()
-            .map(|sol| {
-                sort_vars
-                    .iter()
-                    .map(|v| sol.get(*v).map(canonical_key))
-                    .collect()
-            })
-            .collect()
-    };
-    let (ka, kb) = (keys(sparq), keys(oxi));
-    let at = match ka.iter().zip(&kb).position(|(a, b)| a != b) {
-        Some(i) => format!("; first differing sort key at row {i}: sparq={:?} oxi={:?}", ka[i], kb[i]),
-        None => String::new(),
-    };
-    multiset_detail(
-        &format!("ORDER BY result differs (sort key {sort_vars:?}{at})"),
-        sparq,
-        oxi,
-    )
-}
-
-/// FULL-BINDING differential for a `SELECT`: sparq's complete solution multiset — or, under
-/// `ORDER BY`, its sort-key-equivalence-class-respecting sequence — must equal Oxigraph's.
-/// Every projected binding, duplicates included, not merely the CARDINALITY: the count
-/// differential alone cannot see a same-cardinality WRONG ANSWER (a path landing on the wrong
-/// endpoints, a `COUNT` / `MIN` / `MAX` off by one, a `BIND` / `VALUES` / sub-select binding
-/// the wrong term), which is exactly what the `path`, `aggregate`, `subquery`, `values` and
-/// `bind` categories generate.
-fn compare_select(g: &sparq_core::Graph, store: &Store, q: &str) -> Result<Compared, String> {
-    let (Some(sparq), Some(oxi)) = (sparq_solutions(g, q), oxi_solutions(store, q)) else {
-        return Ok(Compared::Unsupported);
-    };
-    compare_answers(&sparq, &oxi, q)
-}
-
-/// The comparison itself, on the two answers already bridged into the neutral model — split out
-/// so it can be driven from a hand-built pair (which is the only way to state a HEADER defect:
-/// a real engine will not produce one on demand).
-fn compare_answers(sparq: &Answer, oxi: &Answer, q: &str) -> Result<Compared, String> {
-    // The header is part of the answer: check it FIRST, so a projected-variable disagreement is
-    // a mismatch rather than something the window classification or the row comparison — both
-    // of which see only bound pairs — silently accepts. See [`result_vars`].
-    let projected = result_vars(sparq, oxi)?;
-    // A sort variable OUTSIDE the projection cannot be read off the compared rows, so its
-    // equivalence classes are not computable here — treat the clause as unmodelled and fall
-    // back to the (always-sound) order-insensitive comparison rather than guess.
-    let sort_vars = order_by_vars(q).filter(|vs| vs.iter().all(|v| projected.contains(v)));
-    let windowed = q.contains("LIMIT") || q.contains("OFFSET");
-    let total = sort_vars
-        .as_ref()
-        .is_some_and(|vs| is_total_order(vs, &projected));
-    if windowed && !total {
-        return Ok(Compared::SkippedRowChoice);
-    }
-    let (sparq, oxi) = (&sparq.rows, &oxi.rows);
-    // Blank-node labels are engine-local, so a bnode-bearing answer is comparable only up to a
-    // bijection. RDFC-1.0 canonicalises the whole TABLE at once (so identity shared between
-    // rows is part of what is compared), which necessarily discards row ORDER; an ordered
-    // answer then has its order checked separately, over the rows with every blank node
-    // masked to one placeholder (SPARQL leaves the order AMONG blank nodes undefined, so two
-    // bnode keys form one tie class; everything else must line up).
-    if solutions_have_blank_nodes(sparq) || solutions_have_blank_nodes(oxi) {
-        return match solutions_isomorphic(sparq, oxi) {
-            Ok(true) => match &sort_vars {
-                Some(vs) if !vs.is_empty() => {
-                    let refs: Vec<&str> = vs.iter().map(String::as_str).collect();
-                    let (ms, mo) = (mask_blank_nodes(sparq, &refs), mask_blank_nodes(oxi, &refs));
-                    if order_by_equal(&ms, &mo, &refs) {
-                        Ok(Compared::Isomorphic)
-                    } else {
-                        Err(order_detail(&ms, &mo, &refs))
-                    }
-                }
-                _ => Ok(Compared::Isomorphic),
-            },
-            Ok(false) => Err(multiset_detail(
-                "solution table is NOT isomorphic (no bijection of the blank nodes matches it)",
-                sparq,
-                oxi,
-            )),
-            Err(e) => Ok(Compared::TriageIso(e.to_string())),
-        };
-    }
-    match &sort_vars {
-        Some(vs) if !vs.is_empty() => {
-            let refs: Vec<&str> = vs.iter().map(String::as_str).collect();
-            if order_by_equal(sparq, oxi, &refs) {
-                Ok(Compared::Ordered)
-            } else {
-                Err(order_detail(sparq, oxi, &refs))
-            }
-        }
-        _ => {
-            if multiset_equal(sparq, oxi) {
-                Ok(Compared::Multiset)
-            } else {
-                Err(multiset_detail("solution MULTISET differs", sparq, oxi))
-            }
-        }
-    }
-}
-
-/// `rows` with every blank node (including inside triple terms) replaced by one placeholder,
-/// for the ORDER check of a bnode-bearing answer whose identity was already checked by
-/// isomorphism.
-///
-/// A sort key after one holding a blank node is masked too. Later keys order only rows whose
-/// earlier keys are the SAME term, and two DISTINCT blank nodes have an undefined relative
-/// order, so `[(_:x, 1), (_:y, 2)]` and `[(_:q, 2), (_:p, 1)]` are both correct under
-/// `ORDER BY ?s ?a`. The masking cannot tell same from distinct, so it conservatively stops
-/// checking the order at the first blank-node key of each row.
-fn mask_blank_nodes(rows: &[Solution], sort_vars: &[&str]) -> Vec<Solution> {
-    use sparq_difftest::Term as T;
-    fn mask(t: &T) -> T {
-        match t {
-            T::Blank(_) => T::Blank("b".to_string()),
-            T::Triple(parts) => T::Triple(Box::new([mask(&parts[0]), mask(&parts[1]), mask(&parts[2])])),
-            other => other.clone(),
-        }
-    }
-    fn has_blank(t: &T) -> bool {
-        match t {
-            T::Blank(_) => true,
-            T::Triple(parts) => parts.iter().any(has_blank),
-            _ => false,
-        }
-    }
-    rows.iter()
-        .map(|r| {
-            let mut out: Solution = r.iter().map(|(v, t)| (v.clone(), mask(t))).collect();
-            let first_blank = sort_vars.iter().position(|v| r.get(*v).is_some_and(has_blank));
-            if let Some(i) = first_blank {
-                // A variable that is also an EARLIER key (`ORDER BY ?a ?s ?a`) keeps its value.
-                for v in sort_vars[i + 1..].iter().filter(|v| !sort_vars[..=i].contains(v)) {
-                    out.insert((*v).to_string(), T::Blank("b".to_string()));
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-/// `ASK` differential: the BOOLEAN itself. A cardinality oracle is doubly blind here — it maps
-/// both `true` and `false` to one row — so this is the only sound comparison for the form.
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn compare_ask(g: &sparq_core::Graph, store: &Store, q: &str) -> Result<Compared, String> {
-    let Ok(sparq) = sparq_engine::ask(g, q) else {
-        return Ok(Compared::Unsupported);
-    };
-    let oxi = match store.query(q) {
-        Ok(oxigraph::sparql::QueryResults::Boolean(b)) => b,
-        _ => return Ok(Compared::Unsupported),
-    };
-    if sparq != oxi {
-        return Err(format!("ASK boolean differs: sparq={sparq} oxigraph={oxi}"));
-    }
-    Ok(Compared::AskBoolean)
-}
-
-/// `CONSTRUCT` / `DESCRIBE` differential: the canonical TRIPLE SET, up to blank-node
-/// isomorphism (a constructed graph's bnode labels are engine-local, and `CONSTRUCT`
-/// templates mint fresh ones). A triple COUNT cannot see a graph landing on the wrong triples,
-/// which is the blindness this replaces.
-// clippy: differential oracle pins oxigraph's legacy Store::query semantics
-#[allow(deprecated)]
-fn compare_graph(g: &sparq_core::Graph, store: &Store, q: &str) -> Result<Compared, String> {
-    let Ok(sparq_triples) = sparq_engine::construct_or_describe(g, q) else {
-        return Ok(Compared::Unsupported);
-    };
-    let mut oxi_triples: Vec<[sparq_difftest::Term; 3]> = Vec::new();
-    match store.query(q) {
-        Ok(oxigraph::sparql::QueryResults::Graph(triples)) => {
-            for t in triples {
-                let Ok(t) = t else {
-                    return Ok(Compared::Unsupported);
-                };
-                oxi_triples.push(neutral_triple(&t));
-            }
-        }
-        _ => return Ok(Compared::Unsupported),
-    }
-    let sparq_graph: Vec<[sparq_difftest::Term; 3]> =
-        sparq_triples.iter().map(neutral_triple).collect();
-    match graph_isomorphic(&sparq_graph, &oxi_triples) {
-        Ok(true) => Ok(Compared::GraphIsomorphic),
-        Ok(false) => Err(format!(
-            "CONSTRUCT/DESCRIBE graph differs — no bijection of the blank nodes matches it \
-             (sparq {} triples / oxi {} triples)",
-            sparq_graph.len(),
-            oxi_triples.len()
-        )),
-        Err(e) => Ok(Compared::TriageIso(e.to_string())),
-    }
-}
-
-pub fn run(seed_start: u64, count: u64, category: &str) {
-    // An unknown category would otherwise fall through `gen_query`'s catch-all arm
-    // and quietly fuzz a single BGP shape — i.e. a typo in the CI shard matrix would
-    // report a green shard that never exercised its surface. Fail loudly instead.
-    if category != "all" && !CATEGORIES.contains(&category) {
-        eprintln!(
-            "error: unknown fuzz category {category:?} — known: all, {}",
-            CATEGORIES.join(", ")
-        );
-        std::process::exit(2);
-    }
-    // The adjudicated-divergence allowlist (bench/differential-divergences.json) —
-    // loaded ONCE; the active state is printed so every CI log shows exactly which
-    // classes were skip-with-count vs strict for this run.
-    let allow = DivergenceAllowlist::load();
-    println!(
-        "divergence allowlist ({}): cross-family-eq-type-error={} bnode-iri-inequality={}",
-        allow.source,
-        if allow.cross_family_eq_type_error {
-            "adjudicated (sq-eibog)"
-        } else {
-            "STRICT"
-        },
-        if allow.bnode_iri_inequality {
-            "adjudicated (sq-ai2wa)"
-        } else {
-            "STRICT"
-        },
-    );
-    let mut checked = 0u64;
-    let mut skipped_unsupported = 0u64;
-    let mut adjudicated_cross_family = 0u64;
-    let mut adjudicated_bnode_iri = 0u64;
-    let mut full_mismatch = 0u64;
-    let mut count_mismatch = 0u64;
-    // [OPUS-5] sq-qcnn.5: ONE COUNTER PER `Compared` VARIANT. These outcomes are not
-    // interchangeable — a row-choice skip is a case that is not value-differential-testable at
-    // all, a triage outcome is an answer nobody compared, and the four compared kinds say WHICH
-    // oracle ran — so a run that quietly stopped comparing values shows up as a number rather
-    // than as green.
-    let mut compared_multiset = 0u64;
-    let mut compared_ordered = 0u64;
-    let mut compared_iso = 0u64;
-    let mut compared_ask = 0u64;
-    let mut compared_graph = 0u64;
-    let mut skipped_row_choice = 0u64;
-    let mut skipped_undecoded = 0u64;
-    let mut triage_iso = 0u64;
-    let mut first_repro: Option<String> = None;
-
-    for seed in seed_start..seed_start + count {
-        let mut rng = Rng::new(seed);
-        let ttl = gen_graph(&mut rng);
-        let q = gen_query(&mut rng, category);
-
-        let g = match sparq_core::Graph::load_str(&ttl, "turtle") {
-            Ok(g) => g,
-            Err(e) => {
-                report_repro(
-                    &mut first_repro,
-                    seed,
-                    &q,
-                    &ttl,
-                    &format!("sparq load error: {e}"),
-                );
-                full_mismatch += 1;
-                continue;
-            }
-        };
-        // With SPARQ_FUZZ_COMPRESS=1, validate the BLOCK-COMPRESSED store end-to-end:
-        // identical results to Oxigraph prove the compressed scan path is correct.
-        let g = if std::env::var("SPARQ_FUZZ_COMPRESS").is_ok() {
-            g.into_compressed()
-        } else {
-            g
-        };
-        // With SPARQ_FUZZ_MMAP=1, save the graph and reopen it MEMORY-MAPPED (perms +
-        // numeric cache + the mmap dictionary) — validates the out-of-core read paths
-        // (mmap'd term lookup + materialisation) against Oxigraph. One reused temp dir,
-        // overwritten each seed (the prior `g2` has dropped, releasing its mmaps).
-        let g = if std::env::var("SPARQ_FUZZ_MMAP").is_ok() {
-            let dir = std::env::temp_dir().join(format!("sparq_fuzz_mmap_{}", std::process::id()));
-            g.save(&dir).expect("save");
-            sparq_core::Graph::open(&dir).expect("open")
-        } else {
-            g
-        };
-        // With SPARQ_FUZZ_DICTSPILL=1, REBUILD the store through the spilled-dictionary
-        // external build (`dict-spill`) with a TINY budget — constant dedup-cache epoch
-        // clears and many-run external sorts on every case — and reopen it memory-mapped.
-        // Agreement with Oxigraph over thousands of cases validates the spilled id
-        // assignment + streamed dictionary end-to-end. The parsed graph is re-serialized
-        // to N-Triples (the only format the spill path accepts; the generated Turtle is
-        // triple-term-free, so terms round-trip exactly).
-        let g = if std::env::var("SPARQ_FUZZ_DICTSPILL").is_ok() {
-            let scan = g.store().scan(&[None, None, None]);
-            let mut nt = String::new();
-            for r in scan.rows.iter() {
-                let spo = scan.to_spo(r);
-                nt.push_str(&format!(
-                    "{} {} {} .\n",
-                    g.dict().term(spo[0]),
-                    g.dict().term(spo[1]),
-                    g.dict().term(spo[2])
-                ));
-            }
-            let dir = std::env::temp_dir().join(format!("sparq_fuzz_dsp_{}", std::process::id()));
-            std::fs::remove_dir_all(&dir).ok();
-            let cfg = sparq_core::dictspill::SpillConfig {
-                mem_budget: 1,
-                disk_floor: 0,
-            };
-            sparq_core::Graph::build_external_spill(nt.as_bytes(), "ntriples", &dir, 64, &cfg)
-                .expect("dict-spill build");
-            sparq_core::Graph::open(&dir).expect("open")
-        } else {
-            g
-        };
-        let store = Store::new().unwrap();
-        if let Err(e) = store.load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes()) {
-            // Both engines parse the same Turtle; a divergence here is itself a bug.
-            report_repro(
-                &mut first_repro,
-                seed,
-                &q,
-                &ttl,
-                &format!("oxigraph load error: {e}"),
-            );
-            full_mismatch += 1;
-            continue;
-        }
-
-        // [OPUS-5] sq-qcnn.5: the RESULT FORM decides which comparison is SOUND, so it is
-        // dispatched FIRST. `ASK` and `CONSTRUCT`/`DESCRIBE` are compared by VALUE — the
-        // boolean itself, the canonical triple set — and never enter the cardinality flow,
-        // where an `ASK` would collapse to "one row" whatever it answered and a graph to a
-        // triple tally. [SONNET-4.6] sq-qcnn.6 landed the generator side: the `ask` and
-        // `construct` categories now emit those two forms, so this dispatch is live rather
-        // than merely wired, and `expected_form` (in the tests) pins which category reaches
-        // which comparator.
-        let form = query_form(&q);
-        if form != Form::Select {
-            let outcome = if form == Form::Ask {
-                compare_ask(&g, &store, &q)
-            } else {
-                compare_graph(&g, &store, &q)
-            };
-            match outcome {
-                Ok(Compared::Unsupported) => skipped_unsupported += 1,
-                Ok(Compared::AskBoolean) => {
-                    checked += 1;
-                    compared_ask += 1;
-                }
-                Ok(Compared::GraphIsomorphic) => {
-                    checked += 1;
-                    compared_graph += 1;
-                }
-                Ok(Compared::TriageIso(why)) => {
-                    checked += 1;
-                    triage_iso += 1;
-                    eprintln!("TRIAGE-ISO seed={seed} {why}");
-                }
-                Ok(other) => unreachable!("{other:?} is not an ASK/graph outcome"),
-                Err(detail) => {
-                    checked += 1;
-                    full_mismatch += 1;
-                    report_repro(&mut first_repro, seed, &q, &ttl, &detail);
-                }
-            }
-            continue;
-        }
-
-        let oxi = match oxi_count(&store, &q) {
-            Ok(n) => n,
-            Err(_) => {
-                skipped_unsupported += 1;
-                continue;
-            }
-        };
-
-        let sparq_full = match sparq_engine::query(&g, &q) {
-            Ok(r) => r.len(),
-            Err(_) => {
-                // sparq doesn't support this surface — fair to skip (not a wrong answer).
-                skipped_unsupported += 1;
-                continue;
-            }
-        };
-        checked += 1;
-
-        if sparq_full != oxi {
-            // Before flagging, consult the ADJUDICATED divergence classes loaded from
-            // bench/differential-divergences.json (a class absent from that file
-            // keeps the strict differential — the file is the source of truth).
-            //
-            // sq-eibog (cross-family `=`/`!=` type error) is NOT a blind skip: if
-            // this is a constant equality filter over the mixed column, re-derive the
-            // SPEC-CORRECT count and flag only when sparq disagrees with THAT (a
-            // genuine bug), not with Oxigraph's lenient count. Any non-equality shape
-            // has `spec_filter_count == None` and keeps the strict differential.
-            let spec = if allow.cross_family_eq_type_error {
-                spec_filter_count(&store, &q)
-            } else {
-                None
-            };
-            match spec {
-                Some(spec) if sparq_full == spec => {
-                    // sparq matches the spec; Oxigraph is lenient here — the
-                    // adjudicated sq-eibog class. Skip WITH COUNT (summary line).
-                    adjudicated_cross_family += 1;
-                }
-                Some(spec) => {
-                    full_mismatch += 1;
-                    report_repro(
-                        &mut first_repro,
-                        seed,
-                        &q,
-                        &ttl,
-                        &format!(
-                            "sparq query().len()={sparq_full} != SPEC-correct={spec} \
-                             (oxigraph={oxi}, lenient cross-family =/!=)"
-                        ),
-                    );
-                }
-                None if allow.bnode_iri_inequality && is_bnode_iri_inequality(&store, &q) => {
-                    // sq-ai2wa: bnode-vs-IRI `=`/`!=` — adjudicated identity-vs-type-
-                    // error ambiguity. Skip WITH COUNT (inert for this generator; see
-                    // the JSON entry).
-                    adjudicated_bnode_iri += 1;
-                }
-                None => {
-                    full_mismatch += 1;
-                    report_repro(
-                        &mut first_repro,
-                        seed,
-                        &q,
-                        &ttl,
-                        &format!("sparq query().len()={sparq_full} != oxigraph={oxi}"),
-                    );
-                }
-            }
-        }
-
-        // FULL-BINDING differential — the answer VALUES, not just how many there are.
-        // `compare_select` picks the comparator the query's shape makes sound: the solution
-        // MULTISET, or — under `ORDER BY` — equality up to permutation within each
-        // sort-key-equivalence class, or blank-node isomorphism.
-        //
-        // Run only when the two cardinalities already agree: a cardinality difference has just
-        // been adjudicated above (the sq-eibog / sq-ai2wa classes differ in COUNT, so
-        // re-reporting them here would double-count one divergence), and a genuine count
-        // mismatch has already been reported.
-        if sparq_full == oxi {
-            match compare_select(&g, &store, &q) {
-                Ok(Compared::Multiset) => compared_multiset += 1,
-                Ok(Compared::Ordered) => compared_ordered += 1,
-                Ok(Compared::Isomorphic) => compared_iso += 1,
-                Ok(Compared::SkippedRowChoice) => skipped_row_choice += 1,
-                // Both engines just answered this query (the cardinality differential above
-                // needed both answers), so reaching here means an answer could not be DECODED
-                // into the neutral model — its own anomaly, kept out of the row-choice bucket
-                // so it can never be mistaken for the documented non-testable case.
-                Ok(Compared::Unsupported) => skipped_undecoded += 1,
-                Ok(Compared::TriageIso(why)) => {
-                    triage_iso += 1;
-                    eprintln!("TRIAGE-ISO seed={seed} {why}");
-                }
-                Ok(other) => unreachable!("{other:?} is not a SELECT outcome"),
-                Err(detail) => {
-                    full_mismatch += 1;
-                    report_repro(&mut first_repro, seed, &q, &ttl, &detail);
-                }
-            }
-        }
-
-        // JSON-path differential: serialising directly from ids (query_json, incl. the
-        // streaming single-pattern / 2-pattern-join paths) must yield the SAME multiset
-        // of bindings as building the QueryResult then serialising. Order-independent.
-        if let Ok(qj) = sparq_engine::query_json(&g, &q) {
-            let via_result =
-                sparq_engine::json::to_sparql_json(&sparq_engine::query(&g, &q).unwrap());
-            if bindings_multiset(&qj) != bindings_multiset(&via_result) {
-                full_mismatch += 1;
-                report_repro(
-                    &mut first_repro,
-                    seed,
-                    &q,
-                    &ttl,
-                    "query_json bindings multiset != to_sparql_json(query())",
-                );
-            }
-        }
-
-        // Count-path differential: the lazy/count-only count must equal the
-        // materialized solution count.
-        if let Ok(c) = sparq_engine::count(&g, &q) {
-            if c != sparq_full {
-                count_mismatch += 1;
-                report_repro(
-                    &mut first_repro,
-                    seed,
-                    &q,
-                    &ttl,
-                    &format!("sparq count()={c} != sparq query().len()={sparq_full}"),
-                );
-            }
-        }
-    }
-
-    // [OPUS-5] sq-qcnn.5: one field per `Compared` variant, so the log records WHICH
-    // value-level oracle ran on how many cases — not merely that "bindings" were checked.
-    let value_compared =
-        compared_multiset + compared_ordered + compared_iso + compared_ask + compared_graph;
-    println!(
-        "fuzz[{category}] seeds {seed_start}..{} : checked={checked} skipped(unsupported)={skipped_unsupported} \
-         value_compared={value_compared} compared(multiset)={compared_multiset} \
-         compared(order-by)={compared_ordered} compared(iso)={compared_iso} \
-         compared(ask)={compared_ask} compared(construct)={compared_graph} \
-         skipped(row-choice)={skipped_row_choice} skipped(undecoded)={skipped_undecoded} \
-         triage(iso)={triage_iso} \
-         adjudicated(cross-family-eq)={adjudicated_cross_family} adjudicated(bnode-iri)={adjudicated_bnode_iri} \
-         full_mismatch={full_mismatch} count_mismatch={count_mismatch}",
-        seed_start + count
-    );
-    if let Some(r) = first_repro {
-        println!("\nFIRST FAILING CASE:\n{r}");
-        std::process::exit(1);
-    }
-    // NON-VACUITY GUARD (sq-j80vk): a shard that skipped every case as unsupported
-    // compared NOTHING while still reporting success — which is exactly how a
-    // generator regression would hide (each new category is only worth a shard while
-    // both engines actually answer it). A run that asked for seeds and checked none
-    // is a harness failure, not a pass.
-    if count > 0 && checked == 0 {
-        println!(
-            "ERROR: fuzz[{category}] checked 0 of {count} seeds — the differential was \
-             VACUOUS (every generated query was rejected by an engine)."
-        );
-        std::process::exit(1);
-    }
-    // VALUE-LEVEL NON-VACUITY GUARD (sq-qcnn.5). `checked` counts CARDINALITY comparisons; a
-    // run can have plenty of those and still never compare a VALUE — which is exactly the
-    // blindness this wiring removes, and it would report green. Every category emits at least
-    // one value-comparable shape (`limit`'s window carries a total tiebreaker on half its
-    // draws), so a substantial run with zero value comparisons is a harness regression.
-    // Gated on a sample big enough for the per-category shape mix to show up, so a deliberate
-    // one-seed repro run is never failed by it.
-    const VALUE_VACUITY_FLOOR: u64 = 20;
-    if checked >= VALUE_VACUITY_FLOOR && value_compared == 0 {
-        println!(
-            "ERROR: fuzz[{category}] compared {checked} CARDINALITIES and zero VALUES — the \
-             value-level differential was VACUOUS (a same-cardinality wrong answer would have \
-             passed)."
-        );
-        std::process::exit(1);
-    }
-}
-
-/// Parses SPARQL-JSON results into a canonical, order-independent multiset of bindings
-/// (each binding's keys sorted; the rows sorted) so two serialisations can be compared
-/// regardless of row / key order.
-fn bindings_multiset(json: &str) -> Vec<String> {
-    let v: serde_json::Value = serde_json::from_str(json).expect("valid SPARQL JSON");
-    let mut rows: Vec<String> = v["results"]["bindings"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|b| {
-                    let mut kv: Vec<(String, String)> = b
-                        .as_object()
-                        .unwrap()
-                        .iter()
-                        .map(|(k, val)| (k.clone(), val.to_string()))
-                        .collect();
-                    kv.sort();
-                    format!("{kv:?}")
+                .map(neutral_triple)
+                .collect(),
+        ),
+        Form::Select => {
+            let result = sparq_engine::query(g, q)?;
+            let vars = result.vars.iter().map(|v| v.as_str().to_string()).collect();
+            let rows = result
+                .rows
+                .iter()
+                .map(|row| {
+                    neutral_solution(
+                        result
+                            .vars
+                            .iter()
+                            .zip(row)
+                            .filter_map(|(v, t)| t.as_ref().map(|t| (v.as_str(), t))),
+                    )
                 })
-                .collect()
-        })
-        .unwrap_or_default();
-    rows.sort();
-    rows
-}
-
-fn report_repro(slot: &mut Option<String>, seed: u64, q: &str, ttl: &str, msg: &str) {
-    // One line per failing seed (machine-greppable), so differential runs across harness
-    // MODES (baseline / mmap / compress / dict-spill) can compare failing-seed SETS, not
-    // just counts — a mode is clean iff its set equals the baseline's.
-    eprintln!("MISMATCH seed={seed}");
-    if slot.is_none() {
-        *slot = Some(format!(
-            "seed={seed}\n{msg}\n--- query ---\n{q}\n--- graph ---\n{ttl}"
-        ));
-    }
+                .collect();
+            Answer::Solutions(Table { vars, rows })
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2196,9 +922,83 @@ mod tests {
     //! `=`/`!=`-over-mixed-literals class must be adjudicated against the SPARQL 1.1
     //! spec, NOT against Oxigraph's lenient cross-family reading. Anchored on the
     //! reproducing fuzz cases AND the W3C `sparql10/expr-equals` data.
+    use super::oracle::Oxigraph;
     use super::*;
     use crate::neutral::neutral_term;
     use oxigraph::model::{Literal, NamedNode, Term};
+    use oxigraph::store::Store;
+    use sparq_difftest::answer::{Compared, Table as Answer};
+    use sparq_difftest::filter::{filter_equality, Equality};
+    use sparq_difftest::multiset::rdf_multiset_equal;
+    use sparq_difftest::{
+        canonical_key, graph_isomorphic, multiset_equal, order_by_equal,
+        solutions_have_blank_nodes, solutions_isomorphic, Solution,
+    };
+
+    type Solutions = Vec<Solution>;
+
+    fn sparq_solutions(g: &sparq_core::Graph, q: &str) -> Option<Table> {
+        match sparq_answer(g, q).ok()? {
+            super::Answer::Solutions(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    fn oxi_solutions(store: &Store, q: &str) -> Option<Table> {
+        match Oxigraph::query(store, q).ok()? {
+            super::Answer::Solutions(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    fn oxi_count(store: &Store, q: &str) -> Result<usize, String> {
+        oxi_solutions(store, q)
+            .map(|t| t.rows.len())
+            .ok_or_else(|| "expected SELECT".into())
+    }
+
+    fn compare_pair(g: &sparq_core::Graph, store: &Store, q: &str) -> Result<Compared, String> {
+        let a = sparq_answer(g, q)?;
+        let b = Oxigraph::query(store, q).map_err(|e| format!("{e:?}"))?;
+        a.compare(
+            &b,
+            &order_by_vars(q).unwrap_or_default(),
+            q.contains("LIMIT") || q.contains("OFFSET"),
+        )
+    }
+
+    fn compare_answers(a: &Table, b: &Table, q: &str) -> Result<Compared, String> {
+        a.compare(
+            b,
+            &order_by_vars(q).unwrap_or_default(),
+            q.contains("LIMIT") || q.contains("OFFSET"),
+        )
+    }
+
+    fn spec_filter_count(data: &str, q: &str) -> Option<usize> {
+        Some(review::derive(data, q)?.expected.rows.len())
+    }
+
+    fn spec_eq(a: &Term, b: &Term) -> Option<bool> {
+        match filter_equality(&neutral_term(a), &neutral_term(b))? {
+            Equality::Value(v) => Some(v),
+            Equality::CrossFamily => None,
+        }
+    }
+
+    fn numeric_eq_exact(a: &str, b: &str) -> Option<bool> {
+        let n = |x: &str| {
+            num(
+                if x.contains(['e', 'E']) {
+                    "double"
+                } else {
+                    "decimal"
+                },
+                x,
+            )
+        };
+        spec_eq(&n(a), &n(b))
+    }
 
     fn xsd(t: &str) -> NamedNode {
         NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{t}")).unwrap()
@@ -2372,7 +1172,7 @@ ex:n13 ex:val 7 .
             .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
             .unwrap();
         let oxi = oxi_count(&store, q).unwrap();
-        let spec = spec_filter_count(&store, q).expect("recognised equality filter");
+        let spec = spec_filter_count(ttl, q).expect("recognised equality filter");
         assert_eq!(spec, 2, "only the two plain strings survive != \"s2\"");
         assert_eq!(sparq_n, 2, "sparq is spec-correct");
         assert_eq!(oxi, 8, "oxigraph is lenient (keeps the 6 numeric rows)");
@@ -2396,7 +1196,7 @@ ex:n13 ex:val 7 .
         store
             .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
             .unwrap();
-        let spec = spec_filter_count(&store, q).unwrap();
+        let spec = spec_filter_count(ttl, q).unwrap();
         assert_eq!(spec, 0);
         assert_eq!(sparq_n, 0);
         assert_eq!(oxi_count(&store, q).unwrap(), 3, "oxigraph keeps all 3");
@@ -2421,7 +1221,7 @@ ex:n4 ex:val "s2" .
         store
             .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
             .unwrap();
-        let spec = spec_filter_count(&store, q).unwrap();
+        let spec = spec_filter_count(ttl, q).unwrap();
         // 47 == 47 (int) and 47 == "47"^^xsd:int → those two are FALSE for !=; 7 → TRUE;
         // "s1"/"s2" → type error (dropped). So exactly 1 row survives (the `7`).
         assert_eq!(spec, 1);
@@ -2441,86 +1241,8 @@ ex:n4 ex:val "s2" .
             .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
             .unwrap();
         // Pure-string column: spec and oxigraph AGREE (2), so no leniency to absorb.
-        assert_eq!(spec_filter_count(&store, q).unwrap(), 2);
+        assert_eq!(spec_filter_count(ttl, q).unwrap(), 2);
         assert_eq!(oxi_count(&store, q).unwrap(), 2);
-    }
-
-    /// The COMMITTED allowlist (bench/differential-divergences.json) must parse and
-    /// enable exactly the adjudicated classes — pins the JSON ids ⟷ this comparator's
-    /// detectors so neither can drift silently (sq-0iqzw). [FABLE-5]
-    #[test]
-    fn committed_allowlist_enables_exactly_the_adjudicated_classes() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../bench/differential-divergences.json"
-        );
-        let s = std::fs::read_to_string(path).expect("committed allowlist readable");
-        let a = DivergenceAllowlist::from_json(&s, path);
-        assert!(a.cross_family_eq_type_error, "sq-eibog class must be listed");
-        assert!(a.bnode_iri_inequality, "sq-ai2wa class must be listed");
-        // …and the file lists NOTHING this comparator lacks a detector for (an
-        // undetectable entry would be a claimed-but-unenforced allowlisting).
-        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-        for c in v["classes"].as_array().expect("classes array") {
-            let id = c["id"].as_str().expect("string id");
-            assert!(
-                // `update-*` classes belong to update_fuzz.rs, whose own
-                // committed-allowlist test pins them the same way.
-                id.starts_with("update-")
-                    || ["cross-family-eq-type-error", "bnode-iri-inequality"].contains(&id),
-                "class {id:?} in the committed file has no detector in fuzz.rs"
-            );
-            assert!(
-                c["bead"].as_str().is_some_and(|b| b.starts_with("sq-")),
-                "class {id:?} must cite its adjudication bead"
-            );
-        }
-    }
-
-    /// An empty / malformed / unknown-id allowlist means STRICT — the FILE, not this
-    /// binary, is the source of truth for what is adjudicated; anything the file
-    /// does not (recognisably) list fails the differential again.
-    #[test]
-    fn empty_or_malformed_allowlist_is_strict() {
-        let a = DivergenceAllowlist::from_json(r#"{"version":1,"classes":[]}"#, "test");
-        assert!(!a.cross_family_eq_type_error);
-        assert!(!a.bnode_iri_inequality);
-        let a = DivergenceAllowlist::from_json("not json", "test");
-        assert!(!a.cross_family_eq_type_error && !a.bnode_iri_inequality);
-        // An unknown id is ignored (no detector => that class stays strict), while a
-        // recognised sibling entry still applies.
-        let a = DivergenceAllowlist::from_json(
-            r#"{"classes":[{"id":"some-future-class"},{"id":"bnode-iri-inequality"}]}"#,
-            "test",
-        );
-        assert!(!a.cross_family_eq_type_error);
-        assert!(a.bnode_iri_inequality);
-    }
-
-    /// sq-ai2wa detector: fires ONLY for a bnode-vs-IRI `=`/`!=` pairing (the narrow
-    /// adjudicated class), never for literal comparisons (those are sq-eibog's spec
-    /// sub-oracle or a genuine bug) and never for non-equality shapes.
-    #[test]
-    fn bnode_iri_detector_is_narrow() {
-        let ttl = "@prefix ex: <http://ex/> .\nex:n0 ex:val _:b0 .\nex:n1 ex:val \"s1\" .\n";
-        let store = Store::new().unwrap();
-        store
-            .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
-            .unwrap();
-        let q_iri =
-            "PREFIX ex: <http://ex/>\nSELECT ?s WHERE { ?s ex:val ?v FILTER(?v != ex:n0) }";
-        assert!(
-            is_bnode_iri_inequality(&store, q_iri),
-            "bnode-vs-IRI != must be detected"
-        );
-        let q_str =
-            "PREFIX ex: <http://ex/>\nSELECT ?s WHERE { ?s ex:val ?v FILTER(?v != \"s2\") }";
-        assert!(
-            !is_bnode_iri_inequality(&store, q_str),
-            "a literal RHS is NOT the sq-ai2wa class"
-        );
-        let q_range = "PREFIX ex: <http://ex/>\nSELECT ?s WHERE { ?s ex:age ?a FILTER(?a > 3) }";
-        assert!(!is_bnode_iri_inequality(&store, q_range));
     }
 
     // ── sq-j80vk: invariants of the EXPANDED generator surface ──────────────────
@@ -2545,7 +1267,7 @@ ex:n4 ex:val "s2" .
     /// makes on `query_form` before choosing a comparator. Written as data rather than
     /// derived from a generated query, so a category that CHANGED form (and so changed
     /// which oracle judges it) fails `generator_invariants_hold_for_every_category`
-    /// instead of silently moving to another comparator. [SONNET-4.6] sq-qcnn.6
+    /// instead of silently moving to another comparator. sq-qcnn.6
     fn expected_form(cat: &str) -> Form {
         match cat {
             "ask" => Form::Ask,
@@ -2585,7 +1307,7 @@ ex:n4 ex:val "s2" .
                             panic!("category {cat} seed {seed}: sparq rejected\n{q}\n{e}")
                         });
                         assert_eq!(
-                            compare_ask(&g, &store, &q),
+                            compare_pair(&g, &store, &q),
                             Ok(Compared::AskBoolean),
                             "category {cat} seed {seed}: not compared as a boolean\n{q}"
                         );
@@ -2595,7 +1317,7 @@ ex:n4 ex:val "s2" .
                             panic!("category {cat} seed {seed}: sparq rejected\n{q}\n{e}")
                         });
                         assert_eq!(
-                            compare_graph(&g, &store, &q),
+                            compare_pair(&g, &store, &q),
                             Ok(Compared::GraphIsomorphic),
                             "category {cat} seed {seed}: not compared as a triple set\n{q}"
                         );
@@ -2668,7 +1390,7 @@ ex:n4 ex:val "s2" .
     }
 
     /// The oracle-safety invariants documented on `gen_query`. They are what keeps
-    /// each adjudicated-divergence sub-oracle (`parse_eq_filter` / `spec_filter_count`
+    /// each adjudicated-divergence sub-oracle (`parse_filter` / `spec_filter_count`
     /// for sq-eibog, `order_by_vars`, the sq-ai2wa bnode detector) applicable ONLY to
     /// the shapes it actually models — a category that broke one would manufacture
     /// FALSE mismatches rather than find real ones.
@@ -2685,8 +1407,8 @@ ex:n4 ex:val "s2" .
                          this query\n{q}"
                     );
                 }
-                // [OPUS-5] sq-qcnn.5: `ORDER BY` is no longer confined to the `order`
-                // category — `compare_select` derives the sort-key equivalence classes from
+                // sq-qcnn.5: `ORDER BY` is no longer confined to the `order`
+                // category — `Table::compare` derives the sort-key equivalence classes from
                 // the clause itself. What must hold instead is that `order_by_vars` MODELS
                 // every clause the generator emits: an unmodelled clause silently downgrades
                 // the case to the order-INSENSITIVE multiset comparison, so that shape would
@@ -2696,7 +1418,7 @@ ex:n4 ex:val "s2" .
                     "category {cat}: `order_by_vars` does not model this ORDER BY, so the \
                      case would silently lose its ORDER oracle\n{q}"
                 );
-                // [SONNET-4.6] sq-qcnn.6: the RESULT FORM decides which comparator judges
+                // sq-qcnn.6: the RESULT FORM decides which comparator judges
                 // the case (`run` dispatches on `query_form` before the cardinality flow),
                 // so each category must keep emitting the form `expected_form` records for
                 // it. A category that drifted — an `ask` shape that came out a `SELECT`,
@@ -2724,10 +1446,7 @@ ex:n4 ex:val "s2" .
         }
     }
 
-    /// The nightly shard matrix (`.github/workflows/differential.yml`) must carry ONE
-    /// SHARD PER CATEGORY: running only `all` hides category-dense bugs (that
-    /// workflow's header records the sq-lr2ii case), so a category without its own
-    /// shard gets a fraction of the standing exploration it is supposed to get.
+    /// A mention in a comment or in the other job must not count as a shard.
     #[test]
     fn every_category_has_a_nightly_shard() {
         let path = concat!(
@@ -2735,12 +1454,31 @@ ex:n4 ex:val "s2" .
             "/../../.github/workflows/differential.yml"
         );
         let wf = std::fs::read_to_string(path).expect("differential.yml readable");
-        for cat in CATEGORIES {
-            assert!(
-                wf.contains(&format!("category: {cat},")),
-                "no nightly shard for category {cat:?} in {path}"
-            );
-        }
+        let (matrix, jena) = wf.split_once("\n  jena:\n").expect("Jena job");
+        let mut expected = CATEGORIES.to_vec();
+        expected.sort_unstable();
+        let mut shards: Vec<_> = matrix
+            .lines()
+            .filter_map(|line| {
+                let entry = line.trim().strip_prefix("- { name: ")?;
+                let (name, rest) = entry.split_once(", category: ")?;
+                let (cat, options) = rest.split_once(',')?;
+                if !options.contains("mode: \"\"") {
+                    return None;
+                }
+                assert_eq!(name, cat, "category shard name in {path}");
+                Some(cat)
+            })
+            .collect();
+        shards.sort_unstable();
+        assert_eq!(shards, expected, "Oxigraph matrix in {path}");
+        let (_, list) = jena
+            .split_once("\n          categories=(")
+            .expect("serial categories");
+        let (list, _) = list.split_once(')').unwrap();
+        let mut serial: Vec<_> = list.split_whitespace().collect();
+        serial.sort_unstable();
+        assert_eq!(serial, expected, "two-oracle categories in {path}");
     }
 
     /// sq-avd75: the `antijoin` category exists for ONE reason — to put rewrite (b)
@@ -2800,7 +1538,10 @@ ex:n4 ex:val "s2" .
             }
         }
         assert!(fired > 0, "no seed exercised the REWRITTEN anti-join path");
-        assert!(declined_theta > 0, "no seed exercised the theta DECLINE path");
+        assert!(
+            declined_theta > 0,
+            "no seed exercised the theta DECLINE path"
+        );
         assert!(
             declined_disjoint > 0,
             "no seed exercised the no-shared-variable DECLINE path"
@@ -2840,10 +1581,22 @@ ex:n4 ex:val "s2" .
             ("boolean (canonical false)", &["ex:flag false"]),
             ("boolean (non-canonical 1)", &["ex:flag \"1\"^^xsd:boolean"]),
             ("boolean (non-canonical 0)", &["ex:flag \"0\"^^xsd:boolean"]),
-            ("integer beyond i128::MAX", &["\"170141183460469231731687303715884105728\""]),
-            ("its last-digit twin", &["\"170141183460469231731687303715884105729\""]),
-            ("integer beyond i128::MIN", &["\"-170141183460469231731687303715884105729\""]),
-            ("41-digit integer", &["\"99999999999999999999999999999999999999999\""]),
+            (
+                "integer beyond i128::MAX",
+                &["\"170141183460469231731687303715884105728\""],
+            ),
+            (
+                "its last-digit twin",
+                &["\"170141183460469231731687303715884105729\""],
+            ),
+            (
+                "integer beyond i128::MIN",
+                &["\"-170141183460469231731687303715884105729\""],
+            ),
+            (
+                "41-digit integer",
+                &["\"99999999999999999999999999999999999999999\""],
+            ),
             ("double INF", &["\"INF\"^^xsd:double"]),
             ("double -INF", &["\"-INF\"^^xsd:double"]),
             ("double NaN", &["\"NaN\"^^xsd:double"]),
@@ -2881,7 +1634,10 @@ ex:n4 ex:val "s2" .
                     continue;
                 };
                 let lex = rest.split('"').next().expect("a closing quote");
-                assert!(lex.len() >= 10, "an ex:day lexical starts with a date: {lex}");
+                assert!(
+                    lex.len() >= 10,
+                    "an ex:day lexical starts with a date: {lex}"
+                );
                 match &lex[10..] {
                     "" => bare_date += 1,
                     tail if tail.starts_with('T') => bare_datetime += 1,
@@ -2889,7 +1645,10 @@ ex:n4 ex:val "s2" .
                 }
             }
         }
-        assert!(bare_date > 0, "no BARE (untimezoned) xsd:date was generated");
+        assert!(
+            bare_date > 0,
+            "no BARE (untimezoned) xsd:date was generated"
+        );
         assert!(tz_date > 0, "no TIMEZONED xsd:date was generated");
         assert!(
             bare_datetime > 0,
@@ -2913,27 +1672,22 @@ ex:n4 ex:val "s2" .
         const SEEDS: u64 = 150;
         let mut bound = vec![0u64; COLUMNS.len()];
         let mut lexically_differed = 0u64;
-        // The RAW answer as each store spells it — the pre-canonicalisation view.
-        let raw = |rows: &Solutions| -> BTreeSet<String> {
-            rows.iter().map(|r| format!("{:?}", r)).collect()
-        };
         for seed in 0..SEEDS {
             let ttl = gen_graph(&mut Rng::new(seed));
             let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
             let store = oxi_store(&ttl);
             for (i, col) in COLUMNS.iter().enumerate() {
-                let q =
-                    format!("PREFIX ex: <http://ex/>\nSELECT ?s ?v WHERE {{ ?s ex:{col} ?v }}");
+                let q = format!("PREFIX ex: <http://ex/>\nSELECT ?s ?v WHERE {{ ?s ex:{col} ?v }}");
                 let sparq = sparq_solutions(&g, &q).expect("sparq answers the projection");
                 let oxi = oxi_solutions(&store, &q).expect("oxigraph answers the projection");
                 if !sparq.rows.is_empty() {
                     bound[i] += 1;
                 }
-                if raw(&sparq.rows) != raw(&oxi.rows) {
+                if !rdf_multiset_equal(&sparq.rows, &oxi.rows) {
                     lexically_differed += 1;
                 }
                 assert_eq!(
-                    compare_select(&g, &store, &q),
+                    compare_pair(&g, &store, &q),
                     Ok(Compared::Multiset),
                     "seed {seed}: ex:{col} does not compare equal by VALUE\n{ttl}"
                 );
@@ -2954,16 +1708,16 @@ ex:n4 ex:val "s2" .
         );
         // MUTATION GUARD: equality here is by value, not a blanket pass. Change one bound
         // VALUE and the multiset comparison must fail.
-        let ttl = "@prefix ex: <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+        let ttl =
+            "@prefix ex: <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
                    ex:n0 ex:flag \"1\"^^xsd:boolean .\n";
         let g = sparq_core::Graph::load_str(ttl, "turtle").unwrap();
         let store = oxi_store(ttl);
         let q = "PREFIX ex: <http://ex/>\nSELECT ?v WHERE { ?s ex:flag ?v }";
         let sparq = sparq_solutions(&g, q).unwrap();
         let oxi = oxi_solutions(&store, q).unwrap();
-        assert_ne!(
-            raw(&sparq.rows),
-            raw(&oxi.rows),
+        assert!(
+            !rdf_multiset_equal(&sparq.rows, &oxi.rows),
             "the fixture must be one the two stores spell differently (\"1\" vs \"true\")"
         );
         assert!(multiset_equal(&sparq.rows, &oxi.rows));
@@ -3025,7 +1779,7 @@ ex:n0 ex:age 10 . ex:n1 ex:age 20 . ex:n2 ex:age 30 .
              SELECT ?s (STRLEN(GROUP_CONCAT(STR(?o))) AS ?l) WHERE { ?s ex:p ?o } GROUP BY ?s";
         for q in [singleton, strlen] {
             assert_eq!(
-                compare_select(&g, &store, q),
+                compare_pair(&g, &store, q),
                 Ok(Compared::Multiset),
                 "an order-independent GROUP_CONCAT shape must compare equal\n{q}"
             );
@@ -3065,13 +1819,12 @@ ex:n0 ex:age 10 . ex:n1 ex:age 20 . ex:n2 ex:age 30 .
             .all(|(i, _)| singleton_group || q[..i].ends_with("STRLEN("))
     }
 
-    // ── the VALUE-LEVEL differential (sq-qcnn.5: `compare_select` / `compare_ask` /
-    //    `compare_graph`, all through `sparq-difftest`) ─────────────────────────────
+    // The value-level differential (sq-qcnn.5).
 
     /// A graph with chains (`ex:p`), a value column and names — enough for the
     /// path / aggregate / subquery / values / bind shapes to bind real rows.
     ///
-    /// [SONNET-4.6] sq-qcnn.6: it also carries at least one literal from each typed family the
+    /// sq-qcnn.6: it also carries at least one literal from each typed family the
     /// generator emits, including the lexicals Oxigraph re-canonicalises on load
     /// (`"1"^^xsd:boolean`, `"1.5E3"^^xsd:double`) and the specials, so the `typed`
     /// category is value-compared against real rows here rather than against an
@@ -3133,8 +1886,15 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
 
         // sparq "returns" 3 where the fixture's answer is 4 — one row either way.
         let wrong = vec![nsol(&[("c", nint("3"))])];
-        assert!(!multiset_equal(&wrong, &sparq), "the mutation must change the VALUE");
-        assert_eq!(wrong.len(), sparq.len(), "the mutation preserves cardinality");
+        assert!(
+            !multiset_equal(&wrong, &sparq),
+            "the mutation must change the VALUE"
+        );
+        assert_eq!(
+            wrong.len(),
+            sparq.len(),
+            "the mutation preserves cardinality"
+        );
         assert!(
             !multiset_equal(&wrong, &oxi),
             "a wrong aggregate VALUE at the right cardinality must fail the oracle"
@@ -3163,7 +1923,11 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
             "the mutation must change the VALUE"
         );
         wrong[0].insert("o".to_string(), neutral_term(&redirected));
-        assert_eq!(wrong.len(), sparq.len(), "the mutation preserves cardinality");
+        assert_eq!(
+            wrong.len(),
+            sparq.len(),
+            "the mutation preserves cardinality"
+        );
         assert!(
             !multiset_equal(&wrong, &oxi),
             "a wrong path ENDPOINT at the right cardinality must fail the oracle"
@@ -3181,9 +1945,13 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert_eq!(a.len(), b.len());
         assert!(!multiset_equal(&a, &b));
         // ...and the repro diff names a row unique to each side rather than shrugging.
-        let detail = multiset_detail("solution MULTISET differs", &a, &b);
-        assert!(detail.contains("only in sparq"), "{detail}");
-        assert!(detail.contains("only in oxi"), "{detail}");
+        let table = |rows| Table {
+            vars: vec!["x".into()],
+            rows,
+        };
+        let detail = table(a).compare(&table(b), &[], false).unwrap_err();
+        assert!(detail.contains("only on left"), "{detail}");
+        assert!(detail.contains("only on right"), "{detail}");
     }
 
     /// `order_by_vars` must MODEL exactly the clause shapes the generator emits — plain
@@ -3212,26 +1980,6 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert!(order_by_vars(&q("ORDER BY 3")).is_none());
     }
 
-    /// `is_total_order` decides whether a `LIMIT` window is differential-testable at VALUE
-    /// level: only a sort key covering every PROJECTED variable makes tied rows IDENTICAL
-    /// rows, so that which of them the window keeps cannot change the answer.
-    #[test]
-    fn is_total_order_requires_covering_every_projected_variable() {
-        let projected: BTreeSet<String> = ["a", "o"].iter().map(|s| s.to_string()).collect();
-        assert!(is_total_order(&["a".into(), "o".into()], &projected));
-        assert!(
-            is_total_order(&["o".into(), "a".into(), "s".into()], &projected),
-            "a SUPERSET of the projection is still total over it"
-        );
-        assert!(
-            !is_total_order(&["a".into()], &projected),
-            "a strict SUBSET leaves tie runs whose row choice is arbitrary"
-        );
-        assert!(!is_total_order(&[], &projected), "no ORDER BY is not a total order");
-        // A projection nothing ever binds cannot be ordered totally by an empty key either.
-        assert!(!is_total_order(&[], &BTreeSet::new()));
-    }
-
     /// PREMISE-CORRECTION #2 of `research/differential-testing-value-level.md`, as a mutation
     /// guard. `ORDER BY` is a PARTIAL order: two conformant engines may permute rows that are
     /// tied on every sort key, so element-for-element sequence equality — what the previous
@@ -3256,8 +2004,17 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert!(!order_by_equal(&sparq, &oxi, &["a", "o"]));
         assert!(order_by_equal(&sparq, &sparq, &["a", "o"]));
         // The repro message names the sort key and the first differing row.
-        let detail = order_detail(&sparq, &reordered, &["a"]);
-        assert!(detail.contains("first differing sort key at row 0"), "{detail}");
+        let table = |rows| Table {
+            vars: vec!["a".into(), "o".into()],
+            rows,
+        };
+        let detail = table(sparq)
+            .compare(&table(reordered), &["a".into()], false)
+            .unwrap_err();
+        assert!(
+            detail.contains("first differing sort key at row 0"),
+            "{detail}"
+        );
     }
 
     /// End-to-end on both `order` shapes over a real pair of engines: the total-sort-key shape
@@ -3269,14 +2026,14 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         let store = oxi_store(BINDING_TTL);
         // Total sort key over the projection (+ LIMIT): compared, and windowed.
         let total = "PREFIX ex: <http://ex/>\nSELECT ?a WHERE { ?s ex:age ?a } ORDER BY ?a LIMIT 2";
-        assert_eq!(compare_select(&g, &store, total), Ok(Compared::Ordered));
+        assert_eq!(compare_pair(&g, &store, total), Ok(Compared::Ordered));
         // Subset sort key: `?o` is projected but NOT sorted on, so tie runs on `?a` may
         // permute their `?o` across engines. This fixture happens to give each subject one
         // `ex:p` edge (hence no ties), so the presence of real tie runs is asserted below on
         // the generator's own random graphs, where a subject can have several edges.
         let subset =
             "PREFIX ex: <http://ex/>\nSELECT ?a ?o WHERE { ?s ex:age ?a . ?s ex:p ?o } ORDER BY ?a";
-        assert_eq!(compare_select(&g, &store, subset), Ok(Compared::Ordered));
+        assert_eq!(compare_pair(&g, &store, subset), Ok(Compared::Ordered));
 
         // The GENERATOR's `order` category must produce both shapes, and the subset one must
         // exhibit a real tie run (two rows sharing a sort key) on a healthy share of seeds.
@@ -3298,8 +2055,14 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
                 total_shapes += 1;
             }
         }
-        assert!(total_shapes > 0, "the total-sort-key shape is never generated");
-        assert!(subset_shapes > 0, "the subset-sort-key shape is never generated");
+        assert!(
+            total_shapes > 0,
+            "the total-sort-key shape is never generated"
+        );
+        assert!(
+            subset_shapes > 0,
+            "the subset-sort-key shape is never generated"
+        );
         assert!(
             with_ties * 4 >= subset_shapes,
             "only {with_ties}/{subset_shapes} subset-sort seeds contain a TIE RUN — the \
@@ -3317,14 +2080,14 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         let bare = "PREFIX ex: <http://ex/>\nSELECT * WHERE { ?s ex:p ?o . ?o ex:age ?a } \
                     LIMIT 2 OFFSET 1";
         assert_eq!(
-            compare_select(&g, &store, bare),
+            compare_pair(&g, &store, bare),
             Ok(Compared::SkippedRowChoice),
             "without a total order the surviving rows are not a function of the query"
         );
         let tiebroken = "PREFIX ex: <http://ex/>\nSELECT * WHERE { ?s ex:p ?o . ?o ex:age ?a } \
                          ORDER BY ?s ?o ?a LIMIT 2 OFFSET 1";
         assert_eq!(
-            compare_select(&g, &store, tiebroken),
+            compare_pair(&g, &store, tiebroken),
             Ok(Compared::Ordered),
             "a total tiebreaker determines the window, so the VALUES are comparable"
         );
@@ -3334,7 +2097,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         let partial = "PREFIX ex: <http://ex/>\nSELECT * WHERE { ?s ex:p ?o . ?o ex:age ?a } \
                        ORDER BY ?a LIMIT 2";
         assert_eq!(
-            compare_select(&g, &store, partial),
+            compare_pair(&g, &store, partial),
             Ok(Compared::SkippedRowChoice)
         );
         // The generator emits BOTH shapes for the `limit` category.
@@ -3347,7 +2110,10 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
                 bare_n += 1;
             }
         }
-        assert!(bare_n > 0, "the bare early-termination window is never generated");
+        assert!(
+            bare_n > 0,
+            "the bare early-termination window is never generated"
+        );
         assert!(
             tiebroken_n > 0,
             "the total-tiebreaker window is never generated, so no LIMIT shape is ever \
@@ -3355,7 +2121,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         );
     }
 
-    /// [SONNET-4.6] A window's TOTALITY must be read off the result HEADER, never off the
+    /// A window's TOTALITY must be read off the result HEADER, never off the
     /// bindings of the ALREADY-SLICED rows.
     ///
     /// A projected variable unbound in every SURVIVING row has vanished from those rows — even
@@ -3366,7 +2132,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
     ///
     /// Both halves are asserted: the hand-built pair states that hazard exactly (a surviving
     /// row that dropped the discriminator beside a tied candidate that kept it), and the
-    /// end-to-end fixture then pins the classification `compare_select` actually reaches, on a
+    /// end-to-end fixture then pins the classification `Table::compare` actually reaches, on a
     /// real pair of engines, for a query whose surviving rows leave `?o` unbound.
     #[test]
     fn window_totality_comes_from_the_header_not_the_sliced_rows() {
@@ -3382,26 +2148,12 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
             vars: header(),
             rows: vec![nsol(&[("a", nint("7")), ("o", niri("m2"))])],
         };
-        let sliced: BTreeSet<String> = survivor
-            .rows
-            .iter()
-            .flat_map(|sol| sol.keys().cloned())
-            .collect();
-        // Read off the SLICED rows alone the discriminator has vanished and `ORDER BY ?a`
-        // looks total — the defect. Read off the HEADER it survives, and the window is
-        // correctly refused.
-        assert_eq!(sliced, ["a".to_string()].into_iter().collect());
-        assert!(is_total_order(&["a".to_string()], &sliced));
-        let projected = result_vars(&survivor, &survivor).expect("the headers agree");
+        assert_eq!(survivor.rows[0].len(), 1);
+        assert_eq!(tied_candidate.rows[0].len(), 2);
         assert_eq!(
-            projected,
-            ["a".to_string(), "o".to_string()].into_iter().collect(),
-            "a projected-but-unbound variable must survive in the coverage set"
+            survivor.compare(&tied_candidate, &["a".into()], true),
+            Ok(Compared::SkippedRowChoice)
         );
-        assert!(!is_total_order(&["a".to_string()], &projected));
-        // ...and it survives whether or not the ROWS bind it: coverage comes from the agreed
-        // header, so the survivor's rows dropping `?o` cannot shrink it.
-        assert_eq!(result_vars(&survivor, &tied_candidate), Ok(projected));
 
         // End to end. Both candidate rows tie on `?a`; `?o` is projected and unbound in every
         // surviving row, so the window must land in the COUNTED row-choice bucket.
@@ -3423,7 +2175,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
             );
         }
         assert_eq!(
-            compare_select(&g, &store, windowed),
+            compare_pair(&g, &store, windowed),
             Ok(Compared::SkippedRowChoice),
             "the sort key does not cover the projection, so the row choice is arbitrary"
         );
@@ -3431,10 +2183,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         // value-compared, so this is not a blanket skip.
         let unwindowed = "PREFIX ex: <http://ex/>\nSELECT ?a ?o \
                           WHERE { ?s ex:age ?a OPTIONAL { ?s ex:p ?o } } ORDER BY ?a";
-        assert_eq!(
-            compare_select(&g, &store, unwindowed),
-            Ok(Compared::Ordered)
-        );
+        assert_eq!(compare_pair(&g, &store, unwindowed), Ok(Compared::Ordered));
     }
 
     /// #5038: a bnode-bearing `ORDER BY` answer is compared up to isomorphism AND in order. A
@@ -3443,27 +2192,48 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
     #[test]
     fn an_ordered_bnode_answer_has_its_order_checked() {
         let row = |b: &str, a: &str| {
-            nsol(&[("s", Term::BlankNode(oxrdf::BlankNode::new_unchecked(b))), ("a", nint(a))])
+            nsol(&[
+                ("s", Term::BlankNode(oxrdf::BlankNode::new_unchecked(b))),
+                ("a", nint(a)),
+            ])
         };
-        let answer = |rows| Answer { vars: vec!["s".to_string(), "a".to_string()], rows };
+        let answer = |rows| Answer {
+            vars: vec!["s".to_string(), "a".to_string()],
+            rows,
+        };
         let sparq = answer(vec![row("x", "1"), row("y", "2")]);
         let q = "SELECT ?s ?a WHERE { ?s <http://ex/age> ?a } ORDER BY ?a";
         // Relabelled blank nodes, same order: a pass.
         let relabelled = answer(vec![row("p", "1"), row("q", "2")]);
-        assert_eq!(compare_answers(&sparq, &relabelled, q), Ok(Compared::Isomorphic));
+        assert_eq!(
+            compare_answers(&sparq, &relabelled, q),
+            Ok(Compared::Isomorphic)
+        );
         // Same table, rows swapped: isomorphic, but out of ORDER BY order.
         let swapped = answer(vec![row("q", "2"), row("p", "1")]);
         assert!(solutions_isomorphic(&sparq.rows, &swapped.rows).unwrap());
-        assert!(compare_answers(&sparq, &swapped, q).is_err(), "a reordering must not pass");
+        assert!(
+            compare_answers(&sparq, &swapped, q).is_err(),
+            "a reordering must not pass"
+        );
         // Without ORDER BY the order is free.
         let unordered = "SELECT ?s ?a WHERE { ?s <http://ex/age> ?a }";
-        assert_eq!(compare_answers(&sparq, &swapped, unordered), Ok(Compared::Isomorphic));
+        assert_eq!(
+            compare_answers(&sparq, &swapped, unordered),
+            Ok(Compared::Isomorphic)
+        );
         // Two blank-node sort keys tie: their relative order is undefined in SPARQL.
         let by_s = "SELECT ?s ?a WHERE { ?s <http://ex/age> ?a } ORDER BY ?s";
-        assert_eq!(compare_answers(&sparq, &swapped, by_s), Ok(Compared::Isomorphic));
+        assert_eq!(
+            compare_answers(&sparq, &swapped, by_s),
+            Ok(Compared::Isomorphic)
+        );
         // ...and a later key does not order rows whose distinct blank-node keys tie.
         let by_s_a = "SELECT ?s ?a WHERE { ?s <http://ex/age> ?a } ORDER BY ?s ?a";
-        assert_eq!(compare_answers(&sparq, &swapped, by_s_a), Ok(Compared::Isomorphic));
+        assert_eq!(
+            compare_answers(&sparq, &swapped, by_s_a),
+            Ok(Compared::Isomorphic)
+        );
         // A key BEFORE the blank-node key is still checked.
         let by_a_s = "SELECT ?s ?a WHERE { ?s <http://ex/age> ?a } ORDER BY ?a ?s";
         assert!(compare_answers(&sparq, &swapped, by_a_s).is_err());
@@ -3472,7 +2242,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert!(compare_answers(&sparq, &swapped, by_a_s_a).is_err());
     }
 
-    /// [SONNET-4.6] A HEADER-only disagreement is a MISMATCH, not a pass and not a skip.
+    /// A HEADER-only disagreement is a MISMATCH, not a pass and not a skip.
     ///
     /// A projected-but-unbound variable exists ONLY in the result header — `rows` records bound
     /// pairs — so an engine that omits (or invents) a projected variable can produce row maps
@@ -3507,11 +2277,15 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
             ("ordered", format!("SELECT ?a ?o {where_} ORDER BY ?a")),
             // Without the header check this one reaches `skipped(row-choice)` — a COUNTED
             // non-testable case, which is exactly as wrong as a pass.
-            ("window", format!("SELECT ?a ?o {where_} ORDER BY ?a LIMIT 1")),
+            (
+                "window",
+                format!("SELECT ?a ?o {where_} ORDER BY ?a LIMIT 1"),
+            ),
         ] {
             for (a, b) in [(&full, &dropped), (&dropped, &full)] {
-                let err = compare_answers(a, b, &q)
-                    .expect_err(&format!("{path}: a dropped projected variable must not pass"));
+                let err = compare_answers(a, b, &q).expect_err(&format!(
+                    "{path}: a dropped projected variable must not pass"
+                ));
                 assert!(err.contains("result HEADER differs"), "{path}: {err}");
                 assert!(
                     err.contains("\"o\""),
@@ -3540,6 +2314,8 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
     /// differential. This is the per-category counterpart of `run`'s value-vacuity guard.
     #[test]
     fn every_category_is_value_compared() {
+        use super::triage::{assess, Verdict};
+        let allow = review::DivergenceAllowlist::load().unwrap();
         let g = sparq_core::Graph::load_str(BINDING_TTL, "turtle").unwrap();
         let store = oxi_store(BINDING_TTL);
         for cat in CATEGORIES {
@@ -3548,52 +2324,19 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
                 let mut rng = Rng::new(seed);
                 let _ = gen_graph(&mut rng); // keep the generator's draw sequence
                 let q = gen_query(&mut rng, cat);
-                // [SONNET-4.6] sq-qcnn.6: the non-`SELECT` forms have no cardinality flow
-                // to gate on — they are value-compared directly by `run`, so they are
-                // value-compared directly here.
-                match expected_form(cat) {
-                    Form::Ask => {
-                        assert_eq!(
-                            compare_ask(&g, &store, &q),
-                            Ok(Compared::AskBoolean),
-                            "category {cat} seed {seed}: the ASK was not compared\n{q}"
-                        );
+                let native = sparq_answer(&g, &q).unwrap();
+                let oxi = Oxigraph::query(&store, &q).unwrap();
+                let (pairs, verdict) =
+                    assess(&allow, BINDING_TTL, &q, &native, &[("oxigraph", &oxi)]);
+                match (expected_form(cat), verdict) {
+                    (Form::Ask, Verdict::Agree(Compared::AskBoolean))
+                    | (Form::Graph, Verdict::Agree(Compared::GraphIsomorphic))
+                    | (Form::Select, Verdict::Agree(Compared::Multiset | Compared::Ordered)) => {
                         compared += 1;
-                        continue;
                     }
-                    Form::Graph => {
-                        assert_eq!(
-                            compare_graph(&g, &store, &q),
-                            Ok(Compared::GraphIsomorphic),
-                            "category {cat} seed {seed}: the graph was not compared\n{q}"
-                        );
-                        compared += 1;
-                        continue;
-                    }
-                    Form::Select => {}
-                }
-                // Mirror `run`: the value comparison only runs once the CARDINALITIES agree,
-                // because a cardinality difference is the adjudicated sq-eibog / sq-ai2wa
-                // channel (re-reporting it here would double-count one divergence). Without
-                // that gate the `equality` shapes would surface Oxigraph's documented
-                // cross-family leniency as a value mismatch.
-                let (Ok(sparq_n), Ok(oxi_n)) = (
-                    sparq_engine::query(&g, &q).map(|r| r.len()),
-                    oxi_count(&store, &q),
-                ) else {
-                    continue;
-                };
-                if sparq_n != oxi_n {
-                    continue;
-                }
-                match compare_select(&g, &store, &q) {
-                    Ok(Compared::Multiset | Compared::Ordered) => compared += 1,
-                    Ok(Compared::SkippedRowChoice) => {}
-                    Ok(other) => panic!(
-                        "category {cat} seed {seed}: unexpected outcome {other:?} — the \
-                         generator is documented as bnode-free and SELECT-only\n{q}"
-                    ),
-                    Err(e) => panic!("category {cat} seed {seed}: {e}\n{q}"),
+                    (Form::Select, Verdict::Agree(Compared::SkippedRowChoice))
+                    | (Form::Select, Verdict::Reviewed(review::Review { correct: true, .. })) => {}
+                    (_, other) => panic!("category {cat} seed {seed}: {other:?} {pairs:?}\n{q}"),
                 }
             }
             assert!(
@@ -3604,7 +2347,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         }
     }
 
-    /// [OPUS-5] sq-qcnn.5: a blank-node answer is no longer routed to a bare triage bucket —
+    /// sq-qcnn.5: a blank-node answer is no longer routed to a bare triage bucket —
     /// it is COMPARED, up to blank-node ISOMORPHISM (RDFC-1.0 canonical labelling via
     /// `sparq-difftest`), because bnode labels are engine-local and only a bijection is well
     /// defined. Both directions are pinned: agreeing answers with DIFFERENT labels must
@@ -3624,7 +2367,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert!(solutions_have_blank_nodes(&sparq));
         assert!(solutions_have_blank_nodes(&oxi));
         assert_eq!(
-            compare_select(&g, &store, bnode_q),
+            compare_pair(&g, &store, bnode_q),
             Ok(Compared::Isomorphic),
             "a bnode answer must be COMPARED up to a bijection, not merely counted"
         );
@@ -3645,14 +2388,11 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         // A ground answer over the same graph is compared as a plain multiset — so the
         // isomorphism path is reached by the blank node, not by anything else about the case.
         let ground_q = "PREFIX ex: <http://ex/>\nSELECT ?a WHERE { ex:n0 ex:age ?a }";
-        assert_eq!(
-            compare_select(&g, &store, ground_q),
-            Ok(Compared::Multiset)
-        );
+        assert_eq!(compare_pair(&g, &store, ground_q), Ok(Compared::Multiset));
         // ...and a bare `LIMIT` still lands in the DISTINCT row-choice bucket.
         let limit_q = "PREFIX ex: <http://ex/>\nSELECT ?a WHERE { ?s ex:age ?a } LIMIT 1";
         assert_eq!(
-            compare_select(&g, &store, limit_q),
+            compare_pair(&g, &store, limit_q),
             Ok(Compared::SkippedRowChoice)
         );
     }
@@ -3663,10 +2403,18 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
     #[test]
     fn query_form_classifies_every_result_form() {
         let pfx = "PREFIX ex: <http://ex/>\n";
-        assert_eq!(query_form(&format!("{pfx}SELECT * WHERE {{ ?s ?p ?o }}")), Form::Select);
-        assert_eq!(query_form(&format!("{pfx}ASK WHERE {{ ?s ex:age ?a }}")), Form::Ask);
         assert_eq!(
-            query_form(&format!("{pfx}CONSTRUCT {{ ?s ex:age ?a }} WHERE {{ ?s ex:age ?a }}")),
+            query_form(&format!("{pfx}SELECT * WHERE {{ ?s ?p ?o }}")),
+            Form::Select
+        );
+        assert_eq!(
+            query_form(&format!("{pfx}ASK WHERE {{ ?s ex:age ?a }}")),
+            Form::Ask
+        );
+        assert_eq!(
+            query_form(&format!(
+                "{pfx}CONSTRUCT {{ ?s ex:age ?a }} WHERE {{ ?s ex:age ?a }}"
+            )),
             Form::Graph
         );
         assert_eq!(query_form(&format!("{pfx}DESCRIBE ex:n0")), Form::Graph);
@@ -3692,8 +2440,8 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         // Both engines agree, and they agree on DIFFERENT booleans for the two queries.
         assert!(sparq_engine::ask(&g, yes).unwrap());
         assert!(!sparq_engine::ask(&g, no).unwrap());
-        assert_eq!(compare_ask(&g, &store, yes), Ok(Compared::AskBoolean));
-        assert_eq!(compare_ask(&g, &store, no), Ok(Compared::AskBoolean));
+        assert_eq!(compare_pair(&g, &store, yes), Ok(Compared::AskBoolean));
+        assert_eq!(compare_pair(&g, &store, no), Ok(Compared::AskBoolean));
         // MUTATION GUARD on the blindness itself: a count-based oracle cannot tell these two
         // apart, so it must not be reachable. `oxi_count` refuses the form.
         assert!(
@@ -3713,7 +2461,7 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         let q = "PREFIX ex: <http://ex/>\n\
                  CONSTRUCT { ?s ex:age ?a } WHERE { ?s ex:age ?a }";
         assert_eq!(
-            compare_graph(&g, &store, q),
+            compare_pair(&g, &store, q),
             Ok(Compared::GraphIsomorphic),
             "both engines construct the same graph"
         );
@@ -3732,7 +2480,11 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
         assert!(!truth.is_empty(), "the fixture must construct triples");
         let mut wrong = truth.clone();
         wrong[0][2] = neutral_term(&nint("999"));
-        assert_eq!(wrong.len(), truth.len(), "the mutation preserves the triple COUNT");
+        assert_eq!(
+            wrong.len(),
+            truth.len(),
+            "the mutation preserves the triple COUNT"
+        );
         assert_eq!(
             graph_isomorphic(&wrong, &truth),
             Ok(false),
@@ -3745,20 +2497,14 @@ ex:n2 ex:dbl "NaN"^^xsd:double . ex:n3 ex:dbl "1.5E3"^^xsd:double .
     /// bugs are unaffected by this fix.
     #[test]
     fn non_equality_shapes_keep_strict_differential() {
-        let store = Store::new().unwrap();
-        store
-            .load_from_reader(
-                oxigraph::io::RdfFormat::Turtle,
-                b"@prefix ex: <http://ex/> .\nex:n0 ex:age 5 .\n".as_slice(),
-            )
-            .unwrap();
+        let data = "@prefix ex: <http://ex/> .\nex:n0 ex:age 5 .\n";
         assert!(spec_filter_count(
-            &store,
+            data,
             "PREFIX ex: <http://ex/>\nSELECT * WHERE { ?s ex:age ?a FILTER(?a > 3) }"
         )
         .is_none());
         assert!(spec_filter_count(
-            &store,
+            data,
             "PREFIX ex: <http://ex/>\nSELECT * WHERE { ?s ex:age ?a }"
         )
         .is_none());

@@ -132,7 +132,7 @@ pub struct NotifyState<S: Store> {
     pub catalog: crate::describe::ServiceCatalog,
     description_jsonld: CachedDescription,
     description_turtle: CachedDescription,
-    /// The LDP state — the store + ACL cache the [`WacAuthorizer`] reads `.acl` resources through.
+    /// The LDP state — the store and the access control system that decides over it.
     ldp: Arc<LdpState<S>>,
     /// How often an open socket's subscriber is checked for read access apart from any event
     /// ([`ACCESS_RECHECK`]): what closes the socket once access is gone.
@@ -434,7 +434,7 @@ pub struct SubscriptionRequest {
 /// **Authorization (per-resource WAC):** the authenticated WebID must additionally hold `acl:Read`
 /// on `topic` (`acl:Control` when the topic is an `.acl`) — a change notification discloses that and
 /// when the resource changed, so watching it is a read of it. The decision comes from the SAME
-/// [`WacAuthorizer`] the LDP read path uses, over the same store + ACL cache — the shared private
+/// access control system the LDP read path uses, over the same store — the shared private
 /// `NotifyState::deny_unless_may_read` gate. A non-reader gets a uniform `403` and NO receive token
 /// is minted. This closes the gap where any authenticated WebID could subscribe to any topic IRI.
 ///

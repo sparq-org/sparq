@@ -213,8 +213,8 @@ pub struct Suite {
 ///   method, dataset overrides, SRJ/SRX/CSV/TSV negotiation, 200/400/405/406/415; the
 ///   present-but-unsatisfiable Accept now 406 (Oxigraph parity, sq-406acc); the
 ///   absent/`*/*` Accept JSON default + ASK-in-CSV are documented divergences, NOT summed in).
-/// * SPARQL 1.1 Service Description + Graph Store Protocol 39 — `sparq-conformance`
-///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 39` (sq-1uuxz; opt-in
+/// * SPARQL 1.1 Service Description + Graph Store Protocol 40 — `sparq-conformance`
+///   `tests/sd_gsp_suite.rs` `SD_GSP_FLOOR = 40` (sq-1uuxz; opt-in
 ///   `federation-descriptors` feature; the `GET /sparql` (no query) Service-Description
 ///   advertises exactly the formats/languages/versions/features the server genuinely
 ///   implements — no over-advertising — PLUS a GET/PUT/POST/DELETE Graph-Store-Protocol
@@ -1017,7 +1017,7 @@ pub const SUITES: &[Suite] = &[
     // query) Service-Description document — asserting it advertises EXACTLY the result/input
     // formats + query/update languages + SPARQL versions + BasicFederatedQuery the server
     // GENUINELY implements (no over-advertising; each advertised result format is cross-checked
-    // against a real SELECT, and JSON-LD — not served in this build — must NOT appear); and (B) a
+    // against a real SELECT or CONSTRUCT); and (B) a
     // full GET/PUT/POST/DELETE Graph-Store-Protocol round-trip on a named graph (indirect
     // `?graph=` + direct `/graphs/<path>`) and the default graph (`?default`), VERIFYING store
     // state after every op (PUT→GET-back-equal; PUT replaces; POST merges; DELETE removes;
@@ -1039,7 +1039,7 @@ pub const SUITES: &[Suite] = &[
             feature: "federation-descriptors",
         },
         ci_job: "service-federation-conformance",
-        ratchet_floor: 39,
+        ratchet_floor: 40,
         floor_basis: "pass",
         note: "the GET /sparql (no query) Service-Description advertises exactly the \
                formats/languages/versions/features the server genuinely implements (no \
@@ -1393,7 +1393,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 529,
+        ratchet_floor: 530,
         floor_basis: "definitive expected verdicts through the L4 dispatch, EXACT-pinned \
                       (sparq EXTENSION over the scoped fragment — NOT full OWL 2 DL); \
                       re-pinned by sq-pbz04.4.11 (M1 named-composite fix, net +8); \
@@ -1421,15 +1421,18 @@ pub const SUITES: &[Suite] = &[
                       Inconsistent; fail set unchanged at 5); re-pinned by #7682 (every abstention \
                       is asked of the OWL 2 DL hypertableau, top properties included: +300, \
                       229 -> 529, nine of them from #7515; composition 268+96+156+9; fail set \
-                      unchanged at 5)",
+                      unchanged at 5); re-pinned by #7172 (at-most joins: +1 consistency row, \
+                      529 -> 530); unchanged at 530 by #7691 (no verdict on graphs outside \
+                      OWL 2 DL: composition 269+96+156+9 -> 268+96+157+9; fail set 5 -> 2, \
+                      M3 abstains)",
         note: "EXTENSION ratchet — the DIRECT-arm consistency / inconsistency / positive- / \
                negative-entailment tests decided by the REAL sparq-reason-dl L4 dispatch \
                (RL guarded / EL guarded / QL deferred / ALCH tableau / OWL 2 DL hypertableau) under a pinned \
                deterministic count budget; fail-closed abstentions are reported, never \
-               passes, and all 5 remaining wrong-verdict divergences are pinned by name \
+               passes, and both remaining wrong-verdict divergences are pinned by name \
                with audited mechanisms (M1 FIXED sq-pbz04.4.11; M4 FIXED sq-pbz04.4.12; \
-               M2 FIXED sq-pbz04.4.13; M7 FIXED sq-pbz04.4.16 — those rows now pass/abstain; \
-               remaining: M3/M5/M6). The default-off dl_transitive extension graduates \
+               M2 FIXED sq-pbz04.4.13; M7 FIXED sq-pbz04.4.16; M3 FIXED #7691 — those rows \
+               now pass/abstain; remaining: M5/M6). The default-off dl_transitive extension graduates \
                transitive-role inputs only through the tableau whose termination and \
                soundness argument is written in sparq-reason-dl::tableau §5a",
     },

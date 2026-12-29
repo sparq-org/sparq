@@ -80,6 +80,21 @@ fn native_boot_refuses_invalid_lock_wait_values() {
     }
 }
 
+#[cfg(feature = "sparql-endpoint")]
+#[test]
+fn native_boot_refuses_an_out_of_range_query_barrier() {
+    for (value, refusal) in [
+        ("0", "must be a positive integer"),
+        ("2000", "must be positive and less than 2000 ms"),
+    ] {
+        Process::start(
+            env!("CARGO_BIN_EXE_sparq-lws-core"),
+            &[("SOLID_SERVER_LWS_SPARQL_BARRIER_MS", value)],
+        )
+        .assert_boot_refusal(format!("SOLID_SERVER_LWS_SPARQL_BARRIER_MS {refusal}"));
+    }
+}
+
 #[cfg(not(feature = "blob-object"))]
 #[test]
 fn native_boot_refuses_object_url_without_feature_before_creating_data() {

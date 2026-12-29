@@ -284,9 +284,14 @@ async fn the_client_and_issuer_of_the_token_are_matched() {
     assert_eq!(get(APP, BOB).await.0, StatusCode::OK);
     assert_eq!(get(OTHER_APP, BOB).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(APP, CAROL).await.0, StatusCode::FORBIDDEN);
-    let acr = acr.replace(ISSUER, "https://another-idp.example/");
-    world.put("/note.acr", &acr).await;
+    let elsewhere = acr.replace(ISSUER, "https://another-idp.example/");
+    world.put("/note.acr", &elsewhere).await;
     assert_eq!(get(APP, BOB).await.0, StatusCode::FORBIDDEN);
+    // A matcher may leave the issuer open, and say things about itself.
+    let titled = "acp:PublicIssuer; <http://purl.org/dc/terms/title> \"the app\"";
+    let anywhere = acr.replace(&format!("<{ISSUER}>"), titled);
+    world.put("/note.acr", &anywhere).await;
+    assert_eq!(get(APP, BOB).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -552,7 +557,7 @@ async fn the_identity_namespace_is_refused_before_access_is_judged() {
 async fn subscriptions_are_decided_for_the_client_that_asked() {
     let world = World::new().await;
     world.put("/note", "").await;
-    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>");
+    let matcher = format!("acp:agent <{BOB}>; acp:client <{APP}>; acp:issuer <{ISSUER}>");
     let acr = policy("app", "accessControl", "acl:Read", &matcher);
     world.put("/note.acr", &acr).await;
     let subscribe = |client: &'static str, who, topic: &'static str| {
@@ -586,6 +591,9 @@ async fn subscriptions_are_decided_for_the_client_that_asked() {
         "{opened}"
     );
     world.put("/note.acr", &acr.replace(APP, OTHER_APP)).await;
+    assert_eq!(world.status(None, "GET", receive).await, 403);
+    let other_issuer = acr.replace(ISSUER, "https://other.example/");
+    world.put("/note.acr", &other_issuer).await;
     assert_eq!(world.status(None, "GET", receive).await, 403);
 }
 

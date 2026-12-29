@@ -16,13 +16,13 @@
 //! does not evaluate, grants nothing to anyone, and neither does anything below what it governs: a
 //! deny it may have held is never lost. A store fault is neither: the request gets a 503.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use futures_util::future::try_join_all;
-use oxrdf::{NamedNode, NamedOrBlankNode, Quad, Term, Triple};
+use oxrdf::{NamedNode, Quad, Term, Triple};
 use sparq_core::Graph;
 use sparq_solid::{
     auth_allowance_refusal, default_auth_budget, AuthAllowance, Mode, PodStore, Session,
@@ -510,10 +510,9 @@ impl<'a, S: Store> AcpAuthorizer<'a, S> {
             return Err(refused("it is not RDF this server reads"));
         }
         self.load_references(&mut loaded).await?;
-        if loaded.withheld || loaded.uses_unsupported_matcher() {
+        if loaded.withheld {
             return Err(refused(
-                "it uses a matcher this server does not evaluate, or a node of a document that is \
-                 not an access control resource of this storage",
+                "it uses a node of a document that is not an access control resource of this storage",
             ));
         }
         let (_, own) = loaded.documents.remove(0);
@@ -588,42 +587,6 @@ impl Loaded {
             })
     }
 
-    /// Whether a matcher states anything beyond the attributes and values the engine evaluates.
-    /// What such a statement would have decided is unknown: it may narrow an allow or carry a deny.
-    fn uses_unsupported_matcher(&self) -> bool {
-        let mut named: HashSet<Term> = HashSet::new();
-        let mut blank: HashSet<(usize, Term)> = HashSet::new();
-        for (index, (_, triples)) in self.documents.iter().enumerate() {
-            for triple in triples {
-                let predicate = triple.predicate.as_str().strip_prefix(ACP);
-                if matches!(predicate, Some("allOf" | "anyOf" | "noneOf")) {
-                    match &triple.object {
-                        Term::NamedNode(_) => named.insert(triple.object.clone()),
-                        // A label names a node within its own document only.
-                        Term::BlankNode(_) => blank.insert((index, triple.object.clone())),
-                        _ => return true,
-                    };
-                }
-            }
-        }
-        self.documents
-            .iter()
-            .enumerate()
-            .any(|(index, (_, triples))| {
-                triples.iter().any(|triple| {
-                    let is_matcher = match &triple.subject {
-                        NamedOrBlankNode::NamedNode(n) => {
-                            named.contains(&Term::NamedNode(n.clone()))
-                        }
-                        NamedOrBlankNode::BlankNode(b) => {
-                            blank.contains(&(index, Term::BlankNode(b.clone())))
-                        }
-                    };
-                    is_matcher && !is_supported_statement(triple.predicate.as_str(), &triple.object)
-                })
-            })
-    }
-
     fn nquads(&self) -> String {
         let mut out = String::new();
         for (iri, triples) in &self.documents {
@@ -639,38 +602,6 @@ impl Loaded {
             }
         }
         out
-    }
-}
-
-/// Whether the engine evaluates what `predicate` `object` says about a matcher, or it says nothing
-/// about who matches.
-fn is_supported_statement(predicate: &str, object: &Term) -> bool {
-    let value = match object {
-        Term::NamedNode(node) => Some(node.as_str()),
-        _ => None,
-    };
-    let special = value.and_then(|v| v.strip_prefix(ACP));
-    if predicate == RDF_TYPE {
-        return matches!(special, None | Some("Matcher"));
-    }
-    if predicate.strip_prefix(RDFS).is_some() {
-        return true;
-    }
-    let Some(value) = value else {
-        return false;
-    };
-    match predicate.strip_prefix(ACP) {
-        Some("agent") => match special {
-            Some(name) => matches!(
-                name,
-                "PublicAgent" | "AuthenticatedAgent" | "CreatorAgent" | "OwnerAgent"
-            ),
-            None => !value.starts_with(ACL),
-        },
-        Some("client") => matches!(special, None | Some("PublicClient")),
-        // No requester brings a credential to this server, so `acp:vc` matches nobody.
-        Some("issuer" | "vc") => special.is_none(),
-        _ => false,
     }
 }
 
@@ -696,7 +627,7 @@ async fn evaluate(
     subject: &str,
     permit: OwnedSemaphorePermit,
 ) -> Result<(View, usize), ServerError> {
-    if loaded.withheld || loaded.uses_unsupported_matcher() {
+    if loaded.withheld {
         return Ok((View::Withheld, 0));
     }
     let names_mode = |t: &Triple, predicate: &str, mode: AccessMode| {

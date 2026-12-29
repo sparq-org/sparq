@@ -1,6 +1,6 @@
 ---
 name: python
-description: "Use the sparq RDF + SPARQL engine from Python (PyPI distribution `sparq-rdf`; `import sparq`). Reach for this when an agent or developer needs to load RDF (Turtle/N-Triples/N-Quads/TriG/JSON-LD), run SPARQL 1.1 SELECT/ASK/CONSTRUCT/DESCRIBE, apply SPARQL Update, do opt-in RDFS/OWL-RL/Notation3 reasoning + OWL inconsistency checks, run BM25 full-text search (text: magic predicates), or persist/memory-map a triplestore — all via the pyo3 sparq.Graph class."
+description: "Use the sparq RDF + SPARQL engine from Python (PyPI distribution `sparq-rdf`; `import sparq`). Reach for this when an agent or developer needs to load or write RDF (Turtle/N-Triples/N-Quads/TriG/JSON-LD), expand/compact/flatten/frame JSON-LD documents, run SPARQL 1.1 SELECT/ASK/CONSTRUCT/DESCRIBE, apply SPARQL Update, do opt-in RDFS/OWL-RL/Notation3 reasoning + OWL inconsistency checks, run BM25 full-text search (text: magic predicates), persist/memory-map a triplestore, or run SPARQL in a Jupyter notebook (%%sparq magic) — all via the pyo3 sparq.Graph class."
 ---
 
 # sparq (Python)
@@ -47,9 +47,10 @@ for row in res:                        # QueryResult is iterable/indexable (sequ
 
 ## Key APIs
 
-All on the `sparq.Graph` class (the only entry point). Constructors are static methods:
+On the `sparq.Graph` class, except the JSON-LD document functions below. Constructors are static methods:
 
 - `Graph.load(source, format=None) -> Graph` — `source` is an RDF string OR a file path (`str` is a path only if a file with that name exists and the string has no newline; `os.PathLike`/`pathlib.Path` is always a path). `format` ∈ `"turtle"` | `"ntriples"` | `"nquads"` | `"trig"` | `"jsonld"` (default: inferred from extension `.nt`/`.nq`/`.trig`/`.jsonld`, else `"turtle"`). Named graphs from N-Quads/TriG/JSON-LD are preserved and queryable via `GRAPH`. **JSON-LD is on by default** in the wheel (`format="jsonld"`, `"json-ld"`, or `"application/ld+json"`; a `.jsonld` path); a wheel built `--no-default-features` drops it and `format="jsonld"` then errors (fail-closed, not mis-parsed as Turtle).
+- `g.serialize(format="turtle", *, context=None, frame=None, options=None) -> str` — `format` ∈ `"turtle"` | `"turtle-pretty"` | `"ntriples"` (default graph only) | `"trig"` | `"trig-pretty"` | `"nquads"` | `"jsonld"` (expanded) | `"jsonld-flattened"` | `"jsonld-compacted"` (prefixes only) | `"jsonld-compact"` (needs `context`) | `"jsonld-framed"` (needs `frame`). Indented JSON-LD: `"jsonld-pretty"`, `"jsonld-pretty-flattened"`, `"jsonld-pretty-compacted"`, `"jsonld-compact-pretty"`, `"jsonld-framed-pretty"`. `context` and `frame` are JSON-compatible values, `options` is the dict described under the JSON-LD functions below; one that has no effect on `format` raises `ValueError`.
 - `Graph.load_n3(text) -> Graph` — parse an N3 document (facts + `{ premise } => { conclusion }` rules) and forward-chain to fixpoint; the result holds the ground closure.
 - `Graph.open(dir) -> Graph` — reopen a graph persisted by `save()`; permutation indexes are memory-mapped (paged on demand, so larger-than-RAM is fine). The directory is held by this graph alone while it lives (`OSError` for a second open, in this or another process); drop it (`del g`) before re-opening.
 - `Graph.open_read_only(dir) -> Graph` — open for reading only, side by side with other read-only opens (never with a writable `Graph.open`); updates on it raise. Refused while the directory holds updates not yet compacted: open it writable once (or `sparq-cli compact <dir>`), then read-only.
@@ -73,7 +74,13 @@ All on the `sparq.Graph` class (the only entry point). Constructors are static m
 
 `QueryResult`: `.vars: list[str]`, `.rows: list[dict[str, Term]]`, plus `len(res)`, `res[i]` (negative indices/slices ok), and iteration.
 
-`Term` (frozen, value-based `==`/`hash`): `.kind` ∈ `"uri"` | `"literal"` | `"bnode"` | `"triple"` (RDF 1.2 triple term); `.value` (IRI / lexical form / bnode label); `.language` (literals only — the bare BCP-47 tag, else `None`); `.datatype` (literals only — always set: plain → `xsd:string`, lang-tagged → `rdf:langString`, directional → `rdf:dirLangString`; else `None`); `.direction` (RDF 1.2 base direction `"ltr"` / `"rtl"` of a directional language string — the SPARQL 1.2 `its:dir`; `None` otherwise). `str(term)` → bare `.value`; `repr(term)` → N-Triples-ish (e.g. `Term("Bob"@en)`, `Term("hi"@en--ltr)`).
+`Term` (frozen, value-based `==`/`hash`): `.kind` ∈ `"uri"` | `"literal"` | `"bnode"` | `"triple"` (RDF 1.2 triple term); `.value` (IRI / lexical form / bnode label); `.language` (literals only — the bare BCP-47 tag, else `None`); `.datatype` (literals only — always set: plain → `xsd:string`, lang-tagged → `rdf:langString`, directional → `rdf:dirLangString`; else `None`); `.direction` (RDF 1.2 base direction `"ltr"` / `"rtl"` of a directional language string — the SPARQL 1.2 `its:dir`; `None` otherwise). `str(term)` → bare `.value`; `term.n3()` → N-Triples syntax (e.g. `"Bob"@en`, `"hi"@en--ltr`, `<<( … )>>` for a triple term); `repr(term)` → the same inside `Term(…)`.
+
+JSON-LD document functions, with pyld's signatures: `sparq.expand(input, options=None)`, `sparq.compact(input, ctx, options=None)`, `sparq.flatten(input, ctx=None, options=None)`, `sparq.frame(input, frame, options=None)`. Documents are JSON-compatible values; a `str` input is an IRI to load.
+
+- Options (pyld names; an unknown one raises `ValueError`): `base`, `processingMode`, `expandContext`, `rdfDirection` (`"i18n-datatype"` | `"compound-literal"`), `compactArrays`, `compactToRelative`, `ordered`, `embed`, `explicit`, `omitDefault`, `requireAll`, `omitGraph`, `pruneBlankNodeIdentifiers`, `frameDefault`, `documentLoader`. `g.serialize` does not take `expandContext` or the last three framing options.
+- **Unlike pyld, nothing is fetched by default.** A remote `@context` raises `sparq.JsonLdError` unless `options["documentLoader"]` is a callable `loader(url, options)` returning `{"document": …, "documentUrl": …, "contentType": …, "contextUrl": …}` (all but `document` optional).
+- `sparq.JsonLdError` is a `ValueError` whose `.code` is the specification's error code, e.g. `"loading remote context failed"`. An exception raised by the loader is its `__cause__`.
 
 `sparq.__version__` is the package version string.
 
@@ -98,6 +105,15 @@ table.to_pylist()[0]["age"]           # {'kind': 'literal', 'value': '30', 'data
 import polars as pl; pl.from_arrow(table)     # straight into a dataframe
 ```
 
+Write the graph out, or frame it as nested JSON:
+
+```python
+g.serialize(format="trig")
+frame = {"@context": {"@vocab": "http://ex/"}, "@id": "http://ex/alice"}
+json.loads(g.serialize(format="jsonld-framed", frame=frame))["name"]     # 'Alice'
+sparq.expand({"@context": {"name": "http://ex/name"}, "name": "Alice"})  # [{'http://ex/name': [{'@value': 'Alice'}]}]
+```
+
 CONSTRUCT / DESCRIBE return Term triples (template triples with an unbound var or an illegal RDF position are silently dropped):
 
 ```python
@@ -116,6 +132,32 @@ g.update('INSERT DATA { GRAPH <http://ex/g1> { <http://ex/a> <http://ex/p> <http
 g.ask('ASK { GRAPH <http://ex/g1> { ?s ?p ?o } }')                  # True
 g.update('DROP GRAPH <http://ex/g1>')
 ```
+
+### Notebooks
+
+`%load_ext sparq` adds a `%%sparq` magic for IPython and Jupyter (`pip install sparq-rdf[notebook]`; any Jupyter kernel already has what it needs). Without the magic, `import sparq` does not need IPython.
+
+```python
+%load_ext sparq
+import sparq
+g = sparq.Graph.load("people.ttl")
+endpoint = "http://127.0.0.1:3030/sparql"
+```
+
+```text
+%%sparq g -o people
+PREFIX ex: <http://ex/>
+SELECT ?s ?age WHERE { ?s ex:age ?age }
+```
+
+- The target is a variable that holds a `sparq.Graph` or an endpoint URL, or the URL itself: `%%sparq endpoint`.
+- `-o NAME` also keeps the result in a variable. The result is the same for a graph and an endpoint: SELECT gives a `QueryResult`, ASK a `bool`, CONSTRUCT and DESCRIBE a `str` that `Graph.load` reads.
+- Every `QueryResult` shows as a table once the extension is loaded, also one from `g.query(...)`. The table stops after 100 rows, and triples after 100 lines, and both say so. A cell or a line of triples shows at most 500 characters. The variable has everything.
+- Updates need `--update`: `%%sparq g --update`. Without it, only queries run.
+- For an endpoint: `--token NAME` names the variable that holds a bearer token, and `--timeout SECONDS` changes the 60-second limit for the whole reply. Redirects are reported and not followed.
+- One line, options first: `people = %sparq g SELECT ?s { ?s ?p ?o }`.
+
+For graph-explorer and graph-notebook on a `sparq-server`, see [the recipes](../http-server/references/graph-explorer-and-notebook.md).
 
 Reasoning (RDFS / OWL-RL / N3) and consistency:
 

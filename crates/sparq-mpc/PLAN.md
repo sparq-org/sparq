@@ -185,8 +185,8 @@ detect-and-abort / robust-correct on every reconstruction path, surfaced via the
     hardening behind the SAME trait (deferred seam below).
 - **Honest scope / what is scaffolded (not faked):** the join is `O(|L|·|R|)`
   all-pairs (real circuit-PSI uses cuckoo bins — that ~linear optimisation is
-  **Q3 / RQ2b, NOT done**); the key→`Fp` encoding is the holder's responsibility
-  and needs a collision-resistant hash whose correctness is proven in-circuit in
+  **Q3 / RQ2b, NOT done** here; `three_party` has it for sums and counts); the
+  key→`Fp` encoding is the holder's responsibility and needs a collision-resistant hash whose correctness is proven in-circuit in
   production (here controlled so the differential is exact). The dealer's masking
   randomness is a **CSPRNG** (OS-seeded ChaCha20, `rng.rs`, sq-1vt) — a
   deterministic SplitMix64 is reachable only behind a test-only feature gate, so
@@ -308,15 +308,12 @@ disclosed (architecture §4.3 step 3).
 (the deterministic communication / round / multiplication counter `CommCounter`)
 + `src/bench.rs` (the matrix harness: query classes × N ∈ {2,3,5,7} × the ACTUAL
 per-operator security read off `ShamirBackend::operator_descriptor`) + the
-runnable `examples/mpc_bench_matrix.rs`. Because the crate is an in-process
-simulation, the load-bearing metric is the **deterministic modelled
-communication** (bytes/party, rounds, multiplications) — NOT a single-process
-wall-clock, which is not an MPC latency. Each cost cell co-runs the real
-primitive so correctness gates cost. The SUM aggregate and the hidden equi-join
-also have cells for their form with IT-MACs (`bench::Integrity`, sq-km34.9). The
-harness emits the numbers (a structured
-JSON schema + a table); per the no-hard-coded-perf rule they are not baked into
-any doc.
+runnable `examples/mpc_bench_matrix.rs`. The matrix reports modelled bytes per party, rounds
+and multiplications. The SUM aggregate and hidden equi-join also have cells with
+IT-MACs (`bench::Integrity`, sq-km34.9). For these two operations,
+`MatrixCell::modelled_network_time` estimates time from the counters for each
+network profile. The example emits a table and JSON. With `insecure-test-rng`
+it also checks the aggregate, join, shuffle and sort unless run with `--json`.
 
 **Network tiers (still open, beaded):** the real multi-process transport +
 `tc`/`netem` LAN/WAN emulation (Tier 2/3) is **bead sq-tg6b**; the EC2 scale-out
@@ -352,9 +349,10 @@ credentialed host, so the measured envelope is not baked into any doc.
   honest-majority, redundancy-present regime: RS / Berlekamp–Welch
   detect-and-abort / robust-correct on every reconstruction path, surfaced via
   the `MaliciousSecurity` enum. That checks opened shares only — a cheat inside a
-  re-sharing round is undetected. The IT-MAC paths (`auth_compare`, `auth_disclose`,
-  `auth_join`) do verify every multiplication gate, but in the trusted-dealer model and
-  without external review, so the registry still reports `OperatorClass::Comparison` and
+  re-sharing round is undetected. The checked protocols in `auth_compare`, `auth_disclose`
+  and `auth_join` verify every multiplication gate. They run in the trusted-dealer model
+  unless called through `joint_mac`, which runs all parties in one process without a dealer.
+  None has had external review, so the registry still reports `OperatorClass::Comparison` and
   the minimal-`n` `OperatorClass::EqualityJoin` as semi-honest-only. Remaining seams (no-redundancy
   points + dishonest majority via an IT-MAC backend; M4 attestation commitments)
   are deferred and
@@ -364,7 +362,9 @@ credentialed host, so the measured envelope is not baked into any doc.
   the hidden-value join is `O(|L|·|R|)` all-pairs. `sort_merge_join` replaces that
   with `O(m log m)` compare-exchanges for unique-key, outer, semi, anti and COUNT/SUM joins.
   Many-to-many row output still needs all pairs, and the ~linear cuckoo-bin /
-  oblivious-hashing optimisation is **still open** (analysis + impl remain).
+  oblivious-hashing optimisation is **still open** for `HiddenValueJoin` (analysis + impl
+  remain). `three_party` uses cuckoo bins for sums and counts, where one holder knows all keys
+  of a fact row.
 - **Q4** (coZK soundness post-2025/1026) re-audited at **M4**.
 - **Hard dependency:** M1 (ZK foundation #3/#4/#5/#6/#8/#9/#12) gates M4 entirely
   and is a prerequisite for any relying-party meaning.

@@ -36,8 +36,8 @@ Write it with `PUT` or `PATCH`, holding Control on the resource:
   every container above it apply together. An own ACR does not replace what is inherited, as an
   `.acl` would, and an `acp:deny` in any of them beats every `acp:allow`.
 - A matcher may name `acp:agent` (a WebID, `acp:PublicAgent`, `acp:AuthenticatedAgent`),
-  `acp:client` (a client identifier, `acp:PublicClient`) and `acp:issuer`. Client and issuer are
-  those of the verified access token.
+  `acp:client` (a client identifier, `acp:PublicClient`) and `acp:issuer` (an issuer,
+  `acp:PublicIssuer`). Client and issuer are those of the verified access token.
 - A policy or matcher may live in another `.acr` of the same storage; up to 16 such documents are
   read for one decision.
 - Whoever holds `acl:Write` may also append, unless a policy denies them `acl:Append`.
@@ -54,7 +54,7 @@ lists the modes and matcher attributes it may use (`rel` `acp:grant` and `acp:at
 An ACR that this server cannot evaluate withholds the resource it governs and everything below: a
 deny it may have held is never dropped. That is an ACR that is not RDF, names a policy or matcher
 in a document that is missing, on another origin or not an ACR, or uses a matcher attribute or a
-special agent this server does not know. A `PUT` or `PATCH` that would store such a document is
+special value this server does not know. Annotations such as `dcterms:title` are ignored. A `PUT` or `PATCH` that would store such a document is
 refused with `422` (`400` when its syntax is wrong). Deleting an ACR that others take policies
 from withholds those.
 

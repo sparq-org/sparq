@@ -61,3 +61,69 @@ fn agrees_with_v3_admission_on_accepted_queries() {
         assert!(query_shape(query).is_ok(), "{query}");
     }
 }
+
+#[cfg(feature = "authenticated-rdf")]
+#[test]
+fn authenticated_shapes_follow_the_authenticated_relation() {
+    use sparq_proved_evaluator_model::authenticated_rdf::{
+        check_dataset_query, query_shape as authenticated,
+    };
+    let minus = "ASK { ?s ?p ?o FILTER NOT EXISTS { ?s ?p ?x MINUS { ?s ?q ?z } } }";
+    for query in ["VERSION \"1.2\" ASK {}", "ASK {}"] {
+        assert_eq!(authenticated(query), Ok(QueryShape::Ask), "{query}");
+    }
+    assert_eq!(
+        authenticated("VERSION \"1.1\" ASK {}"),
+        Err(ShapeError::Version)
+    );
+    assert_eq!(
+        authenticated(minus),
+        Err(ShapeError::NotAdmitted(Rejected(
+            "MINUS inside EXISTS is not admitted"
+        )))
+    );
+    let graph = "ASK { GRAPH ?g { ?s ?p ?o } FILTER NOT EXISTS { ?s ?p ?x } }";
+    assert_eq!(
+        authenticated(graph),
+        Err(ShapeError::NotAdmitted(Rejected(
+            "EXISTS with GRAPH is not admitted"
+        )))
+    );
+    let issuers = "FROM <https://w3id.org/sparq/vcq#verifiedIssuers>";
+    for (query, reason) in [
+        (
+            format!("SELECT (GROUP_CONCAT(?g) AS ?x) {issuers} {{ ?g ?p ?i }}"),
+            "dataset clauses are not admitted",
+        ),
+        (
+            format!("SELECT ?i {issuers} {{ ?g ?p ?i FILTER EXISTS {{ ?g ?q ?i }} }}"),
+            "dataset clauses are not admitted",
+        ),
+        (
+            "ASK FROM NAMED <urn:g> { GRAPH ?g { ?s ?p ?o } }".into(),
+            "dataset clauses are not admitted",
+        ),
+    ] {
+        let refused = Rejected(reason);
+        assert_eq!(check_dataset_query(&query), Err(refused.clone()), "{query}");
+        assert_eq!(
+            authenticated(&query),
+            Err(ShapeError::NotAdmitted(refused)),
+            "{query}"
+        );
+    }
+    let describe = "DESCRIBE <urn:s>";
+    assert_eq!(authenticated(describe), Ok(QueryShape::Describe));
+    assert_eq!(
+        check_dataset_query(describe),
+        Err(Rejected("DESCRIBE is not admitted"))
+    );
+    assert_eq!(authenticated("SELECT WHERE"), Err(ShapeError::Parse));
+    // The exact relation keeps its own profile.
+    assert_eq!(
+        query_shape("VERSION \"1.2\" ASK {}"),
+        Err(ShapeError::Version)
+    );
+    assert_eq!(query_shape("VERSION \"1.1\" ASK {}"), Ok(QueryShape::Ask));
+    assert_eq!(query_shape(minus), Ok(QueryShape::Ask));
+}

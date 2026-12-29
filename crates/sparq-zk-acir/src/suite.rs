@@ -223,20 +223,6 @@ pub(crate) fn dataset(
             limits.method as usize,
         )?;
         let created = meta.as_ref().and_then(|m| m.created.as_ref());
-        if let Some((credential, Term::Literal(literal))) = cred.zip(created) {
-            if literal.datatype() != oxrdf::vocab::xsd::DATE_TIME {
-                // Check the original signature and opening limits only on this
-                // refusal path. The circuit below binds absence or a dateTime.
-                c.check()?;
-                credential.cells_with_profile(i as u32, plan.opening_profile())?;
-                if crate::envelope::needs_creation(plan, &rows) {
-                    return Err(Error::Invalid("creation time unavailable".into()));
-                }
-                return Err(Error::Unsupported(
-                    "ACIR creation requires xsd:dateTime".into(),
-                ));
-            }
-        }
         let created = term::object(c, created, limits.created as usize)?;
         scalar::check_time(c, &created)?;
         c.fix(

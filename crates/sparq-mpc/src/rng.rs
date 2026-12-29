@@ -356,4 +356,52 @@ mod tests {
             "sampler should reach the upper half of the field"
         );
     }
+
+    /// Hands out a fixed list of raw draws, so a test can place the rare ones.
+    struct Scripted(std::vec::IntoIter<u64>);
+
+    impl MpcRng for Scripted {
+        fn next_u64(&mut self) -> u64 {
+            self.0.next().expect("the sampler drew more than the script holds")
+        }
+    }
+
+    /// A draw whose low 61 bits are `P` is thrown away. Reducing it to zero instead would
+    /// make zero twice as likely as any other element. The top three bits never matter.
+    #[test]
+    fn a_draw_equal_to_the_modulus_is_redrawn() {
+        let mut rng = Scripted(vec![P, u64::MAX, 5, P - 1, 7 << 61 | 9].into_iter());
+        assert_eq!(rng.next_fp(), Fp::new(5));
+        assert_eq!(rng.next_fp(), Fp::new(P - 1));
+        assert_eq!(rng.next_fp(), Fp::new(9));
+        assert_eq!(rng.0.len(), 0);
+    }
+
+    /// The published SplitMix64 outputs for the seed 1234567. A seeded simulation keeps its
+    /// stream only if the mixing steps stay as they are.
+    #[test]
+    fn insecure_test_rng_is_splitmix64() {
+        let mut rng = InsecureTestRng::new(1_234_567);
+        let expected = [
+            6_457_827_717_110_365_317,
+            3_203_168_211_198_807_973,
+            9_817_491_932_198_370_423,
+            4_593_380_528_125_082_431,
+            16_408_922_859_458_223_821,
+        ];
+        assert_eq!(std::array::from_fn(|_| rng.next_u64()), expected);
+    }
+
+    #[test]
+    fn secure_rng_debug_says_that_its_state_is_redacted() {
+        let rendered = format!("{:?}", SecureRng::from_os());
+        assert_eq!(rendered, "SecureRng { inner: \"ChaCha20Rng(<redacted>)\" }");
+    }
+
+    #[test]
+    fn a_nonzero_draw_skips_zeros_and_the_modulus() {
+        let mut rng = Scripted(vec![0, P, 7 << 61, 3, 0].into_iter());
+        assert_eq!(rng.next_nonzero_fp(), Fp::new(3));
+        assert_eq!(rng.0.len(), 1);
+    }
 }
