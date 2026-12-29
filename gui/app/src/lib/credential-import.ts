@@ -46,7 +46,7 @@ function namesContext(document: object) {
     if (Array.isArray(value)) {
       for (const item of value) stack.push([item, context]);
     } else if (value && typeof value === "object") {
-      for (const [key, child] of Object.entries(value)) stack.push([child, key === "@context"]);
+      for (const [key, child] of Object.entries(value)) stack.push([child, key === "@context" || key === "@import"]);
     }
   }
   return false;
@@ -62,27 +62,16 @@ export function loadWithContexts(Store: WasmStoreCtor, text: string, format = "j
   } catch {
     return null;
   }
-  const remote = namesContext(document);
   const possibleData = text.includes("data:") || text.includes("\\u");
-  if (!possibleData && (format !== "jsonld" || (!remote && !text.includes("@import")))) return null;
+  if (!possibleData && (format !== "jsonld" || !namesContext(document))) return null;
   let store;
   try {
-    if (remote) {
-      store = preserve ? Store.loadDatasetWithContexts(text, pairs) : Store.loadJsonLdWithContexts(text, pairs);
-    } else {
-      store = preserve ? Store.loadDataset(text, "jsonld") : Store.load(text, "jsonld");
-    }
+    store = preserve ? Store.loadDatasetWithContexts(text, pairs) : Store.loadJsonLdWithContexts(text, pairs);
   } catch (error) {
     if (format !== "jsonld") return null;
     const message = error instanceof Error ? error.message : String(error);
     const missing = /remote @context <([^>]*)> was not supplied/.exec(message);
     if (missing) throw unknown(missing[1]);
-    // The guard rejects @import before parsing. Only attribute a URL at the root.
-    const context = document["@context"];
-    const imported = (context as Record<string, unknown> | null)?.["@import"];
-    if (typeof imported === "string" && message.includes("@import is not accepted") && !contexts.has(imported)) {
-      throw unknown(imported);
-    }
     throw error;
   }
   // An envelope whose terms no context defines leaves no statements. In a JSON literal it is data.

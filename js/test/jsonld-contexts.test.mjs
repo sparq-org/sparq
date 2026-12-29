@@ -60,7 +60,7 @@ test('context loaders keep or fold named graphs and share input checks', async (
     for (const load of [EngineStore.loadDatasetWithContexts, EngineStore.loadJsonLdWithContexts]) {
       assert.throws(() => load(text, []), /contexts\.example\/pass/);
       assert.throws(() => load(text, [[url]]), /contexts\[0\]/);
-      assert.throws(() => load('['.repeat(130) + '0' + ']'.repeat(130), pairs), /nest too deeply/);
+      assert.throws(() => load('['.repeat(130) + '0' + ']'.repeat(130), pairs), /depth limit/);
     }
   }
 });

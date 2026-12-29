@@ -1,11 +1,7 @@
-use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
 use sparq_core::Graph;
 use sparq_jsonld::json::{check_nesting, Json, MAX_UNTRUSTED_NESTING};
-use sparq_jsonld::untrusted::{
-    check_untrusted_jsonld, check_untrusted_jsonld_with_contexts, limited,
-};
-use std::fmt::Write;
-use std::sync::{Arc, OnceLock};
+use sparq_jsonld::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
+use std::cell::OnceCell;
 
 const CONTEXTS: &[(&str, &str)] = &[
     (
@@ -97,17 +93,6 @@ fn has_envelope(value: &Json) -> bool {
     }
 }
 
-fn names_context(value: &Json, context: bool) -> bool {
-    match value {
-        Json::Str(_) => context,
-        Json::Obj(entries) => entries
-            .iter()
-            .any(|(key, child)| names_context(child, key == "@context")),
-        Json::Arr(items) => items.iter().any(|item| names_context(item, context)),
-        _ => false,
-    }
-}
-
 const ENVELOPE_QUERY: &str = r#"
     ASK {
         VALUES ?type {
@@ -136,15 +121,7 @@ pub(super) fn parse(text: &str, format: &str, preserve: bool) -> Result<Graph, I
         && check_nesting(text.as_bytes(), MAX_UNTRUSTED_NESTING).is_ok()
     {
         if let Ok(value) = Json::parse(text) {
-            let context = value.get("@context");
-            let imported = context
-                .and_then(|c| c.get("@import"))
-                .and_then(Json::as_str);
-            let result = if names_context(&value, false) || imported.is_some() {
-                load(text, imported, preserve)
-            } else {
-                plain(text, "jsonld", preserve)
-            };
+            let result = load(text, preserve);
             // A pasted envelope can arrive with the default format still selected.
             if let Ok(graph) = &result {
                 // An envelope whose terms no context defines leaves no statements. In a JSON
@@ -172,62 +149,38 @@ fn plain(text: &str, format: &str, preserve: bool) -> Result<Graph, ImportError>
     .map_err(ImportError::Parse)
 }
 
-// Mirror the private wasm context loader's combined recursion and output budgets.
-fn load(text: &str, imported: Option<&str>, preserve: bool) -> Result<Graph, ImportError> {
-    let mut remote = Vec::new();
-    let mut total = 0;
-    let mut length = text.len();
-    for &(url, doc) in CONTEXTS {
-        total += check_untrusted_jsonld(doc.as_bytes())
-            .map_err(|e| e.to_string())?
-            .total();
-        length += doc.len();
-        remote.push((url, doc.as_bytes()));
-    }
-    total += check_untrusted_jsonld_with_contexts(text.as_bytes(), 0, &remote)
-        .map_err(|e| {
-            // The guard rejects @import before the callback sees its URL.
-            if e.message.contains("@import is not accepted") {
-                if let Some(url) =
-                    imported.filter(|url| !CONTEXTS.iter().any(|(key, _)| key == url))
-                {
-                    return unknown(url);
-                }
+/// The bundled contexts, and the first other one that a document asked for.
+#[derive(Default)]
+struct Bundled {
+    missing: OnceCell<String>,
+}
+
+impl DocumentLoader for Bundled {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        match CONTEXTS.iter().find(|(key, _)| *key == url) {
+            Some((_, document)) => Ok(RemoteDocument::new(*document, url)),
+            None => {
+                let _ = self.missing.set(url.to_owned());
+                Err(JsonLdError::with_detail(
+                    JsonLdErrorCode::LoadingRemoteContextFailed,
+                    "unknown context",
+                ))
             }
-            ImportError::Parse(format!("invalid JSON-LD: {e}"))
-        })?
-        .total();
-    let budget = 2 * MAX_UNTRUSTED_NESTING;
-    if total > budget {
-        return Err(format!("the document and its supplied contexts together nest or chain term definitions more than {budget} deep").into());
+        }
     }
-    let missing = Arc::new(OnceLock::new());
-    let capture = Arc::clone(&missing);
-    let parser = JsonLdParser::new()
-        .for_slice(text.as_bytes())
-        .with_load_document_callback(move |url, _| {
-            let (_, doc) = CONTEXTS
-                .iter()
-                .find(|(key, _)| *key == url)
-                .ok_or_else(|| {
-                    let _ = capture.set(url.to_owned());
-                    "unknown context"
-                })?;
-            Ok(JsonLdRemoteDocument {
-                document: doc.as_bytes().to_vec(),
-                document_url: url.into(),
-            })
-        });
-    // Graph's public dataset constructor accepts N-Quads, including blank graph names.
-    let mut dataset = String::new();
-    for quad in limited(length, parser) {
-        let quad = quad.map_err(|error| match missing.get() {
-            Some(url) => unknown(url),
-            None => ImportError::Parse(error),
-        })?;
-        writeln!(dataset, "{} .", quad).expect("writing to a string");
-    }
-    plain(&dataset, "nquads", preserve)
+}
+
+fn load(text: &str, preserve: bool) -> Result<Graph, ImportError> {
+    let load = if preserve {
+        Graph::load_jsonld_dataset_with_loader
+    } else {
+        Graph::load_jsonld_with_loader
+    };
+    let contexts = Bundled::default();
+    load(text, None, &contexts).map_err(|error| match contexts.missing.get() {
+        Some(url) => unknown(url),
+        None => ImportError::Parse(error),
+    })
 }
 
 #[cfg(test)]
@@ -326,10 +279,10 @@ mod tests {
     }
 
     #[test]
-    fn literal_import_reports_the_input_guard() {
+    fn literal_import_is_data() {
         assert!(import(&fixture("literalImport"))
-            .unwrap_err()
-            .contains("@import is not accepted"));
+            .unwrap()
+            .contains("missing.example"));
     }
 
     #[test]
@@ -400,6 +353,6 @@ mod tests {
             "[".repeat(130),
             "]".repeat(130)
         );
-        assert!(import(&deep).unwrap_err().contains("nest too deeply"));
+        assert!(import(&deep).unwrap_err().contains("depth limit"));
     }
 }

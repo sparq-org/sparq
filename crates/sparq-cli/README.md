@@ -59,7 +59,7 @@ cargo run --release -p sparq-cli --features ql -- query data.ttl turtle --reason
   `@graph` named graphs are preserved as a dataset) AND **writes** one (the `jsonld*` out-formats
   above), out of the box. This is a deliberate maintainer-directed exception to sparq's
   opt-in-by-default principle. It stays toggleable: `--no-default-features --features mmap,mimalloc,dict-spill`
-  drops the `oxjsonld` parser and RDF/XML (such an input then errors, exit 2).
+  drops the JSON-LD parser and RDF/XML (such an input then errors, exit 2).
 - **RDF/XML input is default-on** (`rdfxml`) for every loading subcommand.
 - **`--reason <rdfs|owl-rl|n3>`** — opt-in forward-chaining materialization before query.
 - **`--reason datalog:<rules.dlog>`** *(opt-in `datalog`; sq-p4zci)* — run a **stratified Datalog** program

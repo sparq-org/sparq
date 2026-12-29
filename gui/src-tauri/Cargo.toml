@@ -108,7 +108,6 @@ serde_json = "1"
 # loader hands a parsed disk/URL/HDT document back to the in-tab store as.
 sparq-core = { path = "../../crates/sparq-core", features = ["jsonld"] }
 sparq-jsonld = { path = "../../crates/sparq-jsonld" }
-oxjsonld = "0.2"
 # [FABLE-5] sq-ixc3.19 — `explain-json` (zero new dependencies: `explain-json = []` in the
 # engine) turns on the typed plan tree (`explain_json::PlanNode`) the always-compiled
 # `explain_native` command (explain.rs) serialises for the GUI plan explorer.

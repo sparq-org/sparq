@@ -216,8 +216,15 @@ test("an envelope in a JSON literal is data", () => {
   assert.deepEqual(JSON.parse(row.o.value), envelopes.literal.schema);
 });
 
-test("an import in a JSON literal reports the input guard", () => {
-  assert.throws(() => loadWithContexts(Store, JSON.stringify(envelopes.literalImport)), /@import is not accepted/);
+test("an import in a JSON literal is data", () => {
+  const [row] = select(load(JSON.stringify(envelopes.literalImport)), "SELECT ?o WHERE { <urn:pass> <urn:schema> ?o }");
+  assert.equal(row.o.type, "literal");
+  assert.deepEqual(JSON.parse(row.o.value), envelopes.literalImport.schema);
+});
+
+test("a known context can be imported", () => {
+  const text = JSON.stringify({ "@context": { "@version": 1.1, "@import": "https://www.w3.org/2018/credentials/v1" }, id: "urn:c", type: "VerifiableCredential" });
+  assert.equal(load(text).ask("ASK { <urn:c> a <https://www.w3.org/2018/credentials#VerifiableCredential> }"), true);
 });
 
 for (const key of ["presentation", "bare", "aliased", "bareInArray", "bareInGraph", "withoutOwnContext", "underVersion1"]) {

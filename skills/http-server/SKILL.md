@@ -585,8 +585,8 @@ curl -G http://127.0.0.1:3030/sparql \
 > read with `Accept: application/ld+json` is served as the engine's *flattened* JSON-LD (a
 > `{"@graph": […]}` node-object document that `toRdf`-round-trips to the same graph), and a GSP
 > `PUT`/`POST` with `Content-Type: application/ld+json` is parsed into the store via the engine's
-> JSON-LD parser (a body nesting arrays and objects more than 128 levels deep, or chaining `@context` term
-> definitions more than 128 long, is a `400`). Toggleable off via `--no-default-features --features server`: then
+> JSON-LD parser (a body nesting arrays and objects about 128 levels deep, or chaining `@context` term
+> definitions that long, is a `400`). Toggleable off via `--no-default-features --features server`: then
 > `application/ld+json` is unrecognised — a Graph Store read that accepts only it falls back to a
 > supported graph format, a CONSTRUCT/DESCRIBE is a `406`, and a write body in it is a plain `415`
 > — byte-identical to a JSON-LD-disabled build. The service description lists JSON-LD as a result
@@ -1312,6 +1312,9 @@ fewer typos, higher `score`, preferred language, then text.
 With the optional `complete-rank` feature, `rank=importance` sets `score` to the IRI's PageRank
 in the default graph. Predicate-only IRIs score zero. Without `rank`, every score is zero.
 An unsupported `rank`, including `importance` without the feature, returns `400`.
+
+Eight completions run at a time and the others wait. A request that gets no answer within the query
+timeout returns `503`; the first one after a write builds the index again, which can take that long.
 
 ```sh
 cargo run -p sparq-server --features complete -- data.ttl --complete
@@ -2142,7 +2145,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
-  resolved IRIs. They apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
+  resolved IRIs and base for `IRI()` and `URI()`. Empty templates such as `DELETE WHERE {}`
+  also accept a dataset override. These parameters apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
   is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
   A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
