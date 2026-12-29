@@ -45,12 +45,14 @@ Write it with `PUT` or `PATCH`, holding Control on the resource:
   one for each test user; the bench and demo seeds need `wac`.
 
 `WAC-Allow`, the `401`/`403` rules, `/sparql`, notifications, collaboration and version history all
-follow the ACRs. The trash is open to whoever holds Control over the
-storage root only. Under WAC a deleter sees their own entries too; here they do not, because an
-entry does not record the client and issuer that were used. An ODRL policy attached to the server (`odrl-authz`) can take
-Read away but not add it: nothing overrides an `acp:deny`. Every successful response about a resource names its ACR (`Link: <…>; rel="acl"`).
-A response about an ACR also carries `rel="type"` `acp:AccessControlResource`, and `OPTIONS` on one
-lists the modes and matcher attributes it may use (`rel` `acp:grant` and `acp:attribute`).
+follow the ACRs. The trash is open to whoever holds Control over the storage root only. Under WAC a
+deleter sees their own entries too; here they do not, because an entry does not record the client
+and issuer that were used. An ODRL policy attached to the server (`odrl-authz`) can take Read away
+but not add it: nothing overrides an `acp:deny`.
+
+Every successful response about a resource names its ACR (`Link: <…>; rel="acl"`). A response about
+an ACR also carries `rel="type"` `acp:AccessControlResource`, and `OPTIONS` on one lists the modes
+and matcher attributes it may use (`rel` `acp:grant` and `acp:attribute`).
 
 ## What grants nothing
 
@@ -80,6 +82,5 @@ an earlier version may have needed no Control at all.
 
 `SOLID_SERVER_ACL_CACHE_CAPACITY` also bounds the evaluated ACRs kept in memory, in number and, in
 proportion, in total size. Each is used only while the store reports the same version of every
-document behind it. ACRs that changed are evaluated during the
-request that needs them, within the engine's time limit; for a write that is while other writes
-wait.
+document behind it. ACRs that changed are evaluated during the request that needs them, within the
+engine's time limit; for a write that is while other writes wait.

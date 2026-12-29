@@ -662,7 +662,7 @@ pub const DEMO_README_LABEL: &str = "sparq LWS public demo";
 /// may publish arbitrary accepted RDF under the operator's origin. That posture is RATIFIED
 /// (`research/lws-demo-architecture.md` §3.2, surfaced via proceed-and-document #2329 with the
 /// steering window closed), so the fix is to DISCLOSE it plainly here — not to narrow the grant.
-/// Pinned by `tests/demo_seed.rs::demo_seed_readme_banner_discloses_the_shared_write_consequences`.
+/// Pinned by `tests/suite/demo_seed.rs::demo_seed_readme_banner_discloses_the_shared_write_consequences`.
 pub const DEMO_README_BANNER: &str = "This is an EPHEMERAL public demo. Everything is wiped when \
     the instance idles out. All data is public-readable. Identities are throwaway. All visitors \
     share this one playground and are not isolated from each other: ANY registered visitor can \

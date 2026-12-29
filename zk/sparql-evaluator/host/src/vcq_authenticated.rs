@@ -33,7 +33,7 @@
 //! named credential graph with its own blank-node scope, the relation writes the
 //! `vcq:verifiedIssuers` graph linking each credential graph to the issuer of
 //! the table entry that authenticated it, and the default graph is the merge of
-//! the credential graphs. The V3 query is evaluated over that dataset. See
+//! the credential graphs. V5 evaluates with canonical answers. See
 //! [`sparq_proved_evaluator_model::authenticated_rdf`] for the exact relation.
 //!
 //! This is a bounded canonical RDF profile of W3C `eddsa-rdfc-2022`, not a
@@ -142,16 +142,16 @@ use crate::authenticated_rdf::{
     GRAPH_REFUSAL, check_query_text_profile, prove_with_artifact, verify_checked,
 };
 use crate::vcq::{
-    OriginalChallenge, ReleasedResult, VcqPresentation, check_size, check_verifier_context,
-    checked_admission, descriptor_digest, fail, image_id_bytes, invalid, released_result,
-    stored_request_digest, system_unix_seconds,
+    OriginalChallenge, ReleasedResult, VcqPresentation, check_rows, check_size,
+    check_verifier_context, checked_admission, descriptor_digest, fail, image_id_bytes, invalid,
+    released_result, stored_request_digest, system_unix_seconds,
 };
 use crate::{AcceptedGuest, ArtifactPin, Presentation};
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::authenticated_rdf::{
     self as auth, Cryptosuite, Mapping, Policy, PrivateCredentials, Provenance,
 };
-use sparq_proved_evaluator_model::{DatasetAuthority, MAX_QUERY_BYTES, MAX_ROWS};
+use sparq_proved_evaluator_model::{DatasetAuthority, MAX_QUERY_BYTES, MAX_ROWS, RowOrder, v3};
 use sparq_query_protocol::{
     Admission, ArtifactIdentity, BackendFailure, Capabilities, CapabilitiesSpec, CapabilityTuple,
     ChallengeConsumption, ChallengeOwner, ChallengePolicy, ChallengeStore, ClaimEvidence,
@@ -174,7 +174,7 @@ pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5
 ///
 /// Declared separately from the V3 adapter's pin. Both guests use the same SDK
 /// and receipt kind; the method id, version and artifact pin tell them apart.
-pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
+pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct";
 /// Query dialect: SPARQL 1.2 under the pinned V5 engine snapshot.
 pub const QUERY_DIALECT: &str = "urn:sparq:vcq:dialect:sparq-sparql12-graph-results:v5";
 /// Query fragment; queries that the V3 static admission and
@@ -724,11 +724,29 @@ fn claim(
             }
         }
     }
-    let result = released_result(
-        admission.tuple().contract,
-        &journal.result,
-        admission.resources().released_rows(),
-    )?;
+    let bound = admission.resources().released_rows();
+    let result = match (admission.tuple().contract, &journal.result) {
+        (
+            ResultContract::SelectBag,
+            v3::CanonicalResult::Select {
+                variables,
+                order: RowOrder::Bag,
+                rows,
+            },
+        ) => {
+            let query = spargebra::SparqlParser::new()
+                .parse_query(request.query())
+                .map_err(|_| invalid(phase, "vcq-authrdf-query"))?;
+            auth::check_select(&query, variables, rows)
+                .map_err(|_| invalid(phase, "vcq-authrdf-select-form"))?;
+            check_rows(rows.len(), bound)?;
+            ReleasedResult::SelectBag {
+                variables: variables.clone(),
+                rows: rows.clone(),
+            }
+        }
+        (contract, result) => released_result(contract, result, bound)?,
+    };
     let statement = statement_digest(request, admission.descriptor(), journal_bytes);
     let evidence = ClaimEvidence {
         result: AuthenticatedOutput {
@@ -854,7 +872,6 @@ mod tests {
     //! Claim conversion over hand-built journals. These tests create and
     //! accept no proof: `claim` is only ever reached after receipt verification.
     use super::*;
-    use sparq_proved_evaluator_model::{RowOrder, v3};
     use sparq_query_protocol::{
         CapacityBound, Challenge32, ClaimScope, Completeness, ErrorCode, ObligationOutcome,
         QueryForm, QueryRequirements, RequirementsSpec, StoredRequestSpec, admit,
@@ -1160,6 +1177,49 @@ mod tests {
             claim.outcome(Obligation::Authenticity),
             ObligationOutcome::Established(Enforcer::Relation(_))
         ));
+    }
+
+    #[test]
+    fn authenticated_bags_check_the_projection_terms_and_result_labels() {
+        let (request, admission) = setup(
+            ResultContract::SelectBag,
+            QueryForm::Select,
+            "SELECT ?name WHERE { ?c <https://schema.org/name> ?name }",
+            ScopeAuthority::HolderDeclared,
+            3,
+        );
+        let release = |name: &str, values: &[&str]| {
+            let result = v3::CanonicalResult::Select {
+                variables: vec![name.to_owned()],
+                order: RowOrder::Bag,
+                rows: values.iter().map(|v| vec![Some((*v).to_owned())]).collect(),
+            };
+            let journal = journal(Provenance::HolderSelectedAuthenticated, ANCHOR, result);
+            claim(&request, &admission, &journal, b"journal")
+        };
+        let accepted = release("name", &["_:b0", "<urn:name>", CELL]).unwrap();
+        assert_eq!(
+            accepted.result().result,
+            ReleasedResult::SelectBag {
+                variables: vec!["name".into()],
+                rows: vec![
+                    vec![Some("_:b0".into())],
+                    vec![Some("<urn:name>".into())],
+                    vec![Some(CELL.into())],
+                ],
+            }
+        );
+        for (name, values) in [
+            ("name", &[CELL, "<urn:name>"][..]),
+            ("other", &[CELL]),
+            ("name", &["_:c14n0"]),
+            ("name", &["not a term"]),
+        ] {
+            assert_eq!(
+                code(release(name, values)),
+                ErrorCode::Backend("vcq-authrdf-select-form")
+            );
+        }
     }
 
     #[test]

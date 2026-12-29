@@ -55,7 +55,7 @@ The response is `201 Created` with `Location` pointing to the original resource 
 
 DELETE of a trash member purges it. Purge and permanent resource deletion also remove that resource's retained history. History follows the resource through trash. A move emits a live Delete notification; restore emits Create; purge emits no live notification.
 
-Trash entries are visible to a Solid caller with Control on the storage root, or the LWS owner. A deleting agent may also access its own entry when it could read the resource at deletion time. Listings apply the same permissions as member reads, restore and purge.
+Trash entries are visible to a Solid caller with Control on the storage root, or the LWS owner. Under Web Access Control, a deleting agent may also access its own entry when it could read the resource at deletion time; [under ACP](access-control-policy.md) it may not. Listings apply the same permissions as member reads, restore and purge.
 
 ### Recursive LWS deletion
 

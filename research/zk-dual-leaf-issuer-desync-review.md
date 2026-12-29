@@ -29,8 +29,8 @@ Severity: **HIGH**. The fix is not "register an audit obligation"; it is to
 **correct the draft's threat-model framing** (it understates the loss), keep the
 design only under the explicit **honest-issuer-for-value** model, and add the
 **mandatory same-row value↔lexical co-binding** (§6) that bounds the regression to
-exactly that model — plus the canonical-issuance exit (#769's own long-term idea)
-as the real mitigation.
+exactly that model. Canonical-issuance self-attestation identifies the issuers
+that claim to follow it (fix 4).
 
 ## 1. What the current circuit ACTUALLY enforces (verified against the checkout)
 
@@ -267,14 +267,12 @@ the issuer for value↔lexical agreement," no broader:
    invariant the current circuit enforces against malicious issuers." Add that
    clause.
 
-4. **Canonical-issuance exit is the REAL mitigation, not a footnote.** #769's own
-   "force issuers to issue canonical-form values" is the only thing that *recovers*
-   value↔lexical agreement as an issuance invariant. The draft files it as a future
-   option (§7). Given that the dual-leaf surrenders INV-VL, canonical-issuance
-   conformance should be elevated from "documented future option" to a **named
-   precondition for relying on the value-FILTER lane in any adversarial-issuer
-   setting** — i.e. the value lane is honest-issuer-only until canonical-issuance
-   conformance exists.
+4. **Canonical-issuance conformance is issuer self-attestation.** It scopes
+   and attributes the honest-issuer assumption to the keys claiming conformance.
+   An issuer that actually follows the discipline derives the value from the
+   committed lexical bytes. Its attestation gives the verifier no way to check
+   that derivation. It does not restore INV-VL against a malicious or compromised
+   issuer. The value-FILTER lane still depends on issuer honesty.
 
 5. **Identity-op regression guard (already in the draft's §11 bead 4) — keep, and
    ADD a desync-detection test.** Beyond proving `value_component` is never consulted
@@ -294,8 +292,7 @@ the issuer for value↔lexical agreement," no broader:
 - The gate-win arithmetic shape (two Poseidon2 perms replace one in-circuit blake3)
   and the "ESTIMATE bracketed by measured anchors, NOT a claim, re-measure with
   `bb gates`" framing — **appropriately caveated**; not a fabricated number.
-- The honest-issuer canonical-issuance exit as the long-term close — **correct
-  direction**, just under-weighted (see fix 4).
+- Canonical issuance can document the discipline an honest issuer follows (fix 4).
 
 The single substantive error is the **threat-model conclusion**: presenting the
 loss of INV-VL as "no new capability / bounded residual within the existing
@@ -315,10 +312,9 @@ These ADD to / amend the draft's §11 list; they do not replace it.
 3. **Desync-detection + irreducibility tests** (fix 5): ingest rejects a desynced
    leaf; documented doc-test that the verifier cannot detect post-commit desync.
    Depends on 2.
-4. **Elevate canonical-issuance conformance to a named value-lane precondition**
-   (fix 4): the value-FILTER lane is honest-issuer-only until a canonical-issuance
-   conformance mechanism exists; scope that mechanism. Depends on the draft's §11
-   bead 5. Audit-gated.
+4. **Scope canonical-issuance conformance** (fix 4). The value-FILTER lane
+   requires an honest issuer even with self-attestation. Depends on the
+   draft's §11 bead 5. Audit-gated.
 
 Ordering: **1** (correct the framing first) → **2** → **3** → **4**. All
 audit-gated behind **sq-qhy4** for any production reliance, consistent with the ZK
@@ -326,11 +322,9 @@ estate; implementable at research grade before sign-off.
 
 ## 9. Open questions for the maintainer
 
-1. **Is the value-FILTER lane acceptable as honest-issuer-only?** The dual-leaf
-   surrenders INV-VL; the value verdict becomes sound only if the issuer is honest
-   about value↔lexical agreement. Today it is sound against malicious issuers. Is
-   that regression acceptable for the target deployments, or should the value lane be
-   gated on canonical-issuance conformance from the start (fix 4)?
+1. **Is the value-FILTER lane acceptable as honest-issuer-only?** Would the
+   target deployments also require issuer self-attestation for attribution
+   (fix 4), given that it leaves this assumption in place?
 2. **Should ingest hard-fail on desynced literals (fix 2)?** This makes honest sparq
    ingest desync-free and desync a detectable protocol violation, at the cost of an
    ingest-time parse+compare per hookable literal (off-circuit Rust; measurable).

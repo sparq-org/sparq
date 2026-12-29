@@ -34,8 +34,9 @@ On a directory-backed dataset, authorization materialization creates `<urn:sparq
 with `ensure_named` and logs only the inserted and deleted triples relative to the
 previous view. An unchanged view adds no WAL frames. Absent reserved slots are not dropped.
 The dataset retains its durable root and named-graph manifest across repeated rebuilds.
-`PodStore::new` removes reserved input graphs through durable drops when possible;
-if removal cannot complete, it serves a fork as before.
+`PodStore::new` removes reserved input graphs through durable drops. A store that must be
+reopened first (frozen, or with an unfinished journal frame), or whose drops fail, stays
+attached with every request denied; an ordinary read-only input is served from a fork.
 `put_acl`/`delete_acl` and their ACP variants refuse directory-backed stores because
 slot replacement and rollback require an in-memory dataset. Use the session-checked
 SPARQL update methods for durable rule edits.
@@ -303,6 +304,12 @@ Materialize the authorization view from the access-control documents, then enfor
   graphs (the default, fast path). `store.query_json_as_with_budget(&session, mode,
   sparql, &QueryBudget)` uses the same authorized view and union-default rewrite with
   an explicit cooperative engine budget; a refusal returns no result JSON.
+- `PodStore` and `ScopedDataset` read methods execute the rewritten algebra directly.
+  A ground `SELECT DISTINCT *` with a match returns one empty binding, and
+  `COUNT(DISTINCT *)` counts the solutions of the query as written. Subqueries retain
+  their own `LIMIT` and `OFFSET`, and path steps can share a blank node. The public
+  `rewrite_for`, `wrap_for_view` and `wrap_for_view_opt_in` helpers still produce text.
+  Use the session methods for execution because some projections have no SPARQL spelling.
 - **Empty default graph + union-default-graph opt-in — SPEC-COMPLIANT BY DEFAULT**
   (sq-gq28y, issue #1546; maintainer decision "spec compliant - empty by default").
   The read path (`query_as`/`query_json_as`/`ask_as`) implements the *Access-Controlled SPARQL
@@ -332,8 +339,8 @@ Materialize the authorization view from the access-control documents, then enfor
   - emulated at the **query layer** (the opt-in triggers the existing per-pattern `GRAPH`
     wrap; the engine view keeps its `Empty` default graph — no `UnionOfVisible` engine mode
     is added, design record §5.4(a)). Default public surface: `UNION_DEFAULT_GRAPH_IRI`
-    (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the spec-conformant
-    read-path rewrite, the differential oracle for the enforcement path). With the opt-in,
+    (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the text form
+    of the opt-in rewrite). With the opt-in,
     `DESCRIBE` yields no triples because the rewrite drops the dataset
     clause and the view's default graph is empty.
   - **security invariant (preserved by the flip):** empty-by-default is strictly MORE
@@ -349,8 +356,8 @@ Materialize the authorization view from the access-control documents, then enfor
     runs all 15 vendored cases and passes them.
 - `store.query_as_rewrite(&Session, Mode, sparql)` — the v1 **`FROM NAMED` rewrite**
   portability path: enforces the same policy on any standard SPARQL 1.1 engine (one
-  deliberate semantic difference noted in-source: a caller `FROM <g>` can only restrict
-  the view, never widen it). **NB the spec empty-default flip applies to the view path
+  deliberate semantic difference: a caller's `FROM <g>` is dropped, so it can neither
+  restrict nor widen the view). **NB the spec empty-default flip applies to the view path
   (`query_as`) only** — this v1 portability path keeps its union-always default-graph
   emulation (it predates the draft and is a standard-SPARQL-portability oracle, not the
   spec-conformant surface).
@@ -363,9 +370,11 @@ Materialize the authorization view from the access-control documents, then enfor
   access to its condition; a blind `INSERT DATA`/`DELETE DATA` needs none. The WHERE is
   evaluated once: a `GRAPH ?var` write target is authorized against the graphs that
   evaluation instantiates, before anything is written. In a multi-operation request a
-  denial in any operation leaves the store untouched; on a directory-backed store such an
-  operation must still be sent on its own (a multi-operation request that includes one is
-  refused there). Every update entry point
+  denial in any operation leaves the store untouched; on a directory-backed store the whole
+  request, graph creations and removals included, is one journal frame. Two directory-backed
+  cases still need such an operation sent on its own: an in-memory root over
+  directory-backed named graphs, and a request that drops a name stored more than once.
+  Every update entry point
   takes one path: the update runs on a fork, what it actually wrote is authorized against
   the view in force (so a later operation cannot reach a graph an earlier one named), rules
   it leaves are materialized on the fork first (rules that cannot be **refuse the update**),
@@ -390,10 +399,8 @@ Materialize the authorization view from the access-control documents, then enfor
   unless an allowlisted base is installed via `sparq_engine::with_load_base`). A caller
   wanting a hard ceiling on those must add it itself. A budget can only add a failure mode,
   never widen authorization; an unlimited budget is byte-for-byte `update_as`. Failure
-  semantics are `update_as`'s, including its engine-inherited **non-atomicity on error**
-  across a `;`-separated multi-operation request (a single operation's WHERE is fully
-  evaluated before any of its delta lands, so the common over-budget case mutates
-  nothing).
+  semantics are `update_as`'s: exhausting the budget anywhere in a `;`-separated request
+  discards all of it.
 - `store.put_acl(acl_iri, content, format) -> AclWriteOutcome` /
   `store.delete_acl(acl_iri)` (+ `…_acp` variants) — **authoritative ACL write-through**
   (issue #992 FR-3, sq-snopa.5): the LDP `PUT`/`DELETE /resource.acl` STORAGE
@@ -1347,7 +1354,7 @@ let decision = union_trust_grants(wac_decision, verdict.as_ref(), Some(&session.
 e.g. `{ ?x schema:age ?y . ?y math:greaterThan 18 } => { ?x auth:read <https://pod.ex/resourceX> } .`
 
 Load-bearing behaviour, each adversarially tested in
-`crates/sparq-lws-core/tests/lws_trust_admit.rs`:
+`crates/sparq-lws-core/tests/suite/lws_trust_admit.rs`:
 
 - **NOT handler-wired — enabling the feature changes no request's outcome.** `trust_admit_verdict`
   is a pure function; `ldp::handler`'s `authorize_read`/`authorize_mode` call sites are untouched,

@@ -126,7 +126,7 @@ pub struct Witness {
 /// Serialization mode preserves either multiplicities or outer query order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowOrder {
-    /// Lexicographically sorted encoded rows, with every duplicate retained.
+    /// Rows sorted by the relation's encoding rules, with every duplicate retained.
     Bag,
     /// Engine result order, including ORDER BY and its implementation tie policy.
     Sequence,

@@ -59,6 +59,7 @@
 //!   The same feature lights the read-only `describe_form` tool: derive a shape-aware
 //!   form for one focus node against caller-supplied shapes via `sparq-forms`,
 //!   returning the `FormDescription` JSON verbatim. sq-lsp7k.1.6
+//!   With `allow_update`, `apply_form_edit` reviews a patch and commits its generated update.
 
 pub mod jsonrpc;
 // sq-sjey1: the canned-query prompt catalog behind `prompts/list`/`prompts/get`.

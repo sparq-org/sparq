@@ -9,20 +9,35 @@
 //! Aggregates that a few bytes per group can hold are folded in row order, a block of a column
 //! at a time. The others, and any that meets a member it cannot hold, get each group's member
 //! IDs laid out together and fold one group after another, on several threads for large inputs.
+//! Expressions share a layout of row numbers so each argument can be evaluated as it is folded.
 //!
 //! Groups are numbered in first-seen row order and members are folded in row order, so the
 //! output rows (and the order-dependent results: SAMPLE, GROUP_CONCAT, floating sums, ties in
 //! MIN and MAX) match the general path exactly. Any aggregate outside the supported set makes
 //! the whole operator decline.
+use super::borrowed::Computed;
+use super::computed::BLOCK;
 use super::*;
-
-/// Rows folded per block. A block of one column fits in the L1 cache.
-const BLOCK: usize = 2048;
 
 /// A table of IDs read one column block at a time.
 trait IdRows {
     fn len(&self) -> usize;
     fn read(&self, col: usize, start: usize, out: &mut [Id]);
+}
+
+/// All computed arguments share the same column of row numbers.
+struct Numbers(usize);
+
+impl IdRows for Numbers {
+    fn len(&self) -> usize {
+        self.0
+    }
+
+    fn read(&self, _: usize, start: usize, out: &mut [Id]) {
+        out.iter_mut()
+            .zip(start as Id..)
+            .for_each(|(cell, n)| *cell = n);
+    }
 }
 
 impl IdRows for [Row] {
@@ -65,7 +80,9 @@ pub(super) struct Plan<'q> {
     pub(super) fold: Fold<'q>,
     /// `None` when no solution binds the variable (or the fold reads no column).
     pub(super) col: Option<usize>,
-    /// Skip repeated members. Counting distinct members has its own fold.
+    /// Only materialized rows can supply a computed argument.
+    pub(super) arg: Option<&'q Expression>,
+    /// Counting distinct IDs has its own fold. Expressions use the general value key.
     pub(super) distinct: bool,
 }
 
@@ -74,25 +91,45 @@ impl<'q> Plan<'q> {
         let (name, expr, distinct) = match agg {
             AggregateExpression::CountSolutions { distinct: true } => return None,
             AggregateExpression::CountSolutions { distinct: false } => {
-                return Some(Plan { fold: Fold::Rows, col: None, distinct: false })
+                return Some(Plan {
+                    fold: Fold::Rows,
+                    col: None,
+                    arg: None,
+                    distinct: false,
+                })
             }
             AggregateExpression::FunctionCall { name, expr, distinct } => (name, expr, *distinct),
         };
-        let Expression::Variable(v) = expr else { return None };
+        let (col, arg) = match expr {
+            Expression::Variable(v) => (col(v), None),
+            e if computed::aggregate_argument(e) => (None, Some(e)),
+            _ => return None,
+        };
         let fold = match name {
-            AggregateFunction::Count if distinct => {
-                return Some(Plan { fold: Fold::CountDistinct, col: col(v), distinct: false })
+            AggregateFunction::Count if distinct && arg.is_none() => {
+                return Some(Plan {
+                    fold: Fold::CountDistinct,
+                    col,
+                    arg,
+                    distinct: false,
+                })
             }
             AggregateFunction::Count => Fold::Count,
             AggregateFunction::Sum => Fold::Sum,
             AggregateFunction::Avg => Fold::Avg,
+            AggregateFunction::Min | AggregateFunction::Max if budget::canonical_answers() => return None,
             AggregateFunction::Min => Fold::Min,
             AggregateFunction::Max => Fold::Max,
             AggregateFunction::Sample => Fold::Sample,
             AggregateFunction::GroupConcat { separator } => Fold::Concat(separator.as_deref().unwrap_or(" ")),
             _ => return None,
         };
-        Some(Plan { fold, col: col(v), distinct })
+        Some(Plan {
+            fold,
+            col,
+            arg,
+            distinct,
+        })
     }
 }
 
@@ -107,7 +144,11 @@ enum Groups {
 }
 
 impl Groups {
-    fn new<R: IdRows + ?Sized>(rows: &R, keys: &[usize], charge_scan: bool) -> Result<Self, String> {
+    fn new<R: IdRows + ?Sized>(
+        rows: &R,
+        keys: &[usize],
+        charge_layout: bool,
+    ) -> Result<Self, String> {
         Ok(match keys {
             [] => Groups::One,
             [col] => {
@@ -121,7 +162,7 @@ impl Groups {
                 })?;
                 let span = (hi as usize + 1).saturating_sub(lo as usize);
                 if span <= rows.len().saturating_mul(2).saturating_add(1024) {
-                    if charge_scan {
+                    if charge_layout {
                         budget::charge_scratch(span * size_of::<u32>());
                         budget::check(0)?;
                     }
@@ -196,10 +237,8 @@ fn blocks<R: IdRows + ?Sized>(
     mut visit: impl FnMut(usize, &[Vec<Id>]) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut data = vec![vec![NO_ID; BLOCK.min(rows.len())]; cols.len()];
-    for (n, start) in (0..rows.len()).step_by(BLOCK).enumerate() {
-        if n.is_multiple_of(8) {
-            budget::check(0)?;
-        }
+    for start in (0..rows.len()).step_by(BLOCK) {
+        budget::check(0)?;
         let len = BLOCK.min(rows.len() - start);
         for (out, col) in data.iter_mut().zip(cols) {
             out.truncate(len);
@@ -227,6 +266,9 @@ pub(super) enum Acc {
 impl Acc {
     /// `None` for an aggregate that has to see a group's members together.
     fn new(plan: &Plan) -> Option<Self> {
+        if plan.arg.is_some() {
+            return None;
+        }
         Some(match plan.fold {
             Fold::Rows | Fold::Count => Acc::Count(Vec::new()),
             Fold::CountDistinct => Acc::Rising { last: Vec::new(), count: Vec::new() },
@@ -362,9 +404,20 @@ struct Member<'a> {
 
 enum MemberKey<'a> {
     Text(&'a str),
+    Iri(order_keys::Text<'a>),
     Number(f64),
     Time(ExactTemporal<'a>),
-    Other,
+    Other(TermClass),
+}
+
+impl MemberKey<'_> {
+    fn class(&self) -> TermClass {
+        match self {
+            Self::Other(class) => *class,
+            Self::Iri(_) => TermClass::Iri,
+            _ => TermClass::Literal,
+        }
+    }
 }
 
 impl<'a> Terms<'a> {
@@ -400,20 +453,39 @@ impl<'a> Terms<'a> {
         })
     }
 
+    // Keep the borrowed member in the fold so that each step need not copy a whole value.
+    #[inline(always)]
     fn member(&self, id: Id) -> Member<'a> {
         let key = if is_local(id) {
-            MemberKey::Other
+            match self.local.term(id) {
+                Term::NamedNode(iri) => MemberKey::Iri([iri.as_str().as_bytes(), &[]]),
+                Term::BlankNode(_) => MemberKey::Other(TermClass::Blank),
+                Term::Literal(_) => MemberKey::Other(TermClass::Literal),
+                Term::Triple(_) => MemberKey::Other(TermClass::Triple),
+            }
         } else if let Some(number) = self.graph.numeric_value(id) {
             MemberKey::Number(number)
-        } else if let Some(text) = self.graph.dict().plain_string_value(id) {
-            MemberKey::Text(text)
         } else {
-            temporal_of_id(self.graph, id).map_or(MemberKey::Other, MemberKey::Time)
+            match self.graph.dict().term_parts(id) {
+                dict::TermParts::Iri { prefix, suffix } => {
+                    MemberKey::Iri([prefix.as_bytes(), suffix.as_bytes()])
+                }
+                dict::TermParts::Lit {
+                    value,
+                    datatype,
+                    lang: None,
+                } if datatype == xsd::STRING.as_str() => MemberKey::Text(value),
+                dict::TermParts::Lit { .. } => temporal_of_id(self.graph, id)
+                    .map_or(MemberKey::Other(TermClass::Literal), MemberKey::Time),
+                dict::TermParts::Blank(_) => MemberKey::Other(TermClass::Blank),
+                dict::TermParts::Triple(_) => MemberKey::Other(TermClass::Triple),
+            }
         };
         Member { id, key, value: None }
     }
 
     /// The order MIN and MAX use on two members (see `minmax_values`).
+    #[inline(always)]
     fn order(
         &self,
         a: &mut Member<'a>,
@@ -424,6 +496,14 @@ impl<'a> Terms<'a> {
             (MemberKey::Text(x), MemberKey::Text(y)) => {
                 meter.read(x.len().min(y.len()))?;
                 return Ok(x.cmp(y));
+            }
+            (MemberKey::Iri(x), MemberKey::Iri(y)) => {
+                meter.read((x[0].len() + x[1].len()).min(y[0].len() + y[1].len()))?;
+                return Ok(order_keys::cmp_joined(*x, *y));
+            }
+            // A mixed group need not reconstruct either IRI to decide a cross-class comparison.
+            (MemberKey::Iri(_), _) | (_, MemberKey::Iri(_)) => {
+                return Ok(a.key.class().cmp(&b.key.class()))
             }
             // Unequal numbers can still round to one float.
             (MemberKey::Number(x), MemberKey::Number(y)) if x != y => return Ok(x.total_cmp(y)),
@@ -441,14 +521,58 @@ impl<'a> Terms<'a> {
         Ok(minmax_order(x, *dx, y, *dy))
     }
 
-    /// Adds a member to a GROUP_CONCAT. A term without a string form is skipped.
+    /// Read both a stored column and the row numbers shared with computed arguments as IDs.
+    /// A repeated ID or a comparison across classes may read no text, so poll by row too.
+    fn extreme(
+        &self,
+        plan: &Plan,
+        members: impl Iterator<Item = Id>,
+        meter: &mut Meter,
+        scratch: Option<usize>,
+    ) -> Result<Answer, crate::BudgetExceeded> {
+        let mut seen = FxHashSet::default();
+        let mut best: Option<Member> = None;
+        for (n, id) in members.enumerate() {
+            if n > 0 && n % BLOCK == 0 {
+                if let Some(why) = meter.limits.why(0) {
+                    return Err(why);
+                }
+            }
+            if id == NO_ID || best.as_ref().is_some_and(|b| b.id == id) {
+                continue;
+            }
+            if plan.distinct {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(bytes) = scratch {
+                    if !budget::scratch_fits(bytes + seen.capacity() * size_of::<Id>()) {
+                        return Err(crate::BudgetExceeded::Bytes);
+                    }
+                }
+            }
+            let mut next = self.member(id);
+            if let Some(best) = &mut best {
+                // MIN keeps the first of equal members and MAX the last.
+                if (self.order(&mut next, best, meter)? == Ordering::Less)
+                    != (plan.fold == Fold::Min)
+                {
+                    continue;
+                }
+            }
+            best = Some(next);
+        }
+        Ok(Answer::Member(best.map_or(NO_ID, |best| best.id)))
+    }
+
+    /// Returns false for a bound member without a string form.
     fn append(
         &self,
         id: Id,
         sep: &str,
         text: &mut Option<String>,
         meter: &mut Meter,
-    ) -> Result<(), crate::BudgetExceeded> {
+    ) -> Result<bool, crate::BudgetExceeded> {
         use std::fmt::Write;
         let before = text.as_ref().map_or(0, String::len);
         let mut push = |parts: std::fmt::Arguments| {
@@ -467,12 +591,12 @@ impl<'a> Terms<'a> {
             Some(dict::TermParts::Lit { value, .. }) => push(format_args!("{value}")),
             Some(dict::TermParts::Iri { prefix, suffix }) => push(format_args!("{prefix}{suffix}")),
             _ => {
-                if let Some(value) = value_str(&self.value(id, meter)?) {
-                    push(format_args!("{value}"));
-                }
+                let Some(value) = string_form(&self.value(id, meter)?) else { return Ok(false) };
+                push(format_args!("{value}"));
             }
         }
-        meter.read(text.as_ref().map_or(0, String::len) - before)
+        meter.read(text.as_ref().map_or(0, String::len) - before)?;
+        Ok(true)
     }
 }
 
@@ -488,6 +612,9 @@ impl Work {
     pub(super) fn group(&mut self, terms: &Terms, plan: &Plan, members: &[Id]) -> Result<Answer, crate::BudgetExceeded> {
         let Work { meter, ids, bits } = self;
         ids.clear();
+        if matches!(plan.fold, Fold::Min | Fold::Max) {
+            return terms.extreme(plan, members.iter().copied(), meter, None);
+        }
         let mut members = members;
         if plan.fold == Fold::CountDistinct {
             ids.extend_from_slice(members);
@@ -499,14 +626,19 @@ impl Work {
             meter.read(members.len())?;
             members = ids;
         }
-        let members = members.iter().copied().filter(|&id| id != NO_ID);
+        let bound = members.iter().copied().filter(|&id| id != NO_ID);
         Ok(match plan.fold {
-            Fold::Rows | Fold::Count | Fold::CountDistinct | Fold::Sample => unreachable!("needs no terms"),
+            Fold::Rows
+            | Fold::Count
+            | Fold::CountDistinct
+            | Fold::Sample
+            | Fold::Min
+            | Fold::Max => unreachable!("folded by ID"),
             Fold::Sum | Fold::Avg => {
                 let (mut sum, mut count) = (Num::Int(0), 0);
                 // Consecutive members often repeat one value.
                 let mut last = (NO_ID, None);
-                for id in members {
+                for id in bound {
                     if last.0 != id {
                         last = (id, terms.number(id, meter)?);
                     }
@@ -521,31 +653,295 @@ impl Work {
                     _ => average(sum, count),
                 }
             }
-            Fold::Min | Fold::Max => {
-                let mut best: Option<Member> = None;
-                for id in members {
-                    let mut next = terms.member(id);
-                    if let Some(best) = &mut best {
-                        // MIN keeps the first of equal members and MAX the last.
-                        if best.id == id
-                            || (terms.order(&mut next, best, meter)? == Ordering::Less) != (plan.fold == Fold::Min)
-                        {
-                            continue;
-                        }
-                    }
-                    best = Some(next);
-                }
-                Answer::Member(best.map_or(NO_ID, |best| best.id))
-            }
             Fold::Concat(sep) => {
                 let mut text = None;
-                for id in members {
-                    terms.append(id, sep, &mut text, meter)?;
+                for id in bound {
+                    if !terms.append(id, sep, &mut text, meter)? {
+                        return Ok(Answer::New(Value::Error));
+                    }
                 }
                 Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(text.unwrap_or_default()))))
             }
         })
     }
+}
+
+impl Computed<'_> {
+    /// DISTINCT uses the same spelling for a borrowed result and an owned term, including
+    /// the language and base direction of a string that kept its tag.
+    fn distinct_key(&self) -> String {
+        use oxrdf::{LiteralRef, NamedNodeRef};
+        match self {
+            Self::Value(v) => value_as_term(v).map_or_else(String::new, |t| t.to_string()),
+            Self::Iri(iri) => NamedNodeRef::new_unchecked(iri).to_string(),
+            Self::Text(s, lang) => {
+                let literal = match lang {
+                    None => LiteralRef::new_simple_literal(s),
+                    Some(slot) => {
+                        let (tag, dir) = dict::split_lang_dir(slot);
+                        match dir.and_then(dict::parse_base_direction) {
+                            Some(d) => {
+                                LiteralRef::new_directional_language_tagged_literal_unchecked(
+                                    s, tag, d,
+                                )
+                            }
+                            None => LiteralRef::new_language_tagged_literal_unchecked(s, tag),
+                        }
+                    }
+                };
+                literal.to_string()
+            }
+        }
+    }
+
+    fn exact(&self) -> Option<Dec> {
+        match self {
+            Self::Value(v) => as_numeric(v).and_then(Num::to_dec),
+            _ => None,
+        }
+    }
+
+    /// A borrowed result comes only from a call that always returns text or always returns
+    /// an IRI. The same call may have needed the evaluator for a query-local operand.
+    fn lexical(&self) -> (bool, &str) {
+        match self {
+            Self::Text(s, lang) => (lang.is_some(), s),
+            Self::Iri(iri) => (false, iri),
+            Self::Value(Value::Term(Term::NamedNode(iri))) => (false, iri.as_str()),
+            Self::Value(Value::Term(Term::Literal(l))) => (l.language().is_some(), l.value()),
+            _ => unreachable!("the same call returned borrowed text"),
+        }
+    }
+
+    fn order(&self, exact: Option<Dec>, other: &Self, other_exact: Option<Dec>) -> Ordering {
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => minmax_order(a, exact, b, other_exact),
+            _ => self.lexical().cmp(&other.lexical()),
+        }
+    }
+}
+
+/// Fold in member order, even when the expression can run on several workers. Only DISTINCT
+/// and GROUP_CONCAT retain more than one value after a block.
+fn fold_values<'a>(
+    plan: &Plan,
+    members: &[u32],
+    scratch: Option<usize>,
+    eval: impl Fn(&u32) -> Result<Computed<'a>, String> + Sync,
+) -> Result<Answer, String> {
+    let mut seen = WorkSet::new();
+    let mut key_bytes = 0usize;
+    let mut count = 0;
+    let mut sum = Some(Num::Int(0));
+    let mut best: Option<(Computed, Option<Dec>)> = None;
+    let mut text: Option<String> = None;
+    // GROUP_CONCAT has no answer once one member has failed or has no string form.
+    let mut failed = false;
+    let mut live = scratch;
+    computed::evaluate(members, eval, &mut live, |value, live| {
+        match value {
+            Computed::Value(Value::Unbound) => return true,
+            Computed::Value(Value::Error) => {
+                sum = None;
+                failed = true;
+                text = None;
+                return true;
+            }
+            _ => {}
+        }
+        if plan.distinct || plan.fold == Fold::CountDistinct {
+            let key = value.distinct_key();
+            let bytes = key.capacity();
+            if !seen.insert(key) {
+                return true;
+            }
+            key_bytes += bytes;
+        }
+        count += 1;
+        match plan.fold {
+            Fold::Sum | Fold::Avg => {
+                sum = sum.and_then(|sum| {
+                    let Computed::Value(v) = value else {
+                        return None;
+                    };
+                    numeric_capacity::binop(sum, as_numeric(&v)?, ArithOp::Add)
+                });
+            }
+            Fold::Min | Fold::Max => {
+                let exact = value.exact();
+                // MIN keeps the first of equal members and MAX the last.
+                if best.as_ref().is_none_or(|(old, old_exact)| {
+                    (value.order(exact, old, *old_exact) == Ordering::Less)
+                        == (plan.fold == Fold::Min)
+                }) {
+                    best = Some((value, exact));
+                }
+            }
+            Fold::Sample if best.is_none() => best = Some((value, None)),
+            Fold::Concat(sep) if !failed => {
+                // DISTINCT still retains the key of a member without a string form.
+                let owned;
+                let s = match &value {
+                    Computed::Text(s, _) => Some(s.as_ref()),
+                    Computed::Iri(iri) => Some(*iri),
+                    Computed::Value(v) => {
+                        owned = string_form(v);
+                        owned.as_deref()
+                    }
+                };
+                match (s, &mut text) {
+                    (None, _) => {
+                        failed = true;
+                        text = None;
+                    }
+                    (Some(s), Some(text)) => {
+                        text.push_str(sep);
+                        text.push_str(s);
+                    }
+                    (Some(s), None) => text = Some(s.to_owned()),
+                }
+            }
+            _ => {}
+        }
+        if let Some(bytes) = scratch {
+            let kept = best.as_ref().map_or(0, |(v, _)| v.heap_bytes());
+            let concat = text.as_ref().map_or(0, String::capacity);
+            #[cfg(not(target_os = "zkvm"))]
+            let slots = seen.capacity();
+            #[cfg(target_os = "zkvm")]
+            let slots = seen.len();
+            *live = Some(bytes + slots * size_of::<String>() + key_bytes + concat + kept);
+        }
+        true
+    })?;
+    Ok(match plan.fold {
+        Fold::Rows => unreachable!("COUNT(*) reads no argument"),
+        Fold::Count | Fold::CountDistinct => Answer::New(Value::Num(Num::Int(count.into()))),
+        Fold::Sum => Answer::New(sum.map_or(Value::Error, num_canonical_term)),
+        // AVG looks at COUNT before it looks at the sum, so errors alone still give zero.
+        Fold::Avg if count == 0 => average(Num::Int(0), 0),
+        Fold::Avg => sum.map_or(Answer::New(Value::Error), |sum| average(sum, count)),
+        Fold::Min | Fold::Max | Fold::Sample => {
+            Answer::New(best.map_or(Value::Unbound, |(v, _)| v.into()))
+        }
+        Fold::Concat(_) if failed => Answer::New(Value::Error),
+        Fold::Concat(_) => Answer::New(Value::Term(Term::Literal(Literal::new_simple_literal(
+            text.unwrap_or_default(),
+        )))),
+    })
+}
+
+/// Share the member layout between expressions and intern in group order. A direct scan never
+/// reaches this path because it has no materialized bindings to evaluate.
+fn resolve_arguments(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    b: &Bindings,
+    plans: &[Plan],
+    accs: &[Option<Acc>],
+    numbers: Vec<u32>,
+    groups: usize,
+) -> Result<Vec<Vec<Id>>, String> {
+    let scratch = if budget::replanned() {
+        let state = accs
+            .iter()
+            .flatten()
+            .map(Acc::bytes_per_group)
+            .sum::<usize>();
+        let layout = numbers.len() * size_of::<u32>() + groups * (2 * size_of::<u32>() + state);
+        budget::charge_scratch(layout + std::mem::size_of_val(numbers.as_slice()));
+        budget::check(0)?;
+        let bytes = layout + groups * plans.len() * size_of::<Id>();
+        budget::charge_scratch(bytes);
+        budget::check(0)?;
+        Some(bytes)
+    } else {
+        None
+    };
+    let (rows, ends) = members(&Numbers(numbers.len()), Some(0), &numbers, groups)?;
+    drop(numbers);
+    let args: Vec<_> = plans
+        .iter()
+        .map(|plan| plan.arg.map(|e| compile_expr(e, b, local)))
+        .collect();
+    let limits = budget::snapshot();
+    let answers = |local: &LocalVocab, g: usize| {
+        let start = g.checked_sub(1).map_or(0, |before| ends[before]);
+        let group = &rows[start as usize..ends[g] as usize];
+        let mut work = Work {
+            meter: Meter { limits, read: 0 },
+            ids: Vec::new(),
+            bits: Vec::new(),
+        };
+        let mut ids = Vec::new();
+        let mut bytes = scratch;
+        let mut results = Vec::with_capacity(plans.len());
+        for ((plan, arg), acc) in plans.iter().zip(&args).zip(accs) {
+            let answer = if let Some(acc) = acc {
+                acc.finish(g)
+            } else if let Some(arg) = arg {
+                fold_values(plan, group, bytes, |&r| {
+                    eval_computed(graph, local, b, &b.rows[r as usize], arg)
+                })?
+            } else if matches!(plan.fold, Fold::Min | Fold::Max) {
+                let col = plan
+                    .col
+                    .expect("an unbound column stays in its accumulator");
+                let members = group.iter().map(|&r| b.rows[r as usize][col]);
+                Terms { graph, local }
+                    .extreme(plan, members, &mut work.meter, bytes)
+                    .map_err(budget::worker_error)?
+            } else if bytes.is_some() {
+                // Mixed queries must charge the stored folds' DISTINCT sets and text too.
+                let arg = CompiledExpr::Var(plan.col);
+                fold_values(plan, group, bytes, |&r| {
+                    eval_computed(graph, local, b, &b.rows[r as usize], &arg)
+                })?
+            } else {
+                ids.clear();
+                if let Some(col) = plan.col {
+                    ids.extend(group.iter().map(|&r| b.rows[r as usize][col]));
+                }
+                work.group(&Terms { graph, local }, plan, &ids)
+                    .map_err(budget::worker_error)?
+            };
+            if let (Some(bytes), Answer::New(Value::Term(t))) = (&mut bytes, &answer) {
+                *bytes += local_term_bytes(t);
+                budget::charge_scratch(*bytes);
+                budget::check(0)?;
+            }
+            results.push(answer);
+        }
+        Ok::<_, String>(results)
+    };
+    let mut columns: Vec<Vec<Id>> = plans.iter().map(|_| Vec::with_capacity(groups)).collect();
+    let mut push = |local: &mut LocalVocab, answers: Vec<Answer>| {
+        for (col, answer) in columns.iter_mut().zip(answers) {
+            col.push(match answer {
+                Answer::Member(id) => id,
+                Answer::New(value) => value_to_id(graph, local, &value),
+            });
+        }
+    };
+    for start in (0..groups).step_by(BLOCK) {
+        budget::check(0)?;
+        let range = start..groups.min(start + BLOCK);
+        #[cfg(feature = "parallel")]
+        if b.rows.len() >= PAR_THRESHOLD && groups > 1 && scratch.is_none() {
+            for values in computed::parallel_block(range, |g| answers(local, g))? {
+                push(local, values);
+            }
+            continue;
+        }
+        for g in range {
+            push(local, answers(local, g)?);
+            if let Some(bytes) = scratch {
+                budget::charge_scratch(bytes);
+                budget::check(0)?;
+            }
+        }
+    }
+    Ok(columns)
 }
 
 /// Copies the first of each distinct member to `out`.
@@ -571,13 +967,19 @@ fn members<R: IdRows + ?Sized>(
 ) -> Result<(Vec<Id>, Vec<u32>), String> {
     let mut ends = vec![0u32; total];
     let Some(col) = col else { return Ok((Vec::new(), ends)) };
-    for &g in groups {
-        ends[g as usize] += 1;
+    for block in groups.chunks(BLOCK) {
+        budget::check(0)?;
+        for &g in block {
+            ends[g as usize] += 1;
+        }
     }
     let mut end = 0;
-    for slot in &mut ends {
-        // The start of the group for now. Filling moves it to the end.
-        end += std::mem::replace(slot, end);
+    for block in ends.chunks_mut(BLOCK) {
+        budget::check(0)?;
+        for slot in block {
+            // Filling the layout advances each group's start to its end.
+            end += std::mem::replace(slot, end);
+        }
     }
     let mut members = vec![NO_ID; rows.len()];
     blocks(rows, &[Some(col)], |start, cols| {
@@ -667,11 +1069,16 @@ fn fold_rows<R: IdRows + ?Sized>(
     rows: &R,
     keys: &[Option<usize>],
     plans: &[Plan],
-    charge_scan: bool,
+    bindings: Option<&Bindings>,
 ) -> Result<Vec<Row>, String> {
+    let has_arguments = plans.iter().any(|p| p.arg.is_some());
+    let charge_layout = (bindings.is_none() || has_arguments) && budget::replanned();
+    if has_arguments && charge_layout {
+        budget::check_with_width(rows.len(), 1)?;
+    }
     // A key variable that is never bound gives every row the same (unbound) key.
     let bound_keys: Vec<usize> = keys.iter().flatten().copied().collect();
-    let mut groups = Groups::new(rows, &bound_keys, charge_scan)?;
+    let mut groups = Groups::new(rows, &bound_keys, charge_layout)?;
     // An aggregate repeated in HAVING or ORDER BY is folded once.
     let mut folds: Vec<Plan> = Vec::new();
     let slots: Vec<usize> = plans
@@ -686,10 +1093,21 @@ fn fold_rows<R: IdRows + ?Sized>(
     let mut accs: Vec<Option<Acc>> = folds.iter().map(Acc::new).collect();
     let mut first: Vec<u32> = Vec::new();
     // Laying out a group's members takes every row's group number.
-    let keep = folds.iter().any(|p| p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample));
+    let keep = has_arguments
+        || folds
+            .iter()
+            .any(|p| p.col.is_some() && !matches!(p.fold, Fold::Count | Fold::Sample));
     let number_count = if keep { rows.len() } else { 0 };
     let number_bytes = number_count * size_of::<u32>();
-    let capacity = if charge_scan { budget::cap_alloc(number_count) } else { number_count };
+    let capacity = if charge_layout {
+        budget::cap_alloc(number_count)
+    } else {
+        number_count
+    };
+    if has_arguments && charge_layout {
+        budget::charge_scratch(number_bytes + groups.lookup_bytes());
+        budget::check(0)?;
+    }
     let mut numbers: Vec<u32> = Vec::with_capacity(capacity);
 
     let mut cols: Vec<Option<usize>> = bound_keys.iter().map(|&c| Some(c)).collect();
@@ -708,7 +1126,7 @@ fn fold_rows<R: IdRows + ?Sized>(
         let len = BLOCK.min(rows.len() - start);
         let block = &mut block[..len];
         groups.assign(start, keys, block, &mut first);
-        if charge_scan {
+        if charge_layout {
             charge(&groups, first.len(), &accs)?;
         }
         if keep {
@@ -732,7 +1150,7 @@ fn fold_rows<R: IdRows + ?Sized>(
     // Without GROUP BY an empty input still forms one group.
     if keys.is_empty() && first.is_empty() {
         first.push(0);
-        if charge_scan {
+        if charge_layout {
             charge(&groups, 1, &accs)?;
         }
         accs.iter_mut().flatten().for_each(|acc| acc.grow(1));
@@ -742,33 +1160,44 @@ fn fold_rows<R: IdRows + ?Sized>(
     let parallel = rows.len() >= PAR_THRESHOLD && first.len() > 1;
     #[cfg(not(feature = "parallel"))]
     let parallel = false;
-    let mut results: Vec<Vec<Id>> = Vec::with_capacity(folds.len());
-    for (plan, acc) in folds.iter().zip(&mut accs) {
-        results.push(match acc.take() {
-            Some(acc) => {
-                // Only a quotient takes longer to resolve than to hand to another thread.
-                let parallel = parallel && matches!(acc, Acc::Avg(..)) && first.len() >= BLOCK;
-                resolve(graph, local, first.len(), parallel, |_, _, g| Ok(acc.finish(g)))?
-            }
-            None => {
-                if charge_scan {
-                    // The column is laid out alongside its group numbers,
-                    // with a start row and an end offset for each group.
-                    let cells = if plan.col.is_some() { rows.len() } else { 0 };
-                    budget::check_with_width(cells, 1)?;
-                    let offsets = first.len() * 2 * size_of::<u32>();
-                    budget::charge_scratch(number_bytes + cells * size_of::<Id>() + offsets);
-                    budget::check(0)?;
+    let results = if has_arguments {
+        let b = bindings.expect("a direct scan accepts variables only");
+        resolve_arguments(graph, local, b, &folds, &accs, numbers, first.len())?
+    } else {
+        let mut results: Vec<Vec<Id>> = Vec::with_capacity(folds.len());
+        for (plan, acc) in folds.iter().zip(&mut accs) {
+            results.push(match acc.take() {
+                Some(acc) => {
+                    // Only a quotient takes longer to resolve than to hand to another thread.
+                    let parallel = parallel && matches!(acc, Acc::Avg(..)) && first.len() >= BLOCK;
+                    resolve(graph, local, first.len(), parallel, |_, _, g| {
+                        Ok(acc.finish(g))
+                    })?
                 }
-                let (members, ends) = members(rows, plan.col, &numbers, first.len())?;
-                resolve(graph, local, first.len(), parallel, |work, local, g| {
-                    let start = g.checked_sub(1).map_or(0, |before| ends[before]);
-                    work.group(&Terms { graph, local }, plan, &members[start as usize..ends[g] as usize])
-                })?
-            }
-        });
-    }
-    drop(numbers);
+                None => {
+                    if charge_layout {
+                        // The column is laid out alongside its group numbers,
+                        // with a start row and an end offset for each group.
+                        let cells = if plan.col.is_some() { rows.len() } else { 0 };
+                        budget::check_with_width(cells, 1)?;
+                        let offsets = first.len() * 2 * size_of::<u32>();
+                        budget::charge_scratch(number_bytes + cells * size_of::<Id>() + offsets);
+                        budget::check(0)?;
+                    }
+                    let (members, ends) = members(rows, plan.col, &numbers, first.len())?;
+                    resolve(graph, local, first.len(), parallel, |work, local, g| {
+                        let start = g.checked_sub(1).map_or(0, |before| ends[before]);
+                        work.group(
+                            &Terms { graph, local },
+                            plan,
+                            &members[start as usize..ends[g] as usize],
+                        )
+                    })?
+                }
+            });
+        }
+        results
+    };
 
     let mut out = Vec::with_capacity(first.len());
     let mut key = [NO_ID];
@@ -813,7 +1242,15 @@ pub(super) fn try_group_rows(
     }
     let Some(plans) = plans(aggregates, |v| b.col(v)) else { return Ok(None) };
     let keys: Vec<Option<usize>> = group_vars.iter().map(|v| b.col(v)).collect();
-    fold_rows(graph, local, b.rows.as_slice(), &keys, &plans, false).map(Some)
+    let computed = plans.iter().any(|p| p.arg.is_some());
+    let mark = local.savepoint();
+    let rows = budget::with_computed_scratch(computed, || {
+        fold_rows(graph, local, b.rows.as_slice(), &keys, &plans, Some(b)).map(Some)
+    })?;
+    if rows.is_none() {
+        local.rollback_to(mark);
+    }
+    Ok(rows)
 }
 
 /// Folds a single triple pattern from its index range, in the order the pattern's solutions
@@ -844,7 +1281,7 @@ pub(super) fn try_group_scan(
         return Ok(None);
     }
     let position = |v: &Variable| vars.iter().position(|p| p.as_ref() == Some(v));
-    if plans(aggregates, position).is_none() {
+    if plans(aggregates, position).is_none_or(|plans| plans.iter().any(|p| p.arg.is_some())) {
         return Ok(None);
     }
     let scan = graph.store().scan(&pattern);
@@ -861,7 +1298,7 @@ pub(super) fn try_group_scan(
     if budget::keep_ordinary_plan() {
         return Ok(None);
     }
-    let rows = fold_rows(graph, local, scan.rows.as_ref(), &keys, &plans, budget::replanned())?;
+    let rows = fold_rows(graph, local, scan.rows.as_ref(), &keys, &plans, None)?;
     budget::check_with_width(rows.len(), keys.len() + plans.len())?;
     let vars = group_vars.iter().chain(aggregates.iter().map(|(v, _)| v)).cloned().collect();
     Ok(Some(Bindings::unsorted(vars, rows)))

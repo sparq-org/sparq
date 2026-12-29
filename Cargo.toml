@@ -27,6 +27,7 @@ default-members = [
     "crates/sparq-reason",
     "crates/sparq-shacl",
     "crates/sparq-hdt",
+    "crates/sparq-codec",
     "crates/sparq-conformance",
     "crates/sparq-conformance-floors",
     "crates/sparq-bench",
@@ -155,6 +156,14 @@ instant-distance = "0.6"
 # Mozilla + Bytecode-Alliance cargo-vet sets; no_std, zero deps.
 percent-encoding = "2.3"
 
+# The tests spend much of their time in dependencies (hashing, signatures, curve
+# arithmetic, RDF terms), which every pull request then runs unoptimised. They compile once
+# and are cached, so they are optimised; most of the workspace's own crates, compiled on
+# every run, are not. Overflow checks and debug assertions stay on in both. A crate's own
+# line below replaces this one.
+[profile.dev.package."*"]
+opt-level = 1
+
 # sparq-vectors' accuracy gate (HNSW recall@10 vs brute force on 50k vectors) runs as
 # an ordinary `cargo test`, but HNSW construction at opt-level 0 is minutes-slow. These
 # overrides optimise ONLY the vector crates in dev builds (integration tests link the
@@ -173,6 +182,10 @@ opt-level = 3
 # setup. Optimise the prover and its arithmetic and constraint code while
 # keeping debug assertions and overflow checks enabled.
 [profile.dev.package.sparq-zk-exact]
+opt-level = 3
+[profile.dev.package.sparq-whir]
+opt-level = 3
+[profile.dev.package.provekit-whir]
 opt-level = 3
 [profile.dev.package.ark-bn254]
 opt-level = 3
@@ -245,6 +258,9 @@ opt-level = "z"
 [profile.release-wasm.package.oxiri]
 opt-level = "z"
 [profile.release-wasm.package.oxttl]
+opt-level = "z"
+# A form is derived and reviewed once per person's edit, not per row of a query.
+[profile.release-wasm.package.sparq-forms]
 opt-level = "z"
 
 # A profile for benchmarking that keeps symbols for profiling.

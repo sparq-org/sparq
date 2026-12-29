@@ -20,7 +20,7 @@ fn fixture() -> (Vec<[[u64; 4]; 3]>, Witness) {
 
 /// Goes to the guest without the checks of the host.
 fn execute(witness: &Witness) -> Result<SessionInfo, Vec<String>> {
-    let r0vm = std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH names r0vm 3.0.6");
+    let r0vm = std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH names r0vm 3.2.0");
     let env = ExecutorEnv::builder().write(witness).unwrap().build().unwrap();
     ExternalProver::new("actual-mpc-input-guest", r0vm)
         .execute(env, embedded_artifact())
@@ -100,7 +100,7 @@ fn a_real_proof_verifies_only_for_its_own_run() {
         eprintln!("skipped: SPARQ_REAL_PROOF is not 1");
         return;
     }
-    let r0vm = std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH names r0vm 3.0.6");
+    let r0vm = std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH names r0vm 3.2.0");
     let guest =
         AcceptedGuest::from_artifact(embedded_artifact().to_vec(), &embedded_pin()).unwrap();
     let (commitments, witness) = fixture();

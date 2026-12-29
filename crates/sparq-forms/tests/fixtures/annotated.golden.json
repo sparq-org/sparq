@@ -1,0 +1,436 @@
+{
+  "focus": {
+    "kind": "iri",
+    "value": "http://example.org/nora"
+  },
+  "label": "Nora",
+  "mode": "edit",
+  "shapes": [
+    {
+      "shape": {
+        "kind": "iri",
+        "value": "http://example.org/PersonShape"
+      },
+      "via": "target-class"
+    }
+  ],
+  "shape": {
+    "kind": "iri",
+    "value": "http://example.org/PersonShape"
+  },
+  "groups": [
+    {
+      "kind": "default",
+      "fields": [
+        {
+          "property_shape": {
+            "kind": "bnode",
+            "value": "b0"
+          },
+          "path": "<http://example.org/name>",
+          "label": "Name",
+          "order": 1.0,
+          "multi": true,
+          "editable": true,
+          "role": "http://datashapes.org/dash#LabelRole",
+          "widget": {
+            "editor": "http://datashapes.org/dash#TextFieldEditor",
+            "viewer": "http://datashapes.org/dash#LiteralViewer",
+            "score": 10,
+            "editor_alternatives": [
+              "http://datashapes.org/dash#TextAreaEditor"
+            ],
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#HyperlinkViewer",
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [
+            {
+              "term": {
+                "kind": "literal",
+                "value": "Nora"
+              }
+            }
+          ],
+          "constraints": {}
+        },
+        {
+          "property_shape": {
+            "kind": "bnode",
+            "value": "b1"
+          },
+          "path": "<http://example.org/salary>",
+          "label": "Salary",
+          "order": 2.0,
+          "multi": true,
+          "editable": true,
+          "widget": {
+            "editor": "http://datashapes.org/dash#TextFieldEditor",
+            "viewer": "http://datashapes.org/dash#LiteralViewer",
+            "score": 10,
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [
+            {
+              "term": {
+                "kind": "literal",
+                "value": "100",
+                "datatype": "http://www.w3.org/2001/XMLSchema#integer"
+              },
+              "annotations": [
+                {
+                  "focus": {
+                    "kind": "iri",
+                    "value": "http://example.org/claim"
+                  },
+                  "mode": "edit",
+                  "shapes": [
+                    {
+                      "shape": {
+                        "kind": "iri",
+                        "value": "http://example.org/SourceShape"
+                      },
+                      "via": "explicit"
+                    }
+                  ],
+                  "shape": {
+                    "kind": "iri",
+                    "value": "http://example.org/SourceShape"
+                  },
+                  "groups": [
+                    {
+                      "kind": "default",
+                      "fields": [
+                        {
+                          "property_shape": {
+                            "kind": "bnode",
+                            "value": "b2"
+                          },
+                          "path": "<http://example.org/source>",
+                          "label": "Source",
+                          "required": true,
+                          "multi": true,
+                          "editable": true,
+                          "widget": {
+                            "editor": "http://datashapes.org/dash#TextFieldEditor",
+                            "viewer": "http://datashapes.org/dash#LiteralViewer",
+                            "score": 10,
+                            "editor_alternatives": [
+                              "http://datashapes.org/dash#TextAreaEditor"
+                            ],
+                            "viewer_alternatives": [
+                              "http://datashapes.org/dash#HyperlinkViewer",
+                              "http://datashapes.org/dash#ValueTableViewer"
+                            ]
+                          },
+                          "values": [
+                            {
+                              "term": {
+                                "kind": "literal",
+                                "value": "HR"
+                              }
+                            }
+                          ],
+                          "constraints": {
+                            "min_count": 1
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "focus": {
+                    "kind": "bnode",
+                    "value": "b3"
+                  },
+                  "mode": "edit",
+                  "shapes": [
+                    {
+                      "shape": {
+                        "kind": "iri",
+                        "value": "http://example.org/SourceShape"
+                      },
+                      "via": "explicit"
+                    }
+                  ],
+                  "shape": {
+                    "kind": "iri",
+                    "value": "http://example.org/SourceShape"
+                  },
+                  "groups": [
+                    {
+                      "kind": "default",
+                      "fields": [
+                        {
+                          "property_shape": {
+                            "kind": "bnode",
+                            "value": "b2"
+                          },
+                          "path": "<http://example.org/source>",
+                          "label": "Source",
+                          "required": true,
+                          "multi": true,
+                          "editable": true,
+                          "widget": {
+                            "editor": "http://datashapes.org/dash#TextFieldEditor",
+                            "viewer": "http://datashapes.org/dash#LiteralViewer",
+                            "score": 10,
+                            "editor_alternatives": [
+                              "http://datashapes.org/dash#TextAreaEditor"
+                            ],
+                            "viewer_alternatives": [
+                              "http://datashapes.org/dash#HyperlinkViewer",
+                              "http://datashapes.org/dash#ValueTableViewer"
+                            ]
+                          },
+                          "values": [
+                            {
+                              "term": {
+                                "kind": "literal",
+                                "value": "contract"
+                              }
+                            }
+                          ],
+                          "constraints": {
+                            "min_count": 1
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "focus": {
+                    "kind": "bnode",
+                    "value": "b4"
+                  },
+                  "mode": "edit",
+                  "shapes": [
+                    {
+                      "shape": {
+                        "kind": "iri",
+                        "value": "http://example.org/SourceShape"
+                      },
+                      "via": "explicit"
+                    }
+                  ],
+                  "shape": {
+                    "kind": "iri",
+                    "value": "http://example.org/SourceShape"
+                  },
+                  "groups": [
+                    {
+                      "kind": "default",
+                      "fields": [
+                        {
+                          "property_shape": {
+                            "kind": "bnode",
+                            "value": "b2"
+                          },
+                          "path": "<http://example.org/source>",
+                          "label": "Source",
+                          "required": true,
+                          "multi": true,
+                          "editable": true,
+                          "widget": {
+                            "editor": "http://datashapes.org/dash#TextFieldEditor",
+                            "viewer": "http://datashapes.org/dash#LiteralViewer",
+                            "score": 10,
+                            "editor_alternatives": [
+                              "http://datashapes.org/dash#TextAreaEditor"
+                            ],
+                            "viewer_alternatives": [
+                              "http://datashapes.org/dash#HyperlinkViewer",
+                              "http://datashapes.org/dash#ValueTableViewer"
+                            ]
+                          },
+                          "values": [
+                            {
+                              "term": {
+                                "kind": "literal",
+                                "value": "rumour"
+                              }
+                            }
+                          ],
+                          "constraints": {
+                            "min_count": 1
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "annotation_shape": {
+            "kind": "iri",
+            "value": "http://example.org/SourceShape"
+          },
+          "annotation_required": true,
+          "constraints": {}
+        },
+        {
+          "property_shape": {
+            "kind": "bnode",
+            "value": "b5"
+          },
+          "path": "<http://example.org/motto>",
+          "label": "Motto",
+          "order": 3.0,
+          "multi": true,
+          "editable": true,
+          "widget": {
+            "editor": "http://datashapes.org/dash#TextFieldWithLangEditor",
+            "viewer": "http://datashapes.org/dash#LangStringViewer",
+            "score": 11,
+            "editor_alternatives": [
+              "http://datashapes.org/dash#TextAreaWithLangEditor"
+            ],
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#LiteralViewer",
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [
+            {
+              "term": {
+                "kind": "literal",
+                "value": "Onward",
+                "datatype": "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString",
+                "language": "en",
+                "direction": "ltr"
+              }
+            }
+          ],
+          "constraints": {
+            "datatype": [
+              "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString"
+            ]
+          }
+        },
+        {
+          "property_shape": {
+            "kind": "bnode",
+            "value": "b6"
+          },
+          "path": "<http://example.org/initial>",
+          "label": "Initial",
+          "order": 4.0,
+          "multi": true,
+          "editable": false,
+          "widget": {
+            "editor": "http://datashapes.org/dash#TextFieldEditor",
+            "score": 2,
+            "editor_alternatives": [
+              "http://datashapes.org/dash#BooleanSelectEditor"
+            ],
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [],
+          "computed": {
+            "values": [
+              {
+                "term": {
+                  "kind": "literal",
+                  "value": "N"
+                }
+              }
+            ]
+          },
+          "constraints": {}
+        },
+        {
+          "property_shape": {
+            "kind": "bnode",
+            "value": "b7"
+          },
+          "path": "<http://example.org/pet>",
+          "label": "Pet",
+          "order": 5.0,
+          "multi": true,
+          "editable": true,
+          "widget": {
+            "editor": "http://datashapes.org/dash#InstancesSelectEditor",
+            "viewer": "http://datashapes.org/dash#LabelViewer",
+            "score": 12,
+            "editor_alternatives": [
+              "http://datashapes.org/dash#AutoCompleteEditor",
+              "http://datashapes.org/dash#DetailsEditor",
+              "http://datashapes.org/dash#SubClassEditor",
+              "http://datashapes.org/dash#URIEditor"
+            ],
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#URIViewer",
+              "http://datashapes.org/dash#DetailsViewer",
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [
+            {
+              "term": {
+                "kind": "iri",
+                "value": "http://example.org/minka"
+              }
+            }
+          ],
+          "instantiable": {
+            "classes": [
+              {
+                "class": {
+                  "kind": "iri",
+                  "value": "http://example.org/Cat"
+                },
+                "label": "House cat"
+              }
+            ]
+          },
+          "constraints": {
+            "class": [
+              {
+                "kind": "iri",
+                "value": "http://example.org/Animal"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "kind": "other",
+      "label": "Other properties",
+      "fields": [
+        {
+          "path": "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>",
+          "label": "Type",
+          "multi": true,
+          "editable": false,
+          "widget": {
+            "viewer": "http://datashapes.org/dash#LabelViewer",
+            "score": 5,
+            "viewer_alternatives": [
+              "http://datashapes.org/dash#URIViewer",
+              "http://datashapes.org/dash#DetailsViewer",
+              "http://datashapes.org/dash#ValueTableViewer"
+            ]
+          },
+          "values": [
+            {
+              "term": {
+                "kind": "iri",
+                "value": "http://example.org/Person"
+              }
+            }
+          ],
+          "constraints": {}
+        }
+      ]
+    }
+  ]
+}

@@ -58,6 +58,8 @@ pub(in crate::exec) struct Limits {
     extra_bytes: usize,
     temporal_year_range: Option<(i64, i64)>,
     strict_numeric_capacity: bool,
+    canonical_answers: bool,
+    full_comparison: bool,
     ebv_semantics: crate::EbvSemantics,
     cancel: Option<CancelPtr>,
     /// The query can start over with its ordinary plan ([`with_query_budget`]).
@@ -76,6 +78,8 @@ const OFF: Limits = Limits {
     extra_bytes: 0,
     temporal_year_range: None,
     strict_numeric_capacity: false,
+    canonical_answers: false,
+    full_comparison: false,
     ebv_semantics: crate::EbvSemantics::Rec2013,
     cancel: None,
     restartable: false,
@@ -197,6 +201,8 @@ fn install(b: &QueryBudget, ebv_semantics: crate::EbvSemantics, restartable: boo
             extra_bytes: 0,
             temporal_year_range: b.temporal_year_range,
             strict_numeric_capacity: b.strict_numeric_capacity,
+            canonical_answers: b.canonical_answers,
+            full_comparison: b.strict_numeric_capacity || b.canonical_answers,
             ebv_semantics,
             cancel,
             restartable,
@@ -287,6 +293,11 @@ pub(crate) fn with_ordinary_plans<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(ORDINARY_PLANS.with(|o| o.replace(true)));
     f()
+}
+
+#[inline]
+pub(crate) fn canonical_answers() -> bool {
+    ACTIVE.with(|a| a.get().canonical_answers)
 }
 
 pub(super) fn ebv_semantics() -> crate::EbvSemantics {
@@ -425,22 +436,25 @@ pub(crate) fn remaining_timeout() -> Option<std::time::Duration> {
     })
 }
 
-/// A savepoint of the local-vocab byte accumulator + the sticky exhaustion flag,
-/// taken BEFORE a speculative interning burst — a streaming SERVICE block whose
-/// rows a SILENT error must discard. [`restore_bytes`] rewinds to it so the
-/// discarded interns leave the byte budget EXACTLY as if they never happened,
-/// keeping SILENT SERVICE behaviour-neutral with the pre-streaming
-/// collect-then-intern-on-success path (which charged nothing on a swallowed
-/// remote error). (sq-my8wd.4)
-#[cfg(any(feature = "service", feature = "service-local"))]
+/// A speculative fold or SILENT SERVICE block can discard its new terms.
+/// Saving the byte count and failure together preserves earlier charges.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
 #[derive(Clone, Copy)]
 pub(crate) struct ByteSavepoint {
     extra_bytes: usize,
     exceeded: Option<BudgetExceeded>,
 }
 
-/// Capture the current byte accumulator + exhaustion flag. (sq-my8wd.4)
-#[cfg(any(feature = "service", feature = "service-local"))]
+/// Record the budget before the operator starts interning terms.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
 #[inline]
 pub(crate) fn byte_savepoint() -> ByteSavepoint {
     ByteSavepoint {
@@ -449,18 +463,15 @@ pub(crate) fn byte_savepoint() -> ByteSavepoint {
     }
 }
 
-/// Rewind the byte accumulator + exhaustion flag to a [`ByteSavepoint`]. Only the
-/// bytes charged (and any max-bytes exhaustion tripped) SINCE the savepoint are
-/// undone; an exhaustion that fired for an independent reason before it is
-/// preserved. Sound because the interning burst it brackets is synchronous and
-/// single-threaded — the SERVICE sink is the only writer between the savepoint and
-/// here — so the pre-burst snapshot is exactly the current state minus this burst.
-/// A deadline that elapsed during the burst is not masked: the next `exhausted`
-/// re-derives it from the wall clock. (sq-my8wd.4)
-/// A synchronous nested with_budget may finish between capture
-/// and restore: it restores this frame verbatim first. Never apply a savepoint
-/// while a different budget frame is active.
-#[cfg(any(feature = "service", feature = "service-local"))]
+/// Restore only in the frame that took the savepoint, after all workers have joined.
+/// The caller must discard every term added in the meantime. Nested budget scopes
+/// restore their parent on exit, so only this operator's charges are undone.
+/// The next check still observes the original deadline and cancellation flag.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    feature = "service",
+    feature = "service-local"
+))]
 #[inline]
 pub(crate) fn restore_bytes(sp: ByteSavepoint) {
     ACTIVE.with(|c| {
@@ -847,6 +858,12 @@ pub(in crate::exec) fn working_set_limited() -> bool {
     })
 }
 
+/// These modes need both RDF operands, including their datatype and lexical form.
+#[inline]
+pub(super) fn full_comparison() -> bool {
+    ACTIVE.with(|a| a.get().full_comparison)
+}
+
 /// Repeating a SERVICE request or a caller's callback can have observable
 /// effects. Check the executed algebra once, including nested expressions.
 pub(crate) fn repeatable(b: &QueryBudget, query: &spargebra::Query) -> bool {
@@ -948,6 +965,51 @@ pub(in crate::exec) fn keep_ordinary_plan() -> bool {
     })
 }
 
+/// A computed sort or fold can retry on the same input. Restarting the whole query for
+/// its scratch space could lose an earlier index scan that was needed to meet the cap.
+/// The caller must leave the rows untouched on decline and discard any speculative terms.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn with_computed_scratch<T>(
+    computed: bool,
+    attempt: impl FnOnce() -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    if !computed || !working_set_limited() {
+        return attempt();
+    }
+    check(0)?;
+    let previous = replanned();
+    if keep_ordinary_plan() {
+        return Ok(None);
+    }
+    let mark = byte_savepoint();
+    let result = attempt();
+    // Later operators see the same plan choices and successful interns as on the ordinary path.
+    ACTIVE.with(|a| {
+        a.set(Limits {
+            replanned: previous,
+            ..a.get()
+        })
+    });
+    if matches!(
+        failure(),
+        Some(QueryFailure::Budget(
+            BudgetExceeded::Rows | BudgetExceeded::Bytes
+        ))
+    ) {
+        #[cfg(test)]
+        COMPUTED_FALLBACK.set(EXCEEDED.with(Cell::get));
+        restore_bytes(mark);
+        check(0)?;
+        return Ok(None);
+    }
+    result
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    pub(super) static COMPUTED_FALLBACK: Cell<Option<BudgetExceeded>> = const { Cell::new(None) };
+}
+
 /// Charge an intermediate result as soon as it is complete, at its own width.
 /// The ordinary plan leaves some of them to the next operator, so this only
 /// applies while the query can still start over. The failure is sticky.
@@ -959,14 +1021,7 @@ pub(in crate::exec) fn charge_intermediate(rows: usize, width_in_ids: usize) {
 }
 
 /// Check a proposed lookup table before a probe commits to using it.
-#[cfg(any(
-    test,
-    feature = "value-join",
-    all(
-        not(target_arch = "wasm32"),
-        any(not(feature = "vectorized"), feature = "parallel")
-    )
-))]
+#[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(super) fn scratch_fits(bytes: usize) -> bool {
     let limits = ACTIVE.with(Cell::get);
@@ -977,14 +1032,7 @@ pub(super) fn scratch_fits(bytes: usize) -> bool {
 /// does not build. It holds no rows, so it only counts towards the byte cap.
 /// The bitmaps in `compose` and `next_keys` are covered by their input
 /// charge, since each uses at most one row's size per input row.
-#[cfg(any(
-    test,
-    feature = "value-join",
-    all(
-        not(target_arch = "wasm32"),
-        any(not(feature = "vectorized"), feature = "parallel")
-    )
-))]
+#[cfg(any(test, feature = "value-join", not(target_arch = "wasm32")))]
 #[inline]
 pub(in crate::exec) fn charge_scratch(bytes: usize) {
     if replanned() && !scratch_fits(bytes) {
