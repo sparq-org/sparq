@@ -25,11 +25,11 @@
       "suite": "mldsa44-columns-link-v3"
     },
     "full": {
-      "method": "urn:sparq:vcq:method:full-disclosure:v1",
+      "method": "urn:sparq:vcq:method:full-disclosure:v4",
       "suite": "eddsa-rdfc-2022"
     },
     "tee-native": {
-      "method": "urn:sparq:vcq:method:tee-attestation:v1",
+      "method": "urn:sparq:vcq:method:tee-attestation:v2",
       "suite": "eddsa-rdfc-2022"
     },
     "zkrdf": {

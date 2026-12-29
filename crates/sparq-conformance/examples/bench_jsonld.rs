@@ -4,10 +4,9 @@
 //!
 //! * `expand` / `flatten` — the native document-level algorithms
 //!   (`sparq_jsonld::expand` / `sparq_jsonld::flatten`).
-//! * `tordf` — the real oxjsonld ingest path (the same parser `sparq-core`'s
-//!   `jsonld` feature calls), emitting label-canonicalized sorted N-Quads.
+//! * `tordf` — the native conversion that `Graph` loads through, emitting label-canonicalized sorted N-Quads.
 //! * `compact` — sparq's shipped document→compacted-document pipeline:
-//!   toRdf (oxjsonld) → `Graph` → `graph_to_jsonld_compact` (the engine's
+//!   `Graph` ingest → `graph_to_jsonld_compact` (the engine's
 //!   hand-rolled Compaction Algorithm over RDF). NOTE: this is a DIFFERENT
 //!   algorithm from the W3C document-level Compaction peers run — the harness
 //!   compares the two at the TASK level (same input + context → a compacted
@@ -24,8 +23,8 @@
 //! default build compiles none of this).
 
 use sparq_conformance::jsonld_bench::{
-    dataset_to_nquads, json_ld_equal, jsonld_to_canonical_dataset, nquads_to_canonical_dataset,
-    read_context_member, sparq_json_to_serde,
+    dataset_to_nquads, json_ld_equal, jsonld_to_canonical_dataset, native_dataset,
+    nquads_to_canonical_dataset, read_context_member, sparq_json_to_serde,
 };
 use sparq_core::Graph;
 use sparq_engine::serialize::graph_to_jsonld_compact;
@@ -35,7 +34,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 /// Fixture documents carry only absolute IRIs, so the base never shapes the
-/// output — but oxjsonld requires one, and the peer adapters pin the SAME
+/// output, but the peer adapters pin the SAME
 /// constant so the comparison stays base-faithful by construction.
 const DEFAULT_BASE: &str = "https://w3id.org/sparq/bench/jsonld/";
 
@@ -110,29 +109,23 @@ fn run_flatten(text: &str, base: &str) -> Result<Json, String> {
     flatten(&input, &opts, &NoopLoader).map_err(|e| format!("flatten: {}", e))
 }
 
-/// sparq's document→compacted-document pipeline: toRdf (oxjsonld, streaming,
-/// NO canonicalization — that is oracle work, not task work) → `Graph` →
+/// sparq's document→compacted-document pipeline: `Graph` ingest →
 /// `graph_to_jsonld_compact`.
 fn run_compact(
     text: &str,
     ctx: &sparq_engine::serialize::JsonLdValue,
     base: &str,
 ) -> Result<String, String> {
-    let parser = oxjsonld::JsonLdParser::new()
-        .with_base_iri(base)
-        .map_err(|e| format!("invalid base {}: {}", base, e))?;
-    let mut nq = String::new();
-    for q in parser.for_slice(text.as_bytes()) {
-        let q = q.map_err(|e| format!("toRdf: {}", e))?;
-        nq.push_str(&format!("{} .\n", q));
-    }
-    let graph = Graph::load_dataset(&nq, "nquads")?;
+    let graph = Graph::load_dataset_with_base(text, "jsonld", base)?;
     Ok(graph_to_jsonld_compact(&graph, ctx))
 }
 
 /// Label-canonicalized, line-sorted N-Quads (the cross-engine toRdf artifact).
 fn run_tordf(text: &str, base: &str) -> Result<String, String> {
-    let ds = jsonld_to_canonical_dataset(text, base)?;
+    let input = Json::parse(text).map_err(|e| format!("parse input JSON: {:?}", e))?;
+    let mut opts = JsonLdOptions::default();
+    opts.base = Some(base.to_string());
+    let ds = native_dataset(&input, &opts, &NoopLoader).map_err(|e| format!("toRdf: {}", e))?;
     let mut lines: Vec<String> = dataset_to_nquads(&ds).lines().map(str::to_string).collect();
     lines.sort_unstable();
     let mut out = lines.join("\n");
@@ -283,7 +276,7 @@ fn run() -> Result<bool, String> {
                 .as_array()
                 .map(Vec::len)
                 .ok_or("expanded form is not an array")?;
-            let quads = jsonld_to_canonical_dataset(&text, &base)?.len();
+            let quads = run_tordf(&text, &base)?.lines().count();
             println!("expand_nodes\t{}", nodes);
             println!("tordf_quads\t{}", quads);
             Ok(true)
