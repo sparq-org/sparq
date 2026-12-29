@@ -1894,9 +1894,11 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
         job = jobs.get(jid)
         if not isinstance(job, dict):
             findings.append(Finding(jid, "D", "query execution job is missing")); continue
+        # Both query profiles are POST-MERGE: a pull request pays for forge-suite alone, the
+        # one leg whose failure means a forged proof verified. See zk-toolchain.yml's header.
         condition = "needs.forge-suite.outputs.zk == 'true'"
-        if profile == "full":
-            condition += " && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+        condition += (" && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+                      if profile == "full" else " && github.event_name != 'pull_request'")
         if str(job.get("if", "")).strip() != condition or job.get("needs") != "forge-suite":
             findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
         if job.get("continue-on-error") or job.get("defaults") is not None or doc.get("defaults") is not None:
@@ -1935,7 +1937,7 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
     ledger = '${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt'
     steps = job.get("steps") or []
     verify = f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-package'
-    if job.get("if") != "github.event_name != 'pull_request' || github.event.pull_request.draft != true" or job.get("needs") is not None:
+    if job.get("if") != "github.event_name != 'pull_request'" or job.get("needs") is not None:
         findings.append(Finding("query-package", "D", "package execution admission changed"))
     if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
         findings.append(Finding("query-package", "D", "package ledger must be set literally at job level"))
