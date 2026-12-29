@@ -1086,6 +1086,16 @@ fi
 infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | grep -oE '[0-9.]+' | head -1)
 [ -n "${infs:-}" ] && add rdfs_infer_s s "$infs"
 
+# Checked result writers and server primitives. Both pipelines must finish
+# successfully, even if a producer fails after its last complete timing row.
+echo "ci-bench: snapshot publication and generation ring rebuild" >&2
+RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+  -p sparq-serve --example bench -- --ci | python3 scripts/lib/bench_series.py ring >> "$RES"
+echo "ci-bench: SELECT and CONSTRUCT writers and in-process COUNT" >&2
+RAYON_NUM_THREADS=1 SPARQ_STORE_PROFILE=raw cargo run --locked --release -q \
+  --manifest-path bench/serve-throughput/Cargo.toml --example ci_series | \
+  python3 scripts/lib/bench_series.py server >> "$RES"
+
 # WASM bundle size (bytes, deterministic) — enforces the "zero wasm bundle impact" rule for
 # opt-in features: any feature that leaks into the browser bundle shows up here per commit.
 # sq-7d3dj.1: built with the `release-wasm` profile (NOT plain `release`) so the
@@ -1096,6 +1106,16 @@ infs=$("$CLI" reason "$TMP/inf.ttl" turtle rdfs 2>&1 | grep -oE 'in [0-9.]+s' | 
 # the shipped bundle uses. Skipped gracefully when the wasm target isn't installed.
 WASM_BIN=""
 measure_wasm
+
+# Only run the stripped module built above. The SIMD probe replaces this file.
+if [ -z "$WASM_BIN" ]; then
+  echo "note: wasm timings skipped (wasm32-unknown-unknown unavailable)" >&2
+elif ! command -v node >/dev/null 2>&1; then
+  echo "note: wasm timings skipped (Node unavailable)" >&2
+else
+  echo "ci-bench: release-wasm load and query under Node" >&2
+  node bench/wasm-compare/series.mjs "$WASM_BIN" | python3 scripts/lib/bench_series.py wasm >> "$RES"
+fi
 
 # (sq-7d3dj.14) wasm_opt_bundle_bytes — TREND-ONLY shipped size after wasm-opt -Oz.
 # The raw wasm_bundle_bytes above is the HARD-GATED deterministic ratchet (scripts/perf-gate.py,

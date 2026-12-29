@@ -668,6 +668,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxrdfio"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "696223589ecbcab06b1a5df9b527dc25b0c656160cca38752fdb3878a5d3dd03"
+dependencies = [
+ "oxjsonld",
+ "oxrdf",
+ "oxrdfxml",
+ "oxttl",
+ "thiserror",
+]
+
+[[package]]
 name = "oxrdfxml"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -973,9 +986,16 @@ dependencies = [
 name = "serve-throughput-bench"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "oxrdf",
+ "oxrdfio",
+ "serde_json",
+ "sparesults",
  "sparq-core",
+ "sparq-engine",
  "sparq-server",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -1062,6 +1082,19 @@ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "sparesults"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e13362decdcbeb3fefadff1631238c835c112027221e83d217cc5779f5a81c2"
+dependencies = [
+ "json-event-parser",
+ "memchr",
+ "oxrdf",
+ "quick-xml",
+ "thiserror",
 ]
 
 [[package]]
