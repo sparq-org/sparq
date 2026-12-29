@@ -13,44 +13,18 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# sq-t5bne: crate-local README so crates.io (package.readme) matches the docs.rs
-# front page (lib.rs include_str!("../README.md")) — same content on both registries.
 readme = "README.md"
 
-# sq-t5bne: build docs.rs with all features so the rewriter items render.
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-# EXPERIMENTAL opt-in OWL 2 QL query rewriting (epic sq-pbz04, phase Q1 / "QL track" of
-# research/owl2-el-ql-reasoning-spike.md + research/reasoner-suite-on-substrate.md §2.5).
-# A SEPARATE crate so the core engine — and in particular the lean wasm build — carries
-# ZERO QL code, deps, or runtime cost by default. QL is engaged ONLY by depending on this
-# crate AND enabling the `experimental` feature (the rewriter is gated; depending on the
-# crate alone gives only the CQ-shape gate types).
-#
-# OWL 2 QL (DL-Lite_R) is FO-rewritable: a conjunctive query is rewritten into a union of
-# conjunctive queries that, evaluated over the UNMODIFIED data, returns the certain answers
-# (Calvanese et al. PerfectRef, JAR 2007). It is a QUERY-REWRITER, not a materialiser — it
-# reuses the engine's query path (the spargebra rewrite seam sparq-vectors already proves),
-# NOT the materialisation substrate. The #1 unsoundness trap is PerfectRef applicability:
-# the theory is for conjunctive queries ONLY, so the rewriter is FAIL-CLOSED — any query
-# with OPTIONAL/FILTER/MINUS/UNION/property-paths/aggregation is REJECTED as OutOfScope
-# rather than silently mis-answered.
-
+# The gate and TBox extractor are available without enabling rewriting.
 [features]
-# Default = nothing. Depending on this crate gives the CQ-shape gate (cheap, always present);
-# the PerfectRef rewriter itself is behind the OFF-by-default `experimental` feature so the
-# regime's EXPERIMENTAL, oracle-tested-only status is reflected in the build: a caller must
-# opt in twice (dep + feature) to engage rewriting. No default features.
 default = []
 
-# sq-t5bne (Phase Q1): the PerfectRef rewriting pass (DL-Lite_R TBox extraction +
-# rewrite/reduce saturation + UCQ emission). EXPERIMENTAL: oracle-tested against a hand-checked
-# DL-Lite oracle, NOT graduated to a conformance floor (tree-witness + UCQ-containment
-# minimisation are the deferred production path — separate bead). OFF by default so a bare
-# dependency carries only the (cheap, dependency-light) CQ-shape gate. No new dependency —
-# reuses spargebra + oxrdf + rustc-hash.
+# PerfectRef, tree-witness folding, containment and optional snapshot pruning.
+# The caller supplies triples and data facts, so no store or engine is required.
 experimental = []
 
 # sq-p6yb7 (design record research/owl2-ql-cq-gate-broadening.md §8): DL-Lite_R KB

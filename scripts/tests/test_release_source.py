@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import sys
@@ -272,10 +273,10 @@ class TestWorkflowWiring(unittest.TestCase):
                     self.assertLess(steps.index(check), steps.index(cadence))
                 else:
                     self.assertEqual(check["env"], {
-                        "RELEASE_TAG": "${{ github.event.release.tag_name || github.ref_name }}",
-                        "PUBLISH_NPM": "${{ github.event_name == 'release' || inputs.publish_npm }}",
-                        "PUBLISH_SOLID_SERVER": "${{ github.event_name == 'workflow_dispatch' && (inputs.publish_solid_server || inputs.publish_solid_server_native) }}",
-                        "PUBLISH_EYEREASONER_COMPAT": "${{ github.event_name == 'workflow_dispatch' && inputs.publish_eyereasoner_compat }}",
+                        "RELEASE_TAG": "${{ github.ref_name }}",
+                        "PUBLISH_NPM": "${{ inputs.publish_npm }}",
+                        "PUBLISH_SOLID_SERVER": "${{ inputs.publish_solid_server || inputs.publish_solid_server_native }}",
+                        "PUBLISH_EYEREASONER_COMPAT": "${{ inputs.publish_eyereasoner_compat }}",
                     })
 
                 def guarded(job_id, seen=frozenset()):
@@ -367,35 +368,16 @@ class TestWorkflowWiring(unittest.TestCase):
 
 
 class TestBootstrapMode(unittest.TestCase):
-    def test_bootstrap_blocks_update_but_preserves_tag_handoff(self):
+    def test_bootstrap_keeps_the_tag_handoff_independent_of_proposals(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release-plz.yml").read_text())
-        steps = workflow["jobs"]["release-plz-pr"]["steps"]
-        check = next(step for step in steps if step.get("id") == "bootstrap")
-        self.assertNotIn("if", check)
-        self.assertNotIn("continue-on-error", check)
-        update = next(step for step in steps if step.get("id") == "releasepr")
-        self.assertEqual(update["if"], "steps.bootstrap.outputs.ready == 'true'")
-        self.assertLess(steps.index(check), steps.index(update))
+        self.assertEqual(set(workflow["jobs"]), {"release-plz-release"})
         tag_job = workflow["jobs"]["release-plz-release"]
         self.assertNotIn("bootstrap", json.dumps(tag_job))
         self.assertNotIn("needs", tag_job)
-
-        for git_only, publish, expected in (("true", "false", "ready=false"),
-                                            ("false", "true", "ready=true"),
-                                            ('"true"', "false", None)):
-            with self.subTest(git_only=git_only, publish=publish), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / "release-plz.toml").write_text(
-                    f"[workspace]\ngit_only={git_only}\npublish={publish}\n")
-                output = root / "output"
-                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", check["run"]],
-                                        cwd=root, env=os.environ | {"GITHUB_OUTPUT": str(output)},
-                                        capture_output=True, text=True, timeout=10)
-                if expected is None:
-                    self.assertNotEqual(result.returncode, 0)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text().strip(), expected)
+        config = tomllib.loads((ROOT / "release-plz.toml").read_text())["workspace"]
+        self.assertIs(config["git_only"], True)
+        self.assertIs(config["publish"], False)
+        self.assertIs(config["git_release_enable"], False)
 
 
 if __name__ == "__main__":

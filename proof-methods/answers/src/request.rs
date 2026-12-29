@@ -30,6 +30,8 @@ pub enum Key {
     BbsMatches(sparq_zkrdf::bbs::PublicKey),
     /// Dedicated authority for matches with typed comparison constants.
     BbsTypedMatches(sparq_zkrdf::bbs::PublicKey),
+    /// Dedicated authority for matches with compact range proofs.
+    BbsCompactMatches(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -50,6 +52,11 @@ impl Key {
             Self::BbsTypedMatches(_) => {
                 sparq_zkrdf::Profile::TypedMatches.declaration().cryptosuite
             }
+            Self::BbsCompactMatches(_) => {
+                sparq_zkrdf::Profile::CompactMatches
+                    .declaration()
+                    .cryptosuite
+            }
         }
     }
 
@@ -65,6 +72,7 @@ impl Key {
             | Self::BbsAskV3(pk)
             | Self::BbsMatches(pk)
             | Self::BbsTypedMatches(pk)
+            | Self::BbsCompactMatches(pk)
             | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Columns(pk) | Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
@@ -84,7 +92,9 @@ pub struct IssuerKey {
     pub key: Key,
 }
 
-/// Local IssuerKeys profile. A key's type fixes its suite. Unix seconds, half-open window.
+/// Local IssuerKeys profile. A key's type fixes its suite. The window is in Unix
+/// seconds and includes both ends. Each method IRI has one offer. A request with an
+/// agreed `commitment` offers only methods that prove exact answers.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub query: String,
@@ -104,7 +114,7 @@ pub struct Request {
 
 impl Request {
     pub(crate) fn check_time(&self, now: u64) -> Outcome<()> {
-        if (self.valid_from..self.valid_until).contains(&now) {
+        if (self.valid_from..=self.valid_until).contains(&now) {
             Ok(())
         } else {
             Err(Rejection::Window)
@@ -122,6 +132,10 @@ impl Request {
             || self.keys.is_empty()
             || self.methods.is_empty()
             || self.modes.is_empty()
+            // The commitment fixes whole credentials, which only an exact
+            // answer accounts for.
+            || (self.commitment.is_some()
+                && self.methods.iter().any(|m| m.result_kind != ResultKind::Exact))
         {
             return Err(Rejection::InvalidRequest);
         }
@@ -180,7 +194,6 @@ impl Request {
             let name = match mode {
                 Mode::Hidden => "hidden",
                 Mode::Revealed => "revealed",
-                Mode::Disclosed => "disclosed",
             };
             emit("_:r", VCQ, "signatureMode", format!("<{VCQ}{name}>"));
         }
@@ -220,7 +233,7 @@ impl Request {
         }
         let mut methods = HashSet::new();
         for (i, m) in self.methods.iter().enumerate() {
-            if !methods.insert((m.iri, m.suite)) {
+            if !methods.insert(m.iri) {
                 return Err(Rejection::InvalidRequest);
             }
             let node = format!("_:m{i}");

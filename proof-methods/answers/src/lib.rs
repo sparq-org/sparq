@@ -35,10 +35,9 @@ pub use sparq_query_protocol::{
 };
 pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
-pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfMatches, ZkRdfTypedMatches};
+pub use zkrdf::{ZkRdf, ZkRdfAskV3, ZkRdfCompactMatches, ZkRdfMatches, ZkRdfTypedMatches};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sparq_zk_query::credential::Credential;
 use std::collections::BTreeMap;
@@ -86,9 +85,22 @@ pub enum Rejection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// The verifier receives a proof that the issuer signatures are valid.
     Hidden,
+    /// The verifier checks the issuer signatures itself, either from records
+    /// or on the credentials in the evidence.
     Revealed,
-    Disclosed,
+}
+
+impl Mode {
+    /// Mode of evidence that carries credentials under this suite. A derived
+    /// BBS proof hides the signature. Every other suite sends one to check.
+    pub(crate) fn of_credentials(suite: VmSuite) -> Self {
+        match suite {
+            VmSuite::Bbs2023 => Self::Hidden,
+            _ => Self::Revealed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -106,11 +118,10 @@ pub enum Disclosure {
 #[serde(rename_all = "camelCase")]
 pub enum QueryProfile {
     CredentialGraphs,
-    DefaultGraph,
     PositiveDisclosed,
 }
 
-/// Verifier-owned method configuration. Each (IRI, suite) pair occurs once in a request.
+/// Verifier-owned method configuration. Each method IRI occurs once in a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
     pub iri: &'static str,
@@ -191,6 +202,7 @@ impl AnswerPresentation {
         if self.method == sparq_zkrdf::ask_v3_iri()
             || self.method == sparq_zkrdf::matches_iri()
             || self.method == sparq_zkrdf::typed_matches_iri()
+            || self.method == sparq_zkrdf::compact_matches_iri()
         {
             sparq_zkrdf::encode_presentation(self)
         } else {
@@ -337,11 +349,10 @@ fn prepare_answer(
         return Err(Rejection::Mode);
     }
     query::check(request, declaration, None)?;
-    let salt = options.salt.unwrap_or_else(|| {
-        let mut salt = [0; 32];
-        OsRng.fill_bytes(&mut salt);
-        salt
-    });
+    let salt = match options.salt {
+        Some(agreed) => agreed,
+        None => sparq_vcq_tee::protocol::draw_salt().map_err(|_| Rejection::BackendUnavailable)?,
+    };
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
     let answer = envelope(request, digest, declaration, evidence);
     // The original ASK adapter exposes its precise local errors.

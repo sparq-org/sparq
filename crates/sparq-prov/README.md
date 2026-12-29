@@ -44,8 +44,10 @@ let nt      = d.prov_ntriples();    // …or canonical N-Triples
   carrying both the derived triples and a PROV-O lineage graph.
 - **SPARQL UPDATE lineage** — [`derive_update`] applies an `INSERT … WHERE` /
   `INSERT DATA` / `DELETE …` in place, captures the engine's *resolved* effect log,
-  and returns an [`UpdateDerivation`]. A trailing `PREFIX` or `BASE` after `;` preserves
-  the single operation's activity label. The two-sided PROV reading: the **inserted**
+  and returns an [`UpdateDerivation`]. The parsed operations determine the
+  activity label. Comments and trailing declarations have no effect. Empty
+  templates keep the `DELETE/INSERT WHERE` label. Graph management and multiple
+  operations use `SPARQL UPDATE`. The **inserted**
   triples are *generated* (a `prov:Entity` `wasGeneratedBy` the update,
   `wasDerivedFrom` the matched inputs); the **deleted** triples are *invalidated*
   (`prov:wasInvalidatedBy`) — retraction is not derivation, so deletes are never
