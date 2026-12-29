@@ -323,7 +323,7 @@ fn lane_a_config(kind: PolicyKind, n: usize) -> Result<String, String> {
                     store.materialize_odrl_permission_counted(p, q, &counter)
                 }
             };
-            all &= out.granted == kind.stores_grant();
+            all &= out.is_ok_and(|out| out.granted == kind.stores_grant());
         }
         all
     });
@@ -475,7 +475,7 @@ fn lane_b_usecase(
             GateRegime::OneShot => {
                 let ttl = permission_ttl(i, BENCH_AGENT, r);
                 let out =
-                    store.materialize_odrl_permission(&parse(&ttl)?, &read_request(r, BENCH_AGENT));
+                    store.materialize_odrl_permission(&parse(&ttl)?, &read_request(r, BENCH_AGENT))?;
                 (ttl, out.granted)
             }
         };
@@ -567,7 +567,7 @@ fn lane_c_config(l: usize, records: &mut Vec<String>) -> Result<(), String> {
         let out = store.materialize_odrl_permission(
             &parse(&permission_ttl(i, &agent_iri(i), r))?,
             &read_request(r, &agent_iri(i)),
-        );
+        )?;
         if !out.granted {
             return Err(format!("lane C l={l}: grant {i} did not materialize"));
         }
@@ -575,6 +575,7 @@ fn lane_c_config(l: usize, records: &mut Vec<String>) -> Result<(), String> {
 
     // (1) No-op refresh: every tracked entry re-evaluates, nothing retracts.
     let (noop_us, retracted) = time_us(|| store.refresh_odrl_grants());
+    let retracted = retracted?;
     if retracted != 0 {
         return Err(format!(
             "lane C l={l}: no-op refresh retracted {retracted} grants — the ledger is \
@@ -587,8 +588,9 @@ fn lane_c_config(l: usize, records: &mut Vec<String>) -> Result<(), String> {
     // churn case: a policy write followed by refresh).
     let withdrawn = parse(&permission_ttl(0, OTHER_AGENT, &resources[0]))?;
     let req0 = read_request(&resources[0], &agent_iri(0));
-    let (revoke_us, (matched, retracted)) =
+    let (revoke_us, refreshed) =
         time_us(|| store.refresh_odrl_grant(&withdrawn, &req0, BridgeKind::Permission));
+    let (matched, retracted) = refreshed?;
     if !matched || retracted != 1 {
         return Err(format!(
             "lane C l={l}: revocation matched={matched} retracted={retracted} \
@@ -848,7 +850,8 @@ mod tests {
                 PolicyKind::Counted => {
                     store.materialize_odrl_permission_counted(&pol, &req, &counter)
                 }
-            };
+            }
+            .expect("materialize");
             assert_eq!(out.granted, kind.stores_grant(), "{}: {:?}", kind.label(), out.reasons);
 
             let q0 = format!(
@@ -891,7 +894,7 @@ mod tests {
                 &parse(&permission_ttl(i, BENCH_AGENT, r)).expect("parse"),
                 &read_request(r, BENCH_AGENT),
             );
-            assert!(out.granted);
+            assert!(out.expect("materialize").granted);
         }
         for (qid, sparql) in query_mix(&resources) {
             let g = store.query_as(&session(BENCH_AGENT), Mode::Read, &sparql).expect("gated q");
@@ -918,6 +921,7 @@ mod tests {
                         &parse(&permission_ttl(i, BENCH_AGENT, r)).expect("parse"),
                         &read_request(r, BENCH_AGENT),
                     )
+                    .expect("materialize")
                     .granted
             );
         }
@@ -943,15 +947,17 @@ mod tests {
                         &parse(&permission_ttl(i, &agent_iri(i), r)).expect("parse"),
                         &read_request(r, &agent_iri(i)),
                     )
+                    .expect("materialize")
                     .granted
             );
         }
-        assert_eq!(store.refresh_odrl_grants(), 0, "no-op refresh must retract nothing");
+        assert_eq!(store.refresh_odrl_grants(), Ok(0), "no-op refresh must retract nothing");
 
         let withdrawn = parse(&permission_ttl(0, OTHER_AGENT, &resources[0])).expect("parse");
         let req0 = read_request(&resources[0], &agent_iri(0));
-        let (matched, retracted) =
-            store.refresh_odrl_grant(&withdrawn, &req0, BridgeKind::Permission);
+        let (matched, retracted) = store
+            .refresh_odrl_grant(&withdrawn, &req0, BridgeKind::Permission)
+            .expect("refresh");
         assert!(matched, "the tracked slot must match");
         assert_eq!(retracted, 1, "exactly the rewritten grant retracts");
 
