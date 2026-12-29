@@ -1,0 +1,14 @@
+{
+ "pr": 7948,
+ "sha": "ff00de6a1774e100cba59219066b643d6626ba56",
+ "title": "feat(lws): fold the index logs one graph at a time while serving (#7948)",
+ "message": "A compaction of a serving index rewrote every named graph in one swap, and every\nrequest that uses the index waited for it. So it was off by default, and the logs\ngrew until the next shutdown.\n\n- sparq-core: Graph::compact_named_slot folds the log of one named graph into its\n  base. It opens only that graph and touches no other graph's files. The new base of\n  a single graph is synced file by file, not with syncfs.\n- sparq-lws-core: EmbeddedSparqClient::compact_graph runs one fold as one job of the\n  index actor. The running server folds the largest logs first, waits four times as\n  long as each fold took, and stops when the logs are under half the threshold.\n- SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES defaults to 256 MiB. 0 turns the check off.\n\nShutdown and online snapshots still rewrite the whole index.\n\nCloses #7189\n\nClaude-Session: https://claude.ai/code/session_016VTbNjpTEp5vdu5uJQgNWK\n",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGCthMumYdoaqjAXxKFCvoeV",
+ "joined": "2026-12-29T22:09:33.119924+00:00",
+ "hold_from": "2026-12-29T22:09:33.119924+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
