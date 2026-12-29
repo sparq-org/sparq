@@ -473,6 +473,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cache_capacity = parse_cache_capacity(std::env::var(ENV_TOKEN_CACHE_CAPACITY).ok());
 
+    let storage = StorageConfig::from_env()?;
+    #[cfg(feature = "log-shipping")]
+    storage.bind_replay(&inner_replay)?;
     let shared_replay = SharedReplay::new(Arc::new(inner_replay));
     // The cache marks jti through a CLONE of the SAME `SharedReplay` (it forwards to the one inner
     // `Arc<InMemoryReplayStore>`), so the verifier's miss path and the cache's hit path share one jti
@@ -671,7 +674,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // (`embedded-sparq` feature, default-on — the first-class backend); `http` wires the live
     // HttpSparqClient (opt-in `http-sparq` feature — the remote shared-service shape). See
     // `research/lws-design-records.md` §3.
-    let storage = StorageConfig::from_env()?;
     let backend = &storage.backend;
     sparq_lws_core::store::history::HistoryConfig::from_env()?.validate_backend(backend)?;
     // Data-directory boot pairs the durable index with the configured native bytes.
@@ -770,6 +772,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             )
             .await?;
+            #[cfg(feature = "log-shipping")]
+            {
+                native.app = storage.with_shipping_routes(native.app, &sparq, &base_url)?;
+            }
             native.app = storage.with_snapshot_route(native.app, sparq);
             (native, start)
         }
@@ -1232,6 +1238,8 @@ where
         )
         .with_blob_scope(storage.blob_scope(base_url))
         .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
+        #[cfg(feature = "log-shipping")]
+        store.delay_reclaims(storage.reclaim_delay(), drain.clone())?;
         let app = build_app_for_store(
             store,
             drain,
@@ -1249,6 +1257,8 @@ where
         let store = CompositeStore::with_body_cache(sparq, blob, body_cache_from_env())
             .with_blob_scope(storage.blob_scope(base_url))
             .with_history(sparq_lws_core::store::history::HistoryConfig::from_env()?)?;
+        #[cfg(feature = "log-shipping")]
+        store.delay_reclaims(storage.reclaim_delay(), drain.clone())?;
         let app = build_app_for_store(
             store,
             drain,
@@ -2023,7 +2033,7 @@ mod tests {
 
     /// The real `SOLID_SERVER_*` names are process-global, so unlike [`with_env`]
     /// (which gives each test a unique synthetic key) these tests must serialise.
-    static REAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static REAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// RAII set/clear of a REAL env var, restoring the previous value on drop — so a
     /// failing assertion cannot leak the flag into the sibling test.

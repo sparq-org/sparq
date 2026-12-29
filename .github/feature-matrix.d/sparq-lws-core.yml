@@ -50,6 +50,12 @@
   features: "http3"
   test: true
 
+# Journal publication, image restore and the native Solid replication protocol.
+- name: "sparq-lws-core (log-shipping)"
+  crate: "sparq-lws-core"
+  features: "log-shipping"
+  test: true
+
 # The distributed Redis-backed DPoP-`jti` replay store (src/redis_replay.rs).
 # tests/redis_replay.rs is feature-gated on it; this leg compiles + runs the suite's
 # in-process tests. The LIVE-Redis tests inside stay `#[ignore]` + env-gated on

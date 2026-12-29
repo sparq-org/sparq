@@ -16,6 +16,19 @@ use sparq_lws_core::store::{BlobEntry, BlobError, BlobStore, InMemoryBlobStore};
 #[path = "snapshot_runtime.rs"]
 mod snapshot;
 
+#[cfg(feature = "embedded-sparq")]
+#[path = "snapshot_objects.rs"]
+mod snapshot_objects;
+
+#[cfg(feature = "log-shipping")]
+#[path = "shipping_runtime.rs"]
+mod shipping;
+
+const ENV_SHIP_TOKEN: &str = "SOLID_SERVER_SHIP_TOKEN";
+const ENV_SHIP_MAX_BYTES: &str = "SOLID_SERVER_SHIP_MAX_BYTES";
+const ENV_RECLAIM_DELAY: &str = "SOLID_SERVER_RECLAIM_DELAY_SECS";
+const SHIPPING_SETTINGS: &[&str] = &[ENV_SHIP_TOKEN, ENV_SHIP_MAX_BYTES, ENV_RECLAIM_DELAY];
+
 const ENV_SNAPSHOT_TOKEN: &str = "SOLID_SERVER_SNAPSHOT_TOKEN";
 const ENV_BLOB_URL: &str = "SOLID_SERVER_BLOB_URL";
 const ENV_BLOB_OPTIONS: &str = "SOLID_SERVER_BLOB_OPTIONS";
@@ -255,6 +268,8 @@ pub(super) struct StorageConfig {
     blob_url: Option<String>,
     #[cfg(feature = "embedded-sparq")]
     snapshot_token: Option<String>,
+    #[cfg(feature = "log-shipping")]
+    shipping: Option<shipping::Shipping>,
     #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
     blob_options: std::collections::BTreeMap<String, String>,
     #[cfg(feature = "embedded-sparq")]
@@ -287,6 +302,7 @@ impl StorageConfig {
             Ok(value) => Some(value),
             Err(std::env::VarError::NotUnicode(_))
                 if key.starts_with("SOLID_SERVER_CRYPT_")
+                    || SHIPPING_SETTINGS.contains(&key)
                     || matches!(
                         key,
                         ENV_BLOB_URL | ENV_BLOB_OPTIONS | ENV_WAL_BYTES | ENV_SNAPSHOT_TOKEN
@@ -309,6 +325,10 @@ impl StorageConfig {
             raw.filter(|value| !value.trim().is_empty())
                 .map(PathBuf::from)
         };
+        #[cfg(not(feature = "log-shipping"))]
+        if let Some(key) = SHIPPING_SETTINGS.iter().find(|key| var(key).is_some()) {
+            return Err(invalid(format!("{key} requires the opt-in log-shipping feature")));
+        }
         let data_dir = path(var(ENV_DATA_DIR));
         let sparq_dir = path(var(ENV_SPARQ_DIR));
         let snapshot_token = var(ENV_SNAPSHOT_TOKEN);
@@ -452,6 +472,8 @@ impl StorageConfig {
                     .is_some_and(|value| value.trim().eq_ignore_ascii_case("lws")),
             })
         };
+        #[cfg(feature = "log-shipping")]
+        let shipping = shipping::Shipping::read(&mut var, blob_url.as_deref(), snapshot_token.as_deref())?;
         Ok(Self {
             backend: backend.unwrap_or_else(|| {
                 if data_dir.is_some() {
@@ -467,6 +489,8 @@ impl StorageConfig {
             blob_url,
             #[cfg(feature = "embedded-sparq")]
             snapshot_token,
+            #[cfg(feature = "log-shipping")]
+            shipping,
             #[cfg(all(feature = "embedded-sparq", feature = "blob-object"))]
             blob_options,
             #[cfg(feature = "embedded-sparq")]
@@ -628,6 +652,8 @@ impl StorageConfig {
         let wait = self.wait;
         let encrypted = self.encryption_enabled();
         let blob_url = self.blob_url.clone();
+        #[cfg(feature = "log-shipping")]
+        let writer = self.shipping.as_ref().map(|settings| settings.log);
         let client = tokio::task::spawn_blocking(move || {
             use sparq_lws_core::store::EmbeddedSparqClient;
             if let Some(data) = data_dir {
@@ -635,6 +661,10 @@ impl StorageConfig {
                 #[cfg(unix)]
                 warn_if_open_to_others(&data)?;
                 let client = crate::lock_wait::open_with_retry(&data.join("index"), wait, |_| {
+                    #[cfg(feature = "log-shipping")]
+                    if let Some(config) = writer {
+                        return EmbeddedSparqClient::open_shipping_writer(&data, config);
+                    }
                     EmbeddedSparqClient::open_data_dir(&data)
                 })?;
                 // A prior holder may have upgraded the marker while this boot waited.

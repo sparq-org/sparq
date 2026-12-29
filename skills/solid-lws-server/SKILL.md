@@ -259,6 +259,14 @@ snapshot pins. By default cleanup runs inline. Native integrations can call
 `ReconcileReport::queued` counts delayed candidates separately from deletes.
 Draining stops the worker. Recovered markers wait the full delay again.
 
+### Native Solid log shipping
+
+Build with the opt-in `log-shipping` feature. On a Solid writer with a shared
+object backend, `SOLID_SERVER_SHIP_TOKEN` enables `POST /admin/ship/head` and
+`POST /admin/ship`. Use a separate token for snapshots. See the
+[writer settings, cursor format and recovery procedure](references/read-replicas.md)
+for `SOLID_SERVER_SHIP_MAX_BYTES` and `SOLID_SERVER_RECLAIM_DELAY_SECS`.
+
 ### How to run the P0-9 measurement
 
 From the repository root, select a disk-backed scratch directory and inspect its

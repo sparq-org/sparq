@@ -1,0 +1,165 @@
+//! Native log shipping. Only an explicitly configured writer publishes a feed.
+//! All settings used on the request path are captured before binding the listener.
+
+use super::{
+    invalid, validate_format, StorageConfig, ENV_BLOB_URL, ENV_RECLAIM_DELAY, ENV_SHIP_MAX_BYTES,
+    ENV_SHIP_TOKEN,
+};
+use axum::Router;
+use sha2::{Digest, Sha256};
+use sparq_core::shipping::ShipConfig;
+use sparq_lws_core::{
+    operator::OperatorToken, redis_replay::BackendReplay, store::EmbeddedSparqClient,
+};
+use std::{io, sync::OnceLock, time::Duration};
+
+#[path = "ship_routes.rs"]
+pub(super) mod wire;
+
+pub(super) struct Shipping {
+    token: String,
+    protocol: &'static str,
+    delay: Duration,
+    pub(super) log: ShipConfig,
+    replay_id: OnceLock<String>,
+}
+
+fn positive(key: &str, raw: Option<String>, default: u64) -> io::Result<u64> {
+    let Some(raw) = raw else { return Ok(default) };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid(format!("{key} requires a positive integer")))
+}
+
+impl Shipping {
+    pub(super) fn read(
+        var: &mut impl FnMut(&str) -> Option<String>,
+        blob_url: Option<&str>,
+        snapshot: Option<&str>,
+    ) -> io::Result<Option<Self>> {
+        let cap = var(ENV_SHIP_MAX_BYTES);
+        let delay = var(ENV_RECLAIM_DELAY);
+        let Some(token) = var(ENV_SHIP_TOKEN) else {
+            if cap.is_some() || delay.is_some() {
+                return Err(invalid(format!(
+                    "shipping settings require {ENV_SHIP_TOKEN}"
+                )));
+            }
+            return Ok(None);
+        };
+        if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(invalid(format!(
+                "{ENV_SHIP_TOKEN} must be at least 32 printable ASCII characters without spaces because it grants access to the whole index"
+            )));
+        }
+        if snapshot == Some(token.as_str()) || var(crate::ENV_DRAIN_TOKEN).as_ref() == Some(&token)
+        {
+            return Err(invalid(format!(
+                "{ENV_SHIP_TOKEN} must differ from other operator tokens"
+            )));
+        }
+        if blob_url.is_none() {
+            return Err(invalid(format!(
+                "log shipping requires the shared object backend ({ENV_BLOB_URL})"
+            )));
+        }
+        let protocol = match var(crate::ENV_PROTOCOL).as_deref().map(str::trim) {
+            None => "solid",
+            Some(v) if v.eq_ignore_ascii_case("solid") => "solid",
+            Some(v) if v.eq_ignore_ascii_case("lws") => "lws",
+            _ => return Err(invalid("expected a Solid or LWS protocol")),
+        };
+        let log = ShipConfig {
+            max_bytes: positive(ENV_SHIP_MAX_BYTES, cap, ShipConfig::default().max_bytes)?,
+            ..ShipConfig::default()
+        };
+        let delay = Duration::from_secs(positive(ENV_RECLAIM_DELAY, delay, 60)?);
+        if std::time::Instant::now().checked_add(delay).is_none() {
+            return Err(invalid(format!("{ENV_RECLAIM_DELAY} is too large")));
+        }
+        Ok(Some(Self {
+            token,
+            protocol,
+            delay,
+            log,
+            replay_id: OnceLock::new(),
+        }))
+    }
+}
+
+impl StorageConfig {
+    pub(crate) fn bind_replay(&self, replay: &BackendReplay) -> io::Result<()> {
+        if let (Some(settings), BackendReplay::Redis(redis)) = (&self.shipping, replay) {
+            let id = redis.shipping_identity().map_err(|e| invalid(e.0))?;
+            settings
+                .replay_id
+                .set(id)
+                .map_err(|_| invalid("replay store already configured"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reclaim_delay(&self) -> Duration {
+        self.shipping.as_ref().map_or(Duration::ZERO, |s| s.delay)
+    }
+
+    // Hash the validated format fields in a fixed order. Credentials and the
+    // origin used to reach the private feed are deliberately excluded.
+    pub(super) fn fingerprint(&self, base_url: &str) -> io::Result<String> {
+        let data = self
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| invalid("shipping needs a data directory"))?;
+        let format = std::fs::read(data.join("format.json"))?;
+        let major = validate_format(&format, self.encryption_enabled(), self.blob_url.as_deref())?;
+        if (major == 2) != self.encryption_enabled() {
+            return Err(invalid("encryption setting differs from format.json"));
+        }
+        let pod = self.crypt.as_ref().and_then(|crypt| crypt.pod.as_deref());
+        // validate_format fixes schema and index at 1, and binds the blob
+        // major to either plaintext (1) or envelope-v1 (2).
+        let fields = (
+            1,
+            1,
+            "object",
+            &self.blob_url,
+            major,
+            base_url,
+            self.shipping
+                .as_ref()
+                .ok_or_else(|| invalid("log shipping is disabled"))?
+                .protocol,
+            pod,
+        );
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&fields)?)
+        ))
+    }
+
+    pub(crate) fn with_shipping_routes(
+        &self,
+        app: Router,
+        client: &EmbeddedSparqClient,
+        base_url: &str,
+    ) -> io::Result<Router> {
+        let Some(settings) = &self.shipping else {
+            return Ok(app);
+        };
+        let reader = client
+            .ship_reader()
+            .ok_or_else(|| invalid("writer has no ship log"))?;
+        let writer = wire::Writer {
+            token: OperatorToken::new(&settings.token),
+            reader,
+            images: client.clone(),
+            fingerprint: self.fingerprint(base_url)?,
+            replay_id: settings.replay_id.get().cloned(),
+            delay: settings.delay,
+            max_bytes: settings.log.max_bytes,
+        };
+        Ok(writer.routes(app))
+    }
+}

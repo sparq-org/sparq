@@ -496,6 +496,8 @@ pub struct EmbeddedSparqClient {
     /// talking to the same actor, so there is exactly ONE `Graph` and ONE serialisation point per
     /// construction.
     actor: Arc<GraphActor>,
+    #[cfg(feature = "log-shipping")]
+    feed: Option<sparq_core::shipping::ShipReader>,
     lifecycle: Arc<super::Lifecycle>,
     /// The count of ENGINE ROUND-TRIPS this client has dispatched — one increment per
     /// [`Self::dispatch`], i.e. one per engine job sent to the actor. This is the embedded analogue
@@ -566,6 +568,8 @@ impl EmbeddedSparqClient {
     fn with_lifecycle(graph: Graph, lifecycle: super::Lifecycle) -> Result<Self, SparqError> {
         let lifecycle = Arc::new(lifecycle);
         Ok(Self {
+            #[cfg(feature = "log-shipping")]
+            feed: graph.ship_reader(),
             actor: Arc::new(GraphActor::spawn(graph, lifecycle.clone())?),
             lifecycle,
             round_trips: Arc::new(AtomicU64::new(0)),
