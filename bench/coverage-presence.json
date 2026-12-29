@@ -31,6 +31,10 @@
       "had_integration_dir": true,
       "min_tests": 2
     },
+    "sparq-codec": {
+      "had_integration_dir": true,
+      "min_tests": 9
+    },
     "sparq-conformance": {
       "had_integration_dir": true,
       "min_tests": 10
@@ -105,6 +109,10 @@
       "had_integration_dir": true,
       "min_tests": 44,
       "note": "[GPT-5.6] sq-ncrhx: current source scan counts 44 #[test] attributes across src/ and tests/; the crate keeps its tests/ integration directory."
+    },
+    "sparq-forms-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 3
     },
     "sparq-geo": {
       "had_integration_dir": true,
@@ -338,6 +346,10 @@
       "had_integration_dir": false,
       "min_tests": 14
     },
+    "sparq-whir": {
+      "had_integration_dir": true,
+      "min_tests": 34
+    },
     "sparq-wrapper": {
       "had_integration_dir": true,
       "min_tests": 94
@@ -356,7 +368,11 @@
     },
     "sparq-zk-exact": {
       "had_integration_dir": true,
-      "min_tests": 396
+      "min_tests": 443
+    },
+    "sparq-zk-exact-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 4
     },
     "sparq-zk-query": {
       "had_integration_dir": true,

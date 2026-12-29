@@ -69,6 +69,7 @@ for (const f of files) {
 for (const [dir, tool] of [
   ["reason", "Inference"],
   ["text", "Full-text"],
+  ["forms", "Forms"],
   ["rsp", "Streaming"],
   ["geo", "GeoSPARQL"],
   ["vectors", "Vector"],
@@ -76,6 +77,8 @@ for (const [dir, tool] of [
   const pkg = join(here, "..", "..", "..", "crates", `sparq-${dir}-wasm`, "pkg");
   const stem = `sparq_${dir}_wasm`;
   const out = join(dest, dir);
+  // Never serve a previous build when this one lacks an optional bundle.
+  await rm(out, { recursive: true, force: true });
   try {
     await access(join(pkg, `${stem}_bg.wasm`));
   } catch {
@@ -85,7 +88,6 @@ for (const [dir, tool] of [
     continue;
   }
   await mkdir(out, { recursive: true });
-  await rmStale(join(out, `${stem}.d.ts`));
   for (const f of [`${stem}.js`, `${stem}_bg.wasm`]) {
     const file = join(out, f);
     await copyFile(join(pkg, f), file);

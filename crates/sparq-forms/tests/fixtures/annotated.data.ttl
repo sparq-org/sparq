@@ -1,0 +1,16 @@
+# SCOPE: two-file rule. A content change here moves fixtures/annotated.golden.json;
+# regenerate it in the same change with
+# `UPDATE_GOLDENS=1 cargo test -p sparq-forms --test golden` and review the diff.
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <http://example.org/> .
+
+ex:nora a ex:Person ; ex:name "Nora" ; ex:salary 100 ; ex:motto "Onward"@en--ltr ;
+  ex:pet ex:minka .
+ex:Cat rdfs:subClassOf ex:Animal ; rdfs:label "House cat" .
+ex:minka a ex:Cat ; ex:name "Minka" .
+
+# A named reifier comes before unnamed ones, which are ordered by what they say.
+ex:claim rdf:reifies <<( ex:nora ex:salary 100 )>> ; ex:source "HR" .
+_:b rdf:reifies <<( ex:nora ex:salary 100 )>> ; ex:source "rumour" .
+_:a rdf:reifies <<( ex:nora ex:salary 100 )>> ; ex:source "contract" .

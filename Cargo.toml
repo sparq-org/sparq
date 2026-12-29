@@ -27,6 +27,7 @@ default-members = [
     "crates/sparq-reason",
     "crates/sparq-shacl",
     "crates/sparq-hdt",
+    "crates/sparq-codec",
     "crates/sparq-conformance",
     "crates/sparq-conformance-floors",
     "crates/sparq-bench",
@@ -174,6 +175,10 @@ opt-level = 3
 # keeping debug assertions and overflow checks enabled.
 [profile.dev.package.sparq-zk-exact]
 opt-level = 3
+[profile.dev.package.sparq-whir]
+opt-level = 3
+[profile.dev.package.provekit-whir]
+opt-level = 3
 [profile.dev.package.ark-bn254]
 opt-level = 3
 [profile.dev.package.ark-ed-on-bn254]
@@ -245,6 +250,9 @@ opt-level = "z"
 [profile.release-wasm.package.oxiri]
 opt-level = "z"
 [profile.release-wasm.package.oxttl]
+opt-level = "z"
+# A form is derived and reviewed once per person's edit, not per row of a query.
+[profile.release-wasm.package.sparq-forms]
 opt-level = "z"
 
 # A profile for benchmarking that keeps symbols for profiling.

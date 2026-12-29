@@ -21,7 +21,7 @@ try {
     const run = spawnSync(process.execPath, [path.join(HERE, "size.mjs"), out], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     const envelope = JSON.parse(await readFile(out, "utf8"));
-    assert.equal(envelope.bundles.length, 8);
+    assert.equal(envelope.bundles.length, 9);
     for (const name of ["geo", "vectors"]) {
       const row = envelope.bundles.find((entry) => entry.crate === `sparq-${name}-wasm`);
       assert.equal(row.artifact, `crates/sparq-${name}-wasm/pkg/sparq_${name}_wasm_bg.wasm`);

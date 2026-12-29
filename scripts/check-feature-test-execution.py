@@ -96,6 +96,9 @@ except ImportError:  # pragma: no cover
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import post_merge  # noqa: E402
 
+# The safe loader, in C where the build has it: parsing the workflows is much of the work here.
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRATES_DIR = REPO_ROOT / "crates"
 FRAGMENT_DIR = REPO_ROOT / ".github" / "feature-matrix.d"
@@ -200,7 +203,7 @@ def load_fragment_executors(
     legs = [
         leg
         for path in sorted(fragment_dir.glob("*.yml"))
-        for leg in yaml.safe_load(path.read_text(encoding="utf-8")) or []
+        for leg in yaml.load(path.read_text(encoding="utf-8"), Loader=YAML_LOADER) or []
     ]
     for leg in legs:
         if not leg.get("test", True):
@@ -343,7 +346,7 @@ def workflow_commands(workflow_dir: Path, registry: dict) -> list[tuple[str, str
     started = post_merge.read_entries(table.read_text(encoding="utf-8"))[0] if table.exists() else {}
     commands: list[tuple[str, str]] = []
     for path in sorted(workflow_dir.glob("*.yml")):
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc = yaml.load(path.read_text(encoding="utf-8"), Loader=YAML_LOADER)
         triggers = doc.get(True, doc.get("on"))  # YAML 1.1 reads a bare `on` as true
         by_hand = set([triggers] if isinstance(triggers, str) else triggers) <= {"workflow_dispatch"}
         if by_hand and path.name not in started:
@@ -863,7 +866,7 @@ def check(
                     crate, test_id, count, gate, " in a bin target" if target == "bin" else ""
                 )
             )
-    findings = ["\n  ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
+    findings = ["\n  - ".join(tests) + "\n    " + fix for fix, tests in by_remedy.items()]
     findings += [
         "STALE: allowlist entry {}/{} {{{}}} matches no unmapped test\n"
         "    Fix: delete it from scripts/check-feature-test-execution.allowlist.json".format(
@@ -950,7 +953,7 @@ def main() -> int:
         "check-feature-test-execution: FAIL — {} finding(s):".format(len(findings))
     )
     for f in findings:
-        print("  {}".format(f))
+        print("  - {}".format(f))
     print()
     print(
         "Only for a feature-gated test that needs credentials or an external service: add "

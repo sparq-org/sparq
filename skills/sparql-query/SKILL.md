@@ -182,7 +182,10 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   are not limited. Each `OPTIONAL`, `MINUS`, `BIND` or `LATERAL` in a group counts as a level, and so
   does each computed column of a `SELECT`, each computed key of a `GROUP BY` and each join in a run
   that has a `SERVICE`.
-- `pub struct QueryBudget { pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub cancel: Option<Arc<AtomicBool>> }`
+- A blank node label belongs to one basic graph pattern. `BIND` and `VALUES` end the
+  pattern. A `FILTER` retains it, with a separate pattern inside `EXISTS` or `NOT EXISTS`.
+  This also applies to UPDATE, where separate `WHERE` clauses cannot share labels.
+- `pub struct QueryBudget { pub ebv_semantics: Option<EbvSemantics>, pub deadline: Option<Instant> /*native only*/, pub max_rows: Option<usize>, pub max_bytes: Option<usize>, pub temporal_year_range: Option<(i64, i64)>, pub strict_numeric_capacity: bool, pub canonical_answers: bool, pub cancel: Option<Arc<AtomicBool>> }`
   — `QueryBudget::unlimited()` is the no-op default. `max_rows` caps the working-set ROW count;
   `max_bytes` (`sq-s5is`) is the byte-accounted companion — it prices row WIDTH
   (`rows × vars × size_of::<Id>()`) plus the bytes of query-computed (BIND/aggregate/CONSTRUCT)
@@ -205,12 +208,13 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 inclusive year capacity when date/dateTime values are evaluated or constructed.
 Out-of-range values trigger sticky `query evaluation capacity exceeded (temporal-year)`;
 FILTER/BIND/COALESCE and SERVICE byte rollback cannot absorb this query failure.
-Malformed values retain ordinary SPARQL expression errors. `None` keeps native
-checked-range behavior. Budgeted expression work stays on the calling thread so
-rayon cannot lose this state; nested calls restore their parent's budget. This
-is not a dataset validator: a proof profile must also validate input/query terms.
+Malformed values retain ordinary SPARQL expression errors. With `None`, ordinary
+comparisons use the native checked range. Canonical comparisons also handle years
+beyond that range. An explicit year limit applies in both modes. Capacity-constrained
+expression work stays on the calling thread. Nested calls restore their parent's
+budget. A proof profile must also validate input and query terms.
 
-Temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
+By default, temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
 keys rather than the approximate epoch cache. Graph keys lazily memoize validated
 seconds/flags and borrow fraction slices; ORDER BY retains these keys without
 per-comparison reparsing. Forks start with an empty memo; dictionary appends extend
@@ -410,7 +414,8 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 `PlanNode::max_q_error()` is the whole-plan worst. `SlowQueryRing::new(n)` is a bounded ring keeping the
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view; `slowest_with_time` adds when each was pushed. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
-q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+q-error is `None` when either count is zero or a value join stopped at its cap.
+`nanos` are always zero on wasm32.
 
 Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
 standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
@@ -425,6 +430,47 @@ value histograms. Load it without scanning indexes using `StatsCatalog::load(dir
 around queries with `with_stats_catalog(&Arc::new(catalog), || query(&graph, sparql))`. The catalog
 changes join estimates/order only; query results are unchanged. `AnalyzeMetrics` exposes stable
 triple/predicate/bucket/byte counts for operational checks.
+
+### Canonical answers
+
+Set `QueryBudget.canonical_answers` to `true` at evaluation time. It defaults to `false`.
+Missing timezones mean UTC in comparisons of `xsd:dateTime` or `xsd:date` values.
+Dates start at local midnight. The terms, `TZ`, `TIMEZONE`, joins, grouping,
+`DISTINCT`, `MINUS` and `sameTerm` retain their usual behavior.
+
+The comparison operators recognize numbers, `xsd:string`, `xsd:boolean`,
+`xsd:dateTime`, `xsd:date` and language-tagged strings. Well-typed literals of two
+of these kinds are unequal, so `1 = "a"` is `false`. Comparing distinct literals
+is an error if either has another datatype or is ill-typed. `<` and `>` do not
+apply to language-tagged strings.
+
+```rust
+use sparq_engine::{canonical, query_with_budget, QueryBudget};
+let budget = QueryBudget { canonical_answers: true, ..Default::default() };
+let query = "SELECT ?s ?v { ?s <http://ex/age> ?v } ORDER BY DESC(?v)";
+let result = query_with_budget(&g, query, &budget).unwrap();
+let keys = [(1, true)]; // zero-based column and descending flag
+assert!(result.rows.windows(2).all(|w| {
+    canonical::row_order(&w[0], &w[1], Some(&keys)).is_le()
+}));
+```
+
+- `canonical::value_order(Option<&Term>, Option<&Term>)` compares unbound cells,
+  blank nodes, IRIs, literals and triple terms, in that order. Literal groups are
+  numbers by exact value, strings, booleans, dateTimes, dates, language strings
+  by text then lowercase tag, and remaining terms by term order. NaN, ill-typed
+  literals and `xsd:dateTimeStamp` fall in the last group. Triple terms compare
+  recursively, with term order resolving equal component values.
+- `canonical::term_order(&Term, &Term)` orders blank nodes, IRIs, literals and triple
+  terms by kind and canonical N-Triples spelling with empty blank node labels.
+  `MIN` takes the least term among equal values and `MAX` takes the greatest.
+- `canonical::row_order` applies the requested value keys, then ascending term order
+  over projected cells (unbound first), then blank node labels. Pass `None` to
+  sort by cells alone. The outer SELECT applies these ties before slicing when
+  it has an `ORDER BY`. Projection order follows SELECT, or variable names by
+  code point for `SELECT *`. Without `ORDER BY`, the engine leaves rows unsorted.
+  For inline windows, `query_over_with_budget` uses value keys for peers and
+  the same extrema rules.
 
 ## Common recipes
 
@@ -453,6 +499,10 @@ sparq_engine::query(&g,
 sparq_engine::query(&g,
     "SELECT ?s WHERE { { SELECT ?s WHERE { ?s <http://ex/age> ?a } ORDER BY DESC(?a) LIMIT 1 } }").unwrap();
 ```
+
+`GROUP_CONCAT` skips unbound members. An expression error or a bound blank node or
+triple term leaves the aggregate unbound, including with `DISTINCT`. IRIs and literals
+contribute their `STR` values. This applies with either setting of `canonical_answers`.
 
 *Aggregates over an EMPTY result* (SPARQL 1.1 §18.5.1, pinned by the engine's
 `aggregate_empty_semantics` tests and the W3C `agg-empty-group-*` conformance cases):
@@ -1494,8 +1544,8 @@ SPARQL Update `USING` identity behavior.
   range. When a scan is cheaper, it walks both ranges in subject order without
   materialising the anchor subjects. Each matching object contributes a row
   even when only the subject is projected. Prepared execution under
-  `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
-  bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
+  `strict_numeric_capacity`, `temporal_year_range` or `canonical_answers` uses the retained
+  original algebra to preserve operand checks and ordered ties.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
   as supplied. The prepared result cache keys and evaluates the plan selected for those limits;
   text EXPLAIN ANALYZE uses that plan too. Template rendering retains the original operands for
@@ -1529,12 +1579,23 @@ SPARQL Update `USING` identity behavior.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
-  proof trace. The join charges a row or byte budget and polls a deadline or cancellation
-  flag. Literal seeding declines correlated evaluation and constants
-  without a safe key, including floats and dates. ASK can probe from one anchor through a
-  shared endpoint to the other anchor before evaluating both components. A candidate
-  must pass SPARQL value comparison. A miss resumes the component plan because distinct
-  RDF terms can denote equal values. LIMIT retains the value join.
+  proof trace. Date and dateTime keys distinguish the family and timezone presence, adjust
+  for offsets and preserve every significant fractional digit. Float comparisons include
+  candidates from numeric promotion. The join polls deadlines and cancellation flags.
+  Row and byte limits apply to each component and the cumulative candidate pairs of each
+  join, including fallback comparisons and pairs rejected by filters. This can be stricter
+  than a product that checks separate blocks, so an eligible query that exceeds a limit
+  retries once with the original plan. Literal seeding declines correlated evaluation and
+  constants without a safe key, including floats and dates. ASK can probe
+  from one anchor through a shared endpoint to the other before evaluating both
+  components. A candidate must pass SPARQL value comparison. A miss resumes the
+  component plan because distinct RDF terms can denote equal values. ASK and LIMIT
+  can stop the join early, including below UNION, OPTIONAL and BIND. EXPLAIN shows
+  the cap (one for ASK, otherwise OFFSET plus LIMIT) and when the plan tries leading
+  blocks before reading full components.
+  Budgeted ANALYZE keeps that cap, even with only a deadline or cancellation flag.
+  Unbudgeted ANALYZE can count a direct join in full. A join marked `stopped at cap`
+  retains its estimate but contributes no q-error.
   With `dp-planner`, an unordered projection or ASK can reduce the rows materialized
   in filtered UNION arms. Two constant tests on one subject must supply a single key.
   Ordinary sideways information passing binds the IRI before the arm checks a mandatory
@@ -1547,7 +1608,8 @@ SPARQL Update `USING` identity behavior.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
-  `QueryResult` keyed by `(parsed query algebra, caller graph-version, resolved EBV semantics)`;
+  `QueryResult` keyed by algebra, graph version, EBV semantics, canonical answer rules
+  and numeric and temporal capacity settings. You can
   serve a prepared query through `cache.get_or_eval_prepared(&graph, &query, version, &budget)` (returns an `Arc<QueryResult>`). It re-serves
   the same read query against a slowly-changing graph without re-executing. **Soundness contract**:
   the engine evaluates against a borrowed `&Graph` and can't see mutations, so the **caller bumps the

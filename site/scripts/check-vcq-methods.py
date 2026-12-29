@@ -860,7 +860,7 @@ def samples():
         ],
     )
     receipt = {
-        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct",
+        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct",
         "artifactDigest": DIGEST,
         "cryptosuite": "eddsa-sha256-merkle-2026",
     }
@@ -930,13 +930,10 @@ def samples():
         common + [change(columns, maxCredentials=0, minCredentials=0),
                   change(columns, maxCredentials=3, minCredentials=4)],
     )
-    # The post-quantum method still names the previous profile of the exact method.
-    whir = change(columns, profile="algebra-bn254-v13")
     yield "exact-whir", (
-        [whir, change(whir, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(whir, maxCredentials=4)],
-        [change(bad, profile=whir["profile"]) for bad in common if bad["profile"] == columns["profile"]]
-        + [columns, change(whir, maxCredentials=0, minCredentials=0),
-           change(whir, maxCredentials=3, minCredentials=4)],
+        [columns, change(columns, minCredentials=0, columnSchema=list(b"IRIPATH2")), change(columns, maxCredentials=4)],
+        common + [change(columns, maxCredentials=0, minCredentials=0),
+                  change(columns, maxCredentials=3, minCredentials=4)],
     )
     yield "exact-g16-linkable:compact", (
         [change(columns, minCredentials=2)],

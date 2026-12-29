@@ -165,22 +165,31 @@ fn direct_compressed_inputs_gz_and_zst() {
     }
 }
 
-/// `--out people.nt.gz` writes a valid gzip N-Triples archive (finished trailer, not a
-/// truncated stream).
+/// `--out` compresses as the output extension says, with a finished trailer.
 #[test]
-fn direct_out_gz_roundtrip() {
-    let dir = scratch("direct-out-gz");
+fn direct_out_compresses_by_extension() {
+    use std::io::Read;
+    let dir = scratch("direct-out-codecs");
     let csv = write(&dir, "t.csv", "a\n1\n");
-    let out_gz = dir.join("t.nt.gz");
-    let (code, _, err) = run3(&["tabular", s(&csv), "--class", "none", "--out", s(&out_gz)]);
-    assert_eq!(code, 0, "stderr: {err}");
-    let mut nt = String::new();
-    let mut dec = flate2::read::MultiGzDecoder::new(std::fs::File::open(&out_gz).unwrap());
-    std::io::Read::read_to_string(&mut dec, &mut nt).unwrap();
-    assert_eq!(
-        triple_set(&nt),
-        triple_set(r#"<http://example.com/t/row/1> <http://example.com/t#a> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#)
-    );
+    type Decode = fn(std::fs::File) -> Box<dyn Read>;
+    let codecs: [(&str, Decode); 4] = [
+        ("t.nt", |f| Box::new(f)),
+        ("t.nt.gz", |f| Box::new(flate2::read::MultiGzDecoder::new(f))),
+        ("t.nt.bz2", |f| Box::new(bzip2::read::MultiBzDecoder::new(f))),
+        ("t.nt.zst", |f| Box::new(zstd::stream::read::Decoder::new(f).unwrap())),
+    ];
+    for (name, decode) in codecs {
+        let out = dir.join(name);
+        let (code, _, err) = run3(&["tabular", s(&csv), "--class", "none", "--out", s(&out)]);
+        assert_eq!(code, 0, "{name} stderr: {err}");
+        let mut nt = String::new();
+        decode(std::fs::File::open(&out).unwrap()).read_to_string(&mut nt).unwrap();
+        assert_eq!(
+            triple_set(&nt),
+            triple_set(r#"<http://example.com/t/row/1> <http://example.com/t#a> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#),
+            "{name}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

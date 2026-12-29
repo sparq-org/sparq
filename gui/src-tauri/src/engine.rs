@@ -362,8 +362,8 @@ fn load_approved_path(
     Ok(to_loaded_document(&graph, format.to_string()))
 }
 
-/// Open a (possibly compressed) file as a streaming reader. Mirrors the CLI's `open_reader`
-/// codec matrix (crates/sparq-cli/src/main.rs): a `.gz` is MultiGzDecoder, a `.bz2` is
+/// Open a (possibly compressed) file as a streaming reader. Handles the codecs of the CLI's
+/// `open_reader` (crates/sparq-codec), but goes by the file name: a `.gz` is MultiGzDecoder, a `.bz2` is
 /// MultiBzDecoder, a `.zst`/`.zstd` is the zstd stream decoder, anything else is the raw file.
 /// Progress is counted below the decompressor: those are the only bytes whose total is known.
 fn open_reader(

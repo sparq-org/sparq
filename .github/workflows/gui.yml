@@ -146,6 +146,10 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: text
+      - name: Provide the GUI forms wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: forms
       - name: Provide the GeoSPARQL wasm bundle
         uses: ./.github/actions/wasm-bundle
         with:

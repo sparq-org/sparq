@@ -74,6 +74,29 @@ pub fn sponge(words: &[Wire]) -> Result<Wire> {
     Ok(x[0].clone())
 }
 
+/// The registry node [`sparq_merkle_suite::columns::registry::node`].
+pub fn compress(children: [Wire; 4]) -> Result<Wire> {
+    let cs = children.cs();
+    let first = children[0].clone();
+    if hints::enabled(&cs) {
+        return Ok(hints::compress(&cs, &children)? + first);
+    }
+    let mut x = children;
+    absorb(&mut x, &[]);
+    Ok(&x[0] + first)
+}
+
+/// The list digest [`sparq_merkle_suite::columns::registry::chain`].
+pub fn chain(words: &[Wire]) -> Result<Wire> {
+    let word = |list: &[Wire], i: usize| list.get(i).cloned().unwrap_or_else(|| constant(0));
+    let (head, rest) = words.split_at(words.len().min(4));
+    let mut state = compress(std::array::from_fn(|i| word(head, i)))?;
+    for block in rest.chunks(3) {
+        state = compress([state, word(block, 0), word(block, 1), word(block, 2)])?;
+    }
+    Ok(state)
+}
+
 /// A code derived from bounded calendar components. No assignment gives a
 /// value outside the positive four-digit Gregorian calendar.
 pub fn calendar(cs: &Cs, v: u32) -> Result<Wire> {

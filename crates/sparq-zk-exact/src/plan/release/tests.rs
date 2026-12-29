@@ -102,6 +102,43 @@ fn accepts(rows: &[(u64, u64)], targets: &[(u64, u64)], ordered: bool, route: bo
 }
 
 #[test]
+fn a_dead_row_stays_out_whatever_its_cells_hold() {
+    let aligned = |rows: &[(bool, u64, u64)], list: &[(u64, u64, u64)]| {
+        let cs = ark_relations::gr1cs::ConstraintSystem::new_ref();
+        let word = |v: u64| alloc(&cs, v.into()).unwrap();
+        let rows = rows.iter().map(|&(live, kinds, id)| {
+            let live = Bit::new_witness(cs.clone(), || Ok(live)).unwrap();
+            vec![live.into(), word(kinds), word(id)]
+        });
+        let targets = list.iter().map(|&(live, kinds, id)| Target {
+            words: vec![word(live), word(kinds), word(id)],
+            strict: Bit::FALSE,
+        });
+        let targets = targets.collect::<Vec<_>>();
+        align(&cs, rows.collect(), &targets, false).is_ok() && cs.is_satisfied().unwrap()
+    };
+    let rows = [(true, 2, 7), (false, 1, 8), (true, 0, 9), (true, 2, 7)];
+    let list = [(1, 2, 7), (1, 2, 7), (1, 0, 9), (0, 0, 0)];
+    assert!(aligned(&rows, &list));
+    assert!(aligned(&rows, &[list[2], list[0], list[1]]));
+    for i in 0..list.len() {
+        for part in 0..3 {
+            for delta in [1, 2] {
+                let mut wrong = list;
+                let words = [&mut wrong[i].0, &mut wrong[i].1, &mut wrong[i].2];
+                *words.into_iter().nth(part).unwrap() += delta;
+                assert!(!aligned(&rows, &wrong), "{i} {part}");
+            }
+        }
+    }
+    // A missing row, a copy too many and the dead row.
+    assert!(!aligned(&rows, &list[..2]));
+    assert!(!aligned(&rows, &[list[0], list[1], list[2], list[2]]));
+    assert!(!aligned(&rows, &[list[0], list[1], (1, 1, 8)]));
+    assert!(!aligned(&rows, &[list[0], list[1], list[2], (0, 1, 8)]));
+}
+
+#[test]
 fn no_routing_can_hide_repeat_or_displace_a_live_row() {
     // Every setting of the switches has one of these six outputs. Exercise
     // them independently of the holder's choice of matching and switches.
