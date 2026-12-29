@@ -8,7 +8,9 @@ and follows the release through the tag. Agents must never approve or merge a
 version PR without the maintainer's own word.
 
 1. Every hour at minute 43 UTC, [release-train.yml](../.github/workflows/release-train.yml)
-   runs on `main`. The decision and its reason appear in the job summary. If no
+   checks out `main` when the decision runner starts. If the branch moves while
+   deciding, the job fetches main and its tags and restarts with the new code.
+   After three attempts it reports `WAIT`. The summary gives the reason. If no
    shipped content changed since the last final tag, there is nothing to release.
    Otherwise the App opens or updates one PR from `release-plz-main`. An unapproved
    PR accumulates changes for up to a day between refreshes.
@@ -21,13 +23,16 @@ version PR without the maintainer's own word.
    reviewed commit and every intervening head can be traced to main builds by
    this App. The train regenerates their trees and checks the build artifact
    that binds the pin and the previous head. A new version needs a new review.
-4. The merge queue should stand back while the open PR carries `release:landing`
-   **or** the workspace version on main has no tag. The label covers an approved
-   proposal waiting for a refresh or checks. The second signal covers the gap
-   between merge and tag, so the full suites can run on the version commit.
-   The train immediately refreshes a stale approved PR, including after changes
-   to guest inputs, manifests, lock files or the changelog. Before a squash merge
-   it rechecks main, the exact head, reviews, conflicts, configuration and
+4. The train applies `release:landing` to the open, approved PR while waiting
+   for a refresh or checks. The merge queue stands back for **at most three
+   hours**. Even on a busy `WAIT` tick, the writer can independently verify the
+   same approval and apply just this label. This gives the next hourly run a
+   stable base for the guest build and the following run a chance to merge.
+   Runner delays and failing checks can outlast the hold. The time limit never
+   waives a check. After merge, an untagged workspace version on main is the
+   queue's second signal to stand back while suites run on the version commit.
+   Before a squash merge the train rechecks main, the exact head, reviews,
+   conflicts, configuration and
    the [release interval](#8d-publish-rate-protections-issues-1135-2552--what-stops-a-runaway-release).
 5. [post-merge.yml](../.github/workflows/post-merge.yml) starts the full suites.
    [release-plz.yml](../.github/workflows/release-plz.yml) targets the commit
@@ -41,17 +46,44 @@ version PR without the maintainer's own word.
    public npm packages, PyPI and crate attestations. Optional native Solid packages
    stay off. The crates.io bootstrap and upload policy in §4 are unchanged.
 
+### When main moves
+
+Every later job checks out the decision commit. The build artifact binds that
+base, the generated tree including the pin, and the preceding PR head. A proposal
+can still open or land on a newer main if the base is its ancestor, every shipped
+fingerprint is known and unchanged, and the changelog inputs still match. Changes
+to guest inputs, manifests, lock files or the changelog require a refresh.
+
+The train predicts the squash with `git merge-tree --write-tree`. It compares the
+entire difference from newer main, including file modes, with a release regenerated
+there using the original version and date. The pin must match the verified build
+byte for byte. This preserves unrelated edits, including prose in a file updated by
+the release. A conflict or mismatch makes the PR stale. An approved stale PR gets
+an immediate refresh.
+
+Writers recheck main before writing. If it moves during verification, the job
+waits for the next run. The [GitHub merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+pins the PR head SHA. It has no base SHA condition, so the last main check and
+the merge cannot be atomic.
+
 ### Controls
 
-Set these as **repository** variables. The train reads them again through
-[GitHub's variables API](https://docs.github.com/en/rest/actions/variables#list-repository-variables)
-before acting. A failed read stops the write.
+[`ci/release-train.toml`](../ci/release-train.toml) holds or releases the scheduled
+train. With `state = "paused"` it neither asks for a review nor merges. Change it to
+`state = "on"` to enable both. The writer reads the file from the head
+of main immediately before acting. A pause in either control holds the scheduled
+release, including after approval. A missing, unreadable or unrecognized file
+also pauses it. Proposal refreshes may continue.
+
+Set these **repository** variables in GitHub. Jobs use the workflow's
+[`vars` context](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context).
+A change counts from the next run.
 
 | Variable | Effect |
 |---|---|
 | `RELEASE_MAINTAINER` | GitHub login for review. Unset or empty selects `jeswr`. The PR must be App-authored. |
 | `RELEASE_APPROVAL` | Only the exact value `auto` waives the review. Every other value, including unset, requires approval. All other checks still apply. |
-| `RELEASE_TRAIN` | Unset, empty or `on` enables review requests and merges. `paused` or any other value holds the scheduled release, including after approval. Refreshes can continue. |
+| `RELEASE_TRAIN` | Unset, empty or `on` allows the file to control review requests and merges. Every other value holds the scheduled release. |
 
 For a preview, run the **release-train** workflow on `main` with the default
 `dry_run=true`. It can build the patch, with no PR, label, issue, dispatch or merge.
@@ -163,7 +195,7 @@ here for the runbook:
 
 The old 2026-06-14 availability snapshot covered only part of the current workspace and
 must not be used to authorize a publish. [GPT-5.6] The authoritative Rust set is derived
-from the manifests by `scripts/release-interval-guard.py`: **12 crates** (§4 "crates.io
+from the manifests by `scripts/release-interval-guard.py`: **13 crates** (§4 "crates.io
 publish set"), plus the `sparq-spargebra` parser fork. Re-run the registry checks
 immediately before the bootstrap because names can be claimed at any time.
 
@@ -182,7 +214,7 @@ taken name itself.
 
 | Name | Registry | Required preflight |
 |---|---|---|
-| the 12 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set); re-check all 13 before bootstrap |
+| the 13 names printed by `python3 scripts/release-interval-guard.py --dry-run`, plus `sparq-spargebra` | crates.io | 12 checked on 2026-08-31 (in the old 37-name set), `sparq-codec` not yet; re-check all 14 before bootstrap |
 | `@sparq-org/sparq` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/solid-server` | npm | 0.1.1 exists without provenance; check new-version availability and Trusted Publisher |
 | `@sparq-org/eyereasoner-compat` | npm | already published at 0.1.0; no bootstrap needed |
@@ -595,8 +627,8 @@ after normal review and preflight. The v0.1.3-only cadence exception does not ap
 
 ### crates.io publish set
 
-**12 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
-`sparq-substrate`, `sparq-jsonld`, `sparq-engine-serialize`, `sparq-engine-service`,
+**13 crates plus the parser fork publish.** The set is the focused core: `sparq-core`,
+`sparq-codec`, `sparq-substrate`, `sparq-jsonld`, `sparq-engine-serialize`, `sparq-engine-service`,
 `sparq-engine`, `sparq-reason`, `sparq-shacl`, `sparq-hdt`, `sparq-serve`, `sparq-server`
 and `sparq-cli`. Every other workspace crate is `publish = false`. Adding a crate later is
 one new name plus one release, so the set grows deliberately rather than by dependency
@@ -632,9 +664,10 @@ merged and the tag's release workflow is green:
 ```sh
 python3 -m pip install --require-hashes -r .github/requirements/publish-strip.txt
 python3 scripts/publish-strip.py --with-vendored   # strip + make the fork a member
-cargo publish --workspace --dry-run --allow-dirty  # all 13 must package + verify
+cargo publish --workspace --dry-run --allow-dirty  # all 14 must package + verify
 
 cargo publish --allow-dirty -p sparq-spargebra
+cargo publish --allow-dirty -p sparq-codec
 cargo publish --allow-dirty -p sparq-jsonld
 cargo publish --allow-dirty -p sparq-core
 cargo publish --allow-dirty -p sparq-engine-serialize
@@ -654,11 +687,11 @@ git checkout -- .   # never commit the stripped manifests
 - `--allow-dirty` is required because the stripped tree is dirty. The order is the guard's
   derived order; `scripts/tests/test_release_publish_guard.py` checks this list against it.
 - crates.io rate-limits **new** crate names: a short burst, then roughly one new crate every
-  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Thirteen new names take
+  10 minutes ([rate limits](https://crates.io/docs/rate-limits)). Fourteen new names take
   about an hour and a half. On a 429, wait and re-run the same line; cargo prints the
   retry time.
 - Modern cargo waits for index propagation after each publish, so lines run back-to-back.
-- After bootstrap, register the Trusted Publisher on each of the 12 version-group crates
+- After bootstrap, register the Trusted Publisher on each of the 13 version-group crates
   (§8c). `sparq-spargebra` does not need one while it is published by hand.
 - Crates still marked `publish = false` are outside the registry closure. In particular,
   `sparq-py` ships through PyPI and `sparq-wasm` ships through npm.
@@ -828,7 +861,7 @@ for a **pending** publisher) → **Add a new publisher** → *GitHub*:
 
 Because PyPI allows a *pending* publisher, no manual bootstrap upload is required.
 
-### 8c. crates.io (12 crates) — CI side PRE-WIRED, flip follows the bootstrap
+### 8c. crates.io (13 crates) — CI side PRE-WIRED, flip follows the bootstrap
 
 crates.io Trusted Publishing (GA 2025-07, RFC 3691) supplies a short-lived OIDC token via
 `rust-lang/crates-io-auth-action` — no `CARGO_REGISTRY_TOKEN`. The CI side is pre-wired as a
@@ -836,7 +869,7 @@ commented block on `release-plz.yml`'s `release-plz-release` job; `release-plz.t
 `publish = false` until the trust config exists (so a `publish=true` with no credential can't break
 tag-cutting). This is the "config-flip" the design record (§6 item 4) calls "the point of adoption".
 
-**needs:user (crates.io), per the 12 publishable crates (`docs/release.md` §4), leaf-first:**
+**needs:user (crates.io), per the 13 publishable crates (`docs/release.md` §4), leaf-first:**
 1. ONE bootstrap `cargo publish` per crate (crates.io requires each crate to already exist; §4 "Bootstrap").
 2. For **each** crate: crates.io → crate → **Settings → Trusted Publishing → Add** → *GitHub*:
    - Repository owner: **`sparq-org`**, Repository name: **`sparq`**
@@ -945,7 +978,7 @@ you flip.
    `scripts/tests/test_release_publish_guard.py` pins the step's `run:`, that it carries
    no `if:` and no `continue-on-error`, the `fetch-depth: 0` checkout it depends on, and
    that no job in `release.yml` escapes `setup`.
-4. **Version-group and registry-closure coverage.** The same guard validates all 12 crates,
+4. **Version-group and registry-closure coverage.** The same guard validates all 13 crates,
    refuses a public crate with a non-optional edge to an unpublished workspace member (optional
    and dev edges are stripped by `scripts/publish-strip.py`) or one lacking a registry
    version requirement, and reports any publishable crate absent from the locked
@@ -970,14 +1003,18 @@ the cadence verdict it *would* return. It only ever runs `git`, never `cargo`.
 ### 8e. Release App and workflow permissions
 
 Install `sparq-orchestrator` on this repository with Contents and Pull requests
-write access, permission to manage labels and Variables read access. Configure
+write access. Pull requests write also covers
+[creating the landing label](https://docs.github.com/en/rest/issues/labels#create-a-label)
+on first use. Configure
 `ORCHESTRATOR_APP_ID` and `ORCHESTRATOR_APP_PRIVATE_KEY`. The train accepts
 `RELEASE_PLZ_TOKEN` only as a fallback App installation token. A personal token
 cannot open the version PR. The tag job keeps its existing token chain. Its final
 `GITHUB_TOKEN` fallback cannot trigger the downstream tag-push workflow, so keep
 the App available.
 
-The decision uses read-only access. Only the build job runs the guest compiler.
+The decision reads Contents for refs, Actions for runs, jobs and artifacts,
+Checks for annotations, and Pull requests for proposals and reviews.
+Only the build job runs the guest compiler.
 It receives no secrets and uploads one patch from the decision commit. The
 proposal job checks the allowed paths, modes and bytes in a private Git index
 before updating the branch with an exact lease. PR and merge operations use

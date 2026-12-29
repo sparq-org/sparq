@@ -70,12 +70,12 @@ observed device dispatch.
 
 ## Include the zkVM paper queries
 
-The [pinned SDK](https://github.com/risc0/risc0/tree/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9)
+The [pinned SDK](https://github.com/risc0/risc0/tree/31f6d18c3aac6032f2d1730f9886af3c2724ad6d)
 is Apache-2.0. The host already uses an explicit local `RISC0_SERVER_PATH`.
 The runtime build selects CUDA through the upstream `cuda` feature.
-The [segment](https://github.com/risc0/risc0/blob/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/rv32im/src/prove/mod.rs)
-and [recursion](https://github.com/risc0/risc0/blob/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/src/prove/mod.rs)
-dispatchers in 3.0.6 select CPU otherwise, even with the legacy metal feature.
+The [segment](https://github.com/risc0/risc0/blob/31f6d18c3aac6032f2d1730f9886af3c2724ad6d/risc0/circuit/rv32im/src/prove/mod.rs)
+and [recursion](https://github.com/risc0/risc0/blob/31f6d18c3aac6032f2d1730f9886af3c2724ad6d/risc0/circuit/recursion/src/prove/mod.rs)
+dispatchers in 3.2.0 select CPU otherwise, even with the legacy metal feature.
 On macOS arm64 the patched runtime supports a hybrid path.
 `SPARQ_R0VM_METAL=1` delegates BabyBear Poseidon2 row hashing to the SDK's
 Metal HAL. Unset or any other value leaves that path on CPU.
@@ -85,10 +85,7 @@ from each server. A generic rzup installation cannot provide those markers.
 
 Install the guest Rust toolchain with `rzup install rust 1.97.0` in the
 [expected RISC0_HOME](../sparql-evaluator/README.md#toolchain-and-use).
-The SDK build fetches a [checksum-pinned recursion archive](https://github.com/risc0/risc0/blob/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/build.rs).
-`build.sh` pulls that archive from the pinned checkout's Git LFS, which needs
-`git-lfs`. Otherwise set `RECURSION_SRC_PATH` to the absolute path of the
-matching zip. The SDK checks its digest either way. The CUDA runtime also
+The recursion programs come with the SDK's locked crates.io dependencies. The CUDA runtime
 needs `protoc` (`protobuf-compiler`).
 Use the same paper executable and guest for both measurements. Local loopback
 must be available for the SDK. From the repository root, with `device` and

@@ -49,6 +49,8 @@ pub struct ResourceReport {
     pub steps: Vec<Intermediate>,
     pub expressions: Vec<Width>,
     pub public_projection: bool,
+    /// Both endpoints evaluate a SELECT suffix on the released core bag.
+    pub public_tail: bool,
     /// Why a previously ordinary closed SELECT needed a folded template.
     /// A successful fold still leaves `first_failure` empty.
     pub ordinary_failure: Option<String>,
@@ -57,7 +59,8 @@ pub struct ResourceReport {
     pub work: usize,
     pub encoded_bytes: usize,
     /// Serialized setup size for a checked request, including the source.
-    /// Zero means unmeasured in a plan preview or after an earlier failure.
+    /// Zero means unmeasured in a plan preview or after an earlier failure,
+    /// and is the value for every post-quantum request, which has no setup.
     pub setup_bytes: usize,
     /// Comparison key bits and equality variables, including repetitions.
     /// The early guard charges 160 bytes per bit, independently of setup sizing.
@@ -216,10 +219,12 @@ impl ResourceReport {
         }
         if let Some(names) = &p.names {
             let head = p.blank().select.unwrap().json().to_string().len();
-            let row = 3 + names
-                .iter()
-                .map(|name| term + 4 + 6 * name.len())
-                .sum::<usize>();
+            let row = 3
+                + p.tail.as_ref().map_or(0, |tail| tail.extra_bytes)
+                + names
+                    .iter()
+                    .map(|name| term + 4 + 6 * name.len())
+                    .sum::<usize>();
             self.encoded_bytes = head + row * self.result_rows;
         } else if p.construct() {
             let row = term + 2 * columns::WIDE_IRI_BYTES + 64;

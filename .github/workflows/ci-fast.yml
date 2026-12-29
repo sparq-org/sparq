@@ -25,6 +25,15 @@ name: ci-fast
 #     the `[sparq.slow-tests]` binaries and the SAML feature set.
 # What `quick` gives up is listed in docs/branch-protection.md.
 #
+# Shared inputs select the whole build. Any change to rust-toolchain,
+# rust-toolchain.toml, .cargo/**, vendor/**, .github/workflows/ci-fast.yml,
+# scripts/ci_fast_scope.py or scripts/check-exact-tests.py also runs both proof
+# suites because these files control how proofs are built or tested.
+# The workspace manifest, lint and nextest settings, ci-main.yml, ci_select.py,
+# ownership map, audit, fetch and disk helpers leave unchanged suites to main.
+# A change to sparq-zk-exact or sparq-zkrdf runs that crate's suite. Uncertainty
+# runs both. On the full tier, Clippy compiles every affected proof crate.
+#
 # MERGE QUEUE: the queue's required check is also `ci-fast`, and on `merge_group` the
 # planner has no first-parent diff to read, so it answers with the constant whole set —
 # every crate this check tests today, not a tier narrowed from a diff.
@@ -220,10 +229,24 @@ jobs:
           else
             echo "no manifest, no lock and not the check itself changed"
           fi
-      # Counts that any new crate, attribute or test moves. A stale one fails the site build
-      # and the documentation checks of every later change. Reads files only.
+      # Records that an ordinary change elsewhere makes stale: a new crate, a test, a raised
+      # floor or a renamed file. A stale one fails the site build or the checks of every later
+      # change. They read files only. docs-quality.yml leaves them to this step.
       - name: The recorded counts match their sources
-        run: scripts/ci-new-failure.sh python3 scripts/verify-paper-evidence.py
+        run: |
+          rc=0
+          for check in \
+            "verify-paper-evidence.py --strict" \
+            "coverage-gate.py --check-tracked" \
+            "coverage-presence.py --check" \
+            "check-inference-report-drift.py" \
+            "check-feature-test-execution.py --check" \
+            "ci_audit_inputs.py --map-only" \
+            "publish-strip.py --check-tree"
+          do
+            scripts/ci-new-failure.sh python3 scripts/$check || rc=1
+          done
+          exit "$rc"
       # `shared-key` and not the job id: a key with the job id in it could only ever be
       # written by a job called `ci-fast`, and nothing on main is called that. ci-main.yml's
       # `test` job saves THIS key and warms it for the legs this job runs most.

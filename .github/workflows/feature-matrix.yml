@@ -111,7 +111,7 @@
 #
 # SCOPE — what this lane deliberately does NOT cover, and why (each is a separate gate
 # or a documented exclusion, NOT an oversight):
-#   • `zlib-ng` (sparq-cli / sparq-server / sparq-parse / sparq-hdt): swaps flate2's
+#   • `zlib-ng` (sparq-cli / sparq-server / sparq-parse / sparq-hdt / sparq-codec): swaps flate2's
 #     backend for the zlib-ng C library — needs a C toolchain/cmake and is a pure
 #     perf backend with no first-party Rust code of its own, so compiling it here buys
 #     no rot-protection for sparq's own source. Left out to keep the lane fast + free
@@ -737,6 +737,13 @@ jobs:
       - name: Test sparq-text without its default-on engine (tests/no_engine.rs)
         if: ${{ !cancelled() }} # another crate: a sparq-geo failure must not hide this one
         run: cargo test -p sparq-text --no-default-features
+      - name: Test form derivation without editing
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p sparq-forms --no-default-features
+          cargo test -p sparq-forms --no-default-features --features host
+          cargo clippy -p sparq-forms --no-default-features --all-targets -- -D warnings
+          cargo clippy -p sparq-forms --no-default-features --features host --all-targets -- -D warnings
       - name: Rustdoc (-p sparq-geo --no-default-features, -D warnings)
         if: ${{ !cancelled() }}
         # The repo-wide rustdoc gate runs --all-features, where an intra-doc link from

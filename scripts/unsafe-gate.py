@@ -16,7 +16,23 @@
 # `unsafe` site must therefore EITHER reduce one elsewhere OR re-seed the snapshot —
 # and re-seeding shows up in the diff next to the register row the author must add.
 # --verify-register separately checks a one-to-one match between those live sites
-# and the register's File:line cells; equal counts alone cannot establish coverage.
+# and the register's Site cells; equal counts alone cannot establish coverage.
+#
+# HOW A SITE IS NAMED
+# -------------------
+# By file, enclosing item and operation, for example
+# `src/dict.rs MappedDict::hashids from_raw_parts`, never by line number. So an edit
+# elsewhere in the file leaves the register alone, and two PRs that touch different
+# parts of a file do not conflict in it. Sites with the same name are numbered in source
+# order: the second is `... #2`. The parts are:
+#   item       the modules, traits, impl types and functions around the site, `-` if none
+#   operation  for a block, the first function or macro it calls (`block` if it calls none);
+#              `fn`, `trait`, `extern` or `fn-pointer`; `impl:<Trait>` for an impl
+# A site that is added, removed, moved to another function or changed to call something
+# else first is a mismatch. An edit that leaves the list of names in a file the same is
+# not: a site replaced by another with the same first call in the same item, or two sites
+# with one name that swap places (also between two items with one name, such as `from` in
+# two `impl From<..> for X`).
 #
 # WHY A GREP-STYLE COUNTER, NOT `cargo geiger`
 # --------------------------------------------
@@ -33,8 +49,8 @@
 # -------------------------------------------------------------------
 # A site is the `unsafe` KEYWORD used as: `unsafe {`, `unsafe fn`, `unsafe impl`,
 # `unsafe trait`, or `unsafe extern`. We strip `//` line comments, `/* */` block
-# comments, and `"..."` string literals before matching, so the word `unsafe` inside
-# a comment (e.g. a `// SAFETY:` note that mentions "unsafe") or a string is NOT
+# comments, string and character literals before matching, so the word `unsafe` inside
+# a comment (e.g. a `// SAFETY:` note that mentions "unsafe") or a literal is NOT
 # counted. `unsafe_code` (the lint, as in `#![forbid(unsafe_code)]`) is NOT the bare
 # keyword and is not matched.
 #
@@ -47,8 +63,8 @@
 #   --seed  [snapshot]   Rewrite the snapshot from the live counts (run after a
 #                        reviewed register update). Default snapshot path is
 #                        bench/unsafe-snapshot.json.
-#   --list               Print every enumerated site as file:line:text (for the
-#                        register / a count cross-check). No snapshot needed.
+#   --list               Print every site as file:line: and its register cell. No
+#                        snapshot needed.
 #   --verify-register [register.md]
 #                        FAIL on every stale cell, missing row or duplicate site.
 #                        Defaults to compliance/memsafety/unsafe-register.md.
@@ -76,106 +92,176 @@ SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 
 # The `unsafe` KEYWORD in statement/item position (not the `unsafe_code` lint name,
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
-_KW = re.compile(r"\bunsafe\b(\s*\{|\s+fn\b|\s+impl\b|\s+trait\b|\s+extern\b)")
-_MATTERS = re.compile(r"unsafe|/\*|\*/")
+_KW = r"\bunsafe(?:\s*(?=\{)|\s+(?=(?:fn|impl|trait|extern)\b))"
 _CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
 _THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
-# One location per cell, optionally annotated with a feature as in
-# `src/simd.rs:98` (`approx-ann`). A second location must have its own row.
-_REGISTER_CELL = re.compile(r"`([^`:\s]+):([0-9]+)`(?:\s+\(`[^`:\s]+`\))?")
+# One site per cell, optionally annotated with a feature as in
+# `src/simd.rs l2_avx2 fn` (`approx-ann`). A second site must have its own row.
+_REGISTER_CELL = re.compile(
+    r"`([^`\s]+\.rs) ([\w:$]+|-) ([\w:!$-]+)( #[1-9][0-9]*)?`(?:\s+\(`[^`\s]+`\))?"
+)
+
+# Comments and literals, whose text is not code. A lifetime such as `'a` is not a literal.
+_LITERAL = re.compile(
+    r"""//[^\n]*|/\*|(?<!\w)(?:br|cr|r)(?P<hashes>#*)"|"|'(?:[^'\\\n]|\\(?:u\{[^}]*\}|x..|.))'"""
+)
+_BLOCK_COMMENT = re.compile(r"/\*|\*/")
+_STRING_END = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
+# What decides which item a site is in.
+_TOKEN = re.compile(
+    rf"(?P<site>{_KW})|\b(?P<kind>fn|mod|trait)\s+(?:r#)?(?P<name>\$?\w+)|\b(?P<impl>impl)\b|[{{}}()\[\];]"
+)
+_TURBOFISH = r"(?:\s*::\s*<(?:->|[^<>]|<(?:->|[^<>]|<(?:->|[^<>])*>)*>)*>)?"
+_CALL = re.compile(rf"\b([A-Za-z_]\w*)(!?){_TURBOFISH}\s*\(")
+_NOT_CALLED = {"as", "await", "break", "const", "dyn", "else", "extern", "fn", "for", "if",
+               "impl", "in", "let", "loop", "match", "move", "mut", "ref", "return", "unsafe",
+               "while", "Err", "None", "Ok", "Some"}
+# A braced constant as a generic argument, as in `Block<{ N }>`.
+_CONST_ARGUMENT = re.compile(r"([<,]\s*)\{([^{}]*)\}(?=\s*[,>])")
 
 
-def _mask_line(line: str, in_block: bool):
-    """Single-pass blank-out of comments and string contents on one line.
-
-    Returns (masked_line, still_in_block). All four lexical contexts are tracked
-    SIMULTANEOUSLY in source order, so the bugs of order-dependent stripping are
-    avoided: a `/*` inside a `//` line comment (e.g. `// a/* = ...`) does NOT open
-    a block comment; a `//` or `/*` inside a `"..."` string does NOT start a
-    comment; and `*/` only closes a block when we are actually in one. Masked-out
-    characters become spaces so column positions (and thus the `unsafe` keyword
-    regex) stay faithful to the surviving code. Block-comment state carries across
-    lines via `in_block`.
-
-    Rust raw strings (r"...", r#"..."#) are NOT specially handled, but the keyword
-    regex only fires on `unsafe` directly followed by `{`/`fn`/`impl`/`trait`/
-    `extern`, which raw-string payloads in this codebase do not contain, so this is
-    conservative for the count.
-    """
+def _mask(source):
+    """Blank out comments and literals, keeping every offset and line break."""
     out = []
-    in_str = esc = False
-    i = 0
-    n = len(line)
-    while i < n:
-        c = line[i]
-        if in_block:
-            if c == "*" and i + 1 < n and line[i + 1] == "/":
-                in_block = False
-                out.append("  ")
-                i += 2
-                continue
-            out.append(" ")
-            i += 1
-            continue
-        if in_str:
-            out.append(" ")  # blank out string contents (incl. any // or /*)
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            i += 1
-            continue
-        if c == '"':
-            in_str = True
-            out.append(" ")
-            i += 1
-            continue
-        if c == "/" and i + 1 < n and line[i + 1] == "/":
-            break  # rest of line is a `//` comment — drop it (even if it has /*)
-        if c == "/" and i + 1 < n and line[i + 1] == "*":
-            in_block = True
-            out.append("  ")
-            i += 2
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out), in_block
+    at = 0
+    while match := _LITERAL.search(source, at):
+        end = match.end()
+        if match[0] == "/*":  # Rust block comments nest.
+            depth = 1
+            while depth:
+                mark = _BLOCK_COMMENT.search(source, end)
+                if not mark:
+                    end = len(source)
+                    break
+                depth += 1 if mark[0] == "/*" else -1
+                end = mark.end()
+        elif match["hashes"] is not None:
+            close = source.find('"' + match["hashes"], end)
+            end = len(source) if close < 0 else close + 1 + len(match["hashes"])
+        elif match[0] == '"':
+            close = _STRING_END.match(source, end)
+            end = close.end() if close else len(source)
+        out.append(source[at:match.start()])
+        out.append(re.sub(r"[^\n]", " ", source[match.start():end]))
+        at = end
+    out.append(source[at:])
+    return "".join(out)
+
+
+def _last_name(path):
+    names = re.findall(r"\$?\w+", path)
+    return names[-1] if names else "-"
+
+
+def _impl_header(code, start):
+    """The type and trait names in the impl header at `start`; the trait may be None."""
+    header = code[start:code.find("{", start)].replace("->", "  ")
+    while (shorter := re.sub(r"<[^<>]*>", " ", header)) != header:
+        header = shorter
+    trait, is_trait, target = re.split(r"\bwhere\b", header)[0].partition(" for ")
+    return (_last_name(target), _last_name(trait)) if is_trait else (_last_name(trait), None)
+
+
+def _block_operation(code, start):
+    """The first function or macro called in the block that opens at `start`."""
+    depth = 0
+    for brace in re.finditer(r"[{}]", code[start:]):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            break
+    end = start + brace.end()
+    calls = (match for match in _CALL.finditer(code, start, end) if match[1] not in _NOT_CALLED)
+    return next((match[1] + match[2] for match in calls), "block")
+
+
+def sites_in(source):
+    """Yield (line, item, operation) for every unsafe site in one Rust file.
+
+    This reads tokens and does not expand macros or evaluate `cfg`, so it sees the code
+    of every feature. An item is pushed at its opening brace and popped at the matching one.
+    """
+    code = _CONST_ARGUMENT.sub(r"\1(\2)", _mask(source))
+    scopes = []  # the item each open brace starts, or None
+    depth = 0  # of ( and [
+    pending = None  # (name, bracket depth) of an item whose `{` or `;` is still to come
+    for token in _TOKEN.finditer(code):
+        text, start = token[0], token.start()
+        if token["site"]:
+            item = [name for name in scopes if name]
+            after = code[token.end():]
+            if after[0] == "{":
+                operation = _block_operation(code, token.end())
+            elif after.startswith("impl"):
+                name, trait = _impl_header(code, token.end() + len("impl"))
+                item.append(name)
+                operation = f"impl:{trait}" if trait else "impl"
+            elif named := re.match(r"(?:extern\s+)?(fn|trait)\s+(?:r#)?(\$?\w+)", after):
+                item.append(named[2])
+                operation = named[1]
+            else:
+                is_pointer = re.match(r"(?:extern\s+)?fn\b", after)
+                operation = "fn-pointer" if is_pointer else "extern"
+            yield code.count("\n", 0, start) + 1, "::".join(item) or "-", operation
+        elif token["kind"]:
+            pending = token["name"], depth
+        elif token["impl"]:
+            # Elsewhere `impl` is a type, as in `-> impl Iterator`.
+            before = code[:start].rstrip()[-7:]
+            if pending is None and (not before or before[-1] in "{};]>()" or before.endswith("unsafe")
+                                    or before.endswith("default")):
+                pending = _impl_header(code, token.end())[0], depth
+        elif text in "([":
+            depth += 1
+        elif text in ")]":
+            depth -= 1
+            if pending and pending[1] > depth:
+                pending = None  # Only the arguments of a macro.
+        elif text == ";":
+            if pending and pending[1] == depth:
+                pending = None  # A declaration without a body.
+        elif text == "{":
+            opens_item = pending is not None and pending[1] == depth
+            scopes.append(pending[0] if opens_item else None)
+            if opens_item:
+                pending = None
+        elif scopes:
+            scopes.pop()
 
 
 def enumerate_sites():
-    """Yield (crate, relpath, lineno, text) for every first-party unsafe site."""
+    """Yield (crate, relpath, lineno, name, text) for every first-party unsafe site."""
     for dirpath, _dirs, files in os.walk(SCAN_ROOT):
         for name in files:
             if not name.endswith(".rs"):
                 continue
             path = os.path.join(dirpath, name)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                source = fh.read()
+            if "unsafe" not in source:
+                continue
             rel = os.path.relpath(path, REPO_ROOT)
             crate = rel.split(os.sep)[1]  # crates/<crate>/...
-            in_block = False
-            with open(path, errors="replace") as fh:
-                for lineno, raw in enumerate(fh, 1):
-                    # Such a line holds no site, and `_mask_line` would return `in_block`
-                    # as it got it: strings end with their line, block comments need a mark.
-                    if not _MATTERS.search(raw):
-                        continue
-                    masked, in_block = _mask_line(raw, in_block)
-                    if _KW.search(masked):
-                        yield crate, rel, lineno, raw.rstrip()
+            lines = source.split("\n")
+            seen = {}
+            for lineno, item, operation in sites_in(source):
+                site = f"{item} {operation}"
+                seen[site] = seen.get(site, 0) + 1
+                if seen[site] > 1:
+                    site += f" #{seen[site]}"
+                yield crate, rel, lineno, site, lines[lineno - 1].strip()
 
 
 def per_crate_counts():
     counts = {}
-    for crate, _rel, _ln, _txt in enumerate_sites():
+    for crate, *_ in enumerate_sites():
         counts[crate] = counts.get(crate, 0) + 1
     return counts
 
 
 def cmd_list():
     n = 0
-    for _crate, rel, ln, txt in sorted(enumerate_sites()):
-        print(f"{rel}:{ln}:{txt.strip()}")
+    for crate, rel, ln, site, _txt in sorted(enumerate_sites()):
+        print(f"{rel}:{ln}: `{os.path.relpath(rel, os.path.join('crates', crate))} {site}`")
         n += 1
     print(f"\nTOTAL={n}", file=sys.stderr)
     return 0
@@ -269,7 +355,7 @@ def _register_lines(source):
 
 
 def _register_cells(source):
-    """Yield the register line, enclosing crate and first cell of each File:line data row."""
+    """Yield the register line, enclosing crate and first cell of each Site data row."""
     crate = None
     at_block_start = True
     in_table = False
@@ -298,27 +384,27 @@ def _register_cells(source):
         in_table = len(cells) == header_width and all(
             re.fullmatch(r":?-+:?", column.strip()) for column in cells
         )
-        header_width = len(cells) if at_block_start and cell == "File:line" else 0
+        header_width = len(cells) if at_block_start and cell == "Site" else 0
         at_block_start = False
 
 
 def register_mismatches(source, sites):
-    """Compare File:line table cells to the SAME census used by --list.
+    """Compare Site table cells to the SAME census used by --list.
 
-    Locations beginning with crates/ are repository-relative; all others are
-    relative to the crate named by the enclosing Markdown heading. Row numbers in
-    diagnostics refer to the register, not to the Rust source. Return ALL problems,
-    including uncovered live sites even when other cells are malformed or stale.
+    Paths beginning with crates/ are repository-relative; all others are relative to
+    the crate named by the enclosing Markdown heading. Row numbers in diagnostics refer
+    to the register, not to the Rust source. Return ALL problems, including uncovered
+    live sites even when other cells are malformed or stale.
     """
-    live = {(rel, ln): txt.strip() for _crate, rel, ln, txt in sites}
+    live = {(rel, site): f"line {ln}: {txt}" for _crate, rel, ln, site, txt in sites}
     rows = {}
     problems = []
     for row_number, crate, cell in _register_cells(source):
         match = _REGISTER_CELL.fullmatch(cell)
         if not match:
-            problems.append(f"register row {row_number}: malformed File:line cell: {cell}")
+            problems.append(f"register row {row_number}: malformed Site cell: {cell}")
             continue
-        path, ln = match.group(1), int(match.group(2))
+        path, site = match[1], f"{match[2]} {match[3]}{match[4] or ''}"
         if not path.startswith("crates/"):
             if crate is None:
                 problems.append(
@@ -327,17 +413,17 @@ def register_mismatches(source, sites):
                 continue
             path = f"crates/{crate}/{path}"
         path = os.path.normpath(path)
-        key = path, ln
+        key = path, site
         rows.setdefault(key, []).append(row_number)
         if key not in live:
-            problems.append(f"register row {row_number}: no live unsafe site at {path}:{ln}")
-    for (path, ln), row_numbers in sorted(rows.items()):
+            problems.append(f"register row {row_number}: no live unsafe site {path} {site}")
+    for (path, site), row_numbers in sorted(rows.items()):
         if len(row_numbers) > 1:
             labels = ", ".join(map(str, row_numbers))
-            problems.append(f"duplicate register rows {labels} name {path}:{ln}")
-    for (path, ln), txt in sorted(live.items()):
-        if (path, ln) not in rows:
-            problems.append(f"live unsafe site has no register row: {path}:{ln}: {txt}")
+            problems.append(f"duplicate register rows {labels} name {path} {site}")
+    for (path, site), where in sorted(live.items()):
+        if (path, site) not in rows:
+            problems.append(f"live unsafe site has no register row: {path} {site} ({where})")
     return problems
 
 
@@ -359,36 +445,94 @@ def cmd_verify_register(path):
     return 0
 
 
+def source_cases(block):
+    """(label, text to replace, replacement, diagnostics) for edits to the fixture crate."""
+    site = "crates/sparq-fixture/src/lib.rs"
+    return [
+        ("lines-inserted-above", "// unsafe {}\n", "// unsafe {}\n\nfn new() {\n    safe();\n}\n" * 3, []),
+        ("site-moved-to-another-function", block, "fn sample() {}\nfn other() {\n    unsafe {}\n}\n",
+         [f"no live unsafe site {site} sample block", f"no register row: {site} other block"]),
+        ("first-call-changed", block, block.replace("unsafe {}", "unsafe { read(p) }"),
+         [f"no live unsafe site {site} sample block", f"no register row: {site} sample read"]),
+        ("second-site-with-the-same-name", block, block.replace("unsafe {}", "unsafe {}\n    unsafe {}"),
+         [f"no register row: {site} sample block #2"]),
+        ("site-removed", block, "fn sample() {}\n", [f"no live unsafe site {site} sample block"]),
+        ("site-replaced-at-the-same-count", "unsafe impl Send for Marker {}", "unsafe fn free() {}",
+         [f"no live unsafe site {site} Marker impl:Send", f"no register row: {site} free fn"]),
+    ]
+
+
+# (label, Rust source, the item and operation of each site in order)
+NAMING_CASES = [
+    ("comments-and-literals",
+     """/* unsafe { a() } /* unsafe { b() } */ unsafe { c() } */
+     fn f<'a>(x: &'a str) { let q = '"'; let e = '\\''; let u = '\\u{7b}'; let b = b'{';
+       let s = "} \\" unsafe { d() }"; let r = r#"" unsafe { e() } "#; let n = br"\\";
+       unsafe { /* g() */ h("i()") } }""", ["f h"]),
+    ("same-method-in-two-impls",
+     """impl A { fn get(&self) { unsafe { x() } } }
+     impl<T: Fn(u8) -> u8> Tr<u8> for m::B<T> where T: Copy { fn get(&self) { unsafe { x() } } }""",
+     ["A::get x", "B::get x"]),
+    ("modules-traits-and-nesting",
+     """mod m { trait Tr { fn no_body(&self); unsafe fn g(); fn d() { fn inner() { unsafe { x() } }
+       unsafe { y() } } } } unsafe { z() }""",
+     ["m::Tr::g fn", "m::Tr::d::inner x", "m::Tr::d y", "- z"]),
+    ("impl-as-a-type-is-not-an-item",
+     """fn f(a: impl Fn(u8)) -> impl Iterator<Item = u8> { unsafe { x() } }
+     const N: [u8; 2] = [0; 2]; fn g(a: [u8; { N }]) -> [u8; 4] { unsafe { y() } }""", ["f x", "g y"]),
+    ("operations",
+     """fn f() { unsafe { let v = if (a) { Some(*p) } else { None }; core::arch::asm!("x()"); g() };
+       unsafe { p.cast::<Vec<u8>>().read() }; unsafe { *p }; unsafe {
+         NAME } }
+     unsafe extern "C" fn g() {} type P = unsafe fn(u8); type Q = unsafe extern "C" fn();
+     unsafe impl<T> GlobalAlloc for W<T> { unsafe fn alloc() {} }
+     unsafe impl Tr<fn() -> u8> for W {}""",
+     ["f asm!", "f cast", "f block", "f block", "g fn", "- fn-pointer", "- fn-pointer",
+      "W impl:GlobalAlloc", "W::alloc fn", "W impl:Tr"]),
+    ("macros",
+     """foo!(fn bar); impl A { fn f() { unsafe { x() } } } macro_rules! m { ($($t:ty)*) => {
+       $(impl Tr for $t { unsafe fn $name() { unsafe { y() } } })* } }""",
+     ["A::f x", "$t::$name fn", "$t::$name y"]),
+    ("constants-as-generic-arguments",
+     """fn g() -> A<{ N }, { M }> { unsafe { x() } } impl B<{ N }> for C<1, { N }> {
+       fn h<T>() where T: Copy, { unsafe { y() } } }""", ["g x", "C::h y"]),
+    ("types-in-a-block",
+     """fn f() { unsafe { transmute::<*const (), fn(u8) -> u8>(p) };
+       unsafe { let g: extern "C" fn(u8) = *p; g(1) } }""", ["f transmute", "f g"]),
+    ("other-words", "#![deny(unsafe_code)] fn not_unsafe() { r#unsafe(); }", []),
+]
+
+
 def self_test():
     """Build-free fixtures exercise the CLI, then check the real register too."""
     import tempfile
     import textwrap
     from unittest.mock import patch
 
-    header = "| File:line | Kind | Invariant relied on | Why sound / how bounded |\n|---|---|---|---|\n"
-    fn_row = "| `src/lib.rs:3` | unsafe fn | fixture | fixture |\n"
-    impl_row = "| `src/lib.rs:4` | unsafe impl | fixture | fixture |\n"
-    block_row = "| `crates/sparq-fixture/src/lib.rs:6` (`optional`) | block | fixture | fixture |\n"
+    header = "| Site | Kind | Invariant relied on | Why sound / how bounded |\n|---|---|---|---|\n"
+    fn_row = "| `src/lib.rs allocate fn` | unsafe fn | fixture | fixture |\n"
+    impl_row = "| `src/lib.rs Marker impl:Send` | unsafe impl | fixture | fixture |\n"
+    block_row = "| `crates/sparq-fixture/src/lib.rs sample block` (`optional`) | block | fixture | fixture |\n"
     baseline = (
         "### `sparq-fixture` — fixture sites\n\n" + header + fn_row + impl_row
         + "\nA second table in the same crate.\n\n" + header + block_row
         + "\n### `sparq-other` — fixture sites\n\n" + header
-        + "| `src/lib.rs:1` | unsafe trait | fixture | fixture |\n"
-        + '| `crates/sparq-other/src/lib.rs:2` | unsafe extern | fixture | fixture |\n'
+        + "| `src/lib.rs Contract trait` | unsafe trait | fixture | fixture |\n"
+        + '| `crates/sparq-other/src/lib.rs - extern` | unsafe extern | fixture | fixture |\n'
     )
     # Markdown allows the outer pipes to be omitted independently on each row.
     # A heading ends the table even if the heading itself contains a pipe.
-    plain_header = "File:line | Kind | Invariant relied on | Why sound / how bounded\n"
-    plain_row = "`src/lib.rs:6` (`approx-ann`) | block | fixture | fixture\n"
+    plain_header = "Site | Kind | Invariant relied on | Why sound / how bounded\n"
+    plain_row = "`src/lib.rs sample block` (`approx-ann`) | block | fixture | fixture\n"
     plain_table = plain_header + ":---|---:|:---:|---\n" + plain_row
     notes = (
         "### Notes | examples\n"
         "Kind | Example\n---|---\nblock | `unsafe {}`\n"
     )
-    example = "### `sparq-other`\n\n" + plain_table.replace("lib.rs:6", "lib.rs:30")
+    example = "### `sparq-other`\n\n" + plain_table.replace("sample", "gone")
     fenced_example = "````md\n```\n" + example + "`````\n"
     passed = "PASS (5 live sites each have exactly one register row)"
-    missing_block = "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:6:"
+    missing_block = "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs sample block (line 6:"
 
     def with_table(table):
         return baseline.replace(header + block_row, table)
@@ -405,8 +549,8 @@ def self_test():
         ("valid/commented-example", with_table("<!--\n" + example + "-->\n" + plain_table),
          0, [passed], 0),
         ("stale-after-comment", "<!--\n" + header + block_row + "-->\n" + header
-         + block_row.replace("lib.rs:6", "lib.rs:60") + "\n" + baseline, 1,
-         ["register row 8: no live unsafe site at crates/sparq-fixture/src/lib.rs:60"], 1),
+         + block_row.replace("sample", "gone") + "\n" + baseline, 1,
+         ["register row 8: no live unsafe site crates/sparq-fixture/src/lib.rs gone block"], 1),
         # Leave a blank line so the paragraph rule alone cannot hide these tables.
         missing_table("commented-table", "<!--\n\n" + plain_table + "-->\n"),
         missing_table("fenced-table", "~~~md\n\n" + plain_table + "~~~\n"),
@@ -419,29 +563,31 @@ def self_test():
         missing_table("short-delimiter", plain_header + "---|---|---\n" + plain_row),
         missing_table("long-delimiter", header.replace("|---|", "|---|---|", 1) + block_row),
         missing_table("invalid-delimiter", plain_header + "---|---|x|---\n" + plain_row),
-        ("stale-unbordered-row", baseline + "`src/lib.rs:30` (`approx-ann`) | block | old | old\n", 1,
-         ["no live unsafe site at crates/sparq-other/src/lib.rs:30"], 1),
-        ("two-locations-in-cell", baseline.replace("(`optional`)", "(`optional`) `src/lib.rs:30`"), 1,
-         ["malformed File:line cell", "`src/lib.rs:30`", missing_block], 2),
-        ("stale-line", baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"), 1,
-         ["no live unsafe site at crates/sparq-fixture/src/lib.rs:30",
-          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:3:"], 2),
+        ("stale-unbordered-row", baseline + "`src/lib.rs gone block` (`approx-ann`) | block | old | old\n", 1,
+         ["no live unsafe site crates/sparq-other/src/lib.rs gone block"], 1),
+        ("two-locations-in-cell", baseline.replace("(`optional`)", "(`optional`) `src/lib.rs gone block`"), 1,
+         ["malformed Site cell", "`src/lib.rs gone block`", missing_block], 2),
+        ("stale-site", baseline.replace("allocate fn`", "gone fn`"), 1,
+         ["no live unsafe site crates/sparq-fixture/src/lib.rs gone fn",
+          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs allocate fn (line 3:"], 2),
         ("missing-row", baseline.replace(impl_row, ""), 1,
-         ["live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:4:"], 1),
+         ["live unsafe site has no register row: crates/sparq-fixture/src/lib.rs Marker impl:Send (line 4:"], 1),
         ("duplicate-row", baseline.replace(block_row, block_row + block_row), 1,
-         ["duplicate register rows", "name crates/sparq-fixture/src/lib.rs:6"], 1),
-        ("all-mismatches", baseline.replace("src/lib.rs:3`", "src/lib.rs:30`")
+         ["duplicate register rows", "name crates/sparq-fixture/src/lib.rs sample block"], 1),
+        ("all-mismatches", baseline.replace("allocate fn`", "gone fn`")
          .replace(impl_row, "").replace(block_row, block_row + block_row), 1,
-         ["no live unsafe site at crates/sparq-fixture/src/lib.rs:30",
-          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:3:",
-          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:4:",
+         ["no live unsafe site crates/sparq-fixture/src/lib.rs gone fn",
+          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs allocate fn (line 3:",
+          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs Marker impl:Send (line 4:",
           "duplicate register rows"], 4),
-        ("malformed-cell", baseline.replace("`src/lib.rs:3`", "`src/lib.rs:typo`"), 1,
-         ["malformed File:line cell", "live unsafe site has no register row:"], 2),
+        ("malformed-cell", baseline.replace("`src/lib.rs allocate fn`", "`src/lib.rs:3`"), 1,
+         ["malformed Site cell", "live unsafe site has no register row:"], 2),
         ("missing-crate-heading", baseline.replace("### `sparq-fixture`", "### Fixture"), 1,
          ["crate-relative cell has no crate heading", "live unsafe site has no register row:"], 4),
-        ("missing-file", baseline.replace("src/lib.rs:3`", "src/gone.rs:3`"), 1,
-         ["no live unsafe site at crates/sparq-fixture/src/gone.rs:3"], 2),
+        ("missing-file", baseline.replace("src/lib.rs allocate", "src/gone.rs allocate"), 1,
+         ["no live unsafe site crates/sparq-fixture/src/gone.rs allocate fn"], 2),
+        ("wrong-operation", baseline.replace("Marker impl:Send", "Marker impl:Sync"), 1,
+         ["no live unsafe site crates/sparq-fixture/src/lib.rs Marker impl:Sync"], 2),
         ("empty-register", "", 1, ["live unsafe site has no register row:"], 5),
         ("unreadable-register", None, 2, ["cannot read unsafe register"], 0),
     ]
@@ -476,21 +622,48 @@ def self_test():
             # Pin the handler itself as well as its CLI dispatch. This direct
             # negative assertion must fail if cmd_verify_register stops checking.
             with open(register, "w", encoding="utf-8") as fh:
-                fh.write(baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"))
+                fh.write(baseline.replace("allocate fn`", "gone fn`"))
             rc, diagnostic = ratchet.capture(cmd_verify_register, register)
-            ok = (rc == 1 and "no live unsafe site at crates/sparq-fixture/src/lib.rs:30"
+            ok = (rc == 1 and "no live unsafe site crates/sparq-fixture/src/lib.rs gone fn"
                   in diagnostic and diagnostic.count("  - ") == 2)
-            print(f"[self-test] {'OK' if ok else 'FAIL'} direct-verifier-stale-line")
+            print(f"[self-test] {'OK' if ok else 'FAIL'} direct-verifier-stale-site")
             if not ok:
                 failures += 1
                 print(diagnostic)
+            # The same register against edited sources.
+            library = os.path.join(root, "crates", "sparq-fixture", "src", "lib.rs")
+            block = "fn sample() {\n    unsafe {}\n}\n"
+            for label, before, after, expected in source_cases(block):
+                with open(library, encoding="utf-8") as fh:
+                    original = fh.read()
+                with open(library, "w", encoding="utf-8") as fh:
+                    fh.write(original.replace(before, after))
+                with open(register, "w", encoding="utf-8") as fh:
+                    fh.write(baseline)
+                rc, diagnostic = ratchet.capture(cmd_verify_register, register)
+                with open(library, "w", encoding="utf-8") as fh:
+                    fh.write(original)
+                ok = before in original and rc == bool(expected) and all(
+                    message in diagnostic for message in expected)
+                print(f"[self-test] {'OK' if ok else 'FAIL'} source/{label}")
+                if not ok:
+                    failures += 1
+                    print(diagnostic)
+    for label, source, expected in NAMING_CASES:
+        found = [f"{item} {operation}" for _line, item, operation in sites_in(source)]
+        ok = found == expected
+        print(f"[self-test] {'OK' if ok else 'FAIL'} naming/{label}")
+        if not ok:
+            failures += 1
+            print(f"  expected {expected}\n  found    {found}")
     # No expected-failure exception or crate allow-list: this must go green when
     # the real register is reconciled, and red on any subsequent source drift.
     rc = main(["unsafe-gate.py", "--verify-register"])
     print(f"[self-test] {'OK' if rc == 0 else 'FAIL'} real-register (expected PASS)")
     if rc != 0:
         failures += 1
-    print(f"[self-test] {'FAIL' if failures else 'PASS'}: {len(cases) + 2} cases, {failures} failed")
+    total = len(cases) + len(source_cases("")) + len(NAMING_CASES) + 2
+    print(f"[self-test] {'FAIL' if failures else 'PASS'}: {total} cases, {failures} failed")
     return 1 if failures else 0
 
 

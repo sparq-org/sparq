@@ -483,7 +483,7 @@ suspension string and optional integer size one. Reissue prior column credential
 For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
 materializes the merged default graph, scoped credential graphs and issuer graph.
 
-For the experimental exact profile use `sparq_zk::sig::columns_holder::{sign,
+For Groth16 use `sparq_zk::sig::columns_holder::{sign,
 verify, witness}` only for holder binding. The nonce and challenge domains
 are `EXACTHN1` and `EXACTHC1`. The witness helper computes challenge inputs.
 Check the signature separately. Regenerate holder-binding setup artifacts.
@@ -505,6 +505,25 @@ presentation from that credential is linkable by any verifier and the
 issuer. These are the only additional disclosures intended beyond the
 [hidden method](../zk-answers/SKILL.md#exact-bounded-answers). Only the
 ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
+
+## Registry credentials
+
+For experimental, externally unaudited `mldsa44-registry-columns-v1`, call
+`columns::registry::issue(schema, nquads, method, &key, salt, times)?` with an
+ML-DSA-44 `registry::SigningKey` and fresh secret 32-byte salt. It returns a
+signed credential and its private `REGMSG01` message. `registry::open` rebuilds
+the projection and checks the message signature.
+
+Build a four-way Poseidon2 tree with `Registry::new(leaves)?` over up to 2^20
+distinct nonzero messages. Append in order and increase the epoch below 2^53.
+`registry.sign(&key, method, schema, epoch)` signs the root, size, suite, method,
+schema and epoch. Give the holder the credential, signed root and
+`registry.membership(message)`. Refresh the path for each new root.
+`Imported::import_registry` checks both signatures and the path.
+
+For holder binding use `registry::holder_multikey(&secret)` with a dedicated
+`registry::HolderSecret::from_seed(seed)` per issuer. Keep the seed separate
+from curve keys. See [post-quantum exact answers](../zk-answers/SKILL.md#post-quantum-exact-answers).
 
 ## Signed tables
 

@@ -51,14 +51,22 @@ MAIN_JOBS = ["lint", "test", "test-zkrdf", "test-reason", "conformance",
              "evaluator-docs", "test-backing"]
 #: Steps whose absence means the check reported without doing the work it claims.
 REAL_WORK = ("clippy (deny warnings, affected and changed crates)", "Tests (nextest)")
+PROOF_STEPS = {
+    "sparq-zk-exact": ("zk_exact", ["Exact proofs (short suite)"]),
+    "sparq-zkrdf": ("zkrdf", [
+        "Run the zkRDF unit, integration and documentation tests",
+        "Count the instructions of products with private scalars",
+        "Exchange zkRDF ASK proofs with the published verifier",
+    ]),
+}
 #: The toy workspace: core <- engine <- server, plus a leaf and a vendored shim.
 CRATES = ["core", "engine", "server", "leaf"]
 
 
 def metadata(root: Path) -> dict:
-    """core <- engine <- server, a crate nothing depends on, and a vendored crate that
-    only a registry crate depends on, so its dependents here are not visible."""
-    deps = {"core": [], "engine": ["core"], "server": ["engine"], "leaf": [], "shim": []}
+    """The toy graph also models the proof crates' shared dependency on sparq-core."""
+    deps = {"core": [], "engine": ["core"], "server": ["engine"], "leaf": [], "shim": [],
+            "sparq-core": [], "sparq-zk-exact": ["sparq-core"], "sparq-zkrdf": ["sparq-core"]}
     return {
         "workspace_root": str(root),
         "workspace_members": [name for name in deps if name != "shim"],
@@ -168,6 +176,20 @@ class Plan(unittest.TestCase):
         with patch.object(ci_fast_scope, "_diff", lambda *_a, **_k: ("base", list(paths))):
             return self.plan()
 
+    def assert_proofs(self, values, *, tested, linted):
+        """Check the actual step conditions and the exact package names passed to clippy."""
+        ran = steps_that_run(values)
+        self.assertIn(REAL_WORK[0], ran)
+        packages = set(re.findall(r"(?:^| )-p (\S+)", values["clippy"]))
+        self.assertEqual(packages.intersection(PROOF_STEPS), set(linted))
+        for crate, (output, steps) in PROOF_STEPS.items():
+            self.assertEqual(values[output], str(crate in tested).lower())
+            for step in steps:
+                self.assertEqual(step in ran, crate in tested, step)
+            for key in ("packages", "filterset", "doc_packages"):
+                self.assertNotIn(crate, values[key])
+        return ran
+
     # -- the event ------------------------------------------------------------
     def test_every_event_but_a_pull_request_into_main_takes_everything(self):
         """The merge queue reaches this file too, and there it must run the whole set:
@@ -187,6 +209,7 @@ class Plan(unittest.TestCase):
         """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
         samples = {
             "crates/sparq-canon/src/lib.rs",
+            "crates/sparq-codec/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
             "crates/sparq-core/src/store.rs",
             "crates/sparq-crdt/src/lib.rs",
@@ -223,6 +246,7 @@ class Plan(unittest.TestCase):
             "crates/sparq-trust/src/lib.rs",
             "crates/sparq-vc/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-whir/src/lib.rs",
             "crates/sparq-zk-compose/src/lib.rs",
             "crates/sparq-zk/src/lib.rs",
             "crates/sparq-zkrdf/src/lib.rs",
@@ -235,24 +259,84 @@ class Plan(unittest.TestCase):
         matched = {ci_fast_scope.full_tier_match(path) for path in samples}
         self.assertEqual({reason for _, reason in ci_fast_scope._FULL_TIER} - matched, set())
 
-    def test_every_path_that_redefines_the_build_takes_the_whole_set(self):
-        """The second table: files no crate owns, so no closure can report what they
-        reach. Each entry needs a case here, and the samples must all match."""
-        samples = {
-            "Cargo.toml", "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml",
-            "vendor/spargebra/src/lib.rs", "clippy.toml", ".clippy.toml",
-            ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
-            "scripts/ci_fast_scope.py", "scripts/ci_select.py",
-            "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
-            "scripts/check-exact-tests.py",
-            ".config/nextest.toml", "scripts/fetch-conformance.sh",
-            "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
+    def test_shared_paths_require_an_explicit_proof_choice(self):
+        with self.assertRaises(TypeError):
+            ci_fast_scope._SharedPath("new-file", "another shared input")
+
+    def test_each_shared_path_selects_the_whole_set_and_its_proof_steps(self):
+        """Each entry needs an independent example. Only the proof steps may differ."""
+        run = {
+            "rust-toolchain", "rust-toolchain.toml", ".cargo/config.toml",
+            "vendor/spargebra/src/lib.rs", ".github/workflows/ci-fast.yml",
+            "scripts/ci_fast_scope.py", "scripts/check-exact-tests.py",
         }
-        for path in sorted(samples):
+        defer = {
+            "Cargo.toml", "clippy.toml", ".clippy.toml", ".config/nextest.toml",
+            ".github/workflows/ci-main.yml", "scripts/ci_select.py", "ci/path-ownership.toml",
+            "scripts/ci_audit_inputs.py", "scripts/workspace_members.py",
+            "scripts/fetch-conformance.sh", "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
+        }
+        whole = ci_fast_scope.outputs(ci_fast_scope.everything("uncertain", root=self.root))
+        matched = []
+        for path in sorted(run | defer):
             with self.subTest(path):
-                self.assertIsNotNone(ci_fast_scope.everything_match(path))
-        matched = {ci_fast_scope.everything_match(path) for path in samples}
-        self.assertEqual({r for _, r in ci_fast_scope._EVERYTHING_PATHS} - matched, set())
+                rule = ci_fast_scope.everything_match(path)
+                self.assertIsNotNone(rule)
+                matched.append(rule)
+                plan = self.plan_for(path)
+                self.assertEqual(plan.affected, ci_fast_scope.EVERYTHING)
+                values = ci_fast_scope.outputs(plan)
+                self.assert_proofs(values, tested=PROOF_STEPS if path in run else (),
+                                   linted=PROOF_STEPS)
+                flag = str(path in run).lower()
+                self.assertEqual(values, dict(whole, zk_exact=flag, zkrdf=flag))
+                self.assertEqual("left to main" in plan.reason, path in defer)
+                self.assertIs(rule.proofs, path in run)
+        self.assertCountEqual(matched, ci_fast_scope._EVERYTHING_PATHS)
+
+    def test_any_shared_path_can_require_proofs_in_either_order(self):
+        for paths in (("Cargo.toml", "scripts/check-exact-tests.py"),
+                      ("scripts/check-exact-tests.py", "Cargo.toml"),
+                      ("clippy.toml", "vendor/shim/src/lib.rs", ".config/nextest.toml")):
+            with self.subTest(paths):
+                plan = self.plan_for(*paths)
+                self.assert_proofs(ci_fast_scope.outputs(plan), tested=PROOF_STEPS, linted=PROOF_STEPS)
+                self.assertNotIn("left to main", plan.reason)
+        plan = self.plan_for("clippy.toml", "Cargo.toml")
+        self.assert_proofs(ci_fast_scope.outputs(plan), tested=(), linted=PROOF_STEPS)
+
+    def test_shared_paths_keep_the_suite_of_each_changed_proof_crate(self):
+        for changed in (["sparq-zk-exact"], ["sparq-zkrdf"], list(PROOF_STEPS)):
+            with self.subTest(changed):
+                plan = self.plan_for("Cargo.toml", *(f"crates/{c}/src/lib.rs" for c in changed))
+                self.assert_proofs(ci_fast_scope.outputs(plan), tested=changed, linted=PROOF_STEPS)
+                for crate in PROOF_STEPS:
+                    self.assertEqual(crate in plan.reason, crate not in changed)
+
+    def test_shared_paths_keep_mapped_and_lock_changes(self):
+        (self.root / "ci/path-ownership.toml").write_text(
+            '[[map]]\npattern = "inputs/**"\nreaders = ["sparq-zkrdf"]\n')
+        mapped = self.plan_for("Cargo.toml", "inputs/proof.json")
+        self.assert_proofs(ci_fast_scope.outputs(mapped), tested={"sparq-zkrdf"}, linted=PROOF_STEPS)
+        with patch.object(ci_fast_scope, "_lock_changes", return_value=({"sparq-zk-exact"}, True)):
+            moved = self.plan_for("Cargo.toml", "Cargo.lock")
+        self.assert_proofs(ci_fast_scope.outputs(moved), tested={"sparq-zk-exact"}, linted=PROOF_STEPS)
+
+    def test_shared_paths_cannot_hide_uncertainty(self):
+        plans = [
+            self.plan_for("Cargo.toml", "crates/removed/Cargo.toml"),
+            self.plan_for("Cargo.toml", "Cargo.lock"),  # unreadable
+        ]
+        with patch.object(ci_fast_scope, "_lock_changes", return_value=({"renamed"}, True)):
+            plans.append(self.plan_for("Cargo.toml", "Cargo.lock"))
+        with patch.object(ci_fast_scope, "_lock_changes", return_value=(set(), False)):
+            plans.append(self.plan_for("Cargo.toml", "Cargo.lock"))
+        (self.root / "ci/path-ownership.toml").write_text("[[map]\n")
+        plans.append(self.plan_for("ci/path-ownership.toml"))
+        for plan in plans:
+            with self.subTest(plan.reason):
+                self.assert_proofs(ci_fast_scope.outputs(plan), tested=PROOF_STEPS, linted=PROOF_STEPS)
+                self.assertNotIn("left to main", plan.reason)
 
     def test_every_path_of_the_diff_is_checked_against_that_table(self):
         """M1: a diff whose FIRST path is an ordinary crate file and whose second is the
@@ -478,6 +562,8 @@ class Plan(unittest.TestCase):
         self.make_merge("crates/leaf/src/lib.rs")
         out["a stacked pull request"] = self.plan(base="claude/parent")
         out["an unknown checkout"] = self.plan(sha="0" * 40)
+        with patch.object(ci_select, "git_changed_paths", side_effect=OSError("unreadable diff")):
+            out["an unreadable diff"] = self.plan()
         with patch.object(ci_select, "load_metadata", side_effect=ci_select.SelectorError("x")):
             out["a metadata failure"] = self.plan()
         with patch.object(ci_select, "parse_workspace", side_effect=RuntimeError("boom")):
@@ -541,6 +627,9 @@ class Plan(unittest.TestCase):
         p = ci_fast_scope.everything("why", None, self.root)
         self.assertNotIn("sparq-zkrdf", p.affected)
         self.assertIn("sparq-core", p.affected)
+        removed = self.plan_for("Cargo.toml", "crates/sparq-zkrdf/Cargo.toml")
+        self.assert_proofs(ci_fast_scope.outputs(removed), tested={"sparq-zk-exact"},
+                           linted={"sparq-zk-exact"})
 
     def test_empty_member_scan_cannot_clear_a_diff_as_having_no_rust_effect(self):
         with patch.object(ci_fast_scope, "_members", return_value={}):
@@ -555,12 +644,12 @@ class Plan(unittest.TestCase):
         is pushed through the real conditions of the real workflow file."""
         for label, p in self._fallbacks().items():
             with self.subTest(label):
-                ran = steps_that_run(ci_fast_scope.outputs(p))
+                values = ci_fast_scope.outputs(p)
+                ran = self.assert_proofs(values, tested=PROOF_STEPS, linted=PROOF_STEPS)
                 for step in REAL_WORK:
                     self.assertIn(step, ran, f"{label} would report green without {step}")
                 self.assertIn("Run conformance suite", ran)
                 self.assertIn("Install cargo-nextest", ran)
-                self.assertIn("Exact proofs (short suite)", ran)
 
     def test_the_full_tier_cannot_be_constructed_with_nothing_to_run(self):
         """Belt to the braces above: the outputs refuse to be written at all."""
@@ -581,24 +670,22 @@ class Plan(unittest.TestCase):
                 self.assertIn("clippy (deny warnings, affected and changed crates)",
                               steps_that_run(values))
 
+    def test_full_tier_compiles_both_proof_crates_for_a_core_change(self):
+        plan = self.plan_for("crates/sparq-core/src/store.rs")
+        self.assertEqual((plan.tier, plan.changed), ("full", ["sparq-core"]))
+        self.assert_proofs(ci_fast_scope.outputs(plan), tested=(), linted=PROOF_STEPS)
+
     def test_the_proof_suites_follow_direct_changes_only_in_either_tier(self):
         """A dependency's change reaches both after the merge."""
-        steps = {"sparq-zk-exact": ("zk_exact", "Exact proofs (short suite)"),
-                 "sparq-zkrdf": ("zkrdf", "Run the zkRDF unit, integration and documentation tests")}
-        for crate, (output, step) in steps.items():
+        for crate in PROOF_STEPS:
             for tier in ("quick", "full"):
                 for changed in ([crate], ["sparq-core"], ["sparq-core", crate]):
                     with self.subTest(crate, tier=tier, changed=changed):
                         plan = ci_fast_scope.Plan(tier, True, "", changed, sorted(set(changed) | {crate}))
                         values = ci_fast_scope.outputs(plan)
-                        self.assertEqual(values[output], str(crate in changed).lower())
-                        # The full tier still compiles zkRDF for a change to the store.
-                        linted = crate in changed or (crate == "sparq-zkrdf" and tier == "full")
-                        self.assertEqual(f"-p {crate}" in values["clippy"], linted)
-                        for key in ("packages", "filterset", "doc_packages"):
-                            self.assertNotIn(crate, values[key])
-                        ran = steps_that_run(values)
-                        self.assertEqual(step in ran, crate in changed)
+                        direct = {crate} if crate in changed else set()
+                        ran = self.assert_proofs(values, tested=direct,
+                                                 linted={crate} if tier == "full" else direct)
                         self.assertEqual("Tests (nextest)" in ran, "sparq-core" in changed)
 
     # -- no Rust effect --------------------------------------------------------
@@ -771,6 +858,31 @@ class Plan(unittest.TestCase):
                          " + ".join(e["filter"] for e in entries))
 
     # -- the local entry point -------------------------------------------------
+    def test_forced_retry_keeps_proofs_even_for_a_manifest_only_diff(self):
+        self.make_merge("Cargo.toml")
+        out = self.root / "output"
+        env = {"GITHUB_OUTPUT": str(out), "GITHUB_EVENT_NAME": "pull_request",
+               "GITHUB_BASE_REF": "main", "GITHUB_SHA": self.git("rev-parse", "HEAD")}
+        with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(ci_fast_scope.main(["--everything", "planning failed",
+                                                 "--repo-root", str(self.root),
+                                                 "--tables-root", str(ci_fast_scope.ROOT)]), 0)
+        values = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        self.assert_proofs(values, tested=PROOF_STEPS, linted=PROOF_STEPS)
+        self.assertEqual(buf.getvalue().splitlines()[0], "planning failed")
+
+    def test_planner_prints_which_proof_suites_wait_for_main(self):
+        self.make_merge("Cargo.toml")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(ci_fast_scope.main(["--base", "HEAD^1", "--repo-root", str(self.root),
+                                                 "--tables-root", str(ci_fast_scope.ROOT)]), 0)
+        reason = buf.getvalue().splitlines()[0]
+        self.assertIn("Cargo.toml", reason)
+        self.assertIn("proof suites left to main", reason)
+        for crate in PROOF_STEPS:
+            self.assertIn(crate, reason)
+
     def test_the_planner_prints_what_to_run_locally(self):
         """`--base origin/main` is how an author gets the same answer the gate gets, from
         where they actually stand: on their branch, before any merge."""
@@ -852,6 +964,10 @@ class WorkspaceFacts(unittest.TestCase):
     def test_no_change_to_a_member_can_shrink_what_runs_for_it(self):
         """B1, over every member: a README, a manifest or the lock beside a source change
         never takes that crate out of clippy or out of the tests."""
+        # `everything` reads the members again on each call; nothing changes them here.
+        members = patch.object(ci_fast_scope, "_members", lambda *_: self.members)
+        members.start()
+        self.addCleanup(members.stop)
         for directory, crate in sorted(self.members.items()):
             with self.subTest(crate):
                 for extra in (f"{directory}/README.md", f"{directory}/Cargo.toml"):
@@ -960,7 +1076,8 @@ class Rerun(unittest.TestCase):
         _, self.refresh, self.plan = gate_steps()[:3]
         self.git("init", "-qb", "main")
         for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
-                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml"):
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "crates/sparq-core/Cargo.toml"):  # the planner needs one member
             target = self.origin / rel
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(ci_fast_scope.ROOT / rel, target)
@@ -1276,6 +1393,7 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(values.get("tier"), "full")
                 self.assertEqual(values.get("from_base"), from_base)
                 self.assertNotIn("any", values, "nothing of a refused plan may leak")
+                self.assertEqual((values["zk_exact"], values["zkrdf"]), ("true", "true"))
                 ran = {s.get("name") for s in self.gate["steps"] if would_run(s, values)}
                 self.assertEqual(set(REAL_WORK) - ran, set())
 

@@ -106,7 +106,7 @@ jobs:
         if: steps.changes.outputs.verifier == 'true'
         uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: zk-verifier-tests-risc0-3.0.6-rust-1.97.0
+          cache-key: zk-verifier-tests-risc0-3.2.0-rust-1.97.0
       - name: Relation tests (no guest, so a model regression fails first)
         if: steps.changes.outputs.verifier == 'true'
         shell: bash
@@ -182,7 +182,7 @@ jobs:
         if: steps.changes.outputs.proof_required == 'true'
         uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: zk-exact-evaluator-risc0-3.0.6-rust-1.97.0
+          cache-key: zk-exact-evaluator-risc0-3.2.0-rust-1.97.0
           clippy: 'true'
 
       - name: Evidence export guard regressions
@@ -313,7 +313,7 @@ jobs:
         if: steps.changes.outputs.required == 'true'
         uses: ./.github/actions/zk-exact-setup
         with:
-          cache-key: zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0
+          cache-key: zk-guest-reproducibility-risc0-3.2.0-rust-1.97.0
 
       - name: Guest execution reproducibility and randomness boundary
         timeout-minutes: 60

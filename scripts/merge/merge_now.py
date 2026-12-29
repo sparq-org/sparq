@@ -23,10 +23,13 @@ from merge_queue import (
     WAITS,
     GitHub,
     crates,
+    docs_check,
     entry_path,
     invalid,
     load,
     now,
+    reviewed_link,
+    side_check_reason,
 )
 
 RELEASE_LIMIT = dt.timedelta(hours=3)
@@ -61,9 +64,7 @@ def reviewed(gh: GitHub, pr: int, sha: str) -> dict:
     return pull
 
 
-def green(gh: GitHub, pull: dict) -> dict:
-    sha = pull["head"]["sha"]
-    runs = gh.runs(sha)
+def green(runs: list[dict], pull: dict) -> dict:
     if not runs:
         raise Refused("no ci-fast run on this head")
     if any(r["status"] != "completed" for r in runs):
@@ -71,11 +72,27 @@ def green(gh: GitHub, pull: dict) -> dict:
     run = max(runs, key=lambda r: r["run_number"])
     if run["conclusion"] != "success":
         raise Refused("newest ci-fast run did not succeed")
-    links = [p for p in run["pull_requests"] if p["number"] == pull["number"]
-             and p["base"]["ref"] == "main" and p["head"]["sha"] == sha]
-    if run["head_branch"] != pull["head"]["ref"] or len(links) != 1:
-        raise Refused("ci-fast is not for this PR and reviewed head on main")
-    return {**run, "base_sha": links[0]["base"].get("sha")}
+    link = reviewed_link(run, pull, "ci-fast")
+    return {**run, "base_sha": link["base"].get("sha")}
+
+
+def final_checks(gh: GitHub, pull: dict, fixes: bool, reason: str) -> dict:
+    # Recheck both workflows in the same listing just before the squash.
+    sha = pull["head"]["sha"]
+    fast, docs = [], []
+    for run in gh.pages(f"actions/runs?head_sha={sha}&event=pull_request", "workflow_runs"):
+        path = run["path"].split("@")[0]
+        if path == ".github/workflows/ci-fast.yml":
+            fast.append(run)
+        elif path == ".github/workflows/docs-quality.yml":
+            docs.append(run)
+        elif not path:
+            raise ValueError("missing workflow path")
+    latest = green(gh.checked_fast_runs(fast, sha), pull)
+    if blocked := docs_check(docs, pull, fixes, reason):
+        code, note = blocked
+        raise Refused(note, code)
+    return latest
 
 
 def reviews(gh: GitHub, pr: int) -> None:
@@ -104,36 +121,13 @@ def main_status(gh: GitHub, fixes: bool) -> None:
     raise Refused("no completed ci-main verdict on main", WAITS)
 
 
-def optional_text(name: str) -> str:
+def main_hold() -> None:
     try:
-        return (HERE / name).read_text(encoding="utf-8")
+        hold = (HERE / "main-hold.txt").read_text(encoding="utf-8").strip()
     except FileNotFoundError:
-        return ""
-
-
-def local_holds(gh: GitHub, pr: int, files: list[str]) -> None:
-    hold = optional_text("main-hold.txt").strip()
+        return
     if hold:
         raise Refused(f"main is broken, waiting for {hold[:200]}", WAITS)
-    live = []
-    for row in optional_text("landing-slots.tsv").splitlines():
-        row = row.partition("#")[0]
-        if not row.strip():
-            continue
-        holder, end, paths = row.split("\t")
-        if int(holder) <= 0 or not paths.split():
-            raise Refused("cannot read landing-slots.tsv")
-        if dt.datetime.fromisoformat(end.strip()) > now():
-            live.append((int(holder), end, paths.split()))
-    if any(holder == pr for holder, _, _ in live):
-        return
-    for holder, end, paths in live:
-        if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths for f in files):
-            state = gh.pull(holder)["state"]
-            if state == "open":
-                raise Refused(f"#{holder} has a landing slot until {end}, merge after it", WAITS)
-            if state != "closed":
-                raise Refused("cannot verify the landing slot holder")
 
 
 def release_wait(reason: str, start: dt.datetime) -> None:
@@ -236,14 +230,15 @@ def stale_crates(gh: GitHub, main: str, files: list[str], run: dict) -> set[str]
 
 def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
     pull = reviewed(gh, pr, sha)
-    run = green(gh, pull)
+    reason = side_check_reason()
+    run = green(gh.runs(sha), pull)
     main = tip(gh)
     if os.environ.get("QUEUE_MAIN", main) != main:
         raise Refused("main moved since the queue checked conflicts, drain again", WAITS)
     files = gh.files(pr, pull["changed_files"])
     fixes = os.environ.get("FIXES_MAIN") == "1"
     if not fixes:
-        local_holds(gh, pr, files)
+        main_hold()
     main_status(gh, fixes)
     release_version(gh, main)
     release_labels(gh)
@@ -263,7 +258,7 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
         except BlockingIOError:
             raise Refused("another merge is finishing, drain again", WAITS) from None
         final = reviewed(gh, pr, sha)
-        latest = green(gh, final)
+        latest = final_checks(gh, final, fixes, reason)
         if (run["id"], run["run_attempt"]) != (latest["id"], latest["run_attempt"]):
             raise Refused("ci-fast changed, drain again", RUNNING)
         state = final["mergeable_state"]
@@ -275,6 +270,7 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
             queued = load(entry_path(pr))
             if (not queued or queued["sha"] != sha or queued["title"] != title
                     or queued["message"] != message or queued["fixes_main"] != os.environ["FIXES_MAIN"]
+                    or queued.get("side_check_ok", "") != reason
                     or queued["built_with"] != os.environ["BUILT_WITH"]):
                 raise Refused("queue entry was withdrawn or changed")
         if tip(gh) != main:
@@ -284,6 +280,8 @@ def authorize(gh: GitHub, pr: int, sha: str, title: str, message: str) -> str:
                         "-f", f"commit_message={message}")
         if result["merged"] is not True or not SHA.fullmatch(result["sha"]):
             raise Refused("GitHub did not confirm a merge, check the PR")
+        if reason:
+            print(f"#{pr} docs-quality exception: {reason}")
         return result["sha"]
 
 
