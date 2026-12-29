@@ -5196,8 +5196,8 @@ mod build_pool_tests {
         };
         let readable = |s: &PodStore| s.accessible(&alice, sparq_solid::Mode::Read);
         assert!(!readable(&base).is_empty());
-        for graph in readable(&base) {
-            assert!(readable(&overlay).contains(&graph), "{graph}");
+        for graph in readable(&base).iter() {
+            assert!(readable(&overlay).contains(graph), "{graph}");
         }
     }
 
