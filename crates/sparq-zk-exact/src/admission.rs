@@ -160,6 +160,7 @@ pub struct Request {
     pub from: u64,
     pub until: u64,
     pub max_bytes: u32,
+    /// Bounds the released answer. An overflow declines the whole presentation.
     pub max_results: u32,
     pub min_credentials: u8,
     pub max_credentials: u8,

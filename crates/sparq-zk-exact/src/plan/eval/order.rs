@@ -238,8 +238,13 @@ fn lexicographic(words: &[(Wire, Wire)], bits: usize) -> Result<(Bit, Vec<Wire>)
         let mut less = Bit::FALSE;
         let mut same = Bit::TRUE;
         for gap in &gaps {
-            less |= &same & less_at_width(gap, &constant(0), bits)?;
-            same &= gap.is_eq(&constant(0))?;
+            // As in the constraint below, only the first unequal word
+            // needs a sign. A later identity can still carry an IRI scope
+            // when an extremum compares a live row with padding.
+            if !matches!(same, Bit::Constant(false)) {
+                less |= &same & less_at_width(gap, &constant(0), bits)?;
+                same &= gap.is_eq(&constant(0))?;
+            }
             equal.push(same.clone().into());
         }
         return Ok((less, equal));

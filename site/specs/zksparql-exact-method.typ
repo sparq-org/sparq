@@ -75,7 +75,7 @@ COL defines page, cell, family and column opening. Let S=`maxCredentials`. The f
 
 #table(columns: (32%,1fr),
   table.header([Member],[Required value]),
-  [`profile`],[`algebra-bn254-v13` (version 1: `algebra-bn254-v12`)],
+  [`profile`],[`algebra-bn254-v14` (version 1: `algebra-bn254-v12`)],
   [`schema`],[T is #iri("https://licensing.example/vocab#DrivingLicence").],
   [`columnSchema`],[Array of eight integers, the ASCII bytes of one #dfn[schema word] from COL Table 3. A #dfn[wide] schema word is any except `LICENCE3`. A pinned trust list (#rref("EXACT-6")) and the linkable method (Appendix B) require `LICENCE3`.],
   [`allowedTypes`],[`[T]`],
