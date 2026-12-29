@@ -227,9 +227,14 @@ fn computed_members_match_the_general_path() {
         ));
         for &(n, groups) in shapes {
             for kinds in [&pool, &numeric] {
+                // Zero stands for one large group and one of ten rows.
                 let rows = (0..n)
-                    .map(|_| {
-                        let g = dict::INLINE_BASE + rng.below(groups) as Id;
+                    .map(|i| {
+                        let g = match groups {
+                            0 => usize::from(i < 10),
+                            _ => rng.below(groups),
+                        };
+                        let g = dict::INLINE_BASE + g as Id;
                         Row::from_slice(&[
                             g,
                             kinds[rng.below(kinds.len())],
@@ -285,8 +290,9 @@ fn computed_members_match_the_general_path() {
         check(argument, "GROUP BY ?g", &[(0, 1), (300, 40), (2100, 3)]);
         check(argument, "", &[(0, 1), (90, 1)]);
     }
-    // One group runs over several pieces. Many groups also cross a result batch boundary.
-    check("?v * 3", "GROUP BY ?g", &[(51_000, 1), (51_000, 3000)]);
+    // One group runs over several pieces. Many groups also cross a result batch boundary. A
+    // large group next to a small one starts workers from within a worker.
+    check("?v * 3", "GROUP BY ?g", &[(51_000, 1), (51_000, 3000), (51_010, 0)]);
 }
 
 /// Unbound rows contribute nothing. An argument error invalidates SUM and AVG even among

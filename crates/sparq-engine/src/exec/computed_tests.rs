@@ -1,4 +1,6 @@
 use super::borrowed::{Computed, CASE_CHANGES};
+#[cfg(feature = "parallel")]
+use super::computed::parallel_block;
 use super::computed::{evaluate, BLOCK};
 use super::*;
 use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
@@ -89,6 +91,29 @@ fn interruptions_stop_within_one_piece() {
             assert_eq!(calls.load(Relaxed), expected);
         }
     }
+}
+
+/// A large group can start workers of its own from within a worker.
+#[cfg(feature = "parallel")]
+#[test]
+fn a_cancelled_nested_fold_reports_its_cause() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let calls = AtomicUsize::new(0);
+    budget::with_budget(&QueryBudget::cancelled_by(Arc::clone(&flag)), || {
+        let group = |_| {
+            let eval = |_: &()| {
+                flag.store(true, Relaxed);
+                calls.fetch_add(1, Relaxed);
+                Ok(Computed::Value(Value::Unbound))
+            };
+            evaluate(&[(); PAR_THRESHOLD + 1], eval, &mut None, |_, _| true)
+        };
+        assert!(parallel_block(0..2, group).is_err());
+        assert_eq!(
+            budget::failure(),
+            Some(QueryFailure::Budget(BudgetExceeded::Cancelled))
+        );
+    });
 }
 
 /// An ordinary query can succeed at a cap below the fast plan's working set. Compare full

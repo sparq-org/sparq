@@ -402,13 +402,15 @@ fn computed_columns_on_workers_match_the_general_sort() {
     for limit in [Some(51), None] {
         let mut got = Bindings::unsorted(vars.clone(), rows.clone());
         let mut want = Bindings::unsorted(vars.clone(), rows.clone());
-        let order = order_by(
-            "YEAR(NOW()) (?a * 3) DATATYPE(?b) DESC(UCASE(STR(?b))) ?n",
-            &got,
-            &local,
-        );
-        assert!(try_order_ids(&graph, &local, &mut got, &order, limit).unwrap());
-        order_general(&graph, &local, &mut want, &order, limit).unwrap();
+        // The pinned instant decides which rows come first. The general path gets the year as a
+        // constant, because its workers would lose the instant in the same way.
+        let keys = |year: &str| {
+            let clause = format!("STR(?n < {year} * 10) (?a * 3) DATATYPE(?b) DESC(UCASE(STR(?b))) ?n");
+            order_by(&clause, &want, &local)
+        };
+        let (computed, constant) = (keys("YEAR(NOW())"), keys("1970"));
+        assert!(try_order_ids(&graph, &local, &mut got, &computed, limit).unwrap());
+        order_general(&graph, &local, &mut want, &constant, limit).unwrap();
         assert!(got.rows == want.rows);
     }
 }
