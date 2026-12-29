@@ -615,7 +615,9 @@ class TestSelfTest(unittest.TestCase):
 
     def test_fails_when_the_fixture_is_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertFalse(fte.run_self_test(Path(tmp)))
+            crates = Path(tmp) / "crates"  # its parent is the tree the check walks
+            crates.mkdir()
+            self.assertFalse(fte.run_self_test(crates))
 
 
 if __name__ == "__main__":
