@@ -261,13 +261,9 @@ impl UsingOverride {
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
-        let default = map(&self.default)?;
-        let named = if self.named.is_empty() {
-            None
-        } else {
-            Some(map(&self.named)?)
-        };
-        Ok(QueryDataset { default, named })
+        // An empty list says that the WHERE clause sees no named graph, as after `USING <g>`.
+        // `None` would mean `WITH <g>`, which leaves every named graph visible.
+        Ok(QueryDataset { default: map(&self.default)?, named: Some(map(&self.named)?) })
     }
 }
 
@@ -631,6 +627,21 @@ mod tests {
         assert!(apply_update_dataset(insert, &over)
             .unwrap()
             .contains("USING <http://e/g>"));
+    }
+
+    #[test]
+    fn using_override_without_named_graphs_hides_them() {
+        let over = UsingOverride { default: vec!["http://e/g".into()], named: vec![] };
+        let text = "INSERT { GRAPH <urn:out> { ?s ?p ?o } } WHERE { { ?s ?p ?o } UNION { GRAPH ?h { ?s ?p ?o } } }";
+        let rewritten = apply_update_dataset(text, &over).unwrap();
+        let mut graph = Graph::load_dataset(
+            "<http://e/g> { <urn:s> <urn:p> 1 } <http://e/h> { <urn:s> <urn:p> 2 }",
+            "trig",
+        )
+        .unwrap();
+        sparq_engine::update_in_place(&mut graph, &rewritten).unwrap();
+        let out = sparq_engine::query(&graph, "SELECT ?o { GRAPH <urn:out> { ?s ?p ?o } }").unwrap();
+        assert_eq!(out.rows.len(), 1, "{rewritten}");
     }
 
     #[test]
