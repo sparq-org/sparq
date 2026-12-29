@@ -1,0 +1,23 @@
+# What a holder of a `sparq_mpc::three_party` run has to prove about its input. The relation, the guest
+# and the prover are in `zk/sparql-evaluator`, which stays free of the MPC engine.
+[package]
+name = "sparq-mpc-proved-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sparq-mpc = { path = "../../crates/sparq-mpc" }
+sparq-mpc-input = { path = "../../zk/sparql-evaluator/mpc-input" }
+sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006", "sparq-deterministic-paths"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+serde_json = "1"
+getrandom = "0.4"
+sparq-canon = { path = "../../crates/sparq-canon", default-features = false }
+sparq-core = { path = "../../crates/sparq-core" }

@@ -79,7 +79,7 @@ const BASELINE_COMMENT = [
   "SHRINK. In both tiers moderate+minor are a CEILING that may only FALL. Color-contrast and form-",
   "label rules are explicitly on and cannot be excluded. Re-seed after a fix or a new state:",
   "A11Y_SEED=1 npm run test:e2e -- a11y.spec.ts  (needs the wasm bundle for the results/error",
-  "states — synced from `(cd ../js && npm run build:wasm)`; the light CI lane has no wasm, so it",
+  "states — synced from `(cd ../js && npm run build:wasm)`; a run without the bundle",
   "scans only the wasm-free states and never trips a wasm-state ratchet). Counts are measured on a",
   "non-canonical work box / CI runner — a REGRESSION ratchet, not a canonical audit number, and a",
   "FLOOR not a certificate (axe covers ~the mechanical half of WCAG; the keyboard/focus half is",

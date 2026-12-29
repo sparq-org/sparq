@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
 # sq-qcnn.31: Hermetic tests for check-feature-test-execution.py.
 #
-# Covers the acceptance criteria from the bead:
-#   (a) --check GREEN on the real crates/ tree (all gated tests covered or allowlisted)
-#   (b) --self-test RED on the negative fixture (detector correctly finds the violation)
-#   (c) Unit tests for the core detection logic (FSM parser, feature closure, allowlist)
-#
-# All unit tests are hermetic: temporary directories with synthetic Rust/TOML files;
-# no subprocess, no network, no PyYAML required for the unit test portion.
+# Most cases run check() on a small synthetic repository. The live tree is checked by the
+# script's own --check, in the step next to this suite's in docs-quality.yml.
 #
 # Run:  python3 scripts/tests/test_check_feature_test_execution.py
-# (stdlib + tomllib; also discoverable by pytest)
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import sys
 import tempfile
 import textwrap
@@ -38,46 +31,6 @@ def _load_module():
 
 
 fte = _load_module()
-
-
-# ---------------------------------------------------------------------------
-# Helpers for building fixture crate directories
-# ---------------------------------------------------------------------------
-
-def _make_fixture_crate(
-    base_dir: str,
-    crate_name: str,
-    features: dict | None = None,
-    test_files: dict | None = None,
-) -> Path:
-    """Create a minimal fixture crate directory.
-
-    features: {feature_name: list_of_implied_features, ...} — written into [features] table
-    test_files: {relative_name: content_str, ...} — written under tests/
-    """
-    crate_dir = Path(base_dir) / crate_name
-
-    # Write Cargo.toml
-    toml_content = "[package]\nname = {!r}\nversion = \"0.1.0\"\nedition = \"2021\"\n".format(
-        crate_name
-    )
-    if features:
-        toml_content += "\n[features]\n"
-        for feat, deps in features.items():
-            toml_content += "{} = {}\n".format(feat, json.dumps(deps))
-
-    cargo_toml = crate_dir / "Cargo.toml"
-    cargo_toml.parent.mkdir(parents=True, exist_ok=True)
-    cargo_toml.write_text(toml_content, encoding="utf-8")
-
-    # Write test files
-    if test_files:
-        tests_dir = crate_dir / "tests"
-        tests_dir.mkdir(parents=True, exist_ok=True)
-        for fname, content in test_files.items():
-            (tests_dir / fname).write_text(content, encoding="utf-8")
-
-    return crate_dir
 
 
 # ---------------------------------------------------------------------------
@@ -113,271 +66,6 @@ class TestComputeClosure(unittest.TestCase):
         table = {"a": ["b"]}
         result = fte._compute_closure(frozenset(), table)
         self.assertEqual(result, frozenset())
-
-
-# ---------------------------------------------------------------------------
-# Unit tests — inner cfg feature extraction
-# ---------------------------------------------------------------------------
-
-class TestExtractInnerCfgFeatures(unittest.TestCase):
-    def test_simple_feature(self):
-        content = '#![cfg(feature = "my-feature")]\n\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"my-feature"}))
-
-    def test_compound_all(self):
-        content = '#![cfg(all(feature = "a", feature = "b"))]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"a", "b"}))
-
-    def test_compound_any_conservative(self):
-        # any() treated conservatively: both features required
-        content = '#![cfg(any(feature = "x", feature = "y"))]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset({"x", "y"}))
-
-    def test_no_feature_cfg(self):
-        content = '#![cfg(test)]\n#[test]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
-
-    def test_outer_cfg_not_matched(self):
-        # #[cfg(feature = "f")] (outer attribute) is NOT matched by the inner #![...] scanner
-        content = '#[cfg(feature = "f")]\nfn foo() {}'
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
-
-    def test_no_cfg_at_all(self):
-        content = "fn foo() {}\n"
-        result = fte._extract_inner_cfg_features(content)
-        self.assertEqual(result, frozenset())
-
-
-# ---------------------------------------------------------------------------
-# Unit tests — scan_gated_tests
-# ---------------------------------------------------------------------------
-
-class TestScanGatedTests(unittest.TestCase):
-    def test_simple_gated_test_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            _make_fixture_crate(
-                tmpdir,
-                "my-crate",
-                features={"my-feat": []},
-                test_files={"gated_test.rs": '#![cfg(feature = "my-feat")]\n#[test]\nfn t() {}'},
-            )
-            results = fte.scan_gated_tests(Path(tmpdir))
-            self.assertEqual(len(results), 1)
-            crate, test_id, feats = results[0]
-            self.assertEqual(crate, "my-crate")
-            self.assertEqual(test_id, "tests/gated_test.rs")
-            self.assertEqual(feats, frozenset({"my-feat"}))
-
-    def test_ungated_test_file_not_returned(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            _make_fixture_crate(
-                tmpdir,
-                "my-crate",
-                test_files={"plain.rs": "#[test]\nfn t() {}"},
-            )
-            results = fte.scan_gated_tests(Path(tmpdir))
-            self.assertEqual(results, [])
-
-    def test_cargo_toml_required_features(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            crate_dir = Path(tmpdir) / "my-crate"
-            crate_dir.mkdir()
-            cargo_toml = crate_dir / "Cargo.toml"
-            cargo_toml.write_text(
-                textwrap.dedent("""\
-                [package]
-                name = "my-crate"
-                version = "0.1.0"
-                edition = "2021"
-
-                [features]
-                my-feat = []
-
-                [[test]]
-                name = "my_test"
-                required-features = ["my-feat"]
-                """),
-                encoding="utf-8",
-            )
-            results = fte.scan_gated_tests(Path(tmpdir))
-            self.assertEqual(len(results), 1)
-            crate, test_id, feats = results[0]
-            self.assertEqual(crate, "my-crate")
-            self.assertEqual(test_id, "[[test]] my_test")
-            self.assertEqual(feats, frozenset({"my-feat"}))
-
-    def test_deduplication(self):
-        """Two #![cfg(feature = ...)] in one file produce one entry."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            _make_fixture_crate(
-                tmpdir,
-                "my-crate",
-                features={"a": [], "b": []},
-                test_files={
-                    "dup.rs": (
-                        '#![cfg(feature = "a")]\n'
-                        '#![cfg(feature = "b")]\n'
-                        "#[test]\nfn t() {}"
-                    )
-                },
-            )
-            results = fte.scan_gated_tests(Path(tmpdir))
-            # One entry, union of both features
-            self.assertEqual(len(results), 1)
-            _, _, feats = results[0]
-            self.assertIn("a", feats)
-            self.assertIn("b", feats)
-
-
-# ---------------------------------------------------------------------------
-# Unit tests — allowlist matching
-# ---------------------------------------------------------------------------
-
-class TestAllowlistCovers(unittest.TestCase):
-    def test_exact_match_covers(self):
-        entry = {"crate": "my-crate", "features": ["a", "b"], "reason": "test"}
-        self.assertTrue(
-            fte._allowlist_covers(entry, "my-crate", frozenset({"a", "b"}))
-        )
-
-    def test_wrong_crate_no_cover(self):
-        entry = {"crate": "other", "features": ["a"], "reason": "test"}
-        self.assertFalse(fte._allowlist_covers(entry, "my-crate", frozenset({"a"})))
-
-    def test_subset_not_covered(self):
-        # Entry {a,b} does NOT cover test requiring only {a} (exact match required)
-        entry = {"crate": "my-crate", "features": ["a", "b"], "reason": "test"}
-        self.assertFalse(fte._allowlist_covers(entry, "my-crate", frozenset({"a"})))
-
-    def test_superset_not_covered(self):
-        # Entry {a} does NOT cover test requiring {a, b}
-        entry = {"crate": "my-crate", "features": ["a"], "reason": "test"}
-        self.assertFalse(fte._allowlist_covers(entry, "my-crate", frozenset({"a", "b"})))
-
-
-# ---------------------------------------------------------------------------
-# Integration tests — check() function with synthetic crate dirs
-# ---------------------------------------------------------------------------
-
-class TestCheckFunction(unittest.TestCase):
-    def test_all_covered_by_executor(self):
-        """A gated test whose features are enabled by an executor passes."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            crates_dir = Path(tmpdir) / "crates"
-            _make_fixture_crate(
-                str(crates_dir),
-                "my-crate",
-                features={"my-feat": []},
-                test_files={"gated.rs": '#![cfg(feature = "my-feat")]\n#[test]\nfn t() {}'},
-            )
-            # Executor: activates my-feat (no default features for this minimal crate)
-            all_executors = {"my-crate": [frozenset({"my-feat"})]}
-            allowlist: list = []
-            gated = fte.scan_gated_tests(crates_dir)
-
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
-
-            self.assertEqual(findings, [])
-
-    def test_uncovered_gated_test_found(self):
-        """A gated test with no executor is reported as UNMAPPED."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            crates_dir = Path(tmpdir) / "crates"
-            _make_fixture_crate(
-                str(crates_dir),
-                "my-crate",
-                features={"ungated-feat": []},
-                test_files={"ungated.rs": '#![cfg(feature = "ungated-feat")]\n#[test]\nfn t() {}'},
-            )
-            all_executors: dict = {}  # no executors
-            allowlist: list = []
-            gated = fte.scan_gated_tests(crates_dir)
-
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append(
-                            "UNMAPPED: {}/{} requires features {{{}}}".format(
-                                crate, test_id, ", ".join(sorted(required))
-                            )
-                        )
-
-            self.assertEqual(len(findings), 1)
-            self.assertIn("ungated-feat", findings[0])
-
-    def test_allowlist_covers_uncovered(self):
-        """An uncovered gated test with an allowlist entry does NOT appear in findings."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            crates_dir = Path(tmpdir) / "crates"
-            _make_fixture_crate(
-                str(crates_dir),
-                "my-crate",
-                features={"exotic": []},
-                test_files={"exotic.rs": '#![cfg(feature = "exotic")]\n#[test]\nfn t() {}'},
-            )
-            all_executors: dict = {}
-            allowlist = [{"crate": "my-crate", "features": ["exotic"], "reason": "wasm-only"}]
-            gated = fte.scan_gated_tests(crates_dir)
-
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
-
-            self.assertEqual(findings, [])
-
-    def test_transitive_feature_covered(self):
-        """A test requiring feature B is covered by an executor that enables A (where A=>B)."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            crates_dir = Path(tmpdir) / "crates"
-            # Feature A implies B; test only requires B; executor provides A
-            crate_dir = Path(str(crates_dir)) / "my-crate"
-            crate_dir.mkdir(parents=True)
-            (crate_dir / "Cargo.toml").write_text(
-                textwrap.dedent("""\
-                [package]
-                name = "my-crate"
-                version = "0.1.0"
-                edition = "2021"
-
-                [features]
-                a = ["b"]
-                b = []
-                """),
-                encoding="utf-8",
-            )
-            tests_dir = crate_dir / "tests"
-            tests_dir.mkdir()
-            (tests_dir / "needs_b.rs").write_text(
-                '#![cfg(feature = "b")]\n#[test]\nfn t() {}',
-                encoding="utf-8",
-            )
-            # Executor activates "a" (which implies "b" via closure)
-            activated = fte.executor_feature_set("my-crate", "a", crates_dir)
-            self.assertIn("b", activated)
-
-            all_executors = {"my-crate": [activated]}
-            allowlist: list = []
-            gated = fte.scan_gated_tests(crates_dir)
-
-            findings = []
-            for crate, test_id, required in gated:
-                if not fte._is_covered(crate, required, all_executors):
-                    if not any(fte._allowlist_covers(e, crate, required) for e in allowlist):
-                        findings.append("UNMAPPED: {}".format(test_id))
-
-            self.assertEqual(findings, [])
 
 
 # ---------------------------------------------------------------------------
@@ -493,35 +181,436 @@ class TestCoverageFsmParser(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Acceptance tests — --check and --self-test on real repo
+# Whole-tree tests: check() on a small synthetic repository
 # ---------------------------------------------------------------------------
 
-class TestAcceptance(unittest.TestCase):
-    """Integration tests against the real repo tree. Slow but load-bearing."""
+WORKFLOW = """
+on: {}
+jobs:
+  gate:
+    steps:
+      - run: |
+{}
+"""
 
-    def test_check_green_on_real_tree(self):
-        """--check must be GREEN (exit 0) on the current crates/ tree."""
-        ok, findings = fte.check(
-            fte.CRATES_DIR,
-            fte.FRAGMENT_DIR,
-            fte.COVERAGE_SH,
-            fte.ALLOWLIST_PATH,
+
+class TreeCase(unittest.TestCase):
+    """Builds a one-crate repository and runs check() on it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.allowlist: list[dict] = []
+        self.write(".github/advisory-registry.json", '{"jobs": {}}')
+        self.write("scripts/coverage.sh", "")
+        self.write(
+            "crates/c/Cargo.toml",
+            '[package]\nname = "c"\n[features]\ndefault = ["d"]\nd = []\nf = []\ng = []\n',
         )
-        if not ok:
-            self.fail(
-                "--check is RED on the real tree; {} violation(s) found:\n{}".format(
-                    len(findings), "\n".join("  " + f for f in findings)
+        self.write("crates/c/src/lib.rs", "")
+
+    def write(self, rel: str, text: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def workflow(self, *lines: str, on: str = "pull_request") -> None:
+        body = "\n".join("          " + line for line in lines)
+        self.write(".github/workflows/w.yml", WORKFLOW.format(on, body))
+
+    def leg(self, features: str, test: bool = True) -> None:
+        self.write(
+            ".github/feature-matrix.d/c.yml",
+            json.dumps([{"name": "c", "crate": "c", "features": features, "test": test}]),
+        )
+
+    def findings(self) -> list[str]:
+        fte._source.cache_clear()
+        self.write("allow.json", json.dumps({"allowlist": self.allowlist}))
+        return fte.check(
+            self.root / "crates",
+            self.root / ".github/feature-matrix.d",
+            self.root / "scripts/coverage.sh",
+            self.root / "allow.json",
+            self.root / ".github/workflows",
+        )[1]
+
+
+class TestModuleTreeSurface(TreeCase):
+    """Surface (b): cfg-gated tests inside src/ and tests/ module trees."""
+
+    def assert_gated_on(self, features: str) -> None:
+        found = self.findings()
+        self.assertEqual(len(found), 1, found)
+        self.assertIn('feature = "{}"'.format(features), found[0])
+
+    def test_gate_positions(self):
+        test = "#[test] fn t() {}"
+        for name, lib in {
+            "on the function": '#[cfg(feature = "f")] ' + test,
+            "on an inline module": '#[cfg(feature = "f")] mod m { mod n { ' + test + " } }",
+            "inner attribute": 'mod m { #![cfg(feature = "f")] fn x() {} ' + test + " }",
+            "after another item": 'fn x() { let _ = "}"; }\n#[cfg(feature = "f")]\n' + test,
+            "attribute order": '#[test] #[cfg(feature = "f")] fn t() {}',
+            "async test": '#[cfg(feature = "f")] #[tokio::test(flavor = "x")] async fn t() {}',
+        }.items():
+            with self.subTest(name):
+                self.write("crates/c/src/lib.rs", lib)
+                self.assert_gated_on("f")
+
+    def test_gate_on_an_out_of_line_module(self):
+        for decl, files in {
+            "mod m;": ("m.rs", "m/deep.rs"),
+            "pub(crate) mod m;": ("m/mod.rs", "m/deep.rs"),
+            '#[path = "other.rs"] mod m;': ("other.rs", "deep.rs"),
+            'mod i { #[path = "other.rs"] mod m; }': ("i/other.rs", "i/deep.rs"),
+        }.items():
+            with self.subTest(decl):
+                self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] ' + decl)
+                self.write("crates/c/src/" + files[0], "mod deep;")
+                self.write("crates/c/src/" + files[1], "#[test] fn t() {}")
+                self.assert_gated_on("f")
+                for file in files:
+                    (self.root / "crates/c/src" / file).unlink()
+
+    def test_whole_file_gates_in_tests(self):
+        """An inner attribute is evaluated like any other gate, not read as "needs them all"."""
+        self.write(
+            "crates/c/tests/it.rs", '#![cfg(any(feature = "f", feature = "g"))]\n#[test] fn t() {}'
+        )
+        self.assertEqual(len(self.findings()), 1)
+        self.leg("g")
+        self.assertEqual(self.findings(), [])
+        self.write("crates/c/tests/it.rs", '#![cfg(not(feature = "f"))]\n#[test] fn t() {}')
+        self.assertEqual(self.findings(), [])
+        self.leg("f")
+        self.assert_gated_on("f")
+
+    def test_a_target_with_required_features(self):
+        manifest = (self.root / "crates/c/Cargo.toml").read_text(encoding="utf-8")
+        for section in ("test", "bench"):
+            with self.subTest(section):
+                self.write(
+                    "crates/c/Cargo.toml",
+                    manifest + '[[{}]]\nname = "it"\nrequired-features = ["f"]\n'.format(section),
                 )
-            )
+                self.write("crates/c/tests/it.rs", "#[test] fn t() {}")
+                self.assertEqual(
+                    fte.scan_required_features(self.root / "crates"), [("c", section, "it", ["f"])]
+                )
+                self.leg("g")
+                self.assert_gated_on("f")
+                self.leg("f")
+                self.assertEqual(self.findings(), [])
 
-    def test_self_test_passes(self):
-        """--self-test must exit 0 (detector correctly finds the negative fixture violation)."""
-        ok = fte.run_self_test(fte.FIXTURE_CRATES_DIR)
-        self.assertTrue(
-            ok,
-            "--self-test FAILED: detector did not find the negative fixture violation; "
-            "the guard is broken",
+    def test_nested_gates_must_all_hold(self):
+        self.write("crates/c/src/lib.rs",
+                   '#[cfg(feature = "f")] mod a { #[cfg(feature = "g")] mod b { #[test] fn t() {} } }')
+        for leg, findings in (("f", 1), ("g", 1), ("f,g", 0)):
+            with self.subTest(leg):
+                self.leg(leg)
+                self.assertEqual(len(self.findings()), findings)
+
+    def test_a_leg_covers_what_its_features_imply(self):
+        self.write("crates/c/Cargo.toml", '[package]\nname = "c"\n[features]\na = ["f"]\nf = []\n')
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.leg("a")
+        self.assertEqual(self.findings(), [])
+
+    def test_an_unresolved_module_is_an_error(self):
+        self.write("crates/c/src/lib.rs", "mod gone;")
+        with self.assertRaises(FileNotFoundError):
+            self.findings()
+
+    def test_text_that_is_not_a_gated_test(self):
+        self.write(
+            "crates/c/src/lib.rs",
+            '// #[cfg(feature = "f")] #[test] fn a() {}\n'
+            '/* #[cfg(feature = "f")] #[test] fn b() {} */\n'
+            'const S: &str = r#"#[cfg(feature = "f")] #[test] fn c() {}"#;\n'
+            '#[cfg(feature = "f")] fn helper() {}\n'
+            "#[test] fn ungated() {}\n",
         )
+        self.assertEqual(self.findings(), [])
+
+    def test_expressions_are_evaluated_not_flattened(self):
+        self.leg("f")
+        for expr, covered in {
+            'any(feature = "f", feature = "g")': True,
+            'all(feature = "f", feature = "g")': False,
+            'not(feature = "g")': True,
+            'not(feature = "f")': False,
+            'all(test, unix, feature = "f")': True,
+            'not(any(feature = "g", feature = "f"))': False,
+            'not(all(feature = "g", feature = "f"))': True,
+        }.items():
+            with self.subTest(expr):
+                self.write("crates/c/src/lib.rs", "#[cfg({})] #[test] fn t() {{}}".format(expr))
+                self.assertEqual(self.findings() == [], covered)
+
+    def test_a_leg_that_runs_no_tests_is_no_executor(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.leg("f")
+        self.assertEqual(self.findings(), [])
+        self.leg("f", test=False)
+        self.assert_gated_on("f")
+
+    def test_an_allowlist_entry_must_still_be_needed(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        entry = {"crate": "c", "test": "src/lib.rs", "features": ["f"], "reason": "r"}
+        self.allowlist = [entry]
+        self.assertEqual(self.findings(), [])
+        for other in ({"test": "src/x.rs"}, {"features": ["f", "g"]}, {"crate": "x"}):
+            with self.subTest(other):
+                self.allowlist = [{**entry, **other}]
+                self.assertEqual(len(self.findings()), 2)  # UNMAPPED and STALE
+        self.allowlist = [entry]
+        self.leg("f")
+        self.assertEqual(len(self.findings()), 1)
+        self.assertIn("STALE", self.findings()[0])
+
+
+class TestRemedies(TreeCase):
+    """A finding names the exact leg or step to add, and adding it clears the finding."""
+
+    def fix(self) -> str:
+        found = self.findings()
+        self.assertEqual(len(found), 1, found)
+        return found[0].partition("Fix: ")[2]
+
+    def test_a_leg(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(all(feature = "g", feature = "f"))] mod m;')
+        self.write("crates/c/src/m.rs", "#[test] fn t() {}")
+        self.write("crates/c/tests/it.rs", '#![cfg(all(feature = "f", feature = "g"))] #[test] fn t() {}')
+        fix = self.fix()  # one remedy for both files
+        self.assertIn("create .github/feature-matrix.d/c.yml", fix)
+        self.assertIn("feature-matrix-legnames.golden.txt", fix)
+        leg = "".join(line[6:] + "\n" for line in fix.splitlines()[1:5])
+        self.write(".github/feature-matrix.d/c.yml", leg)
+        self.assertEqual(self.findings(), [])
+        self.leg("f")
+        self.assertIn("add this leg to .github/feature-matrix.d/c.yml", self.fix())
+
+    def test_a_step_when_a_default_feature_must_be_off(self):
+        gate = '#[cfg(all(not(feature = "d"), feature = "f"))] #[test] fn t() {}'
+        self.leg("f")
+        for file, target in {
+            "src/lib.rs": "--lib", "src/main.rs": "--bins", "tests/it.rs": "--test it"
+        }.items():
+            with self.subTest(file):
+                self.write("crates/c/" + file, gate)
+                fix = self.fix()
+                command = "cargo test -p c --no-default-features --features f " + target
+                self.assertIn("run: " + command + "\n", fix + "\n")
+                self.assertNotIn("add this leg", fix)
+                self.workflow(command)
+                self.assertEqual(self.findings(), [])
+                self.workflow("true")
+                self.write("crates/c/" + file, "")
+
+    def test_a_gate_that_cannot_hold(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(all(feature = "f", not(feature = "f")))] #[test] fn t() {}')
+        self.assertIn("no feature set satisfies", self.fix())
+
+    def test_a_suite(self):
+        for run in ("python3 scripts/tests/test_x.py", "bash scripts/tests/test_x.sh"):
+            suite = run.split()[1]
+            with self.subTest(suite):
+                self.write(suite, "")
+                fix = self.fix()
+                self.assertIn("docs-quality.yml", fix)
+                self.assertTrue(fix.endswith("run: " + run), fix)
+                self.workflow(fix.partition("run: ")[2])
+                self.assertEqual(self.findings(), [])
+                (self.root / suite).unlink()
+
+    def test_an_npm_script(self):
+        self.write("js/p/package.json", '{"scripts": {"test": "x"}}')
+        self.assertTrue(self.fix().endswith("run: npm run test\n      working-directory: js/p"))
+
+
+class TestWorkflowExecutors(TreeCase):
+    """`cargo test` lines in gating workflows count for exactly what they run."""
+
+    def covered(self, line: str, on: str = "pull_request") -> bool:
+        self.workflow(line, on=on)
+        return self.findings() == []
+
+    def test_lib_test(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        for line, credited in {
+            "cargo test -p c --features f": True,
+            "cargo test -p c --features f --lib 2>&1 | tee log": True,
+            "cargo test --workspace --features c/f": True,
+            "cargo nextest run -p c --features d,f -E 'not binary(slow)'": True,
+            "cargo test -p c --features f -- --test-threads=1": True,
+            "cargo test -p c -F f": True,
+            "cargo test -p c --all-features": True,
+            "cargo test --workspace --exclude x --features c/f": True,
+            "cargo test --workspace --exclude c --features c/f": False,
+            "cargo test -p c --features f || true": False,
+            "cargo test -p c --features f || { rc=$?; exit 1; }": True,
+            "cargo test -p c": False,
+            "cargo test -p other --features f": False,
+            "cargo test -p c --features f --test it": False,
+            "cargo test -p c --features f --bins": False,
+            "cargo test -p c --features f --no-run": False,
+            "cargo test -p c --features f --doc": False,
+            "cargo test -p c --features f some_filter": False,
+            "cargo test -p c --features f -- --ignored": False,
+            "cargo nextest run -p c --features f -E 'test(x)'": False,
+            "cargo test --manifest-path x/Cargo.toml -p c --features f": False,
+            'cargo test -p c --features "$FEATURES"': False,
+            "echo cargo test -p c --features f": False,
+            "# cargo test -p c --features f": False,
+        }.items():
+            with self.subTest(line):
+                self.assertEqual(self.covered(line), credited)
+
+    def test_continuation_and_env_are_expanded(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.write(
+            ".github/workflows/w.yml",
+            "on: push\njobs:\n  j:\n    env: {FEATURES: f}\n    steps:\n      - run: |\n"
+            '          cargo test -p c \\\n            --features "$FEATURES"\n',
+        )
+        self.assertEqual(self.findings(), [])
+
+    def test_no_default_features(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(not(feature = "d"))] #[test] fn t() {}')
+        self.assertFalse(self.covered("cargo test -p c"))
+        self.assertTrue(self.covered("cargo test -p c --no-default-features"))
+        unknown = 'cargo test -p c --no-default-features --features "$FEATURES"'
+        self.assertFalse(self.covered(unknown))
+
+    def test_integration_test_target(self):
+        self.write("crates/c/tests/it.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.assertTrue(self.covered("cargo test -p c --features f --test it"))
+        self.assertFalse(self.covered("cargo test -p c --features f --test other"))
+        # The filter may name this binary, so such a run counts for lib and bin targets only.
+        self.assertFalse(self.covered("cargo nextest run -p c --features f -E 'not binary(it)'"))
+
+    def test_bin_target_needs_a_run_that_reaches_it(self):
+        self.write("crates/c/src/main.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        self.assertFalse(self.covered("cargo test -p c --features f --lib"))
+        self.assertIn("in a bin target", self.findings()[0])
+        self.assertTrue(self.covered("cargo test -p c --features f --bins"))
+
+    def test_runs_that_do_not_gate(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        line = "cargo test -p c --features f"
+        self.assertFalse(self.covered(line, on="workflow_dispatch"))
+        self.assertTrue(self.covered(line, on="{workflow_dispatch: {}, schedule: []}"))
+        self.write(
+            ".github/advisory-registry.json",
+            '{"jobs": {"x": {"workflow": "w.yml", "job_id": "gate"}}}',
+        )
+        self.assertFalse(self.covered(line))
+
+    def test_a_failure_discarded_on_the_next_line(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        for tail, runs in (("", True), (" ||\n          true", False)):
+            with self.subTest(tail):
+                self.write(".github/workflows/w.yml",
+                           "on: push\njobs:\n  j:\n    steps:\n      - run: |\n"
+                           "          cargo test -p c --features f" + tail + "\n")
+                self.assertEqual(self.findings() == [], runs)
+
+    def test_steps_and_jobs_that_cannot_fail_the_run(self):
+        self.write("crates/c/src/lib.rs", '#[cfg(feature = "f")] #[test] fn t() {}')
+        step = "{run: cargo test -p c --features f, KEY}"
+        job = "on: push\njobs:\n  j:\n    JOB\n    steps: [STEP]\n"
+        for key, runs in {
+            "timeout-minutes: 3": True,
+            "if: always()": True,
+            "if: false": False,
+            "if: '${{ false }}'": False,
+            "continue-on-error: false": True,
+            "continue-on-error: true": False,
+        }.items():
+            for where in ("STEP", "JOB"):
+                with self.subTest(key=key, where=where):
+                    text = job.replace("JOB", key if where == "JOB" else "timeout-minutes: 3")
+                    text = text.replace(
+                        "STEP", step.replace("KEY", key if where == "STEP" else "id: x")
+                    )
+                    self.write(".github/workflows/w.yml", text)
+                    self.assertEqual(self.findings() == [], runs)
+
+
+class TestScriptAndNpmSuites(TreeCase):
+    """Surfaces (c) and (d): suites outside cargo need a step that runs them."""
+
+    def assert_run_by(self, cases: dict[str, bool]) -> None:
+        for line, runs in cases.items():
+            with self.subTest(line):
+                self.workflow(line)
+                found = self.findings()
+                self.assertEqual(found == [], runs, found)
+
+    def test_python_suite(self):
+        self.write("scripts/tests/test_x.py", "")
+        self.write("scripts/tests/fixtures/test_data.py", "")
+        self.assert_run_by({
+            "python3 scripts/tests/test_x.py": True,
+            "python3 -m unittest scripts/tests/test_x.py": True,
+            "python3 -m unittest discover -s scripts/tests -p 'test_*.py'": True,
+            "python3 -m unittest discover -s scripts -p 'test_*.py'": False,
+            "python3 -m py_compile scripts/tests/test_x.py": False,
+            "python3 scripts/tests/test_y.py": False,
+            "python3 -m unittest scripts/tests/test_y.py scripts/tests/test_x.py": True,
+            "pytest -q scripts/tests/test_x.py": True,
+            "cd scripts && python3 'tests/test_x.py'": True,
+            "if ! timeout 60 python3 scripts/tests/test_x.py; then": True,
+            "python3 scripts/run.py scripts/tests/test_x.py": False,
+            "# python3 scripts/tests/test_x.py": False,
+        })
+
+    def test_shell_suite(self):
+        self.write("scripts/tests/test_x.sh", "")
+        self.assert_run_by({
+            "bash scripts/tests/test_x.sh": True,
+            "bash -e scripts/tests/test_x.sh": True,
+            "A=1 ./scripts/tests/test_x.sh": True,
+            "bash -n scripts/tests/test_x.sh": False,
+            "shellcheck scripts/tests/test_x.sh": False,
+        })
+
+    def test_npm_package(self):
+        self.write("js/p/package.json", '{"name": "@o/p", "scripts": {"test:unit": "x", "build": "y"}}')
+        self.write("js/p/node_modules/q/package.json", '{"scripts": {"test": "x"}}')
+        self.assert_run_by({
+            "npm run build": False,
+            "npm run test:unit": False,
+            "node --test js/p/a.test.mjs": True,
+            "cd js/p && npm run test:unit": True,
+            "npm --prefix js/p run test:unit": True,
+            "npm run test:unit -w js/p": True,
+            "npm run test:unit --workspace=@o/p": True,
+            "npm run test:unit:x -w js/p": False,
+        })
+        for cwd, runs in {"js/p": True, "js": False}.items():
+            with self.subTest(cwd):
+                self.write(
+                    ".github/workflows/w.yml",
+                    "on: push\njobs:\n  j:\n    defaults: {run: {working-directory: " + cwd
+                    + "}}\n    steps:\n      - run: npm run test:unit\n",
+                )
+                self.assertEqual(self.findings() == [], runs)
+
+
+# ---------------------------------------------------------------------------
+# The --self-test the nightly matrix job runs
+# ---------------------------------------------------------------------------
+
+class TestSelfTest(unittest.TestCase):
+    def test_reports_the_negative_fixture(self):
+        self.assertTrue(fte.run_self_test(fte.FIXTURE_CRATES_DIR))
+
+    def test_fails_when_the_fixture_is_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(fte.run_self_test(Path(tmp)))
 
 
 if __name__ == "__main__":

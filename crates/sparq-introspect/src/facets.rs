@@ -2,6 +2,7 @@
 
 use crate::{Counted, RDF_TYPE};
 use oxrdf::{NamedNode, Term};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sparq_core::dict::Id;
 use sparq_core::store::Perm;
@@ -127,8 +128,8 @@ fn intersect(left: Vec<Id>, right: Vec<Id>) -> Vec<Id> {
     out
 }
 
-fn ranked(map: BTreeMap<String, u64>, top_k: usize) -> (Vec<Counted>, u64) {
-    let mut values: Vec<_> = map
+fn ranked(counts: Vec<(String, u64)>, top_k: usize) -> (Vec<Counted>, u64) {
+    let mut values: Vec<_> = counts
         .into_iter()
         .map(|(iri, count)| Counted { iri, count })
         .collect();
@@ -142,12 +143,13 @@ fn ranked(map: BTreeMap<String, u64>, top_k: usize) -> (Vec<Counted>, u64) {
 const NUMERIC_BUCKET_COUNT: usize = 10;
 
 #[cfg(feature = "numeric-facets")]
-fn numeric_facet(predicate: String, values: Vec<f64>) -> NumericFacet {
+fn numeric_facet(predicate: String, values: Vec<(f64, u64)>) -> NumericFacet {
     debug_assert!(!values.is_empty());
-    debug_assert!(values.iter().all(|value| value.is_finite()));
+    debug_assert!(values.iter().all(|(value, _)| value.is_finite()));
 
-    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min = values.iter().map(|v| v.0).fold(f64::INFINITY, f64::min);
+    let max = values.iter().map(|v| v.0).fold(f64::NEG_INFINITY, f64::max);
+    let total = values.iter().map(|v| v.1).sum();
     let span = max - min;
     let mut edges = Vec::with_capacity(NUMERIC_BUCKET_COUNT + 1);
     for index in 0..=NUMERIC_BUCKET_COUNT {
@@ -167,9 +169,9 @@ fn numeric_facet(predicate: String, values: Vec<f64>) -> NumericFacet {
 
     let mut counts = [0_u64; NUMERIC_BUCKET_COUNT];
     if min == max {
-        counts[NUMERIC_BUCKET_COUNT - 1] = values.len() as u64;
+        counts[NUMERIC_BUCKET_COUNT - 1] = total;
     } else {
-        for value in &values {
+        for (value, occurrences) in &values {
             let bucket = if *value == max {
                 NUMERIC_BUCKET_COUNT - 1
             } else {
@@ -177,7 +179,7 @@ fn numeric_facet(predicate: String, values: Vec<f64>) -> NumericFacet {
                     .partition_point(|edge| *edge <= *value)
                     .saturating_sub(1)
             };
-            counts[bucket.min(NUMERIC_BUCKET_COUNT - 1)] += 1;
+            counts[bucket.min(NUMERIC_BUCKET_COUNT - 1)] += occurrences;
         }
     }
 
@@ -194,7 +196,7 @@ fn numeric_facet(predicate: String, values: Vec<f64>) -> NumericFacet {
         predicate,
         min,
         max,
-        count: values.len() as u64,
+        count: total,
         buckets,
     }
 }
@@ -211,88 +213,105 @@ pub fn facets(graph: &Graph, req: &FacetRequest) -> FacetResponse {
         filters.push(iri_id(graph, predicate).zip(object_id(graph, object)));
     }
 
-    let mut candidates = if filters.is_empty() {
-        let mut subjects = Vec::new();
-        let mut previous = None;
-        for [subject, _, _] in graph.iter_ids() {
-            if previous != Some(subject) {
-                subjects.push(subject);
-                previous = Some(subject);
-            }
-        }
-        subjects
-    } else {
-        let Some((predicate, object)) = filters[0] else {
-            return empty_response();
-        };
-        matching_subjects(graph, predicate, object)
-    };
-    for filter in filters.into_iter().skip(1) {
+    // `None` stands for every subject.
+    let mut filtered: Option<Vec<Id>> = None;
+    for filter in filters {
         let Some((predicate, object)) = filter else {
             return empty_response();
         };
-        candidates = intersect(candidates, matching_subjects(graph, predicate, object));
+        let matching = matching_subjects(graph, predicate, object);
+        filtered = Some(match filtered {
+            Some(subjects) => intersect(subjects, matching),
+            None => matching,
+        });
     }
 
     let requested: Option<BTreeSet<Id>> = req
         .facet_predicates
         .as_ref()
         .map(|predicates| predicates.iter().filter_map(|p| iri_id(graph, p)).collect());
-    let mut type_counts = BTreeMap::new();
-    let mut predicate_counts = BTreeMap::new();
-    let mut value_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    #[cfg(feature = "numeric-facets")]
-    let mut numeric_values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-
-    for subject in &candidates {
-        let scan = graph.store().scan(&[Some(*subject), None, None]);
-        for row in scan.rows.iter() {
-            let [_, predicate, object] = scan.to_spo(row);
-            let predicate_term = graph.dict().term(predicate);
-            let Term::NamedNode(predicate_node) = predicate_term else {
-                continue;
-            };
-            let predicate_iri = predicate_node.as_str().to_owned();
-            *predicate_counts.entry(predicate_iri.clone()).or_insert(0) += 1;
-            if Some(predicate) == rdf_type {
-                let term = graph.dict().term(object);
-                let value = match term {
-                    Term::NamedNode(node) => node.as_str().to_owned(),
-                    other => other.to_string(),
-                };
-                *type_counts.entry(value).or_insert(0) += 1;
+    // Count by dictionary id and resolve each distinct term once, below.
+    let is_requested = |p: Id| requested.as_ref().is_none_or(|set| set.contains(&p));
+    let mut predicate_ids: FxHashMap<Id, u64> = FxHashMap::default();
+    let mut value_ids: FxHashMap<[Id; 2], u64> = FxHashMap::default();
+    let mut count_row = |[_, predicate, object]: [Id; 3]| {
+        *predicate_ids.entry(predicate).or_insert(0) += 1;
+        if Some(predicate) == rdf_type || is_requested(predicate) {
+            *value_ids.entry([predicate, object]).or_insert(0) += 1;
+        }
+    };
+    let candidates = match &filtered {
+        Some(subjects) => {
+            for subject in subjects {
+                let scan = graph.store().scan(&[Some(*subject), None, None]);
+                scan.rows.iter().for_each(|row| count_row(scan.to_spo(row)));
             }
-            if requested
-                .as_ref()
-                .is_none_or(|set| set.contains(&predicate))
-            {
-                #[cfg(feature = "numeric-facets")]
-                let numeric_predicate_iri = predicate_iri.clone();
-                let term = graph.dict().term(object);
-                let value = term.to_string();
-                *value_counts
-                    .entry(predicate_iri)
-                    .or_default()
-                    .entry(value)
-                    .or_insert(0) += 1;
-                #[cfg(feature = "numeric-facets")]
-                if let Some(value) = graph
-                    .numeric_value(object)
-                    .or_else(|| match &term {
-                        // Histograms use approximate values even for uncached decimals.
-                        Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::DECIMAL => {
-                            sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str())
-                        }
-                        _ => None,
-                    })
-                    .filter(|value| value.is_finite())
-                {
-                    numeric_values
-                        .entry(numeric_predicate_iri)
-                        .or_default()
-                        .push(value);
+            subjects.len() as u64
+        }
+        None => {
+            let mut subjects = 0;
+            let mut previous = None;
+            for row in graph.iter_ids() {
+                if previous != Some(row[0]) {
+                    subjects += 1;
+                    previous = Some(row[0]);
                 }
+                count_row(row);
             }
+            subjects
+        }
+    };
+
+    let predicate_iris: FxHashMap<Id, String> = predicate_ids
+        .keys()
+        .filter_map(|&id| match graph.dict().term(id) {
+            Term::NamedNode(node) => Some((id, node.into_string())),
+            _ => None,
+        })
+        .collect();
+    let predicate_counts = predicate_ids
+        .iter()
+        .filter_map(|(id, &count)| Some((predicate_iris.get(id)?.clone(), count)))
+        .collect();
+    let mut type_counts = Vec::new();
+    let mut value_counts: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+    #[cfg(feature = "numeric-facets")]
+    let mut numeric_values: BTreeMap<String, Vec<(f64, u64)>> = BTreeMap::new();
+    for ([predicate, object], count) in value_ids {
+        let Some(predicate_iri) = predicate_iris.get(&predicate) else {
+            continue;
+        };
+        let term = graph.dict().term(object);
+        if Some(predicate) == rdf_type {
+            let class = match &term {
+                Term::NamedNode(node) => node.as_str().to_owned(),
+                other => other.to_string(),
+            };
+            type_counts.push((class, count));
+        }
+        if !is_requested(predicate) {
+            continue;
+        }
+        value_counts
+            .entry(predicate_iri.clone())
+            .or_default()
+            .push((term.to_string(), count));
+        #[cfg(feature = "numeric-facets")]
+        if let Some(value) = graph
+            .numeric_value(object)
+            .or_else(|| match &term {
+                // Histograms use approximate values even for uncached decimals.
+                Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::DECIMAL => {
+                    sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str())
+                }
+                _ => None,
+            })
+            .filter(|value| value.is_finite())
+        {
+            numeric_values
+                .entry(predicate_iri.clone())
+                .or_default()
+                .push((value, count));
         }
     }
 
@@ -324,7 +343,7 @@ pub fn facets(graph: &Graph, req: &FacetRequest) -> FacetResponse {
         .map(|(predicate, values)| numeric_facet(predicate, values))
         .collect();
     FacetResponse {
-        candidates: candidates.len() as u64,
+        candidates,
         types,
         predicates,
         values,
