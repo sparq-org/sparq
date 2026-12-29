@@ -224,9 +224,9 @@ Derive the access plan solely from QR (#col("COL-30"), #mreq("VCQ-DAT-4")). Comb
   [UNION],[a+b],[a′+b′],[0],
   [MINUS, semi-join],[a],[a′],[ab],
   [Unary operators],[a],[a′],[Order adds 16a² per key and DISTINCT ⌊a²·max(w,1)/2⌋.],
-  [Slice with OFFSET o and end o+l],[a],[min(a′,o+l)−min(a′,o)],[If the Slice selects (#rref("EXACT-47")), add `(1+q)` times a² (times a for LIMIT 1 without OFFSET), with q the 0, 5 or 14 #col("COL-49") key words compared. If only the number of rows is observed and a live row can be omitted, add a plus the rows kept, or 0 for `LIMIT 0`. DISTINCT and the release of an ordered result that compare such keys without a Slice add a²(1+q).],
+  [Slice with OFFSET o and end o+l],[a],[min(a′,o+l)−min(a′,o)],[If the Slice selects (#rref("EXACT-47")), add `(1+q)` times a² (times a for LIMIT 1 without OFFSET), with q the 0, 5 or 14 words of #col("COL-49") keys compared, or 0, 6 or 16 words with S>1, which adds an identity to each key. If only the number of rows is observed and a live row can be omitted, add a plus the rows kept, or 0 for `LIMIT 0`. DISTINCT and the release of an ordered result that compare such keys without a Slice add a²(1+q).],
   [GRAPH (fixed, variable)],[a, (S+1)a],[I, I+S·N],[Child work scaled likewise],
-  [Group],[b=1 without keys, otherwise b=a],[1 without keys, otherwise a′],[ab, a² per DISTINCT and per aggregate ab times 1, or 8 for SAMPLE, 32 for MIN and MAX (96 with quantity keys) or 129+8a for GROUP_CONCAT],
+  [Group],[b=1 without keys, otherwise b=a],[1 without keys, otherwise a′],[ab, a² per DISTINCT and per aggregate ab times 1, or 8 for SAMPLE, 32 for MIN and MAX (96 with quantity keys, or 112 if also S>1) or 129+8a for GROUP_CONCAT],
   [Construct (t≤32 triples)],[at≤256],[a′t],[4a²t over Slice, then DISTINCT],
   [Release (root bound a)],[—],[J],[aJ·max(w,1)],
   [Release of #rref("EXACT-48")],[—],[J],[`TEXTMAP1` adds a (128a for views 10 and 11). `IRIPATH2` adds a(s+Jv) for v candidate words and s=50 selectors with an authority or 5 without. Products add 250aJ, and `?x * ?x` a further 1,920a.],
@@ -320,7 +320,7 @@ The #dfn[integer range] is −2⁶³ to 2⁶³−1. Refuse SUM and AVG of intege
   table.header([Domain],[Rule]),
   [Text],[Inputs and outputs of text functions have ≤12 UTF-8 bytes each for text and tag. These functions, casts and DATATYPE exclude possible family 9 operands. These are all objects except those of `schema:birthDate`, page 5, pages 1–4 under `LICENCE3` and pages 1, 2, 6 and 7 under `NUMERIC4`. Case conversion requires ASCII. STR excludes typed inputs and takes max(text,IRI). URI encoding triples lengths and CONCAT adds them. Casts exclude strings.],
   [GROUP_CONCAT],[Exclude typed and IRI inputs. Require separator≤12 and `n·text+max(n−1,0)·separator≤12` bytes.],
-  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
+  [Order],[Require text inputs as above and exclude durations. Sorting and extrema require IRIs ≤30 bytes, except, with S=1, subjects of `NUMERIC4` scans with #col("COL-49") subject keys. MIN and MAX forbid possible blanks.],
   [Blank],[Possible for graph variables, template blanks, variable endpoints of a zero-length path, and subjects and objects of triple patterns except those of pages 2–4, of pages 1, 6 and 7 under `NUMERIC4` and objects of page 5 and `schema:birthDate`. COALESCE and IF inherit it from operands.],
 )
 
@@ -362,7 +362,7 @@ Compile `+` over a `?` or `*` path as `*`. Reject other nullable children of `+`
 #table(columns: (37%,1fr),
   table.header([Rows],[Encounter order]),
   [VALUES table],[Table position, preserved by FILTER, Project, Extend and DISTINCT],
-  [`NUMERIC4` default-graph scan of page 2, 6 or 7 under FILTER, Extend, Project and DISTINCT],[Quantity key, then subject key unless a sort key is the subject],
+  [`NUMERIC4` default-graph scan of page 2, 6 or 7 under FILTER, Extend, Project and DISTINCT],[Quantity key, then subject key unless a sort key is the subject. With S>1 the unscoped identity of the term follows each key.],
   [Complete SELECT result, also with DISTINCT, of one default-graph scan with a constant predicate under FILTER, Extend and Project. It projects copies of the object, which cannot hold a blank, and otherwise only a subject that is a sort key.],[Unbound, then IRIs by code points, then literals. Canonical `xsd:integer` literals in 0…2³⁰−1 come last, by value. Compare other literals by N-Triples spelling. V compares the released terms.],
   [Every projected column is a sort key holding only IRIs, plain strings or unbound],[None, because tied rows are identical],
 )
@@ -588,7 +588,7 @@ An overflow double has value `V=v·U`, family 15 and identity `2²³⁶+7·2¹²
 #table(columns: (26%,1fr),
   table.header([Aggregate],[Result]),
   [SUM, AVG],[Promote sums as addition. Divide by count for AVG using family 4 division.],
-  [MIN, MAX],[Extrema by order key. Among equal `xsd:boolean` values take the first VALUES position for MIN and the last for MAX. Among equal quantities take the least #col("COL-49") quantity key for MIN and the greatest for MAX.],
+  [MIN, MAX],[Extrema by order key. Among equal `xsd:boolean` values take the first VALUES position for MIN and the last for MAX. Among equal quantities take the least #col("COL-49") quantity key for MIN and the greatest for MAX. Break other ties by unscoped identity in the same way.],
   [SAMPLE],[First eligible row of a VALUES column],
   [GROUP_CONCAT],[Lexical forms in VALUES order. DISTINCT keeps the first occurrence.],
 )
@@ -601,14 +601,15 @@ Admit GROUP_CONCAT of a VALUES column under any filters and SAMPLE of one over a
   table.header([Rank class],[Terms],[Offset]),
   [R0, R1],[Unbound/error, blank],[0],
   [R2],[IRI],[Reversible payload],
-  [R3–R8],[Numeric, boolean, dateTime, date, simple string, tagged string],[2¹²⁶+value. For dateTime use 2¹²⁶+2·value, plus one if zoned.],
+  [R3–R6, R8],[Numeric, boolean, dateTime, date, tagged string],[2¹²⁶+value. For dateTime use 2¹²⁶+2·value, plus one if zoned.],
+  [R7],[Simple string],[Value],
 )
 
-Subject keys under #col("COL-49") replace the IRI offset.
+The offset of a live row MUST lie in 0…2²⁴⁰−1 if the key can be an IRI. With S>1 it MUST lie in 0…2¹⁰⁸−1 for R7 and, if the key cannot be an IRI, in 0…2¹²⁸−1. With S=1, subject keys under #col("COL-49") replace the IRI offset.
 
 #rid("EXACT-35") CONSTRUCT MUST allocate fresh template blanks per solution. Break ties by one bit per template triple in template order, 1 if the triple is produced, and by variable identities, using zeros on failure.
 
-#rid("EXACT-50") The relation MUST treat signed cells as this table states, in place of the second sentence of #col("COL-27") (nonzero codes precede `n` and are valid dates) and the slot addition of #col("COL-28"). Under CA1 the issuer attests that the identity, kind and value of each cell it signs agree, that each hashed term matches its preimage and that equal terms have equal #col("COL-49") subject and quantity keys.
+#rid("EXACT-50") The relation MUST treat signed cells as this table states, in place of the second sentence of #col("COL-27") (nonzero codes precede `n` and are valid dates) and the slot addition of #col("COL-28"). Under CA1 the issuer attests that the identity, kind and value of each cell it signs agree, that each hashed term matches its preimage and that its subject and quantity keys are those of #col("COL-49").
 
 #table(columns: (22%,1fr),
   table.header([Item],[Rule]),
@@ -882,7 +883,7 @@ EXACT-51 remains reserved after retirement.
 
 This section is non-normative.
 
-The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row and the identity of compared strings (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19").
+The initial draft dates from 16 December 2026. On 24 December 2026 #iri("urn:sparq:vcq:method:exact-g16:v2") with profile `algebra-bn254-v13` replaced #iri("urn:sparq:vcq:method:exact-g16:v1"), which is reserved and defined by this document at commit `3814be124c271c41cb33ac539ebf4fdb53679ad3`. It added public inputs, the fold, packed authorization digests, release records per row, #rref("EXACT-50") and Appendix E. On 28 December 2026 it took SPARQL 1.2 EBV, kind bits, the scope of minted blanks, zero codes for a false Date case, a snapshot digest of one permutation, the fold of the tail, three release words per cell and identities over family and value with S>1, direct comparison with a selected row, the identity of compared strings and the range of sort keys (#rref("EXACT-34")), the limit on nested Slice, MIN and MAX nodes (#rref("EXACT-9")) and shared coefficients in #rref("EXACT-19").
 
 = Appendix E. Status snapshots <sec-exact-snapshot>
 
@@ -919,5 +920,5 @@ This appendix is normative.
 
 #references((
   ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. `zksparql-security`.]),
-  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `46fca77a5`, in an unmerged pull request.]),
+  ("ENGINE", [The sparq project. `sparq-zk-exact` and `sparq-merkle-suite`, revision `5f75ad5f0`, in an unmerged pull request.]),
 ))

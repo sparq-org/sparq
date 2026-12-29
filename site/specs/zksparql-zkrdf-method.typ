@@ -1454,7 +1454,7 @@ precedes `frame(gdst)`.
 = Appendix B. Implementation status <sec-zkrdf-status>
 
 This section is non-normative. The crate `crates/sparq-zkrdf` and the adapter `proof-methods/answers` of the sparq repository
-implement the methods of Table 2 that are not superseded at sparq revision `b7061cd9a`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
+implement the methods of Table 2 that are not superseded at sparq revision `8a2cd2a91`, which has not merged. The main branch has all of them except compact matches. #cite("ZKSPARQL-IMPL") records entry points and tests.
 
 = Appendix C. Requirement index <sec-zkrdf-req-index>
 
