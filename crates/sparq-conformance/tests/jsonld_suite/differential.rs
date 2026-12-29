@@ -435,6 +435,14 @@ fn number_spellings_in_canonical_nquads() {
             "100000000000000000000 decimal",
         ),
         ("0.1", None, "1.0E-1 double", "1.0E-1 double"),
+        ("8.2", None, "8.2E0 double", "8.199999999999999E0 double"),
+        (
+            "9.95",
+            Some("decimal"),
+            "9.95E0 decimal",
+            "9.949999999999999E0 decimal",
+        ),
+        ("1e23", None, "1.0E23 double", "9.999999999999999E22 double"),
         ("-0.0", None, "0 integer", "0 integer"),
         ("-0.0", Some("double"), "0.0E0 double", "0.0E0 double"),
         (

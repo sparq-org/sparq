@@ -874,7 +874,9 @@ curl -H 'Accept: application/n-triples' https://solid.example/alice/profile/card
 
 The server reads UTF-8 JSON-LD with `sparq-jsonld`, resolving relative IRIs against
 the resource IRI and refusing remote contexts. Only default-graph triples enter
-the resource. Nested nodes can precede their links in re-serialised output.
+the resource. Nested nodes can precede their links in re-serialised output. An object with
+the same key twice is a `400`. A stored access control document that does not parse grants
+nothing.
 
 A JSON-LD body whose arrays and objects nest more than about 125 levels deep, or whose
 `@context` chains term definitions more than about 125 long (or holds an array of more than 128

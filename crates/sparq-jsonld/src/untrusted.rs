@@ -20,8 +20,11 @@
 //! `oxjsonld` holds everything that a top-level object expands to before it yields the first quad, so
 //! the check before parsing has to cover all of it. [`limited`] counts what the parser yields as
 //! well, which stops a top-level array early if that check fell short.
+//!
+//! This crate's own processor keeps its own limits. The Solid server still runs the check before it,
+//! so that a hostile document is refused before anything is expanded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::json::{JsonParseError, NestingCheck, MAX_UNTRUSTED_NESTING, NESTS_TOO_DEEPLY};
@@ -207,6 +210,54 @@ pub fn check_untrusted_jsonld_with_contexts(
     }
     expansion::check(&document, &contexts, &loaded, length, base_length).map_err(refused)?;
     Ok(cost)
+}
+
+const REPEATED_KEY: &str = "an object has the same key twice";
+
+/// Check that no object in a JSON text has the same key twice, comparing keys after their escapes.
+///
+/// JSON-LD does not allow it, but the parser of this crate keeps the last of the two, as most JSON
+/// parsers do. Run this where leaving out the other unnoticed would matter, as in access rules. It
+/// does not check the syntax any further than it has to, and holds only the keys of open objects.
+///
+/// # Errors
+///
+/// A [`JsonParseError`] at the end of the second key, or for a malformed string.
+pub fn check_unique_keys(bytes: &[u8]) -> Result<(), JsonParseError> {
+    let mut open: Vec<Option<HashSet<String>>> = Vec::new();
+    let mut at_key = false;
+    let mut pos = 0;
+    while let Some(&byte) = bytes.get(pos) {
+        match byte {
+            b'"' => {
+                let (string, end) = decode_string(bytes, pos)?;
+                pos = end;
+                if let (true, Some(Some(keys))) = (at_key, open.last_mut()) {
+                    if !keys.insert(string) {
+                        return Err(JsonParseError { message: REPEATED_KEY.to_owned(), position: pos });
+                    }
+                }
+                at_key = false;
+                continue;
+            }
+            b'{' => {
+                open.push(Some(HashSet::new()));
+                at_key = true;
+            }
+            b'[' => {
+                open.push(None);
+                at_key = false;
+            }
+            b'}' | b']' => {
+                open.pop();
+                at_key = false;
+            }
+            b',' => at_key = matches!(open.last(), Some(Some(_))),
+            _ => {}
+        }
+        pos += 1;
+    }
+    Ok(())
 }
 
 fn parse_bytes(bytes: &[u8]) -> Result<Value, JsonParseError> {
@@ -712,6 +763,25 @@ mod tests {
         // earlier one only adds edges.
         let doc = r#"{"@context":{"a":"http://e.example/","a":"b:x","b":"http://e.example/"}}"#;
         assert_eq!(check_untrusted_jsonld(doc.as_bytes()).unwrap().term_chain, 2);
+    }
+
+    #[test]
+    fn repeated_keys_are_found_in_every_object() {
+        for doc in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"@id":"urn:s","b":["a",{"a":"a","c":[],"\u0061":{}}]}"#,
+            r#"[{"a":{"b":{}},"c":"\"{","a":1}]"#,
+            r#"{"@context":{"t":"urn:t","t":"urn:u"}}"#,
+        ] {
+            assert_eq!(check_unique_keys(doc.as_bytes()).unwrap_err().message, REPEATED_KEY, "{doc}");
+        }
+        for doc in [
+            "",
+            r#"{"a":"a","b":["a","a",{"a":{"a":"b"}},{"a":1}],"A":"b","c":"},{\"a\":1"}"#,
+            r#""a""#,
+        ] {
+            assert_eq!(check_unique_keys(doc.as_bytes()), Ok(()), "{doc}");
+        }
     }
 
     #[test]

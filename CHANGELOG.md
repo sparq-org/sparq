@@ -66,17 +66,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loader, instead of `oxjsonld`. Documents give the same RDF as before, except where that parser
   departed from JSON-LD 1.1.
   - **Signatures:** the RDF of some numbers changes, so a signature that sparq made over one no
-    longer verifies, while one made as the specification says now does. These are whole numbers from
-    10^20 up to 10^21, which become an `xsd:integer`, and `xsd:double` values that need 16 or more
-    significant digits, which are rounded to a 64-bit float and then to 16 digits.
-  - **Solid documents** can also change where a relative IRI is resolved against an `@base` with `.`
-    or `..` segments, where a compact IRI uses a term that is no prefix, in `@type` maps with scoped
-    contexts, and at a blank node label that is not valid RDF, whose statements are now kept. A node
-    with two different `@index` values and a term that maps to no IRI are refused.
-    The nesting limit is about 125 levels instead of 128.
+    longer verifies, while one made as the specification says now does. Every number with a fraction
+    or an exponent, or typed as one, is now rounded to a 64-bit float and written with 15 digits
+    after the point, as JSON-LD requires. That changes some short ones too: `8.2` becomes
+    `8.199999999999999E0`. Whole numbers from 10^20 up to 10^21 become an `xsd:integer`. The members
+    of a JSON literal are sorted by UTF-16 code units, which matters only for keys with characters
+    above U+FFFF next to others from U+E000. Issue such credentials again.
+  - **Solid access control: check stored ACL and ACP documents in JSON-LD before you upgrade.** One
+    that is refused now grants nothing, its owner's access included. One that JSON-LD 1.1 reads
+    differently can grant more or less than before. In particular, `acl:origin` is no longer
+    `http://www.w3.org/ns/auth/acl#origin` when the context defines `acl` as an object without
+    `"@prefix": true`, and a rule without that property applies to every origin.
+  - **Solid documents, now refused:** an object with the same key twice, a node with two different
+    `@index` values, a term that maps to no IRI, a number too large for a 64-bit float, an
+    `@included` value that is not a node, a relative `@vocab` without a base, a `null` context after
+    a protected one, and some `@reverse` values. The nesting limit is about 125 levels instead of 128.
+  - **Solid documents, now read differently:** compact IRIs whose prefix is a term that is no prefix,
+    `.` and `..` segments in an `@base` or after `//`, `@type` maps with relative keys or scoped
+    contexts, an `@id` that is a term mapped to `null` or looks like a keyword, statements below a key
+    that maps to no IRI, and the numbers above. An invalid `@base` or blank node label no longer
+    drops or refuses statements.
   - Reading a stored JSON-LD document in another format can list its statements in another order.
 - **sparq-jsonld:** the number `-0.0` typed as `xsd:double` becomes `0.0E0`, as the specification says.
-
+  `untrusted::check_unique_keys` refuses a JSON text with a repeated key.
 - **sparq-server:** paused clients no longer keep superseded store generations in memory
   indefinitely while the store is being written. Materialised results release their generation
   before sending. A streamed JSON SELECT buffers a bounded remainder; if a larger one's client

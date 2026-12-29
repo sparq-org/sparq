@@ -92,7 +92,9 @@ TriG, N-Triples, N-Quads and N3. The check returns a `RecursionCost`; when remot
 check each and add their `total()`s, and check the document with
 `check_untrusted_jsonld_with_contexts`, which takes the context documents too.
 `json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
-arrives in pieces. The Solid/LWS server runs it on every JSON-LD document. The
+arrives in pieces. The Solid/LWS server runs the check on every JSON-LD document, ahead of this crate's
+processor, and `untrusted::check_unique_keys(bytes)`, which refuses an object with the same key twice
+(`Json::parse` keeps the last one). The
 `sparq-core` loaders, and with them the wasm ones, use this crate's processor and its limits instead.
 
 ### The four operations

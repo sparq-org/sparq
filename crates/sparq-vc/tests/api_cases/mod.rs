@@ -44,6 +44,34 @@ fn canonical(value: &Value) -> String {
     sparq_canon::canonicalize_quads_with::<Sha256>(&quads).unwrap()
 }
 
+/// The other tests sign with the conversion that the service verifies with. This one has the
+/// N-Quads written out: numbers as JSON-LD API §8.6 writes them, JSON literals as RFC 8785 does.
+#[test]
+fn numbers_and_json_literals_canonicalize_as_specified() {
+    let document = json!({
+        "@context": {
+            "id": "@id",
+            "score": "https://e.example/score",
+            "count": "https://e.example/count",
+            "data": {"@id": "https://e.example/data", "@type": "@json"}
+        },
+        "id": "urn:s",
+        "score": [8.2, 0.1, 1e23],
+        "count": 3,
+        "data": {"\u{1F41D}": 1, "\u{FF21}": 2.50, "a": [true, null]}
+    });
+    let expected = [
+        r#"<urn:s> <https://e.example/count> "3"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "<urn:s> <https://e.example/data> \"{\\\"a\\\":[true,null],\\\"\u{1F41D}\\\":1,\\\"\u{FF21}\\\":2.5}\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> .",
+        r#"<urn:s> <https://e.example/score> "1.0E-1"^^<http://www.w3.org/2001/XMLSchema#double> ."#,
+        r#"<urn:s> <https://e.example/score> "8.199999999999999E0"^^<http://www.w3.org/2001/XMLSchema#double> ."#,
+        r#"<urn:s> <https://e.example/score> "9.999999999999999E22"^^<http://www.w3.org/2001/XMLSchema#double> ."#,
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat();
+    assert_eq!(canonical(&document), expected);
+}
+
 struct TestSigner {
     key: ed25519_dalek::SigningKey,
     did: String,

@@ -194,6 +194,10 @@ pub fn parse_to_triples(
             // Check recursion and expansion work before parsing, including on wasm.
             sparq_jsonld::untrusted::check_untrusted_jsonld_with_base(body, base_iri.len())
                 .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
+            // The processor would keep the last of two equal keys. A rule that silently lost its
+            // `acl:origin` that way would apply more widely than its author wrote.
+            sparq_jsonld::untrusted::check_unique_keys(body)
+                .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
             let text = std::str::from_utf8(body)
                 .map_err(|e| ServerError::BadRequest(format!("invalid JSON-LD: {e}")))?;
             let quads = sparq_jsonld::quads::to_quads(
@@ -1128,6 +1132,22 @@ mod tests {
             serialize_triples(RdfFormat::JsonLd, &triples).unwrap(),
             expected.as_bytes()
         );
+    }
+
+    #[test]
+    fn jsonld_with_a_repeated_key_is_refused() {
+        let parse = |body: &str| {
+            parse_to_triples(RdfFormat::JsonLd, body.as_bytes(), "https://pod.example/.acl")
+        };
+        let rule = |second: &str| {
+            format!(
+                r##"{{"@id":"#r","http://www.w3.org/ns/auth/acl#origin":{{"@id":"https://a.example"}},
+                "{second}":"https://b.example"}}"##
+            )
+        };
+        assert!(parse(&rule("http://www.w3.org/ns/auth/acl#origin")).is_err());
+        assert!(parse(&rule(r"http://www.w3.org/ns/auth/acl#\u006frigin")).is_err());
+        assert_eq!(parse(&rule("urn:other")).unwrap().len(), 2);
     }
 
     #[test]
