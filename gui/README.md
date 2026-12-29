@@ -173,6 +173,22 @@ The **file ingest library** is a shared zero-server multi-file upload harness fo
 
 **UI layer** — `<Dropzone>` (standalone dashed panel + keyboard-accessible button), `<DropTarget>` (wraps children as a drop surface with a hover overlay), and `useFileDrop` (raw drag/drop wiring for custom affordances). All three consume the same `IngestResult` contract, so callers surface accepted and rejected files identically.
 
+## Completion in the SPARQL editor
+
+`WorkbenchSparqlEditor` offers variables of the query, prefixes, and the dataset's IRIs, found by
+IRI, local name or label. This works in Query, Plan, Graph view, the query builder, lens editors
+and the policy editor. The popup opens while a variable, prefixed name or IRI is being typed.
+Ctrl+Space or Alt+Down opens it to look up a term by the start of its label. Arrow keys
+choose, Enter or Tab inserts, Escape closes. Tab and Enter keep their editing meaning until an
+option is chosen. In forms, Tab moves to the next field when no option is chosen.
+
+`lib/sparql-completion.ts` decides what fits at the caret, `lib/dataset-terms.ts` keeps one
+completion index per state of the store, and the index itself is `TermCompletion` in the text wasm
+bundle, fetched by the first lookup. Both hosts use the same path, because both query the same
+in-tab store. The index covers the data as loaded: a term that occurs only in triples added by
+inference is not offered. Indexing runs on the page's own thread, so it is off above
+`MAX_INDEXED_QUADS`. Ctrl+Space and Alt+Down then say so.
+
 ## Reading an imported file again (`lib/local-files.ts`)
 
 The **workspace snapshot is the durable copy** of imported data in every browser. Where the browser
