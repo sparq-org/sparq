@@ -1,96 +1,49 @@
-// #3533: verifiable secret sharing without a trusted dealer. Design:
-// research/mpc-distributed-randomness-design.md §3 / §4a.
-//! Verifiable secret sharing (VSS): the owner of a value shares it, and the receivers check
-//! the sharing among themselves.
+// #3533, #6116. Design in research/mpc-distributed-randomness-design.md §3 and §4a.
+//! Checked sharing of an owner's values with a symmetric bivariate polynomial.
 //!
-//! With plain Shamir sharing a receiver sees one number and cannot tell whether the numbers
-//! sent to the others fit the same polynomial. This module is the bivariate scheme of
-//! Ben-Or, Goldwasser and Wigderson (STOC 1988) with a symmetric polynomial, used to
-//! **detect, localise and abort**. The party that shares a value is called the *owner* here.
-//! It is whoever holds the value, not a trusted third party.
+//! The `n` receivers have points `1..=n` and threshold `t = ⌊(n − 1)/2⌋`. For each secret
+//! `s` the owner draws a symmetric `F(x, y)` of degree at most `t` in each variable with
+//! `F(0, 0) = s`. Receiver `i` will use `f_i(0)` as its share, where `f_i(y) = F(i, y)`.
 //!
-//! ## The protocol
+//! 1. The owner broadcasts one salted commitment per pair `i < j`, covering `F(i, j)`
+//!    for **all** the values. It sends each receiver its rows of coefficients and just
+//!    the salts for its own pairs over a private channel.
+//! 2. Each receiver broadcasts acceptance if it got exactly `t + 1` coefficients per
+//!    value and every `f_i(j)` opens the corresponding commitment. Otherwise it broadcasts
+//!    a complaint with no details.
+//! 3. Only for one to `t` complaints, the owner broadcasts the complainants' rows and
+//!    salts. Everyone repeats the check. Each complainant takes the published row.
 //!
-//! There are `n` receivers at the points `1..=n`, and `t = ⌊(n − 1)/2⌋`. To share `s`, the
-//! owner draws a random symmetric polynomial `F(x, y)` of degree at most `t` in each
-//! variable with `F(0, 0) = s`.
+//! A missing or wrongly sized commitment list, more than `t` complaints, or a missing
+//! or invalid answer implicates the owner. A silent receiver is named separately and
+//! gets no answer. A single corrupted receiver can stop an honest owner's sharing only
+//! by withholding its verdict. [`run`] is the only place the simulated parties meet.
 //!
-//! 1. **Rows** (private, owner to each receiver). Receiver `i` gets the polynomial
-//!    `f_i(y) = F(i, y)` as exactly `t + 1` coefficients ([`Owner::row`],
-//!    [`Receiver::receive_row`]). A row of any other length is not a row.
-//! 2. **Cross-checks** (private, each pair of receivers). `i` sends `f_i(j)` to `j`. In an
-//!    honest sharing `f_i(j) = f_j(i)`, because `F` is symmetric.
-//! 3. **Verdicts** (broadcast). Every receiver names the peers whose value did not match, or
-//!    says that it holds no row ([`Verdict`]). If nobody complains, the share of receiver
-//!    `i` is `f_i(0) = F(i, 0)`, a point on the degree-`t` polynomial `F(x, 0)`.
-//! 4. **Evidence** (broadcast, only after a complaint). For each disputed pair `{i, j}`,
-//!    `i`, `j` and the owner broadcast what they hold at `F(i, j)`. Everybody computes the
-//!    same [`DisputeReport`] from the broadcasts, and the run aborts.
+//! ## Assumptions and guarantees
 //!
-//! Each step is a method on the state of **one** party, and its arguments are the messages
-//! that party receives. The types therefore show who sees what: [`Row`] and [`CrossCheck`]
-//! are private messages, and [`Verdict`], [`Testimony`] and [`OwnerAnswer`] are broadcasts.
-//! [`run`] plays all parties in one process and is the only place where they meet.
+//! Rounds are synchronous, with private authenticated channels and authenticated
+//! broadcast. At most `t` receivers are corrupted. An outside owner may also be corrupt.
+//! Secrecy and consistency rely on SHA-256 as a random oracle for hiding and binding.
+//! The rest of the argument is information-theoretic given fresh randomness.
 //!
-//! ## What it rests on
+//! Binding makes the honest rows agree at every pair. Interpolating any `t + 1` of them
+//! fixes one symmetric `F`, and each further honest row agrees with it at `t + 1` points.
+//! With an honest owner, `t` rows leave the secret free and the other commitments hide
+//! their openings. Only corrupted receivers can complain then, and they already have
+//! every row and salt that gets published. An honest complaint implies owner deviation.
 //!
-//! - **Channels.** Private, authenticated channels between the owner and each receiver and
-//!   between each two receivers; an authenticated broadcast channel; and synchronous rounds,
-//!   so that a missing message counts as missing for everybody. Nothing here builds these
-//!   channels. The simulation supplies them trivially, and [`crate::transport`] does not
-//!   carry these messages.
-//! - **Corruption.** At most `t` corrupted receivers, plus the owner. No computational
-//!   assumption is made beyond the quality of the owner's random numbers.
+//! Feldman and Pedersen commitments would need a group of order `p = 2^61 − 1`, too
+//! small for discrete-log security, or proofs linking a larger group to this field.
+//! Salted hashes avoid that machinery while introducing the assumption above.
 //!
-//! ## What it gives
-//!
-//! - **Secrecy.** With an honest owner, the messages that `t` receivers see have the same
-//!   distribution for every `s`: `t` rows of a random symmetric polynomial leave
-//!   `F(0, 0)` free. A cross-check from an honest receiver repeats a value that the
-//!   recipient can compute from its own row. Evidence is published only for a pair that one
-//!   of its own members complained about; with an honest owner such a pair has a corrupted
-//!   member, who already knows `F(i, j)`. A test computes this exactly for small `n`.
-//! - **Consistency.** If the run accepts, the shares of **all** honest receivers lie on one
-//!   polynomial of degree at most `t`, whatever the owner did. No honest pair complained, so
-//!   the rows of the honest receivers agree pairwise. There are at least `t + 1` of them,
-//!   and `t + 1` pairwise consistent rows of degree `t` fix a symmetric `F`; every further
-//!   honest row agrees with `F` at `t + 1` points and is therefore on it.
-//! - **Agreement on abort.** The decision is a function of broadcasts, so the honest
-//!   receivers accept together or abort together.
-//! - **Blame.** Two honest parties never dispute each other. So a disputed pair has **at
-//!   least one** corrupted member, and the report does not say which. A party is called
-//!   *proved* corrupted only if it broadcast nothing, broadcast something malformed or
-//!   contradicted itself, or if it is in dispute with more than `t` others, which cannot all
-//!   be corrupted. These conclusions fail if more than `t` receivers are corrupted.
-//!
-//! ## What it does not give
-//!
-//! - **No completion after a complaint**, at any `n`. One corrupted receiver can stop a run
-//!   by complaining, and is then in a disputed pair. With `n ≥ 3t + 1` the BGW protocol can
-//!   finish in spite of `t` corrupted parties; with `n = 2t + 1` that takes a different
-//!   scheme with an error probability. Neither is built. Under `t = ⌊(n − 1)/2⌋` only
-//!   `n = 2` and `n = 4` satisfy `n ≥ 3t + 1`.
-//! - **No check of the value.** An owner can share any field element. A bound on inputs is
-//!   checked by the owner on its own value, before it shares.
-//! - **No check of later steps.** A receiver can still send a wrong share when a value is
-//!   opened ([`crate::robust`]), or share a wrong number in a degree reduction.
-//! - With exactly `t` corrupted receivers and `n = 2t + 1`, the `t + 1` honest shares fit
-//!   some polynomial of degree `t` even without a check. The check matters when more
-//!   receivers are honest than that: then plain shares can disagree among honest parties.
-//!
-//! Discrete-logarithm commitments (Feldman, Pedersen) were not used. They need a group of
-//! prime order `p = 2^61 − 1`, which is too small for discrete logarithms to be hard, or a
-//! larger second group and proofs that link it to this field; and they would make secrecy or
-//! consistency computational. The bivariate scheme needs neither, at a cost of `O(n²)` field
-//! elements for each shared value.
-//!
-//! This code runs in one process and has had no external review (sq-qhy4).
+//! This checks neither the choice of input nor later uses of a share. The simulation
+//! runs in one process and has had no external review (sq-qhy4).
 
 use crate::field::Fp;
 use crate::partial::MpcError;
 use crate::rng::MpcRng;
 use crate::shamir::{eval_poly, Share};
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// The largest receiver count a sharing accepts.
@@ -110,7 +63,7 @@ pub(crate) struct VssParams {
     /// How many values the owner shares at once, each under its own polynomial.
     values: usize,
     /// Which receiver the owner is, or `None` for an owner that is not a receiver or whose
-    /// index the caller does not know. It only affects blame.
+    /// index the caller does not know. Used in the commitment and for attribution.
     owner: Option<u64>,
 }
 
@@ -140,8 +93,7 @@ impl VssParams {
         })
     }
 
-    /// The most values that one sharing carries. Each value takes a message between each two
-    /// parties, and this process holds all of them at once.
+    /// Bound the coefficient matrices and the private rows held in this process.
     pub(crate) fn max_values(n: usize) -> usize {
         MAX_VSS_MESSAGES / (n * n)
     }
@@ -149,60 +101,106 @@ impl VssParams {
     fn receivers(&self) -> std::ops::RangeInclusive<u64> {
         1..=self.n as u64
     }
+
+    fn peers(self, i: u64) -> impl Iterator<Item = u64> {
+        self.receivers().filter(move |&j| j != i)
+    }
+
+    fn pair_count(self) -> usize {
+        self.n * (self.n - 1) / 2
+    }
+
+    /// In order of the larger point, then the smaller one.
+    fn pairs(self) -> impl Iterator<Item = (u64, u64)> {
+        (2..=self.n as u64).flat_map(|j| (1..j).map(move |i| (i, j)))
+    }
 }
 
-/// Private, owner to receiver `i`: the coefficients of `f_i(y) = F(i, y)`, constant term
-/// first, one polynomial for each shared value.
-pub(crate) struct Row(Zeroizing<Vec<Vec<Fp>>>);
+/// There are `1 + … + (b − 2)` pairs before column `b`.
+fn pair_index(i: u64, j: u64) -> usize {
+    let (a, b) = (i.min(j), i.max(j));
+    ((b - 2) * (b - 1) / 2 + a - 1) as usize
+}
+
+/// One fresh seed per sharing. The raw words come from a separate call from the
+/// coefficient draws, which the exact distribution tests script as field elements.
+fn pair_salts(params: VssParams, rng: &mut dyn MpcRng) -> Zeroizing<Vec<[u8; 32]>> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    for word in seed.chunks_exact_mut(8) {
+        word.copy_from_slice(&rng.next_u64().to_be_bytes());
+    }
+    let mut salts = Zeroizing::new(Vec::with_capacity(params.pair_count()));
+    for (i, j) in params.pairs() {
+        let mut h = Sha256::new();
+        h.update(b"sparq-mpc/vss/salt/v1");
+        h.update(seed.as_slice());
+        h.update(i.to_be_bytes());
+        h.update(j.to_be_bytes());
+        salts.push(h.finalize().into());
+    }
+    salts
+}
+
+/// Owner broadcast, one digest in each position of [`VssParams::pairs`].
+pub(crate) struct Commitments(Vec<[u8; 32]>);
+
+/// Private to receiver `i`. Coefficients start at the constant term and salts
+/// follow the other receivers in increasing order.
+pub(crate) struct Row {
+    coefficients: Zeroizing<Vec<Vec<Fp>>>,
+    salts: Zeroizing<Vec<[u8; 32]>>,
+}
 
 impl Row {
-    /// Exactly `t + 1` coefficients for each value, so that a row cannot carry a polynomial
-    /// of a higher degree.
-    fn well_formed(&self, params: &VssParams) -> bool {
-        self.0.len() == params.values && self.0.iter().all(|p| p.len() == params.t + 1)
+    /// Both endpoints hash the same ordered pair. All integers and field elements
+    /// are eight bytes, big endian. Point zero stands for an outside owner.
+    fn commitment(&self, params: VssParams, i: u64, j: u64, salt: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"sparq-mpc/vss/commitment/v1");
+        for word in [
+            params.n as u64,
+            params.t as u64,
+            params.values as u64,
+            params.owner.unwrap_or(0),
+            i.min(j),
+            i.max(j),
+        ] {
+            h.update(word.to_be_bytes());
+        }
+        h.update(salt);
+        for polynomial in self.coefficients.iter() {
+            h.update(eval_poly(polynomial, Fp::new(j)).value().to_be_bytes());
+        }
+        h.finalize().into()
     }
 
-    fn at(&self, y: u64) -> Vec<Fp> {
-        self.0.iter().map(|p| eval_poly(p, Fp::new(y))).collect()
+    /// The same check on a private row and a published answer.
+    fn verifies(&self, params: VssParams, i: u64, commitments: &Commitments) -> bool {
+        self.coefficients.len() == params.values
+            && self.coefficients.iter().all(|p| p.len() == params.t + 1)
+            && self.salts.len() == params.n - 1
+            && params.peers(i).zip(self.salts.iter()).all(|(j, salt)| {
+                self.commitment(params, i, j, salt) == commitments.0[pair_index(i, j)]
+            })
     }
 }
 
-/// Private, receiver `i` to receiver `j`: `f_i(j)` for each shared value.
-#[derive(PartialEq, Eq)]
-pub(crate) struct CrossCheck(Zeroizing<Vec<Fp>>);
-
-/// Broadcast by every receiver after the cross-checks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Each receiver broadcasts just one bit.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The owner sent no row, or a malformed one.
-    NoRow,
-    /// The peers whose cross-check was missing or did not match. Empty means "accept".
-    Checked { mismatched: BTreeSet<u64> },
+    Accept,
+    Complain,
 }
 
-/// What one receiver holds about one disputed pair that it belongs to.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct PairEvidence {
-    /// Its own row at the peer's point.
-    held: Vec<Fp>,
-    /// The cross-check it received from the peer.
-    received: Option<Vec<Fp>>,
-}
-
-/// Broadcast by a receiver after a complaint: its evidence, by peer.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Testimony(BTreeMap<u64, PairEvidence>);
-
-/// Broadcast by the owner after a complaint: `F(i, j)` for every disputed pair `(i, j)`,
-/// `i < j`.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct OwnerAnswer(BTreeMap<(u64, u64), Vec<Fp>>);
+/// The owner's broadcast for one complainant.
+pub(crate) struct PublishedRow(Row);
 
 /// The party that shares values it holds.
 pub(crate) struct Owner {
     params: VssParams,
     /// One symmetric `(t + 1) × (t + 1)` coefficient matrix for each value, row by row.
     matrices: Zeroizing<Vec<Vec<Fp>>>,
+    salts: Zeroizing<Vec<[u8; 32]>>,
 }
 
 impl Owner {
@@ -236,574 +234,254 @@ impl Owner {
             }
             matrices.push(m);
         }
-        Ok(Owner { params, matrices })
+        let salts = pair_salts(params, rng);
+        Ok(Owner {
+            params,
+            matrices,
+            salts,
+        })
     }
 
-    /// Round 1: the private message for receiver `to`.
-    pub(crate) fn row(&self, to: u64) -> Row {
+    fn row(&self, to: u64) -> Row {
         let k = self.params.t + 1;
         let x = Fp::new(to);
-        Row(Zeroizing::new(
-            self.matrices
-                .iter()
-                .map(|m| {
-                    (0..k)
-                        .map(|b| {
-                            // Horner in x over column b.
-                            (0..k)
-                                .rev()
-                                .fold(Fp::zero(), |acc, a| acc.mul(x).add(m[a * k + b]))
-                        })
-                        .collect()
-                })
-                .collect(),
-        ))
+        let coefficients = self
+            .matrices
+            .iter()
+            .map(|m| {
+                (0..k)
+                    .map(|b| {
+                        // Horner in x over column b.
+                        (0..k)
+                            .rev()
+                            .fold(Fp::zero(), |acc, a| acc.mul(x).add(m[a * k + b]))
+                    })
+                    .collect()
+            })
+            .collect();
+        let salts = self
+            .params
+            .peers(to)
+            .map(|j| self.salts[pair_index(to, j)])
+            .collect();
+        Row {
+            coefficients: Zeroizing::new(coefficients),
+            salts: Zeroizing::new(salts),
+        }
     }
 
-    /// Round 4: publish `F(i, j)` for the disputed pairs, and only for those.
-    pub(crate) fn answer(&self, verdicts: &[Option<Verdict>]) -> OwnerAnswer {
-        let Complaints { pairs, .. } = Complaints::read(&self.params, verdicts);
-        OwnerAnswer(
-            pairs
-                .into_iter()
-                .map(|(i, j)| ((i, j), self.row(i).at(j)))
-                .collect(),
-        )
+    /// Round 1. Commit once per pair using the smaller endpoint's row.
+    fn commit_and_send(&self) -> (Commitments, Vec<Row>) {
+        let rows: Vec<_> = self.params.receivers().map(|i| self.row(i)).collect();
+        let commitments = self
+            .params
+            .pairs()
+            .zip(self.salts.iter())
+            .map(|((i, j), salt)| rows[i as usize - 1].commitment(self.params, i, j, salt))
+            .collect();
+        (Commitments(commitments), rows)
+    }
+
+    /// Round 3. Decide the limit before preparing even the first public row.
+    fn answer(&self, broadcasts: &Broadcasts) -> Vec<(u64, PublishedRow)> {
+        if broadcasts.commitments.is_none() || broadcasts.complaints.len() > self.params.t {
+            return Vec::new();
+        }
+        broadcasts
+            .complaints
+            .iter()
+            .map(|&i| (i, PublishedRow(self.row(i))))
+            .collect()
     }
 }
 
-/// Receiver `index` before it has received anything.
-pub(crate) struct Receiver {
-    params: VssParams,
-    index: u64,
+/// Public messages. Only a complete list of commitments is admitted. Answers are
+/// indexed by receiver so a silent receiver can never be mistaken for a complainant.
+struct Broadcasts {
+    commitments: Option<Commitments>,
+    complaints: Vec<u64>,
+    silent: Vec<u64>,
+    answers: Vec<Option<PublishedRow>>,
 }
 
-/// A receiver that has its row, or knows that it has none, and waits for the cross-checks.
-pub(crate) struct CheckingReceiver {
+impl Broadcasts {
+    fn owner_fault(&self, params: VssParams) -> Option<&'static str> {
+        let Some(commitments) = &self.commitments else {
+            return Some("missing or wrongly sized commitment list");
+        };
+        if self.complaints.len() > params.t {
+            return Some("more than t complaints");
+        }
+        for &i in &self.complaints {
+            let Some(answer) = &self.answers[i as usize - 1] else {
+                return Some("missing published row");
+            };
+            if !answer.0.verifies(params, i, commitments) {
+                return Some("invalid published row");
+            }
+        }
+        None
+    }
+
+    /// All receivers can decide from the broadcasts alone. An owner who also
+    /// withheld its verdict appears only once, before the other silent receivers.
+    fn check(&self, params: VssParams) -> Result<(), MpcError> {
+        let mut cheaters = Vec::new();
+        let mut reasons = Vec::new();
+        if let Some(fault) = self.owner_fault(params) {
+            let owner = match params.owner {
+                Some(i) => {
+                    cheaters.push(i);
+                    format!("party {i}")
+                }
+                None => "the owner".to_owned(),
+            };
+            reasons.push(format!("{owner} ({fault})"));
+        }
+        for &i in &self.silent {
+            if !cheaters.contains(&i) {
+                cheaters.push(i);
+                reasons.push(format!("party {i} (no verdict)"));
+            } else {
+                reasons[0].push_str(" and no verdict");
+            }
+        }
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(MpcError::Tampered {
+                detail: format!("verifiable sharing rejected due to {}", reasons.join(", ")),
+                cheaters,
+            })
+        }
+    }
+}
+
+struct Receiver {
     params: VssParams,
     index: u64,
     row: Option<Row>,
-}
-
-/// A receiver that has broadcast its verdict and waits for the others'.
-pub(crate) struct VotingReceiver {
-    params: VssParams,
-    index: u64,
-    row: Option<Row>,
-    received: BTreeMap<u64, CrossCheck>,
-    sent: Verdict,
-}
-
-/// How a receiver leaves the verdict round.
-pub(crate) enum Decision {
-    /// Nobody complained: this receiver's share of each value.
-    Accept(Vec<Share>),
-    /// Somebody complained. The sharing is dead; what is left is to say why.
-    Dispute(DisputingReceiver),
-}
-
-/// A receiver of a rejected sharing.
-pub(crate) struct DisputingReceiver {
-    params: VssParams,
-    index: u64,
-    row: Option<Row>,
-    received: BTreeMap<u64, CrossCheck>,
-    verdicts: Vec<Option<Verdict>>,
 }
 
 impl Receiver {
-    pub(crate) fn new(params: VssParams, index: u64) -> Self {
-        Receiver { params, index }
-    }
-
-    /// Round 1: take the row from the owner. `None` is a message that did not arrive.
-    pub(crate) fn receive_row(self, row: Option<Row>) -> CheckingReceiver {
-        let row = row.filter(|r| r.well_formed(&self.params));
-        CheckingReceiver {
-            params: self.params,
-            index: self.index,
-            row,
+    /// Round 2. A complaint says nothing about which check failed.
+    fn verdict(&self, commitments: Option<&Commitments>) -> Verdict {
+        match (&self.row, commitments) {
+            (Some(row), Some(c)) if row.verifies(self.params, self.index, c) => Verdict::Accept,
+            _ => Verdict::Complain,
         }
     }
-}
 
-impl CheckingReceiver {
-    /// Round 2: the private message for receiver `to`. Without a row there is none.
-    pub(crate) fn cross_check(&self, to: u64) -> Option<CrossCheck> {
-        self.row
+    /// Check every public answer and take the published row in preference to the
+    /// private one. The owner never needs to know which private checks failed.
+    fn finish(&self, broadcasts: &Broadcasts) -> Result<Vec<Share>, MpcError> {
+        broadcasts.check(self.params)?;
+        let row = broadcasts.answers[self.index as usize - 1]
             .as_ref()
-            .map(|r| CrossCheck(Zeroizing::new(r.at(to))))
-    }
-
-    /// Compare the cross-checks, by sender, with this receiver's own row, and state the
-    /// verdict to broadcast.
-    pub(crate) fn judge(self, mut received: BTreeMap<u64, CrossCheck>) -> VotingReceiver {
-        received.retain(|_, c| c.0.len() == self.params.values);
-        let sent = match &self.row {
-            None => Verdict::NoRow,
-            Some(row) => Verdict::Checked {
-                mismatched: self
-                    .params
-                    .receivers()
-                    .filter(|&peer| peer != self.index)
-                    .filter(|peer| received.get(peer).map(|c| &*c.0) != Some(&row.at(*peer)))
-                    .collect(),
-            },
-        };
-        VotingReceiver {
-            params: self.params,
-            index: self.index,
-            row: self.row,
-            received,
-            sent,
-        }
+            .map(|answer| &answer.0)
+            .or(self.row.as_ref());
+        Ok((0..self.params.values)
+            .map(|k| {
+                // Only a corrupt receiver could have accepted without a constant term.
+                // It can choose its own share. Use zero for that local choice.
+                let y = row
+                    .and_then(|r| r.coefficients.get(k))
+                    .and_then(|p| p.first())
+                    .copied()
+                    .unwrap_or_else(Fp::zero);
+                Share { x: self.index, y }
+            })
+            .collect())
     }
 }
 
-impl VotingReceiver {
-    /// Round 3: the broadcast.
-    pub(crate) fn verdict(&self) -> Verdict {
-        self.sent.clone()
-    }
-
-    /// Accept if and only if every receiver broadcast an empty complaint list.
-    pub(crate) fn decide(self, verdicts: &[Option<Verdict>]) -> Result<Decision, MpcError> {
-        if verdicts.len() != self.params.n
-            || verdicts[self.index as usize - 1].as_ref() != Some(&self.sent)
-        {
-            return Err(MpcError::Protocol(format!(
-                "verifiable sharing: the broadcast channel did not carry the verdict of party \
-                 {} as sent; aborting",
-                self.index
-            )));
-        }
-        let unanimous = verdicts
-            .iter()
-            .all(|v| matches!(v, Some(Verdict::Checked { mismatched }) if mismatched.is_empty()));
-        if !unanimous {
-            return Ok(Decision::Dispute(DisputingReceiver {
-                params: self.params,
-                index: self.index,
-                row: self.row,
-                received: self.received,
-                verdicts: verdicts.to_vec(),
-            }));
-        }
-        let row = self.row.ok_or_else(|| {
-            MpcError::Protocol(format!(
-                "verifiable sharing: party {} accepted without a row",
-                self.index
-            ))
-        })?;
-        Ok(Decision::Accept(
-            row.0
-                .iter()
-                .map(|p| Share {
-                    x: self.index,
-                    y: p[0],
-                })
-                .collect(),
-        ))
-    }
-}
-
-impl DisputingReceiver {
-    /// Round 4: publish this receiver's evidence on the disputed pairs that it belongs to,
-    /// and on no others.
-    pub(crate) fn testify(&self) -> Testimony {
-        let Complaints { pairs, .. } = Complaints::read(&self.params, &self.verdicts);
-        let Some(row) = &self.row else {
-            return Testimony(BTreeMap::new());
-        };
-        Testimony(
-            pairs
-                .into_iter()
-                .filter_map(|(i, j)| match self.index {
-                    x if x == i => Some(j),
-                    x if x == j => Some(i),
-                    _ => None,
-                })
-                .map(|peer| {
-                    let evidence = PairEvidence {
-                        held: row.at(peer),
-                        received: self.received.get(&peer).map(|c| c.0.to_vec()),
-                    };
-                    (peer, evidence)
-                })
-                .collect(),
-        )
-    }
-
-    /// Compute the report from the broadcasts alone.
-    pub(crate) fn report(
-        self,
-        testimonies: &[Option<Testimony>],
-        answer: Option<&OwnerAnswer>,
-    ) -> DisputeReport {
-        DisputeReport::compute(&self.params, &self.verdicts, testimonies, answer)
-    }
-}
-
-/// The public reading of the verdict round.
-struct Complaints {
-    /// Pairs `(i, j)`, `i < j`, in which one member complained about the other and both say
-    /// that they hold a row.
-    pairs: BTreeSet<(u64, u64)>,
-    /// Receivers that say they got no row.
-    without_row: BTreeSet<u64>,
-    /// Receivers that broadcast nothing, or a complaint that no honest receiver can make.
-    invalid: BTreeSet<u64>,
-}
-
-impl Complaints {
-    fn read(params: &VssParams, verdicts: &[Option<Verdict>]) -> Self {
-        let mut out = Complaints {
-            pairs: BTreeSet::new(),
-            without_row: BTreeSet::new(),
-            invalid: BTreeSet::new(),
-        };
-        let mut holders: BTreeMap<u64, &BTreeSet<u64>> = BTreeMap::new();
-        for (party, verdict) in params.receivers().zip(verdicts) {
-            match verdict {
-                Some(Verdict::NoRow) => {
-                    out.without_row.insert(party);
-                }
-                Some(Verdict::Checked { mismatched })
-                    if mismatched
-                        .iter()
-                        .all(|p| params.receivers().contains(p) && *p != party) =>
-                {
-                    holders.insert(party, mismatched);
-                }
-                _ => {
-                    out.invalid.insert(party);
-                }
-            }
-        }
-        for (&party, mismatched) in &holders {
-            for &peer in mismatched.iter() {
-                if holders.contains_key(&peer) {
-                    out.pairs.insert((party.min(peer), party.max(peer)));
-                }
-            }
-        }
-        out
-    }
-}
-
-/// A party named in a [`DisputeReport`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Party {
-    /// The owner of the shared value.
-    Owner,
-    /// The receiver at this point.
-    Receiver(u64),
-}
-
-impl std::fmt::Display for Party {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Party::Owner => write!(f, "the owner"),
-            Party::Receiver(x) => write!(f, "party {x}"),
-        }
-    }
-}
-
-/// Why a sharing was rejected, computed from broadcasts only. It contains no values.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DisputeReport {
-    owner: Option<u64>,
-    /// Pairs whose statements contradict each other. With at most `t` corrupted receivers,
-    /// each pair has at least one corrupted member.
-    pub(crate) disputed: BTreeSet<(Party, Party)>,
-    /// Parties that no honest behaviour explains, given at most `t` corrupted receivers.
-    pub(crate) proved: BTreeSet<Party>,
-}
-
-impl DisputeReport {
-    fn compute(
-        params: &VssParams,
-        verdicts: &[Option<Verdict>],
-        testimonies: &[Option<Testimony>],
-        answer: Option<&OwnerAnswer>,
-    ) -> Self {
-        let mut report = DisputeReport {
-            owner: params.owner,
-            disputed: BTreeSet::new(),
-            proved: BTreeSet::new(),
-        };
-        let complaints = Complaints::read(params, verdicts);
-        for &party in &complaints.invalid {
-            report.prove(Party::Receiver(party));
-        }
-        for &party in &complaints.without_row {
-            report.dispute(Party::Owner, Party::Receiver(party));
-        }
-        let evidence = |party: u64, peer: u64| {
-            testimonies
-                .get(party as usize - 1)
-                .and_then(Option::as_ref)
-                .and_then(|t| t.0.get(&peer))
-                .filter(|e| e.held.len() == params.values)
-        };
-        let complained = |party: u64, peer: u64| {
-            matches!(
-                verdicts.get(party as usize - 1),
-                Some(Some(Verdict::Checked { mismatched })) if mismatched.contains(&peer)
-            )
-        };
-        for &(i, j) in &complaints.pairs {
-            let owners = answer
-                .and_then(|a| a.0.get(&(i, j)))
-                .filter(|v| v.len() == params.values);
-            if owners.is_none() {
-                report.prove(Party::Owner);
-            }
-            for (party, peer) in [(i, j), (j, i)] {
-                let Some(mine) = evidence(party, peer) else {
-                    report.prove(Party::Receiver(party));
-                    continue;
-                };
-                // The complaint and the evidence must tell the same story.
-                if complained(party, peer) != (mine.received.as_ref() != Some(&mine.held)) {
-                    report.prove(Party::Receiver(party));
-                }
-                if owners.is_some_and(|v| *v != mine.held) {
-                    report.dispute(Party::Owner, Party::Receiver(party));
-                }
-                if let Some(theirs) = evidence(peer, party) {
-                    if mine.received.as_ref() != Some(&theirs.held) {
-                        report.dispute(Party::Receiver(party), Party::Receiver(peer));
-                    }
-                }
-            }
-        }
-        report.prove_by_count(params);
-        report
-    }
-
-    /// An owner that is also a receiver is one party, not two.
-    fn same(&self, p: Party) -> Party {
-        match (p, self.owner) {
-            (Party::Receiver(x), Some(o)) if x == o => Party::Owner,
-            _ => p,
-        }
-    }
-
-    fn prove(&mut self, p: Party) {
-        let p = self.same(p);
-        self.proved.insert(p);
-    }
-
-    fn dispute(&mut self, a: Party, b: Party) {
-        let (a, b) = (self.same(a), self.same(b));
-        if a == b {
-            // A party that disagrees with itself.
-            self.proved.insert(a);
-        } else {
-            self.disputed.insert((a.min(b), a.max(b)));
-        }
-    }
-
-    /// An honest party is only ever in dispute with corrupted ones. An owner outside the
-    /// receivers is not one of the `t`, so it does not count towards them.
-    fn prove_by_count(&mut self, params: &VssParams) {
-        let parties: BTreeSet<Party> = self.disputed.iter().flat_map(|&(a, b)| [a, b]).collect();
-        for p in parties {
-            let opponents = self
-                .disputed
-                .iter()
-                .filter_map(|&(a, b)| match p {
-                    x if x == a => Some(b),
-                    x if x == b => Some(a),
-                    _ => None,
-                })
-                .filter(|q| *q != Party::Owner || self.owner.is_some())
-                .count();
-            if opponents > params.t {
-                self.proved.insert(p);
-            }
-        }
-    }
-
-    /// The abort. `cheaters` lists the receivers that are proved corrupted; the disputed
-    /// pairs are in the text, because no single member of them can be named.
-    pub(crate) fn into_error(self) -> MpcError {
-        let owner = match self.owner {
-            Some(o) => format!("party {o}"),
-            None => "the owner".to_string(),
-        };
-        let name = |p: &Party| match p {
-            Party::Owner => owner.clone(),
-            other => other.to_string(),
-        };
-        let pairs: Vec<String> = self
-            .disputed
-            .iter()
-            .map(|(a, b)| format!("{{{}, {}}}", name(a), name(b)))
-            .collect();
-        let proved: Vec<String> = self.proved.iter().map(name).collect();
-        MpcError::Tampered {
-            detail: format!(
-                "verifiable sharing by {owner} rejected; disputed pairs, each with at least one \
-                 corrupted member: [{}]; proved corrupted: [{}] (both assume at most t corrupted \
-                 parties)",
-                pairs.join(", "),
-                proved.join(", ")
-            ),
-            cheaters: self
-                .proved
-                .iter()
-                .filter_map(|p| match p {
-                    Party::Receiver(x) => Some(*x),
-                    Party::Owner => self.owner,
-                })
-                .collect(),
-        }
-    }
-}
-
-/// The channels between the parties. Every method hands on one message; `None` is a message
-/// that was not sent.
-///
-/// [`IdealWire`] delivers everything unchanged. The tests replace what corrupted parties
-/// send, which is all that a corrupted party can do to the others. A broadcast passes
-/// through once, so every receiver gets the same one.
+/// Each broadcast passes through once. A missing message is `None`.
 pub(crate) trait Wire {
-    fn row(&mut self, _to: u64, message: Row) -> Option<Row> {
+    fn commitments(&mut self, message: Commitments) -> Option<Commitments> {
         Some(message)
     }
-    fn cross_check(
-        &mut self,
-        _from: u64,
-        _to: u64,
-        message: Option<CrossCheck>,
-    ) -> Option<CrossCheck> {
-        message
+    fn row(&mut self, _to: u64, message: Row) -> Option<Row> {
+        Some(message)
     }
     fn verdict(&mut self, _from: u64, message: Verdict) -> Option<Verdict> {
         Some(message)
     }
-    fn testimony(&mut self, _from: u64, message: Testimony) -> Option<Testimony> {
-        Some(message)
-    }
-    fn answer(&mut self, message: OwnerAnswer) -> Option<OwnerAnswer> {
+    fn answer(&mut self, _for_receiver: u64, message: PublishedRow) -> Option<PublishedRow> {
         Some(message)
     }
 }
 
-/// Private and authenticated channels, and a broadcast channel, that never fail.
+/// The honest channels deliver each message unchanged.
 pub(crate) struct IdealWire;
 
 impl Wire for IdealWire {}
 
-/// Why [`play`] returned no shares.
-enum Abort {
-    /// The receivers rejected the sharing.
-    Rejected(DisputeReport),
-    /// The simulation itself was used wrongly.
-    Protocol(MpcError),
-}
-
-impl From<MpcError> for Abort {
-    fn from(e: MpcError) -> Self {
-        Abort::Protocol(e)
-    }
-}
-
-/// Play one sharing for all parties. Returns, for each value, the shares of the receivers
-/// `1..=n` in order, or the abort that every receiver computes.
+/// Play one sharing. Only this function sees all the parties' private states.
 pub(crate) fn run(owner: &Owner, wire: &mut dyn Wire) -> Result<Vec<Vec<Share>>, MpcError> {
-    play(owner, wire).map_err(|abort| match abort {
-        Abort::Rejected(report) => report.into_error(),
-        Abort::Protocol(e) => e,
-    })
-}
-
-fn play(owner: &Owner, wire: &mut dyn Wire) -> Result<Vec<Vec<Share>>, Abort> {
     let params = owner.params;
-    let checking: Vec<CheckingReceiver> = params
+    let (commitments, rows) = owner.commit_and_send();
+    let commitments = wire
+        .commitments(commitments)
+        .filter(|c| c.0.len() == params.pair_count());
+    let receivers: Vec<_> = params
         .receivers()
-        .map(|i| Receiver::new(params, i).receive_row(wire.row(i, owner.row(i))))
+        .zip(rows)
+        .map(|(index, row)| Receiver {
+            params,
+            index,
+            row: wire.row(index, row),
+        })
         .collect();
 
-    let mut inboxes: Vec<BTreeMap<u64, CrossCheck>> =
-        params.receivers().map(|_| BTreeMap::new()).collect();
-    for sender in &checking {
-        for to in params.receivers().filter(|&to| to != sender.index) {
-            if let Some(c) = wire.cross_check(sender.index, to, sender.cross_check(to)) {
-                inboxes[to as usize - 1].insert(sender.index, c);
-            }
+    let mut broadcasts = Broadcasts {
+        commitments,
+        complaints: Vec::new(),
+        silent: Vec::new(),
+        answers: params.receivers().map(|_| None).collect(),
+    };
+    for receiver in &receivers {
+        let i = receiver.index;
+        match wire.verdict(i, receiver.verdict(broadcasts.commitments.as_ref())) {
+            Some(Verdict::Accept) => {}
+            Some(Verdict::Complain) => broadcasts.complaints.push(i),
+            None => broadcasts.silent.push(i),
         }
     }
 
-    let voting: Vec<VotingReceiver> = checking
-        .into_iter()
-        .zip(inboxes)
-        .map(|(r, inbox)| r.judge(inbox))
-        .collect();
-    let verdicts: Vec<Option<Verdict>> = voting
-        .iter()
-        .map(|r| wire.verdict(r.index, r.verdict()))
-        .collect();
-
-    let mut accepted: Vec<Vec<Share>> = vec![Vec::with_capacity(params.n); params.values];
-    let mut disputing = Vec::new();
-    for (mut receiver, on_air) in voting.into_iter().zip(&verdicts) {
-        // A corrupted receiver's verdict is whatever it broadcast.
-        let Some(v) = on_air else { continue };
-        receiver.sent = v.clone();
-        match receiver.decide(&verdicts)? {
-            Decision::Accept(shares) => {
-                for (sharing, share) in accepted.iter_mut().zip(shares) {
-                    sharing.push(share);
-                }
-            }
-            Decision::Dispute(d) => disputing.push(d),
+    for (i, answer) in owner.answer(&broadcasts) {
+        broadcasts.answers[i as usize - 1] = wire.answer(i, answer);
+    }
+    let mut sharings = vec![Vec::with_capacity(params.n); params.values];
+    for receiver in receivers {
+        for (sharing, share) in sharings.iter_mut().zip(receiver.finish(&broadcasts)?) {
+            sharing.push(share);
         }
     }
-    if disputing.is_empty() && verdicts.iter().all(Option::is_some) {
-        return Ok(accepted);
-    }
-
-    let mut testimonies: Vec<Option<Testimony>> = vec![None; params.n];
-    for d in &disputing {
-        testimonies[d.index as usize - 1] = wire.testimony(d.index, d.testify());
-    }
-    let answer = wire.answer(owner.answer(&verdicts));
-    let mut reports = disputing
-        .into_iter()
-        .map(|d| d.report(&testimonies, answer.as_ref()));
-    let first = reports.next().ok_or_else(|| {
-        MpcError::Protocol("verifiable sharing: no receiver reached a decision".into())
-    })?;
-    if reports.any(|r| r != first) {
-        return Err(Abort::Protocol(MpcError::Protocol(
-            "verifiable sharing: two receivers computed different reports; aborting".into(),
-        )));
-    }
-    Err(Abort::Rejected(first))
+    Ok(sharings)
 }
 
-/// Tools for exact statements about what a set of parties sees. Everything a party receives
-/// is a linear function of the secrets and the random numbers, so its matrix describes the
-/// whole distribution.
+/// Exact statements about the linear field elements in receivers' rows. Salts and
+/// hashes of unopened pairs are outside this statement. Hiding there relies on SHA-256.
 #[cfg(test)]
 pub(crate) mod exact {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// Returns the given field elements in order, then zeros.
+    /// Script just the field draws. A salt seed consumes no coefficients.
     pub(crate) struct Scripted(pub(crate) std::vec::IntoIter<Fp>);
 
     impl MpcRng for Scripted {
         fn next_u64(&mut self) -> u64 {
-            self.0.next().map_or(0, Fp::value)
+            0
+        }
+
+        fn next_fp(&mut self) -> Fp {
+            self.0.next().unwrap_or_else(Fp::zero)
         }
     }
 
-    /// Records every private message that a member of `corrupted` receives.
+    /// The coefficients received by members of `corrupted`.
     pub(crate) struct Recorder {
         pub(crate) corrupted: Vec<u64>,
         pub(crate) seen: Rc<RefCell<Vec<Fp>>>,
@@ -812,88 +490,102 @@ pub(crate) mod exact {
     impl Wire for Recorder {
         fn row(&mut self, to: u64, message: Row) -> Option<Row> {
             if self.corrupted.contains(&to) {
-                self.seen.borrow_mut().extend(message.0.iter().flatten());
+                self.seen
+                    .borrow_mut()
+                    .extend(message.coefficients.iter().flatten());
             }
             Some(message)
         }
-        fn cross_check(
-            &mut self,
-            _from: u64,
-            to: u64,
-            message: Option<CrossCheck>,
-        ) -> Option<CrossCheck> {
-            if let (true, Some(m)) = (self.corrupted.contains(&to), &message) {
-                self.seen.borrow_mut().extend(m.0.iter());
-            }
-            message
-        }
     }
 
-    /// The first number in a row: the receiver's share of the first value.
+    /// The receiver's share of the first value.
     pub(crate) fn first_share(row: &Row) -> Fp {
-        row.0[0][0]
+        row.coefficients[0][0]
     }
 
-    /// One wrong message of a corrupted owner or receiver.
+    /// What one corrupted owner or receiver does wrong in one sharing.
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum Deviation {
-        /// The owner sends this receiver a row that does not fit the others.
+        /// The owner sends this receiver a row that does not fit its commitments.
         WrongRow(u64),
-        /// The owner sends this receiver a polynomial of a higher degree.
+        /// The owner sends this receiver polynomials of a higher degree.
         LongRow(u64),
         /// The owner sends this receiver nothing.
         NoRow(u64),
-        /// The first receiver sends the second one a wrong cross-check.
-        WrongCheck(u64, u64),
-        /// The first receiver sends the second one no cross-check.
-        NoCheck(u64, u64),
-        /// The first receiver complains about the second without a reason.
-        Complaint(u64, u64),
+        /// The owner sends this receiver a wrong salt.
+        WrongSalt(u64),
+        /// This receiver complains without a reason.
+        Complaint(u64),
+        /// The owner broadcasts no commitments.
+        NoCommitments,
+        /// The owner broadcasts a wrong commitment for the first pair.
+        WrongCommitment,
+        /// The owner sends this receiver nothing and does not answer its complaint.
+        NoAnswer(u64),
+        /// The owner sends this receiver a wrong row and publishes the same one.
+        WrongAnswer(u64),
         /// This receiver broadcasts no verdict.
         NoVerdict(u64),
     }
 
+    impl Deviation {
+        /// The owner's answer makes up for these, and the sharing is accepted.
+        pub(crate) fn is_repaired(self) -> bool {
+            use Deviation::*;
+            matches!(
+                self,
+                WrongRow(_) | LongRow(_) | NoRow(_) | WrongSalt(_) | Complaint(_)
+            )
+        }
+    }
+
+    pub(crate) fn shift(row: &mut Row) {
+        for p in row.coefficients.iter_mut() {
+            p[0] = p[0].add(Fp::one());
+        }
+    }
+
     impl Wire for Deviation {
-        fn row(&mut self, to: u64, mut message: Row) -> Option<Row> {
-            match *self {
-                Deviation::WrongRow(x) if x == to => {
-                    for p in message.0.iter_mut() {
-                        p[0] = p[0].add(Fp::one());
-                    }
-                }
-                Deviation::LongRow(x) if x == to => {
-                    message.0.iter_mut().for_each(|p| p.push(Fp::one()));
-                }
-                Deviation::NoRow(x) if x == to => return None,
+        fn commitments(&mut self, mut message: Commitments) -> Option<Commitments> {
+            match self {
+                Deviation::NoCommitments => return None,
+                Deviation::WrongCommitment => message.0[0][0] ^= 1,
                 _ => {}
             }
             Some(message)
         }
-        fn cross_check(
-            &mut self,
-            from: u64,
-            to: u64,
-            mut message: Option<CrossCheck>,
-        ) -> Option<CrossCheck> {
+
+        fn row(&mut self, to: u64, mut message: Row) -> Option<Row> {
             match *self {
-                Deviation::WrongCheck(a, b) if (a, b) == (from, to) => {
-                    for x in message.iter_mut().flat_map(|m| m.0.iter_mut()) {
-                        *x = x.add(Fp::one());
-                    }
+                Deviation::WrongRow(x) | Deviation::WrongAnswer(x) if x == to => {
+                    shift(&mut message)
                 }
-                Deviation::NoCheck(a, b) if (a, b) == (from, to) => return None,
+                Deviation::LongRow(x) if x == to => {
+                    let longer = message.coefficients.iter_mut();
+                    longer.for_each(|p| p.push(Fp::one()));
+                }
+                Deviation::NoRow(x) | Deviation::NoAnswer(x) if x == to => return None,
+                Deviation::WrongSalt(x) if x == to => message.salts[0][0] ^= 1,
                 _ => {}
             }
-            message
+            Some(message)
         }
+
         fn verdict(&mut self, from: u64, message: Verdict) -> Option<Verdict> {
             match *self {
-                Deviation::Complaint(a, b) if a == from => Some(Verdict::Checked {
-                    mismatched: BTreeSet::from([b]),
-                }),
-                Deviation::NoVerdict(a) if a == from => None,
+                Deviation::Complaint(x) if x == from => Some(Verdict::Complain),
+                Deviation::NoVerdict(x) if x == from => None,
                 _ => Some(message),
             }
+        }
+
+        fn answer(&mut self, to: u64, mut message: PublishedRow) -> Option<PublishedRow> {
+            match *self {
+                Deviation::NoAnswer(x) if x == to => return None,
+                Deviation::WrongAnswer(x) if x == to => shift(&mut message.0),
+                _ => {}
+            }
+            Some(message)
         }
     }
 
@@ -954,82 +646,16 @@ pub(crate) mod exact {
 
 #[cfg(test)]
 mod tests {
-    use super::exact::{matrix, rank, subsets, Scripted};
+    use super::exact::{matrix, rank, shift, subsets, Deviation, Recorder, Scripted};
     use super::*;
     use crate::rng::InsecureTestRng;
     use crate::robust::reconstruct_strict;
-
-    /// What corrupted parties do instead of following the protocol. Unset means honest.
-    #[derive(Default)]
-    #[allow(clippy::type_complexity)]
-    struct Cheat<'a> {
-        row: Option<Box<dyn FnMut(u64, Row) -> Option<Row> + 'a>>,
-        cross: Option<Box<dyn FnMut(u64, u64, CrossCheck) -> Option<CrossCheck> + 'a>>,
-        verdict: Option<Box<dyn FnMut(u64, Verdict) -> Option<Verdict> + 'a>>,
-        testimony: Option<Box<dyn FnMut(u64, Testimony) -> Option<Testimony> + 'a>>,
-        answer: Option<Box<dyn FnMut(OwnerAnswer) -> Option<OwnerAnswer> + 'a>>,
-    }
-
-    impl Wire for Cheat<'_> {
-        fn row(&mut self, to: u64, m: Row) -> Option<Row> {
-            match &mut self.row {
-                Some(f) => f(to, m),
-                None => Some(m),
-            }
-        }
-        fn cross_check(&mut self, from: u64, to: u64, m: Option<CrossCheck>) -> Option<CrossCheck> {
-            match &mut self.cross {
-                Some(f) => m.and_then(|m| f(from, to, m)),
-                None => m,
-            }
-        }
-        fn verdict(&mut self, from: u64, m: Verdict) -> Option<Verdict> {
-            match &mut self.verdict {
-                Some(f) => f(from, m),
-                None => Some(m),
-            }
-        }
-        fn testimony(&mut self, from: u64, m: Testimony) -> Option<Testimony> {
-            match &mut self.testimony {
-                Some(f) => f(from, m),
-                None => Some(m),
-            }
-        }
-        fn answer(&mut self, m: OwnerAnswer) -> Option<OwnerAnswer> {
-            match &mut self.answer {
-                Some(f) => f(m),
-                None => Some(m),
-            }
-        }
-    }
+    use std::collections::BTreeSet;
 
     fn owner_of(n: usize, secrets: &[u64], who: Option<u64>, seed: u64) -> Owner {
         let params = VssParams::new(n, secrets.len(), who).unwrap();
         let secrets: Vec<Fp> = secrets.iter().map(|&s| Fp::new(s)).collect();
         Owner::new(params, &secrets, &mut InsecureTestRng::new(seed)).unwrap()
-    }
-
-    fn rejected(owner: &Owner, mut wire: Cheat<'_>) -> DisputeReport {
-        match play(owner, &mut wire) {
-            Err(Abort::Rejected(report)) => report,
-            Err(Abort::Protocol(e)) => panic!("expected a rejection, got {e}"),
-            Ok(_) => panic!("expected a rejection, but the sharing was accepted"),
-        }
-    }
-
-    fn pairs(list: &[(Party, Party)]) -> BTreeSet<(Party, Party)> {
-        list.iter().copied().collect()
-    }
-
-    const O: Party = Party::Owner;
-    fn r(x: u64) -> Party {
-        Party::Receiver(x)
-    }
-
-    fn complain(about: &[u64]) -> Verdict {
-        Verdict::Checked {
-            mismatched: about.iter().copied().collect(),
-        }
     }
 
     #[test]
@@ -1046,6 +672,45 @@ mod tests {
         }
     }
 
+    /// One seed for the whole sharing, drawn separately from the coefficients.
+    #[test]
+    fn the_owner_commits_to_every_value_at_both_endpoints() {
+        struct Draws {
+            raw: u64,
+            field: u64,
+        }
+        impl MpcRng for Draws {
+            fn next_u64(&mut self) -> u64 {
+                self.raw += 1;
+                self.raw
+            }
+            fn next_fp(&mut self) -> Fp {
+                self.field += 1;
+                Fp::new(self.field)
+            }
+        }
+
+        let params = VssParams::new(3, 2, Some(2)).unwrap();
+        let mut draws = Draws { raw: 0, field: 1 };
+        let owner = Owner::new(params, &[Fp::new(7), Fp::new(11)], &mut draws).unwrap();
+        assert_eq!((draws.raw, draws.field), (4, 5));
+        let (commitments, rows) = owner.commit_and_send();
+        assert_eq!(commitments.0.len(), 3);
+        assert!(rows.iter().all(|row| row.salts.len() == 2));
+        // Pair (2, 3) uses the last salt at each endpoint, with seed words 1..=4.
+        // The polynomials 7 + 2(x+y) + 3xy and 11 + 4(x+y) + 5xy give 35 and 61.
+        let hex = |word: &[u8; 32]| word.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(rows[1].salts[1], rows[2].salts[1]);
+        assert_eq!(
+            hex(&rows[1].salts[1]),
+            "2bc9fcc2f3240ca7b7e5df5dc11175ad7f11a2e71c0901a101a534bf10c5fb3b"
+        );
+        assert_eq!(
+            hex(&commitments.0[2]),
+            "9622b5a731993db60726042d119c0c8130a1022ff3d26abf3b6a2c4a352738a3"
+        );
+    }
+
     /// The degree is `t` and not less: `t` shares do not fix the value.
     #[test]
     fn the_sharing_has_full_degree() {
@@ -1055,502 +720,25 @@ mod tests {
         }
     }
 
-    /// An owner that gives one receiver a row of another polynomial. Plain Shamir receivers
-    /// could not see this, and two quorums would open two values.
-    #[test]
-    fn inconsistent_rows_are_rejected_and_blamed_on_the_owner_or_the_receiver() {
-        let honest = owner_of(5, &[7], None, 1);
-        let other = owner_of(5, &[8], None, 2);
-        let report = rejected(
-            &honest,
-            Cheat {
-                row: Some(Box::new(|to, m| {
-                    Some(if to == 2 { other.row(to) } else { m })
-                })),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(report.disputed, pairs(&[(O, r(2))]));
-        assert!(report.proved.is_empty(), "one dispute proves nothing");
-
-        // The shares themselves: quorums {1, 2, 3} and {3, 4, 5} disagree.
-        let shares: Vec<Share> = (1..=5)
-            .map(|x| Share {
-                x,
-                y: if x == 2 { &other } else { &honest }.row(x).0[0][0],
-            })
-            .collect();
-        assert_ne!(
-            reconstruct_strict(&shares[..3], 2).unwrap(),
-            reconstruct_strict(&shares[2..], 2).unwrap()
-        );
-    }
-
-    /// Rows that put the shares on a polynomial of degree `t + 1`, in the shape of proper
-    /// rows.
-    #[test]
-    fn shares_of_too_high_degree_are_rejected() {
-        for n in [3usize, 4, 5, 6, 7] {
-            let t = (n - 1) / 2;
-            let report = rejected(
-                &owner_of(n, &[7], None, 1),
-                Cheat {
-                    row: Some(Box::new(move |to, mut m| {
-                        let bump = Fp::new(to).pow_vartime(t as u64 + 1);
-                        m.0[0][0] = m.0[0][0].add(bump);
-                        Some(m)
-                    })),
-                    ..Cheat::default()
-                },
-            );
-            // The owner contradicts every receiver, which is more than t of them.
-            assert_eq!(report.proved, [O].into(), "n = {n}");
-        }
-    }
-
-    /// A row that is itself of too high degree, or too short, is no row.
-    #[test]
-    fn a_row_of_the_wrong_length_is_rejected() {
-        for longer in [true, false] {
-            let report = rejected(
-                &owner_of(5, &[7, 8], Some(1), 1),
-                Cheat {
-                    row: Some(Box::new(move |to, mut m| {
-                        if to == 4 && longer {
-                            m.0[1].push(Fp::zero());
-                        } else if to == 4 {
-                            m.0[1].pop();
-                        }
-                        Some(m)
-                    })),
-                    ..Cheat::default()
-                },
-            );
-            assert_eq!(report.disputed, pairs(&[(O, r(4))]));
-        }
-    }
-
-    /// The report cannot tell who lied in a cross-check: the sender that sent a wrong value,
-    /// or the receiver that claims it got one.
-    #[test]
-    fn a_lie_in_the_cross_check_names_the_pair_and_not_the_liar() {
-        let owner = owner_of(5, &[7], None, 1);
-        let shift = |m: &mut CrossCheck| m.0[0] = m.0[0].add(Fp::one());
-        let sender_lies = rejected(
-            &owner,
-            Cheat {
-                cross: Some(Box::new(|from, to, mut m| {
-                    if (from, to) == (3, 1) {
-                        shift(&mut m);
-                    }
-                    Some(m)
-                })),
-                ..Cheat::default()
-            },
-        );
-        let receiver_lies = rejected(
-            &owner,
-            Cheat {
-                verdict: Some(Box::new(|from, v| {
-                    Some(if from == 1 { complain(&[3]) } else { v })
-                })),
-                testimony: Some(Box::new(|from, mut t| {
-                    if from == 1 {
-                        let e = t.0.get_mut(&3).unwrap();
-                        e.received = Some(vec![e.held[0].add(Fp::one())]);
-                    }
-                    Some(t)
-                })),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(sender_lies.disputed, pairs(&[(r(1), r(3))]));
-        assert!(sender_lies.proved.is_empty());
-        assert_eq!(sender_lies, receiver_lies);
-    }
-
-    /// A complaint that its own evidence does not support convicts the complainer.
-    #[test]
-    fn an_unsupported_complaint_proves_its_author_corrupted() {
-        let owner = owner_of(5, &[7], None, 1);
-        let report = rejected(
-            &owner,
-            Cheat {
-                verdict: Some(Box::new(|from, v| {
-                    Some(if from == 1 { complain(&[3]) } else { v })
-                })),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(report.proved, [r(1)].into());
-        assert!(report.disputed.is_empty());
-        // So does a complaint about itself, or about a party that does not exist.
-        for about in [1, 0, 6] {
-            let report = rejected(
-                &owner,
-                Cheat {
-                    verdict: Some(Box::new(move |from, v| {
-                        Some(if from == 1 { complain(&[about]) } else { v })
-                    })),
-                    ..Cheat::default()
-                },
-            );
-            assert_eq!(report.proved, [r(1)].into(), "complaint about {about}");
-        }
-    }
-
-    /// A receiver in dispute with more than `t` others cannot be honest.
-    #[test]
-    fn more_than_t_disputes_prove_corruption() {
-        for (victims, proved) in [(2, false), (3, true)] {
-            let report = rejected(
-                &owner_of(5, &[7], None, 1),
-                Cheat {
-                    cross: Some(Box::new(move |from, to, mut m| {
-                        if from == 5 && to <= victims {
-                            m.0[0] = m.0[0].add(Fp::one());
-                        }
-                        Some(m)
-                    })),
-                    ..Cheat::default()
-                },
-            );
-            assert_eq!(report.disputed.len(), victims as usize);
-            assert_eq!(report.proved.contains(&r(5)), proved);
-        }
-    }
-
-    /// An owner that is not a receiver is not one of the `t`: a receiver in dispute with it
-    /// and with `t` others can still be honest. An owner that is a receiver does count.
-    #[test]
-    fn an_outside_owner_does_not_count_towards_t() {
-        for (who, proved) in [(None, false), (Some(4), true)] {
-            let owner = owner_of(5, &[7], who, 1);
-            let report = rejected(
-                &owner,
-                Cheat {
-                    // 3 and 5 send receiver 1 wrong values, and the owner denies its row.
-                    cross: Some(Box::new(|from, to, mut m| {
-                        if to == 1 && (from == 5 || from == 3) {
-                            m.0[0] = m.0[0].add(Fp::one());
-                        }
-                        Some(m)
-                    })),
-                    answer: Some(Box::new(|mut a| {
-                        for v in a.0.values_mut() {
-                            v[0] = v[0].add(Fp::new(5));
-                        }
-                        Some(a)
-                    })),
-                    ..Cheat::default()
-                },
-            );
-            assert!(report.disputed.contains(&(O, r(1))));
-            assert_eq!(report.proved.contains(&r(1)), proved, "{report:?}");
-        }
-    }
-
-    /// Every kind of missing message stops the run and is blamed as far as it can be.
-    #[test]
-    fn a_withheld_message_aborts() {
-        let owner = owner_of(5, &[7], Some(2), 1);
-        let no_row = rejected(
-            &owner,
-            Cheat {
-                row: Some(Box::new(|to, m| (to != 4).then_some(m))),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(no_row.disputed, pairs(&[(O, r(4))]));
-
-        let no_cross = rejected(
-            &owner,
-            Cheat {
-                cross: Some(Box::new(|from, to, m| ((from, to) != (3, 1)).then_some(m))),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(no_cross.disputed, pairs(&[(r(1), r(3))]));
-        assert!(no_cross.proved.is_empty());
-
-        let no_verdict = rejected(
-            &owner,
-            Cheat {
-                verdict: Some(Box::new(|from, m| (from != 3).then_some(m))),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(no_verdict.proved, [r(3)].into());
-
-        let lie = |from: u64, to: u64, mut m: CrossCheck| {
-            if (from, to) == (3, 1) {
-                m.0[0] = m.0[0].add(Fp::one());
-            }
-            Some(m)
-        };
-        let no_testimony = rejected(
-            &owner,
-            Cheat {
-                cross: Some(Box::new(lie)),
-                testimony: Some(Box::new(|from, m| (from != 3).then_some(m))),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(no_testimony.proved, [r(3)].into());
-
-        let no_answer = rejected(
-            &owner,
-            Cheat {
-                cross: Some(Box::new(lie)),
-                answer: Some(Box::new(|_| None)),
-                ..Cheat::default()
-            },
-        );
-        assert_eq!(no_answer.proved, [O].into());
-        // The owner is party 2, and the error says so.
-        match no_answer.into_error() {
-            MpcError::Tampered { detail, cheaters } => {
-                assert_eq!(cheaters, [2]);
-                assert!(detail.contains("{party 1, party 3}"), "{detail}");
-            }
-            other => panic!("expected Tampered, got {other:?}"),
-        }
-    }
-
-    /// A receiver refuses to go on if the broadcast shows another verdict than it sent.
-    #[test]
-    fn a_receiver_checks_its_own_broadcast() {
-        let params = VssParams::new(3, 1, None).unwrap();
-        let voting = || {
-            Receiver::new(params, 1)
-                .receive_row(None)
-                .judge(BTreeMap::new())
-        };
-        assert!(voting().verdict() == Verdict::NoRow);
-        let ok = Some(complain(&[]));
-        assert!(voting()
-            .decide(&[ok.clone(), ok.clone(), ok.clone()])
-            .is_err());
-        assert!(voting()
-            .decide(&[Some(Verdict::NoRow), ok.clone()])
-            .is_err());
-        assert!(matches!(
-            voting().decide(&[Some(Verdict::NoRow), ok.clone(), ok.clone()]),
-            Ok(Decision::Dispute(_))
-        ));
-        // With a row, a complaint that was lost on the way would turn into an acceptance.
-        let owner = owner_of(3, &[7], None, 1);
-        let complaining = Receiver::new(params, 1)
-            .receive_row(Some(owner.row(1)))
-            .judge(BTreeMap::new());
-        assert!(complaining.verdict() == complain(&[2, 3]));
-        assert!(complaining.decide(&[ok.clone(), ok.clone(), ok]).is_err());
-    }
-
-    /// Nothing about a pair of honest receivers is published, however the others complain.
-    #[test]
-    fn a_complaint_opens_only_pairs_of_the_complainer() {
-        let owner = owner_of(5, &[7], None, 1);
-        let verdicts: Vec<Option<Verdict>> = [
-            complain(&[]),
-            complain(&[]),
-            complain(&[]),
-            complain(&[1, 2]),
-            complain(&[2]),
-        ]
-        .into_iter()
-        .map(Some)
-        .collect();
-        let opened: Vec<(u64, u64)> = owner.answer(&verdicts).0.into_keys().collect();
-        assert_eq!(opened, [(1, 4), (2, 4), (2, 5)]);
-    }
-
-    /// Random misbehaviour of random coalitions, including an owner outside the receivers.
-    /// Whatever they do, an accepted sharing is consistent for all honest receivers, and the
-    /// blame never falls on honest parties alone.
-    #[test]
-    fn random_adversaries_never_break_consistency_or_frame_an_honest_party() {
-        use std::cell::RefCell;
-        let (mut accepted, mut reported, mut convicted) = (0, 0, 0);
-        for seed in 0..6000u64 {
-            let rng = RefCell::new(InsecureTestRng::new(seed));
-            let below = |k: u64| rng.borrow_mut().next_u64() % k;
-            let n = 2 + below(6) as usize;
-            let t = (n - 1) / 2;
-            let mut corrupted = BTreeSet::new();
-            let size = t - below(t as u64 + 1) as usize;
-            while corrupted.len() < size {
-                corrupted.insert(1 + below(n as u64));
-            }
-            let who = (below(2) == 0).then(|| 1 + below(n as u64));
-            let bad_owner = match who {
-                Some(o) => corrupted.contains(&o),
-                None => below(2) == 0,
-            };
-            // How often a corrupted party deviates in a message.
-            let rate = 1 + below(12);
-            let deviate = || below(rate) == 0;
-            let noise = |v: &mut Vec<Fp>| {
-                let at = below(v.len() as u64) as usize;
-                v[at] = v[at].add(Fp::new(1 + below(3)));
-            };
-            let owner = owner_of(n, &[70, 71], who, seed ^ 0xABCD);
-            let bad = |x: u64| corrupted.contains(&x);
-            let mut wire = Cheat {
-                row: Some(Box::new(|_, mut m| {
-                    if !bad_owner || !deviate() {
-                        return Some(m);
-                    }
-                    match below(4) {
-                        0 => return None,
-                        1 => m.0[0].push(Fp::one()),
-                        _ => noise(&mut m.0[1]),
-                    }
-                    Some(m)
-                })),
-                cross: Some(Box::new(|from, _, mut m| {
-                    if bad(from) && deviate() {
-                        if below(3) == 0 {
-                            return None;
-                        }
-                        noise(&mut m.0);
-                    }
-                    Some(m)
-                })),
-                verdict: Some(Box::new(|from, m| {
-                    if !bad(from) || m == Verdict::NoRow || !deviate() {
-                        return Some(m);
-                    }
-                    match below(5) {
-                        0 => None,
-                        1 => Some(Verdict::NoRow),
-                        2 => Some(complain(&[1 + below(n as u64)])),
-                        _ => Some(complain(&[])),
-                    }
-                })),
-                testimony: Some(Box::new(|from, mut m| {
-                    if bad(from) && deviate() {
-                        if below(6) == 0 {
-                            return None;
-                        }
-                        for e in m.0.values_mut() {
-                            match below(3) {
-                                0 => noise(&mut e.held),
-                                1 => e.received = Some(e.held.clone()),
-                                _ => e.received = None,
-                            }
-                        }
-                    }
-                    Some(m)
-                })),
-                answer: Some(Box::new(|mut m| {
-                    if bad_owner && deviate() {
-                        if below(6) == 0 {
-                            return None;
-                        }
-                        for v in m.0.values_mut() {
-                            noise(v);
-                        }
-                    }
-                    Some(m)
-                })),
-            };
-            let outcome = play(&owner, &mut wire);
-            drop(wire);
-            match outcome {
-                Ok(sharings) => {
-                    accepted += 1;
-                    for (sharing, secret) in sharings.iter().zip([70, 71]) {
-                        let honest: Vec<Share> =
-                            sharing.iter().filter(|s| !bad(s.x)).copied().collect();
-                        let value = reconstruct_strict(&honest, t)
-                            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-                        if !bad_owner {
-                            assert_eq!(value, Fp::new(secret), "seed {seed}");
-                        }
-                    }
-                }
-                Err(Abort::Rejected(report)) => {
-                    reported += 1;
-                    let guilty = |p: &Party| match p {
-                        Party::Owner => bad_owner,
-                        Party::Receiver(x) => bad(*x),
-                    };
-                    assert!(
-                        !report.disputed.is_empty() || !report.proved.is_empty(),
-                        "seed {seed}: an abort must name somebody"
-                    );
-                    for (a, b) in &report.disputed {
-                        assert!(guilty(a) || guilty(b), "seed {seed}: {report:?}");
-                    }
-                    assert!(report.proved.iter().all(guilty), "seed {seed}: {report:?}");
-                    convicted += usize::from(!report.proved.is_empty());
-                }
-                Err(Abort::Protocol(e)) => panic!("seed {seed}: {e}"),
-            }
-        }
-        // All three outcomes are really exercised.
-        assert!(accepted > 500 && reported > 500 && convicted > 200);
-    }
-
-    /// Everything that `coalition` can receive when it follows the protocol up to the
-    /// verdicts and then complains about everybody: its rows, the cross-checks, the honest
-    /// receivers' evidence and the owner's answer.
+    /// The field elements known to this coalition. With an honest owner, any
+    /// published rows only repeat rows the coalition already received.
     fn view(n: usize, coalition: &[u64], inputs: Vec<Fp>) -> Vec<Fp> {
         let params = VssParams::new(n, 1, None).unwrap();
         let (secret, coins) = inputs.split_first().unwrap();
         let mut rng = Scripted(Vec::from(coins).into_iter());
         let owner = Owner::new(params, &[*secret], &mut rng).unwrap();
         assert!(rng.0.next().is_none(), "the owner did not use all coins");
-        let mut seen = Vec::new();
-        for &i in coalition {
-            seen.extend(owner.row(i).0.iter().flatten());
-        }
-        let checking: Vec<CheckingReceiver> = (1..=n as u64)
-            .map(|i| Receiver::new(params, i).receive_row(Some(owner.row(i))))
-            .collect();
-        let verdicts: Vec<Option<Verdict>> = (1..=n as u64)
-            .map(|i| {
-                Some(if coalition.contains(&i) {
-                    let others: Vec<u64> = (1..=n as u64).filter(|&j| j != i).collect();
-                    complain(&others)
-                } else {
-                    complain(&[])
-                })
-            })
-            .collect();
-        seen.extend(owner.answer(&verdicts).0.values().flatten());
-        for receiver in &checking {
-            if coalition.contains(&receiver.index) {
-                continue;
-            }
-            for &i in coalition {
-                seen.extend(receiver.cross_check(i).unwrap().0.iter());
-            }
-        }
-        for receiver in checking {
-            if coalition.contains(&receiver.index) {
-                continue;
-            }
-            let index = receiver.index;
-            let inbox = (1..=n as u64)
-                .filter(|&j| j != index)
-                .map(|j| (j, CrossCheck(Zeroizing::new(owner.row(j).at(index)))))
-                .collect();
-            match receiver.judge(inbox).decide(&verdicts).unwrap() {
-                Decision::Dispute(d) => {
-                    for e in d.testify().0.into_values() {
-                        seen.extend(e.held);
-                        seen.extend(e.received.unwrap());
-                    }
-                }
-                Decision::Accept(_) => panic!("there were complaints"),
-            }
-        }
+        let mut recorder = Recorder {
+            corrupted: coalition.to_vec(),
+            seen: Default::default(),
+        };
+        run(&owner, &mut recorder).unwrap();
+        let seen = recorder.seen.take();
+        assert_eq!(seen.len(), coalition.len() * (params.t + 1));
         seen
     }
 
-    /// Exact secrecy. The view is `s·a + M·c` for uniform coins `c`. Its distribution is
+    /// Exact secrecy of the row coefficients. The view is `s·a + M·c` for uniform coins `c`. Its distribution is
     /// uniform on a coset of the column space of `M`, and it is the same for every `s` if
     /// and only if `a` is in that space. That holds for every coalition of `t` receivers and
     /// for none of `t + 1`.
@@ -1571,6 +759,341 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Several corrupted parties at once. Each function replaces the messages of one kind.
+    struct Cheat<'a> {
+        commitments: Box<dyn FnMut(Commitments) -> Option<Commitments> + 'a>,
+        row: Box<dyn FnMut(u64, Row) -> Option<Row> + 'a>,
+        verdict: Box<dyn FnMut(u64, Verdict) -> Option<Verdict> + 'a>,
+        answer: Box<dyn FnMut(u64, PublishedRow) -> Option<PublishedRow> + 'a>,
+        /// The receivers whose rows the owner published.
+        published: Vec<u64>,
+    }
+
+    impl Default for Cheat<'_> {
+        fn default() -> Self {
+            Cheat {
+                commitments: Box::new(Some),
+                row: Box::new(|_, m| Some(m)),
+                verdict: Box::new(|_, m| Some(m)),
+                answer: Box::new(|_, m| Some(m)),
+                published: Vec::new(),
+            }
+        }
+    }
+
+    impl Wire for Cheat<'_> {
+        fn commitments(&mut self, message: Commitments) -> Option<Commitments> {
+            (self.commitments)(message)
+        }
+        fn row(&mut self, to: u64, message: Row) -> Option<Row> {
+            (self.row)(to, message)
+        }
+        fn verdict(&mut self, from: u64, message: Verdict) -> Option<Verdict> {
+            (self.verdict)(from, message)
+        }
+        fn answer(&mut self, to: u64, message: PublishedRow) -> Option<PublishedRow> {
+            self.published.push(to);
+            (self.answer)(to, message)
+        }
+    }
+
+    /// The text of the abort and the parties that it names.
+    fn rejected(owner: &Owner, wire: &mut dyn Wire) -> (String, Vec<u64>) {
+        match run(owner, wire) {
+            Err(MpcError::Tampered { detail, cheaters }) => (detail, cheaters),
+            other => panic!("expected a rejected sharing, got {other:?}"),
+        }
+    }
+
+    /// Up to `t` complaints are answered, with or without a reason. Every receiver then has
+    /// the same share as in an honest run, and only the rows of the complainers are public.
+    #[test]
+    fn complaints_are_answered_and_the_shares_stay_the_same() {
+        for n in 3..=7 {
+            let owner = owner_of(n, &[42, 7], Some(1), 5);
+            let honest = run(&owner, &mut IdealWire).unwrap();
+            for size in 1..=(n - 1) / 2 {
+                for who in subsets(n, size) {
+                    let bad = |x: u64| who.contains(&x);
+                    for kind in 0..5 {
+                        let mut wire = Cheat {
+                            row: Box::new(|to, mut m| {
+                                match kind {
+                                    0 if bad(to) => shift(&mut m),
+                                    1 if bad(to) => m.coefficients[1].push(Fp::zero()),
+                                    2 if bad(to) => return None,
+                                    3 if bad(to) => m.salts[0][31] ^= 1,
+                                    _ => {}
+                                }
+                                Some(m)
+                            }),
+                            verdict: Box::new(|from, m| {
+                                Some(if kind == 4 && bad(from) {
+                                    Verdict::Complain
+                                } else {
+                                    m
+                                })
+                            }),
+                            ..Default::default()
+                        };
+                        let shares = run(&owner, &mut wire).unwrap();
+                        assert_eq!(shares, honest, "n = {n}, {who:?}, kind {kind}");
+                        assert_eq!(wire.published, who);
+                    }
+                }
+            }
+        }
+    }
+
+    /// With more than `t` complaints one comes from an honest receiver. The owner is named,
+    /// and no row becomes public, because `t + 1` rows would show the secret.
+    #[test]
+    fn more_than_t_complaints_name_the_owner_and_publish_nothing() {
+        for n in 2..=7 {
+            for who in subsets(n, (n - 1) / 2 + 1) {
+                for owner in [Some(2), None] {
+                    let mut wire = Cheat {
+                        verdict: Box::new(|from, m| {
+                            Some(if who.contains(&from) {
+                                Verdict::Complain
+                            } else {
+                                m
+                            })
+                        }),
+                        ..Default::default()
+                    };
+                    let (text, named) = rejected(&owner_of(n, &[1], owner, 6), &mut wire);
+                    assert!(text.contains("more than t complaints"), "{text}");
+                    assert_eq!(named, Vec::from_iter(owner));
+                    assert!(wire.published.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_list_of_commitments_names_the_owner() {
+        type Change = fn(Commitments) -> Option<Commitments>;
+        let missing: Change = |_| None;
+        let short: Change = |mut c| c.0.pop().map(|_| c);
+        let long: Change = |mut c| {
+            c.0.push([0; 32]);
+            Some(c)
+        };
+        for change in [missing, short, long] {
+            let mut wire = Cheat {
+                commitments: Box::new(change),
+                ..Default::default()
+            };
+            let (text, named) = rejected(&owner_of(5, &[1], Some(3), 7), &mut wire);
+            assert!(text.contains("commitment list"), "{text}");
+            assert_eq!(named, [3]);
+            assert!(wire.published.is_empty());
+        }
+        // One wrong commitment: both receivers of the pair complain, and no answer opens it.
+        for n in 3..=6 {
+            let owner = owner_of(n, &[1], Some(3), 7);
+            assert_eq!(rejected(&owner, &mut Deviation::WrongCommitment).1, [3]);
+        }
+    }
+
+    /// The published row goes through the same check as a private one.
+    #[test]
+    fn a_missing_or_wrong_answer_names_the_owner() {
+        type Change = fn(PublishedRow) -> Option<PublishedRow>;
+        let missing: Change = |_| None;
+        let shifted: Change = |mut a| {
+            shift(&mut a.0);
+            Some(a)
+        };
+        let second_value: Change = |mut a| {
+            a.0.coefficients[1][2] = a.0.coefficients[1][2].add(Fp::one());
+            Some(a)
+        };
+        let longer: Change = |mut a| {
+            a.0.coefficients[0].push(Fp::zero());
+            Some(a)
+        };
+        let fewer_values: Change = |mut a| a.0.coefficients.pop().map(|_| a);
+        let wrong_salt: Change = |mut a| {
+            a.0.salts[3][0] ^= 1;
+            Some(a)
+        };
+        let fewer_salts: Change = |mut a| a.0.salts.pop().map(|_| a);
+        for (i, change) in [
+            missing,
+            shifted,
+            second_value,
+            longer,
+            fewer_values,
+            wrong_salt,
+            fewer_salts,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for owner in [Some(2), None] {
+                let mut wire = Cheat {
+                    verdict: Box::new(|from, m| {
+                        Some(if from == 4 { Verdict::Complain } else { m })
+                    }),
+                    answer: Box::new(move |_, a| change(a)),
+                    ..Default::default()
+                };
+                let (text, named) = rejected(&owner_of(5, &[1, 2], owner, 8), &mut wire);
+                assert!(text.contains("published row"), "change {i}: {text}");
+                assert_eq!(named, Vec::from_iter(owner), "change {i}");
+                assert_eq!(wire.published, [4]);
+            }
+        }
+        // The answer to one receiver is no answer to another one.
+        let owner = owner_of(5, &[1, 2], Some(2), 8);
+        let mut wire = Cheat {
+            verdict: Box::new(|from, m| Some(if from == 4 { Verdict::Complain } else { m })),
+            answer: Box::new(|_, _| Some(PublishedRow(owner.row(5)))),
+            ..Default::default()
+        };
+        assert_eq!(rejected(&owner, &mut wire).1, [2]);
+    }
+
+    /// Silence is no complaint: the row of a silent receiver stays private.
+    #[test]
+    fn a_silent_receiver_is_named_and_its_row_is_not_published() {
+        let owner = owner_of(5, &[1], Some(2), 9);
+        let mut wire = Cheat {
+            verdict: Box::new(|from, m| match from {
+                3 => None,
+                4 => Some(Verdict::Complain),
+                _ => Some(m),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(rejected(&owner, &mut wire).1, [3]);
+        assert_eq!(wire.published, [4]);
+
+        // The owner is at fault as well. It comes first, and once if it is itself silent.
+        let mut wire = Cheat {
+            commitments: Box::new(|_| None),
+            verdict: Box::new(|from, m| (from > 3).then_some(m)),
+            ..Default::default()
+        };
+        assert_eq!(rejected(&owner, &mut wire).1, [2, 1, 3]);
+        assert!(wire.published.is_empty());
+    }
+
+    /// Random corrupted parties, with or without the owner. Whatever they send: accepted
+    /// shares of honest receivers lie on one polynomial, an abort names somebody and only
+    /// corrupted parties, and without the owner they stop the sharing only by silence.
+    #[test]
+    fn random_adversaries_break_no_guarantee() {
+        let mut rng = InsecureTestRng::new(77);
+        let (mut accepted, mut stopped) = (0, 0);
+        for round in 0..4000u64 {
+            let n = 3 + (rng.next_u64() % 5) as usize;
+            let t = (n - 1) / 2;
+            let mut corrupted = BTreeSet::new();
+            while corrupted.len() < t {
+                corrupted.insert(1 + rng.next_u64() % n as u64);
+            }
+            let sharer = match rng.next_u64() % 3 {
+                0 => corrupted.first().copied(),
+                1 => None,
+                _ => (1..=n as u64).find(|i| !corrupted.contains(i)),
+            };
+            // An owner that is no receiver is corrupted in half of the rounds.
+            let bad_owner = match sharer {
+                Some(i) => corrupted.contains(&i),
+                None => round % 2 == 0,
+            };
+            let owner = owner_of(n, &[9, 10], sharer, round);
+            let choices: Vec<u64> = (0..64).map(|_| rng.next_u64()).collect();
+            let mut next = choices.iter().copied().cycle();
+            let mut draw = move |sides: u64| next.next().unwrap() % sides;
+            let (mut draw_row, mut draw_verdict, mut draw_answer) =
+                (draw.clone(), draw.clone(), draw.clone());
+            draw_row(2);
+            draw_answer(7);
+            let bad = corrupted.clone();
+            let silent = std::cell::Cell::new(false);
+            fn damage(row: &mut Row, how: u64) {
+                match how {
+                    0 => shift(row),
+                    1 => row.coefficients[0].push(Fp::one()),
+                    2 => row.salts[0][0] ^= 1,
+                    3 => {
+                        row.coefficients.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let mut wire = Cheat {
+                commitments: Box::new(move |mut m| {
+                    if bad_owner && draw(3) == 0 {
+                        let at = draw(m.0.len() as u64) as usize;
+                        m.0[at][0] ^= 1;
+                    }
+                    Some(m)
+                }),
+                row: Box::new(move |_, mut m| {
+                    if bad_owner {
+                        match draw_row(12) {
+                            11 => return None,
+                            how => damage(&mut m, how),
+                        }
+                    }
+                    Some(m)
+                }),
+                verdict: Box::new(|from, m| match (bad.contains(&from), draw_verdict(8)) {
+                    (true, 0) => {
+                        silent.set(true);
+                        None
+                    }
+                    (true, 1..=3) => Some(Verdict::Complain),
+                    (true, 4..=6) => Some(Verdict::Accept),
+                    _ => Some(m),
+                }),
+                answer: Box::new(move |_, mut m| {
+                    if bad_owner {
+                        match draw_answer(20) {
+                            19 => return None,
+                            how => damage(&mut m.0, how),
+                        }
+                    }
+                    Some(m)
+                }),
+                published: Vec::new(),
+            };
+            let result = run(&owner, &mut wire);
+            assert!(wire.published.len() <= t);
+            match result {
+                Ok(sharings) => {
+                    accepted += 1;
+                    for (sharing, secret) in sharings.iter().zip([9, 10]) {
+                        let honest: Vec<Share> = sharing
+                            .iter()
+                            .filter(|s| !corrupted.contains(&s.x))
+                            .copied()
+                            .collect();
+                        let value = reconstruct_strict(&honest, t).unwrap();
+                        assert!(bad_owner || value == Fp::new(secret));
+                    }
+                }
+                Err(MpcError::Tampered { detail, cheaters }) => {
+                    stopped += 1;
+                    let named: BTreeSet<u64> = cheaters.iter().copied().collect();
+                    assert!(named.is_subset(&corrupted), "{detail}");
+                    assert!(
+                        !named.is_empty() || detail.contains("the owner"),
+                        "{detail}"
+                    );
+                    assert!(bad_owner || silent.get(), "{detail}");
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        assert!(accepted > 500 && stopped > 500, "{accepted} {stopped}");
     }
 
     #[test]
