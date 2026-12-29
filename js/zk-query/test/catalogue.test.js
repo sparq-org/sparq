@@ -32,6 +32,10 @@ test('every catalogue example derives its pinned plan and leaves no stale assets
     if (wasmExamples.has(entry.example.name)) assert.equal(entry.wasmProving, true, `WebAssembly proving disabled for ${entry.example.name}`);
     if (entry.wasmProving) assert(wasmProverFits(keyDyadicSize(Buffer.from(stored.verificationKey, 'hex'))), `${entry.planHash} admits WebAssembly beyond its bound`);
   }
+  for (const sample of basicCases) {
+    const entry = table.entries.find(entry => entry.planHash === sample.planHash);
+    assert.equal(entry?.packageName, sample.packageName, `stale plan hash in fixtures/n0.json for ${sample.name}`);
+  }
   const keys = readdirSync(directory).filter(name => /^[a-f0-9]{64}\.vk\.hex$/.test(name));
   assert.deepEqual(keys.sort(), table.entries.map(entry => entry.vk).sort());
   for (const name of readdirSync(directory).filter(name => /^[a-f0-9]{64}\.json$/.test(name))) assert(table.entries.some(entry => entry.acir === name), 'stale catalogue program');
