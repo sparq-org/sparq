@@ -137,14 +137,14 @@ g.update('DROP GRAPH <http://ex/g1>')
 
 `%load_ext sparq` adds a `%%sparq` magic for IPython and Jupyter (`pip install sparq-rdf[notebook]`; any Jupyter kernel already has what it needs). Without the magic, `import sparq` does not need IPython.
 
-```
+```python
 %load_ext sparq
 import sparq
 g = sparq.Graph.load("people.ttl")
 endpoint = "http://127.0.0.1:3030/sparql"
 ```
 
-```
+```text
 %%sparq g -o people
 PREFIX ex: <http://ex/>
 SELECT ?s ?age WHERE { ?s ex:age ?age }

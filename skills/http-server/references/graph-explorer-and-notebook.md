@@ -46,12 +46,12 @@ The published container image was not tested.
 %load_ext graph_notebook.magics
 ```
 
-```
+```text
 %%graph_notebook_config
 {"host": "127.0.0.1", "port": 3030, "ssl": false, "sparql": {"path": "sparql"}}
 ```
 
-```
+```text
 %%sparql --store-to rows
 SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 20
 ```
