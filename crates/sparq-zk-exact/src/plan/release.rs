@@ -509,10 +509,11 @@ impl Program {
             same.then_some(Some(term)).ok_or(Error::Encoding)
         };
         let rows = row.map(|cells| cells.iter().map(read).collect::<Result<_>>());
-        self.release(Some(Select {
+        let select = Select {
             variables: variables.clone(),
             rows: rows.transpose()?.into_iter().collect(),
-        }))
+        };
+        self.checked(Some(select), None)
     }
     // The terms that the query itself or the vocabulary names, by identity.
     fn known(&self) -> BTreeMap<Fr, Term> {
