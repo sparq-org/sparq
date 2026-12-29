@@ -332,5 +332,9 @@ image (#link("../zksparql-tee-method/#req-tee-5")[TEE-5],
 The same applies to concurrent acceptance across instances and restart persistence
 (STORE, #link("../zksparql-answers/#prem-store")[premises of Answers]).
 
+At `3ecb1ba21` (not merged) the method uses `urn:sparq:vcq:method:tee-attestation:v2`. The evaluator builds the credential graphs and the
+issuer graph of #link("../zksparql-zkvm-method/#sec-zkvm-dataset")[the zkVM dataset section] and frames the string of
+#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. It admits `GRAPH` over both.
+
 At `4b18f3d58`, `site/public/ns/vcq/vectors/index.json` lists P1, P2,
 the negative cases and the further cases as unpublished.

@@ -1429,7 +1429,7 @@ pub fn run_cell_networked(
         QueryClass::HiddenValueEquiJoin => {
             let matches = coord.hidden_join(dealer, scale)?;
             // One deal round + one batched mul-open round (the |L|·|R| equalities
-            // are independent ⇒ one network round; the batched lower bound).
+            // are independent ⇒ one network round, as batched).
             (matches, 2u64)
         }
         QueryClass::ObliviousShuffle => {
