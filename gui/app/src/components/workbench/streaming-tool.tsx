@@ -1,29 +1,25 @@
 "use client";
 
-// [SONNET-4.6] sq-kwb74 — the Streaming tool's RSP-QL tick view.
-// [FABLE-5] sq-ixc3.16 — lit up as a full OPERATIONAL tool over the live workspace store:
-//   * the window spec is CONFIGURABLE (editable continuous SPARQL, range/step — step < range
-//     is sliding, step == range tumbling — max_delay, and the R2S operator: RSTREAM /
-//     ISTREAM / DSTREAM), applied by re-registering the continuous query;
-//   * a WORKSPACE FEED streams the live store's updates into the registered query: every
-//     store-content change (import / INSERT / DELETE / restore) is diffed against the
-//     previous snapshot (lib/rsp-feed.ts) and the ADDED triples are pushed as one logical
-//     tick — so an RSP-QL window query runs over data imported into the workspace, not only
-//     hand-typed demo events. Time is LOGICAL (one tick per update batch); the manual push
-//     form remains for explicit-timestamp event injection.
-// Loads the sparq-rsp-wasm bundle lazily via lib/rsp-wasm.ts (the main bundle stays
-// wasm-free); degrades honestly to "unavailable" if the bundle is absent from this build.
-// Every window result is real engine output — never a canned replay. STREAMING_TOOL_OVERRIDE
-// flips the honesty metadata from "coming-soon stub" to "live-new-wasm / working" inside this
-// file only, keeping it disjoint from parallel tool beads.
+// The Streaming tool's panel: register a continuous RSP-QL query (window spec, max_delay, R2S
+// operator), stream the live workspace into it, inject events by hand, read the closed windows.
+//
+// The panel only renders. The query, the workspace feed and the results belong to the workspace's
+// StreamSession (lib/rsp-session.ts), which outlives this component: with the feed on, closing the
+// tab leaves the stream running and the status bar shows it. The sparq-rsp-wasm bundle is loaded
+// on demand and degrades honestly to "unavailable" when this build lacks it. Every window result
+// is real engine output — never a canned replay.
 
 import * as React from "react";
 import { Radio, Info, RefreshCw } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { useEngine } from "@/lib/engine-context";
-import { loadRspModule, type WasmRspQuery, type WasmRsp } from "@/lib/rsp-wasm";
-import { diffAddedTriples, snapshotKeys } from "@/lib/rsp-feed";
+import { FEED_BUSY_MESSAGE, INITIAL_VIEW, StreamSession, type RspConfig } from "@/lib/rsp-session";
+import { loadRspModule } from "@/lib/rsp-wasm";
+import { acquireStream } from "@/lib/stream-store";
+import { useWorkspace } from "@/lib/workspace-context";
+import { yieldToBrowser } from "@/lib/yield";
+import { feedSummary, useStream, useStreamView } from "@/components/workbench/stream-feed";
 import { toolById, TIER_META } from "@/data/tools";
 // [FABLE-5] sq-qgkwy.2 — the override lives in the sibling `.meta.ts` (eagerly bundled for the
 // rail/tab honesty read path) so THIS panel module can stay behind a lazy dynamic import().
@@ -31,104 +27,51 @@ import { toolById, TIER_META } from "@/data/tools";
 import { STREAMING_TOOL_OVERRIDE } from "@/components/workbench/streaming-tool.meta";
 export { STREAMING_TOOL_OVERRIDE };
 
-// Default query and window parameters (tumbling 60-tick window, AVG per window).
-const DEFAULT_SPARQL = "SELECT (AVG(?v) AS ?avg) WHERE { ?s <http://ex/reading> ?v }";
-const DEFAULT_RANGE = 60;
-const DEFAULT_STEP = 60;
-const DEFAULT_MAX_DELAY = 0;
-const DEFAULT_R2S = "rstream";
-
-// [FABLE-5] sq-ixc3.16 — the per-update-batch cap on workspace-feed pushes. A huge import
-// (100k+ quads) would otherwise stall the tab pushing every triple through the window engine
-// in one effect. Excess triples are counted and reported honestly — never silently dropped.
-const FEED_BATCH_CAP = 5_000;
-
-/** A binding value in a SPARQL JSON Results row. */
-interface BindingValue {
-  type: string;
-  value: string;
-  datatype?: string;
-  "xml:lang"?: string;
-}
-
-/** A single closed window returned by push() / flush(). */
-interface ClosedWindow {
-  start: number;
-  end: number;
-  results: {
-    head: { vars: string[] };
-    results: { bindings: Record<string, BindingValue>[] };
+/** The text-field form of a query configuration. */
+function configForm(config: RspConfig) {
+  return {
+    sparql: config.sparql,
+    range: String(config.range),
+    step: String(config.step),
+    maxDelay: String(config.maxDelay),
+    r2s: config.r2s,
   };
 }
 
-type Status = "loading" | "ready" | "unavailable" | "error";
-
-/** The window/query configuration a continuous query is registered with. */
-interface RspConfig {
-  sparql: string;
-  range: number;
-  step: number;
-  maxDelay: number;
-  r2s: string;
-}
-
-const DEFAULT_CONFIG: RspConfig = {
-  sparql: DEFAULT_SPARQL,
-  range: DEFAULT_RANGE,
-  step: DEFAULT_STEP,
-  maxDelay: DEFAULT_MAX_DELAY,
-  r2s: DEFAULT_R2S,
-};
-
-/** Cumulative workspace-feed accounting shown in the feed status line (real counts). */
-interface FeedInfo {
-  /** The logical clock: ticks consumed so far (one per store-update batch). */
-  tick: number;
-  /** Triples streamed into the query so far. */
-  pushed: number;
-  /** Triples that failed to push (term the window engine rejected) — surfaced, not hidden. */
-  skipped: number;
-  /** Triples beyond {@link FEED_BATCH_CAP} in a single batch — dropped, counted honestly. */
-  dropped: number;
-}
-
-const FEED_ZERO: FeedInfo = { tick: 0, pushed: 0, skipped: 0, dropped: 0 };
-
 export function StreamingTool() {
   const { storeEpoch, snapshotStore } = useEngine();
+  const { workspace } = useWorkspace();
+  const workspaceId = workspace?.id ?? null;
 
-  const [status, setStatus] = React.useState<Status>("loading");
-  const [errorMsg, setErrorMsg] = React.useState<string>("");
-  // A push/flush/apply rejection (e.g. a mistyped Turtle term or a bad window spec) is INLINE
-  // and recoverable — it must never flip `status` away from "ready", or the whole panel
-  // (incl. the form + Reset) unmounts and the tab dead-ends on a typo.
-  const [actionError, setActionError] = React.useState<string>("");
-  // The wasm module handle lives in a REF, not state: `Rsp` is a CLASS (a function), and
-  // `setState(Rsp)` would invoke it as a functional updater — `Rsp(prev)` without `new`
-  // throws and crashes the whole app. It is not render-relevant anyway.
-  const rspModuleRef = React.useRef<WasmRsp | null>(null);
-  const queryRef = React.useRef<WasmRspQuery | null>(null);
-  const [windows, setWindows] = React.useState<ClosedWindow[]>([]);
-  const [lateDropped, setLateDropped] = React.useState<number>(0);
+  // Hold the workspace's session while this panel is mounted; see StreamSession.attach.
+  React.useEffect(() => {
+    if (workspaceId === null) return;
+    return acquireStream(
+      workspaceId,
+      () =>
+        new StreamSession(workspaceId, {
+          loadEngine: loadRspModule,
+          readSnapshot: snapshotStore,
+          yieldToBrowser,
+        }),
+    ).attach();
+  }, [workspaceId, snapshotStore]);
 
-  // [FABLE-5] sq-ixc3.16 — window/query configuration: the FORM state (editable) and the
-  // APPLIED config the current continuous query was registered with (shown in the echo card).
-  const [form, setForm] = React.useState({
-    sparql: DEFAULT_SPARQL,
-    range: String(DEFAULT_RANGE),
-    step: String(DEFAULT_STEP),
-    maxDelay: String(DEFAULT_MAX_DELAY),
-    r2s: DEFAULT_R2S,
-  });
-  const [applied, setApplied] = React.useState<RspConfig>(DEFAULT_CONFIG);
+  const session = useStream();
+  const view = useStreamView(session) ?? INITIAL_VIEW;
+  const { status, applied, windows, lateDropped, feedOn, feed } = view;
+  const feedBusy = feed.pending > 0 || feed.queued > 0;
 
-  // [FABLE-5] sq-ixc3.16 — the workspace feed. The baseline key set + logical clock live in
-  // refs (imperative bookkeeping the render never reads); the status line reads `feedInfo`.
-  const [feedOn, setFeedOn] = React.useState(false);
-  const feedKeysRef = React.useRef<Set<string>>(new Set());
-  const feedTickRef = React.useRef(0);
-  const feedEpochRef = React.useRef(0);
-  const [feedInfo, setFeedInfo] = React.useState<FeedInfo>(FEED_ZERO);
+  // The editable form. It starts from (and follows) the query that is actually registered, so a
+  // re-opened tab shows the running query rather than the defaults.
+  const [form, setForm] = React.useState(() => configForm(applied));
+  const [formSource, setFormSource] = React.useState(applied);
+  if (formSource !== applied) {
+    setFormSource(applied);
+    setForm(configForm(applied));
+  }
+  const [formError, setFormError] = React.useState("");
+  const actionError = formError || view.actionError;
 
   // Push form state (pre-filled defaults for the demo).
   const [pushS, setPushS] = React.useState("<http://ex/s1>");
@@ -139,80 +82,6 @@ export function StreamingTool() {
   const tool = toolById("streaming");
   const effectiveTier = STREAMING_TOOL_OVERRIDE?.tier ?? tool?.tier ?? "live-new-wasm";
   const tier = TIER_META[effectiveTier];
-
-  // Load the wasm module on mount; create the initial query handle when ready.
-  React.useEffect(() => {
-    loadRspModule()
-      .then((mod) => {
-        rspModuleRef.current = mod;
-        queryRef.current = mod.select(
-          DEFAULT_SPARQL,
-          DEFAULT_RANGE,
-          DEFAULT_STEP,
-          DEFAULT_MAX_DELAY,
-          DEFAULT_R2S,
-        );
-        setStatus("ready");
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        // Treat load/fetch errors as "unavailable" (missing bundle); surface the raw
-        // message for genuine engine errors.
-        if (
-          msg.includes("404") ||
-          msg.includes("Failed to fetch") ||
-          msg.includes("Cannot find module") ||
-          msg.includes("not find") ||
-          msg.includes("NetworkError") ||
-          msg.includes("Load failed")
-        ) {
-          setStatus("unavailable");
-        } else {
-          setStatus("error");
-          setErrorMsg(msg);
-        }
-      });
-  }, []);
-
-  /**
-   * Re-baseline the workspace feed at the CURRENT store content: only additions AFTER this
-   * moment stream. Called when the feed is switched on and whenever the continuous query is
-   * (re-)registered while the feed is on (a fresh query starts a fresh logical clock).
-   */
-  const rebaselineFeed = React.useCallback(() => {
-    const snap = snapshotStore();
-    feedKeysRef.current = snap === null ? new Set() : snapshotKeys(snap);
-    feedTickRef.current = 0;
-    feedEpochRef.current = storeEpoch;
-    setFeedInfo(FEED_ZERO);
-  }, [snapshotStore, storeEpoch]);
-
-  /**
-   * Register a continuous query for `cfg`, replacing the current handle and clearing the
-   * accumulated tick output. Returns false (with an inline error) when the engine rejects the
-   * spec (bad SPARQL / zero range/step) — the PREVIOUS query then keeps running untouched.
-   */
-  const registerQuery = React.useCallback(
-    (cfg: RspConfig): boolean => {
-      const mod = rspModuleRef.current;
-      if (!mod) return false;
-      let q: WasmRspQuery;
-      try {
-        q = mod.select(cfg.sparql, cfg.range, cfg.step, cfg.maxDelay, cfg.r2s);
-      } catch (err: unknown) {
-        setActionError(err instanceof Error ? err.message : String(err));
-        return false;
-      }
-      queryRef.current = q;
-      setApplied(cfg);
-      setWindows([]);
-      setLateDropped(0);
-      setActionError("");
-      if (feedOn) rebaselineFeed();
-      return true;
-    },
-    [feedOn, rebaselineFeed],
-  );
 
   /** Apply the config form: parse + validate the numeric fields, then re-register. */
   function handleApply() {
@@ -225,105 +94,39 @@ export function StreamingTool() {
       ["max delay", maxDelay],
     ] as const) {
       if (!Number.isInteger(v) || v < 0) {
-        setActionError(`${label} must be a non-negative whole number`);
+        setFormError(`${label} must be a non-negative whole number`);
         return;
       }
     }
     // Zero range/step is rejected by the engine too, but say it plainly here.
     if (range === 0 || step === 0) {
-      setActionError("range and step must be greater than zero");
+      setFormError("range and step must be greater than zero");
       return;
     }
-    registerQuery({ sparql: form.sparql, range, step, maxDelay, r2s: form.r2s });
+    setFormError("");
+    session?.register({ sparql: form.sparql, range, step, maxDelay, r2s: form.r2s });
   }
 
-  /** (Re-)create the query handle with the APPLIED config and clear accumulated output. */
+  /** Register the applied query afresh, clearing its output. */
   function handleReset() {
-    registerQuery(applied);
+    setFormError("");
+    session?.register(applied);
   }
-
-  /** Fold freshly-closed windows + the late-drop counter into the tick view. */
-  const absorbClosed = React.useCallback((q: WasmRspQuery, closed: ClosedWindow[]) => {
-    if (closed.length > 0) {
-      setWindows((prev) => [...prev, ...closed]);
-    }
-    setLateDropped(q.lateDropped());
-  }, []);
 
   function handlePush() {
-    if (!queryRef.current) return;
-    try {
-      const ts = Number(pushTs);
-      const json = queryRef.current.push(pushS, pushP, pushO, ts);
-      absorbClosed(queryRef.current, JSON.parse(json) as ClosedWindow[]);
-      setActionError("");
-    } catch (err: unknown) {
-      // Recoverable input error (bad Turtle term / timestamp): keep the panel READY and
-      // surface the engine's message inline next to the form.
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
+    setFormError("");
+    session?.push(pushS, pushP, pushO, Number(pushTs));
   }
 
   function handleFlush() {
-    if (!queryRef.current) return;
-    try {
-      const json = queryRef.current.flush();
-      absorbClosed(queryRef.current, JSON.parse(json) as ClosedWindow[]);
-      setActionError("");
-    } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    }
+    setFormError("");
+    session?.flush();
   }
 
-  /** Toggle the workspace feed; enabling captures the baseline (only NEW triples stream). */
   function handleFeedToggle() {
-    // The rebaseline is a side effect — keep it OUT of the setState updater (StrictMode may
-    // invoke updaters twice; the snapshot capture must run exactly once per toggle).
-    if (!feedOn) rebaselineFeed();
-    setFeedOn(!feedOn);
+    if (feedOn) session?.stopFeed();
+    else session?.startFeed(storeEpoch);
   }
-
-  // [FABLE-5] sq-ixc3.16 — the workspace feed itself: on every store-content epoch bump while
-  // the feed is on, diff the new snapshot against the previous one (lib/rsp-feed.ts) and push
-  // the ADDED triples as ONE logical tick. The panel stays mounted while its tab is hidden
-  // (the workbench hides, not unmounts, inactive tabs), so updates made from the Query tab or
-  // the Import drawer stream through without the Streaming tab being visible.
-  React.useEffect(() => {
-    if (!feedOn || status !== "ready") return;
-    if (storeEpoch === feedEpochRef.current) return;
-    feedEpochRef.current = storeEpoch;
-    const q = queryRef.current;
-    if (!q) return;
-    const snap = snapshotStore();
-    if (snap === null) return;
-    const { added, keys } = diffAddedTriples(feedKeysRef.current, snap);
-    feedKeysRef.current = keys;
-    if (added.length === 0) return;
-    const batch = added.slice(0, FEED_BATCH_CAP);
-    const droppedNow = added.length - batch.length;
-    const ts = feedTickRef.current;
-    feedTickRef.current = ts + 1;
-    let pushedNow = 0;
-    let skippedNow = 0;
-    const closed: ClosedWindow[] = [];
-    for (const [s, p, o] of batch) {
-      try {
-        closed.push(...(JSON.parse(q.push(s, p, o, ts)) as ClosedWindow[]));
-        pushedNow++;
-      } catch {
-        // A term the window engine rejects (should not happen for engine-serialised
-        // snapshots) is counted and reported — never a silent gap in the stream.
-        skippedNow++;
-      }
-    }
-    absorbClosed(q, closed);
-    setFeedInfo((f) => ({
-      tick: feedTickRef.current,
-      pushed: f.pushed + pushedNow,
-      skipped: f.skipped + skippedNow,
-      dropped: f.dropped + droppedNow,
-    }));
-  }, [feedOn, status, storeEpoch, snapshotStore, absorbClosed]);
 
   const windowShape = applied.step === applied.range ? "Tumbling" : "Sliding";
 
@@ -366,13 +169,13 @@ export function StreamingTool() {
 
           {status === "error" && (
             <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-muted-foreground">
-              RSP engine error: {errorMsg}
+              RSP engine error: {view.errorMessage}
             </div>
           )}
 
           {status === "ready" && (
             <div className="space-y-4">
-              {/* [FABLE-5] sq-ixc3.16 — window/query configuration */}
+              {/* Window/query configuration */}
               <div className="rounded-lg border bg-background p-4 space-y-3">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                   Continuous query
@@ -447,7 +250,7 @@ export function StreamingTool() {
                 </div>
               </div>
 
-              {/* [FABLE-5] sq-ixc3.16 — workspace feed */}
+              {/* Workspace feed */}
               <div className="rounded-lg border bg-background p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -469,16 +272,13 @@ export function StreamingTool() {
                 <p className="text-[11px] text-muted-foreground">
                   Streams every triple ADDED to the live store (imports, INSERTs, merges) into
                   the registered query — one logical tick per update batch. Named graphs are
-                  folded; only additions after the feed is enabled stream.
+                  folded; only additions after the feed is enabled stream. The feed keeps running
+                  when this tab is closed (stop it here or in the status bar) and ends when you
+                  switch workspace.
                 </p>
-                {feedOn ? (
+                {feedOn || feed.pushed > 0 || feed.unsent > 0 || feed.unsentUpdates > 0 ? (
                   <p data-rsp-feed-status="" className="text-[11px] text-muted-foreground">
-                    tick {feedInfo.tick} · {feedInfo.pushed} triple
-                    {feedInfo.pushed === 1 ? "" : "s"} streamed
-                    {feedInfo.skipped > 0 ? ` · ${feedInfo.skipped} rejected` : ""}
-                    {feedInfo.dropped > 0
-                      ? ` · ${feedInfo.dropped} dropped (batch cap ${FEED_BATCH_CAP})`
-                      : ""}
+                    {feedSummary(feed)}
                   </p>
                 ) : null}
               </div>
@@ -530,14 +330,18 @@ export function StreamingTool() {
                   <button
                     data-rsp-push-button=""
                     onClick={handlePush}
-                    className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground hover:bg-primary/90"
+                    disabled={feedBusy}
+                    title={feedBusy ? FEED_BUSY_MESSAGE : undefined}
+                    className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
                   >
                     Push
                   </button>
                   <button
                     data-rsp-flush-button=""
                     onClick={handleFlush}
-                    className="rounded border px-3 py-1 text-xs hover:bg-muted"
+                    disabled={feedBusy}
+                    title={feedBusy ? FEED_BUSY_MESSAGE : undefined}
+                    className="rounded border px-3 py-1 text-xs hover:bg-muted disabled:opacity-50"
                   >
                     Flush
                   </button>
@@ -644,7 +448,9 @@ export function StreamingTool() {
             </li>
             <li>
               The workspace feed is append-only: a DELETE cannot retract an already-streamed
-              arrival (stream semantics), and pre-feed store content does not replay.
+              arrival (stream semantics), and pre-feed store content does not replay. A large
+              import is pushed in slices between which the app stays responsive; it is still one
+              tick, and an update that arrives meanwhile waits its turn as the next one.
             </li>
           </ul>
           <div className="pt-1">
