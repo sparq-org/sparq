@@ -226,6 +226,8 @@ Without a data directory, the native binary uses in-memory blobs.
 | `SOLID_SERVER_BLOB_OPTIONS` | JSON object of provider option names to string values (default unset, empty map); requires `SOLID_SERVER_BLOB_URL`. Unknown keys fail startup. Credentials belong here or in provider-default discovery, never in the URL. Values are never logged or recorded in the marker. |
 | `SOLID_SERVER_SPARQ_DIR` | Legacy existing index snapshot (default unset); retains the durable-index/in-memory-blob refusal. A directory-backed index opened through this path also compacts on graceful shutdown. |
 | `SOLID_SERVER_WAIT_FOR_LOCK_SECS` | Non-negative integer seconds to retry the data-directory index lock (default `0`). |
+| `SOLID_SERVER_DRAIN_ON_SIGTERM` | Set to `1` or `true` (also `TRUE`/`True`, whitespace ignored) to start handover on Unix SIGTERM. Default off, other values keep ordinary graceful shutdown. |
+| `SOLID_SERVER_DRAIN_TOKEN` | Operator bearer token for `POST /admin/drain` (default unset, route disabled). Use a random secret of at least 32 printable ASCII characters without spaces; send it over TLS or loopback only. |
 | `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY` | `1` permits only the durable-blob/ephemeral-index mismatch (default unset). |
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
@@ -234,6 +236,16 @@ Journal checkpoints can upgrade the index's named-graph manifest. With the outsi
 lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
 Keep a pre-upgrade backup or save a fresh index image with the current build before
 running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
+
+For [drain and handover](references/native-storage.md#drain-and-handover), start
+the compatible replacement with a positive lock wait. Send the private
+origin-level `POST /admin/drain` with `Authorization: Bearer <operator-token>`
+to the old instance or use opt-in SIGTERM. A 202 means accepted. Readiness
+becomes 503, reconciliation stops and new mutations receive
+`503 application/problem+json` with `Retry-After: 2`. Retry on the new ready
+instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
+and the native storage guide for the Rust `drain::Drain` API. Clients that never
+finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
 
 ### How to run the P0-9 measurement
 
@@ -794,7 +806,15 @@ same bytes.
 
 Use a trailing slash for containers. A resource and container cannot coexist at
 slash-equivalent paths. ACL resources use the sibling `.acl` convention and
-are themselves protected by `acl:Control`. A name ending in `.meta` (any case, %-decoded too)
+are themselves protected by `acl:Control`. A create follows the wider rule `sparq-solid`
+applies, `is_control_document_name` (shared through the dependency-free `sparq-control-name`
+crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
+`POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
+missing ancestor container of such a name, and a restore from trash to one need `acl:Control`; for
+every spelling but `.acl` that is in addition to the mode the operation needs on any name. Only
+`.acl` itself governs access: what is stored under the other names is read and deleted as an
+ordinary resource. `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
+not `PUT` such a name, although a holder of `acl:Write` may still delete it. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
 whichever surfaces are enabled. A container of that name (`X.meta/`) and what lies under it are
