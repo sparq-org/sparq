@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,6 +41,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 import ci_fast_scope  # noqa: E402
 import ci_select  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from workspace_members import workspace_members  # noqa: E402
 
 yaml = yaml_or_local_skip()
 GATE_FILE = ci_fast_scope.ROOT / ".github/workflows/ci-fast.yml"
@@ -82,6 +84,8 @@ def would_run(step: dict, values: dict[str, str]) -> bool:
     condition = str(step.get("if", "")).strip()
     if not condition:
         return True
+    if condition == "github.event_name == 'pull_request' && github.run_attempt > 1":
+        return False  # These plan scenarios are first attempts. Rerun tests the other case.
     expr = re.sub(r"!\s*cancelled\(\)", "True", condition)
     expr = re.sub(r"\bcancelled\(\)", "False", expr)
     expr = re.sub(r"\balways\(\)", "True", expr)
@@ -182,30 +186,46 @@ class Plan(unittest.TestCase):
     def test_every_audited_full_tier_path_takes_the_full_tier(self):
         """A `_FULL_TIER` entry that matched nothing would silently narrow the check."""
         samples = {
-            "crates/sparq-core/src/store.rs", "crates/sparq-substrate/src/join.rs",
-            "crates/sparq-lws-authn/src/lib.rs", "crates/sparq-lws-authn-saml/src/lib.rs",
-            "crates/sparq-lws-crypt/src/lib.rs", "crates/sparq-lws-blob-fs/src/lib.rs",
-            "crates/sparq-e2ee-ng/src/lib.rs",
-            "crates/sparq-e2ee-ng-broker/src/lib.rs", "crates/sparq-e2ee-sync/src/lib.rs",
-            "crates/sparq-crdt/src/lib.rs",
-            "crates/sparq-policy/src/lib.rs", "crates/sparq-trust/src/lib.rs",
-            "crates/sparq-wac-oracle/src/lib.rs", "crates/sparq-secprop-vocab/src/lib.rs",
+            "crates/sparq-canon/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
-            "crates/sparq-lws-core/src/auth.rs", "crates/sparq-lws-core/src/store/blob.rs",
-            "crates/sparq-lws-core/src/lws/mod.rs",
-            "crates/sparq-policy-wasm/src/lib.rs",
-            "crates/sparq-solid/src/loader.rs", "crates/sparq-solid/rules/acp-a.n3",
-            "crates/sparq-server/src/http.rs",
-            "crates/sparq-zk/src/lib.rs", "crates/sparq-zk-compose/src/lib.rs",
-            "crates/sparq-zkrdf/src/lib.rs", "crates/sparq-merkle-suite/src/lib.rs",
-            "crates/sparq-vc/src/lib.rs", "crates/sparq-canon/src/lib.rs",
-            "crates/sparq-query-protocol/src/lib.rs", "crates/sparq-mpc/src/lib.rs",
-            "crates/sparq-hdt/src/lib.rs", "crates/sparq-parse/src/lib.rs",
-            "crates/sparq-jsonld/src/lib.rs", "crates/sparq-shaclc/src/lib.rs",
-            "crates/sparq-terse/src/lib.rs", "crates/sparq-http3/src/lib.rs",
-            "crates/sparq-fedclient/src/lib.rs", "crates/sparq-serve/src/lib.rs",
+            "crates/sparq-core/src/store.rs",
+            "crates/sparq-crdt/src/lib.rs",
+            "crates/sparq-e2ee-ng-broker/src/lib.rs",
+            "crates/sparq-e2ee-ng/src/lib.rs",
+            "crates/sparq-e2ee-sync/src/lib.rs",
             "crates/sparq-engine-service/src/service.rs",
+            "crates/sparq-fedclient/src/lib.rs",
+            "crates/sparq-hdt/src/lib.rs",
+            "crates/sparq-http3/src/lib.rs",
+            "crates/sparq-jsonld/src/lib.rs",
+            "crates/sparq-lws-authn-saml/src/lib.rs",
+            "crates/sparq-lws-authn/src/lib.rs",
+            "crates/sparq-lws-blob-fs/src/lib.rs",
+            "crates/sparq-lws-core/src/auth.rs",
+            "crates/sparq-lws-core/src/lws/mod.rs",
+            "crates/sparq-lws-core/src/store/blob.rs",
+            "crates/sparq-lws-crypt/src/lib.rs",
             "crates/sparq-mcp/src/lib.rs",
+            "crates/sparq-merkle-suite/src/lib.rs",
+            "crates/sparq-mpc/src/lib.rs",
+            "crates/sparq-parse/src/lib.rs",
+            "crates/sparq-policy-wasm/src/lib.rs",
+            "crates/sparq-policy/src/lib.rs",
+            "crates/sparq-query-protocol/src/lib.rs",
+            "crates/sparq-secprop-vocab/src/lib.rs",
+            "crates/sparq-serve/src/lib.rs",
+            "crates/sparq-server/src/http.rs",
+            "crates/sparq-shaclc/src/lib.rs",
+            "crates/sparq-solid/rules/acp-a.n3",
+            "crates/sparq-solid/src/loader.rs",
+            "crates/sparq-substrate/src/join.rs",
+            "crates/sparq-terse/src/lib.rs",
+            "crates/sparq-trust/src/lib.rs",
+            "crates/sparq-vc/src/lib.rs",
+            "crates/sparq-wac-oracle/src/lib.rs",
+            "crates/sparq-zk-compose/src/lib.rs",
+            "crates/sparq-zk/src/lib.rs",
+            "crates/sparq-zkrdf/src/lib.rs",
         }
         for path in sorted(samples):
             with self.subTest(path):
@@ -522,6 +542,13 @@ class Plan(unittest.TestCase):
         self.assertNotIn("sparq-zkrdf", p.affected)
         self.assertIn("sparq-core", p.affected)
 
+    def test_empty_member_scan_cannot_clear_a_diff_as_having_no_rust_effect(self):
+        with patch.object(ci_fast_scope, "_members", return_value={}):
+            plan = self.plan_for("README.md")
+        self.assertEqual(plan.tier, "full")
+        self.assertIn("no readable workspace members", plan.reason)
+        self.assertEqual(plan.affected, ci_fast_scope.EVERYTHING)
+
     def test_no_fallback_can_report_green_with_nothing_run(self):
         """THE BLOCKER THIS FILE EXISTS FOR. `tier == "full"` with an empty package set
         turns every step off, and a job whose steps all skip is GREEN. So each fallback
@@ -716,10 +743,14 @@ class Plan(unittest.TestCase):
         self.assertEqual(ci_fast_scope.outputs(docs)["guards"], "false")
         for path in ("scripts/check-nextest-slow-list.py",
                      ".github/workflows/nightly-alerts.yml",
-                     ".github/actions/zk-exact-setup/action.yml"):
+                     ".github/actions/zk-exact-setup/action.yml",
+                     "crates/sparq-policy-new/Cargo.toml"):
             with self.subTest(path):
                 touched = ci_fast_scope.Plan("none", False, "", paths=[path])
                 self.assertEqual(ci_fast_scope.outputs(touched)["guards"], "true")
+        leaf = ci_fast_scope.Plan("quick", True, "", ["sparq-geo"], ["sparq-geo"],
+                                  paths=["crates/sparq-geo/src/lib.rs"])
+        self.assertEqual(ci_fast_scope.outputs(leaf)["guards"], "false")
         full = ci_fast_scope.Plan("full", True, "", ["sparq-core"], ["sparq-core"],
                                   paths=["crates/sparq-core/src/lib.rs"])
         self.assertEqual(ci_fast_scope.outputs(full)["guards"], "true")
@@ -760,6 +791,45 @@ class Plan(unittest.TestCase):
         self.assertIn("cargo clippy", buf.getvalue())
 
 
+class WorkspaceMembers(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("b", "a"):
+            path = self.root / "crates" / name
+            path.mkdir(parents=True)
+            (path / "Cargo.toml").touch()
+
+    def test_glob_is_sorted_and_ignores_files_and_duplicate_paths(self):
+        (self.root / "crates/README.md").touch()
+        self.assertEqual(workspace_members(self.root, {"members": ["crates/*", "crates/a"]}),
+                         ["crates/a", "crates/b"])
+
+    def test_exclude_applies_to_globs_but_explicit_members_win(self):
+        ws = {"members": ["crates/*"], "exclude": ["crates/a"]}
+        self.assertEqual(workspace_members(self.root, ws), ["crates/b"])
+        ws["members"].append("crates/a")
+        self.assertEqual(workspace_members(self.root, ws), ["crates/a", "crates/b"])
+
+    def test_directory_without_manifest_fails_unless_excluded(self):
+        (self.root / "crates/empty").mkdir()
+        ws = {"members": ["crates/*"]}
+        with self.assertRaisesRegex(ValueError, "empty.*Cargo.toml"):
+            workspace_members(self.root, ws)
+        ws["exclude"] = ["crates/empty"]
+        self.assertEqual(workspace_members(self.root, ws), ["crates/a", "crates/b"])
+
+    def test_a_missing_match_fails_even_when_another_pattern_resolves(self):
+        with self.assertRaisesRegex(ValueError, "missing"):
+            workspace_members(self.root, {"members": ["crates/*", "missing/*"]})
+
+    def test_empty_workspace_is_an_error(self):
+        for ws in ({}, {"members": []}, {"members": ["crates/*"], "exclude": ["crates"]}):
+            with self.subTest(ws=ws), self.assertRaises(ValueError):
+                workspace_members(self.root, ws)
+
+
 class WorkspaceFacts(unittest.TestCase):
     """Pinned against the real workspace, read off the TREE and never from cargo: the
     guards that run this file can fire on a tier that promises no toolchain at all."""
@@ -773,9 +843,8 @@ class WorkspaceFacts(unittest.TestCase):
     def test_the_crate_directories_are_the_workspace_members(self):
         """The attribution rule is `crates/<dir>` -> the manifest's package name, so a
         member living anywhere else would be invisible to it."""
-        block = re.search(r"members\s*=\s*\[([^\]]*)\]",
-                          (ci_fast_scope.ROOT / "Cargo.toml").read_text())
-        listed = re.findall(r'"([^"]+)"', block[1])
+        root = ci_fast_scope.ROOT
+        listed = workspace_members(root, tomllib.loads((root / "Cargo.toml").read_text())["workspace"])
         self.assertGreater(len(listed), 50, "the workspace manifest was not found")
         self.assertEqual(sorted(self.members), sorted(listed))
         self.assertEqual([d for d, name in self.members.items() if d != f"crates/{name}"], [])
@@ -878,6 +947,110 @@ class ConditionReader(unittest.TestCase):
             would_run({"if": "steps.plan.outputs.absent == 'true'"}, self.VALUES)
 
 
+class Rerun(unittest.TestCase):
+    """Run the actual steps from a depth-two checkout of the old merge."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.origin, self.repo = self.tmp / "origin", self.tmp / "checkout"
+        self.origin.mkdir()
+        self.out = self.tmp / "output"
+        _, self.refresh, self.plan = gate_steps()[:3]
+        self.git("init", "-qb", "main")
+        for rel in ("scripts/ci_fast_scope.py", "scripts/ci_select.py", ".config/nextest.toml",
+                    "ci/path-ownership.toml", ".github/workflows/ci-fast.yml",
+                    "crates/sparq-core/Cargo.toml"):  # the planner needs one member
+            target = self.origin / rel
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy(ci_fast_scope.ROOT / rel, target)
+        # The planner refuses a tree without a crate.
+        crate = self.origin / "crates/one/Cargo.toml"
+        crate.parent.mkdir(parents=True)
+        crate.write_text('[package]\nname = "one"\n')
+        (self.origin / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        self.commit("old", "old main")
+        self.git("checkout", "-qb", "topic")
+        self.head = self.commit("note.md", "reviewed")
+        self.git("checkout", "-qb", "preview", "main")
+        self.git("merge", "--no-ff", "-qm", "first run", "topic")
+        self.original = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/pull/7/merge", self.original)
+        self.git("checkout", "-q", "main")
+        self.git("clone", "-q", "--depth=2", "--branch=preview", self.origin.as_uri(),
+                 str(self.repo))
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository", here=True), "true")
+        self.assertEqual(self.git("rev-parse", "HEAD^2", here=True), self.head)
+
+    def git(self, *args, here=False):
+        return subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=t@example.org",
+             "-c", "commit.gpgsign=false", *args], cwd=self.repo if here else self.origin,
+            check=True, text=True, capture_output=True).stdout.strip()
+
+    def commit(self, path, text):
+        (self.origin / path).write_text(text + "\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", text)
+        return self.git("rev-parse", "HEAD")
+
+    def step(self, step, **extra):
+        self.out.write_text("")
+        env = dict(os.environ, PR_HEAD=self.head, GITHUB_OUTPUT=str(self.out),
+                   GITHUB_SHA=self.original, GITHUB_EVENT_NAME="pull_request",
+                   GITHUB_BASE_REF="main", GITHUB_RUN_ATTEMPT="2",
+                   RUNNER_TEMP=str(self.tmp), TMPDIR=str(self.tmp), GIT_ALLOW_PROTOCOL="file")
+        env.update(extra)
+        return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.repo, env=env,
+                              text=True, capture_output=True)
+
+    def test_new_main_and_original_head_are_the_verified_parents_and_the_planner_uses_them(self):
+        # Both the old merge ref and the latest tip of the topic are wrong.
+        self.git("checkout", "-q", "topic")
+        self.commit("note.md", "unreviewed")
+        self.git("checkout", "-q", "main")
+        for i in range(35):
+            newest = self.commit("new", str(i))
+        result = self.step(self.refresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merge = self.git("rev-parse", "HEAD", here=True)
+        self.assertEqual(self.out.read_text(), f"merge={merge}\n")
+        self.assertEqual(self.git("show", "-s", "--format=%P", "HEAD", here=True),
+                         f"{newest} {self.head}")
+        self.assertEqual(self.git("diff", "--name-only", "HEAD^1", "HEAD", here=True), "note.md")
+        self.assertEqual(self.git("status", "--porcelain", here=True), "")
+        self.assertEqual((self.repo / "new").read_text(), "34\n")
+        self.assertEqual((self.repo / "note.md").read_text(), "reviewed\n")
+        planned = self.step(self.plan, REFRESHED_MERGE=merge)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertIn(f"planning with scripts/ci_fast_scope.py from {newest}", planned.stdout)
+        self.assertIn("tier=none", self.out.read_text().splitlines())
+
+    def test_conflict_is_a_failed_step(self):
+        self.commit("note.md", "different change to the same line")
+        self.assertNotEqual(self.step(self.refresh).returncode, 0)
+        self.assertEqual(self.out.read_text(), "")
+
+    def test_a_new_main_without_a_common_history_fails(self):
+        self.git("checkout", "--orphan", "replacement")
+        self.commit("unrelated", "replacement")
+        self.git("branch", "-M", "main")
+        result = self.step(self.refresh)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot verify the merge base", result.stderr)
+        self.assertEqual(self.out.read_text(), "")
+
+    def test_an_unverified_head_or_unreadable_main_fails(self):
+        for wrong in ("", "topic", self.original, "a" * 40):
+            with self.subTest(head=wrong):
+                self.assertNotEqual(self.step(self.refresh, PR_HEAD=wrong).returncode, 0)
+                self.assertEqual(self.out.read_text(), "")
+        self.git("branch", "-m", "away")
+        self.assertNotEqual(self.step(self.refresh).returncode, 0)
+        self.assertEqual(self.out.read_text(), "")
+
+
 class Wiring(unittest.TestCase):
     """The required check's file, and the file that runs the same suite after the merge."""
 
@@ -903,9 +1076,21 @@ class Wiring(unittest.TestCase):
         swallowing = [s.get("name") for s in self.gate["steps"] if s.get("continue-on-error")]
         self.assertEqual(set(swallowing),
                          {"rustfmt (non-blocking until the workspace reformat lands)"})
-        # ...and no step of it waits on another job or reads the event either.
         self.assertNotIn("needs.", self.text)
-        self.assertNotIn("github.event_name", self.text)
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.gate["permissions"], {"contents": "read"})
+
+    def test_only_a_pull_request_rerun_refreshes_after_checkout_before_the_plan(self):
+        checkout, refresh, plan = self.gate["steps"][:3]
+        self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(checkout["with"]["fetch-depth"], 2)
+        self.assertEqual(refresh["name"], "A re-run tests main as it is now")
+        self.assertEqual(refresh["id"], "refresh")
+        self.assertEqual(refresh["if"], "github.event_name == 'pull_request' && github.run_attempt > 1")
+        self.assertEqual(refresh["env"], {"PR_HEAD": "${{ github.event.pull_request.head.sha }}"})
+        self.assertEqual(self.text.count("github.event_name"), 1)
+        self.assertEqual(plan["id"], "plan")
+        self.assertEqual(plan["env"], {"REFRESHED_MERGE": "${{ steps.refresh.outputs.merge }}"})
 
     def test_each_file_is_reached_by_its_own_events_only(self):
         gate = self.workflow.get("on", self.workflow.get(True))
@@ -1343,7 +1528,7 @@ class Wiring(unittest.TestCase):
                 *modules, function = name.split("::")
                 for module in modules:
                     self.assertRegex(module, r"^\w+$")
-                    decl = re.search(rf"(?m)^([ \t]*)(?:pub\(super\) )?mod {module}\s*([;{{])", source)
+                    decl = re.search(rf"(?m)^([ \t]*)(?:pub(?:\(\w+\))? )?mod {module}\s*([;{{])", source)
                     self.assertIsNotNone(decl, module)
                     directory /= module
                     if decl[2] == ";":

@@ -350,6 +350,30 @@ impl Query {
     where
         P::BaseField: Denominator,
     {
+        self.windows(bases, scalars, self.w)
+    }
+
+    /// The same sum for random scalars, which have two full halves.
+    pub(super) fn dense<P: glv::Endomorphism>(
+        &self,
+        bases: &[Affine<P>],
+        scalars: &[Scalar],
+    ) -> Result<Projective<P>>
+    where
+        P::BaseField: Denominator,
+    {
+        self.windows(bases, scalars, width(2 * self.indices.len()))
+    }
+
+    fn windows<P: glv::Endomorphism>(
+        &self,
+        bases: &[Affine<P>],
+        scalars: &[Scalar],
+        w: usize,
+    ) -> Result<Projective<P>>
+    where
+        P::BaseField: Denominator,
+    {
         if bases.len() != self.len || scalars.len() != self.len {
             return Err(Error::Plan);
         }
@@ -376,7 +400,7 @@ impl Query {
         if points.is_empty() {
             return Ok(units);
         }
-        Ok(units + msm(&points, &digits, self.w)?)
+        Ok(units + msm(&points, &digits, w)?)
     }
 }
 

@@ -68,7 +68,11 @@ EVERYTHING = sorted({*NEXTEST_TODAY, *DEDICATED, "sparq-conformance"})
 #: Members with no doctestable library: `cargo test -p <them> --doc` exits non-zero with
 #: "no library targets found in package", so they are never on the `--doc` command line.
 #: test_ci_fast_scope.py derives this from the crate tree, so it cannot drift.
-NO_DOCTESTS = {"sparq-bench", "sparq-cli", "sparq-py"}
+NO_DOCTESTS = {
+    "sparq-bench",
+    "sparq-cli",
+    "sparq-py",
+}
 #: The LWS server is linted and tested WITH its opt-in SAML suite: the released binary has
 #: it, it only adds code, and one build then runs every test of the crate, a new SAML test
 #: included. Every command line that names the crate takes the feature, or it would build
@@ -82,6 +86,9 @@ GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_own
                 "scripts.tests.test_ci_exact_evaluator_paths",
                 "scripts.tests.test_ci_new_failure")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
+#: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
+#: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
+_CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -498,6 +505,8 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
                 return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
+        if not members:
+            raise ci_select.SelectorError("no readable workspace members under crates/")
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
             moved, same_externals = _lock_changes(root, base_rev)
@@ -617,7 +626,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+                      or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the

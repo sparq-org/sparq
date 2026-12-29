@@ -12,6 +12,7 @@
 //! and large epochs can alias. Approximate vector encoding remains available;
 //! temporal cache version 3 rejects raw padded lexicals. `xsd:time` is outside these APIs.
 
+use crate::civil::days_from_civil;
 use std::cmp::Ordering;
 
 mod exact;
@@ -210,7 +211,7 @@ fn two_digits(s: &str) -> Option<i64> {
     (s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
-/// `[-]YYYY-MM-DD` -> days from the epoch (Howard Hinnant's days_from_civil).
+/// `[-]YYYY-MM-DD` -> days from the epoch.
 pub fn parse_civil_date(date: &str) -> Option<i64> {
     if !date.is_ascii() {
         return None;
@@ -237,23 +238,8 @@ pub fn parse_civil_date(date: &str) -> Option<i64> {
     if p.next().is_some() || !(1..=max_day).contains(&d) {
         return None;
     }
-    // Years of realistic magnitude cannot overflow i64 day arithmetic.
-    if y.unsigned_abs() < 1 << 40 {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        return Some(era * 146_097 + doe - 719_468);
-    }
-    // Widen before calendar arithmetic; reject an unrepresentable cache value.
-    let (y, m, d) = (i128::from(y), i128::from(m), i128::from(d));
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    i64::try_from(era * 146_097 + doe - 719_468).ok()
+    // Reject a year whose day number does not fit the i64 cache value.
+    i64::try_from(days_from_civil(y, m as u32, d as u32)).ok()
 }
 
 /// The datatype family of a cached temporal value. `xsd:dateTime` and
