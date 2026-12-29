@@ -217,7 +217,7 @@ jobs:
           python3 scripts/release_pr_guard.py --self-test
           python3 scripts/release-interval-guard.py --self-test
 
-          # needs: tools Cargo.lock crates/** js/** packages/** vendor/**
+          # needs: tools Cargo.lock crates/** js/** packages/** vendor/** gui/app/scripts/**
           python3 scripts/tests/test_wasm_bundle.py
           python3 scripts/tests/test_js_wasm_pack_install.py
 

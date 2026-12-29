@@ -444,6 +444,7 @@ jobs:
     name: Build desktop tool bundles
     needs: setup
     runs-on: ubuntu-latest
+    # swallow-ok: the installers that need these bundles are soft, as described above.
     continue-on-error: true
     permissions:
       contents: read
