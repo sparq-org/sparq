@@ -20,25 +20,6 @@ const VALIDITY_ENDPOINTS: [(&str, bool); 2] = [
     ("https://www.w3.org/2018/credentials#validUntil", false),
 ];
 
-// Diagnose an unknown creation time before refusing its datatype. Validity
-// falls back to creation only when the credential itself has neither endpoint.
-pub(super) fn needs_creation(plan: &Plan, rows: &[oxrdf::Quad]) -> bool {
-    let features = plan.envelope_features();
-    if features.freshness || !features.validity {
-        return features.freshness;
-    }
-    let root = rows.iter().find(|q| {
-        q.predicate.as_str() == TYPE
-            && matches!(&q.object, oxrdf::Term::NamedNode(n) if n.as_str() == crate::suite::VC_TYPE)
-    });
-    !rows.iter().any(|q| {
-        root.is_some_and(|r| q.subject == r.subject)
-            && VALIDITY_ENDPOINTS
-                .iter()
-                .any(|(p, _)| q.predicate.as_str() == *p)
-    })
-}
-
 pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) -> Result<(), Error> {
     let f = plan.envelope_features();
     if f.mask() == 0 {

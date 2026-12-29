@@ -115,7 +115,11 @@ pub fn metadata(
     configuration: &str,
     key: &[u8; KEY_BYTES],
 ) -> Result<crate::metadata::Metadata, Error> {
-    crate::metadata::from_configuration_with_key(configuration, key_cell(key)?)
+    crate::metadata::from_configuration_with_key(
+        configuration,
+        MLDSA44_POSEIDON2_MERKLE_2026,
+        key_cell(key)?,
+    )
 }
 
 /// Issue after RDFC-1.0 canonicalization (deterministic ML-DSA signing).
@@ -177,13 +181,17 @@ pub fn verify(credential: &Credential, key: &[u8; KEY_BYTES]) -> bool {
 mod tests {
     use super::*;
     const DOC: &str = "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
-    const CONFIG: &str = "_:proof <https://w3id.org/security#cryptosuite> \"mldsa44-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n";
+
+    fn config() -> String {
+        let method = oxrdf::NamedNode::new_unchecked("urn:method");
+        crate::configuration(MLDSA44_POSEIDON2_MERKLE_2026, &method, None)
+    }
 
     #[test]
     fn issues_and_verifies_natively() {
         let key = SigningKey::from_seed(&[3u8; 32].into());
         let pk = public_key(&key);
-        let c = issue(DOC, CONFIG, &key, Fr::from(5u64)).unwrap();
+        let c = issue(DOC, &config(), &key, Fr::from(5u64)).unwrap();
         assert_eq!(c.signature.len(), SIGNATURE_BYTES);
         assert!(verify(&c, &pk));
         let m = message(&c, &pk).unwrap();
