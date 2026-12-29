@@ -206,7 +206,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v14` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v13` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
