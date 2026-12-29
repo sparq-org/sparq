@@ -182,23 +182,6 @@ jobs:
       # GATING: integrity checks that don't read the RustSec advisory DB.
       - name: cargo-deny check (bans + sources + licenses) — GATING
         run: python3 scripts/rust-dependency-graphs.py deny-integrity
-      # sq-toze.2 (GX-1): advisories is GATING again. The CVSS-4.0 parse
-      # blocker (sq-q8de) that forced `continue-on-error` is RESOLVED — cargo-deny >= 0.19
-      # parses CVSS v4.0 advisories, so the freshly-cloned RustSec DB loads and the
-      # per-advisory `ignore` rules apply as intended. The deny.toml policy is fail-closed:
-      # `yanked = "deny"` and (advisories v2) every unignored advisory FAILS the check;
-      # only the justified ignores in `deny.toml [advisories].ignore` (each with a documented
-      # reason + tracking bead) are tolerated. A REAL vulnerability or a yanked crate now
-      # blocks the PR. Verified: removing a justified ignore makes `cargo deny check advisories`
-      # exit non-zero ("advisories FAILED"); with the ignores in place it is "advisories ok".
-      # This is the PR-time gate; the daily watchdog
-      # (dependency-monitoring.yml) remains as defence-in-depth for advisories disclosed
-      # between PRs.
-      # The preferred remediation is REMOVING the dependency, not adding an ignore —
-      # sq-5ah3p retired RUSTSEC-2025-0134 (`rustls-pemfile`) that way, migrating the mTLS PEM
-      # parse onto `rustls-pki-types`' `PemObject`.
-      - name: cargo-deny check (advisories) — GATING
-        run: python3 scripts/rust-dependency-graphs.py deny-advisories
 
       # ---- former job: cargo-vet (per-dependency audit attestations) — GATING ----
       # sq-toze.8 (GX-7): GATING. `cargo vet` verifies every crate in the tree
@@ -230,6 +213,15 @@ jobs:
           python3 vendor/zk-sdk/verify.py --smoke
           python3 vendor/zk-sdk/verify.py --feature-matrix
           python3 vendor/zk-sdk/tests/test_provenance.py
+          # The recursion build script downloads this archive from a bucket that now refuses
+          # access. The SDK's own v3.0.6 commit holds the same bytes in Git LFS. The digest
+          # is the one the build script checks, and it checks it again.
+          export RECURSION_SRC_PATH="$RUNNER_TEMP/recursion_zkr.zip"
+          curl --fail --silent --show-error --location --proto '=https' --retry 5 \
+            --output "$RECURSION_SRC_PATH" \
+            https://media.githubusercontent.com/media/risc0/risc0/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/src/recursion_zkr.zip
+          echo "744b999f0a35b3c86753311c7efb2a0054be21727095cf105af6ee7d3f4d8849  $RECURSION_SRC_PATH" \
+            | sha256sum --check --strict
           python3 vendor/zk-sdk/edge_matrix.py
       - name: cargo-vet check — GATING
         run: python3 scripts/rust-dependency-graphs.py vet
@@ -388,6 +380,28 @@ jobs:
             exit 1
           fi
           python3 scripts/check-sbom-supplier.py "${generated[@]}"
+
+      # sq-toze.2 (GX-1): advisories is GATING again. The CVSS-4.0 parse
+      # blocker (sq-q8de) that forced `continue-on-error` is RESOLVED — cargo-deny >= 0.19
+      # parses CVSS v4.0 advisories, so the freshly-cloned RustSec DB loads and the
+      # per-advisory `ignore` rules apply as intended. The deny.toml policy is fail-closed:
+      # `yanked = "deny"` and (advisories v2) every unignored advisory FAILS the check;
+      # only the justified ignores in `deny.toml [advisories].ignore` (each with a documented
+      # reason + tracking bead) are tolerated. A REAL vulnerability or a yanked crate now
+      # blocks the PR. Verified: removing a justified ignore makes `cargo deny check advisories`
+      # exit non-zero ("advisories FAILED"); with the ignores in place it is "advisories ok".
+      # This is the PR-time gate; the daily watchdog
+      # (dependency-monitoring.yml) remains as defence-in-depth for advisories disclosed
+      # between PRs.
+      # The preferred remediation is REMOVING the dependency, not adding an ignore —
+      # sq-5ah3p retired RUSTSEC-2025-0134 (`rustls-pemfile`) that way, migrating the mTLS PEM
+      # parse onto `rustls-pki-types`' `PemObject`.
+      # After the other Rust checks on purpose: an advisory can wait for an upstream release,
+      # and a failed step skips the ones below it, so further up it would hide their results.
+      # The job still fails.
+      - name: cargo-deny check (advisories) — GATING
+        if: ${{ !cancelled() }}
+        run: python3 scripts/rust-dependency-graphs.py deny-advisories
 
       # #3769: the npm counterpart of `cargo deny check advisories`. Dev-only packages are left
       # to the Dependabot alerts and supply-chain/npm-advisories.md. Last, and run whatever the
