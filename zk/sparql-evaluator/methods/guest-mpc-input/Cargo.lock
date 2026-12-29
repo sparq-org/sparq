@@ -2316,6 +2316,7 @@ dependencies = [
  "sparq-engine",
  "sparq-spargebra",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
