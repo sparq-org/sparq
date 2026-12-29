@@ -1116,6 +1116,7 @@ export {
   extractServiceDescription,
   extractVoidSummary,
   fetchServerHealth,
+  fetchPlanningDescriptors,
   formatMetricLabels,
   parsePrometheusMetrics,
   shortenIri,
@@ -1211,6 +1212,7 @@ export {
 
 export type {
   DatasetConstructor, GeoDataset, GeoShape, Position, VectorDataset, VectorHit, VectorStats,
+  PolicyModule, Policy, PolicyRequest, Containment, ProvModule, FedClientModule,
 } from "./datasets.js";
 
 export async function loadGeoDataset(base: string) {
@@ -1219,4 +1221,16 @@ export async function loadGeoDataset(base: string) {
 
 export async function loadVectorDataset(base: string) {
   return (await import("./datasets.js")).vectorDataset(base);
+}
+
+export async function loadPolicyModule(base: string) {
+  return (await import("./datasets.js")).policyModule(base);
+}
+
+export async function loadProvModule(base: string) {
+  return (await import("./datasets.js")).provModule(base);
+}
+
+export async function loadFedClientModule(base: string) {
+  return (await import("./datasets.js")).fedClientModule(base);
 }

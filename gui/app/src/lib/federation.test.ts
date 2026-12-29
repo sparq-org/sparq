@@ -35,6 +35,15 @@ test("queryUsesService – detects a plain SERVICE clause (any case)", () => {
   assert.equal(queryUsesService("SELECT * WHERE { SERVICE SILENT ?ep { ?s ?p ?o } }"), true);
 });
 
+test("queryUsesService – a variable or prefixed name called service is not a clause", () => {
+  for (const name of ["?service", "$service", "ex:service", "service:a", "ex:my-service"]) {
+    assert.equal(queryUsesService(`SELECT * { ?s ?p ${name} }`), false, name);
+  }
+  assert.equal(queryUsesService("SELECT * { ?s ?p ?o .SERVICE:ep { ?s ?p ?o } }"), false);
+  assert.equal(queryUsesService("SELECT * { ?s ?p ?o .SERVICE :ep { ?s ?p ?o } }"), true);
+  assert.equal(queryUsesService("SELECT * {SERVICE<urn:e>{ ?s ?p ?o }}"), true);
+});
+
 test("queryUsesService – an IRI with an escape hides its words, and nothing else", () => {
   const local = "PREFIX e: <http://ex/\\u00e9/service/> SELECT * { ?s <http://ex/\\U0001F600/service> ?o";
   assert.equal(queryUsesService(`${local} }`), false);

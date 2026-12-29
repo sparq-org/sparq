@@ -34,13 +34,16 @@ const DRAIN: &str = "/admin/drain";
 const ROTATE: &str = "/admin/crypt/rotate-dek";
 const REWRAP: &str = "/admin/crypt/rewrap";
 const REENCRYPT: &str = "/admin/crypt/reencrypt";
+/// The journal feed of builds with `log-shipping`. It returns the index to the holder of its
+/// token (`src/shipping_tests.rs`), so a locked-down deployment leaves that token unset, as here.
+const FEED: [&str; 2] = ["/admin/ship/head", "/admin/ship"];
 
 /// Every operator and probe route the executable serves. A new route adds itself here, with
 /// its operator token in `operator_routes_expose_nothing` if it has one, or it stays disabled
 /// and untested. Its success then needs an assertion beside the snapshot's.
 /// Builds without `crypt` leave its paths to the resource router.
 const ROUTES: &[&str] = &[
-    SNAPSHOT, DRAIN, ROTATE, REWRAP, REENCRYPT, "/livez", "/readyz",
+    SNAPSHOT, DRAIN, ROTATE, REWRAP, REENCRYPT, FEED[0], FEED[1], "/livez", "/readyz",
 ];
 
 /// The answer to an accepted key-maintenance call. None of these routes has a token of its

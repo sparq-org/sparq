@@ -133,7 +133,7 @@ fn p256_issuer() -> (p256::ecdsa::SigningKey, [TrustMember; 1]) {
         verification_method: oxrdf::NamedNode::new("urn:method").unwrap(),
         key: generator
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .unwrap(),

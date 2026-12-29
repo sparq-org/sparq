@@ -82,7 +82,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 #   * `ecdsa-rdfc-2019` with a **P-384** key (the W3C SHA-384 profile,
 #     vc-di-ecdsa §A.3) now verifies instead of failing closed as
 #     `UnsupportedKeyCurve` -> `p384` (verify primitive only, same RustCrypto
-#     `elliptic-curve` 0.13 family as the existing `p256`).
+#     `elliptic-curve` 0.14 family as the existing `p256`).
 #   * an ADDITIVE **JSON-LD VC envelope** entry point (`vc_bridge_json`) layered on
 #     top of the RDF-native `verify_source_proof` -> `serde_json` (envelope split),
 #     `sparq-vc/jsonld` (expansion, refusing members that would not reach RDF),
@@ -184,12 +184,10 @@ ark-std = { version = "0.6", default-features = false, features = ["std"] }
 # the HOST; sha2 is the DI hash over the RDFC10-canonical credential + proof config
 # (SHA-256 for the Ed25519 / P-256 profiles, SHA-384 for the P-384 profile).
 ed25519-dalek = { version = "2", default-features = false, optional = true }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 # sq-txg1y: the `ecdsa-rdfc-2019` P-384 / SHA-384 profile (vc-di-ecdsa
-# §A.3). Deliberately the 0.13 line — the same RustCrypto `elliptic-curve` /
-# `ecdsa` generation `p256` above is on, so the two curves share one copy of the
-# shared traits instead of unifying to two `elliptic-curve` majors.
-p384 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+# §A.3). Both curves use the same ECDSA traits.
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 # sq-txg1y: the ADDITIVE JSON-LD VC envelope entry point

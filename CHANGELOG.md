@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
+  `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
+  EL property chain restrictions. It reports violations with source triple indices,
+  including the first missing range per chain. Profiles share bounded messages and
+  group repeated findings per axiom. Exhausting the EL range budget leaves membership
+  undecided unless a violation is known. The RDF mapping accepts OWL 1 data range
+  enumerations and distinguishes ontology property targets from ontology headers.
+  Both W3C profile tag directions use this check.
+  ALCH reasoner routing is unchanged.
 - **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
   relations and bounded metric distances between disconnected groups. The provider
   bounds its tree walk by the target layer size. If the provider declines after
@@ -69,6 +78,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Workspace Rust callers** now use `p256` 0.14. The JOSE, SAML and SSI helpers
+  in `sparq-lws-authn` and its suites use `p256::PublicKey`. The ECDSA helpers in
+  `sparq-vc` and `sparq-zk-answers` use `p256::ecdsa::VerifyingKey` and
+  `p256::ecdsa::SigningKey` respectively. These crates are unpublished. Existing
+  keys, signatures and proofs keep their byte formats.
+  `sparq_lws_authn::jose::sign_es256` takes a `p256::ecdsa::SigningKey` and
+  produces the same deterministic signature as `EcKey::sign`.
 - **sparq-reason** now shares one id-level rules kernel across the opt-in
   `compiled-rules`, `datalog` and `rif-core` features. RIF-Core evaluates ordinary
   rules directly and reuses N3's fast path for transitive rules. Newly derived
@@ -169,6 +185,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Python:** `repr()` of a triple term is now `Term(<<( s p o )>>)` instead of the bare
   `Term(s p o)`, and carriage returns in literals are escaped.
+
+- **sparq-wasm, @sparq-org/sparq:** `Store.parseShaclCompact` uses the strict parser of
+  `sparq-shaclc`, which is generated from a grammar. It also reads the RDF 1.2 additions
+  (triple terms, `@en--ltr`, `TripleTerm`, `reifierShape`) and predeclares `owl:`. Names
+  that the grammar does not allow, such as `ex:-a` or `ex:%2`, are now errors, and so is a
+  `base` that is not an absolute IRI. Blank nodes are labelled `b0`, `b1`, … in every result,
+  so the text of two results can no longer be joined into one document. A minimum count below
+  zero, or a zero written `+0` or `00`, states no `sh:minCount`. The point directly after an
+  integer ends the constraint and is no longer read as part of a decimal. An ill-formed language tag
+  such as `@e` is an error, where it used to give Turtle that could not be loaded. Error
+  messages differ and still name the line. (#3709)
+
+### Deprecated
+
+- **sparq-shacl:** `parse_scs` and `parse_scs_to_graph` (`scs::parse`,
+  `scs::parse_to_graph`; feature `scs`). Use `parse_strict` of `sparq-shaclc` and
+  `graph_from_triples`. They stay for one more release. (#3709)
 
 ### Fixed
 

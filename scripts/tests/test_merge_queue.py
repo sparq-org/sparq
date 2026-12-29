@@ -2,30 +2,36 @@
 
 import contextlib
 import datetime as dt
-import fcntl
 import importlib.util
 import io
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 MERGE = Path(__file__).resolve().parents[1] / "merge"
+sys.path.insert(0, str(MERGE))  # As for the scripts themselves.
+shared = importlib.import_module("merge_state")
+
 spec = importlib.util.spec_from_file_location("queue_under_test", MERGE / "merge_queue.py")
 q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q)
 
 
-def denied(*args):
+REAL_RUN = shared.State.run
+
+
+def denied(*args, **kwargs):
     raise AssertionError(f"network disabled in queue tests: {args}")
 
 
 # End-to-end calls use a separate interpreter with only a fake gh on PATH.
-q.GitHub.api = q.GitHub.land = q.GitHub.fetch = denied
+q.GitHub.api = q.GitHub.land = q.GitHub.fetch = shared.State.run = denied
 
 T0 = dt.datetime(2026, 12, 29, 14, 0, tzinfo=dt.timezone.utc)
 MIN = dt.timedelta(minutes=1)
@@ -33,6 +39,25 @@ MIN = dt.timedelta(minutes=1)
 
 def sha(n):
     return f"{n:040x}"
+
+
+class Memory:
+    """The shared state without Git."""
+
+    def __init__(self):
+        self.data = {}
+
+    def read(self):
+        return dict(self.data)
+
+    def change(self, edit):
+        for name, text in edit(self.read()).items():
+            self.data.pop(name, None)
+            if text is not None:
+                self.data[name] = text
+
+    def entry(self, n):
+        return json.loads(self.data[f"{n}.json"])
 
 
 class Fake:
@@ -122,10 +147,9 @@ class Fake:
 
 class Order(unittest.TestCase):
     def setUp(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
+        self.state = Memory()
         for item in (
-            patch.object(q, "QUEUE", Path(d.name)),
+            patch.object(q, "STATE", self.state),
             patch.dict(os.environ, {"BUILT_WITH": "", "FIXES_MAIN": ""}),
         ):
             item.start()
@@ -442,12 +466,12 @@ class Order(unittest.TestCase):
             self.add(n)
         load = q.load
 
-        def vanish(path):
-            if path == q.entry_path(1):
-                path.unlink(missing_ok=True)
-            return load(path)
+        def vanish(name):
+            if name == q.entry_path(1):
+                self.state.data.pop(name, None)
+            return load(name)
 
-        self.gh.fetch = lambda prs: q.drop({"pr": 2})
+        self.gh.fetch = lambda prs: self.state.data.pop("2.json", None)
         with patch.object(q, "load", vanish):
             self.drain(1)
         self.assertEqual((self.gh.landed, self.left()), ([3], []))
@@ -520,7 +544,7 @@ class Order(unittest.TestCase):
                     if action == "failure":
                         self.gh.prs[1]["check"] = "failure"
                     else:
-                        q.drop(entry)
+                        q.main(["leave", str(entry["pr"])])
                     return 3, "stale"
 
                 self.gh.land = change
@@ -544,8 +568,8 @@ class Order(unittest.TestCase):
         self.gh.pr(2, ["crates/a/y.rs"])
         oldest = self.add(1)
         self.add(2, 1)
-        q.save({**oldest, "pr": 3, "sha": "broken"})
-        q.save({**oldest, "pr": 4, "joined": "2026-12-29"})
+        for wrong in ({"pr": 3, "sha": "broken"}, {"pr": 4, "joined": "2026-12-29"}):
+            self.state.data[f"{wrong['pr']}.json"] = json.dumps({**oldest, **wrong})
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
             self.assertIn("waits for #1", self.drain(3))
@@ -606,6 +630,108 @@ class Git(unittest.TestCase):
             self.assertEqual(g("show", "-s", "--format=%P", after), g("rev-parse", "main"))
 
 
+class Shared(unittest.TestCase):
+    """Two projects, each with a clone of one remote."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.bare = root / "github"
+        origin = "https://github.com/sparq-org/sparq"
+
+        def git(*args):
+            subprocess.run(["git", *map(str, args)], check=True, capture_output=True)
+
+        git("init", "-q", "--bare", self.bare)
+        self.clones = []
+        for name in ("one", "two"):
+            git("init", "-q", root / name)
+            git("-C", root / name, "remote", "add", "origin", origin)
+            git("-C", root / name, "config", f"url.{self.bare.as_uri()}.insteadOf", origin)
+            self.clones.append(Remote(root / name))
+        self.one, self.two = self.clones
+
+    def test_each_sees_the_other_and_no_update_is_lost(self):
+        self.assertEqual(self.one.read(), {})
+        self.one.put("1.json", "one")
+        self.assertEqual(self.two.read(), {"1.json": "one", "README.md": shared.README})
+        tries = []
+
+        def edit(files):
+            tries.append(sorted(files))
+            if len(tries) == 1:
+                self.one.put("2.json", "between")
+            return {"3.json": "two", "1.json": None}
+
+        with patch.object(shared.time, "sleep"):
+            self.two.change(edit)
+        self.assertEqual(tries, [["1.json", "README.md"], ["1.json", "2.json", "README.md"]])
+        self.assertEqual(sorted(self.one.read()), ["2.json", "3.json", "README.md"])
+
+    def test_two_first_changes_both_count(self):
+        def edit(files):
+            if not files:
+                self.one.put("1.json", "one")
+            return {"2.json": "two"}
+
+        with patch.object(shared.time, "sleep"):
+            self.two.change(edit)
+        self.assertEqual(sorted(self.one.read()), ["1.json", "2.json", "README.md"])
+
+    def test_no_change_makes_no_commit(self):
+        self.one.put("1.json", "one")
+        tip = self.one.look()[0]
+        self.two.put("1.json", "one")
+        self.two.put("9.json", None)
+        self.assertEqual(self.one.look()[0], tip)
+
+    def test_only_one_gets_the_lease(self):
+        a, b = shared.Lease(self.one), shared.Lease(self.two)
+
+        def late(files, edit):
+            if shared.LEASE not in files:
+                a.take()
+            return edit(files)
+
+        change = self.two.change
+        with patch.object(self.two, "change", lambda edit: change(lambda files: late(files, edit))), \
+                patch.object(shared.time, "sleep"), self.assertRaises(shared.Busy):
+            b.take()
+        a.confirm(self.one.read())
+        b.release()
+        a.confirm(self.one.read())
+        a.release()
+        b.take()
+        with self.assertRaises(shared.Busy):
+            a.confirm(self.one.read())
+
+    def test_a_refused_push_is_an_error_and_a_lost_answer_is_not(self):
+        real = self.one.run
+
+        def lost(*args, **kwargs):
+            done = real(*args, **kwargs)
+            if args[0] == "push":
+                done.returncode = 1
+            return done
+
+        with patch.object(self.one, "run", lost):
+            self.one.put("1.json", "one")
+        self.assertIn("1.json", self.two.read())
+        hook = self.bare / "hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho not allowed >&2\nexit 1\n")
+        hook.chmod(0o755)
+        with patch.object(shared.time, "sleep"), self.assertRaisesRegex(RuntimeError, "not allowed"):
+            shared.Lease(self.one).take()
+
+    def test_another_remote_is_never_read_or_changed(self):
+        self.one.git("remote", "set-url", "origin", self.bare.as_uri())
+        with self.assertRaisesRegex(RuntimeError, "clone of sparq-org/sparq"):
+            self.one.put("1.json", "one")
+        self.assertEqual(self.two.read(), {})
+
+
 # A different process per REST call, as in production. All writes stop in the log.
 FAKE_GH = r"""#!/usr/bin/env python3
 import json, os, sys
@@ -654,6 +780,23 @@ def main_run(conclusion="success"):
 
 def ref(oid):
     return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": oid}}
+
+
+def names_test(name, *added):
+    """Changes at its two ends never conflict in Git."""
+    return "\n".join([f"NAMES = [{name!r}]", *["#"] * 9, *added, ""])
+
+
+class Remote(shared.State):
+    """The shared state as another project's clone sees it."""
+
+    run = REAL_RUN
+
+    def __init__(self, directory):
+        self.dir = str(directory)
+
+    def put(self, name, text):
+        self.change(lambda files: {name: text})
 
 
 class Guard(unittest.TestCase):
@@ -712,6 +855,13 @@ class Guard(unittest.TestCase):
         manifest.write_text('[workspace.package]\nversion = "0.1.0"\n')
         (cls.repo / "crates/a/old.rs").write_text("same source\n")
         (cls.repo / "crates/a/kept.rs").write_text("keep the directory\n")
+        for path in ("scripts/other.py", "ci/table.toml", "docs/shared.md", "CHANGELOG.md",
+                     ".github/shared.yml", ".config/shared.toml", "tools/shared.py"):
+            (cls.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (cls.repo / path).write_text("old\n")
+        # The test of a script, as in the real case.
+        cls.names = cls.repo / "scripts/names.py"
+        cls.names.write_text(names_test("old name"))
         workflow = cls.repo / ".github/workflows/ci-fast.yml"
         workflow.parent.mkdir(parents=True)
         workflow.write_text(f"      # - name: {STEP}\n")
@@ -719,7 +869,15 @@ class Guard(unittest.TestCase):
         workflow.write_text(f"      - name: {STEP}\n")
         manifest.write_text('[workspace.package]\nversion = "0.1.1"\n')
         cls.version = commit(75, "recent version")
+        (cls.repo / "ci/table.toml").write_text("new\n")
+        commit(45, "change a table")
+        (cls.repo / "ci/table.toml").write_text("old\n")
+        commit(42, "revert it")
         git("mv", "crates/a/old.rs", "moved.txt")
+        for path in ("docs/shared.md", "CHANGELOG.md", ".github/shared.yml", ".config/shared.toml",
+                     "tools/shared.py"):
+            (cls.repo / path).write_text("new\n")
+        cls.names.write_text(names_test("new name"))
         cls.tip = commit(30, "rename a source away")
         git("checkout", "-qb", "bad-release")
         workflow.write_text(f"      - name: {STEP}\n" * 2)
@@ -733,6 +891,7 @@ class Guard(unittest.TestCase):
         cls.unknown_commit = commit(23, "no version line matching the dispatch rule")
         git("checkout", "-qb", "topic", cls.version)
         (cls.repo / "crates/a/mine.rs").write_text("reviewed")
+        cls.names.write_text(names_test("old name", 'assert "old name" in NAMES'))
         cls.head = commit(25, "pull request")
         git("update-ref", "refs/pull/7/head", cls.head)
         origin = "https://github.com/sparq-org/sparq"
@@ -744,10 +903,11 @@ class Guard(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
         self.copy = self.cwd / "queue tools"
-        ignored = shutil.ignore_patterns(
-            "__pycache__", "queue", "main-hold.txt", "cancel-stale-runs.py"
-        )
+        ignored = shutil.ignore_patterns("__pycache__", "cancel-stale-runs.py")
         shutil.copytree(MERGE, self.copy, ignore=ignored)
+        # The origin of the clone is the clone itself, so this is GitHub's branch.
+        self.remote = Remote(self.repo)
+        subprocess.run(["git", "-C", str(self.repo), "update-ref", "-d", shared.BRANCH], check=True)
         self.calls, self.routes = self.cwd / "requests", self.cwd / "routes"
         self.pull = {
             "number": 7,
@@ -842,25 +1002,23 @@ class Guard(unittest.TestCase):
         self.assertIn("#7 (thread cmsg_seven) stuck", result)
 
     def test_a_busy_drain_leaves_a_complete_entry_and_says_how_to_check_it(self):
-        queue = self.copy / "queue"
-        queue.mkdir()
-        with (queue / ".drain").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertIn("Run the same command", self.invoke(1, "merge-clean.sh"))
+        other = shared.Lease(self.remote)
+        other.take()
+        self.assertIn("Run the same command", self.invoke(1, "merge-clean.sh"))
         self.assertIn("cmsg_seven", self.invoke(0, "merge_queue.py", ["list"]))
         self.invoke(0, "merge_queue.py", ["leave", "7"])
-        self.assertFalse((queue / "7.json").exists())
+        self.assertNotIn("7.json", self.remote.read())
+        other.confirm(self.remote.read())
 
     def test_a_missing_pull_ref_does_not_stop_the_next_pr(self):
         self.data["pulls/8"] = {**self.pull, "number": 8}
-        queue = self.copy / "queue"
-        queue.mkdir()
-        with (queue / ".drain").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.invoke(1, "merge-clean.sh", ["8", self.head, "later closed"])
+        other = shared.Lease(self.remote)
+        other.take()
+        self.invoke(1, "merge-clean.sh", ["8", self.head, "later closed"])
+        other.release()
         self.data["pulls/8"]["state"] = "closed"
         self.assertIn("closed without merging", self.invoke(0, "merge-clean.sh", put=True))
-        self.assertFalse(list(queue.glob("*.json")))
+        self.assertEqual(list(self.remote.read()), ["README.md"])
 
     def test_docs_success_skip_or_absence_allows_the_squash(self):
         for result in ("success", "skipped", None):
@@ -906,7 +1064,7 @@ class Guard(unittest.TestCase):
         self.data[DOCS] = listing({**self.docs, "conclusion": "failure"})
         for blank in ("", "   "):
             self.assertIn("SIDE_CHECK_OK", self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK=blank))
-            self.assertFalse((self.copy / "queue/7.json").exists())
+            self.assertNotIn("7.json", self.remote.read())
         self.invoke(1, "merge-clean.sh")
         self.invoke(0, "merge_queue.py", ["drain"], SIDE_CHECK_OK="some other PR")
         self.assertFalse(self.writes)
@@ -963,8 +1121,6 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.writes, [])
 
     def test_first_check_uses_the_reviewed_workflow_and_one_run_listing(self):
-        queue = self.copy / "queue"
-        queue.mkdir()
         self.data["pulls/6/files"] = [{"filename": "crates/a/kept.rs"}]
         for head, passed, allow in (
             (self.old, False, False),            # The step is commented out.
@@ -972,7 +1128,7 @@ class Guard(unittest.TestCase):
             (self.version, True, False),         # A prior run passed on this head.
             (self.tip, False, True),
         ):
-            with self.subTest(head=head), patch.object(q, "QUEUE", queue):
+            with self.subTest(head=head), patch.object(q, "STATE", self.remote):
                 pull = {**self.pull, "number": 6, "head": {"sha": head, "ref": "older"}}
                 self.data["pulls/6"] = pull
                 q.add(None, 6, head, "older", "", self.at, pull)
@@ -1074,28 +1230,26 @@ class Guard(unittest.TestCase):
         receipt = self.copy / "cancel-stale-runs.called"
         self.assertTrue(receipt.is_file(), "the adjacent cancellation helper did not run")
         self.assertEqual(receipt.read_text(), "--cancel")
-        self.assertFalse((self.copy / "queue/7.json").exists())
-        self.assertFalse((self.cwd / "queue").exists())
+        self.assertEqual(list(self.remote.read()), ["README.md"])
 
     def test_queue_uses_each_callers_message_and_exceptions_when_drained_elsewhere(self):
         self.run_info.update(status="in_progress", conclusion=None)
         output = self.invoke(1, "merge-clean.sh", BUILT_WITH=self.tip, FIXES_MAIN="1")
         self.assertIn("#7 is queued", output)
         self.assertIn("Run the same command", output)
-        queue = self.copy / "queue"
-        self.assertEqual([p.name for p in queue.glob("*.json")], ["7.json"])
-        row = json.loads((queue / "7.json").read_text())
+        self.assertEqual(sorted(self.remote.read()), ["7.json", "README.md"])
+        row = json.loads(self.remote.read()["7.json"])
         self.assertEqual(
             (row["sha"], row["message"], row["built_with"], row["fixes_main"]),
             (self.head, self.msg.read_text(), self.tip, "1"),
         )
         self.msg.unlink()
         self.run_info.update(status="completed", conclusion="success", created_at=self.when(50))
-        (self.copy / "main-hold.txt").write_text("waiting for #7")
+        self.remote.put(shared.HOLD, "waiting for #7")
         self.data[MAIN] = listing(main_run("failure"))
         self.invoke(0, "merge_queue.py", ["drain"], put=True)
         self.assertIn("commit_message=first line\n\nMore body text.\n", self.writes[0])
-        self.assertFalse((queue / "7.json").exists())
+        self.assertNotIn("7.json", self.remote.read())
 
     def test_missing_cancel_script_and_optional_message_do_not_prevent_success(self):
         self.invoke(0, "merge-clean.sh", self.args[:3], put=True)
@@ -1107,7 +1261,7 @@ class Guard(unittest.TestCase):
         output = self.invoke(1, "merge-clean.sh")
         self.assertIn("closed without merging", output)
         self.assertIn("#7 did not merge", output)
-        self.assertFalse((self.copy / "queue/7.json").exists())
+        self.assertNotIn("7.json", self.remote.read())
         closed["merged"] = True
         self.assertIn("merged by another thread", self.invoke(0, "merge-clean.sh"))
 
@@ -1194,6 +1348,10 @@ class Guard(unittest.TestCase):
             check=True,
             env=self.env,
         )
+        origin = "https://github.com/sparq-org/sparq"
+        for args in (["remote", "set-url", "origin", origin],
+                     ["config", f"url.{self.repo.as_uri()}.insteadOf", origin]):
+            subprocess.run(["git", "-C", str(clone), *args], check=True, env=self.env)
         self.run_info["created_at"] = self.when(40)
         self.assertIn("too shallow", self.invoke(1, SPARQ_CLONE=str(clone)))
         self.data["pulls/7/files"] = [{"filename": "docs/help.md"}]
@@ -1204,9 +1362,13 @@ class Guard(unittest.TestCase):
         self.assertIn("ci-main is red", self.invoke(5, FIXES_MAIN="0"))
         self.invoke(0, FIXES_MAIN="1", put=True)
         self.data[MAIN] = listing(main_run())
-        (self.copy / "main-hold.txt").write_text("fix #92")
+        self.invoke(0, "merge_queue.py", ["hold", "fix #92"])
         self.assertIn("fix #92", self.invoke(5))
+        self.assertIn("fix #92", self.invoke(0, "merge_queue.py", ["list"]))
         self.invoke(0, FIXES_MAIN="1", put=True)
+        self.assertIn("fix #92", self.invoke(5))
+        self.invoke(0, "merge_queue.py", ["resume"])
+        self.invoke(0, put=True)
 
     def test_stale_green_uses_rename_sources_on_both_sides_and_a_verified_built_with(self):
         self.run_info["created_at"] = self.when(40)
@@ -1235,6 +1397,183 @@ class Guard(unittest.TestCase):
                 }
             ],
         }
+
+    def docs_job(self, attempt, conclusion="success", step=STEP):
+        """The newest docs-quality attempt, on the main of before the shared file changed."""
+        self.docs.update(run_attempt=attempt, created_at=self.when(50), conclusion=conclusion)
+        self.data[DOCS] = listing(self.docs)
+        self.data[f"actions/runs/99/attempts/{attempt}/jobs"] = {"total_count": 1, "jobs": [{
+            "name": "docs-quality quick-gates", "conclusion": conclusion, "run_attempt": attempt,
+            "steps": [{"name": step, "conclusion": "skipped" if attempt == 1 else "success"}]}]}
+
+    def shared_file(self, *names):
+        """Main changed this file since both checks passed."""
+        self.data["pulls/7/files"] = [{"filename": n} for n in names or ("scripts/names.py",)]
+        self.pull["changed_files"] = len(self.data["pulls/7/files"])
+        self.job(1, conclusion="skipped")
+        self.docs_job(1)
+        self.data["actions/runs/81/rerun"] = self.data["actions/runs/99/rerun"] = None
+
+    RERUNS = [["actions/runs/81/rerun", "-X", "POST"], ["actions/runs/99/rerun", "-X", "POST"]]
+
+    def test_only_the_same_file_of_the_ci_scripts_and_settings_makes_a_green_run_stale(self):
+        for path in ("scripts/names.py", ".github/shared.yml", ".config/shared.toml",
+                     "ci/table.toml"):  # The last one was reverted.
+            with self.subTest(path):
+                self.shared_file(path)
+                self.assertIn(f"main changed {path} since", self.invoke(6, FIXES_MAIN="1"))
+                self.invoke(6, BUILT_WITH=self.version)
+                self.invoke(0, BUILT_WITH=self.tip, put=True)
+        self.shared_file("docs/x")
+        self.data["pulls/7/files"][0]["previous_filename"] = "scripts/names.py"
+        self.assertIn("scripts/names.py", self.invoke(6))
+        for path in ("scripts/other.py", "scripts/names", "docs/shared.md", "CHANGELOG.md",
+                     "tools/shared.py"):
+            with self.subTest(path):
+                self.shared_file(path)
+                self.invoke(0, put=True)
+        self.shared_file("scripts/names.py", "crates/a/mine.rs", ".github/shared.yml")
+        self.assertIn("main changed .github/shared.yml crates/a/ scripts/names.py since",
+                      self.invoke(6))
+
+    def test_two_green_pull_requests_that_break_a_test_together_are_both_checks_again(self):
+        def script(commit):
+            text = subprocess.run(["git", "show", f"{commit}:scripts/names.py"], cwd=self.repo,
+                                  env=self.env, capture_output=True, text=True, check=True).stdout
+            return subprocess.run([shutil.which("python3"), "-c", text],
+                                  capture_output=True, check=False).returncode
+
+        merged = subprocess.run(["git", "merge-tree", "--write-tree", self.tip, self.head],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual([script(self.tip), script(self.head)], [0, 0])
+        self.assertNotEqual(script(merged.stdout.strip()), 0, "Git merges them and the test fails")
+        self.shared_file()
+        out = self.invoke(1, "merge-clean.sh")
+        self.assertIn("main changed scripts/names.py since the green run, "
+                      "so ci-fast and docs-quality were started again", out)
+        self.assertEqual(self.writes, self.RERUNS)
+        # The listing can lag behind the requests.
+        self.assertIn("already requested ci-fast and docs-quality again", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, [])
+        self.job(2)
+        self.assertIn("already requested docs-quality again", self.invoke(1, "merge-clean.sh"))
+        self.docs_job(2, None)
+        self.docs["status"] = "in_progress"
+        self.assertIn("waiting for docs-quality", self.invoke(1, "merge-clean.sh"))
+        self.docs["status"] = "completed"
+        self.docs_job(2, "failure")
+        self.assertIn("docs-quality ended as failure", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, [])
+        self.docs_job(2)
+        self.invoke(0, "merge-clean.sh", put=True)
+
+    def test_a_refresh_from_before_the_change_of_the_file_is_stale_again(self):
+        self.shared_file()
+        self.job(2)
+        self.docs_job(2)
+        self.run_info["run_started_at"] = self.when(35)
+        self.invoke(6)
+        # Only docs-quality is behind: ci-fast passed on the refreshed merge.
+        self.run_info["run_started_at"] = self.when(5)
+        self.docs["run_started_at"] = self.when(35)
+        self.assertIn("scripts/names.py", self.invoke(7))
+        self.assertIn("so docs-quality was started again", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, self.RERUNS[1:])
+        # A changed crate then asks for ci-fast too.
+        self.data["pulls/7/files"].append({"filename": "crates/a/mine.rs"})
+        self.pull["changed_files"] = 2
+        self.docs["run_started_at"] = self.when(29)
+        self.invoke(0, put=True)
+        self.docs["run_started_at"] = self.when(35)
+        self.run_info.update(run_attempt=1)
+        self.run_info["created_at"] = self.when(35)
+        self.invoke(6)
+
+    def test_an_older_branch_repeats_ci_fast_only_and_the_note_says_so(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                self.shared_file()
+                self.docs_job(attempt, step="another step")
+                out = self.invoke(1, "merge-clean.sh")
+                self.assertIn("so ci-fast was started again. docs-quality was not repeated", out)
+                self.assertEqual(self.writes, self.RERUNS[:1])
+                self.job(2)
+                self.invoke(0, "merge-clean.sh", put=True)
+
+    def test_a_head_without_a_completed_docs_run_repeats_ci_fast_only(self):
+        self.shared_file()
+        self.data[DOCS] = listing()
+        self.assertIn("so ci-fast was started again.", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, self.RERUNS[:1])
+        self.job(2)
+        self.data[DOCS] = listing({**self.docs, "status": "queued", "conclusion": None})
+        self.invoke(0, "merge-clean.sh", FIXES_MAIN="1", put=True)
+
+    def test_a_docs_failure_with_a_reason_is_repeated_too(self):
+        self.shared_file()
+        self.docs_job(1, "failure")
+        self.invoke(1, "merge-clean.sh", SIDE_CHECK_OK="same on main")
+        self.assertEqual(self.writes, self.RERUNS)
+
+    def test_a_request_that_failed_is_made_again_without_the_other(self):
+        self.shared_file()
+        self.data["actions/runs/99/rerun"] = "ERROR"
+        self.assertIn("could not check it", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, self.RERUNS)
+        self.data["actions/runs/99/rerun"] = None
+        self.assertIn("so docs-quality was started again", self.invoke(1, "merge-clean.sh"))
+        self.assertEqual(self.writes, self.RERUNS[1:])
+
+    def test_the_limit_on_repeats_counts_the_attempts_of_docs_quality_too(self):
+        self.shared_file()
+        self.docs_job(4)
+        self.docs["run_started_at"] = self.when(35)
+        out = self.invoke(1, "merge-clean.sh")
+        self.assertIn("main changed scripts/names.py since", out)
+        self.assertIn("three retries", out)
+        self.assertEqual(self.writes, [])
+        # They do not count when only a crate changed.
+        self.shared_file("crates/a/mine.rs")
+        self.docs_job(4)
+        self.invoke(1, "merge-clean.sh")
+        self.assertEqual(self.writes, self.RERUNS[:1])
+
+    def test_a_docs_run_that_changed_meanwhile_is_not_repeated(self):
+        self.shared_file()
+        newer = {**self.docs, "run_attempt": 2, "status": "in_progress", "conclusion": None}
+        for later, why in ((newer, "waiting for docs-quality"),
+                           ({**newer, "status": "completed", "conclusion": "success"}, "check changed"),
+                           ({**newer, "status": "completed", "conclusion": "failure"}, "ended as failure")):
+            with self.subTest(why):
+                self.data[DOCS] = {"then": [listing(self.docs), listing(later)]}
+                self.data[self.head_runs] = listing()
+                self.assertIn(why, self.invoke(1, "merge-clean.sh"))
+                self.assertEqual(self.writes, [])
+
+    def test_the_note_of_a_failure_says_when_a_rerun_tests_current_main(self):
+        hint = "If main caused it and main is fixed, re-run the failed job, which tests current main."
+        for attempt in (1, 2):
+            for step, there in ((STEP, True), ("another step", False)):
+                with self.subTest(attempt=attempt, step=step):
+                    self.shared_file()
+                    self.docs_job(attempt, "failure", step)
+                    out = self.invoke(1, "merge-clean.sh")
+                    self.assertIn("stuck: docs-quality ended as failure, inspect the run and fix it.", out)
+                    self.assertEqual(hint in out, there)
+                    self.docs_job(1)
+                    self.job(attempt, step, "skipped" if attempt == 1 else "success")
+                    self.run_info["conclusion"] = "failure"
+                    self.data[f"actions/runs/81/attempts/{attempt}/jobs"]["jobs"][0]["conclusion"] = "failure"
+                    out = self.invoke(1, "merge-clean.sh")
+                    self.assertIn("stuck: ci-fast ended as failure, inspect the run and fix it.", out)
+                    self.assertEqual(hint in out, there)
+                    self.run_info["conclusion"] = "success"
+        # A hint that cannot be read changes no verdict.
+        self.run_info["conclusion"] = "failure"
+        self.data["actions/runs/81/attempts/2/jobs"] = "ERROR"
+        out = self.invoke(1, "merge-clean.sh")
+        self.assertIn("stuck: ci-fast ended as failure", out)
+        self.assertNotIn(hint, out)
 
     def test_only_the_named_successful_step_of_this_attempt_moves_the_freshness_date(self):
         self.job(2, step="another step")
@@ -1309,12 +1648,36 @@ class Guard(unittest.TestCase):
             {**self.run_info, "id": 83, "path": ".github/workflows/ci-fast.yml"})
         self.assertIn("ci-fast changed", self.invoke(4))
 
-    def test_a_concurrent_landing_has_a_separate_short_lock(self):
-        (self.copy / "queue").mkdir()
-        with (self.copy / "queue/.landing").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertIn("another merge", self.invoke(5))
+    def test_nobody_merges_during_the_lease_of_another_project(self):
+        other = shared.Lease(self.remote)
+        other.take()
+        self.assertIn("another merge", self.invoke(5))
+        self.invoke(0, QUEUE_LEASE=other.token, put=True)
+        # A drain keeps its lease for its next merge, and a single merge returns its own.
+        other.confirm(self.remote.read())
+        other.release()
         self.invoke(0, put=True)
+        self.assertNotIn(shared.LEASE, self.remote.read())
+
+    def test_a_dead_session_does_not_keep_the_lease(self):
+        dead = shared.Lease(self.remote)
+        with patch.object(shared, "now", return_value=shared.now() - shared.LENGTH):
+            dead.take()
+        self.invoke(0, "merge-clean.sh", put=True)
+        with self.assertRaises(shared.Busy):
+            dead.confirm(self.remote.read())
+
+    def test_a_refused_merge_returns_the_lease(self):
+        self.data["pulls/7"] = {"then": [self.pull, {**self.pull, "mergeable_state": "blocked"}]}
+        self.invoke(1)
+        self.assertNotIn(shared.LEASE, self.remote.read())
+
+    def test_no_merge_without_the_shared_state(self):
+        for bad in ("not json", '{"token": "x"}'):
+            self.remote.put(shared.LEASE, bad)
+            self.invoke(1, FIXES_MAIN="1")
+            self.invoke(1, "merge-clean.sh")
+            self.assertFalse(self.writes)
 
     def test_the_merge_response_must_confirm_it(self):
         self.data[MERGE_PR] = {"merged": False, "sha": sha(200)}

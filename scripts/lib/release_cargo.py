@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import tomllib
+from workspace_members import workspace_members
 
 from lib.release_files import relative
 
@@ -107,7 +108,9 @@ class Cargo:
         }
         self.work = self.manifests["."]
         self.workspace = self.work["workspace"]
-        self.members = {self.manifests[d]["package"]["name"]: d for d in self.workspace["members"]}
+        self.members = {
+            self.manifests[d]["package"]["name"]: d for d in workspace_members(root, self.workspace)
+        }
         self.locks = {}
 
     def dependencies(self, directory, selected, wasm):

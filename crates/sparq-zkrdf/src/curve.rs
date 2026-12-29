@@ -33,13 +33,29 @@ pub(crate) const ZERO: Scalar = <Scalar as ff::Field>::ZERO;
 pub(crate) const ONE: Scalar = <Scalar as ff::Field>::ONE;
 pub(crate) type Affine = <Point as Curve>::AffineRepr;
 
+/// Use the same SHA-256 XMD expansion for scalars and generator seeds.
+pub(crate) fn expand_message(input: &[&[u8]], dst: &[u8], out: &mut [u8]) {
+    use elliptic_curve::consts::U16;
+    use hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
+    use std::num::NonZeroU16;
+
+    let len = u16::try_from(out.len())
+        .ok()
+        .and_then(NonZeroU16::new)
+        .expect("a short nonempty output");
+    // The BBS ciphersuite uses a 128-bit security parameter.
+    let written =
+        <ExpandMsgXmd<sha2::Sha256> as ExpandMsg<U16>>::expand_message(input, &[dst], len)
+            .expect("a short output and a nonempty tag")
+            .fill_bytes(out)
+            .expect("fresh expander");
+    assert_eq!(written, out.len());
+}
+
 /// Hash to a scalar with `expand_message_xmd` and SHA-256.
 pub(crate) fn hash_to_scalar(message: &[u8], dst: &[u8]) -> Scalar {
-    use elliptic_curve::hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
     let mut wide = [0; 48];
-    ExpandMsgXmd::<sha2::Sha256>::expand_message(&[message], &[dst], wide.len())
-        .expect("a short output and a nonempty tag")
-        .fill_bytes(&mut wide);
+    expand_message(&[message], dst, &mut wide);
     scalar_from_wide(&wide)
 }
 

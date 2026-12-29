@@ -2721,6 +2721,94 @@ impl Unreachable {
 }
 
 #[tokio::test]
+async fn history_fails_only_the_read_when_a_repeated_names_second_slot_is_unavailable() {
+    let (dir, _) = duplicate_version_snapshot();
+    let c = dir.open();
+    let files = Unreachable::at(&dir, 1);
+    files.take_away();
+    let error = c.versions(Some(CHILD)).await.unwrap_err();
+    assert!(
+        matches!(error, SparqError::Backend(ref e) if e.contains("could not be opened")),
+        "{error:?}"
+    );
+    assert!(!c.lifecycle().has_stopped());
+    files.put_back();
+    let versions = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions, c.versions(None).await.unwrap());
+}
+
+#[tokio::test]
+async fn hold_and_purge_propagate_an_unopenable_reference_graph() {
+    use crate::store::history::{Subtree, SubtreeOp, TrashFields};
+
+    const ROOT: &str = "https://pod.example/";
+    const HOLD: &str = "urn:x-sparq-lws:held/old/";
+    const RECORD: &str = "urn:x-sparq-lws:held/old/holder";
+    const OTHER: &str = "https://pod.example/other";
+    let dir = Directory::empty();
+    let tree = {
+        let store = CompositeStore::new(dir.open(), InMemoryBlobStore::new());
+        let c = &store.sparq;
+        c.put_meta(ROOT, meta("root")).await.unwrap();
+        c.create_child(ROOT, PARENT, meta("parent")).await.unwrap();
+        c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+        let tree = Subtree::capture(
+            &store,
+            ROOT,
+            &[CHILD.into(), PARENT.into()],
+            TrashFields {
+                original: PARENT.into(),
+                trashed_at: std::time::UNIX_EPOCH,
+                deleted_by: None,
+                deleter_could_read: false,
+            },
+        )
+        .await
+        .unwrap();
+        c.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+        // The held URL has moved, so a hold must search all references.
+        c.put_meta(
+            HOLD,
+            ResourceMeta {
+                etag: CHILD.into(),
+                ..meta("")
+            },
+        )
+        .await
+        .unwrap();
+        c.put_meta(OTHER, meta("other")).await.unwrap();
+        c.compact().await.unwrap();
+        Subtree::retained(&store, c.trash_entries().await.unwrap().remove(0))
+            .await
+            .unwrap()
+    };
+    let files = Unreachable::new(&dir, OTHER);
+    let c = dir.open();
+    files.take_away();
+    let hold = c.create_child(HOLD, RECORD, meta("child")).await.unwrap_err();
+    let purge = c.change_subtree(&tree, SubtreeOp::Purge).await.unwrap_err();
+    let missing_graph = |error: &SparqError, context: &str| {
+        matches!(error, SparqError::Backend(e) if e.contains(context) && e.contains("could not be opened"))
+    };
+    assert!(
+        missing_graph(&hold, "blob_referenced") && missing_graph(&purge, "subtree/scope"),
+        "hold {hold:?}, purge {purge:?}"
+    );
+    assert!(matches!(
+        c.get_meta(RECORD).await,
+        Err(SparqError::NotFound)
+    ));
+    assert_eq!(c.trash_entries().await.unwrap(), std::slice::from_ref(&tree.entry));
+    assert!(c.reclaiming().await.unwrap().is_empty());
+    files.put_back();
+    c.create_child(HOLD, RECORD, meta("child")).await.unwrap();
+    c.change_subtree(&tree, SubtreeOp::Purge).await.unwrap();
+    assert_eq!(c.get_meta(RECORD).await.unwrap(), meta("child"));
+    assert!(c.trash_entries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
     const OTHER: &str = "https://pod.example/c/other";
     let dir = Directory::empty();

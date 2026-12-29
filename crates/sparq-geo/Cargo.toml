@@ -66,7 +66,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # error, never a fabricated integer/boolean. Implies `engine` (registration happens in
 # the registry). sq-lsp7k
 default = ["engine"]
-engine = ["dep:sparq-engine", "dep:spargebra"]
+engine = ["dep:sparq-engine", "dep:spargebra", "sparq-engine/spatial-join"]
 geof_accessors = ["engine"]
 geosparql_rewrite = ["engine"]
 reproject = ["dep:proj4rs"]

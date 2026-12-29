@@ -150,6 +150,14 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: vectors
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
 
       # Build the federated query planner bundle (crates/sparq-fedplan-wasm) that the federation
       # demo on /capabilities loads when it opens. Handled like the W-text bundle above.

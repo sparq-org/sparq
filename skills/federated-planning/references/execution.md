@@ -1,0 +1,125 @@
+# Federation client execution
+
+The [planning skill](../SKILL.md) covers source selection, join costs and pushdown.
+The native client executes those plans.
+
+- **Phase 5 streaming operators** (`sq-vtba`) — the streaming counterpart of the Phase-3
+  interpreter, built on `sparq_fedplan::StreamJoin`. `sparq_fedclient::stream`'s
+  `SolutionStream` is a bounded, backpressured `Iterator` over a `std::sync::mpsc::sync_channel`
+  (the channel bound IS the backpressure); `operators::ScatterPool` is a **bounded blocking
+  thread-pool** over the blocking transport — the ASYNC/RUNTIME decision (no async runtime is
+  pulled in; all concurrency is `std`-only and confined to the opt-in crate). `StreamingJoin`
+  drives `StreamJoin` over two `SolutionStream`s, bridging `oxrdf::Term` rows into
+  the `Tuple` model losslessly via the term's canonical N-Triples form (`Term::Display` ↔
+  `Term::from_str`). `stream_single_source` walks the same `JoinTree`, fans each leaf's blocking
+  fetch onto the pool, and chains the leaves through streaming joins so results EMIT before the
+  inputs are exhausted. The load-bearing invariant — the streamed multiset is **multiset-equal**
+  to the Phase-3 materialised result for **any** source-arrival interleaving (and both equal
+  local eval) — is driven on the real engine path under injected per-leaf delays + a forced spill
+  in `tests/streaming_result_equals_phase3.rs`. The *pushed-down* bind-join (VALUES/`maxMpR`)
+  remains deferred; a bind-classified join runs as the same streaming symmetric hash join
+  (identical result multiset).
+- **Multi-source UNION-per-leaf fan-out** (`sq-7yf0`) — `materialize_multi_source` /
+  `stream_multi_source` lift the single-source `InterpError::MultiSource` guard: a leaf the
+  planner retained >1 source for is answered as the **bag-union** of every retained source's
+  solutions for that pattern (SPARQL UNION's multiset semantics — concatenation, no de-dup,
+  multiplicity preserved), resolving each candidate `source` index to its adapter through the
+  `SourceResolver`. The streaming path fans each retained source's fetch onto the same
+  `ScatterPool`, all feeding ONE per-leaf `SolutionStream` (a cloned `SolutionSink` per source
+  job). Both fold the per-leaf unions through the unchanged left-deep `natural_join` /
+  `StreamingJoin`. `tests/multi_source_union_result_equals_local.rs` proves the materialised
+  AND streamed multi-source result equals local `sparq-engine` evaluation over the union of
+  every source's graph. The single-source entry points keep the fail-closed `MultiSource`
+  contract — multi-source is the opt-in entry point.
+- **Phase 6 the brTPF + TPF fragment adapters** (`sq-2qze`): `source::TpfSource` (plain TPF —
+  materialise a fragment to exhaustion, no bind-join) and `source::BrTpfSource`
+  (bindings-restricted — push `maxMpR`-bounded binding blocks per request, the standardised
+  brTPF bind-join), both over the `FragmentTransport` seam, with count-metadata
+  (`hydra:totalItems`) cardinality surfaced as a one-pattern `SourceDescriptor` for this
+  planner. The fragment adapters answer one triple pattern **completely** and return typed
+  `FragBinding`s via `solutions(...)` (a fragment server speaks triples, not
+  SPARQL-Results-JSON, so their `FederatedSource::execute` is a deliberate `Unsupported` that
+  points at `solutions`).
+  - **Native HTTP `FragmentTransport` + interpreter wiring** (`sq-yzca`):
+    `source::HttpFragmentTransport` (native-only — ureq behind the SAME default-deny SSRF
+    resolver as the SRJ `HttpTransport`) is the production seam. It serialises a `FragPattern`
+    into the Hydra TPF query string (`?subject=&predicate=&object=`, percent-encoded N-Triples
+    terms), attaches a brTPF binding block as the `values` parameter (the server's text wire),
+    follows the opaque `hydra:next` page URL to exhaustion, and parses the Turtle/TriG body
+    (oxttl `TriGParser`, a Turtle superset) — splitting Hydra/VoID **control** triples
+    (`hydra:totalItems`/`void:triples` → count; `hydra:next` → next link) from **data** triples
+    (kept only when they match the requested pattern). The `operators` interpreter is wired:
+    `fetch_leaf_relation` dispatches on `source_type()`, routing an endpoint/local leaf to the
+    SRJ `execute` path and a TPF/brTPF leaf to the typed `solutions` path (lowered via
+    `planner::lower_leaf_fragment`), converting `FragBinding` rows back to `oxrdf::Term` so a
+    fragment leaf equi-joins with an endpoint leaf. A brTPF leaf currently runs as a complete
+    unbound scan the interpreter hash-joins locally (the same discipline the Phase-3 interpreter
+    applies to `JoinAlgo::Bind`); the streamed per-block bind-join feeder is a later phase.
+  - **brTPF binding-block wire codec** (the `wire` module, `sq-6ihg`, follow-up to the
+    server's `sq-dxhb`): the brTPF bind-join attaches a SET of upstream solution mappings (a
+    `&[FragBinding]` block, at most `maxMpR`) to each fragment request, and that block is
+    re-sent on every request of a bind nested-loop join. The sparq server parses it from a
+    **line-oriented TEXT wire** — one mapping per line, space-separated `position=term` pairs,
+    each term fully N-Triples-decorated — which is readable but verbose: it repeats the
+    `s=`/`p=`/`o=` key and the `<…>`/`"…"`/`^^<…>` framing on every term. The `wire` module
+    adds the **compact, self-describing BINARY mapping wire** the bead asks for
+    (`encode_bindings` / `decode_bindings`) the client can emit instead, plus the text-wire
+    writer (`encode_bindings_text`) so a client can speak EITHER form over the same
+    `FragBinding` model (the server already parses the text one). The binary form's twofold
+    compactness win: a 1-byte per-mapping header bitmask records which of `s`/`p`/`o` the
+    mapping binds, so a position term carries **no** name bytes (the header bit IS the name),
+    and a 1-byte kind tag distinguishes IRI / blank / literal so the bare lexical bytes follow
+    length-prefixed with **no** `<>`/`""` framing. A binding over an arbitrary (non-position)
+    variable name still round-trips losslessly via an overflow EXTRA section. The text writer
+    takes the `FragPattern` too: a binding maps variable names to terms, and the pattern says
+    which positions those variables hold. It returns an empty block when a binding shares no
+    variable with the pattern, because such a block does not restrict the fragment.
+    For such bindings `BrTpfSource::solutions` sends one unbound request. It leaves out
+    bindings that give the predicate a literal or a blank node, sends nothing when none is
+    left, and always returns each distinct match once. The text
+    grammar itself is `sparq_engine::brtpf`, which the server's parser also uses. The binary
+    container leads with a 4-byte magic (`BINARY_MAGIC`, ASCII `bTPF`)
+    + a 1-byte `BINARY_VERSION` so a future revision is detectable, and `decode_bindings`
+    validates every length against the remaining input, so a truncated / bad-magic / bad-
+    version / bad-kind / varint-overflow buffer is a clean `WireError`, never a panic or OOB
+    read (the crate is `forbid(unsafe_code)`). Position keys decode in a deterministic
+    canonical `s`→`p`→`o` order, and the empty mapping μ₀ is skipped on encode (it does not
+    restrict a fragment) exactly as the server's `parse_bindings` skips an all-blank line.
+    **HONEST scope — a codec only:** it converts `&[FragBinding]` ↔ bytes / `String`; it
+    issues no request. The native HTTP `FragmentTransport` (`HttpFragmentTransport`, `sq-yzca`,
+    above) attaches the **text** form on the `values` query parameter (the carrier the server
+    reads); this binary wire is the compact alternative a body-carrying transport emits.
+- **Phase 7 adaptive re-planning** (`sq-ij5x`, the FINAL phase) — the client-side ANAPSID
+  feedback loop, behind the extra default-OFF **`fedclient-adaptive`** feature (which pulls
+  `sparq-fedplan/adaptive-replan`). `adaptive::execute_adaptive_single_source` runs the plan
+  as a leaf-scan phase (fetch each leaf once through the real adapter, record its REAL observed
+  row count into `RuntimeStats`) followed by an adaptive join-ordering phase that drives
+  `sparq-fedplan`’s `AdaptiveExecutor`: at each operator boundary it re-invokes the planner on the
+  **unjoined remainder** when an observation diverges past `divergence_factor`, adopting the
+  cheaper suffix only when it clears the hysteresis margin — **at most once per boundary**, no
+  thrash. `sparq-fedplan` decides when to re-plan. The client supplies observed
+  cardinalities and joins the re-ordered suffix
+  with the SAME materialised `natural_join`. Re-planning changes the plan, never the answer:
+  `tests/adaptive_result_equals_static.rs` asserts the adaptive result equals both the static
+  interpreter and ground-truth local engine eval across a genuine large-divergence switch.
+  - **Multi-source (union-arm) adaptive loop** (`sq-xw8zz`):
+    `adaptive::execute_adaptive_multi_source` lifts the adaptive path's `MultiSource` guard
+    exactly as `sq-7yf0` did for the static/streaming interpreters — a leaf's retained arms
+    are fetched per source (bag-union re-keyed onto the pattern header; a failed arm fails the
+    leaf CLOSED, never a silent arm-drop), each successful arm's wall-clock fetch latency is
+    recorded under its SOURCE index via `RuntimeStats::record_source_latency` (a failed arm
+    records nothing — a transport error's duration would make a fast-failing source look
+    attractively fast), and the observed leaf cardinality is the UNION count. That makes the
+    planner's latency adjustment — slowest-arm default AND the opt-in `CardinalityWeighted`
+    (sq-s5kd) — consumable from a LIVE run, not just planner-level tests, and is the live seam
+    the deferred source-failover work needs. The final `RuntimeStats` is exposed on
+    `AdaptiveOutcome::stats` (carry observations across queries / assert what the re-planner
+    saw). `tests/adaptive_multi_source_result_equals_local.rs` holds the loop to the same
+    merged-graph engine oracle as `sq-7yf0`, with two distinct live per-arm latencies.
+
+With Phase 7 the **8-phase streaming federation client is feature-complete** (Phases 0–7 all
+landed; epic **sq-dnko** closed). Multi-source UNION-per-leaf fan-out has since landed under
+epic sq-3183 (`sq-7yf0`, above; the ADAPTIVE loop's union-arm counterpart is `sq-xw8zz`,
+above). Still ahead as future beads under epic sq-3183: the pushed-down streaming bind-join,
+and the ANAPSID "adaptive operator" refinement (estimate a leaf's cardinality from a prefix
+of its rows while still streaming it). See `crates/sparq-fedclient/README.md`.

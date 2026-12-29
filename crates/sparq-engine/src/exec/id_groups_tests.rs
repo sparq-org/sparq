@@ -44,17 +44,8 @@ const POOL: &str = r#"
 const PREFIXES: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX : <urn:> ";
 
 /// The largest size at which the reduced grid still walks every member kind.
+/// Above it, one member kind per shape runs, rotated by `(shape + size) % kinds`.
 const SMALL: usize = 700;
-
-/// Whether the differentials of this crate walk every combination of their axes.
-///
-/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
-/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
-/// ones, which are nearly all of the cost, take turns. Here the sizes above `SMALL` run against
-/// ONE member kind per shape, rotated by `(shape + size) % kinds`.
-pub(super) fn full_differential_grid() -> bool {
-    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
-}
 
 struct Rng(u64);
 
@@ -124,7 +115,7 @@ fn id_folds_match_the_general_path() {
     let vars = ["g", "h", "i", "v", "w"].map(Variable::new_unchecked).to_vec();
     let shapes = ["", "?g", "?g ?h", "?i ?h ?g", "?none", "?none ?h", "?h ?none ?g"];
     let sizes = [(0, 1), (1, 1), (40, 5), (700, 90), (2500, 3), (2500, 1500)];
-    let full = full_differential_grid();
+    let full = super::full_differential_grid();
     let mut rng = Rng(7);
     let mut checked = 0;
     let mut cases = 0;

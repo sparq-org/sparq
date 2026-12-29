@@ -77,6 +77,7 @@ fn ordered_reads_allowed(graph: &Graph) -> bool {
 
 /// Filter pushdown can change which operands are evaluated. Each caller
 /// checks the working-set policy once it has a plan.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join", feature = "spatial-join"))]
 fn filter_reordering_allowed() -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
@@ -585,6 +586,9 @@ impl Bindings {
 
 mod entry;
 pub use self::entry::*;
+#[path = "stream_pipeline.rs"]
+pub(crate) mod stream_pipeline;
+use self::stream_pipeline::{JoinSink, Sink};
 
 mod dispatch;
 pub(crate) use self::dispatch::*;
@@ -613,6 +617,7 @@ pub(crate) mod service_reader_transport;
 mod sargable;
 pub(crate) use self::sargable::*;
 
+#[cfg(feature = "spatial-join")]
 pub(crate) mod spatial_join;
 mod spatial_pushdown;
 use self::spatial_pushdown::*;
@@ -679,6 +684,16 @@ mod aggregation;
 pub(crate) use self::aggregation::*;
 #[cfg(not(any(target_arch = "wasm32", feature = "vectorized")))]
 mod id_groups;
+/// Whether the differentials of this crate walk every combination of their axes.
+///
+/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
+/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
+/// ones, which are nearly all of the cost, take turns.
+#[cfg(test)]
+fn full_differential_grid() -> bool {
+    std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(all(test, not(any(target_arch = "wasm32", feature = "vectorized"))))]
 mod id_groups_tests;
 #[cfg(not(target_arch = "wasm32"))]

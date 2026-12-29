@@ -1,0 +1,111 @@
+{
+  "defaults": {
+    "dataset": "<urn:a> { <urn:s> <urn:p> \"A\" . } <urn:b> { <urn:s> <urn:p> \"B\" . }",
+    "format": "trig",
+    "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ; o:target <urn:a> ] .",
+    "action": "http://www.w3.org/ns/odrl/2/read",
+    "target": "urn:a",
+    "requesters": ["urn:alice", "urn:bob"],
+    "query": "SELECT ?v WHERE { GRAPH ?g { ?s <urn:p> ?v } } ORDER BY ?v"
+  },
+  "cases": [
+    {
+      "name": "a party prohibition changes just that requester's view",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:read ; o:target <urn:a> ; o:assignee <urn:alice> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [false, true], "ungated": ["A", "B"], "gated": [["B"], ["A", "B"]] }
+    },
+    {
+      "name": "the explicit action and graph reads are separate decisions",
+      "args": { "action": "http://www.w3.org/ns/odrl/2/modify" },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [["A"], ["A"]] }
+    },
+    {
+      "name": "a refused strategy grants nothing",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> a o:Set ; o:conflict o:perm ; o:permission [ o:action o:read ] ." },
+      "expected": { "ok": true, "refused": true, "allow": [false, false], "ungated": ["A", "B"], "gated": [[], []] }
+    },
+    {
+      "name": "missing evidence denies a constrained permission",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ; o:constraint [ o:leftOperand o:purpose ; o:operator o:eq ; o:rightOperand <urn:research> ] ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [[], []] }
+    },
+    {
+      "name": "a malformed policy supplies a reason and no graphs",
+      "args": { "policy": "<urn:incomplete>" },
+      "expected": { "ok": false, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [[], []] }
+    },
+    {
+      "name": "default graph data stays outside the gated view",
+      "args": { "format": "nquads", "dataset": "<urn:s> <urn:p> \"Default\" .\n<urn:s> <urn:p> \"A\" <urn:a> .", "query": "SELECT ?v WHERE { ?s <urn:p> ?v }" },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["Default"], "gated": [[], []] }
+    },
+    {
+      "name": "reserved graph names are outside the pod data",
+      "args": { "format": "nquads", "dataset": "<urn:s> <urn:p> \"A\" <urn:a> .\n<urn:s> <urn:p> \"R\" <urn:sparq:meta> .", "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:use ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "R"], "gated": [["A"], ["A"]] }
+    },
+    {
+      "name": "the union opt-in ranges over granted graphs",
+      "args": { "query": "SELECT ?v FROM <http://www.w3.org/ns/solid/sparql#union-default-graph> WHERE { ?s <urn:p> ?v }" },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": [], "gated": [["A"], ["A"]] }
+    },
+    {
+      "name": "ASK with FROM NAMED uses the same graph selection",
+      "args": { "query": "ASK FROM NAMED <urn:b> WHERE { GRAPH <urn:b> { ?s ?p ?v } }" },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": true, "gated": [false, false] }
+    },
+    {
+      "name": "an empty workspace is a valid dataset",
+      "args": { "dataset": "", "policy": "", "query": "ASK WHERE { GRAPH ?g { ?s ?p ?v } }" },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": false, "gated": [false, false] }
+    },
+    {
+      "name": "workspace terms survive the named graph round trip",
+      "args": {"format": "nquads", "dataset": "_:x <urn:p> \"a\\n\\\"b\"@en <urn:a> .\n_:x <urn:q> \"42\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:a> .", "query": "ASK { GRAPH <urn:a> { ?s <urn:p> \"a\\n\\\"b\"@en ; <urn:q> 42 } }"},
+      "expected": {"ok": true, "refused": false, "allow": [true, true], "ungated": true, "gated": [true, true]}
+    },
+    {
+      "name": "a prohibition on a collection covers the graphs the policy puts in it",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:read ; o:target <urn:set> ] . <urn:set> a o:AssetCollection . <urn:a> o:partOf <urn:set> ." },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    {
+      "name": "a permission on a collection covers the graphs the policy puts in it",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ; o:target <urn:set> ] . <urn:set> a o:AssetCollection . <urn:a> o:partOf <urn:set> ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "B"], "gated": [["A"], ["A"]] }
+    },
+    {
+      "name": "an unknown party membership grants nothing",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:read ; o:target <urn:a> ; o:assignee <urn:staff> ] . <urn:staff> a o:PartyCollection ." },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    {
+      "name": "a policy for part of a graph grants nothing",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:read ; o:target <urn:part> ] . <urn:part> a <https://sparq.dev/ns/odrl-pattern-profile#PatternAsset> ; <https://sparq.dev/ns/odrl-pattern-profile#sourceGraph> <urn:a> ; <https://sparq.dev/ns/odrl-pattern-profile#pattern> [ <https://sparq.dev/ns/odrl-pattern-profile#predicate> <urn:q> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [false, false], "ungated": ["A", "B"], "gated": [[], []] }
+    },
+    {
+      "name": "a prohibition on display hides the graph",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:display ; o:target <urn:a> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    {
+      "name": "a prohibition on present hides the graph",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:present ; o:target <urn:a> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    {
+      "name": "a prohibition on print hides the graph",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:print ; o:target <urn:a> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    {
+      "name": "a prohibition on play hides the graph",
+      "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ] ; o:prohibition [ o:action o:play ; o:target <urn:a> ] ." },
+      "expected": { "ok": true, "refused": false, "allow": [true, true], "ungated": ["A", "B"], "gated": [["B"], ["B"]] }
+    },
+    { "name": "a policy above the size limit ends the preview", "args": { "policy": "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:policy> o:permission [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ], [ o:action o:read ] ." }, "error": true },
+    { "name": "invalid query", "args": { "query": "SELECT" }, "error": true },
+    { "name": "invalid dataset", "args": { "dataset": "<no end" }, "error": true }
+  ]
+}

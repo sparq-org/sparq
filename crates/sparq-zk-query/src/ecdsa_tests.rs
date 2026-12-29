@@ -60,6 +60,27 @@ fn vector() -> (Credential, TrustMember) {
 }
 
 #[test]
+fn opening_normalizes_only_the_circuit_signature() {
+    let (mut credential, member) = vector();
+    let leaves = [member.digest().unwrap()];
+    let low = hex(concat!(
+        "1cb4290918ffb04a55ff7ae1e55e316a9990fda8eec67325eac7fcbf2ddf9dd2",
+        "4f98e958a818d4d8b369fb20c5e8d133cc7ce0664bcdf204789c39601cddcf1b"
+    ));
+    let hash = hex(concat!(
+        "3a8a522f689025727fb9d1f0fa99a618da023e8494ac74f51015d009d35abc2e",
+        "517744132ae165a5349155bef0bb0cf2258fff99dfe1dbd914b938d775a36017"
+    ));
+    for signature in [credential.signature, low] {
+        credential.signature = signature;
+        let opened = credential.open(BYTES, &leaves).unwrap();
+        assert_eq!(opened.normalized, low);
+        assert_eq!(opened.disclosure.signature, signature);
+        assert_eq!(opened.disclosure.hash_data, hash);
+    }
+}
+
+#[test]
 fn exact_bounds_and_identity_are_required() {
     let (c, mut member) = vector();
     let leaves = [member.digest().unwrap()];
@@ -382,7 +403,7 @@ fn issue_at(issuer: &str, created: &str, subject: &str, extra: &str) -> (Credent
         verification_method: NamedNode::new(format!("{issuer}#key")).unwrap(),
         key: key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .unwrap(),
@@ -547,7 +568,7 @@ fn rdfc_admission_in_generated_program() {
         second.disclosure.signature = c.signature;
         second.disclosure.hash_data = hash_data(&c.document, &c.proof_config);
         let sig = Signature::from_slice(&c.signature).unwrap();
-        second.normalized = sig.normalize_s().unwrap_or(sig).to_bytes().into();
+        second.normalized = sig.normalize_s().to_bytes().into();
         let mut inputs = RevealedInputs::default();
         for o in &data.openings {
             let key = o.disclosure.verify().unwrap();

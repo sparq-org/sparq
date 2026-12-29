@@ -5,39 +5,22 @@
 //!
 //! ## What is pinned (and why EXACT equality, not a `>=` ratchet)
 //!
-//! Two floors, both MEASUREMENTS of what the layered `sparq-reason-dl` checker genuinely
-//! computes at the pinned export snapshot — HONESTLY sparq-EXTENSION rows over the
-//! **scoped fragment — NOT full OWL 2 DL**, never folded into standards-conformance
-//! totals (design record `research/owl2-direct-semantics-scoping.md` §4):
+//! The profile and reasoning measurements are separate sparq extensions.
 //!
-//! - [`gated::DL_PROFILE_FLOOR`] — profile-identification lane passes: the L2 syntactic
-//!   checker vs the export's POSITIVE `test:profile` tags ONLY (the design record's
-//!   positive-only fallback — see the runner module docs for the measurement that
-//!   forced it: L2's `In` is fragment-grammar membership and cannot refute full-profile
-//!   membership, so the explicit-negative direction is not checked).
+//! - [`gated::DL_PROFILE_FLOOR`] counts confirmed positive profile tags.
+//!   [`gated::DL_PROFILE_NEGATIVE_REFUTED`] counts confirmed explicit negations.
+//!   Both use the full OWL 2 structural model and its DL prerequisites.
 //! - [`gated::DL_DIRECT_FLOOR`] — Direct consistency / inconsistency / positive- /
 //!   negative-entailment passes through the L4 `DirectChecker` dispatch under the PINNED
 //!   deterministic count budget (`dl_suite::pinned_budget`; wall-clock budgets banned).
 //!
-//! Both are asserted with EXACT equality (the `ql_entailment_floor` precedent, not the
-//! `>=` el-suite shape) — deliberately: the bead's INVARIANT is *an abstention is NEVER
-//! counted as a pass*, and a `>=` floor cannot catch the inflation direction (a mutation
-//! that counts abstentions as passes only RAISES the count). With `==`, a regression AND
-//! an unexplained rise both go RED; a genuine improvement re-pins the consts in a
-//! reviewed PR. The abstained totals are pinned the same way, so every selected row
-//! stays accounted for in exactly one bucket.
+//! Exact equality catches regressions and accidental credit for abstentions.
+//! Every selected row contributes to just one bucket. Disagreements and pipeline
+//! errors are failures. The positive profile and reasoning lanes identify them
+//! by case in `PROFILE_DIVERGENCES` and `DOCUMENTED_DIVERGENCES` respectively.
+//! Explicit-negative failures have their own count, independent of positive tags.
 //!
-//! ## Divergences: pinned per-case, audited per-mechanism, NEVER passes
-//!
-//! A `Fail` row means the checker produced a DEFINITIVE verdict that contradicts the
-//! export's expectation. Every such row is pinned BY NAME in
-//! [`gated::DOCUMENTED_DIVERGENCES`] with an audited mechanism (exact SET equality: an
-//! unpinned new fail AND a stale entry that stops failing both go RED). The mechanisms
-//! are NOT laundered as acceptable: M4 was a genuine fidelity gap in the merged L1
-//! extractor that this conformance arm DISCOVERED; it was FIXED by sq-pbz04.4.12 (see
-//! M4 below) and the 4 entries removed from the divergence pin as promised. M1 was
-//! FIXED by sq-pbz04.4.11, and M2 (conclusion-bnode existential reading) by sq-pbz04.4.13
-//! — its 2 entries removed (they now PASS). The mechanisms:
+//! ## Direct reasoning divergences
 //!
 //! - **M1 — FIXED (sq-pbz04.4.11).** Named-composite inlining previously lost the
 //!   name↔expression binding; `extract()` now emits `EquivalentClasses(A, expr)` for
@@ -74,31 +57,6 @@
 //!   WebOnt-Ontology-003's OWL-1-era non-entailment hinges on the stripped header.
 //! - **M6 — the premise/input literal does not parse with oxrdfxml** (a nested
 //!   `rdf:RDF` property element the strict parser rejects).
-//! - **M7 — FIXED (sq-pbz04.4.16).** L2 requires `ObjectIntersectionOf` arity ≥ 2 (the
-//!   structural-spec arity); the official tagging accepts the OWL-1-era RDF
-//!   singleton-intersection encoding `_:B owl:intersectionOf ( :A )` by NORMALIZING it to
-//!   its sole member `:A`. The L1 extractor now performs that same model-preserving
-//!   normalization (`⊓{A} ≡ A` under Direct Semantics — a 1-ary intersection has exactly
-//!   its single conjunct's interpretation), so the 27 positively-tagged singleton cases
-//!   (`WebOnt-I5.26-002`/`-005`, `WebOnt-disjointWith-003`…`-009`, each EL/QL/RL) now
-//!   extract to the atomic member and PASS — the whole `PROFILE_DIVERGENCES` pin cleared.
-//!   The arity rule is UNCHANGED for genuine ≥ 2-member intersections. (WebOnt-I5.26-001
-//!   was already removed under sq-pbz04.4.12: its anonymous singleton intersection appears
-//!   in no axiom, so the M4 fix ABSTAINS on it rather than reaching this rule.)
-//!
-//! ## Explicit-negative profile lane (sq-pbz04.4.16)
-//!
-//! A SECOND profile direction is now wired: the export's manifest-level
-//! `owl:NegativePropertyAssertion(case, test:profile, {EL|QL|RL})` triples assert a case is
-//! NOT in a profile. Each checkable such row is driven with `expect_in = false` into the
-//! SEPARATE [`gated::DL_PROFILE_NEGATIVE_REFUTED`] lane. This is HONESTLY a partial check:
-//! L2's `In` is axiom-grammar membership over the extracted ALCH shadow and cannot always
-//! refute FULL-profile membership (the profile specs' non-grammar restrictions — anonymous
-//! individuals, datatype maps, global/species constraints — are unimplemented at L2, design
-//! record §4/§5, deferred). So an `In` verdict on an explicit negation is an honest MEASURED
-//! GAP, not a soundness bug: it is pinned as a gap floor with RISE-ONLY semantics (the gap
-//! may only shrink), NEVER asserted to zero, and kept OUT of the positive lane's fail set so
-//! the positive M7-cleared floor never moves when the negative lane grows.
 //!
 //! ## Feature gating (both states)
 //!
@@ -127,95 +85,21 @@ mod gated {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
 
-    /// PROFILE-IDENTIFICATION lane pass count (positive `test:profile` tags only) — the
-    /// MEASURED value at the pinned export snapshot, EXACT-pinned (module docs).
-    /// Mirrored in `scoreboard::SUITES` and read TEXTUALLY by
-    /// `tests/scoreboard_floors.rs`. A sparq EXTENSION measurement over the L1/L2
-    /// fragment, NOT a W3C ProfileIdentificationTest conformance claim.
-    /// sq-pbz04.4.5
-    /// Re-pinned by sq-pbz04.4.16 (M7 singleton-intersection normalization): +27 (68 → 95).
-    /// The 27 pinned M7 rows (`WebOnt-I5.26-002`/`-005`, `WebOnt-disjointWith-003`…`-009`,
-    /// each EL/QL/RL) whose singleton `owl:intersectionOf ( :A )` L1 now normalizes to its
-    /// member all PASS; `PROFILE_DIVERGENCES` is now empty.
-    /// Re-pinned by sq-pbz04.4.9 (datatype-map IRI refusal at L1): −1 (95 → 94). One
-    /// positively-tagged profile row (`WebOnt-I5.3-015`, tagged EL — the same case whose
-    /// premise carries `xsd:integer`/`xsd:string` ranges) previously EXTRACTED under the
-    /// opaque-datatype reading and passed the L2 grammar walk; L1 now refuses the datatype
-    /// IRI as a `DataConstruct`, so its profile set is `Unknown` → the row moves to the
-    /// abstained bucket (`DL_PROFILE_ABSTAINED` 117 → 118). Honest fail-closed shift — a
-    /// pass under a wrong opaque-datatype reading becomes an honest abstention (the M4
-    /// precedent).
-    /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): −1 (94 → 93).
-    /// `New-Feature-BottomObjectProperty-001` is tagged `test:profile EL` and previously
-    /// extracted with `owl:bottomObjectProperty` read as an ordinary named role; L1 now
-    /// refuses the built-in IRI, so its profile set is `Unknown` → the row moves to the
-    /// abstained bucket (`DL_PROFILE_ABSTAINED` 118 → 119). The same honest fail-closed shift
-    /// as the sq-pbz04.4.9 datatype-map precedent: a pass under a wrong opaque-role reading
-    /// becomes an honest abstention.
-    /// Re-pinned +8 (93 → 101) when the corpus pin moved from the 2016 archive capture to the
-    /// W3C-hosted export of November 2009, with no change to the checker: the two exports tag
-    /// some cases with different profiles. The other counts that moved with it are below.
-    pub const DL_PROFILE_FLOOR: usize = 101;
+    /// Positive tags with a confirmed OWL 2 DL and profile verdict.
+    pub const DL_PROFILE_FLOOR: usize = 193;
 
-    /// EXPLICIT-NEGATIVE profile lane REFUTED (pass) count — checkable
-    /// `owl:NegativePropertyAssertion(case, test:profile, {EL|QL|RL})` rows the L2 checker
-    /// DEFINITIVELY refuted (`NotIn`), driven `expect_in = false`. RISE-only in the ABSENCE
-    /// of an extraction-boundary change: a genuine new full-profile restriction only ADDS
-    /// refutations. sq-pbz04.4.16
-    /// Re-pinned by sq-pbz04.4.9 (datatype-map IRI refusal at L1): −2 (139 → 137). Two
-    /// explicit-negation rows whose input carries a bare datatype IRI in a class position now
-    /// REFUSE extraction (`DataConstruct`), so L2 can no longer answer `NotIn` on them — they
-    /// move from refuted to abstained (`DL_PROFILE_NEGATIVE_ABSTAINED` 615 → 617; checkable
-    /// denominator 319 → 317). Not a refutation regression: the rows became honestly
-    /// out-of-fragment, exactly the fail-closed L1 boundary.
-    /// Re-pinned by sq-zfwzq: +1 (137 → 138). Enabling fail-closed extraction
-    /// of `owl:TransitiveProperty` makes one formerly-abstained negative-profile row
-    /// definitively refutable; the two other newly checkable rows enter the measured In-gap.
-    /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): −4
-    /// (138 → 134). Four explicit-negation rows whose input carries `owl:topObjectProperty` /
-    /// `owl:bottomObjectProperty` in a property position now REFUSE extraction, so L2 can no
-    /// longer answer `NotIn` on them — they move from refuted to abstained
-    /// (`DL_PROFILE_NEGATIVE_ABSTAINED` 614 → 619; checkable denominator 320 → 315). Not a
-    /// refutation regression: the rows became honestly out-of-fragment, exactly the
-    /// fail-closed L1 boundary (the sq-pbz04.4.9 datatype precedent).
-    pub const DL_PROFILE_NEGATIVE_REFUTED: usize = 134;
+    /// Explicit negations confirmed by a definite DL or profile violation.
+    pub const DL_PROFILE_NEGATIVE_REFUTED: usize = 761;
 
-    /// EXPLICIT-NEGATIVE profile lane In-GAP — checkable explicit-negation rows where L2
-    /// answered `In` (could not refute full-profile membership from axiom-grammar membership
-    /// over the ALCH shadow). An HONEST measured limitation, NOT a soundness bug; FALL-only
-    /// (the gap may only shrink as L2 grows the deferred full-profile restrictions,
-    /// sq-1ivw7-style follow-ups). The In-vs-negative gap is `IN_GAP` of
-    /// `REFUTED + IN_GAP` = 182 of 320 (the sq-zfwzq transitivity extraction broadening;
-    /// improved from the pre-lane measurement 211/322 — the
-    /// M7 normalization moved the 27 singleton cases into the checkable set on BOTH sides).
-    /// Unchanged by sq-pbz04.4.9: the two datatype rows that left the checkable set were
-    /// REFUTED (not In-gap), so IN_GAP stays 180 while the denominator drops 319 → 317.
-    /// sq-pbz04.4.16
-    /// Re-pinned by sq-zfwzq: +2 (180 → 182) as two transitive-property inputs
-    /// become structurally checkable but L2 axiom-grammar membership cannot refute their
-    /// full-profile negations. This is the existing honest In-gap, never a fabricated pass.
-    /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): −1
-    /// (182 → 181), denominator 320 → 315. One In-gap row left the checkable set with the
-    /// four refuted ones; the gap is now 181 of 315.
-    /// Re-pinned −8 (181 → 173, of 307) by the W3C-hosted export, see [`DL_PROFILE_FLOOR`].
-    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 173;
+    /// Explicit negations contradicted by membership, plus pipeline errors.
+    /// Most come from a tag that also covers the conclusion, or from a graph without an
+    /// `owl:Ontology` header, which the extractor reads as an ontology without an IRI.
+    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 117;
 
-    /// EXPLICIT-NEGATIVE profile lane ABSTAINED — explicit-negation rows where L1 extraction
-    /// refused (out-of-fragment input), so L2 abstained (`Unknown`) rather than answering
-    /// either direction. Pinned so the tri-state accounting closes. sq-pbz04.4.16
-    /// Re-pinned by sq-pbz04.4.9 (datatype-map IRI refusal at L1): +2 (615 → 617) — the two
-    /// datatype rows that left [`DL_PROFILE_NEGATIVE_REFUTED`] land here.
-    /// Re-pinned by sq-zfwzq: −3 (617 → 614); all three rows moved out only
-    /// because `dl_transitive` now extracts their transitivity axiom, closing accounting
-    /// with +1 refuted pass and +2 measured In-gap rows above.
-    /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): +5
-    /// (614 → 619) — the four rows that left [`DL_PROFILE_NEGATIVE_REFUTED`] plus the one
-    /// that left [`DL_PROFILE_NEGATIVE_IN_GAP`] land here, closing the accounting.
-    pub const DL_PROFILE_NEGATIVE_ABSTAINED: usize = 619;
+    /// Explicit negations left undecided by extraction or the DL checks.
+    pub const DL_PROFILE_NEGATIVE_ABSTAINED: usize = 48;
 
-    /// EXPLICIT-NEGATIVE profile lane OUT-OF-SCOPE — explicit-negation rows excluded at
-    /// selection (owl:imports / functional-syntax-only input). sq-pbz04.4.16
-    /// Re-pinned −3 (74 → 71) by the W3C-hosted export, see [`DL_PROFILE_FLOOR`].
+    /// Explicit negations excluded for imports or lack of an RDF/XML input.
     pub const DL_PROFILE_NEGATIVE_OUT_OF_SCOPE: usize = 71;
 
     /// DIRECT consistency/entailment lane pass count through the L4 `DirectChecker` —
@@ -335,27 +219,14 @@ mod gated {
     /// right by luck. `WebOnt-Restriction-005-direct` (species DL) gains one consistency and one
     /// positive-entailment pass, from the `rdfs:Class` typing beside `owl:Restriction` that
     /// Table 5 of the RDF mapping drops. M3 leaves the fail set.
-    pub const DL_DIRECT_FLOOR: usize = 530;
+    /// Re-pinned by #3099: +2 (530 → 532), the consistency and the positive-entailment row of
+    /// `WebOnt-oneOf-004`, whose `owl:DataRange` enumeration the extractor now reads.
+    pub const DL_DIRECT_FLOOR: usize = 532;
 
-    /// Abstained (fail-closed OutOfFragment / guard / deferred / budget) row totals,
-    /// EXACT-pinned so the tri-state accounting is closed: profile lane, then the four
-    /// reasoning lanes summed. sq-pbz04.4.5
-    /// Re-pinned by sq-pbz04.4.12 (M4 orphan/cyclic fix): +3 (114 → 117). Closing the
-    /// declaration-typing reachability bypass makes the profile lane's extraction refuse the
-    /// three `WebOnt-I5.26-001` profile rows (EL/QL/RL): the input carries an anonymous
-    /// `owl:intersectionOf` that appears in no axiom, so extraction now fails → the profile
-    /// set is `Unknown` → abstain (previously it extracted and answered a wrong `NotIn`, the
-    /// M7 singleton-intersection divergence — now superseded by the honest abstention).
-    /// sq-pbz04.4.12
-    /// Re-pinned by sq-pbz04.4.9 (datatype-map IRI refusal at L1): +1 (117 → 118). The
-    /// `WebOnt-I5.3-015` positive profile row (EL-tagged; its premise carries `xsd:integer`/
-    /// `xsd:string` ranges) now REFUSES extraction, moving from a pass to an abstention (see
-    /// [`DL_PROFILE_FLOOR`]).
-    /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): +1
-    /// (118 → 119). The `New-Feature-BottomObjectProperty-001` positive profile row (EL-tagged)
-    /// now REFUSES extraction — see [`DL_PROFILE_FLOOR`].
-    pub const DL_PROFILE_ABSTAINED: usize = 119;
-    /// See [`DL_PROFILE_ABSTAINED`].
+    /// Positive tags left undecided by extraction or the DL checks.
+    pub const DL_PROFILE_ABSTAINED: usize = 5;
+
+    /// Abstentions across the four Direct reasoning lanes.
     /// Re-pinned by sq-pbz04.4.11: +4 from the 4 consistency cases that shifted from
     /// Pass to OutOfFragment (budget exhaustion on the now-more-complete model).
     /// Re-pinned by sq-pbz04.4.12 (M4 orphan/cyclic fix): MEASURED 463 against the pinned
@@ -399,7 +270,8 @@ mod gated {
     /// Re-pinned by #7691: +3 (124 → 127), the wrong verdicts of M3; the two rows lost and the
     /// two gained in [`DL_DIRECT_FLOOR`] cancel out. 62 consistency + 17 inconsistency + 41
     /// positive- + 7 negative-entailment remain.
-    pub const DL_DIRECT_ABSTAINED: usize = 127;
+    /// Re-pinned by #3099: −2 (127 → 125), the rows gained in [`DL_DIRECT_FLOOR`].
+    pub const DL_DIRECT_ABSTAINED: usize = 125;
 
     /// Audited, PINNED divergence rows (module docs — mechanisms M5/M6): every row
     /// where a checker verdict contradicts the export expectation, keyed by the
@@ -439,17 +311,66 @@ mod gated {
         ),
     ];
 
-    /// PINNED positive-profile divergence rows (positive tags where L2 answers `NotIn`) —
-    /// same exact-set discipline as [`DOCUMENTED_DIVERGENCES`]. NOW EMPTY: the single
-    /// audited mechanism (M7 — the OWL-1-era singleton `owl:intersectionOf ( :A )` encoding
-    /// L2's ≥ 2-member arity rule rejected) was FIXED by sq-pbz04.4.16 (L1 now normalizes a
-    /// 1-ary intersection to its sole member, model-preservingly), so all 27 rows
-    /// (`WebOnt-I5.26-002`/`-005`, `WebOnt-disjointWith-003`…`-009`, each EL/QL/RL) now PASS
-    /// and `DL_PROFILE_FLOOR` rose 68 → 95. `WebOnt-I5.26-001` had already been removed by
-    /// sq-pbz04.4.12 (its anonymous singleton appears in no axiom → the M4 orphan fix
-    /// ABSTAINS, never reaching the arity rule). The exact-set assertion keeps the lane
-    /// RED if any future regression re-introduces a positive-tag `NotIn`.
-    const PROFILE_DIVERGENCES: &[(&str, &str)] = &[];
+    // Positive tags contradicted by the input. Pin the rule too, so a different
+    // rejection (including a pipeline error) cannot take the place of this one.
+    const PROFILE_DIVERGENCES: &[(&str, &[&str], &str)] = &[
+        // Data property ranges require a data range (§9.3.5).
+        (
+            "FS2RDF-domain-range-simple-ar",
+            &["EL", "QL", "RL"],
+            "used where a data range is required",
+        ),
+        // Classes in EquivalentClasses must be declared (§5.8.1).
+        (
+            "FS2RDF-equivalent-classes-3-annotation-ar",
+            &["EL", "QL", "RL"],
+            "used as a class but not declared",
+        ),
+        // OWL 2 Mapping to RDF Graphs §3.2.2, Table 10 requires AP(*:y) ≠ ε.
+        // Undeclared annotation properties leave triples in G, which must end empty.
+        (
+            "FS2RDF-ontology-annotation-annotation-ar",
+            &["EL", "QL", "RL"],
+            "used as an annotation property but not declared",
+        ),
+        // Profiles §§2.2.1 and 3.2.1 require named individuals.
+        ("bnode2somevaluesfrom", &["EL"], "AnonymousIndividual"),
+        ("WebOnt-I5.26-002", &["EL", "QL"], "AnonymousIndividual"),
+        ("WebOnt-Nothing-001", &["EL", "QL"], "AnonymousIndividual"),
+        (
+            "WebOnt-backwardCompatibleWith-002",
+            &["EL", "QL"],
+            "AnonymousIndividual",
+        ),
+        (
+            "WebOnt-description-logic-104",
+            &["QL"],
+            "AnonymousIndividual",
+        ),
+        // QL §3.2.5 permits only simple inclusions and omits SameIndividual.
+        (
+            "FS2RDF-propertychain-2-annotated-ar",
+            &["QL"],
+            "ObjectPropertyChain",
+        ),
+        ("FS2RDF-propertychain-2-ar", &["QL"], "ObjectPropertyChain"),
+        (
+            "FS2RDF-same-individual-2-annotation-ar",
+            &["QL"],
+            "SameIndividual",
+        ),
+        (
+            "FS2RDF-same-individual-3-annotation-ar",
+            &["QL"],
+            "SameIndividual",
+        ),
+        // RL §4.2.5 excludes reflexive properties.
+        (
+            "New-Feature-ReflexiveProperty-001",
+            &["RL"],
+            "ReflexiveObjectProperty",
+        ),
+    ];
 
     /// RENDER ROUND-TRIP arm (sq-pbz04.4.17) — the number of DIRECT-arm corpus documents
     /// (premise / input / conclusion / non-conclusion literals) where L1 extraction
@@ -871,10 +792,20 @@ mod gated {
             .iter()
             .map(|(k, _)| k.clone())
             .collect();
-        let pinned_profile: BTreeSet<String> = PROFILE_DIVERGENCES
-            .iter()
-            .map(|(k, _)| (*k).to_string())
-            .collect();
+        let mut pinned_profile = BTreeSet::new();
+        for &(case, profiles, rule) in PROFILE_DIVERGENCES {
+            for profile in profiles {
+                let key = format!("owl2-dl/profile-{profile}: {case}");
+                if let Some((_, observed)) = report.profile.fails.iter().find(|(k, _)| *k == key) {
+                    assert!(
+                        observed.starts_with("checker says NotIn: ") && observed.contains(rule),
+                        "{key} expected a {rule} violation, got {observed}"
+                    );
+                }
+                assert!(pinned_profile.insert(key));
+            }
+        }
+        assert_eq!(profile_fails.len(), report.profile.fails.len());
         assert_eq!(
             profile_fails,
             pinned_profile,
@@ -926,14 +857,9 @@ mod gated {
                 + report.profile.out_of_scope_total()
         );
 
-        // ---- Explicit-negative profile lane (sq-pbz04.4.16) ----------------------------
-        // These are EXACT-pinned MEASUREMENTS of the explicit-negation direction (module
-        // docs). REFUTED (pass) is rise-only; the In-GAP is the honest L2 limitation and is
-        // fall-only (it shrinks as L2 grows the deferred full-profile restrictions — never
-        // rises without an unaudited regression). Both go RED on ANY move so a change is a
-        // deliberate re-pin, exactly like the positive floors.
+        // Explicit negations have independent exact pins, including all abstentions.
         println!(
-            "OWL 2 DL profile explicit-negative lane: refuted {} of {} checkable (In-gap {}), abstained {}",
+            "OWL 2 DL profile explicit-negative lane: refuted {} of {} evaluated (failures {}), abstained {}",
             report.profile_negative.pass,
             report.profile_negative.pass + report.profile_negative.fails.len(),
             report.profile_negative.fails.len(),
@@ -948,9 +874,7 @@ mod gated {
         assert_eq!(
             report.profile_negative.fails.len(),
             DL_PROFILE_NEGATIVE_IN_GAP,
-            "negative-lane In-GAP moved (got {}, pinned {}) — the gap is fall-only; a RISE is \
-             an unaudited regression, a FALL is a deliberate re-pin when L2 grows a sound \
-             full-profile restriction",
+            "negative-lane failures moved (got {}, pinned {}) — audit membership and errors",
             report.profile_negative.fails.len(),
             DL_PROFILE_NEGATIVE_IN_GAP
         );

@@ -9,7 +9,9 @@
 // Run via:   npm run test:unit   (gui/app)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { SparqlResults } from "@sparq/client";
+import type { SparqlResults, WasmModule } from "@sparq/client";
+import { wasm } from "../../test-support/wasm.js";
+import { containmentLabels } from "./policy-containment.js";
 
 import {
   boundValues,
@@ -96,4 +98,24 @@ test("sample fixtures – the policy targets the sample graphs and the query is 
   assert.ok(SAMPLE_POLICY_TTL.includes("odrl:prohibition"));
   assert.ok(SAMPLE_POLICY_TTL.includes("odrl:target ex:secret"));
   assert.match(SAMPLE_QUERY, /GRAPH \?g/);
+});
+
+test("only collection evidence in either document qualifies a negative containment answer", async () => {
+  const { Store } = await wasm<WasmModule>("core");
+  const prefix = "@prefix rights: <http://www.w3.org/ns/odrl/2/> . ";
+  const plain = prefix + '<urn:p> <urn:note> "rights:partOf" . # rights:AssetCollection';
+  assert.equal(containmentLabels(Store, plain, "").notContained, "No");
+  for (const statement of [
+    "<urn:set> a rights:AssetCollection .",
+    "<urn:set> a <http://www.w3.org/ns/odrl/2/PartyCollection> .",
+    "<urn:item> rights:partOf <urn:set> .",
+  ]) {
+    const collection = prefix + statement;
+    for (const [a, b] of [[collection, plain], [plain, collection]]) {
+      const labels = containmentLabels(Store, a, b);
+      assert.match(labels.notContained, /^No, unless collection membership/);
+      assert.equal(labels.contains, "Yes");
+      assert.equal(labels.unknown, "Unknown");
+    }
+  }
 });

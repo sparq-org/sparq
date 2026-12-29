@@ -34,6 +34,13 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   [vector](../../crates/sparq-vectors-wasm/README.md) constructors on demand.
   Each caller owns its dataset and calls `free()` when done. The vector bundle runs
   exact scans. Its label hashing compares spelling, not meaning.
+- `loadPolicyModule(basePath)`, `loadProvModule(basePath)` and `loadFedClientModule(basePath)`
+  load the workbench's [ODRL](../../crates/sparq-policy-wasm/README.md),
+  [lineage](../../crates/sparq-prov-wasm/README.md) and
+  [federated planning](../../crates/sparq-fedclient-wasm/README.md) modules on demand.
+  `fetchPlanningDescriptors(url, signal?)` reads the service description and VoID as
+  separate `FetchOutcome<string>` values after checking the endpoint. Each read is an
+  unauthenticated GET, capped at 128 KiB. The planner itself never contacts a source.
 - **RDF-document display + serialisation helpers** (`sq-8uew` / `sq-gb4o`, all dependency-free
   and DOM-free so the site and the Tauri 2 webview share one copy): `prettyTurtle(input, opts?)`
   / `prettyTrig(input, opts?)` reshape the engine's FLAT N-Triples / N-Quads
@@ -51,8 +58,8 @@ copy is the **single source of truth**, kept byte-identical to a fresh wasm buil
   / `declaredPrefixes` / `usedPrefixes` / `missingCommonPrefixes` / `renderPrefixLines` /
   `withPrefixes`, plus the `COMMON_PREFIXES` well-known registry and the `PrefixBinding` type.
   (The PARSE direction — Turtle/SHACL-Compact text → engine — is the engine's job, not this
-  package's: SHACL Compact Syntax *display* lives in `site/` and its parser is tracked under a
-  separate `sparq-shacl` bead.)
+  package's: SHACL Compact Syntax *display* lives in `site/`, and `sparqParseShaclCompact` calls
+  the engine's parser, the `sparq-shaclc` crate, in the wasm bundle.)
 - **Endpoint mode** (`src/endpoint.ts`, `sq-2mke`): the SPARQL 1.1 Protocol HTTP client —
   the companion to the in-tab `WasmStore`. Run the SAME editor against any running
   `sparq-server` (or any conformant endpoint) over `fetch`. `runEndpointQuery(config, sparql)`

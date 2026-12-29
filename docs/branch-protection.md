@@ -42,17 +42,32 @@ before merging).
 [`scripts/merge/merge-clean.sh <PR> <reviewed-sha> <title> [message-file]`](../scripts/merge/merge-clean.sh)
 as soon as the full head SHA has passed review. Run it again when the checks end.
 Each call drains the shared queue. Only a confirmed merge of your PR returns zero.
-Keep the scripts together in one shared directory. The adjacent `queue/` decides the order.
-The scripts also read `main-hold.txt` and can run `cancel-stale-runs.py`.
 Use `merge_queue.py list` to see who needs to act and `merge_queue.py leave <PR>` to withdraw.
+Take the scripts from current `main`. Keep them together in one directory. They run an
+adjacent `cancel-stale-runs.py` if there is one.
+
+Every project that merges into `main` shares one state, the branch `claude/merge-queue-state`.
+It has the entries, a lease and a hold, and no workflows, so a change starts no checks.
+Do not delete or edit it. Each change is one commit on top of the state it was made from. If
+another session was faster, GitHub refuses the push and the script tries again from the new state.
+
+- **Lease.** Only its holder can merge, from the last read of `main` until GitHub confirms the
+  squash. A drain keeps it for all its merges. If a session dies, its lease ends after at most
+  ten minutes. Nobody has to clear it: run the same command again.
+- **Hold.** If `main` is broken, run `merge_queue.py hold "<what is broken, and the PR that fixes it>"`.
+  Every merge then waits, in every project. The fix merges with `FIXES_MAIN=1`. Afterwards run
+  `merge_queue.py resume`.
+
+A session that cannot read or change this state cannot merge.
 
 The local queue waits for `ci-fast` and the newest `docs-quality.yml` run on the
 reviewed head. A missing, successful or skipped docs run is fine. Fix a failure,
-timeout or cancellation unless a newer run or attempt supersedes it. A rerun of
-`ci-fast` leaves the docs result in place. The queue checks both workflows again
-before squashing and stops if it cannot read the results.
+timeout or cancellation unless a newer run or attempt supersedes it. The queue
+checks both workflows again before squashing and stops if it cannot read the results.
 
-If the same docs fault is on `main` and unrelated to this PR, pass
+If `main` caused a failure of either check and `main` is fixed, re-run the failed
+job. The rerun tests the PR on current `main`. The queue's note says so when the
+head can do this. If the same docs fault is still on `main` and unrelated to this PR, pass
 `SIDE_CHECK_OK="<reason>"`. The queue saves the nonempty reason for that head
 alone and prints it at merge, even when someone else drains the queue.
 `FIXES_MAIN=1` skips the wait for pending docs checks. A known failure still
@@ -65,11 +80,29 @@ passes, that head keeps its hold through reruns. Only a new reviewed head or
 an automatic rerun resets the deadline.
 Failed checks, drafts, moved heads and conflicts with main release their turns.
 Entries expire after 12 hours without a new reviewed head or automatic rerun.
-A stale green can trigger up to three reruns on that head. Each rerun builds a fresh
-merge with current main. If you built and tested those crates locally with main,
-`BUILT_WITH=<main-sha>` counts changes after that commit. A successful refresh
-can supersede an older local build. The queue checks main again immediately
-before the squash. The merge API pins only the reviewed head.
+
+A green check is stale when `main` has since changed one of these:
+
+- A crate that the PR changes too. The queue then repeats `ci-fast` and leaves the
+  docs result in place.
+- The same file under `scripts/`, `.github/`, `ci/` or `.config/`. Two PRs can be green
+  alone, merge without a Git conflict and fail together, for example when one renames
+  a workflow step that the test of the other expects. The queue names the files and
+  repeats `ci-fast`, and `docs-quality` too if the head has a completed run. Both must
+  pass on the refreshed merge. On an older branch whose `docs-quality` cannot refresh,
+  only `ci-fast` is repeated, and the note says so.
+
+If only the `docs-quality` run is from before the change of the file, only that run is
+repeated. A stale green can trigger up to three repeats on that head, and the reruns of
+each check count. Each rerun builds a fresh merge with current main. If you built and
+tested the PR locally with main, `BUILT_WITH=<main-sha>` counts changes after that commit.
+A successful refresh can supersede an older local build. The queue checks main again
+immediately before the squash. The merge API pins only the reviewed head.
+
+**What this gives up.** Files that only depend on each other do not count: a PR that
+changes a workflow and another that changes only its test can still break `main` together.
+Other shared files, such as `CHANGELOG.md` and `docs/`, do not count either, because
+nearly every PR would repeat its checks.
 
 Use `FIXES_MAIN=1` only for the fix of a broken main. It bypasses the queue order,
 the red `ci-main` check and the local hold. Release branches starting with `release-plz`
@@ -89,7 +122,9 @@ ref, so a pull-request push can never cancel a queued commit's run.
 [`scripts/ci_fast_scope.py`](../scripts/ci_fast_scope.py) is the one place that decides,
 from the diff of the test merge against its first parent. On a PR rerun, the step
 `A re-run tests main as it is now` rebuilds that merge from the event head and a
-freshly fetched `main`. It fails on conflicts or unverifiable history.
+freshly fetched `main`. It fails on conflicts or unverifiable history. `docs-quality.yml`
+has the same step, and both call
+[`scripts/ci-refresh-merge.sh`](../scripts/ci-refresh-merge.sh).
 The planner lists the crates in `_FULL_TIER` and shared inputs in `_EVERYTHING_PATHS`.
 
 | Tier | When | What runs |

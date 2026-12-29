@@ -509,12 +509,22 @@ pub(crate) fn exhausted(rows: usize) -> bool {
         return true;
     }
     if let Some(cancel) = a.cancel {
+        #[cfg(test)]
+        let pulse = PULSE_ANY_POLL.get().then(worker_pulse).flatten();
+        #[cfg(test)]
+        if let Some(flag) = &pulse {
+            flag.store(true, Ordering::Relaxed);
+        }
         // SAFETY: `CancelPtr`'s nested-frame invariant keeps this pointer
         // owned by a live QueryBudget, also when restoring a parent frame.
         // Relaxed is sufficient because cancellation gates control flow only;
         // it never publishes or guards a shared query buffer. If that changes,
         // the load/store pair must become Acquire/Release.
         if unsafe { cancel.0.as_ref() }.load(Ordering::Relaxed) {
+            #[cfg(test)]
+            if let Some(flag) = pulse {
+                flag.store(false, Ordering::Relaxed);
+            }
             EXCEEDED.with(|e| e.set(Some(BudgetExceeded::Cancelled)));
             return true;
         }
@@ -645,6 +655,8 @@ pub(super) fn failed_worker_rows<T>(cause: BudgetExceeded) -> Vec<T> {
 #[cfg(test)]
 thread_local! {
     static WORKER_PULSE: Cell<Option<(usize, std::sync::Arc<AtomicBool>)>> = const { Cell::new(None) };
+    /// Count the polls of [`exhausted`] as well.
+    static PULSE_ANY_POLL: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -666,6 +678,17 @@ pub(super) fn with_worker_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)
     assert!(WORKER_PULSE.take().is_none(), "no worker polled");
     assert!(!flag.load(Ordering::Relaxed));
     assert_eq!(failure(), None);
+}
+
+/// Cancel in any one poll, of a worker or of the caller. Returns whether there were that many.
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) fn with_poll_pulse(after: usize, run: impl FnOnce(&mut QueryBudget)) -> bool {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    WORKER_PULSE.set(Some((after, flag.clone())));
+    PULSE_ANY_POLL.set(true);
+    run(&mut QueryBudget::cancelled_by(flag.clone()));
+    PULSE_ANY_POLL.set(false);
+    WORKER_PULSE.take().is_none()
 }
 
 #[cfg(all(test, feature = "parallel"))]

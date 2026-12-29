@@ -75,6 +75,10 @@ pub(crate) fn allows(name: &Term) -> bool {
     ACTIVE.with(|a| a.borrow().allows(name))
 }
 
+pub(super) fn active() -> bool {
+    ACTIVE.with(|a| a.borrow().named.is_some())
+}
+
 impl State {
     fn allows(&self, name: &Term) -> bool {
         self.named.as_ref().is_none_or(|s| s.contains(name))

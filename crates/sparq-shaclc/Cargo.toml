@@ -42,8 +42,8 @@ oxrdf.workspace = true
 # Independent .ttl oracle for the vendored conformance corpus (NOT the code under
 # test): the same parser family the sparq-shacl suites trust.
 oxttl.workspace = true
-# Differential oracle: the hand-rolled standard-SCS parser this crate coexists
-# with (sq-tonhr.6 acceptance: identical triple sets on every fixture both accept).
+# Differential oracle: the deprecated hand-rolled standard-SCS parser this crate
+# replaces (sq-tonhr.6 acceptance: identical triple sets on every fixture both accept).
 sparq-shacl = { path = "../sparq-shacl", features = ["scs"] }
 # Grammar-drift check: recompute the grammar's SHA-256 against the pin
 # recorded at generation time (same crate+version sparq-canon already vets).

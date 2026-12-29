@@ -1022,6 +1022,7 @@ fn capacity_and_canonical_settings_keep_the_written_order() {
             temporal_year_range: Some((1900, 2100)),
             ..Default::default()
         },
+        #[cfg(feature = "canonical-answers")]
         QueryBudget {
             canonical_answers: true,
             ..Default::default()

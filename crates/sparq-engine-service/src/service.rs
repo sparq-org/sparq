@@ -1500,6 +1500,8 @@ pub use sparq_core::net::is_forbidden_ip;
 /// [`with_service_egress_policy`], mirroring `update.rs`'s `with_load_base`
 /// thread-local allowlist pattern. (sq-4w18)
 #[cfg(feature = "service")]
+// wasm32 has no SERVICE client, so nothing reads the policy there.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod egress_policy {
     use std::cell::RefCell;
     use std::collections::HashSet;

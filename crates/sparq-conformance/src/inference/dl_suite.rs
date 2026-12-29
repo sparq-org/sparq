@@ -2,26 +2,12 @@
 //! OWL WG test-repository export (`tests/w3c/owl2/all.rdf`), behind the opt-in
 //! `dl-direct` feature. 🤖 SPARQ agent.
 //!
-//! Design record `research/owl2-direct-semantics-scoping.md` §4 (double-counting +
-//! profile-lane semantics) / §6 (wiring). Two lanes, both driven through the REAL
-//! `sparq-reason-dl` pipeline and both HONESTLY tallied as **sparq-extension** ratchets
-//! over the **scoped fragment — NOT full OWL 2 DL**, never folded into
-//! standards-conformance totals:
+//! These are sparq extension measurements, separate from standards-conformance totals.
 //!
-//! 1. **Profile identification** — every `ProfileIdentificationTest` in the DIRECT arm,
-//!    checked with the L2 syntactic profile checker (`profiles_from_extraction` — bead
-//!    sq-pbz04.4.2), **POSITIVE tags only** (the design record §4 fallback, and here is
-//!    the MEASUREMENT that forced it): the record allowed a negative direction only if a
-//!    validation held in the L2 work; #1469 performed no such validation, and this
-//!    lane's implementation MEASURED the export's EXPLICIT
-//!    `owl:NegativePropertyAssertion` profile negations against L2 — on 211 of 322
-//!    checkable explicit-negative rows the checker answered `In`, because L2's `In` is
-//!    AXIOM-GRAMMAR membership over the extracted ALCH shadow and cannot refute
-//!    full-profile membership (the profile specs' non-grammar restrictions — anonymous
-//!    individuals, datatype maps, global constraints — are not implemented at L2). So
-//!    no negative expectation is checked, and NOTHING is ever inferred from a missing
-//!    tag. `test:species` (DL/FULL) is the deferred species check (record §4), not
-//!    checked at all.
+//! 1. **Profile identification** — check the input (or premise) with
+//!    [`owl2dl::check_profiles`]. Positive `test:profile` tags and explicit negations
+//!    (`owl:NegativePropertyAssertion`) have independent tallies. An absent tag has
+//!    no meaning. Both directions require the same OWL 2 DL and profile checks.
 //! 2. **Direct reasoning** — every `ConsistencyTest` / `InconsistencyTest` /
 //!    `PositiveEntailmentTest` / `NegativeEntailmentTest` carrying
 //!    `test:semantics test:DIRECT`, decided by the L4 fragment-dispatch
@@ -32,8 +18,8 @@
 //!
 //! Every selected check row lands in exactly one [`TriState`] bucket: **Pass** (the
 //! checker produced the expected DEFINITIVE verdict), **Fail** (the checker produced the
-//! WRONG definitive verdict — a soundness bug; the gating test asserts there are none),
-//! or **OutOfFragment** (the checker ABSTAINED with a typed reason — L1 refusal, a
+//! opposite verdict, or a pipeline error), or **OutOfFragment** (the checker
+//! ABSTAINED with a typed reason — an incomplete check, an inconclusive refusal, a
 //! dispatch guard, a deferred branch, or budget exhaustion). **An abstention is NEVER a
 //! pass**: only a definitive expected verdict increments `pass`. Selection-level
 //! exclusions (functional-syntax-only inputs — no `.ofn` parser in-tree; `owl:imports` —
@@ -50,7 +36,8 @@ use crate::rdf::MiniGraph;
 use oxrdf::{NamedOrBlankNode, Term};
 use sparq_core::dict::{Dict, Id};
 use sparq_reason_dl::check::{ConsistencyVerdict, DirectChecker, EntailmentVerdict, UnknownReason};
-use sparq_reason_dl::profile::{profiles_from_extraction, Membership};
+use sparq_reason_dl::owl2dl::{self, ExtractErrorKind, ProfileCheck};
+use sparq_reason_dl::profile::{Membership, ProfileSet};
 use sparq_reason_dl::tableau::Budget;
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -74,7 +61,7 @@ pub const DL_TABLEAU_MAX_NODES: usize = 2_000;
 /// See [`DL_TABLEAU_MAX_NODES`] — the companion rule-application count cap.
 pub const DL_TABLEAU_MAX_RULE_APPLICATIONS: usize = 20_000;
 
-/// The pinned budget both lanes hand to `DirectChecker::with_budget`.
+/// The pinned budget the reasoning lane hands to `DirectChecker::with_budget`.
 #[must_use]
 pub fn pinned_budget() -> Budget {
     Budget {
@@ -89,8 +76,7 @@ pub fn pinned_budget() -> Budget {
 pub enum TriState {
     /// The checker produced the expected definitive verdict.
     Pass,
-    /// The checker produced the WRONG definitive verdict (payload: what was observed).
-    /// A soundness bug — the gating test asserts the lane has none.
+    /// A definitive disagreement or pipeline error, with the observed diagnostic.
     Fail(String),
     /// The checker abstained, fail-closed (payload: the stable reason KIND — see
     /// `reason_kind` — so histograms are deterministic across runs).
@@ -103,7 +89,7 @@ pub enum TriState {
 pub struct LaneTally {
     /// Rows where the checker produced the expected definitive verdict.
     pub pass: usize,
-    /// Wrong definitive verdicts: `(row key, observed)` — must stay empty.
+    /// Disagreements and pipeline errors as `(row key, observed)` pairs.
     pub fails: Vec<(String, String)>,
     /// Abstention histogram keyed by the stable reason kind.
     pub out_of_fragment: BTreeMap<String, usize>,
@@ -150,16 +136,9 @@ impl LaneTally {
 /// The full Direct-arm report both floors are pinned against.
 #[derive(Clone, Debug, Default)]
 pub struct DlReport {
-    /// Profile-identification lane: one row per POSITIVE `test:profile` EL/QL/RL tag on
-    /// a selected `ProfileIdentificationTest` (positive-only — module docs).
+    /// One row per positive `test:profile` tag, with disagreements kept as failures.
     pub profile: LaneTally,
-    /// EXPLICIT-NEGATIVE profile lane: one row per checkable
-    /// `owl:NegativePropertyAssertion(case, test:profile, {EL|QL|RL})` in the DIRECT arm —
-    /// the export's assertion that the case is NOT in that profile. Driven with
-    /// `expect_in = false`: a `NotIn`/`Unknown` verdict is a Pass/abstention, an `In` is a
-    /// Fail (the checker could not refute the full-profile membership). Separated from
-    /// [`DlReport::profile`] so the positive lane's pin never moves when the negative lane
-    /// grows. sq-pbz04.4.16
+    /// One row per explicit EL/QL/RL profile negation. Only a definite exclusion passes.
     pub profile_negative: LaneTally,
     /// Reasoning lane, per declared check kind.
     pub consistency: LaneTally,
@@ -188,7 +167,7 @@ impl DlReport {
             + self.negative_entailment.pass
     }
 
-    /// All wrong-definitive-verdict rows across both lanes (must stay empty).
+    /// All disagreements and errors, including the divergences pinned by the suite.
     #[must_use]
     pub fn all_fails(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -213,7 +192,7 @@ impl DlReport {
         let mut md = String::new();
         let _ = writeln!(
             md,
-            "OWL 2 Direct-Semantics arm (scoped fragment — NOT full OWL 2 DL; sq-pbz04.4.5)"
+            "OWL 2 profiles on the structural model and Direct reasoning (scoped fragment — NOT full OWL 2 DL)"
         );
         let _ = writeln!(
             md,
@@ -225,10 +204,6 @@ impl DlReport {
             self.profile.out_of_fragment_total(),
             self.profile.out_of_scope_total(),
         );
-        // The explicit-negative profile lane (owl:NegativePropertyAssertion on test:profile).
-        // A `fail` HERE is an honest MEASURED gap — L2's In is axiom-grammar membership over
-        // the ALCH shadow and cannot always refute full-profile membership — NOT a soundness
-        // bug; it is pinned as a gap floor, never asserted to zero. sq-pbz04.4.16
         let neg_total = self.profile_negative.total();
         let neg_in_gap = self.profile_negative.fails.len();
         let _ = writeln!(
@@ -242,7 +217,7 @@ impl DlReport {
         );
         let _ = writeln!(
             md,
-            "  In-vs-negative gap (checkable): {} of {}",
+            "  In-vs-negative gap (including pipeline errors): {} of {}",
             neg_in_gap,
             self.profile_negative.pass + neg_in_gap,
         );
@@ -345,14 +320,8 @@ pub fn negative_entailment_tri(verdict: &EntailmentVerdict) -> TriState {
     }
 }
 
-/// Map an L2 membership verdict onto the expected tri-state (`expect_in` = positive tag
-/// vs explicit negative assertion). `Membership::Unknown` is an L1 extraction refusal —
-/// an abstention, never a pass in EITHER direction.
-///
-/// The corpus lane drives ONLY `expect_in = true` (module docs: the explicit-negative
-/// direction was measured and NOT adopted — L2's `In` is fragment-grammar membership and
-/// cannot refute full-profile membership); the `false` arm is the pure documented
-/// mapping, kept for the day L2 grows the full-profile restrictions.
+/// Compare a profile verdict with a positive tag or an explicit negation.
+/// An incomplete check earns no credit in either direction.
 #[must_use]
 pub fn membership_tri(membership: &Membership, expect_in: bool) -> TriState {
     match (membership, expect_in) {
@@ -363,9 +332,7 @@ pub fn membership_tri(membership: &Membership, expect_in: bool) -> TriState {
         (Membership::NotIn(reason), true) => {
             TriState::Fail(format!("checker says NotIn: {}", reason))
         }
-        (Membership::Unknown(_), _) => {
-            TriState::OutOfFragment("out-of-fragment (L1 extraction refused)".to_string())
-        }
+        (Membership::Unknown(reason), _) => TriState::OutOfFragment(reason.clone()),
     }
 }
 
@@ -894,124 +861,120 @@ fn run_case(case: &Case, report: &mut DlReport) {
     }
 }
 
-/// Pick the membership verdict for a named profile from a computed [`ProfileSet`].
-fn membership_of<'a>(ps: &'a sparq_reason_dl::profile::ProfileSet, name: &str) -> &'a Membership {
-    match name {
-        "EL" => &ps.el,
-        "QL" => &ps.ql,
-        _ => &ps.rl,
+// Imports have already been excluded. Keep this exhaustive so a new refusal
+// cannot silently turn into credit in the negative lane.
+fn refused(error: &owl2dl::ExtractError) -> Membership {
+    match error.kind {
+        // Ill-formed OWL structures cannot satisfy the structural grammar.
+        ExtractErrorKind::Malformed => Membership::NotIn(error.to_string()),
+        // Missing or conflicting property kinds (or a shared class/data range)
+        // violate the typing constraints in §5.8.1 without any imported declarations.
+        ExtractErrorKind::Ambiguous => Membership::NotIn(error.to_string()),
+        // The extractor also refuses unreferenced expression structures. Failing
+        // to find a consuming axiom alone does not prove a DL violation.
+        ExtractErrorKind::Unparsed => Membership::Unknown("unparsed OWL triples".into()),
+        // Implementation limits and unhandled mapping patterns leave membership open.
+        ExtractErrorKind::Unsupported => Membership::Unknown("unsupported OWL input".into()),
     }
 }
 
-/// The profile-identification lane — POSITIVE `test:profile` tags AND EXPLICIT-NEGATIVE
-/// `owl:NegativePropertyAssertion` negations. The positive tags feed [`DlReport::profile`]
-/// (checked `expect_in = true`); the negations feed [`DlReport::profile_negative`] (checked
-/// `expect_in = false`). Both directions share ONE extraction of the input ontology. The
-/// negative lane (sq-pbz04.4.16) unlocks the 322-row explicit-negative direction the module
-/// docs' MEASUREMENT deferred; an `In` verdict there is an honest gap (L2 cannot refute
-/// full-profile membership from axiom-grammar membership over the ALCH shadow alone), pinned
-/// as a gap floor, never asserted to zero.
+fn membership(check: &ProfileCheck) -> Membership {
+    match check.verdict() {
+        Some(true) => Membership::In,
+        Some(false) => Membership::NotIn(check.violations[0].message.to_string()),
+        None => Membership::Unknown(check.unchecked[0].rule.to_string()),
+    }
+}
+
+fn profile_set(rows: &[Row]) -> ProfileSet {
+    let (dict, ids) = intern_rows(rows);
+    match owl2dl::extract(&dict, &ids) {
+        Ok(onto) => {
+            let dl = owl2dl::check_dl(&dict, &onto);
+            let profiles = owl2dl::check_profiles(&dict, &onto, &dl);
+            ProfileSet {
+                el: membership(&profiles.el),
+                ql: membership(&profiles.ql),
+                rl: membership(&profiles.rl),
+            }
+        }
+        Err(error) => {
+            let verdict = refused(&error);
+            ProfileSet {
+                el: verdict.clone(),
+                ql: verdict.clone(),
+                rl: verdict,
+            }
+        }
+    }
+}
+
+/// Check a case once for both positive tags and explicit negative assertions.
 fn run_profile_lane(case: &Case, report: &mut DlReport) {
     let pos = &case.positive_profiles;
     let neg = &case.negative_profiles;
     if case.profile_test {
         report.profile_cases += 1;
     }
-    if case.profile_test && pos.is_empty() && neg.is_empty() {
-        // A ProfileIdentificationTest with no positive tag AND no explicit negation: either a
-        // species-only case (test:species DL/FULL — the deferred species check) or otherwise
-        // untagged — nothing to check in either direction.
+    if pos.is_empty() && neg.is_empty() {
         report.profile.record_out_of_scope(
             "no positive EL/QL/RL tag and no explicit negation (species check deferred)",
         );
         return;
     }
+    let mut exclude = |reason: &str| {
+        for _ in pos {
+            report.profile.record_out_of_scope(reason);
+        }
+        for _ in neg {
+            report.profile_negative.record_out_of_scope(reason);
+        }
+    };
+    const IMPORTS: &str = "uses owl:imports (no dereferencing in the harness)";
     if case.imports {
-        for _ in pos {
-            report
-                .profile
-                .record_out_of_scope("uses owl:imports (no dereferencing in the harness)");
-        }
-        for _ in neg {
-            report
-                .profile_negative
-                .record_out_of_scope("uses owl:imports (no dereferencing in the harness)");
-        }
-        return;
+        return exclude(IMPORTS);
     }
-    let Some(input_xml) = case.input.clone().or_else(|| case.premise.clone()) else {
-        for _ in pos {
-            report
-                .profile
-                .record_out_of_scope("input only available in functional syntax");
-        }
-        for _ in neg {
-            report
-                .profile_negative
-                .record_out_of_scope("input only available in functional syntax");
-        }
-        return;
+    let Some(xml) = case.input.as_ref().or(case.premise.as_ref()) else {
+        return exclude("input only available in functional syntax");
     };
     let base = format!("http://owl.semanticweb.org/id/{}", case.ident);
-    let profile_set = catch_unwind(AssertUnwindSafe(
-        || -> Result<sparq_reason_dl::profile::ProfileSet, String> {
-            let rows = parse_ontology(&input_xml, &base)?;
-            let (dict, ids) = intern_rows(&rows);
-            Ok(profiles_from_extraction(&sparq_reason_dl::extract(
-                &dict, &ids,
-            )))
-        },
-    ));
-    let profile_set = match profile_set {
-        Ok(Ok(ps)) => ps,
-        Ok(Err(e)) => {
-            let observed = format!("input RDF/XML parse error: {}", e);
-            for name in pos {
-                let key = format!("owl2-dl/profile-{}: {}", name, case.ident);
-                report
-                    .profile
-                    .record(&key, TriState::Fail(observed.clone()));
-            }
-            for name in neg {
-                let key = format!("owl2-dl/profile-neg-{}: {}", name, case.ident);
-                report
-                    .profile_negative
-                    .record(&key, TriState::Fail(observed.clone()));
-            }
-            return;
+    let checked = catch_unwind(AssertUnwindSafe(|| {
+        // Keep ontology annotations and check the document itself for imports
+        // even if the manifest has no importedOntology entry.
+        let rows =
+            parse_document(xml, &base).map_err(|e| format!("input RDF/XML parse error: {e}"))?;
+        if rows
+            .iter()
+            .any(|[_, p, _]| matches!(p, Term::NamedNode(n) if n.as_str() == OWL_IMPORTS))
+        {
+            return Ok(None);
         }
-        Err(_) => {
-            let observed = "profile pipeline panicked".to_string();
-            for name in pos {
-                let key = format!("owl2-dl/profile-{}: {}", name, case.ident);
-                report
-                    .profile
-                    .record(&key, TriState::Fail(observed.clone()));
-            }
-            for name in neg {
-                let key = format!("owl2-dl/profile-neg-{}: {}", name, case.ident);
-                report
-                    .profile_negative
-                    .record(&key, TriState::Fail(observed.clone()));
-            }
-            return;
-        }
+        Ok(Some(profile_set(&rows)))
+    }))
+    .unwrap_or_else(|_| Err("profile pipeline panicked".to_string()));
+    let Some(checked) = checked.transpose() else {
+        return exclude(IMPORTS);
     };
-    // Positive tags (expect In).
-    for name in pos {
-        let key = format!("owl2-dl/profile-{}: {}", name, case.ident);
-        report.profile.record(
-            &key,
-            membership_tri(membership_of(&profile_set, name), true),
-        );
-    }
-    // Explicit negations (expect NotIn). An `In` here is the honest measured gap.
-    for name in neg {
-        let key = format!("owl2-dl/profile-neg-{}: {}", name, case.ident);
-        report.profile_negative.record(
-            &key,
-            membership_tri(membership_of(&profile_set, name), false),
-        );
+    for (names, expect_in, prefix, lane) in [
+        (pos, true, "profile", &mut report.profile),
+        (neg, false, "profile-neg", &mut report.profile_negative),
+    ] {
+        for name in names {
+            let key = format!("owl2-dl/{prefix}-{name}: {}", case.ident);
+            let outcome = match &checked {
+                Ok(ps) => {
+                    let m = match name.as_str() {
+                        "EL" => &ps.el,
+                        "QL" => &ps.ql,
+                        "RL" => &ps.rl,
+                        _ => unreachable!("selection admits only EL, QL and RL"),
+                    };
+                    membership_tri(m, expect_in)
+                }
+                Err(error) => TriState::Fail(error.clone()),
+            };
+            lane.record(&key, outcome);
+        }
     }
 }
 
@@ -1133,10 +1096,7 @@ fn intern_rows(rows: &[Row]) -> (Dict, Vec<[Id; 3]>) {
     (dict, ids)
 }
 
-/// Parses an inline RDF/XML ontology literal, dropping the ontology header
-/// (`?x rdf:type owl:Ontology` typings and `owl:imports` edges) — the harness compares
-/// axioms, not headers, mirroring the official OWLWG harness (and the RL / EL lanes).
-fn parse_ontology(xml: &str, base: &str) -> Result<Vec<Row>, String> {
+fn parse_document(xml: &str, base: &str) -> Result<Vec<Row>, String> {
     let parser = oxrdfxml::RdfXmlParser::new()
         .with_base_iri(base)
         .map_err(|e| e.to_string())?;
@@ -1145,6 +1105,14 @@ fn parse_ontology(xml: &str, base: &str) -> Result<Vec<Row>, String> {
         let t = t.map_err(|e| e.to_string())?;
         rows.push(entail::triple_row(&t));
     }
+    Ok(rows)
+}
+
+/// Parses an inline RDF/XML ontology literal, dropping the ontology header
+/// (`?x rdf:type owl:Ontology` typings and `owl:imports` edges) — the harness compares
+/// axioms, not headers, mirroring the official OWLWG harness (and the RL / EL lanes).
+fn parse_ontology(xml: &str, base: &str) -> Result<Vec<Row>, String> {
+    let mut rows = parse_document(xml, base)?;
     rows.retain(|[_, p, o]| {
         let is_type = matches!(p, Term::NamedNode(n) if n.as_str() == RDF_TYPE);
         let is_imports = matches!(p, Term::NamedNode(n) if n.as_str() == OWL_IMPORTS);
@@ -1314,7 +1282,7 @@ mod tests {
     <test:status rdf:resource="http://www.w3.org/2007/OWL/testOntology#Approved"/>
     <test:semantics rdf:resource="http://www.w3.org/2007/OWL/testOntology#DIRECT"/>
     <test:profile rdf:resource="http://www.w3.org/2007/OWL/testOntology#RL"/>
-    <test:rdfXmlInputOntology rdf:datatype="http://www.w3.org/2001/XMLSchema#string">&lt;rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xml:base="http://example.org/"&gt;&lt;owl:Ontology/&gt;&lt;owl:Class rdf:about="A"&gt;&lt;rdfs:subClassOf&gt;&lt;owl:Restriction&gt;&lt;owl:onProperty&gt;&lt;owl:ObjectProperty rdf:about="r"/&gt;&lt;/owl:onProperty&gt;&lt;owl:allValuesFrom rdf:resource="B"/&gt;&lt;/owl:Restriction&gt;&lt;/rdfs:subClassOf&gt;&lt;/owl:Class&gt;&lt;/rdf:RDF&gt;</test:rdfXmlInputOntology>
+    <test:rdfXmlInputOntology rdf:datatype="http://www.w3.org/2001/XMLSchema#string">&lt;rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#" xml:base="http://example.org/"&gt;&lt;owl:Ontology/&gt;&lt;owl:Class rdf:about="A"&gt;&lt;rdfs:subClassOf&gt;&lt;owl:Restriction&gt;&lt;owl:onProperty&gt;&lt;owl:ObjectProperty rdf:about="r"/&gt;&lt;/owl:onProperty&gt;&lt;owl:allValuesFrom&gt;&lt;owl:Class rdf:about="B"/&gt;&lt;/owl:allValuesFrom&gt;&lt;/owl:Restriction&gt;&lt;/rdfs:subClassOf&gt;&lt;/owl:Class&gt;&lt;/rdf:RDF&gt;</test:rdfXmlInputOntology>
   </test:TestCase>
   <owl:NegativePropertyAssertion>
     <owl:sourceIndividual rdf:resource="http://ex/case-profile"/>
@@ -1343,7 +1311,7 @@ mod tests {
         // Explicit-negative profile lane (sq-pbz04.4.16): the mini export's
         // `owl:NegativePropertyAssertion(case-profile, test:profile, EL)` asserts the case is
         // NOT in EL. The input is an ∀R.B TBox — genuinely NotIn EL (EL forbids
-        // ObjectAllValuesFrom), so L2 REFUTES the membership and the negative row is a Pass
+        // ObjectAllValuesFrom), so the checker refutes membership and the negative row is a Pass
         // (refuted). Exactly one negative row, no In-gap.
         assert_eq!(report.profile_negative.total(), 1);
         assert_eq!(report.profile_negative.pass, 1);
@@ -1354,6 +1322,169 @@ mod tests {
         assert!(md.contains("NOT full OWL 2 DL"));
         assert!(md.contains("NEVER counted as pass"));
         assert!(md.contains("In-vs-negative gap"));
+    }
+
+    // Keep the same outer manifest (positive RL, explicit negative EL).
+    fn profile_export(body: &str) -> String {
+        let (start, rest) = MINI_EXPORT.split_once("<test:rdfXmlInputOntology").unwrap();
+        let (_, end) = rest.split_once("</test:rdfXmlInputOntology>").unwrap();
+        format!(
+            r#"{start}<test:rdfXmlInputOntology><![CDATA[
+                <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                    xmlns:owl="http://www.w3.org/2002/07/owl#"
+                    xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+                    xml:base="http://example.org/">{body}</rdf:RDF>
+            ]]></test:rdfXmlInputOntology>{end}"#
+        )
+    }
+
+    #[test]
+    fn both_profile_directions_use_the_full_model() {
+        // This restriction falls outside ALCH. Only RL admits the superclass.
+        let export = profile_export(
+            r#"
+            <owl:Class rdf:about="A"><rdfs:subClassOf><owl:Restriction>
+                <owl:onProperty><owl:ObjectProperty rdf:about="p"/></owl:onProperty>
+                <owl:maxCardinality rdf:datatype="http://www.w3.org/2001/XMLSchema#nonNegativeInteger">1</owl:maxCardinality>
+            </owl:Restriction></rdfs:subClassOf></owl:Class>"#,
+        );
+        let report = run_direct_arm(&export).unwrap();
+        assert_eq!(report.profile.pass, 1);
+        assert_eq!(report.profile_negative.pass, 1);
+
+        let export = profile_export(
+            r#"<owl:ObjectProperty rdf:about="p">
+            <rdf:type rdf:resource="http://www.w3.org/2002/07/owl#ReflexiveProperty"/>
+        </owl:ObjectProperty>"#,
+        );
+        let report = run_direct_arm(&export).unwrap();
+        assert!(report.profile.fails[0]
+            .1
+            .contains("ReflexiveObjectProperty"));
+        assert_eq!(
+            report.profile_negative.fails[0].0,
+            "owl2-dl/profile-neg-EL: case-profile"
+        );
+        assert!(report.profile_negative.fails[0]
+            .1
+            .contains("checker says In"));
+        let ql = run_direct_arm(&export.replace("testOntology#RL", "testOntology#QL")).unwrap();
+        assert_eq!(ql.profile.pass, 1);
+
+        // Removing B's declaration leaves the ALCH grammar the same but violates DL.
+        let undeclared = MINI_EXPORT.replace(
+            "&lt;owl:allValuesFrom&gt;&lt;owl:Class rdf:about=\"B\"/&gt;&lt;/owl:allValuesFrom&gt;",
+            "&lt;owl:allValuesFrom rdf:resource=\"B\"/&gt;",
+        );
+        let report = run_direct_arm(&undeclared).unwrap();
+        assert!(report.profile.fails[0]
+            .1
+            .contains("used as a class but not declared"));
+        assert_eq!(report.profile_negative.pass, 1);
+    }
+
+    #[test]
+    fn profile_refusals_require_definite_evidence() {
+        for (body, reason) in [
+            (
+                r#"<owl:ObjectProperty rdf:about="p"/><owl:DatatypeProperty rdf:about="p"/>
+              <rdf:Description rdf:about="i"><p xmlns="http://example.org/" rdf:resource="j"/></rdf:Description>"#,
+                "ambiguous property kind",
+            ),
+            (
+                r#"<owl:Class rdf:about="A"><rdfs:subClassOf><owl:Restriction/></rdfs:subClassOf></owl:Class>"#,
+                "malformed OWL structure",
+            ),
+        ] {
+            let report = run_direct_arm(&profile_export(body)).unwrap();
+            assert!(report.profile.fails[0].1.contains(reason), "{report:?}");
+            assert_eq!(report.profile_negative.pass, 1);
+        }
+
+        for (body, reason) in [
+            ("<owl:Class/>", "unparsed OWL triples"),
+            (
+                r#"<owl:Class rdf:about="A"><rdfs:subClassOf><owl:Restriction>
+                <owl:onProperty><owl:ObjectProperty rdf:about="p"/></owl:onProperty>
+                <owl:maxCardinality rdf:datatype="http://www.w3.org/2001/XMLSchema#nonNegativeInteger">1000001</owl:maxCardinality>
+            </owl:Restriction></rdfs:subClassOf></owl:Class>"#,
+                "unsupported OWL input",
+            ),
+            (
+                r#"<owl:Ontology rdf:about="o"><rdfs:label rdf:datatype="http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral">text</rdfs:label></owl:Ontology>"#,
+                "rdf:XMLLiteral content",
+            ),
+        ] {
+            let report = run_direct_arm(&profile_export(body)).unwrap();
+            for lane in [report.profile, report.profile_negative] {
+                assert_eq!(lane.total(), 1);
+                assert_eq!(
+                    lane.out_of_fragment.get(reason),
+                    Some(&1),
+                    "{body}: {lane:?}"
+                );
+            }
+        }
+        let report = run_direct_arm(&profile_export("<bad>")).unwrap();
+        for lane in [report.profile, report.profile_negative] {
+            assert!(lane.fails[0].1.contains("RDF/XML parse error"));
+            assert_eq!(lane.pass, 0);
+        }
+    }
+
+    #[test]
+    fn imports_exclude_both_profile_directions() {
+        let inline = profile_export(
+            r#"<owl:Ontology rdf:about="o">
+            <owl:imports rdf:resource="missing"/></owl:Ontology>"#,
+        );
+        let manifest = MINI_EXPORT.replace(
+            "<test:profile ",
+            r#"<test:importedOntologyIRI rdf:resource="http://ex/missing"/><test:profile "#,
+        );
+        for export in [inline, manifest] {
+            let report = run_direct_arm(&export).unwrap();
+            for lane in [report.profile, report.profile_negative] {
+                assert_eq!(lane.total(), 1);
+                assert_eq!(lane.out_of_scope_total(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn profile_selection_preserves_headers_and_absent_tags() {
+        // The blank node here is an ontology, not an anonymous individual.
+        let export = profile_export("<owl:Ontology><rdfs:label>title</rdfs:label></owl:Ontology>");
+        let report = run_direct_arm(&export).unwrap();
+        assert_eq!(report.profile.pass, 1);
+        assert!(report.profile_negative.fails[0]
+            .1
+            .contains("checker says In"));
+
+        let no_xml = export.replace("test:rdfXmlInputOntology", "test:fsInputOntology");
+        let report = run_direct_arm(&no_xml).unwrap();
+        assert_eq!(report.profile.out_of_scope_total(), 1);
+        assert_eq!(report.profile_negative.out_of_scope_total(), 1);
+        assert!(report
+            .render()
+            .contains("input only available in functional syntax"));
+
+        let no_positive = profile_export(
+            r#"<rdf:Description rdf:about="i"><owl:sameAs rdf:resource="j"/></rdf:Description>"#,
+        )
+        .replace(
+            r#"<test:profile rdf:resource="http://www.w3.org/2007/OWL/testOntology#RL"/>"#,
+            "",
+        );
+        let ql = no_positive.replace("testOntology#EL", "testOntology#QL");
+        let report = run_direct_arm(&ql).unwrap();
+        assert_eq!(report.profile.total(), 0);
+        assert_eq!(report.profile_negative.pass, 1);
+
+        let untagged = no_positive.replace("testOntology#profile", "testOntology#other");
+        let report = run_direct_arm(&untagged).unwrap();
+        assert_eq!(report.profile.out_of_scope_total(), 1);
+        assert_eq!(report.profile_negative.total(), 0);
     }
 
     #[test]

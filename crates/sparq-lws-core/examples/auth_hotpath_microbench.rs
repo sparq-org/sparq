@@ -19,8 +19,8 @@ use std::time::Instant;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use rand_core::OsRng;
+use p256::ecdsa::SigningKey;
+use p256::elliptic_curve::Generate;
 use sha2::{Digest, Sha256};
 
 use solid_oidc_verifier::jwk::Jwk;
@@ -35,9 +35,9 @@ struct ClientKey {
 }
 
 fn new_client_key() -> ClientKey {
-    let signing = SigningKey::random(&mut OsRng);
+    let signing = SigningKey::generate();
     let vk = signing.verifying_key();
-    let point = vk.to_encoded_point(false);
+    let point = vk.to_sec1_point(false);
     let x = URL_SAFE_NO_PAD.encode(point.x().unwrap());
     let y = URL_SAFE_NO_PAD.encode(point.y().unwrap());
     let jwk_value = serde_json::json!({"kty":"EC","crv":"P-256","x":x,"y":y});
@@ -57,7 +57,7 @@ fn b64url_json(v: &serde_json::Value) -> String {
 /// Mint an ES256 compact JWS with the given header + claims, signed by `key`.
 fn mint_jws(key: &SigningKey, header: serde_json::Value, claims: serde_json::Value) -> String {
     let signing_input = format!("{}.{}", b64url_json(&header), b64url_json(&claims));
-    let sig: Signature = key.sign(signing_input.as_bytes());
+    let sig = sparq_lws_authn::jose::sign_es256(key, signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
     format!("{signing_input}.{sig_b64}")
 }
@@ -92,9 +92,9 @@ fn main() {
         .unwrap_or(200_000);
 
     // --- Build a realistic access token (the IdP-signed at+jwt) + its issuer JWK. ---
-    let issuer_key = SigningKey::random(&mut OsRng);
+    let issuer_key = SigningKey::generate();
     let ik_vk = issuer_key.verifying_key();
-    let ik_point = ik_vk.to_encoded_point(false);
+    let ik_point = ik_vk.to_sec1_point(false);
     let ik_x = URL_SAFE_NO_PAD.encode(ik_point.x().unwrap());
     let ik_y = URL_SAFE_NO_PAD.encode(ik_point.y().unwrap());
     let issuer_jwk: Jwk = serde_json::from_value(serde_json::json!({

@@ -158,6 +158,18 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: vectors
+      - name: Provide the policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
       - name: Provide the W-rsp wasm bundle (windowed RSP-QL stream processor)
         uses: ./.github/actions/wasm-bundle
         with:
@@ -552,6 +564,18 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: web
+      - name: Provide the policy wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
+      - name: Provide the prov wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: prov
+      - name: Provide the fedclient wasm bundle
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: fedclient
 
       - name: Build the GUI frontend static export (root-relative)
         run: |
