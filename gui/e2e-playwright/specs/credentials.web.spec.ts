@@ -34,6 +34,7 @@ test("the empty state's Import button gives focus back, or to the list", async (
 
   await button.click();
   await drawer.locator('[data-import-tab="paste"]').click();
+  await drawer.getByLabel("Format", { exact: true }).selectOption("jsonld");
   await drawer.locator("textarea").fill(pass);
   await drawer.getByRole("button", { name: /Import \(add to store\)/ }).click();
   await expect(drawer.locator('[data-import-feedback="ok"]')).toBeVisible();

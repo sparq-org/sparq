@@ -543,6 +543,8 @@ function ImportDrawer({
               void importWebFiles(waiting.length > 0 ? waiting : webFiles, mode, preserveGraphs);
             };
 
+  const opener = React.useRef<Element | null>(null);
+
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
@@ -559,6 +561,13 @@ function ImportDrawer({
             "border-l shadow-2xl",
             "data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right",
           )}
+          // The buttons that open the drawer are elsewhere, so the dialog cannot find its opener.
+          onOpenAutoFocus={() => { opener.current = document.activeElement; }}
+          onCloseAutoFocus={(event) => {
+            if (!(opener.current instanceof HTMLElement && opener.current.isConnected)) return;
+            event.preventDefault();
+            opener.current.focus();
+          }}
         >
           <div className="flex items-center gap-2 border-b px-4 py-3">
             <Upload className="size-4 text-primary" aria-hidden />
