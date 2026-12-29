@@ -123,7 +123,6 @@ ALONE_IN_A_LANE = frozenset({
 # starts the suites by `workflow_dispatch` too, but sets no input.
 NOT_STARTED_BY_A_MERGE = {
     "gui.yml:tauri-e2e-probe": "workflow_dispatch",
-    "lws-conformance.yml:blob-object": "workflow_dispatch",
     "zk-toolchain.yml:query-full": "workflow_dispatch",
     "zk-exact-evaluator.yml:evaluator-guards": "pull_request",
     "zk-exact-evaluator.yml:verifier-tests": "pull_request",

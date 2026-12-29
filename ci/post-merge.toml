@@ -243,6 +243,8 @@ hours = 3
 paths = [
   "crates/sparq-lws-core/**",
   "crates/sparq-lws-authn*/**",
+  "crates/sparq-lws-blob-*/**",
+  "crates/sparq-lws-crypt/**",
   ".github/workflows/lws-conformance.yml",
 ]
 

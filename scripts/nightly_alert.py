@@ -54,9 +54,11 @@ MOVING = {"differential.yml", "differential-update.yml", "fuzz.yml", "metamorph.
 # The events .github/workflows/nightly-alerts.yml starts this script for. The last one counts
 # only for the suites that post-merge.yml starts.
 WATCHED_EVENTS = ("schedule", "push", "workflow_dispatch")
-# --catch-up leaves a run alone for this long, so that it does not race nightly-alerts.yml, and
-# gives up on it after the longer time: by then an hourly call has seen it.
-CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(hours=2)
+# --catch-up leaves a run alone for the first of these times, so that it does not race
+# nightly-alerts.yml. GitHub starts scheduled runs late or skips them, so a failure counts for a
+# day. A pass costs a request at every call, and a missed one only leaves an issue open for longer.
+CATCH_UP_AFTER, CATCH_UP_UNTIL = timedelta(minutes=30), timedelta(days=1)
+CATCH_UP_PASS_UNTIL = timedelta(hours=2)
 STATE_RE = re.compile(r"<!-- nightly-alert (\{.*\}) -->")
 MARK_RE = re.compile(r"<!-- nightly-alert ((?:finding|run) \S+) -->")
 FINDING_RE = re.compile(r"Finding ([0-9a-f]{12})\n")
@@ -322,7 +324,8 @@ def catch_up(dry_run: bool = False) -> bool:
             if f"({run['html_url']})" in known:
                 break
             age = now - datetime.fromisoformat(run["updated_at"])
-            if CATCH_UP_AFTER <= age <= CATCH_UP_UNTIL:
+            until = CATCH_UP_PASS_UNTIL if run["conclusion"] == "success" else CATCH_UP_UNTIL
+            if CATCH_UP_AFTER <= age <= until:
                 try:
                     print(handle(run, dry_run, fresh))
                 except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
