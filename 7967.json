@@ -1,0 +1,14 @@
+{
+ "pr": 7967,
+ "sha": "7ae4f6471bbf6eb9cf65cd0d3b5a69a36750430c",
+ "title": "test(reason-dl): pin the conclusions beyond the OWL 2 RL rules",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSG71WpuZrJZ52kpFLFf7DRoX",
+ "joined": "2026-12-29T23:08:08.977403+00:00",
+ "hold_from": "2026-12-29T23:08:08.977403+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
