@@ -87,10 +87,19 @@ its expected audience and one durable atomic `ChallengeStore` shared across meth
 and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
+Full disclosure, disclosed re-evaluation, TEE and zkVM share
+[canonical SELECT answers](../zk-query-proofs/references/authenticated-rdf-model.md#select-results).
+An absent time zone means UTC. Bags sort by projected terms and use bounded
+RDFC-1.0 only for blank-node ties. Read `_:b0`, `_:b1`, … as first occurrences
+in final row and column order. With `ORDER BY` in the underlying evaluator,
+rows tied on every key and differing only in blank nodes reveal the order of
+the credential's own labels. `verify` rejects malformed tables with
+`Rejection::ResultForm`. The circuit keeps its own blank numbering and both
+zkRDF matches profiles keep their N-Triples string order.
+
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
    RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
-   `cred:credentialSubject` on the credential root for every suite,
-   and orders SELECT rows by the specification's canonical row order. `GRAPH`
+   `cred:credentialSubject` on the credential root for every suite. `GRAPH`
    reads the credential graphs, whose names are blank nodes, and
    `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v2`) and `TeeAttestation`

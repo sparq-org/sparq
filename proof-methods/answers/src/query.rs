@@ -81,6 +81,18 @@ pub(crate) fn check(
                 {
                     return Err(Rejection::ResultForm);
                 }
+                // The circuit numbers blanks before its public sort. Both
+                // zkRDF matches profiles use lexical N-Triples order.
+                if method.iri != sparq_zk_query::request::METHOD
+                    && !matches!(
+                        profile,
+                        Some(sparq_zkrdf::Profile::Matches | sparq_zkrdf::Profile::TypedMatches)
+                    )
+                {
+                    auth::check_select(&query, variables, rows)
+                        .map_err(|_| Rejection::ResultForm)?;
+                    return Ok(patterns);
+                }
                 let pattern = match pattern {
                     G::Slice {
                         inner,
@@ -106,9 +118,9 @@ pub(crate) fn check(
                     .eq(variables.iter().map(String::as_str))
                     || rows.iter().any(|row| {
                         row.len() != variables.len()
-                            || row.iter().flatten().any(|s| match s.parse::<Term>() {
-                                Ok(Term::Triple(_)) | Err(_) => true,
-                                Ok(t) => t.to_string() != *s,
+                            || row.iter().flatten().any(|s| {
+                                s.trim_start().starts_with("<<")
+                                    || !s.parse::<Term>().is_ok_and(|t| t.to_string() == *s)
                             })
                     })
                 {

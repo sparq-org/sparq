@@ -169,7 +169,11 @@ one named graph per credential, the `vcq:verifiedIssuers` graph and a default
 graph that merges the credential graphs (`Mapping::VerifiedIssuerGraphs`, the
 only mapping). Only the guest generates the issuer links, after checking the
 credentials. To attribute a claim to an issuer, join `GRAPH ?g` with the issuer
-graph; a default-graph pattern reads all credentials together.
+graph. A default-graph pattern reads all credentials together.
+Use `authenticated_rdf::canonical_select` on a table evaluated with
+`QueryBudget::canonical_answers`. Use `authenticated_rdf::check_select` on
+the host to check the [result form](references/authenticated-rdf-model.md#select-results)
+against a parsed query without running a prover.
 V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
 commitment encoding. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each

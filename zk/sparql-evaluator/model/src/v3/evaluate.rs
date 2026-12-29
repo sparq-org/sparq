@@ -138,8 +138,7 @@ fn evaluate_inner<E: From<Rejected>>(
 // `evaluate_inner` is left unchanged, so that the exact guest, which compiles this
 // file without `authenticated-rdf`, keeps its code and source positions.
 
-/// Evaluates an admitted query over a dataset that the V5 relation built, and
-/// encodes the result as [`evaluate`] does.
+/// Evaluates an admitted V5 query with canonical answer semantics.
 ///
 /// The caller validates the request and applies [`admit_query`] with the
 /// profile that fits the blank nodes of `graph`.
@@ -155,6 +154,7 @@ pub(crate) fn evaluate_prepared(
     let max_rows = policy.dataset.max_rows;
     let budget = sparq_engine::QueryBudget {
         ebv_semantics: Some(crate::authenticated_rdf::EBV_SEMANTICS),
+        canonical_answers: true,
         ..query_budget(max_rows)
     };
     let canonical = &policy.canonicalization;
@@ -169,12 +169,7 @@ pub(crate) fn evaluate_prepared(
             if table.rows.len() > max_rows as usize {
                 return Err(Rejected("V3 result row capacity"));
             }
-            let order = if ordered(pattern) {
-                RowOrder::Sequence
-            } else {
-                RowOrder::Bag
-            };
-            result::select(table, order, canonical)?
+            return result::credential::canonical_select(table, pattern, canonical);
         }
         spargebra::Query::Ask { .. } => CanonicalResult::Ask(!table()?.rows.is_empty()),
         spargebra::Query::Construct { .. } => result::graph(

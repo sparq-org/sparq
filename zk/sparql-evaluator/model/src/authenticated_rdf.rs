@@ -11,7 +11,7 @@
 //!
 //! # Relation
 //!
-//! A verifier-owned [`Request`] binds a V3 query, V3 evaluation policy, dataset
+//! A verifier-owned [`Request`] binds a query, V3 evaluation policy, dataset
 //! authority and nonce plus a bounded [`AuthorizedKey`] table and the fixed
 //! [`Cryptosuite`] and [`Mapping`] profile. The private [`Witness`] holds only 1–4
 //! signed credentials and a salt. There is no separately supplied query dataset.
@@ -59,7 +59,9 @@
 //! V3 source capacities count each credential quad once. The issuer graph and
 //! the merge add nothing.
 //!
-//! A released graph name is labelled like any other blank node of the result.
+//! SELECT labels graph names and other blank nodes by first occurrence in
+//! the final rows. With ORDER BY, a complete tie except for blank nodes can
+//! reveal the order of the credential's own labels.
 //! Queries follow SPARQL 1.2: an ill-typed boolean or number has no effective
 //! boolean value, and a `VERSION` must name SPARQL 1.2. `MINUS` inside `EXISTS`
 //! is refused ([`check_query`]).
@@ -68,9 +70,8 @@
 //!
 //! A pattern outside `GRAPH` therefore reads all credentials together and does
 //! not attribute a claim to an issuer; a query does that by joining `GRAPH ?g`
-//! with the issuer graph. Literal lexical forms are copied unchanged. V3 then
-//! evaluates the dataset under an internal `HolderDeclared` authority; only its
-//! result is kept.
+//! with the issuer graph. Literal lexical forms are copied unchanged. Evaluation
+//! uses the engine's canonical answers, with UTC for absent timezones.
 //!
 //! # Merkle suite
 //!
@@ -130,6 +131,9 @@ mod jwt;
 #[path = "../../../../crates/sparq-vc/src/mldsa.rs"]
 mod mldsa;
 pub mod sd;
+pub use crate::v3::credential::canonical_select;
+#[cfg(not(target_os = "zkvm"))]
+pub use crate::v3::credential::check_select;
 #[cfg(not(target_os = "zkvm"))]
 pub use dataset::query_shape;
 pub use dataset::{EBV_SEMANTICS, check_dataset_query, check_query, contains_graph};
@@ -739,11 +743,11 @@ pub fn evaluate_disclosed(witness: &Witness) -> Result<Journal, Rejected> {
     evaluate_inner(witness, Some(&witness.request.nonce), &mut |_| {})
 }
 
-/// Authenticates the credentials and evaluates the V3 query on their input dataset.
+/// Authenticates the credentials and evaluates the query with canonical answers.
 ///
 /// # Errors
 /// Rejects invalid requests, any authentication failure, an unequal
-/// verifier-agreed commitment, and every V3 evaluation or capacity rejection.
+/// verifier-agreed commitment, and every evaluation or capacity rejection.
 pub fn evaluate(witness: &Witness) -> Result<Journal, Rejected> {
     evaluate_observed(witness, &mut |_| {})
 }
@@ -764,7 +768,7 @@ pub enum Phase {
     Signature,
     /// Sorting, the dataset commitment and the credential and issuer graphs.
     Mapping,
-    /// V3 evaluation of the query over the mapped dataset.
+    /// Evaluation with canonical answers over the mapped dataset.
     Query,
     /// The request digest and the journal.
     Journal,

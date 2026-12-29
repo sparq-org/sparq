@@ -82,7 +82,7 @@ rejection aborts with `bounded authenticated-RDF relation rejected`, and no
 journal is produced.
 
 The guest parses credentials, canonicalizes RDF, checks the key table, compares
-the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
+the agreed commitment and evaluates with canonical answers. In hidden mode it verifies
 Ed25519, ML-DSA-44, P-256 or BBS signatures. The host supplies no precomputed dataset,
 journal or verdict.
 
@@ -265,21 +265,18 @@ rejects `DESCRIBE`, `FROM`, and `FROM NAMED` through
 `authenticated_rdf::check_query_profile` before proving and in both verification
 paths.
 
-A receipt shows that the pinned evaluator produced the journal's result. Where
-SPARQL 1.2 leaves a choice open, the result is the evaluator's choice, and no
-rule for it is published:
+A receipt binds the pinned evaluator's result. V5 uses UTC when a date or
+dateTime has no time zone. An unordered SELECT keeps duplicates and sorts
+rows in [canonical term order](authenticated-rdf-model.md#select-results).
+Only ties that differ solely in blank nodes need whole-table RDFC-1.0.
+With `ORDER BY`, the guest compares key values, then projected terms. If
+all keys tie and only blank nodes differ, the credential's own labels decide
+the order. That order is visible in the journal. In both cases the guest
+numbers blank nodes `_:b0`, `_:b1`, … at first occurrence in the final rows.
 
-- an unordered `SELECT` result is a bag, encoded with its rows sorted, so it is
-  unique up to row multiplicity;
-- with `ORDER BY`, the order of rows that tie on every sort key;
-- `LIMIT` and `OFFSET` without `ORDER BY`, which select rows from an order
-  SPARQL leaves unspecified;
-- the value `SAMPLE` returns;
-- the order of the values `GROUP_CONCAT` joins;
-- which duplicates `REDUCED` removes.
-
-A verifier can rely on a unique result only for queries that use none of these
-choices.
+Four choices remain open. A verifier cannot rely on which rows `LIMIT` or
+`OFFSET` selects without `ORDER BY`, which value `SAMPLE` returns, the order
+of values in `GROUP_CONCAT`, or which duplicates `REDUCED` removes.
 
 ## Tests
 

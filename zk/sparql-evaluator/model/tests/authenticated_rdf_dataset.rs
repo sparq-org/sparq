@@ -700,3 +700,113 @@ fn merkle_credentials_meet_the_whole_credential_rules() {
         Rejected("credential must have a credentialSubject")
     );
 }
+
+#[test]
+fn select_bag_orders_terms_before_assigning_result_labels() {
+    let credential = university(
+        "_:x <http://ex/p> \"A\"@EN .\n\
+         _:y <http://ex/p> <urn:a> .\n\
+         _:z <http://ex/p> _:x .\n",
+    );
+    let result = rows("SELECT ?v ?s { ?s ex:p ?v }", vec![credential]);
+    let expected = [["_:b0", "_:b1"], ["<urn:a>", "_:b2"], ["\"A\"@en", "_:b0"]];
+    assert_eq!(result, expected.map(|row| row.map(|v| Some(v.to_owned()))));
+}
+
+#[test]
+fn outer_order_breaks_equal_keys_by_projection_before_slicing() {
+    // The key is hidden. Re-sorting the sliced rows as a bag would put "a" first.
+    let result = rows(
+        r#"SELECT ?v { VALUES (?k ?v) { (1 "a") (2 "z") (2 "b") (3 "y") } }
+           ORDER BY DESC(?k) LIMIT 2"#,
+        vec![university("")],
+    );
+    assert_eq!(result, [[Some("\"y\"".into())], [Some("\"b\"".into())]]);
+}
+
+#[test]
+fn implicit_timezone_is_utc_in_filters() {
+    let query = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        ASK { FILTER("2025-01-01T00:00:00"^^xsd:dateTime =
+                     "2024-12-31T19:00:00-05:00"^^xsd:dateTime) }"#;
+    assert!(ask(query, vec![university("")]));
+}
+
+#[test]
+fn implicit_timezone_is_utc_in_order_by() {
+    // The same instant with and without an offset ties, so ?v decides.
+    let result = rows(
+        r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+           SELECT ?v { VALUES (?v ?when) {
+               ("a" "2024-12-31T23:00:00-01:00"^^xsd:dateTime)
+               ("b" "2025-01-01T00:00:00"^^xsd:dateTime)
+           } } ORDER BY ?when ?v"#,
+        vec![university("")],
+    );
+    assert_eq!(result, [[Some("\"a\"".into())], [Some("\"b\"".into())]]);
+}
+
+#[test]
+fn only_unordered_blank_node_ties_use_the_whole_table() {
+    // Merkle signs the supplied labels. Both nodes have the same first
+    // value, but only one appears again. Individual row labels cannot tell
+    // them apart without looking at the third row.
+    let credential = |left: &str, right: &str| {
+        let claims = format!(
+            "_:{left} <http://ex/p> \"a\" .\n\
+             _:{right} <http://ex/p> \"a\" .\n\
+             _:{left} <http://ex/p> \"z\" .\n"
+        );
+        merkle_sign(&document("urn:vc:m", UNIVERSITY, &claims), 1)
+    };
+    let first = credential("a", "b");
+    let second = credential("b", "a");
+    let policy = Policy::new(table()).with_cryptosuite(Cryptosuite::EddsaSha256Merkle2026);
+    let bag = "SELECT ?v ?s { ?s ex:p ?v }";
+    let select = |q, c, p| run_with(q, vec![c], p).map(|journal| journal.result);
+    let a = select(bag, first.clone(), policy.clone()).unwrap();
+    let b = select(bag, second.clone(), policy.clone()).unwrap();
+    assert_eq!(a, b);
+    let v3::CanonicalResult::Select { rows, .. } = a else {
+        panic!("expected SELECT")
+    };
+    assert_eq!(rows[0], [Some("\"a\"".into()), Some("_:b0".into())]);
+    assert_eq!(rows[1], [Some("\"a\"".into()), Some("_:b1".into())]);
+    // The single-use value has the lower RDFC first-degree hash.
+    assert_eq!(rows[2], [Some("\"z\"".into()), Some("_:b1".into())]);
+
+    let mut limited = policy;
+    limited.evaluation.canonicalization.max_quads = 1;
+    for query in [bag, "SELECT ?s { ?s ex:p \"a\" }"] {
+        assert_eq!(
+            select(query, first.clone(), limited.clone()),
+            Err(Rejected("V3 encoded quad capacity"))
+        );
+    }
+    let ordered = "SELECT ?v ?s { ?s ex:p ?v } ORDER BY ?v";
+    for (credential, repeated) in [(&first, "_:b0"), (&second, "_:b1")] {
+        let result = select(ordered, credential.clone(), limited.clone()).unwrap();
+        let mut short = limited.clone();
+        short.evaluation.canonicalization.max_output_bytes =
+            serde_json::to_vec(&result).unwrap().len() as u32 - 1;
+        assert_eq!(
+            select(ordered, credential.clone(), short),
+            Err(Rejected("V3 serialized result byte capacity"))
+        );
+        let v3::CanonicalResult::Select { rows, .. } = result else {
+            panic!("expected SELECT")
+        };
+        assert_eq!(rows[2][1].as_deref(), Some(repeated));
+    }
+    // Exact duplicates and rows distinguished by another cell need no RDFC.
+    let no_tie = "SELECT ?s ?v { ?s ex:p \"z\" ; ex:p ?v . VALUES ?n { 1 2 } }";
+    let result = select(no_tie, first.clone(), limited.clone()).unwrap();
+    let bytes = serde_json::to_vec(&result).unwrap().len() as u32;
+    limited.evaluation.canonicalization.max_output_bytes = bytes;
+    assert_eq!(select(no_tie, first.clone(), limited.clone()), Ok(result));
+    limited.evaluation.canonicalization.max_output_bytes -= 1;
+    assert_eq!(
+        select(no_tie, first, limited),
+        Err(Rejected("V3 serialized result byte capacity"))
+    );
+}
