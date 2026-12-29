@@ -129,7 +129,7 @@ zstd = "0.14"
 rustc-hash = "2"
 hashbrown = "0.17"
 # Inline small rows (avoid a heap allocation per solution row).
-smallvec = "1"
+smallvec = "2"
 # Parallelism.
 rayon = "1"
 # SIMD byte search for the Turtle parallel-split terminator pre-scan (T2). Already in the
