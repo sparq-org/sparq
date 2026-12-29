@@ -56,7 +56,7 @@ function shortIri(cell: string): string {
 
 function ResultTable({ q }: { q: VecQuery }) {
   return (
-    <div className="overflow-x-auto rounded-lg border">
+    <div className="overflow-x-auto rounded-lg border" data-vec-result>
       <table className="w-full border-collapse font-mono text-[12px]">
         <thead>
           <tr className="border-b bg-muted/60">
@@ -150,7 +150,7 @@ export function VectorWalkthrough() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="overflow-x-auto rounded-lg border">
+              <div className="overflow-x-auto rounded-lg border" data-vec-neighbours>
                 <table className="w-full border-collapse font-mono text-[12px]">
                   <thead>
                     <tr className="border-b bg-muted/60">

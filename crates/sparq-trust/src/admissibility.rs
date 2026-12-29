@@ -5,13 +5,13 @@
 //! **runnable Notation3 ruleset** on `sparq-reason`'s N3 forward engine
 //! ([`sparq_reason::reason_n3_terms`]) — *not* pseudocode. Given a method's
 //! [`crate::secprop`] property annotations and a user's ODRL preference (a set
-//! of `gteq` constraints over property dimensions), it computes which methods
+//! of `gteq` constraints over property dimensions, and of forbidden assumptions), it computes which methods
 //! are **admissible**: a method is admissible for a policy iff it **satisfies
 //! every** constraint of that policy.
 //!
 //! ## The reduction (design §4.3.2)
 //!
-//! Two parts, exactly as the design record states:
+//! For a level requirement, two parts, exactly as the design record states:
 //!
 //! 1. A **level-order fact base** — each dimension's `⊐` ordering stated once as
 //!    ground `secx:strongerThan` facts, **transitively closed** by one N3 rule,
@@ -24,7 +24,7 @@
 //!    fact per leftOperand.
 //!
 //! The reasoner is **monotone** — it only ever *derives* `secx:satisfies`
-//! facts, never refutes. The **"satisfies every constraint"** universal
+//! and `secx:violates` facts, never refutes. The **"satisfies every constraint"** universal
 //! (default-deny) is therefore a **Rust side-condition over the materialised
 //! `secx:satisfies` facts** ([`admissible`]), *not* in-reasoner negation —
 //! exactly as the trust-graph admission gate keeps freshness / holder-binding
@@ -32,7 +32,8 @@
 //! soundness reason (N3 has no stable negation-as-failure here).
 //!
 //! ```text
-//!   admissible(M, P)  :=  ∀ c ∈ constraints(P) :  (M secx:satisfies c)   # default-deny
+//!   admissible(M, P)  :=  ∀ c ∈ constraints(P) :                          # default-deny
+//!                           (M secx:satisfies c) ∧ ¬(M secx:violates c)
 //! ```
 //!
 //! ## What this is — and is NOT (read first)
@@ -58,15 +59,34 @@
 //! (`Malicious ⊐ Covert ⊐ SemiHonest`) and `secx:CorruptionThreshold`
 //! (`DishonestMajority ⊐ HonestMajority ⊐ SuperHonestMajority`, ordered by how much
 //! corruption is *tolerated*) — plus their `secx:requiresAdversaryModel` /
-//! `secx:requiresCorruptionThreshold` leftOperand mappings. `secx:assumption` remains
-//! human-facing PROVENANCE: this reasoner keys strictly on `(dimension, level)`, so an
-//! `secx:assumption secx:SemiHonest` triple alone is never discharged — which is why
-//! the per-protocol levels exist. With `sparq-mpc`'s annotation graph
+//! `secx:requiresCorruptionThreshold` leftOperand mappings. A `gteq` constraint reads
+//! the `(dimension, level)` pair only and never `secx:assumption`. With `sparq-mpc`'s annotation graph
 //! (`sparq_mpc::secprop::annotations_n3()`, its default-OFF `secprop-annotations`
 //! feature) as the `annotations` argument, `requiresAdversaryModel gteq
 //! secx:Malicious` removes **every** `sparq-mpc` protocol, and `gteq
-//! secx:SemiHonest` admits them. No new rule was needed: the existing discharge rule
-//! handles both dimensions.
+//! secx:SemiHonest` admits them. The one `gteq` discharge rule handles both dimensions.
+//!
+//! ## Forbidding an assumption (issue #3610)
+//!
+//! `secx:forbidsAssumption odrl:eq X` says: the method must not rest on assumption `X`
+//! (for example `secx:SemiHonest` or `secx:IssuerHonesty`). Write one constraint per
+//! forbidden assumption. The `ASSUMPTION_RULES` read two kinds of annotation:
+//!
+//! - `secx:assumption X` on any of the method's assertions, or on the method IRI itself,
+//!   records that the method rests on `X`;
+//! - `secx:doesNotAssume X` on the method IRI states that it does not.
+//!
+//! | recorded for `X` | verdict |
+//! |---|---|
+//! | `secx:doesNotAssume X` only | satisfied |
+//! | `secx:assumption X` | not satisfied |
+//! | both (the annotations contradict each other) | not satisfied |
+//! | anything, and the constraint's operator is not `odrl:eq` | not satisfied |
+//! | neither | not satisfied |
+//!
+//! The last row is the fail-closed choice. A graph that lists some assumptions, or none,
+//! does not say that the list is complete, so silence about `X` is not evidence that the
+//! method is free of it. Only an explicit statement about `X` discharges the constraint.
 //!
 //! ## Opt-in by construction
 //!
@@ -78,7 +98,6 @@
 //! sq-ufsi9 (epic sq-0dksu; design §4.3) — Phase 2. 🤖 SPARQ agent —
 //! security-properties ontology. Flag for re-review when Fable returns.
 
-use crate::secprop::SEC_PROP_NS;
 use std::collections::BTreeSet;
 
 /// `secx:strongerThan` — the per-dimension strict order over levels (the `⊐`
@@ -94,6 +113,19 @@ pub const SECX_OVER_DIMENSION: &str = "https://w3id.org/zkp-sparql/sec-prop#over
 /// `secx:satisfies` — the discharge-rule conclusion: *this method satisfies
 /// this constraint*.
 pub const SECX_SATISFIES: &str = "https://w3id.org/zkp-sparql/sec-prop#satisfies";
+/// `secx:forbidsAssumption` — the leftOperand of a constraint that the method must not
+/// rest on the assumption named by the rightOperand. Used with `odrl:eq`.
+pub const SECX_FORBIDS_ASSUMPTION: &str =
+    "https://w3id.org/zkp-sparql/sec-prop#forbidsAssumption";
+/// `secx:violates` — concluded when a method's own annotations record an assumption that
+/// a constraint forbids. [`admissible`] lets it override [`SECX_SATISFIES`].
+pub const SECX_VIOLATES: &str = "https://w3id.org/zkp-sparql/sec-prop#violates";
+
+const ODRL_LEFT_OPERAND: &str = "http://www.w3.org/ns/odrl/2/leftOperand";
+const ODRL_OPERATOR: &str = "http://www.w3.org/ns/odrl/2/operator";
+const ODRL_RIGHT_OPERAND: &str = "http://www.w3.org/ns/odrl/2/rightOperand";
+const ODRL_EQ: &str = "http://www.w3.org/ns/odrl/2/eq";
+const ODRL_GTEQ: &str = "http://www.w3.org/ns/odrl/2/gteq";
 
 /// The N3 prefix preamble every ruleset / policy / annotation document shares.
 pub const PREFIXES: &str = "\
@@ -130,8 +162,8 @@ secx:ExternallyAudited  secx:strongerThan secx:InternallyReviewed .\n\
 secx:InternallyReviewed secx:strongerThan secx:Unreviewed .\n\
 # the two MPC trust-model axes (issue #6186). Before them, an MPC protocol's\n\
 # honest-majority / semi-honest posture was recorded only as `secx:assumption`,\n\
-# which this reasoner keys nothing on, so no ODRL preference could exclude a\n\
-# semi-honest protocol. CorruptionThreshold is ordered by how much corruption is\n\
+# which has no order, so no ODRL preference could ask for a stronger\n\
+# protocol. CorruptionThreshold is ordered by how much corruption is\n\
 # TOLERATED, so dishonest-majority is the STRONGEST level.\n\
 secx:Malicious secx:strongerThan secx:Covert .\n\
 secx:Covert    secx:strongerThan secx:SemiHonest .\n\
@@ -186,14 +218,32 @@ pub const DISCHARGE_RULE: &str = "\
   ?have secx:atLeast ?required .\n\
 } => { ?m secx:satisfies ?c } .\n";
 
-/// The complete admissibility N3 ruleset: [`LEVEL_ORDERS`], then
-/// [`CLOSURE_RULES`], then [`DISCHARGE_RULE`] (without the `@prefix` preamble —
+/// The rules for `secx:forbidsAssumption` constraints (see the module docs for the
+/// full table of outcomes).
+///
+/// The first discharges the constraint from an explicit `secx:doesNotAssume` statement.
+/// The other two mark a recorded `secx:assumption` as a violation, whatever the
+/// constraint's operator is. The rules are monotone, so a violation cannot retract a
+/// `secx:satisfies` fact; [`admissible`] applies it afterwards.
+pub const ASSUMPTION_RULES: &str = "\
+{ ?c odrl:leftOperand secx:forbidsAssumption ; odrl:operator odrl:eq ; odrl:rightOperand ?x .\n\
+  ?m secx:doesNotAssume ?x .\n\
+} => { ?m secx:satisfies ?c } .\n\
+{ ?c odrl:leftOperand secx:forbidsAssumption ; odrl:rightOperand ?x .\n\
+  ?m secx:hasProperty ?a . ?a secx:assumption ?x .\n\
+} => { ?m secx:violates ?c } .\n\
+{ ?c odrl:leftOperand secx:forbidsAssumption ; odrl:rightOperand ?x .\n\
+  ?m secx:assumption ?x .\n\
+} => { ?m secx:violates ?c } .\n";
+
+/// The complete admissibility N3 ruleset: [`LEVEL_ORDERS`], [`CLOSURE_RULES`],
+/// [`DISCHARGE_RULE`], then [`ASSUMPTION_RULES`] (without the `@prefix` preamble —
 /// prepend [`PREFIXES`]). This is the ruleset the design §4.3.2 specifies, ready
 /// to feed to [`sparq_reason::reason_n3_terms`] alongside the policy and
 /// annotation data.
 #[must_use]
 pub fn ruleset() -> String {
-    format!("{LEVEL_ORDERS}\n{CLOSURE_RULES}\n{DISCHARGE_RULE}")
+    format!("{LEVEL_ORDERS}\n{CLOSURE_RULES}\n{DISCHARGE_RULE}\n{ASSUMPTION_RULES}")
 }
 
 /// The outcome of an admissibility check for one method against one policy.
@@ -212,7 +262,7 @@ pub struct Admissibility {
 
 /// Run the admissibility reduction for one `method` IRI against a `policy`
 /// (a set of `constraint_iris`, each an `odrl:Constraint` carrying
-/// `odrl:leftOperand`/`operator odrl:gteq`/`rightOperand`), over the supplied
+/// `odrl:leftOperand`/`operator`/`rightOperand`), over the supplied
 /// `annotations` (the method's [`crate::secprop`] `secx:hasProperty` graph) and
 /// `policy_n3` (the constraints' triples). Both are N3/Turtle fragments **without**
 /// the `@prefix` preamble (it is prepended).
@@ -225,10 +275,12 @@ pub struct Admissibility {
 /// against the reasoner's term IRIs. Returns an [`Admissibility`] or the
 /// reasoner's parse/closure error.
 ///
-/// **Operator scope (fail-closed):** only the `odrl:gteq` operator is reduced
-/// (the design §4.3.2 discharge rule). A constraint with any *other* operator
-/// (`eq`/`lt`/…) never produces a `secx:satisfies` fact and is therefore counted
-/// **unsatisfied** — the method is denied, never accidentally admitted. A `eq`
+/// **Operator scope (fail-closed):** the `secx:requires…` leftOperands are reduced with
+/// `odrl:gteq` only (the design §4.3.2 discharge rule), and `secx:forbidsAssumption`
+/// with `odrl:eq` only. A constraint with any *other* operator is counted **unsatisfied** —
+/// the method is denied, never accidentally admitted. So is a constraint that does not have
+/// exactly one left operand, one operator and one right operand: the rules would discharge
+/// it from any one of them, although it asks for all. A level `eq`
 /// over a *top* level is expressible as `gteq` that top (only the top satisfies
 /// `gteq`-top); richer operators are a later phase (`sq-uor3g` ODRL profile).
 ///
@@ -243,25 +295,56 @@ pub fn admissible(
     let doc = format!("{PREFIXES}{policy_n3}\n{annotations}\n{}", ruleset());
     let closure = sparq_reason::reason_n3_terms(&doc, None)?;
 
-    // The materialised (method secx:satisfies constraint) IRI pairs.
-    let satisfies = format!("{SEC_PROP_NS}satisfies");
+    // The constraints this method is materialised as satisfying, and as violating.
     let mut satisfied: BTreeSet<&str> = BTreeSet::new();
+    let mut violated: BTreeSet<&str> = BTreeSet::new();
     for [s, p, o] in &closure.facts {
-        if iri(p) == Some(satisfies.as_str()) && iri(s) == Some(method) {
-            if let Some(c) = iri(o) {
+        if iri(s) != Some(method) {
+            continue;
+        }
+        if let (Some(p), Some(c)) = (iri(p), iri(o)) {
+            if p == SECX_SATISFIES {
                 satisfied.insert(c);
+            } else if p == SECX_VIOLATES {
+                violated.insert(c);
             }
         }
     }
 
-    // Default-deny: the method must satisfy EVERY constraint of the policy.
+    // Default-deny: the method must satisfy EVERY constraint of the policy, and a
+    // recorded violation wins over a `satisfies` drawn from contradictory annotations.
     let unsatisfied: Vec<String> = constraint_iris
         .iter()
-        .filter(|c| !satisfied.contains(*c))
+        .filter(|c| {
+            !satisfied.contains(*c)
+                || violated.contains(*c)
+                || !is_single_reducible(c, &closure.facts)
+        })
         .map(|c| (*c).to_string())
         .collect();
 
     Ok(Admissibility { admissible: unsatisfied.is_empty(), unsatisfied })
+}
+
+/// Whether `constraint` has exactly one left operand, one operator and one right operand, and
+/// an operator that its left operand is reduced with.
+fn is_single_reducible(constraint: &str, facts: &[[sparq_reason::n3::Term; 3]]) -> bool {
+    let only = |predicate: &str| {
+        let mut values = facts
+            .iter()
+            .filter(|[s, p, _]| iri(s) == Some(constraint) && iri(p) == Some(predicate))
+            .map(|[_, _, o]| o);
+        let first = values.next()?;
+        values.all(|v| v == first).then_some(first)
+    };
+    let (Some(left), Some(operator), Some(_)) =
+        (only(ODRL_LEFT_OPERAND), only(ODRL_OPERATOR), only(ODRL_RIGHT_OPERAND))
+    else {
+        return false;
+    };
+    let reduced_with =
+        if iri(left) == Some(SECX_FORBIDS_ASSUMPTION) { ODRL_EQ } else { ODRL_GTEQ };
+    iri(operator) == Some(reduced_with)
 }
 
 /// The IRI string of a `sparq-reason` `n3::Term`, if it is one. The N3 closure

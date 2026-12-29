@@ -163,7 +163,12 @@ pub const UPDATE_CASES: &[Case] = &[
         "PREFIX ex: <http://ex/> VERSION \"1.2\" # VERSION '1.1'\nINSERT DATA { ex:s ex:p \"VERSION '1.1'\" }",
         Expect::Labels(&["1.2"]),
     ),
-    same("update-no-prologue-after-separator", "CLEAR ALL ; VERSION '1.2' CLEAR ALL", Expect::Syntax),
+    same(
+        "update-later-prologue-with-version-in-comment-and-iri",
+        "VERSION '1.1' CLEAR ALL ; # VERSION '1.2'\nPREFIX x: <urn:VERSION:> CLEAR GRAPH x:g",
+        Expect::Labels(&["1.1"]),
+    ),
+    same("update-no-version-after-separator", "CLEAR ALL ; VERSION '1.2' CLEAR ALL", Expect::Syntax),
     same("update-declaration-after-operation", "INSERT DATA {} VERSION '1.1'", Expect::Syntax),
     split(
         "update-escaped-line-feed-ends-comment",
