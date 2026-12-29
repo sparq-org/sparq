@@ -20,9 +20,9 @@
 //! [`Database::scope`] keeps them apart from the terms of the other issuers, and
 //! a released term must match its cell in word, kind and value. With several
 //! credentials the order of the rows follows from the terms, see `order::key`.
-//! The sort keys of quantities only break ties between equal values and choose
-//! between the decimal and the double form of a square, in rows of their own
-//! issuer.
+//! The sort keys of quantities and subjects only break ties that the query leaves
+//! open, and those of quantities also choose between the decimal and the double
+//! form of a square, in rows of their own issuer.
 //!
 //! A computed term, such as `STR(?n)` or a sum, follows the value of its cell
 //! alone. If an issuer signs a value beside the identity of another term, joins

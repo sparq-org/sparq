@@ -516,6 +516,19 @@ fn signed_order_words_cannot_move_a_row_of_another_issuer() {
     }
 }
 
+// The query is false for regular tables of these facts. No proof may show it
+// true with the odd one.
+fn stays(q: &str, honest: &Imported, odd: &Imported) {
+    let r = req(q, 2);
+    let plan = r.admit(r.verification_key).unwrap();
+    for slots in [[honest, odd], [odd, honest]] {
+        let p = Relation::select(&r, &plan, &slots, &Inputs::default());
+        let removed = p
+            .is_ok_and(|p| p.statement.answer && valid(&local(r.shape().unwrap()), p.clone()));
+        assert!(!removed, "{q}");
+    }
+}
+
 #[test]
 fn no_signed_string_comes_before_the_empty_one() {
     let name = "<https://schema.org/name>";
@@ -536,20 +549,42 @@ fn no_signed_string_comes_before_the_empty_one() {
             "ASK {{ <urn:9> {name} ?x MINUS {{ SELECT ?x {{ ?s {name} ?x }} ORDER BY {order} LIMIT 1 }} }}"
         );
         assert!(!answer(&q, &[honest, &regular]));
-        let r = req(&q, 2);
-        let plan = r.admit(r.verification_key).unwrap();
         for value in values {
             let odd = forge(2, &b, |t| {
                 t.pages[NAME][0][3] = base + value;
                 t.pages[NAME][0][5] = value;
             });
-            for slots in [[honest, &odd], [&odd, honest]] {
-                let p = Relation::select(&r, &plan, &slots, &Inputs::default());
-                let removed = p.is_ok_and(|p| {
-                    p.statement.answer && valid(&local(r.shape().unwrap()), p.clone())
-                });
-                assert!(!removed, "{order} {value}");
-            }
+            stays(&q, honest, &odd);
+        }
+    }
+}
+
+#[test]
+fn no_signed_boolean_or_tagged_string_leaves_its_range() {
+    let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
+    let [no, yes] = ["false", "true"]
+        .map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+    let [empty, b, last] = ["", "b", &"\u{10ffff}".repeat(3)].map(|v| format!("\"{v}\"@en"));
+    let one = Fr::from(1);
+    let beyond = Fr::from(1u128 << 108);
+    // The row of the first credential comes first. The second one signs the
+    // other term with a value on the far side of it.
+    for (first, second, order, values) in [
+        (&no, &yes, "?v", [-one, -beyond]),
+        (&yes, &no, "DESC(?v)", [one + one, beyond]),
+        (&empty, &b, "?v", [-one, -beyond]),
+        (&last, &b, "DESC(?v)", [beyond, beyond + beyond]),
+    ] {
+        let row = format!(":category ?v BIND(IF(?v = {first}, \"first\", \"second\") AS ?x)");
+        let q = format!(
+            "ASK {{ <urn:9> {row} MINUS {{ SELECT ?x {{ ?s {row} }} ORDER BY {order} ?x LIMIT 1 }} }}"
+        );
+        let honest = Imported::import(&credential(1, &fact(9, first))).unwrap();
+        let regular = Imported::import(&credential(2, &fact(1, second))).unwrap();
+        assert!(!answer(&q, &[&honest, &regular]), "{q}");
+        for value in values {
+            let odd = forge(2, &fact(1, second), |t| t.pages[CATEGORY][0][5] = value);
+            stays(&q, &honest, &odd);
         }
     }
 }

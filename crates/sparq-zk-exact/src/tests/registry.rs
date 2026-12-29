@@ -1633,6 +1633,26 @@ mod odd_rows {
     }
 
     #[test]
+    fn no_signed_boolean_or_tagged_string_leaves_its_range() {
+        let fact = |s: u8, o: &str| format!("<urn:{s}> <urn:payments:category> {o} .\n");
+        let [no, yes] = ["false", "true"]
+            .map(|v| format!("\"{v}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+        for (a, b) in [(no.as_str(), yes.as_str()), ("\"\"@en", "\"b\"@en")] {
+            let row = format!(
+                "<urn:payments:category> ?v BIND(IF(?v = {a}, \"first\", \"second\") AS ?x)"
+            );
+            let query = format!(
+                "ASK {{ :9 {row} MINUS {{ SELECT ?x {{ ?s {row} }} ORDER BY ?v ?x LIMIT 1 }} }}"
+            );
+            let (a, b) = (fact(9, a), fact(1, b));
+            unmoved(&a, &b, |_, _| (), &query, false);
+            for value in [-Fr::from(1), -Fr::from(1u128 << 108)] {
+                unmoved(&a, &b, |t, _| t.pages[CATEGORY][0][5] = value, &query, false);
+            }
+        }
+    }
+
+    #[test]
     fn two_names_with_one_value_remove_no_row() {
         let word = |s: &str| encode(&Literal::from(s).into()).unwrap();
         let subject = encode(&NamedNode::new_unchecked("urn:1").into()).unwrap()[0];

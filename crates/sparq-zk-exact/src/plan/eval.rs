@@ -333,8 +333,8 @@ pub(crate) struct Database {
 // empty slots occupy their full number of rows and key words.
 //
 // Nothing here relates a key to the term of its row. With several credentials
-// no order rests on the keys of subjects, and the keys of quantities only
-// break ties and choose the decimal or double form of a square. The import of
+// the keys of subjects and quantities only break ties, and those of quantities
+// also choose the decimal or double form of a square. The import of
 // a credential rebuilds the keys, so an honest holder never presents others.
 fn open_keys<const N: usize>(
     cs: &Cs,
