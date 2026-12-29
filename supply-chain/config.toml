@@ -443,6 +443,7 @@ notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and
 [[exemptions.bls12_381_plus]]
 version = "0.10.1"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.blst]]
 version = "0.3.17"
@@ -672,6 +673,7 @@ criteria = "safe-to-deploy"
 [[exemptions.cpubits]]
 version = "0.1.1"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.cpufeatures]]
 version = "0.2.17"
@@ -737,6 +739,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.crypto-bigint]]
 version = "0.7.12"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.crypto-common]]
 version = "0.1.7"
@@ -925,6 +928,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.ecdsa]]
 version = "0.17.1"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.ed25519]]
 version = "2.2.3"
@@ -951,6 +955,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.elliptic-curve]]
 version = "0.14.3"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.enum-ordinalize]]
 version = "4.3.2"
@@ -1007,6 +1012,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.ff]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.find-msvc-tools]]
 version = "0.1.9"
@@ -1171,6 +1177,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.group]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.h2]]
 version = "0.4.21"
@@ -1196,6 +1203,7 @@ criteria = "safe-to-deploy"
 [[exemptions.hash2curve]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.hash32]]
 version = "0.3.1"
@@ -1256,6 +1264,7 @@ notes = "Detached proof-methods workspace (publish=false research crates: TEE at
 [[exemptions.hmac]]
 version = "0.13.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.html5ever]]
 version = "0.40.1"
@@ -1931,6 +1940,7 @@ notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge featur
 [[exemptions.p256]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.p384]]
 version = "0.13.1"
@@ -1940,6 +1950,7 @@ notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge featur
 [[exemptions.p384]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.pairing]]
 version = "0.23.0"
@@ -1994,6 +2005,7 @@ criteria = "safe-to-deploy"
 [[exemptions.pem-rfc7468]]
 version = "1.0.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.phf]]
 version = "0.14.0"
@@ -2112,6 +2124,7 @@ criteria = "safe-to-deploy"
 [[exemptions.primefield]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.primeorder]]
 version = "0.13.6"
@@ -2121,6 +2134,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.primeorder]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.proc-macro-crate]]
 version = "3.5.0"
@@ -2345,6 +2359,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.rfc6979]]
 version = "0.6.0"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.ring]]
 version = "0.17.14"
@@ -2560,6 +2575,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.sec1]]
 version = "0.8.1"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.security-framework]]
 version = "3.7.0"
@@ -2665,6 +2681,7 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 [[exemptions.serdect]]
 version = "0.4.3"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.sha1]]
 version = "0.10.7"
@@ -3465,6 +3482,7 @@ criteria = "safe-to-deploy"
 [[exemptions.wnaf]]
 version = "0.14.1"
 criteria = "safe-to-deploy"
+notes = "Elliptic-curve 0.14 generation, used by sparq-vc, sparq-zkrdf, the LWS authentication crates and proof-methods. Exact-version exemption pending source review. No matching imported audit."
 
 [[exemptions.writeable]]
 version = "0.6.3"

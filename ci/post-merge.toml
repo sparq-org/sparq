@@ -128,8 +128,10 @@ paths = [
   "crates/sparq-zk/**",
   "vendor/spargebra/**",
   "vendor/spargebra-shim/**",
+  "vendor/p256-shim/**",
   # The JSON exchange and routing examples build the answers adapter.
   "crates/sparq-jsonld/**",
+  "crates/sparq-lws-authn/src/es256.rs",
   "crates/sparq-query-protocol/**",
   "crates/sparq-vc/**",
   "crates/sparq-zk-compose/**",
@@ -202,6 +204,9 @@ paths = [
   "crates/sparq-canon/**",
   "vendor/spargebra/**",
   "vendor/spargebra-shim/**",
+  "vendor/p256-shim/**",
+  # The answers crate compiles this file.
+  "crates/sparq-lws-authn/src/es256.rs",
   ".github/actions/wasm-bindgen/**",
   ".github/workflows/proof-methods.yml",
 ]
