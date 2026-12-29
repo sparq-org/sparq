@@ -490,3 +490,12 @@ its own optional separator and the declarations that follow it, so a trailing
 relative `BASE` resolves once. A separator requires a preceding operation.
 A later `VERSION` (SPARQL 1.2) is still a syntax error because the engine
 checks version labels only in the initial prologue. See `tests/update_prologue.rs`.
+
+## 19. The insert behind `ADD`, `COPY` and `MOVE` can be recognised
+
+The parser rewrites these operations as SPARQL 1.1 Update defines, to `DROP` and an insert
+that reads the source graph. Upstream names the variables of that insert `s`, `p` and `o`, so
+nothing tells it from `INSERT { GRAPH <b> { ?s ?p ?o } } WHERE { ?s ?p ?o }`. Here they have
+reserved names, and `GraphUpdateOperation::is_graph_copy` reports it. `sparq-server` refuses such
+an operation when the request names a dataset for its `WHERE` clauses. A request that uses the
+reserved names itself is refused in that case too. `tests/update_prologue.rs` covers it.

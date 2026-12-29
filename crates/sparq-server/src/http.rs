@@ -10042,7 +10042,8 @@ fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<St
         UpdateDatasetError::BadGraphUri(msg) => bad_request(&msg),
         UpdateDatasetError::UsingConflict => bad_request(
             "the 'using-graph-uri' / 'using-named-graph-uri' parameters must not be combined with \
-             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2)",
+             an in-update USING / USING NAMED / WITH clause (SPARQL 1.1 Protocol §2.2), nor with \
+             ADD, COPY or MOVE, which have no WHERE clause",
         ),
     })
 }

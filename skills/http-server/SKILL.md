@@ -2053,7 +2053,8 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   (DEFAULT / named / ALL), `LOAD`, and `DELETE/INSERT … WHERE` — over the default graph AND
   named graphs. After an operation's `;`, `PREFIX` and `BASE` can change for later operations.
   The `using-graph-uri` and `using-named-graph-uri` parameters preserve each operation's
-  resolved IRIs. Put `VERSION` only in the initial prologue.
+  resolved IRIs. They apply to `WHERE` clauses, so together with `ADD`, `COPY` or `MOVE` the answer
+  is `400`; the same holds for a graph-store `PATCH` of a named graph. Put `VERSION` only in the initial prologue.
   A failing operation is refused with `400`, atomically (no partial effect
   published). `apply_update` **blocks** (group-commit + O(graph) fork) — never call it on the
   async runtime directly; the HTTP handler (and the GSP write verbs) already use

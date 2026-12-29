@@ -279,7 +279,8 @@ pub enum UpdateDatasetError {
     /// A `using-graph-uri` / `using-named-graph-uri` value was not a valid absolute IRI.
     BadGraphUri(String),
     /// The protocol `using-*` parameters were supplied alongside an update operation that already
-    /// carries an in-string `USING` / `USING NAMED` / `WITH` clause — a protocol error (§2.2).
+    /// carries an in-string `USING` / `USING NAMED` / `WITH` clause — a protocol error (§2.2) — or an
+    /// `ADD`, `COPY` or `MOVE`, which has no WHERE clause to re-scope.
     UsingConflict,
 }
 
@@ -289,6 +290,9 @@ pub enum UpdateDatasetError {
 /// * No override → returns the update verbatim (the common path; no parse, no rewrite).
 /// * Override present, but some operation already carries an in-string `USING`/`USING NAMED`/`WITH`
 ///   clause → [`UpdateDatasetError::UsingConflict`] (the protocol error; the HTTP layer answers 400).
+/// * Override present and some operation is an `ADD`, `COPY` or `MOVE` → the same error. They have no
+///   WHERE clause to re-scope. The parser writes them as an insert that reads the source graph, so
+///   re-scoping that would copy nothing while `COPY` and `MOVE` still drop graphs.
 /// * Otherwise the override's `USING`/`USING NAMED` dataset is injected into every `DeleteInsert`
 ///   operation (data-only operations — `INSERT DATA`, `LOAD`, `CLEAR`, … — have no WHERE clause to
 ///   re-scope and are left untouched), and the rewritten update is re-serialised for the engine.
@@ -306,10 +310,11 @@ pub fn apply_update_dataset(
     // §2.2: it is an error to supply the protocol params when ANY operation already names its WHERE
     // dataset in-string (USING / USING NAMED / WITH — all encoded as `using: Some(..)`).
     if parsed.operations.iter().any(|op| {
-        matches!(
-            op,
-            GraphUpdateOperation::DeleteInsert { using: Some(_), .. }
-        )
+        op.is_graph_copy()
+            || matches!(
+                op,
+                GraphUpdateOperation::DeleteInsert { using: Some(_), .. }
+            )
     }) {
         return Err(UpdateDatasetError::UsingConflict);
     }
@@ -319,7 +324,7 @@ pub fn apply_update_dataset(
             *using = Some(dataset.clone());
         }
     }
-    // IRI references are already absolute. The last BASE need not apply to earlier operations.
+    // The IRIs are absolute by now, and one BASE cannot stand for several.
     parsed.base_iri = None;
     Ok(parsed.to_string())
 }
@@ -600,6 +605,32 @@ mod tests {
             assert!(sparq_engine::parse_update_rec2013(&retained).is_err());
         }
         assert!(apply_update_dataset("VERSION '1.1' INSERT {?s <urn:q> ?o} WHERE {?s <urn:p> ?o}", &over).is_ok());
+    }
+
+    #[test]
+    fn using_override_refuses_graph_copies() {
+        let over = UsingOverride {
+            default: vec!["http://e/g".into()],
+            named: vec![],
+        };
+        for op in ["ADD", "COPY", "MOVE", "MOVE SILENT"] {
+            for (from, to) in [("<urn:a>", "<urn:b>"), ("DEFAULT", "<urn:b>"), ("<urn:a>", "DEFAULT")] {
+                let update = format!("CLEAR GRAPH <urn:c> ; {op} {from} TO {to}");
+                assert!(
+                    matches!(
+                        apply_update_dataset(&update, &over),
+                        Err(UpdateDatasetError::UsingConflict)
+                    ),
+                    "{update}"
+                );
+                assert!(apply_update_dataset(&update, &UsingOverride::default()).is_ok());
+            }
+        }
+        // The same insert, written in the request, reads the dataset that the parameters name.
+        let insert = "INSERT { GRAPH <urn:b> { ?s ?p ?o } } WHERE { ?s ?p ?o }";
+        assert!(apply_update_dataset(insert, &over)
+            .unwrap()
+            .contains("USING <http://e/g>"));
     }
 
     #[test]

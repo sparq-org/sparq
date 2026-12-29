@@ -127,3 +127,20 @@ fn a_long_request_may_repeat_its_prologue() {
         parse(&update);
     }
 }
+
+#[test]
+fn graph_copies_are_told_from_written_inserts() {
+    for (update, copies) in [
+        ("ADD DEFAULT TO <http://a/g>", 1),
+        ("COPY <http://a/g> TO DEFAULT", 1),
+        ("MOVE <http://a/g> TO <http://a/h>", 1),
+        ("MOVE <http://a/g> TO <http://a/g>", 0),
+        ("INSERT { GRAPH <http://a/g> { ?s ?p ?o } } WHERE { ?s ?p ?o }", 0),
+        ("DELETE WHERE { ?s ?p ?o }", 0),
+    ] {
+        let count = |u: &Update| u.operations.iter().filter(|op| op.is_graph_copy()).count();
+        let parsed = parse(update);
+        assert_eq!(count(&parsed), copies, "{update}");
+        assert_eq!(count(&parse(&parsed.to_string())), copies, "{update}");
+    }
+}

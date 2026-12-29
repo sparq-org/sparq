@@ -1257,22 +1257,16 @@ fn defines_any(pattern: &GraphPattern, variables: &HashSet<&Variable>) -> bool {
     }
 }
 
+/// The insert that `ADD`, `COPY` and `MOVE` are rewritten to. Its variable names let
+/// [`GraphUpdateOperation::is_graph_copy`] tell it from an insert that the request wrote.
 fn copy_graph(from: impl Into<GraphName>, to: impl Into<GraphNamePattern>) -> GraphUpdateOperation {
+    let [s, p, o] = GRAPH_COPY_VARIABLES.map(Variable::new_unchecked);
     let bgp = GraphPattern::Bgp {
-        patterns: vec![TriplePattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-        )],
+        patterns: vec![TriplePattern::new(s.clone(), p.clone(), o.clone())],
     };
     GraphUpdateOperation::DeleteInsert {
         delete: Vec::new(),
-        insert: vec![QuadPattern::new(
-            Variable::new_unchecked("s"),
-            Variable::new_unchecked("p"),
-            Variable::new_unchecked("o"),
-            to,
-        )],
+        insert: vec![QuadPattern::new(s, p, o, to)],
         using: None,
         pattern: Box::new(match from.into() {
             GraphName::NamedNode(from) => GraphPattern::Graph {
@@ -2221,7 +2215,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![copy_graph(from, to)]
             }
         }
@@ -2231,7 +2224,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from.clone(), to), GraphUpdateOperation::Drop { silent, graph: from.into() }]
             }
         }
@@ -2241,7 +2233,6 @@ parser! {
             if from == to {
                 Vec::new() // identity case
             } else {
-                let bgp = GraphPattern::Bgp { patterns: vec![TriplePattern::new(Variable::new_unchecked("s"), Variable::new_unchecked("p"), Variable::new_unchecked("o"))] };
                 vec![GraphUpdateOperation::Drop { silent: true, graph: to.clone().into() }, copy_graph(from, to)]
             }
         }
