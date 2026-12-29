@@ -577,9 +577,15 @@ fn atomic_pair_and_ordinary_challenges_share_one_store() {
     std::fs::remove_file(file("nym-", 3)).unwrap();
     assert_eq!(pair(4, 10), Err(Error::Replay));
     // The same holds after a crash before the last write, once it is retried.
-    std::fs::write(file("nym-", 20), []).unwrap();
-    std::fs::hard_link(file("nym-", 20), file("", 21)).unwrap();
-    assert_eq!(pair(22, 20), Err(Error::Replay));
-    std::fs::remove_file(file("", 21)).unwrap();
-    assert_eq!(pair(23, 20), Err(Error::Replay));
+    // The likely retry shows the same presentation again.
+    for (n, retry) in [(20, 21), (30, 22)] {
+        std::fs::write(file("nym-", n), []).unwrap();
+        std::fs::hard_link(file("nym-", n), file("", 21)).unwrap();
+        assert_eq!(pair(retry, n), Err(Error::Replay));
+        std::fs::remove_file(file("", 21)).unwrap();
+        assert_eq!(pair(23, n), Err(Error::Replay));
+    }
+    // A used challenge doesn't reserve the pseudonym.
+    assert_eq!(pair(5, 40), Err(Error::Replay));
+    assert!(!file("nym-", 40).exists());
 }

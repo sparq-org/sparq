@@ -768,7 +768,8 @@ pub trait AcceptOnce {
 
 /// Local Unix service. Supply a pre-existing private durable directory on a
 /// filesystem supporting flock, hard links and directory sync. Keep all
-/// markers and preserve hard links when backing up or restoring the store.
+/// markers. A backup copies the files and keeps the links between them. It must
+/// not link to the live files, because a second name marks a pseudonym as spent.
 #[cfg(unix)]
 pub struct DirectoryStore<'a> {
     pub path: &'a std::path::Path,
@@ -820,9 +821,6 @@ impl DirectoryStore<'_> {
         create.create_new(true).write(true);
         if let Some(n) = pseudonym {
             use std::os::unix::fs::MetadataExt;
-            if challenge.try_exists().map_err(|_| Error::Store)? {
-                return Err(Error::Replay);
-            }
             // One name and no content is an uncommitted reservation, which
             // is reusable after a crash. Persist it before creating the
             // second name. The one atomic link publishes both the challenge
@@ -830,15 +828,13 @@ impl DirectoryStore<'_> {
             // spent if the challenge name is lost later. Losing the `nym-`
             // name frees it, so every marker must be kept.
             let reservation = self.path.join(format!("nym-{}", mb(&n)));
-            let mut marker = match create.open(&reservation) {
-                Ok(file) => file,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let mut options = OpenOptions::new();
-                    let file = options.write(true).open(&reservation);
-                    let mut file = file.map_err(|_| Error::Store)?;
+            let reserved = match OpenOptions::new().write(true).open(&reservation) {
+                Ok(mut file) => {
                     let state = file.metadata().map_err(|_| Error::Store)?;
                     if state.nlink() != 1 || state.len() != 0 {
                         // A crash can also come between the link and the byte.
+                        // Any retry completes the record, also one with the
+                        // same challenge.
                         if state.len() == 0 {
                             file.write_all(&[1])
                                 .and_then(|_| file.sync_all())
@@ -846,9 +842,17 @@ impl DirectoryStore<'_> {
                         }
                         return Err(Error::Replay);
                     }
-                    file
+                    Some(file)
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(_) => return Err(Error::Store),
+            };
+            if challenge.try_exists().map_err(|_| Error::Store)? {
+                return Err(Error::Replay);
+            }
+            let mut marker = match reserved {
+                Some(file) => file,
+                None => create.open(&reservation).map_err(|_| Error::Store)?,
             };
             marker
                 .sync_all()
