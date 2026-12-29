@@ -47,11 +47,11 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
   where they fail with an `"unsupported SPARQL function"` `JsError`. The published
   npm bundles enable all three.
-- **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing links `oxjsonld` and is **OFF by default** to keep the
-  lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
-  `Store.validate(data, shapes, format)` (a drop-in for `rdf-validate-shacl`) and the store-backed
-  `Store.validateStore(shapes, format)`, which validates the triples the store ALREADY holds (repeat validation
-  re-parses only the shapes). The `count()` family is **lazy** — counted from the sorted indexes, no per-row work.
+- **Opt-in JSON-LD and SHACL.** `jsonld` enables parsing. With `jsonld-contexts`, pass JSON-LD and
+  `[[url, documentText], …]` to `Store.loadDatasetWithContexts` to keep named graphs or
+  `Store.loadJsonLdWithContexts` to fold them into the default graph. The `shacl` feature adds stateless
+  `Store.validate(data, shapes, format)` and `Store.validateStore(shapes, format)` for data already loaded.
+  The `count()` family reads the sorted indexes lazily.
 - **Opt-in serialiser.** The `serialize-rdf` feature (OFF by default) exposes
   `Store.serialize(format, pretty, indent, abbreviate, prefixes?)` — the store's contents
   as a **Turtle** (default graph), **TriG** (whole dataset), or **JSON-LD** (whole dataset)

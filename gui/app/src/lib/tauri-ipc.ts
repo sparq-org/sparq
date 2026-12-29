@@ -11,8 +11,8 @@
 //
 // [OPUS-4.8] sq-w2sod — the file dialog is now driven from Rust (`pick_rdf_files`), not from the
 // webview via `plugin:dialog|open`. The chosen paths are the ONLY ones `load_path` will load
-// (approved-path capability), so a webview script cannot forge a path to read; and every load
-// failure returns a single generic error (no OS/path detail) to close the FS-enumeration oracle.
+// (approved-path capability), so a webview script cannot forge a path to read; and filesystem
+// failures return a single generic error without OS or path details.
 //
 // HOW IT STAYS STATIC-EXPORT-SAFE + DEPENDENCY-FREE. The Tauri shell sets `withGlobalTauri: true`
 // (gui/src-tauri/tauri.conf.json), which injects `window.__TAURI__` with `core.invoke`. We read
@@ -127,8 +127,8 @@ export async function pickRdfFile(): Promise<string[]> {
  *
  * [OPUS-4.8] sq-w2sod — `path` MUST be one returned by {@link pickRdfFile} (i.e. a path the user
  * picked through the native dialog, which the Rust side recorded as approved). Any other path — and
- * any open/read/parse failure — throws the SAME generic error string (no OS detail, no path echo),
- * so this cannot be used as a filesystem existence/permission oracle.
+ * open/read failures and ordinary parser errors — return a generic error. Approved files
+ * can report an unknown context or JWT envelope.
  *
  * `onProgress` receives what the Rust loader has measured so far.
  */

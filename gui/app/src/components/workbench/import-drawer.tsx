@@ -163,7 +163,7 @@ interface WebUploadResult {
 // Native-only HDT is NOT included — there is no JS/WASM decoder bead for it.
 
 const WEB_RDF_ACCEPT = [
-  ".ttl", ".nt", ".nq", ".trig", ".jsonld", ".json",
+  ".ttl", ".nt", ".nq", ".trig", ".jsonld", ".json", ".jwt", ".sd-jwt",
   ".gz", ".gzip", ".tgz", ".zip", ".zst", ".zstd", ".bz2", ".bzip2",
 ];
 
@@ -654,7 +654,7 @@ function ImportDrawer({
                 ) : (
                   <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 )}
-                <span>{feedback.message}</span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{feedback.message}</span>
               </p>
             )}
 
@@ -954,7 +954,7 @@ function WebFileRow({
           </span>
         )}
         {status?.kind === "error" && (
-          <span className="block text-destructive" data-file-error={name}>
+          <span className="block text-destructive [overflow-wrap:anywhere]" data-file-error={name}>
             {status.message}
           </span>
         )}
@@ -1041,7 +1041,7 @@ function NativeFilePane({
                     </span>
                   )}
                   {status?.kind === "error" && (
-                    <span className="block text-destructive">{status.message}</span>
+                    <span className="block text-destructive [overflow-wrap:anywhere]">{status.message}</span>
                   )}
                   {!status && (
                     <span className="block text-muted-foreground">

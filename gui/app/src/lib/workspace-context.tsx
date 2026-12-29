@@ -114,7 +114,7 @@ export interface WorkspaceContextValue {
    * data (an explicitly-created workspace stays empty); the engine store is hydrated empty.
    * Returns the new workspace.
    */
-  createWorkspace: (name: string) => Promise<Workspace>;
+  createWorkspace: (name: string, type?: Workspace["type"]) => Promise<Workspace>;
   /** [OPUS-4.8] sq-lcd6e — rename a workspace by id (persisted; updates the active one in place). */
   renameWorkspace: (id: string, name: string) => Promise<void>;
   /**
@@ -571,7 +571,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []); // storeRef, workspaceRef, engineRef are all refs — stable, no deps needed
 
   const createWorkspace = React.useCallback(
-    async (name: string): Promise<Workspace> => {
+    async (name: string, type?: Workspace["type"]): Promise<Workspace> => {
       // 1. SAVE the current workspace's live snapshot first — no data loss on leaving it.
       //    Mirrors switchWorkspace step 1: any SPARQL UPDATE (engine-context updateInPlace)
       //    applied since the last import/switch snapshot is otherwise silently discarded on create.
@@ -592,7 +592,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         }
       }
       // 2. Create the new workspace and activate it.
-      const ws = newWorkspace(name, STARTER_QUERY);
+      const ws = newWorkspace(name, STARTER_QUERY, type);
       applyWorkspace(ws);
       // A brand-new workspace is EMPTY (no sample) — an explicitly-created workspace stays empty.
       engineRef.current.hydrateFromSnapshot(null, { seedSampleWhenEmpty: false });

@@ -28,6 +28,7 @@ import { TabStrip, tabElementId } from "@/components/workbench/tab-strip";
 import { StatusBar } from "@/components/workbench/status-bar";
 import { ToolPanel } from "@/components/workbench/tool-panel";
 import { TOOLS, toolById } from "@/data/tools";
+import { useWorkspace } from "@/lib/workspace-context";
 import { useEngine } from "@/lib/engine-context";
 import { collectDroppedFiles, filesFromInput, hasDraggedFiles } from "@/lib/file-ingest";
 // [OPUS-4.8] sq-ixc3.10 — the keyboard-first spine: the Cmd-K palette provider + the shell's own
@@ -89,6 +90,13 @@ export function Workbench() {
     );
     setActiveId(toolId);
   }, []);
+
+  const { workspace } = useWorkspace();
+  const [opened, setOpened] = React.useState<string>();
+  if (workspace && workspace.id !== opened) {
+    setOpened(workspace.id);
+    if (workspace.type === "credentials") openTool("credentials");
+  }
 
   const openWith = React.useCallback(
     (handoff: ToolHandoff) => {

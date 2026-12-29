@@ -31,6 +31,7 @@ import {
   Workflow,
   Shapes,
   Compass,
+  IdCard,
 } from "lucide-react";
 
 /**
@@ -132,6 +133,15 @@ export const TOOLS: ToolDef[] = [
       "Search resources, narrow them by class, predicate and value with exact counts, and follow links between them.",
     tier: "live",
     icon: Compass,
+    built: true,
+    group: "working",
+  },
+  {
+    id: "credentials",
+    label: "Credentials",
+    blurb: "List and query credentials in this workspace.",
+    tier: "live",
+    icon: IdCard,
     built: true,
     group: "working",
   },

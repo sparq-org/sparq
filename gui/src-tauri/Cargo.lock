@@ -3669,6 +3669,7 @@ version = "0.1.10"
 dependencies = [
  "bzip2",
  "flate2",
+ "oxjsonld",
  "oxrdf",
  "serde",
  "serde_json",
@@ -3676,6 +3677,7 @@ dependencies = [
  "sparq-engine",
  "sparq-forms",
  "sparq-hdt",
+ "sparq-jsonld",
  "sparq-policy",
  "sparq-solid",
  "tauri",

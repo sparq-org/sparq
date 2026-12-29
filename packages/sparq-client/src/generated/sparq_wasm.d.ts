@@ -274,6 +274,13 @@ export class Store {
      */
     static loadDataset(text: string, format: string): Store;
     /**
+     * Load JSON-LD with named graphs preserved as in [`loadDataset`](Self::load_dataset).
+     * Accepts the same `[url, documentText]` pairs and applies the same input limits as
+     * [`loadJsonLdWithContexts`](Self::load_jsonld_with_contexts). A missing context throws
+     * an error naming its URL. No network requests are made.
+     */
+    static loadDatasetWithContexts(text: string, contexts: Array<any>): Store;
+    /**
      * sq-yz27r (#3251): parses a JSON-LD document whose `@context` is given
      * **by URL**, resolving those URLs from a caller-supplied `contexts` map.
      *
@@ -296,10 +303,9 @@ export class Store {
      * (see the module docs). A malformed `contexts` element (not a 2-string array) also
      * throws rather than being skipped.
      *
-     * Named graphs are folded into the default graph, exactly as [`load`](Self::load)
-     * does; there is no dataset-preserving variant of this method yet. For a document
-     * whose `@context` is already inline, plain `Store.load(text, "jsonld")` is
-     * unchanged and remains the cheaper path.
+     * This folds named graphs into the default graph, like [`load`](Self::load).
+     * Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.
+     * Plain `Store.load(text, "jsonld")` accepts inline contexts.
      *
      * Compiled in only with the opt-in `jsonld-contexts` bundle feature; on a bundle
      * without it this method is absent.
@@ -700,6 +706,7 @@ export interface InitOutput {
     readonly store_loadBytesWithBase: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly store_loadCompressed: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly store_loadDataset: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly store_loadDatasetWithContexts: (a: number, b: number, c: any) => [number, number, number];
     readonly store_loadJsonLdWithContexts: (a: number, b: number, c: any) => [number, number, number];
     readonly store_loadWithBase: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly store_new: () => [number, number, number];

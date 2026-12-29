@@ -71,7 +71,7 @@ check each and add their `total()`s, and check the document with
 `check_untrusted_jsonld_with_contexts`, which takes the context documents too.
 `json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
 arrives in pieces. The `sparq-core` JSON-LD loaders, the Solid/LWS server and the wasm
-`loadJsonLdWithContexts` run it on every JSON-LD document.
+methods `loadJsonLdWithContexts` and `loadDatasetWithContexts` run it on every JSON-LD document.
 
 ### The four operations
 
@@ -288,6 +288,14 @@ Every surface below serialises **from a `Graph`** through the engine's RDF-first
 where noted; for the full-Compaction and Framing forms that writer is itself an adapter over the
 native pipeline (`sq-oy1f.41`, above). Source of truth: `research/jsonld-interop-matrix.md`.
 
+### Workbench (browser and desktop)
+
+Choose JSON-LD when pasting into Import. The [workbench](../../gui/README.md#credentials)
+resolves credential v1/v2, DID v1, Data Integrity v1/v2 and Multikey v1 context URLs
+from bundled documents. It preserves named graphs, including proof graphs. Inline
+other contexts or import Turtle or N-Quads. Credentials lists and queries the RDF
+without checking signatures or decoding JWTs.
+
 ### Native CLI (`sparq-cli`, `jsonld` default-on)
 
 The `jsonld` feature is **on by default** in the CLI binary (a maintainer-directed
@@ -342,6 +350,11 @@ profile-specific variant ETag exactly when the bytes differ
 (`NegotiatedFormat::serves_stored_verbatim` / `variant_suffix`).
 
 ### wasm / npm (`@sparq-org/sparq`, JSON-LD opt-in)
+
+The `jsonld-contexts` feature in the default npm builds accepts context documents
+as `[[url, documentText], …]`. Call `Store.loadDatasetWithContexts(text, contexts)`
+to keep named graphs or `Store.loadJsonLdWithContexts(text, contexts)` to fold them
+into the default graph. Both throw on missing context URLs and never fetch them.
 
 The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` cargo
 features on `sparq-wasm`) so the default browser byte-floor stays small. When built with

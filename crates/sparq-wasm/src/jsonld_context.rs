@@ -1,5 +1,6 @@
-//! sq-yz27r (#3251): the opt-in `Store.loadJsonLdWithContexts(text, contexts)`
-//! binding — JSON-LD ingest for a document that references its `@context` **by URL**.
+//! JSON-LD ingest with caller-supplied contexts. [`Store::load_jsonld_with_contexts`]
+//! folds graphs into the default graph. [`Store::load_dataset_with_contexts`] keeps
+//! named graphs. Both methods resolve URLs only through the supplied documents.
 //!
 //! ## The gap this closes
 //!
@@ -36,10 +37,11 @@
 //! unchanged.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use oxjsonld::{JsonLdParser, JsonLdRemoteDocument};
 
-use sparq_core::dict::{Dict, Id};
+use sparq_core::dict::Dict;
 use sparq_core::Graph;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -100,23 +102,12 @@ fn contexts_from_pairs(contexts: &js_sys::Array) -> Result<HashMap<String, Strin
     Ok(map)
 }
 
-/// Parses `text` as JSON-LD, resolving remote `@context` references from `contexts` only.
-///
-/// The pure, natively-testable core of [`Store::load_jsonld_with_contexts`]: it interns
-/// straight into a [`Dict`] + triple vector and hands them to [`Graph::from_parts`], which
-/// is the same shape `sparq_core::Graph::parse_to_triples` builds for the no-callback
-/// JSON-LD arm. Named graphs (a JSON-LD `@graph` with an outer `@id`) are **folded into the
-/// default graph**, matching [`Store::load`].
-///
-/// A referenced context URL absent from `contexts` makes the parse fail with a message
-/// naming that URL — the fail-closed allowlist behaviour, never a silent partial parse.
-pub(crate) fn parse_jsonld_with_contexts(
+/// Use the same parser, context allowlist and budgets for both graph modes.
+fn parse_jsonld_with_contexts(
     text: &str,
     contexts: HashMap<String, String>,
+    dataset: bool,
 ) -> Result<Graph, String> {
-    let mut dict = Dict::new();
-    let mut triples: Vec<[Id; 3]> = Vec::new();
-
     // `oxjsonld` recurses per nesting level and per term-definition link, so bound the document
     // and every context (which the host fetched from a URL the document named) first.
     let length = check_untrusted(text, &contexts)?;
@@ -128,28 +119,30 @@ pub(crate) fn parse_jsonld_with_contexts(
                     document: document.as_bytes().to_vec(),
                     document_url: url.to_string(),
                 }),
-                // Fail-closed: the supplied map IS the allowlist. Name the URL so the
-                // caller knows exactly which context it still has to fetch and pass in.
-                None => Err(format!(
-                    "remote @context <{}> was not supplied to loadJsonLdWithContexts (no network is available to the wasm module; fetch it in JS and pass it in the `contexts` array)",
-                    url
-                )
-                .into()),
+                None => Err(format!("remote @context <{url}> was not supplied").into()),
             }
         });
 
+    if dataset {
+        // The dataset constructors of `sparq-core` read text, so hand the quads over as
+        // N-Quads. It costs a second parse of a document already bounded above, and keeps
+        // graph grouping (and its code in the bundle) in one place.
+        let mut quads = String::new();
+        for quad in sparq_jsonld::untrusted::limited(length, parser) {
+            writeln!(quads, "{} .", quad?).map_err(|e| e.to_string())?;
+        }
+        return Graph::load_dataset(&quads, "nquads");
+    }
+    let mut dict = Dict::new();
+    let mut triples = Vec::new();
     for quad in sparq_jsonld::untrusted::limited(length, parser) {
         let quad = quad?;
-        let subject = match &quad.subject {
-            oxrdf::NamedOrBlankNode::NamedNode(n) => oxrdf::Term::NamedNode(n.clone()),
-            oxrdf::NamedOrBlankNode::BlankNode(b) => oxrdf::Term::BlankNode(b.clone()),
-        };
-        let s = dict.intern(&subject);
-        let p = dict.intern(&oxrdf::Term::NamedNode(quad.predicate.clone()));
-        let o = dict.intern(&quad.object);
-        triples.push([s, p, o]);
+        triples.push([
+            dict.intern(&quad.subject.into()),
+            dict.intern(&quad.predicate.into()),
+            dict.intern(&quad.object),
+        ]);
     }
-
     Ok(Graph::from_parts(dict, triples))
 }
 
@@ -177,10 +170,9 @@ impl Store {
     /// (see the module docs). A malformed `contexts` element (not a 2-string array) also
     /// throws rather than being skipped.
     ///
-    /// Named graphs are folded into the default graph, exactly as [`load`](Self::load)
-    /// does; there is no dataset-preserving variant of this method yet. For a document
-    /// whose `@context` is already inline, plain `Store.load(text, "jsonld")` is
-    /// unchanged and remains the cheaper path.
+    /// This folds named graphs into the default graph, like [`load`](Self::load).
+    /// Use [`loadDatasetWithContexts`](Self::load_dataset_with_contexts) to keep them.
+    /// Plain `Store.load(text, "jsonld")` accepts inline contexts.
     ///
     /// Compiled in only with the opt-in `jsonld-contexts` bundle feature; on a bundle
     /// without it this method is absent.
@@ -189,10 +181,26 @@ impl Store {
         text: &str,
         contexts: js_sys::Array,
     ) -> Result<Store, JsError> {
-        let map = contexts_from_pairs(&contexts)?;
-        let graph = parse_jsonld_with_contexts(text, map).map_err(|e| JsError::new(&e))?;
-        Ok(Store { graph })
+        load_with_contexts(text, &contexts, false)
     }
+
+    /// Load JSON-LD with named graphs preserved as in [`loadDataset`](Self::load_dataset).
+    /// Accepts the same `[url, documentText]` pairs and applies the same input limits as
+    /// [`loadJsonLdWithContexts`](Self::load_jsonld_with_contexts). A missing context throws
+    /// an error naming its URL. No network requests are made.
+    #[wasm_bindgen(js_name = loadDatasetWithContexts)]
+    pub fn load_dataset_with_contexts(
+        text: &str,
+        contexts: js_sys::Array,
+    ) -> Result<Store, JsError> {
+        load_with_contexts(text, &contexts, true)
+    }
+}
+
+fn load_with_contexts(text: &str, contexts: &js_sys::Array, dataset: bool) -> Result<Store, JsError> {
+    let graph = parse_jsonld_with_contexts(text, contexts_from_pairs(contexts)?, dataset)
+        .map_err(|e| JsError::new(&e))?;
+    Ok(Store { graph })
 }
 
 #[cfg(test)]
@@ -219,6 +227,32 @@ mod tests {
       }
     }"#;
 
+    #[test]
+    fn dataset_keeps_graph_names_and_reuses_their_dictionaries() {
+        let doc = r#"{
+          "@context":"https://www.w3.org/2018/credentials/v1",
+          "@graph":[
+            {"id":"urn:default","type":"VerifiableCredential"},
+            {"id":"urn:g","@graph":[{"id":"urn:a","type":"VerifiableCredential"}]},
+            {"id":"_:proof","@graph":[{"id":"urn:b","type":"VerifiableCredential"}]},
+            {"id":"urn:g","@graph":[{"id":"urn:c","type":"VerifiableCredential"}]}
+          ]
+        }"#;
+        let map = HashMap::from([(VC_CONTEXT_URL.to_owned(), VC_CONTEXT.to_owned())]);
+        let dataset = parse_jsonld_with_contexts(doc, map.clone(), true).unwrap();
+        assert_eq!(dataset.len(), 1);
+        assert_eq!(dataset.named().len(), 2);
+        assert_eq!(dataset.named()[0].1.len(), 2);
+        assert!(matches!(dataset.named()[1].0, oxrdf::Term::BlankNode(_)));
+        let flat = parse_jsonld_with_contexts(doc, map, false).unwrap();
+        assert_eq!(flat.len(), 4);
+        assert!(flat.named().is_empty());
+        let Err(error) = parse_jsonld_with_contexts(doc, HashMap::new(), true) else {
+            panic!("missing context");
+        };
+        assert!(error.contains(VC_CONTEXT_URL));
+    }
+
     /// The shape that motivated the bead: a credential that names its `@context` only by
     /// URL. This is the load-bearing assertion — with the context supplied it parses and
     /// the terms resolve to the context's IRIs.
@@ -233,7 +267,7 @@ mod tests {
         let mut contexts = HashMap::new();
         contexts.insert(VC_CONTEXT_URL.to_string(), VC_CONTEXT.to_string());
 
-        let g = parse_jsonld_with_contexts(vc, contexts).unwrap();
+        let g = parse_jsonld_with_contexts(vc, contexts, false).unwrap();
         // rdf:type + credentialSubject.
         assert_eq!(g.len(), 2, "both statements of the credential are interned");
 
@@ -267,7 +301,7 @@ mod tests {
           "type": "VerifiableCredential"
         }"#;
         // `Graph` is not `Debug`, so unwrap the error arm by matching.
-        let Err(err) = parse_jsonld_with_contexts(vc, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(vc, HashMap::new(), false) else {
             panic!("an unsupplied remote @context must fail closed, not parse");
         };
         assert!(
@@ -284,7 +318,7 @@ mod tests {
         let vc = r#"{"@context": "https://example.org/a.jsonld", "type": "Thing"}"#;
         let mut contexts = HashMap::new();
         contexts.insert("https://example.org/b.jsonld".to_string(), VC_CONTEXT.to_string());
-        let Err(err) = parse_jsonld_with_contexts(vc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(vc, contexts, false) else {
             panic!("an exact-match miss must fail closed");
         };
         assert!(err.contains("https://example.org/a.jsonld"), "{}", err);
@@ -299,7 +333,7 @@ mod tests {
           "@id": "http://example.org/alice",
           "name": "Alice"
         }"#;
-        let g = parse_jsonld_with_contexts(doc, HashMap::new()).unwrap();
+        let g = parse_jsonld_with_contexts(doc, HashMap::new(), false).unwrap();
         assert_eq!(g.len(), 1);
     }
 
@@ -322,7 +356,7 @@ mod tests {
             "https://example.org/inner.jsonld".to_string(),
             r#"{"@context": {"name": "http://schema.org/name"}}"#.to_string(),
         );
-        let g = parse_jsonld_with_contexts(doc, contexts).unwrap();
+        let g = parse_jsonld_with_contexts(doc, contexts, false).unwrap();
         assert_eq!(g.len(), 2, "both the inner- and outer-defined terms resolved");
     }
 
@@ -331,7 +365,7 @@ mod tests {
     #[test]
     fn over_deep_document_or_context_is_err() {
         let deep = format!("{}1{}", r#"{"http://e.example/p":"#.repeat(1_000), "}".repeat(1_000));
-        let Err(err) = parse_jsonld_with_contexts(&deep, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(&deep, HashMap::new(), false) else {
             panic!("an over-deep document must be refused");
         };
         assert!(err.contains("nest too deeply"), "{}", err);
@@ -343,7 +377,7 @@ mod tests {
             url.to_string(),
             format!(r#"{{"@context": {{"x": {}1{}}}}}"#, "[".repeat(1_000), "]".repeat(1_000)),
         );
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts, false) else {
             panic!("an over-deep context must be refused");
         };
         assert!(err.contains(url) && err.contains("too deeply"), "{}", err);
@@ -352,13 +386,13 @@ mod tests {
         // in a context.
         let chain: String = (0..2_000).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
         let chain = format!("{{\"@context\":{{{chain}\"t2000\":\"http://e.example/\"}}}}");
-        let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new()) else {
+        let Err(err) = parse_jsonld_with_contexts(&chain, HashMap::new(), false) else {
             panic!("a long term-definition chain must be refused");
         };
         assert!(err.contains("chain"), "{}", err);
         let mut contexts = HashMap::new();
         contexts.insert(url.to_string(), chain);
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts, false) else {
             panic!("a long term-definition chain in a context must be refused");
         };
         assert!(err.contains(url) && err.contains("chain"), "{}", err);
@@ -373,7 +407,7 @@ mod tests {
                 format!("{{\"@context\":{{{terms}\"c{n}t{links}\":\"http://e.example/\"}}}}"),
             );
         }
-        let Err(err) = parse_jsonld_with_contexts(doc, contexts) else {
+        let Err(err) = parse_jsonld_with_contexts(doc, contexts, false) else {
             panic!("contexts adding up past the budget must be refused");
         };
         assert!(err.contains("together"), "{}", err);
@@ -383,6 +417,6 @@ mod tests {
     /// the document's own syntax handling).
     #[test]
     fn malformed_document_is_err() {
-        assert!(parse_jsonld_with_contexts("{ not json", HashMap::new()).is_err());
+        assert!(parse_jsonld_with_contexts("{ not json", HashMap::new(), false).is_err());
     }
 }

@@ -1319,6 +1319,17 @@ mod jsonld_contexts {
         out
     }
 
+    #[wasm_bindgen_test]
+    fn dataset_with_contexts_keeps_named_graphs() {
+        let doc = r#"{"@context":"https://www.w3.org/2018/credentials/v1","id":"urn:g",
+                      "@graph":[{"id":"urn:pass","type":"VerifiableCredential"}]}"#;
+        let store =
+            Store::load_dataset_with_contexts(doc, pairs(&[(VC_CONTEXT_URL, VC_CONTEXT)])).unwrap();
+        assert!(store.ask("ASK { GRAPH <urn:g> { <urn:pass> a ?t } }").unwrap());
+        assert!(!store.ask("ASK { <urn:pass> a ?t }").unwrap());
+        assert!(Store::load_dataset_with_contexts(doc, js_sys::Array::new()).is_err());
+    }
+
     /// The bead's motivating case, end to end in wasm: a credential naming its `@context`
     /// only by URL loads once the host hands the fetched context across the boundary, and
     /// the terms it defines are queryable.
