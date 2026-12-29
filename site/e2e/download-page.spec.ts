@@ -33,7 +33,7 @@ const API_LIST_GLOB   = "**/api.github.com/repos/sparq-org/sparq/releases*";
 const RELEASES_URL    = "https://github.com/sparq-org/sparq/releases";
 const LATEST_DL       = "https://github.com/sparq-org/sparq/releases/latest/download";
 
-// The light site-e2e CI lane builds no wasm bundle — any wasm fetch 404s benignly.
+// A local run may have no wasm bundle — any wasm fetch 404s benignly.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 // Blocking the service worker throws a benign TypeError about 'scope' — filter it.
 const BENIGN_SW_BLOCK = /reading 'scope'|ServiceWorker.*(register|controller)/i;

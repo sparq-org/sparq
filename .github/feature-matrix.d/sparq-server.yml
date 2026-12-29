@@ -34,12 +34,24 @@
   features: "facets"
   test: true
 
+# The default-OFF numeric range/histogram summaries in the same response.
+- name: "sparq-server (facets-numeric — numeric ranges on POST /facets)"
+  crate: "sparq-server"
+  features: "facets-numeric"
+  test: true
+
 # sq-lsp7k.9.3: the default-OFF prefix-completion endpoint (`GET /complete`). The
 # route, config/env flag, AppState generation cache, pure-index sparq-text dependency, direct
 # config tests, and `tests/complete.rs` stale-generation end-to-end witness are all cfg-gated.
 - name: "sparq-server (complete — GET /complete prefix completion)"
   crate: "sparq-server"
   features: "complete"
+  test: true
+
+# The default-OFF `rank=importance` parameter of the same route.
+- name: "sparq-server (complete-rank — PageRank order on GET /complete)"
+  crate: "sparq-server"
+  features: "complete-rank"
   test: true
 
 # sq-21kp: the OPT-IN per-query access audit log (CDMC CD-2 /
@@ -250,15 +262,6 @@
   features: "query-registry"
   test: true
 
-# sq-hj4n: the default-OFF Solid N3 Patch dialect (`text/n3` bodies on the Graph Store `PATCH`).
-# The dispatch, the writer operation and the `sparq-n3-patch` dependency are cfg-gated, and
-# `tests/gsp_patch.rs` runs the corpus sparq-lws-core also answers. `query-registry` is on so the
-# running-query text of a patch compiles too.
-- name: "sparq-server (n3-patch — Solid text/n3 PATCH dialect)"
-  crate: "sparq-server"
-  features: "n3-patch,query-registry"
-  test: true
-
 # sq-37f1a (issue #2718): the COMBINED `odrl-authz,solid-authz-trust` state — the
 # feature INTERACTION the two single-feature legs above never exercise. Cargo feature
 # unification makes `odrl-authz` turn on `sparq-solid/odrl-bridge`, which changes the
@@ -275,4 +278,11 @@
   crate: "sparq-server"
   # Also executes the restore-lineage cache regressions against WAC, ACP and ODRL.
   features: "odrl-authz,solid-authz-trust,backup"
+  test: true
+
+# Executor for src/n3_patch.rs, tests/gsp_patch.rs (the corpus sparq-lws-core also answers) and
+# tests/shacl_validate.rs. `query-registry` is on so the running-query text of a patch compiles too.
+- name: "sparq-server (n3-patch, shacl)"
+  crate: "sparq-server"
+  features: "n3-patch,shacl,query-registry"
   test: true

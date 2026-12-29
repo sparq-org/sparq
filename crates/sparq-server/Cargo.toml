@@ -226,6 +226,8 @@ federation-descriptors = ["server", "dep:sparq-introspect"]
 # route, while `--facets` / `SPARQ_FACETS=1` enables the route at runtime. Without the feature,
 # there is no introspection dependency or route and the default server binary stays unchanged.
 facets = ["server", "dep:sparq-introspect"]
+# Adds numeric ranges and histograms (`numeric`) to the `POST /facets` response. Default OFF.
+facets-numeric = ["facets", "sparq-introspect/numeric-facets"]
 # sq-lsp7k.9.3: `complete` (default OFF) exposes prefix completion at
 # `GET /complete?q=<prefix>&limit=<k>`. The AppState-owned CompletionIndex is built lazily from
 # one pinned generation and rebuilt after an update publishes a newer generation. It is DOUBLE
@@ -233,6 +235,9 @@ facets = ["server", "dep:sparq-introspect"]
 # `--complete` / `SPARQ_COMPLETE=1` enables the route at runtime. `default-features = false` on
 # the dependency keeps sparq-text's engine/parallel stack out of this feature.
 complete = ["server", "dep:sparq-text"]
+# Adds `rank=importance` to `GET /complete`: candidates ordered by PageRank. Default OFF; it
+# pulls sparq-algos through sparq-text.
+complete-rank = ["complete", "sparq-text/rank"]
 # (sq-bzh1, epic sq-3183) `tpf` (default OFF) exposes a Triple Pattern Fragments /
 # Linked Data Fragments (Hartig LDF) READ-ONLY source endpoint at `GET /tpf?subject=&predicate=&
 # object=`: a paged RDF fragment of the triples matching one triple pattern, with Hydra controls

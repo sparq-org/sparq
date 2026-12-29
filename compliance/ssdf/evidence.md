@@ -42,7 +42,8 @@ lane (`ci.yml`, `supply-chain.yml`, …) runs post-merge/nightly and detects rat
 | `fuzz.yml#fuzz` | coverage-guided fuzz (parsers + mmap loader) | PW.8.2, RV.3.4 |
 | `scorecard.yml#analysis` | OpenSSF Scorecard → SARIF + public dashboard | PO.3.3 |
 | `dependency-monitoring.yml` | daily advisory watchdog → tracking issue | RV.1.3 (sparq-local `RV.1.4`) |
-| `ci-fast.yml#ci-fast` | the single required check (merge gate; core crates only — the former `ci-summary` aggregator is deleted) | PO.2.1, PO.4.2, PO.3.3 |
+| `ci-fast.yml#ci-fast` | the single required check (merge gate; one job, core crates only — the former `ci-summary` aggregator is deleted) | PO.2.1, PO.4.2, PO.3.3 |
+| `ci-main.yml` | the same suite over the per-job layout after the merge, plus the storage backings and the slow list | PO.4.2, PO.3.3 |
 
 > **`RV.1.4` is a sparq-local sub-task, not a standard SP 800-218 v1.1 task id.** RV.1 defines
 > only RV.1.1 / RV.1.2 / RV.1.3; the continuous-monitoring obligation lives in RV.1.3's text.

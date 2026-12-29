@@ -42,6 +42,14 @@ fn dense_graph_ttl() -> String {
 const SLOW_QUERY: &str =
     "PREFIX ex: <http://ex/> SELECT * WHERE { ?a ex:e ?b . ?c ex:e ?d . ?e ex:e ?f }";
 
+/// How long the concurrency-shed test keeps probing for its `429`, and how finely. The
+/// window is what a loaded runner gets to hand the occupying request its slot; the
+/// interval only decides how soon after that the probe notices.
+const SHED_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+const SHED_PROBES: u32 = 100;
+const SHED_DETECTION_WINDOW: Duration =
+    Duration::from_millis(SHED_PROBE_INTERVAL.as_millis() as u64 * SHED_PROBES as u64);
+
 async fn serve(app: axum::Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -426,8 +434,13 @@ async fn query_timeout_is_transient_503() {
 #[tokio::test]
 async fn concurrency_shed_is_transient_429() {
     let config = ServerConfig {
+        // The occupying query runs on the blocking pool, so the test's runtime cannot be
+        // dropped until this budget expires — it is the whole cost of the test. The budget
+        // only has to OUTLAST the probing below: the occupant is spawned before the first
+        // probe, so its budget starts no earlier than the window does and the slot is still
+        // held at the last probe. The 3-way cross product never finishes inside it either way.
+        query_timeout: Some(SHED_DETECTION_WINDOW + Duration::from_secs(1)),
         max_concurrent: 1,
-        query_timeout: Some(Duration::from_secs(30)),
         ..ServerConfig::default()
     };
     let base = spawn_with(&dense_graph_ttl(), config).await;
@@ -444,8 +457,8 @@ async fn concurrency_shed_is_transient_429() {
     });
     // Give the occupying request time to claim the slot.
     let mut shed = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..SHED_PROBES {
+        tokio::time::sleep(SHED_PROBE_INTERVAL).await;
         let resp = client()
             .get(format!("{base}/sparql"))
             .query(&[("query", "SELECT ?s WHERE { ?s <http://ex/e> ?o } LIMIT 1")])
