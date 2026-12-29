@@ -12,9 +12,11 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main_health
@@ -24,6 +26,9 @@ from lib import release_github as github
 from lib.release_files import guard
 
 INTERVAL = guard.MIN_RELEASE_INTERVAL
+CONTROL = "ci/release-train.toml"
+ATTEMPTS = 3
+ADVANCED = "main advanced, the next run continues"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -42,6 +47,22 @@ class Settings:
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login):
             raise ValueError("invalid RELEASE_MAINTAINER")
         return cls(values.get("RELEASE_TRAIN", ""), values.get("RELEASE_APPROVAL", ""), login)
+
+
+def enabled(repo, main):
+    """The only permissive file is a regular TOML blob with exactly state = "on"."""
+    try:
+        entry = prepare.git(repo, "ls-tree", main, "--", CONTROL)
+        if not entry.startswith("100644 blob "):
+            return False
+        return tomllib.loads(prepare.git(repo, "show", f"{main}:{CONTROL}")) == {"state": "on"}
+    except (ValueError, OSError, subprocess.CalledProcessError):
+        return False
+
+
+def settings_at(repo, main, env):
+    settings = Settings.read(env)
+    return settings if enabled(repo, main) else replace(settings, train="paused")
 
 
 @dataclass(frozen=True)
@@ -152,7 +173,7 @@ def decide(state: State) -> Decision:
         if not paused:
             return Decision("NOTHING", "Accumulating changes until the next daily refresh.")
     if paused:
-        return Decision("PAUSED", "RELEASE_TRAIN holds the scheduled release.")
+        return Decision("PAUSED", "The release train configuration holds the scheduled release.")
     if not slot:
         return Decision("NOTHING", "Waiting for the daily release interval.", landing=ready)
     if state.health != main_health.PASSED:
@@ -237,7 +258,7 @@ def verified(repo, head, main, reviewed=""):
         if prepare.git(repo, "merge-base", generation.base, main) != generation.base:
             raise branch.Foreign("release branch is not based on main")
         tree = prepare.git(repo, "rev-parse", cursor + "^{tree}")
-        github.build_evidence(generation, tree)
+        github.build_evidence(repo, generation, tree)
         plan = prepare.prepare(repo, generation.base, generation.version, generation.when.date())
         branch.verify_tree(repo, plan, tree)
         if not history:
@@ -263,16 +284,7 @@ def inspect_pr(repo, pr, head, main, plan, settings):
     info, original, history = verified(repo, head, main, reviewed)
     if pr["title"] != branch.title(info.version):
         raise branch.Foreign("Unexpected version PR title.")
-    changed = prepare.git(repo, "diff", "--no-renames", "--name-only", "-z", info.base, main, "--")
-    # A dependency update or a non-conventional commit can change the shipped
-    # bytes without changing a single bullet in the generated changelog.
-    current = (
-        original.changes == plan.changes
-        and original.current == plan.current
-        and original.fingerprints == plan.fingerprints
-        and (info.base == main or all(plan.fingerprints.values()))
-        and not any(branch.refresh_input(path) for path in changed.split("\0") if path)
-    )
+    current = branch.current(repo, head, original, main, plan)
     return Pull(
         number,
         head,
@@ -280,7 +292,7 @@ def inspect_pr(repo, pr, head, main, plan, settings):
         info.when,
         author,
         current,
-        github.ci_fast(number, head),
+        current and settings.train in ("", "on") and github.ci_fast(number, head),
         pr["mergeable"] is True,
         github.requested(pr, info.version),
         any(x["name"] == github.LABEL for x in pr["labels"]),
@@ -289,14 +301,17 @@ def inspect_pr(repo, pr, head, main, plan, settings):
     )
 
 
-def observe(repo, now, settings, version=None, immediate=False):
+def workspace_version(repo, main):
+    return tomllib.loads(prepare.git(repo, "show", f"{main}:Cargo.toml"))["workspace"]["package"]["version"]
+
+
+def observe(repo, now, settings, version=None, immediate=False, *, main=None):
     """Read a snapshot. Distinguish an absent object from an indeterminate read."""
-    main = prepare.git(repo, "rev-parse", "HEAD")
-    github.require(github.ref("heads/main") == main, "main advanced since checkout")
-    current = main_health.workspace_version(repo)
+    main = main or prepare.git(repo, "rev-parse", "HEAD")
+    current = workspace_version(repo, main)
     prepare.semver(current)
     if not tag_exists(repo, current):
-        commit = prepare.git(repo, "log", "-1", "--format=%H", '-G^version = "', "--", "Cargo.toml")
+        commit = prepare.git(repo, "log", "-1", "--format=%H", '-G^version = "', main, "--", "Cargo.toml")
         github.require(branch.SHA.fullmatch(commit), "cannot identify the version commit")
         since = datetime.fromisoformat(prepare.git(repo, "show", "-s", "--format=%cI", commit))
         health, note = github.health(commit)
@@ -345,7 +360,16 @@ def observe(repo, now, settings, version=None, immediate=False):
     if proposal and version is None and prepare.semver(proposal.version) > prepare.semver(target):
         target = proposal.version  # retain an explicit override on subsequent scheduled ticks
     github.require(not tag_exists(repo, target), "proposed version is already tagged")
-    health, note = github.health() if proposal else (main_health.UNKNOWN, "")
+    # Avoid a fan-out over every suite on ticks that cannot ask or merge.
+    health, note = main_health.UNKNOWN, ""
+    if (
+        proposal
+        and proposal.current
+        and proposal.version == target
+        and settings.train in ("", "on")
+        and now - last >= INTERVAL
+    ):
+        health, note = github.health()
     ok = False
     if (
         proposal
@@ -373,26 +397,55 @@ def observe(repo, now, settings, version=None, immediate=False):
     ), head
 
 
-def fresh(repo, main, current):
-    github.require(github.ref("heads/main") == main, "main moved, waiting for the next tick")
-    github.require(tag_exists(repo, current), "another version is pending")
+class Advanced(Exception):
+    """A normal race with a merge on main, before a write."""
 
 
-def act(repo, main, state, decision):
+class Held(ValueError):
+    """The checked-in switch no longer permits the proposed action."""
+
+
+def tip():
+    sha = github.ref("heads/main")
+    github.require(branch.SHA.fullmatch(sha), "missing main branch")
+    return sha
+
+
+def live_main(repo, base):
+    main = tip()
+    if main != base:
+        read_commit(repo, main)
+        if not branch.ancestor(repo, base, main):
+            raise Advanced
+    return main
+
+
+def fresh(repo, main, *, require_enabled=False):
+    # Read the file from the exact live ref, never the writer's older checkout.
+    on = enabled(repo, main)
+    if tip() != main:
+        raise Advanced
+    if require_enabled and not on:
+        raise Held("release settings changed")
+
+
+def act(repo, main, state, decision, *, label_only=False):
     """Apply only a re-observed decision. The merge API compares the exact head again."""
     pr = state.pr
     github.require(decision == decide(state), "state does not authorize the requested action")
-    if decision.issue or decision.retry_tag:
-        github.require(github.ref("heads/main") == main, "main moved")
+    if label_only and not (decision.landing and pr and not pr.labelled):
+        return
     if decision.issue:
+        fresh(repo, main)
         github.report(decision.issue)
     if decision.retry_tag and not tag_exists(repo, state.current):
+        fresh(repo, main)
         github.retry_tag()
     if not pr:
         return
     if decision.action not in ("ASK", "MERGE") and pr.labelled == decision.landing:
         return
-    fresh(repo, main, state.current)
+    github.require(tag_exists(repo, state.current), "another version is pending")
     current = github.pull(pr.number, pr.head)
     github.require(
         current["user"]["login"] == branch.APP
@@ -401,21 +454,27 @@ def act(repo, main, state, decision):
         "PR identity changed",
     )
     github.require(github.reviews(pr.number) == pr.reviews, "reviews changed before write")
-    if decision.action in ("ASK", "MERGE"):
+    if decision.action in ("ASK", "MERGE") and not label_only:
         github.require(github.ci_fast(pr.number, pr.head), "ci-fast changed before write")
         github.require(not tag_exists(repo, state.target), "target tag appeared")
         if decision.action == "MERGE":
             github.require(current["mergeable"] is True, "no longer mergeable")
         else:
             github.require(not github.requested(current, pr.version), "already requested")
-    github.require(Settings.read(github.variables()) == state.settings, "release settings changed")
     if pr.labelled != decision.landing:
+        if decision.landing and (label_only or decision.action != "MERGE"):
+            # The queue hold belongs to the approved PR and version. Take its
+            # own short snapshot after regeneration. Never use it for a merge.
+            main = live_main(repo, main)
+            if workspace_version(repo, main) != state.current:
+                raise Advanced
+        fresh(repo, main, require_enabled=decision.landing)
         with github.app_token():
             github.landing(pr.number, decision.landing)
-    if decision.action not in ("ASK", "MERGE"):
+    if label_only or decision.action not in ("ASK", "MERGE"):
         return
-    fresh(repo, main, state.current)
-    github.require(Settings.read(github.variables()) == state.settings, "release settings changed")
+    github.require(tag_exists(repo, state.current), "another version is pending")
+    fresh(repo, main, require_enabled=True)
     with github.app_token():
         if decision.action == "ASK":
             github.ask(current, state.target, state.settings.maintainer, decision.reason)
@@ -430,7 +489,10 @@ def propose(repo, info, patch, artifact):
     tree = branch.apply_patch(repo, plan, patch)
     github.require(info.artifact(tree) == artifact, "downloaded patch does not match this build")
     github.check_app()
-    Settings.read(github.variables())
+    main = live_main(repo, info.base)
+    commit = branch.create_commit(repo, info, tree)
+    if not branch.current(repo, commit, plan, main):
+        raise Advanced
     head = github.ref(f"heads/{branch.BRANCH}")
     pr = github.proposal(head)
     if head:
@@ -439,12 +501,13 @@ def propose(repo, info, patch, artifact):
             if pr and pr["user"]["login"] != branch.APP:
                 raise branch.Foreign("the PR author is not the release App")
         except branch.Foreign as error:
+            fresh(repo, main)
             github.report(f"Refusing to overwrite {branch.BRANCH} ({head}). {error}")
             raise
     github.require(head == info.previous, "release branch changed during the build")
-    fresh(repo, info.base, plan.current)
+    github.require(tag_exists(repo, plan.current), "another version is pending")
     github.require(not tag_exists(repo, plan.version), "target tag appeared")
-    commit = branch.create_commit(repo, info, tree)
+    fresh(repo, main)
     with github.app_token():
         branch.push(repo, commit, head)
         github.propose(pr, info.version)
@@ -457,6 +520,52 @@ def output(**values):
             print(f"{key}={value}", file=stream)
 
 
+def restart(repo, attempt):
+    """Reload scripts as well as data, only in the read-only decision job."""
+    print(f"main advanced, retrying decision ({attempt}/{ATTEMPTS})", flush=True)
+    prepare.git(
+        repo,
+        "-c",
+        "credential.helper=!gh auth git-credential",
+        "fetch",
+        "--tags",
+        "origin",
+        "refs/heads/main",
+    )
+    prepare.git(repo, "checkout", "--detach", "FETCH_HEAD")
+    os.execve(
+        sys.executable,
+        [sys.executable, str(repo / "scripts/release_train.py"), "decide"],
+        os.environ | {"DECISION_ATTEMPT": str(attempt)},
+    )
+
+
+def record(env, main, state, previous, decision):
+    line = f"{decision.action} — {decision.reason}"
+    print(line)
+    with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+        print("### Release train", bot_issues_summary(line), sep="\n\n", file=stream)
+    act_needed = (
+        decision.retry_tag
+        or decision.issue
+        or decision.action in ("ASK", "MERGE")
+        or (
+            state.pr
+            and state.pr.labelled != decision.landing
+            and (decision.action != "WAIT" or decision.landing)
+        )
+    )
+    output(
+        action=decision.action,
+        version=state.target or "",
+        stamp=int(state.now.timestamp()),
+        previous=previous,
+        base=main,
+        dry_run=env["DRY_RUN"],
+        act=str(bool(act_needed)).lower(),
+    )
+
+
 def run(job, env, repo):
     github.require(job in ("decide", "patch", "propose", "merge"), "unknown job")
     github.require(
@@ -465,14 +574,27 @@ def run(job, env, repo):
         and env["GITHUB_EVENT_NAME"] in ("schedule", "workflow_dispatch"),
         "the release train runs only from main",
     )
-    main = env["GITHUB_SHA"]
-    github.require(
-        branch.SHA.fullmatch(main) and prepare.git(repo, "rev-parse", "HEAD") == main,
-        "checkout is not the event commit",
-    )
+    base = prepare.git(repo, "rev-parse", "HEAD")
+    if job == "decide":
+        github.require(
+            branch.ancestor(repo, env["GITHUB_SHA"], base), "checkout does not descend from the event"
+        )
+    else:
+        github.require(base == env["BASE"], "checkout is not the decision commit")
+    if job in ("merge", "propose"):
+        github.require(env["DRY_RUN"] == "false", "no writes on dry runs")
+    try:
+        execute(job, env, repo, base)
+    except Advanced:
+        print(f"WAIT — {ADVANCED}")
+    except Held:
+        print("PAUSED — The release train configuration holds the scheduled release.")
+
+
+def execute(job, env, repo, base):
     if job in ("patch", "propose"):
         info = branch.Generation(
-            main,
+            base,
             env["VERSION"],
             int(env["STAMP"]),
             int(env["GITHUB_RUN_ID"]),
@@ -483,50 +605,55 @@ def run(job, env, repo):
         if job == "patch":
             output(artifact=branch.patch_for_build(repo, info, patch), attempt=info.attempt)
         else:
-            github.require(env["DRY_RUN"] == "false", "no writes on dry runs")
+            Settings.read(env)
             propose(repo, info, patch, env["ARTIFACT"])
         return
-    now = datetime.now(timezone.utc)
-    if job == "decide":
-        settings = Settings.read(env)
-    else:
-        github.require(env["DRY_RUN"] == "false", "no writes on dry runs")
-        if env["EXPECTED"] == "WAIT_PENDING":
-            settings = Settings.read(env)
-        else:
+
+    main = base
+    if job == "merge":
+        if env["EXPECTED"] != "WAIT_PENDING":
             github.check_app()
-            settings = Settings.read(github.variables())
-    state, previous = observe(repo, now, settings, env["OVERRIDE"] or None, env["IMMEDIATE"] == "true")
+        main = live_main(repo, base)
+        if main != base and workspace_version(repo, main) != workspace_version(repo, base):
+            raise Advanced
+    state, previous = observe(
+        repo,
+        datetime.now(timezone.utc),
+        settings_at(repo, main, env),
+        env["OVERRIDE"] or None,
+        env["IMMEDIATE"] == "true",
+        main=main,
+    )
     decision = decide(state)
-    line = f"{decision.action} — {decision.reason}"
-    print(line)
     if job == "decide":
-        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
-            print("### Release train", bot_issues_summary(line), sep="\n\n", file=stream)
-        output(
-            action=decision.action,
-            version=state.target or "",
-            stamp=int(now.timestamp()),
-            previous=previous,
-            base=main,
-            dry_run=env["DRY_RUN"],
-            act=str(
-                bool(
-                    decision.retry_tag
-                    or decision.issue
-                    or decision.action in ("ASK", "MERGE")
-                    or (state.pr and state.pr.labelled != decision.landing)
-                )
-            ).lower(),
-        )
-    else:
-        github.require(
-            decision.action == env["EXPECTED"]
-            and previous == env["PREVIOUS"]
-            and (state.target or "") == env["VERSION"],
-            "decision changed since the snapshot",
-        )
+        if tip() != main:
+            attempt = int(env.get("DECISION_ATTEMPT", "1"))
+            if attempt < ATTEMPTS:
+                return restart(repo, attempt + 1)
+            # A busy queue must not prevent its own hold. Only an independently
+            # rechecked approval can request the label on a WAIT tick.
+            decision = Decision(
+                "WAIT",
+                f"main advanced during {ATTEMPTS} attempts. The next run continues.",
+                landing=decision.landing,
+            )
+        record(env, main, state, previous, decision)
+        return
+
+    same_pr = previous == env["PREVIOUS"] and (state.target or "") == env["VERSION"]
+    if same_pr and decision.action == env["EXPECTED"]:
+        print(f"{decision.action} — {decision.reason}")
         act(repo, main, state, decision)
+    elif main != base or env["EXPECTED"] == "WAIT":
+        # No stale action may run. If e.g. MERGE became REFRESH during
+        # runner wait, reserve the queue now for the same approved version.
+        if same_pr and env["EXPECTED"] != "WAIT_PENDING":
+            act(repo, main, state, decision, label_only=True)
+        raise Advanced
+    elif tip() != main:
+        raise Advanced
+    else:
+        raise ValueError("decision changed since the snapshot")
 
 
 def bot_issues_summary(text):
