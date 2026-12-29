@@ -106,10 +106,11 @@
 #
 # TRIGGER (deliberately OFF the per-PR critical path — Miri interprets every instruction, so
 # the suite is ~100× slower than native and is NOT something to pay on every PR):
-#   • schedule (nightly) — the standing UB safety net.
+#   • once a day at most, and only after a merge that changed one of the paths listed for it
+#     in ci/post-merge.toml — the standing UB safety net.
 #   • workflow_dispatch  — on demand.
 # There is intentionally NO `pull_request` / `merge_group` / `push` trigger: this workflow
-# therefore creates NO check-run on a PR head — the "nightly safety net, not a per-PR tax"
+# therefore creates NO check-run on a PR head — the "daily safety net, not a per-PR tax"
 # posture of the zk-toolchain / fuzz lanes.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the trailing
@@ -118,10 +119,6 @@ name: miri
 
 on:
   workflow_dispatch:
-  # Nightly safety net at 05:11 UTC — offset from ci.yml (03:17), fuzz/zk-toolchain (04:23)
-  # so the heavy nightly lanes do not contend for the same runner window.
-  schedule:
-    - cron: "11 5 * * *"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -129,7 +126,7 @@ permissions:
 
 concurrency:
   group: miri-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -142,6 +139,9 @@ jobs:
   miri:
     name: miri (sparq-core unsafe surface, UB, shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-miri-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     # Backstop only: each shard's real ceilings are the 40-min per-test terminate cap in
     # .config/nextest.toml [profile.default-miri], which names a hung/pathological test, and
     # the 80-min `timeout` on the test step, after which the classifier still runs. (The old single job hit its ceiling every night and
@@ -260,6 +260,9 @@ jobs:
   miri-doctests:
     name: miri doctests (sparq-core)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-4' || format('{0}-miri-doctests', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     # PINNED-TOOLCHAIN ESCAPE — see the identical note on the `miri` job above.
     env:

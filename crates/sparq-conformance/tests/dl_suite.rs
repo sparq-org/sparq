@@ -152,7 +152,10 @@ mod gated {
     /// abstained bucket (`DL_PROFILE_ABSTAINED` 118 → 119). The same honest fail-closed shift
     /// as the sq-pbz04.4.9 datatype-map precedent: a pass under a wrong opaque-role reading
     /// becomes an honest abstention.
-    pub const DL_PROFILE_FLOOR: usize = 93;
+    /// Re-pinned +8 (93 → 101) when the corpus pin moved from the 2016 archive capture to the
+    /// W3C-hosted export of November 2009, with no change to the checker: the two exports tag
+    /// some cases with different profiles. The other counts that moved with it are below.
+    pub const DL_PROFILE_FLOOR: usize = 101;
 
     /// EXPLICIT-NEGATIVE profile lane REFUTED (pass) count — checkable
     /// `owl:NegativePropertyAssertion(case, test:profile, {EL|QL|RL})` rows the L2 checker
@@ -194,7 +197,8 @@ mod gated {
     /// Re-pinned by sq-pbz04.4.8 (L1 built-in fixed-extension property refusal): −1
     /// (182 → 181), denominator 320 → 315. One In-gap row left the checkable set with the
     /// four refuted ones; the gap is now 181 of 315.
-    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 181;
+    /// Re-pinned −8 (181 → 173, of 307) by the W3C-hosted export, see [`DL_PROFILE_FLOOR`].
+    pub const DL_PROFILE_NEGATIVE_IN_GAP: usize = 173;
 
     /// EXPLICIT-NEGATIVE profile lane ABSTAINED — explicit-negation rows where L1 extraction
     /// refused (out-of-fragment input), so L2 abstained (`Unknown`) rather than answering
@@ -211,7 +215,8 @@ mod gated {
 
     /// EXPLICIT-NEGATIVE profile lane OUT-OF-SCOPE — explicit-negation rows excluded at
     /// selection (owl:imports / functional-syntax-only input). sq-pbz04.4.16
-    pub const DL_PROFILE_NEGATIVE_OUT_OF_SCOPE: usize = 74;
+    /// Re-pinned −3 (74 → 71) by the W3C-hosted export, see [`DL_PROFILE_FLOOR`].
+    pub const DL_PROFILE_NEGATIVE_OUT_OF_SCOPE: usize = 71;
 
     /// DIRECT consistency/entailment lane pass count through the L4 `DirectChecker` —
     /// the MEASURED value at the pinned export snapshot, EXACT-pinned (module docs).

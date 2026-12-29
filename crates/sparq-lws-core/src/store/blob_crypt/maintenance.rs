@@ -229,12 +229,13 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     // Look for stored plaintext the scan could not replace: bodies no record names,
     // left by a write or reclaim cut short, are removed. Bodies a hold or a put-back
     // still names under this pod are added to `unfinished`. Returns how many bodies only
-    // a retained snapshot keeps, of any pod: nothing live says which pod those belong to.
+    // a retained snapshot keeps, and how many wait for their delayed deletion, of any pod:
+    // nothing live says which pod those belong to.
     async fn find_legacy(
         &self,
         scope: &BlobScope,
         unfinished: &mut HashSet<String>,
-    ) -> ServerResult<usize> {
+    ) -> ServerResult<(usize, usize)> {
         let mut legacy = Vec::new();
         let mut stored = self.blob.list_stream().await.map_err(storage)?;
         while let Some(entry) = stored.next().await {
@@ -246,7 +247,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         }
         drop(stored);
         if legacy.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let named = self.legacy_records().await?;
         for key in legacy.iter().filter(|key| !named.contains_key(*key)) {
@@ -259,15 +260,21 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         // snapshot pins. So judge what is left by the records as they are now.
         let named = self.legacy_records().await?;
         let extended: HashSet<_> = named.keys().map(|key| append_dir(key)).collect();
-        let mut pinned = 0;
+        let queue = self.lifecycle.reclaims.get();
+        let queued = queue.map(|queue| queue.waiting()).unwrap_or_default();
+        let queued_dirs: HashSet<_> = queued.iter().map(|key| append_dir(key)).collect();
+        let (mut pinned, mut waiting) = (0, 0);
         for key in legacy {
             self.lifecycle.check_stop()?;
+            let mut waits = queued.contains(&key);
             let mut live = false;
             let mut ours = false;
             for iri in named.get(&key).into_iter().flatten() {
                 if iri.starts_with(APPEND_ROOT) {
                     // An insert goes with the base it extends, while a record names that.
-                    live |= extended.contains(&iri[..=iri.rfind('/').unwrap_or_default()]);
+                    let dir = &iri[..=iri.rfind('/').unwrap_or_default()];
+                    live |= extended.contains(dir);
+                    waits |= queued_dirs.contains(dir);
                 } else {
                     live = true;
                     ours = ours || self.names_body_in(iri, scope).await;
@@ -278,13 +285,17 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                     pinned += 1;
                     continue;
                 }
+                if waits && self.blob.exists(&key).await.map_err(storage)? {
+                    waiting += 1;
+                    continue;
+                }
                 ours = true;
             }
             if ours && self.blob.exists(&key).await.map_err(storage)? {
                 unfinished.insert(key);
             }
         }
-        Ok(pinned)
+        Ok((pinned, waiting))
     }
 
     // Unknown ownership counts as this pod's, so a pass never overstates its result.
@@ -400,18 +411,25 @@ impl<S: SparqClient, B: BlobStore> CryptAdmin for CompositeStore<S, B> {
         // cut short. The scan cannot see those, so finish every claim before looking
         // for what is left. A claim that fails does not keep the others from that.
         let reclaimed = self.finish_reclaims().await;
-        let pinned = self.find_legacy(scope, &mut unfinished).await?;
+        let (pinned, waiting) = self.find_legacy(scope, &mut unfinished).await?;
         reclaimed.map_err(|_| ServerError::Storage("blob cleanup incomplete".into()))?;
         let failed = unfinished.len();
-        match (failed, pinned) {
-            (0, 0) => Ok(()),
-            (_, 0) => Err(ServerError::Storage(format!(
-                "{failed} bodies not re-encrypted"
-            ))),
-            _ => Err(ServerError::Storage(format!(
-                "{failed} bodies not re-encrypted; {pinned} plaintext bodies of any pod are kept \
-                 only by retained snapshots: remove those snapshots, restart and repeat"
-            ))),
+        if (failed, pinned, waiting) == (0, 0, 0) {
+            return Ok(());
         }
+        let mut left = format!("{failed} bodies not re-encrypted");
+        if pinned > 0 {
+            left += &format!(
+                "; {pinned} plaintext bodies of any pod are kept only by retained snapshots: \
+                 remove those snapshots, restart and repeat"
+            );
+        }
+        if waiting > 0 {
+            left += &format!(
+                "; {waiting} replaced plaintext bodies of any pod wait for the reclaim delay: \
+                 repeat after it"
+            );
+        }
+        Err(ServerError::Storage(left))
     }
 }

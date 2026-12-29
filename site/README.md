@@ -25,6 +25,11 @@ Inter, `--radius 0.7rem`. Design record: `research/feature-showcase-site-design.
   you need") and `/try` now serves a permanent client redirect stub to `/app` (same static-export
   pattern as `/gui`). Cross-session workspace persistence still ships in the `@sparq/client`
   `workspace.ts` library (Tauri disk / `localStorage` / in-memory backends) consumed by `/app`.
+- **/capabilities** loads [GeoSPARQL](../crates/sparq-geo-wasm/README.md) and
+  [vector search](../crates/sparq-vectors-wasm/README.md) when you open their rows.
+  Edit and run SELECT or ASK in the browser. Vector search uses an exact cosine
+  scan. The label example compares spelling, not meaning. Until a bundle loads,
+  or if it fails to load, the demo labels its saved answers as captured output.
 - **/about** — the honest "what runs where" matrix.
 
 The per-surface interactive demos and the three flagship demos (ZK car-hire, MPC £100k,
@@ -33,8 +38,11 @@ Solid pairs) are tracked as child beads of the showcase epic (`sq-4r4b`).
 ## Develop
 
 ```bash
-# The REPL needs the wasm bundle. Build it once from the workspace root:
-(cd ../js && npm ci && npm run build:wasm)   # → js/wasm/
+# Build the main wasm bundle from the workspace root.
+(cd js && npm ci && npm run build:wasm)   # → js/wasm/
+
+# Build the optional live spatial and vector demos from the workspace root.
+(cd js && npm run build:geo-wasm && npm run build:vectors-wasm)
 
 cd site
 npm ci

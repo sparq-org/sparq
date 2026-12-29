@@ -1,0 +1,13 @@
+{
+  "@context": {
+    "@base": "../resources/",
+    "@vocab": "http://www.w3.org/ns/solid/acp#",
+    "AccessControl": {"@context": {"apply": {"@type": "@id"}}},
+    "memberAccessControl": {"@context": {"policy": {"@id": "apply", "@type": "@id"}}}
+  },
+  "@id": "file.acr",
+  "accessControl": {"@type": "AccessControl", "apply": "#owner"},
+  "memberAccessControl": {"policy": "../policies/read"},
+  "@graph": [{"@id": "#owner", "@type": "Policy", "allOf": {"@id": "_:m"}},
+             {"@id": "_:m", "agent": {"@id": "/profile/card#me"}}]
+}

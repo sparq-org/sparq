@@ -64,7 +64,6 @@ p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 serde_json = { version = "1", optional = true }
 # Native VC-API adapter; all dependencies remain default-off.
 sparq-jsonld = { path = "../sparq-jsonld", version = "0.1.10", optional = true }
-oxjsonld = { workspace = true, optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
@@ -81,7 +80,7 @@ did-web = ["dep:serde_json"]
 # `jsonld::{check, expand}`: refuse JSON-LD members that expansion leaves out of the
 # signed RDF, and return the expanded form that was checked.
 jsonld = ["dep:serde_json", "dep:sparq-jsonld"]
-vc-api = ["jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:tiny-keccak"]
+vc-api = ["jsonld", "sparq-jsonld/oxrdf", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:tiny-keccak"]
 
 [[bin]]
 name = "sparq-vc-api"

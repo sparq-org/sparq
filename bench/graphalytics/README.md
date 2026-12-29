@@ -7,7 +7,7 @@ harness **validates the output against a Graphalytics reference before it report
 timing**. A red gate is reported as red; no timing is printed beside it.
 
 Gap record: [`research/gap-graphalytics-2026-07.md`](../../research/gap-graphalytics-2026-07.md).
-Registry entry: `graphalytics` in [`bench/benchmarks.toml`](../benchmarks.toml).
+Registry entry: `graphalytics` in [`bench/benchmarks.d/graphalytics.toml`](../benchmarks.d/graphalytics.toml).
 
 ## Running
 

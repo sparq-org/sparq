@@ -1,0 +1,57 @@
+{
+  "suite": "synthetic",
+  "references": [
+    {
+      "suite": "Synthetic (qlever-style)",
+      "engine": "qlever",
+      "version": "0.5.47",
+      "env": "2020 MacBook Air M1, 16GB, native",
+      "scale": "10M synthetic (1.25M entities × 8)",
+      "metric": "q03_star3 (3-pattern star join), count",
+      "value": 73,
+      "unit": "ms",
+      "regime": "min-of-N cold, COUNT(*)-wrapped, compute-only",
+      "source": "bench/qlever-baselines.md",
+      "caveat": "10M-scale on an M1 — NOT the dashboard CI scale; reference only."
+    },
+    {
+      "suite": "Synthetic (qlever-style)",
+      "engine": "qlever",
+      "version": "0.5.47",
+      "env": "2020 MacBook Air M1, 16GB, native",
+      "scale": "10M synthetic (1.25M entities × 8)",
+      "metric": "q04_follows_name (2-pattern chain), count",
+      "value": 56,
+      "unit": "ms",
+      "regime": "min-of-N cold, COUNT(*)-wrapped, compute-only",
+      "source": "bench/qlever-baselines.md",
+      "caveat": "10M-scale on an M1, not the dashboard CI scale — reference only."
+    },
+    {
+      "suite": "Synthetic (qlever-style)",
+      "engine": "qlever",
+      "version": "0.5.47",
+      "env": "2020 MacBook Air M1, 16GB, native",
+      "scale": "10M synthetic (1.25M entities × 8)",
+      "metric": "q10_optional_age (OPTIONAL left-join), count",
+      "value": 60,
+      "unit": "ms",
+      "regime": "min-of-N cold, COUNT(*)-wrapped, compute-only",
+      "source": "bench/qlever-baselines.md",
+      "caveat": "10M-scale on an M1, not the dashboard CI scale — reference only."
+    },
+    {
+      "suite": "Synthetic (qlever-style)",
+      "engine": "qlever",
+      "version": "0.5.47",
+      "env": "2020 MacBook Air M1, 16GB, native",
+      "scale": "100M synthetic (12.5M entities × 8)",
+      "metric": "q03_star3 (3-pattern star join), count",
+      "value": 900,
+      "unit": "ms",
+      "regime": "min-of-N cold, COUNT(*)-wrapped, compute-only (observed 829–1195)",
+      "source": "bench/qlever-baselines.md",
+      "caveat": "100M-scale on an M1, not the dashboard CI scale — reference only."
+    }
+  ]
+}

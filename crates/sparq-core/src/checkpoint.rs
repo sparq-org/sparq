@@ -88,6 +88,15 @@ impl TreeState {
         Ok(())
     }
 
+    #[cfg(feature = "log-shipping")]
+    pub(super) fn checkpointed(&self) -> bool {
+        self.checkpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .journals
+            .is_empty()
+    }
+
     pub(super) fn checkpoint_if_due(&self) -> std::io::Result<()> {
         let due = self
             .checkpoint
@@ -122,7 +131,7 @@ impl TreeState {
             .checkpoint
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .flush();
+            .flush(self);
         if result.is_err() {
             self.poison();
         } else {
@@ -156,7 +165,7 @@ impl Pending {
         dir.ancestors().any(|path| self.removed.contains(path))
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self, _tree: &TreeState) -> std::io::Result<()> {
         if self.journals.is_empty() {
             return Ok(());
         }
@@ -197,6 +206,9 @@ impl Pending {
                 fsync_dir(dir.parent().expect("slot parent"))?;
             }
         }
+        // The ship log borrows durability from the journal until this barrier.
+        #[cfg(feature = "log-shipping")]
+        _tree.sync_ship_log()?;
         // All materialization is durable. Only now may the recovery records disappear.
         for path in &self.journals {
             let mut file = open_log(path)?;

@@ -219,7 +219,7 @@ here:
 | sq-7d3dj.32.1 | Eliminate SPO Vec capacity slack (~3.4 B/triple at 50M) | IN\_PROGRESS |
 | sq-7d3dj.32.2 | Root-cause compressed-store cost growth (36.75 → 48.75 B/triple, 1M→10M) + promote as a first-class native profile with query-latency delta | OPEN |
 | sq-7d3dj.32.3 | [Native compact-index comparison](compact-index-native.md) | Measured locally, opt-in |
-| sq-7d3dj.32.4 | Evaluate blob compaction after bulk load (~35% dict cut, 83→53 B/term) | OPEN |
+| sq-7d3dj.32.4 | Evaluate blob compaction after bulk load (~35% dict cut, 83→53 B/term) | Replaced by packed slots with chunked text in every load, so no compaction step is needed |
 | sq-7d3dj.32.5 | Root-cause and reduce post-load RSS/HWM gap (HWM 147 B/triple vs heap 84 at 50M): radix scratch free + mimalloc purge | OPEN |
 | sq-7d3dj.32.6 | Fix `TripleStore::heap_bytes` omitting `pred_stats` map (honesty/accounting) | OPEN |
 

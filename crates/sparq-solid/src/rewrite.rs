@@ -134,9 +134,9 @@ pub fn wrap_for_view(sparql: &str) -> Result<String, String> {
 /// of those graphs that has it. In `FROM NAMED` it is treated as
 /// absent: it names no graph and, as the only name listed, restricts nothing.
 ///
-/// [`wrap_for_view_opt_in`] always interprets this IRI. The `legacy-union-default-graph`
-/// feature switches view reads to the union-always rule of [`wrap_for_view`],
-/// which leaves it alone.
+/// [`wrap_for_view_opt_in`] and `PodStore` reads interpret this IRI. With the
+/// `legacy-union-default-graph` feature, reads without it use the union-always rule of
+/// [`wrap_for_view`], which itself leaves the IRI alone.
 pub const UNION_DEFAULT_GRAPH_IRI: &str = "http://www.w3.org/ns/solid/sparql#union-default-graph";
 
 /// Only an exact `FROM` match opts in. In that case apply any `FROM NAMED` restriction
@@ -309,6 +309,9 @@ pub(crate) enum Rewrite<'a> {
     Union,
     /// Wrap only when the client requests the union under a view.
     OptIn,
+    /// Always wrap, and read an explicit request for the union as [`Self::OptIn`] does.
+    #[cfg(feature = "legacy-union-default-graph")]
+    UnionOrOptIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,6 +347,11 @@ impl Rewrite<'_> {
             }
             Self::Union => true,
             Self::OptIn => take_union_default_opt_in(&mut q)?,
+            #[cfg(feature = "legacy-union-default-graph")]
+            Self::UnionOrOptIn => {
+                take_union_default_opt_in(&mut q)?;
+                true
+            }
         };
         if wrap {
             wrap_query(&mut q, sparql, output);

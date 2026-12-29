@@ -32,11 +32,11 @@ const MAX_WORK: usize = 500_000_000;
 const NEAR_PAIR_WORK: usize = 100;
 /// The most parts that the columns of a large overlay may cut the segments into, and the
 /// most pairs of parts of one column that overlap along y.
-const MAX_COLUMN_PARTS: usize = 5_000_000;
-const MAX_COLUMN_PAIRS: usize = 2_000_000_000;
+const MAX_COLUMN_PARTS: u64 = 5_000_000;
+const MAX_COLUMN_PAIRS: u64 = 2_000_000_000;
 /// `i_overlay` compares all pairs again, up to about this often, while it has to round
 /// the crossings.
-const ROUNDS: usize = 10;
+const ROUNDS: u64 = 10;
 /// The work for a polygon that a line is clipped to: for each segment, for each pair with
 /// touching bounding boxes, and for each crossing, which costs more if there are many.
 /// Every line repeats it.
@@ -47,7 +47,7 @@ const CROSSING_CLIP_WORK: usize = 500;
 const NEAR_PAIR_RELATION_WORK: usize = 5;
 /// The most work spent on locating the nodes and paths of one operand of a relation in
 /// the other, in units of about one vertex of a ring.
-const MAX_LOCATE_WORK: usize = 10_000_000_000;
+const MAX_LOCATE_WORK: u64 = 10_000_000_000;
 /// The most pairs of vertices, one of each operand, for a distance in metres. The work
 /// is in proportion to these pairs.
 const MAX_METRE_PAIRS: usize = 16_000_000;
@@ -108,8 +108,8 @@ fn meet(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<bool, GeoError> {
         _ => return Ok(false),
     }
     let (of_a, of_b) = (Operand::new(a), Operand::new(b));
-    let work_a = of_a.parts.saturating_mul(of_b.visit);
-    let work_b = of_b.parts.saturating_mul(of_a.visit);
+    let work_a = (of_a.parts as u64).saturating_mul(of_b.visit as u64);
+    let work_b = (of_b.parts as u64).saturating_mul(of_a.visit as u64);
     if work_a.saturating_add(work_b) > MAX_LOCATE_WORK {
         return Err(too_complex());
     }
@@ -237,7 +237,7 @@ fn overlay_sweep(
 
 /// Checks the parts of `lines` in each column, also those that the sweep does not visit:
 /// `i_overlay` compares the ones that overlap along y.
-fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
+fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<u64, GeoError> {
     if columns == 0.0 {
         return Ok(0);
     }
@@ -250,7 +250,7 @@ fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
     let step = width / columns.floor();
     let column = |x: f64| ((x - left) / step) as usize;
     let range = |l: &Line<f64>| column(l.start.x.min(l.end.x))..=column(l.start.x.max(l.end.x));
-    let parts: usize = lines.iter().map(|l| range(l).count()).sum();
+    let parts: u64 = lines.iter().map(|l| range(l).count() as u64).sum();
     if parts > MAX_COLUMN_PARTS {
         return Err(too_complex());
     }
@@ -274,11 +274,11 @@ fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
             spans[i].push((y.min(z), y.max(z)));
         }
     }
-    let mut pairs = 0;
+    let mut pairs = 0_u64;
     for spans in &mut spans {
         spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         for (i, span) in spans.iter().enumerate() {
-            pairs += spans[i + 1..].partition_point(|s| s.0 <= span.1);
+            pairs += spans[i + 1..].partition_point(|s| s.0 <= span.1) as u64;
         }
     }
     if pairs > MAX_COLUMN_PAIRS {
@@ -650,10 +650,14 @@ pub(crate) fn check_relation_of(
     let (parts_a, visit_a, nodes_a, of_a) = add(a, prepared_a, rect_b);
     let (parts_b, visit_b, nodes_b, _) = add(b, prepared_b, rect_a);
     let locate = |nodes: usize| {
-        let nodes = nodes.saturating_add(nodes_a + nodes_b);
-        let (to_b, to_a) = (nodes + parts_a, nodes + parts_b);
-        let work = to_b.saturating_mul(visit_b);
-        work.saturating_add(to_a.saturating_mul(visit_a))
+        // The work limit exceeds a 32-bit address space.
+        let nodes = (nodes as u64)
+            .saturating_add(nodes_a as u64)
+            .saturating_add(nodes_b as u64);
+        let to_b = nodes.saturating_add(parts_a as u64);
+        let to_a = nodes.saturating_add(parts_b as u64);
+        let work = to_b.saturating_mul(visit_b as u64);
+        work.saturating_add(to_a.saturating_mul(visit_a as u64))
     };
     let pairs = lines.len().saturating_mul(lines.len()) / 2;
     if pairs <= MAX_CROSSINGS && locate(pairs) <= MAX_LOCATE_WORK {

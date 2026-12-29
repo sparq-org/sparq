@@ -35,7 +35,7 @@ the substrate the benchmark measures, plus one micro-benchmark and one oracle de
    fail-closed) bridged into the same auth view by `sparq-solid`'s default-OFF
    `odrl-bridge` feature (`odrl_bridge.rs`, `BridgeLedger::refresh` for re-checked
    conditional grants).
-2. **One micro-benchmark exists** — `solid-wac-bench` (`bench/benchmarks.toml` id,
+2. **One micro-benchmark exists** — `solid-wac-bench` (`bench/benchmarks.d/` id,
    `cargo run -p sparq-solid --example bench`): auth-view materialization +
    re-materialization time on an in-crate ~1.1k-graph fixture (`fixture.rs`:
    `wac_fixture` / `wac_fixture_sized` / `acp_fixture`). It is trend-only, single-model
@@ -266,7 +266,7 @@ is a tested invariant (same seed ⇒ byte-identical output; golden hashes pinned
   the proprietary engines with graph-level security (Stardog named-graph security,
   GraphDB FGAC) are out of v1 scope — the paper states W2 as a sparq-evaluation +
   open-harness contribution others can run, which is the honest framing.
-- The benchmark harness registers in `bench/benchmarks.toml` (+ `bench/CATALOG.md`), so
+- The benchmark harness registers in `bench/benchmarks.d/` (+ `bench/CATALOG.md`), so
   the run-all-benchmarks catalog runner (`sq-hz0g2`, in flight) enumerates it with no
   coupling to that script's implementation.
 
@@ -294,7 +294,7 @@ file. B2–B6 share the new crate but edit only their own pre-created module + t
 | B4 | U3 financial-services generator | `src/financial.rs`, `tests/financial.rs` | sonnet | same as B2 + constraint-bearing intents are ODRL-only in the matrix | `cargo test -p sparq-acbench --test financial` |
 | B5 | U4 research-consortium generator | `src/consortium.rs`, `tests/consortium.rs` | sonnet | same as B2 + embargo flips produce exact W3 decision deltas | `cargo test -p sparq-acbench --test consortium` |
 | B6 | workload + oracle engine (W1–W4) | `src/workload.rs`, `src/oracle.rs`, `tests/workloads.rs` | opus | fail-closed: ANY decision/result/churn mismatch ⇒ nonzero exit, no timing for failed lanes; includes the deliberately-miscompiled negative fixture proving the harness fails on it; W4 query sub-lane emits `SKIPPED(blocked: #1569)` until the `&self` read-side lands | `cargo test -p sparq-acbench --test workloads` |
-| B7 | harness scripts + registry | `bench/ac/run.sh`, `bench/ac/README.md`, `bench/benchmarks.toml` (new entries), `bench/CATALOG.md` (row) | haiku | G3 registration gate passes; SF=1 smoke runs all models fail-closed; no perf number in markdown | `python3 scripts/check-new-bench-registered.py && bash bench/ac/run.sh --smoke` |
+| B7 | harness scripts + registry | `bench/ac/run.sh`, `bench/ac/README.md`, `bench/benchmarks.d/` (new entries), `bench/CATALOG.md` (row) | haiku | G3 registration gate passes; SF=1 smoke runs all models fail-closed; no perf number in markdown | `python3 scripts/check-new-bench-registered.py && bash bench/ac/run.sh --smoke` |
 | B8 | ODRE decision-agreement lane (ODRL) | `bench/ac/odre/**` (runner, pinned requirements, mapping notes, `agreement-report` schema) | opus | honest divergence ledger: agreement claimed only from run output; every divergence classified (mapping-gap / semantics-gap / implementation-bug); no unqualified correctness claim for either system | `bash bench/ac/odre/run.sh --smoke` produces a complete agreement report; run fails on unclassified divergence |
 | B9 | sparq evaluation run (provisional) | `bench/ac/RESULTS.md` (new) | haiku | every wall-clock number labeled non-canonical work-box; deterministic metrics separated; oracle pass required before any number is recorded | full `bench/ac/run.sh` at SF=1 (all four use cases × three models) exits 0; docs-quality gates pass |
 | B10 | paper + `solid-acl-conformance` fold | `site/papers/ac-query-benchmark.typ`, `site/src/data/papers.ts`, `site/papers/solid-acl-conformance.typ` (retire/supersede) | opus | DRAFT status until canonical EC2 runs (#1364); numbers only via `paper-evidence.json` bindings; novelty stated at §1.2 survey strength; folded conformance content keeps its no-security-claim scoping | `node site/scripts/build-papers.mjs` compiles + both honesty gates pass |

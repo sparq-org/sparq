@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "hw-bench"
+name        = "Per-platform hardware throughput + build-tier uplift"
+category    = "scaling"
+measures    = "load M/s, json/materialize query us, rdfs infer s — native build vs -Ctarget-cpu tier build (the per-ISA AVX2/AVX-512/Neoverse uplift)"
+invoke      = "./scripts/hw-bench.sh [scale_entities=500000] [out.csv=hw-bench-results.csv]"
+source      = "scripts/hw-bench.sh"
+dataset     = "sparq-bench dump at scale_entities (~8x triples); one scan + one join query synthesized in-script"
+quiet_box_sensitive = true
+pinning     = "scale; run per target (Apple Silicon, Intel Mac, x86-64 v2/v3/v4, Graviton, Windows); tier-cpu auto-detected"
+records_to  = "appended to hw-bench-results.csv; research/hw-bench-results.md"
+status      = "ok"

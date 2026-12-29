@@ -254,12 +254,13 @@ pub(crate) fn encode(ntriples: &str, encoder: &impl EncodeTerm) -> Result<Result
     if ntriples.len() > LIMITS.max_output_bytes {
         return Err(Error::Capacity("CONSTRUCT answer bytes".into()));
     }
-    let mut quads = Vec::new();
-    for t in oxttl::NTriplesParser::new().for_slice(ntriples.as_bytes()) {
-        if quads.len() == MAX_PAIRS {
-            return Err(Error::Capacity("CONSTRUCT triples".into()));
-        }
-        let t = t.map_err(|_| Error::Invalid("CONSTRUCT N-Triples".into()))?;
+    let triples = sparq_canon::parse_ntriples(ntriples)
+        .map_err(|_| Error::Invalid("CONSTRUCT N-Triples".into()))?;
+    if triples.len() > MAX_PAIRS {
+        return Err(Error::Capacity("CONSTRUCT triples".into()));
+    }
+    let mut quads = Vec::with_capacity(triples.len());
+    for t in triples {
         if matches!(t.object, Term::Triple(_)) {
             return Err(Error::Excluded("triple term".into()));
         }
@@ -333,5 +334,26 @@ mod tests {
                 Err(Error::Invalid("CONSTRUCT triple set".into()))
             );
         }
+    }
+
+    #[test]
+    fn a_deeply_nested_released_graph_is_refused() {
+        struct NoTerms;
+        impl EncodeTerm for NoTerms {
+            fn encode(&self, _: &Term) -> Result<Cell, Error> {
+                unreachable!("the graph is refused before its terms are encoded")
+            }
+        }
+        let levels = 25_000;
+        let graph = format!(
+            "<a:s> <a:p> {}<a:o>{} .\n",
+            "<<(<a:s> <a:p> ".repeat(levels),
+            ")>>".repeat(levels)
+        );
+        assert!(graph.len() < LIMITS.max_output_bytes);
+        assert_eq!(
+            encode(&graph, &NoTerms).unwrap_err(),
+            Error::Invalid("CONSTRUCT N-Triples".into())
+        );
     }
 }

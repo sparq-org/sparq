@@ -17,7 +17,6 @@ sparq-core = { path = "../sparq-core", default-features = false }
 sparq-engine = { path = "../sparq-engine", default-features = false, features = ["regex", "digest"] }
 sparq-substrate = { path = "../sparq-substrate", features = ["compare", "numeric"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
-oxttl = { workspace = true }
 sparq-zk = { path = "../sparq-zk" }
 blake3 = "1"
 num-bigint = "0.4"

@@ -46,13 +46,13 @@ const PREFIXES: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX :
 /// The largest size at which the reduced grid still walks every member kind.
 const SMALL: usize = 700;
 
-/// Whether to walk the FULL (shape x size x member-kind) grid of the fold differential.
+/// Whether the differentials of this crate walk every combination of their axes.
 ///
-/// Set `SPARQ_FULL_DIFFERENTIALS` to walk every combination. The suites that run after a
-/// merge set it; the pull-request check does not. Unset, the sizes above `SMALL`, which are
-/// nearly all of the cost, run against ONE member kind per shape, rotated by
-/// `(shape + size) % kinds`; every smaller size still runs against every kind.
-fn full_differential_grid() -> bool {
+/// Set `SPARQ_FULL_DIFFERENTIALS` for that. The suites that run after a merge set it; the
+/// pull-request check does not. Unset, the cheap cases still run in full, and the expensive
+/// ones, which are nearly all of the cost, take turns. Here the sizes above `SMALL` run against
+/// ONE member kind per shape, rotated by `(shape + size) % kinds`.
+pub(super) fn full_differential_grid() -> bool {
     std::env::var_os("SPARQ_FULL_DIFFERENTIALS").is_some_and(|v| !v.is_empty())
 }
 

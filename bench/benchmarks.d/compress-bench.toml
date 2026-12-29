@@ -1,0 +1,12 @@
+[[benchmark]]
+id          = "compress-bench"
+name        = "Compressed result-serialization (D4)"
+category    = "compression"
+measures    = "gzip/zstd ratio + serial-vs-rayon walls, zstd dictionaries, end-to-end serialize+compress, paced-replay TTFB proxy (big); point-query response sizes (small); reference-decoder artifacts"
+invoke      = "cd bench/parse && ./target/release/compress-bench big <data.nt>   # also: small <data.nt>; artifacts <data.nt> <outdir>"
+source      = "bench/parse/Cargo.toml (compress-bench bin); crates/sparq-parse CompressedSink"
+dataset     = "same data/ slices as parse-baseline (gitignored)"
+quiet_box_sensitive = true
+pinning     = "dataset slice; codec levels fixed in harness"
+records_to  = "stdout; analysis research/custom-parsers-D4-compressed-serialization.md"
+status      = "ok"

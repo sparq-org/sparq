@@ -14,6 +14,9 @@ use oxrdf::{Literal, NamedNode, Term};
 use rustc_hash::FxHashMap;
 use std::hash::Hasher;
 
+mod arena;
+use arena::{Renumber, TermArena};
+
 /// A dense term id. `u32` (≤ 4.29 B distinct terms) keeps index entries small
 /// and cache-friendly; the id space is widened to `u64` only if a dataset needs
 /// it. Id 0 is reserved as a sentinel ("no such term").
@@ -124,7 +127,7 @@ pub fn inline_id_of_int(v: i64) -> Option<Id> {
 /// shared namespace prefix (deduplicated in `prefixes`, the redundancy SPARQL PREFIX
 /// directives target) plus a per-term suffix, and literal datatypes are deduplicated in
 /// `datatypes` — so a long repeated `http://…/` is stored once, not per term, and the
-/// per-term slot (`Stored`) is far smaller than a full `oxrdf::Term`.
+/// packed per-term record (`TermArena`) is far smaller than a full `oxrdf::Term`.
 /// `Clone` exists for `fork`: on an already-forked dict it bumps the
 /// shared-base `Arc`s and copies only the small extension; on a flat dict it is the
 /// O(n) deep copy that `fork` freezes ONCE into the shared base. It is not intended
@@ -135,112 +138,28 @@ pub struct Dict {
     prefix_ids: FxHashMap<Box<str>, u32>,     // prefix -> id
     datatypes: Vec<NamedNode>,                // id -> literal datatype (a small set)
     datatype_ids: FxHashMap<Box<str>, u32>,   // datatype IRI -> id
-    terms: Vec<Stored>,                       // id-1 -> compact term (empty once compacted)
+    terms: TermArena,                         // id-base-1 -> packed term
     table: HashTable<Id>,                     // hash(term) -> id (bare ids, compared via the arena)
-    // When `Some` (after `into_blob`), id->term is served from a single concatenated term
-    // BLOB + per-term offsets instead of `Vec<Stored>` — no per-term `Box<str>` allocation
-    // overhead, ~half the resident dict bytes. `table` is kept (lookup verifies via the
-    // blob); `terms` is empty. The memory-bound (browser) storage mode for the dictionary.
-    blob: Option<(Vec<u8>, Vec<u32>)>,
     // When `Some` (after `open_mmap`), term(id)/term_parts/lookup are served from mmap'd
     // files and `terms`/`table` are empty — the out-of-core, minimal-RAM dictionary.
     // Behind an `Arc` so a fork shares the (immutable) mapping instead of re-mmapping.
     #[cfg(feature = "mmap")]
     mapped: Option<std::sync::Arc<MappedDict>>,
-    // APPEND-ONLY growth over the compacted storage modes (delta-overlay updates, T17):
-    // ids `1..=base` are served by the blob / mmap'd record store; freshly interned terms
+    // APPEND-ONLY growth over the shared storage modes (delta-overlay updates, T17):
+    // ids `1..=base` are served by the mmap'd record store or a frozen base; freshly interned terms
     // go to the `terms` arena with ids `base + i + 1`. Always 0 in the plain arena mode,
     // so the arena hot paths are unchanged (one predictable comparison).
     base: usize,
     // The SHARED IMMUTABLE BASE of a forked dictionary ([`fork`](Dict::fork)): ids
     // `1..=base` resolve through this complete, never-mutated dict (Arc-shared across
     // snapshot generations); freshly interned terms append to the local `terms` arena
-    // above `base`, exactly like the blob/mmap growth modes. `None` for every
+    // above `base`, exactly like the mmap growth mode. `None` for every
     // non-forked dict, so the bulk-load and flat-read hot paths pay only a predictable
     // never-taken branch. INVARIANT: a frozen base is itself flat (`frozen: None`),
     // so delegation never recurses more than one level; the fork's `prefixes` /
     // `datatypes` tables start as clones of the base's, keeping base record prefix /
     // datatype indices valid against the fork's tables.
     frozen: Option<std::sync::Arc<Dict>>,
-}
-
-// On 64-bit targets the literal variant already reserves space for two fat
-// pointers. Use that space for a short IRI suffix and its discriminant.
-#[derive(Clone)]
-enum IriSuffix {
-    #[cfg(target_pointer_width = "64")]
-    Inline(inline_suffix::Record),
-    Heap(Box<str>),
-}
-
-#[cfg(target_pointer_width = "64")]
-mod inline_suffix {
-    // Keep the bytes private. Only write_str can construct a record for rd_str.
-    #[derive(Clone)]
-    pub(super) struct Record([u8; RECORD_LEN]);
-
-    const RECORD_LEN: usize = 31;
-
-    impl Record {
-        #[inline]
-        pub(super) fn new(s: &str) -> Option<Self> {
-            let mut bytes = [0; RECORD_LEN];
-            if s.len() > bytes.len() - size_of::<u32>() {
-                return None;
-            }
-            super::write_str(&mut bytes.as_mut_slice(), s).expect("checked record length");
-            Some(Self(bytes))
-        }
-
-        #[inline]
-        pub(super) fn as_str(&self) -> &str {
-            super::rd_str(&self.0, &mut 0)
-        }
-    }
-}
-
-impl From<&str> for IriSuffix {
-    #[inline]
-    fn from(s: &str) -> Self {
-        #[cfg(target_pointer_width = "64")]
-        if let Some(record) = inline_suffix::Record::new(s) {
-            return Self::Inline(record);
-        }
-        Self::Heap(s.into())
-    }
-}
-
-impl std::ops::Deref for IriSuffix {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        match self {
-            #[cfg(target_pointer_width = "64")]
-            Self::Inline(record) => record.as_str(),
-            Self::Heap(s) => s,
-        }
-    }
-}
-
-/// The compact per-term storage. An IRI is `(prefix id, suffix)`; a literal is
-/// `(value, datatype id, optional language)`; a blank node is its label. An RDF 1.2
-/// TRIPLE TERM (`<<( s p o )>>`) is stored STRUCTURALLY as the ids of its three
-/// components (which are interned first, so a child id is always lower than — or an
-/// inline id distinct from — the triple's own id; nesting recurses through the object).
-#[derive(Clone)]
-enum Stored {
-    Iri {
-        prefix: u32,
-        suffix: IriSuffix,
-    },
-    Lit {
-        value: Box<str>,
-        datatype: u32,
-        lang: Option<Box<str>>,
-    },
-    Blank(Box<str>),
-    Triple([Id; 3]),
 }
 
 /// A borrowed view of a dictionary term's string components (no allocation), for
@@ -257,7 +176,7 @@ pub enum TermParts<'a> {
 
 // ---- Content hashing ---------------------------------------------------------
 // A term's hash must be identical whether computed from an `oxrdf::Term`, from parsed
-// byte slices, or from the compact `Stored` arena form — so interning and rehashing
+// byte slices, or from the packed record form — so interning and rehashing
 // never build a `Term` or concatenate an IRI. FxHasher is deterministic (no seed).
 
 #[inline]
@@ -423,16 +342,6 @@ pub(crate) fn hash_termparts(tp: &TermParts) -> u64 {
     }
 }
 
-#[inline]
-fn hash_stored(s: &Stored, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u64 {
-    match s {
-        Stored::Iri { prefix, suffix } => hash_iri_parts(&prefixes[*prefix as usize], suffix),
-        Stored::Lit { value, datatype, lang } => hash_lit(value, datatypes[*datatype as usize].as_str(), lang.as_deref()),
-        Stored::Blank(b) => hash_blank(b),
-        Stored::Triple(ids) => hash_triple_ids(*ids),
-    }
-}
-
 #[cfg(test)]
 thread_local! {
     pub(super) static IRI_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -446,49 +355,6 @@ pub(super) fn split_iri(iri: &str) -> (&str, &str) {
     IRI_SPLITS.set(IRI_SPLITS.get() + 1);
     let cut = iri.rfind(['#', '/']).map_or(0, |i| i + 1);
     iri.split_at(cut)
-}
-
-// ---- Stored vs query-component equality (no reconstruction on the hot path) ---
-
-#[inline]
-fn stored_is_iri(s: &Stored, iri: &str, prefixes: &[Box<str>]) -> bool {
-    match s {
-        Stored::Iri { prefix, suffix } => {
-            let p = &prefixes[*prefix as usize];
-            iri.len() == p.len() + suffix.len() && iri.as_bytes().starts_with(p.as_bytes()) && iri[p.len()..] == **suffix
-        }
-        _ => false,
-    }
-}
-
-#[inline]
-fn stored_is_iri_parts(s: &Stored, prefix: &str, suffix: &str, prefixes: &[Box<str>]) -> bool {
-    match s {
-        Stored::Iri { prefix: pid, suffix: suf } => prefixes[*pid as usize].as_ref() == prefix && **suf == *suffix,
-        _ => false,
-    }
-}
-
-#[inline]
-fn stored_is_lit(s: &Stored, value: &str, datatype: &str, lang: Option<&str>, datatypes: &[NamedNode]) -> bool {
-    match s {
-        Stored::Lit { value: v, datatype: dt, lang: lg } => {
-            **v == *value && lg.as_deref() == lang && datatypes[*dt as usize].as_str() == datatype
-        }
-        _ => false,
-    }
-}
-
-/// NOTE: `Term::Triple` always misses here — triple terms are matched by their component
-/// IDS (see `Dict::lookup`, which resolves the children and intercepts before this path).
-#[inline]
-fn stored_eq_term(s: &Stored, q: &Term, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> bool {
-    match q {
-        Term::NamedNode(n) => stored_is_iri(s, n.as_str(), prefixes),
-        Term::Literal(l) => stored_is_lit(s, l.value(), l.datatype().as_str(), lang_with_dir(l).as_deref(), datatypes),
-        Term::BlankNode(b) => matches!(s, Stored::Blank(x) if **x == *b.as_str()),
-        _ => false,
-    }
 }
 
 /// sq-cvug — the safe placeholders `reconstruct_triple` substitutes when a
@@ -537,15 +403,15 @@ fn reconstruct_triple(d: &Dict, ids: [Id; 3], depth: u32) -> Term {
 }
 
 // ---- Memory-mapped (out-of-core) dictionary --------------------------------------
-// The in-memory `Dict` holds `terms: Vec<Stored>` (~1 GB+ at 100M terms) plus the
+// The in-memory `Dict` holds every packed term (1 GB+ at 100M terms) plus the
 // lookup `HashTable`, and rebuilds both on open. For querying a dataset whose indexes
 // are already mmap'd, that resident RAM (and the rebuild time) is the last big cost.
 // `MappedDict` instead serves term(id)/term_parts/lookup straight from mmap'd files —
 // nothing big is resident, and open is just `mmap` (no parse, no table rebuild).
 
-/// A borrowed view of a compact stored term, parsed zero-copy from a term BLOB (the
-/// concatenated record format shared by the in-memory compacted dict and the mmap'd
-/// out-of-core dict). Mirrors [`Stored`] but with `&str` slices into the blob.
+/// A borrowed view of one term record: a slot of the in-memory arena, or a record of the
+/// mmap'd out-of-core term blob. Prefix and datatype are ids into the dictionary's tables.
+#[derive(Clone, Copy)]
 pub(crate) enum StoredRef<'a> {
     Iri { prefix: u32, suffix: &'a str },
     Lit { value: &'a str, datatype: u32, lang: Option<&'a str> },
@@ -560,55 +426,9 @@ pub(crate) enum StoredRef<'a> {
 const OOR_TERM_LABEL: &str = "__sparq_out_of_range_id__";
 const OOR_TERM: StoredRef<'static> = StoredRef::Blank(OOR_TERM_LABEL);
 
-#[inline]
-fn rd_u32(b: &[u8], p: &mut usize) -> u32 {
-    let v = u32::from_le_bytes([b[*p], b[*p + 1], b[*p + 2], b[*p + 3]]);
-    *p += 4;
-    v
-}
-
-#[inline]
-fn rd_str<'a>(b: &'a [u8], p: &mut usize) -> &'a str {
-    let n = rd_u32(b, p) as usize;
-    let s = &b[*p..*p + n];
-    *p += n;
-    // SAFETY: write_str copied a &str into an immutable record in the compacted
-    // dictionary, forked base or inline suffix. All three are built in process
-    // and contain valid UTF-8 by construction. The untrusted mmap path
-    // (a hostile/corrupt `.spq` file) MUST NOT reach here — it uses
-    // the bounds-/UTF-8-checked `rd_str_checked` below and is fully validated at open
-    // (`Dict::open_mmap` → `MappedDict::validate`). See bead sq-znld.
-    unsafe { std::str::from_utf8_unchecked(s) }
-}
-
-/// Parses one term record (the blob record format) at `b[0..]`.
-#[inline]
-fn parse_stored_ref(b: &[u8]) -> StoredRef<'_> {
-    let mut p = 1;
-    match b[0] {
-        0 => {
-            let prefix = rd_u32(b, &mut p);
-            StoredRef::Iri { prefix, suffix: rd_str(b, &mut p) }
-        }
-        1 => {
-            let value = rd_str(b, &mut p);
-            let datatype = rd_u32(b, &mut p);
-            let lang = if b[p] == 1 {
-                p += 1;
-                Some(rd_str(b, &mut p))
-            } else {
-                None
-            };
-            StoredRef::Lit { value, datatype, lang }
-        }
-        3 => StoredRef::Triple([rd_u32(b, &mut p), rd_u32(b, &mut p), rd_u32(b, &mut p)]),
-        _ => StoredRef::Blank(rd_str(b, &mut p)),
-    }
-}
-
 // sq-znld — bounds-/UTF-8-CHECKED record parser for the UNTRUSTED mmap path.
-// `parse_stored_ref` / `rd_str` use `from_utf8_unchecked` and unguarded slice indexing,
-// which is sound ONLY for in-process-built blobs. A memory-mapped `.spq` file is
+// `TermArena` uses `from_utf8_unchecked`, which is sound ONLY for in-process-built
+// records. A memory-mapped `.spq` file is
 // attacker-controlled: an out-of-range offset/length panics (DoS) and a non-UTF-8 byte
 // run fed to `from_utf8_unchecked` is immediate UNDEFINED BEHAVIOUR. These `*_checked`
 // helpers return `None` on ANY malformation (short read, OOB length, non-UTF-8) so the
@@ -719,7 +539,7 @@ fn term_at_depth(d: &Dict, id: Id, depth: u32) -> Term {
     }
 }
 
-/// NOTE: like `stored_eq_term`, `Term::Triple` always misses here — `Dict::lookup`
+/// NOTE: `Term::Triple` always misses here — `Dict::lookup`
 /// resolves a triple term's component ids first and matches `StoredRef::Triple` by id.
 fn stored_ref_eq_term(s: &StoredRef, q: &Term, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> bool {
     match (s, q) {
@@ -738,21 +558,7 @@ fn stored_ref_eq_term(s: &StoredRef, q: &Term, prefixes: &[Box<str>], datatypes:
     }
 }
 
-/// A zero-copy `StoredRef` view of an arena `Stored` — so the appended-term (arena-over-
-/// blob/mmap) paths can share the `StoredRef`-based comparison/serialisation code.
-#[inline]
-fn stored_as_ref(s: &Stored) -> StoredRef<'_> {
-    match s {
-        Stored::Iri { prefix, suffix } => StoredRef::Iri { prefix: *prefix, suffix },
-        Stored::Lit { value, datatype, lang } => {
-            StoredRef::Lit { value, datatype: *datatype, lang: lang.as_deref() }
-        }
-        Stored::Blank(b) => StoredRef::Blank(b),
-        Stored::Triple(ids) => StoredRef::Triple(*ids),
-    }
-}
-
-/// Content hash of a `StoredRef` record — same value as `hash_stored` for the same term.
+/// Content hash of a term record — the same value as `hash_term` for the same term.
 #[inline]
 fn hash_stored_ref(s: &StoredRef, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u64 {
     match s {
@@ -763,8 +569,7 @@ fn hash_stored_ref(s: &StoredRef, prefixes: &[Box<str>], datatypes: &[NamedNode]
     }
 }
 
-// `StoredRef` counterparts of the stored-vs-query-component comparisons, for the
-// blob/mmap'd base records consulted by the append-capable intern paths.
+// Record vs query-component equality (no reconstruction on the hot path).
 
 #[inline]
 fn stored_ref_is_iri_parts(s: &StoredRef, prefix: &str, suffix: &str, prefixes: &[Box<str>]) -> bool {
@@ -784,24 +589,12 @@ fn stored_ref_is_lit(s: &StoredRef, value: &str, datatype: &str, lang: Option<&s
     }
 }
 
-/// Content hash of any id present in the lookup `table` (blob-base or appended-arena —
-/// mapped-base ids are never in the table; they are found via the mmap'd sorted index).
-/// Free function so it can serve hashbrown's rehash closures while `table` is borrowed.
+/// Content hash of a term in the local arena, for rehashing a lookup `table` (which never
+/// holds an id of the mapped or frozen base).
 #[inline]
-fn hash_tabled(
-    id: Id,
-    base: usize,
-    terms: &[Stored],
-    blob: &Option<(Vec<u8>, Vec<u32>)>,
-    prefixes: &[Box<str>],
-    datatypes: &[NamedNode],
-) -> u64 {
-    let i = (id - 1) as usize;
-    if i >= base {
-        return hash_stored(&terms[i - base], prefixes, datatypes);
-    }
-    let (b, offs) = blob.as_ref().expect("a tabled id below `base` must be a blob id");
-    hash_stored_ref(&parse_stored_ref(&b[offs[i] as usize..]), prefixes, datatypes)
+fn hash_tabled(id: Id, base: usize, terms: &TermArena, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u64 {
+    let slot = terms.slot(id as usize - 1 - base).expect("a tabled id is in the local arena");
+    hash_stored_ref(&terms.read(slot), prefixes, datatypes)
 }
 
 /// The file-backed term store + lookup index; small sections are owned in memory.
@@ -1359,7 +1152,7 @@ impl Dict {
 
     pub fn with_capacity(n: usize) -> Self {
         Dict {
-            terms: Vec::with_capacity(n),
+            terms: TermArena::with_capacity(n),
             table: HashTable::with_capacity(n),
             ..Default::default()
         }
@@ -1388,27 +1181,26 @@ impl Dict {
         id
     }
 
-    /// Assigns the next id to a freshly built `Stored` and indexes it. With a compacted
-    /// base (blob/mmap), the new term is APPENDED to the arena above `base` — the dict's
-    /// append-only growth path for delta-overlay updates.
+    /// Assigns the next id to a new term and indexes it. With a shared base (mmap/frozen),
+    /// the term is APPENDED to the arena above `base` — the dict's append-only growth path
+    /// for delta-overlay updates.
     #[inline]
-    fn push(&mut self, hash: u64, stored: Stored) -> Id {
+    fn push(&mut self, hash: u64, term: StoredRef) -> Id {
         let id = (self.base + self.terms.len()) as Id + 1; // 1-based
         // Enforced in release too: once the (non-inline) dictionary reaches INLINE_BASE
         // distinct terms, new ids would collide with the inline-integer range and decode
         // as integers — silent corruption. 2^31 ≈ 2.1B distinct non-integer terms is the
         // hard capacity limit of the u32 scheme; fail loudly (widen Id to u64).
         assert!(id < INLINE_BASE, "dictionary exceeded the id capacity (2^31 distinct non-integer terms); widen Id to u64");
-        self.terms.push(stored);
-        let (base, terms, blob, prefixes, datatypes) =
-            (self.base, &self.terms, &self.blob, &self.prefixes, &self.datatypes);
-        self.table.insert_unique(hash, id, |&i| hash_tabled(i, base, terms, blob, prefixes, datatypes));
+        self.terms.push(&term);
+        let (base, terms, prefixes, datatypes) = (self.base, &self.terms, &self.prefixes, &self.datatypes);
+        self.table.insert_unique(hash, id, |&i| hash_tabled(i, base, terms, prefixes, datatypes));
         id
     }
 
     /// Finds a term in the MAPPED base by content hash (binary search of the mmap'd
     /// sorted-hash index, verifying candidates with `eq`). `None` when not mapped or
-    /// absent — the caller then consults the table (blob base + appended arena terms).
+    /// absent — the caller then consults the table (the arena terms).
     #[cfg(feature = "mmap")]
     #[inline]
     fn mapped_find(&self, hash: u64, eq: impl Fn(&StoredRef) -> bool) -> Option<Id> {
@@ -1426,69 +1218,16 @@ impl Dict {
         None
     }
 
-    /// The record of a TABLED id (blob base, or appended arena) as needed by the intern
-    /// comparison closures. Pure-arena dicts (`base == 0`) always take the arena branch,
-    /// so the bulk-load hot path is unchanged beyond one predictable comparison.
+    /// The record of an id from the lookup `table`.
     #[inline]
-    fn tabled_base_ref(&self, id: Id) -> StoredRef<'_> {
-        let (blob, offs) = self.blob.as_ref().expect("a tabled id below `base` requires the blob");
-        parse_stored_ref(&blob[offs[(id - 1) as usize] as usize..])
-    }
-
-    #[inline]
-    fn tabled_is_iri_parts(&self, id: Id, prefix: &str, suffix: &str) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            stored_is_iri_parts(&self.terms[i - self.base], prefix, suffix, &self.prefixes)
-        } else {
-            stored_ref_is_iri_parts(&self.tabled_base_ref(id), prefix, suffix, &self.prefixes)
-        }
-    }
-
-    #[inline]
-    fn tabled_is_lit(&self, id: Id, value: &str, datatype: &str, lang: Option<&str>) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            stored_is_lit(&self.terms[i - self.base], value, datatype, lang, &self.datatypes)
-        } else {
-            stored_ref_is_lit(&self.tabled_base_ref(id), value, datatype, lang, &self.datatypes)
-        }
-    }
-
-    #[inline]
-    fn tabled_is_blank(&self, id: Id, label: &str) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            matches!(&self.terms[i - self.base], Stored::Blank(b) if **b == *label)
-        } else {
-            matches!(self.tabled_base_ref(id), StoredRef::Blank(b) if b == label)
-        }
-    }
-
-    #[inline]
-    fn tabled_is_triple(&self, id: Id, ids: [Id; 3]) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            matches!(&self.terms[i - self.base], Stored::Triple(x) if *x == ids)
-        } else {
-            matches!(self.tabled_base_ref(id), StoredRef::Triple(x) if x == ids)
-        }
-    }
-
-    #[inline]
-    fn tabled_eq_term(&self, id: Id, term: &Term) -> bool {
-        let i = (id - 1) as usize;
-        if i >= self.base {
-            stored_eq_term(&self.terms[i - self.base], term, &self.prefixes, &self.datatypes)
-        } else {
-            stored_ref_eq_term(&self.tabled_base_ref(id), term, &self.prefixes, &self.datatypes)
-        }
+    fn tabled(&self, id: Id) -> StoredRef<'_> {
+        self.terms.read(self.terms.slot(id as usize - 1 - self.base).expect("a tabled id is in the local arena"))
     }
 
     // ---- Non-mutating finders shared by the intern and lookup paths ----------------
     // Search order per term kind: the mmap'd base index (when mapped), then the FROZEN
     // shared base of a forked dict (its own complete finder — one level, the base is
-    // flat by invariant), then the table (blob base + appended arena). On a plain
+    // flat by invariant), then the table (the local arena). On a plain
     // arena dict only the table branch does work, so the bulk-load hot path keeps its
     // shape (two predictable never-taken branches).
     //
@@ -1499,7 +1238,7 @@ impl Dict {
     //   * `mapped_find` — FULL 64-bit gate. It binary-searches the SORTED 64-bit `dict-hash.bin`
     //     array and calls `eq` only on entries whose FULL 64-bit hash matches; a miss costs zero
     //     string compares. Pinned by `mapped_find_compares_full_hash_before_eq`.
-    //   * `self.table` (blob base + appended arena) — NO full-hash gate. It is a
+    //   * `self.table` (the local arena) — NO full-hash gate. It is a
     //     `hashbrown::HashTable<Id>` storing bare ids, so there is no stored 64-bit hash to
     //     compare: `find(hash, eq)` matches only the hash's top-7-bit `h2` tag against a SIMD
     //     control group, so `eq` — and its string compare — CAN run for a probed entry whose
@@ -1526,7 +1265,7 @@ impl Dict {
                 return Some(id);
             }
         }
-        self.table.find(hash, |&id| self.tabled_is_iri_parts(id, prefix, suffix)).copied()
+        self.table.find(hash, |&id| stored_ref_is_iri_parts(&self.tabled(id), prefix, suffix, &self.prefixes)).copied()
     }
 
     #[inline]
@@ -1540,7 +1279,7 @@ impl Dict {
                 return Some(id);
             }
         }
-        self.table.find(hash, |&id| self.tabled_is_lit(id, value, datatype, lang)).copied()
+        self.table.find(hash, |&id| stored_ref_is_lit(&self.tabled(id), value, datatype, lang, &self.datatypes)).copied()
     }
 
     #[inline]
@@ -1554,7 +1293,7 @@ impl Dict {
                 return Some(id);
             }
         }
-        self.table.find(hash, |&id| self.tabled_is_blank(id, label)).copied()
+        self.table.find(hash, |&id| matches!(self.tabled(id), StoredRef::Blank(b) if b == label)).copied()
     }
 
     #[inline]
@@ -1568,7 +1307,7 @@ impl Dict {
                 return Some(id);
             }
         }
-        self.table.find(hash, |&id| self.tabled_is_triple(id, ids)).copied()
+        self.table.find(hash, |&id| matches!(self.tabled(id), StoredRef::Triple(x) if x == ids)).copied()
     }
 
     #[inline]
@@ -1582,7 +1321,7 @@ impl Dict {
                 return Some(id);
             }
         }
-        self.table.find(hash, |&id| self.tabled_eq_term(id, term)).copied()
+        self.table.find(hash, |&id| stored_ref_eq_term(&self.tabled(id), term, &self.prefixes, &self.datatypes)).copied()
     }
 
     /// Interns an IRI term from its string, returning its id.
@@ -1592,7 +1331,7 @@ impl Dict {
         self.intern_iri_parts(prefix, suffix)
     }
 
-    /// Release spare term slots after a bounded bulk load, retaining every id.
+    /// Release spare term capacity after a bounded bulk load, retaining every id.
     pub(crate) fn shrink_term_capacity(&mut self) {
         self.terms.shrink_to_fit();
     }
@@ -1606,7 +1345,7 @@ impl Dict {
             return id;
         }
         let prefix = self.intern_prefix(prefix);
-        self.push(hash, Stored::Iri { prefix, suffix: suffix.into() })
+        self.push(hash, StoredRef::Iri { prefix, suffix })
     }
 
     /// Interns a literal from its components, returning its id. Canonical small
@@ -1621,7 +1360,7 @@ impl Dict {
             return id;
         }
         let datatype = self.intern_datatype(datatype);
-        self.push(hash, Stored::Lit { value: value.into(), datatype, lang: lang.map(Into::into) })
+        self.push(hash, StoredRef::Lit { value, datatype, lang })
     }
 
     /// Interns a blank node from its label, returning its id.
@@ -1631,7 +1370,7 @@ impl Dict {
         if let Some(id) = self.find_blank(hash, label) {
             return id;
         }
-        self.push(hash, Stored::Blank(label.into()))
+        self.push(hash, StoredRef::Blank(label))
     }
 
     /// Interns an RDF 1.2 triple term whose components are ALREADY interned in this dict
@@ -1647,7 +1386,7 @@ impl Dict {
         if let Some(id) = self.find_triple_ids(hash, ids) {
             return id;
         }
-        self.push(hash, Stored::Triple(ids))
+        self.push(hash, StoredRef::Triple(ids))
     }
 
     /// Interns a term, returning its id (creating it if new). Dispatches to the
@@ -1717,8 +1456,7 @@ impl Dict {
         let hash = hash_term(term);
         // Mapped base first (binary search of the sorted hash index, verifying each
         // equal-hash candidate — content hashes can collide), then the frozen shared
-        // base of a forked dict, then the table, which covers the blob base and any
-        // APPENDED terms (delta-overlay growth).
+        // base of a forked dict, then the table, which covers the local arena.
         self.find_term(hash, term).unwrap_or(NO_ID)
     }
 
@@ -1744,7 +1482,7 @@ impl Dict {
     }
 
     /// Returns the id of a triple term whose components resolved to `ids`, else `NO_ID`.
-    /// Serves all three storage modes (arena, blob, mmap).
+    /// Serves every storage mode (arena, mmap, frozen base).
     fn lookup_triple_ids(&self, ids: [Id; 3]) -> Id {
         let hash = hash_triple_ids(ids);
         self.find_triple_ids(hash, ids).unwrap_or(NO_ID)
@@ -1755,7 +1493,7 @@ impl Dict {
     /// real dictionary id (`1..INLINE_BASE`); the caller handles inline / local ids.
     #[inline]
     pub fn term_parts(&self, id: Id) -> TermParts<'_> {
-        // The &str slices borrow the mmap/blob record store (or the arena), plus the
+        // The &str slices borrow the mmap record store (or the arena), plus the
         // in-RAM prefix+datatype tables, all owned by `self` for `'_` — zero-copy.
         match self.record(id) {
             StoredRef::Iri { prefix, suffix } => TermParts::Iri { prefix: &self.prefixes[prefix as usize], suffix },
@@ -1803,7 +1541,7 @@ impl Dict {
 
     /// The record for ANY 1-based dictionary id, across all storage modes: ids above
     /// `base` come from the (appended) arena; ids at or below it from the mmap'd files
-    /// or the in-memory blob. Pure-arena dicts always take the first branch (base = 0).
+    /// or the frozen base. Pure-arena dicts always take the first branch (base = 0).
     #[inline]
     fn record(&self, id: Id) -> StoredRef<'_> {
         // sq-ky2a: `id == 0` is never a valid 1-based id, but a tampered perm can
@@ -1816,16 +1554,14 @@ impl Dict {
             // sq-ky2a: `id` can originate from a TAMPERED permutation file (the
             // raw/compressed perm is a trusted-format asset with no per-row checksum — see
             // research/threat-model.md T-MMAP-DoS). A garbage id beyond the arena would
-            // index `self.terms` OUT OF BOUNDS (a panic, and with the unchecked blob path a
-            // potential OOB read). Resolve it through a bounds-CHECKED access and fall back
-            // to a safe placeholder so a corrupt store yields wrong-but-safe results, never
-            // UB / OOB. The valid-id hot path is one predictable bounds check (always in
-            // range for an untampered store).
-            return self
-                .terms
-                .get(i - self.base)
-                .map(stored_as_ref)
-                .unwrap_or(OOR_TERM);
+            // index `self.terms` OUT OF BOUNDS (a panic). Resolve it through a bounds-CHECKED
+            // access and fall back to a safe placeholder so a corrupt store yields
+            // wrong-but-safe results, never a panic. The valid-id hot path is one
+            // predictable bounds check (always in range for an untampered store).
+            return match self.terms.slot(i - self.base) {
+                Some(slot) => self.terms.read(slot),
+                None => OOR_TERM,
+            };
         }
         if let Some(f) = &self.frozen {
             return f.record(id); // the shared immutable base of a forked dict
@@ -1834,44 +1570,13 @@ impl Dict {
         if let Some(m) = &self.mapped {
             return m.stored(id);
         }
-        let (blob, offs) = self.blob.as_ref().expect("an id below `base` requires the blob or mmap store");
-        match offs.get(i) {
-            Some(&off) => parse_stored_ref(&blob[off as usize..]),
-            None => OOR_TERM,
-        }
+        unreachable!("an id below `base` requires the frozen or mmap store")
     }
 
-    /// Compacts the id→term storage into a single concatenated BLOB + per-term `u32`
-    /// offsets, freeing the `Vec<Stored>` (with its per-term `Box<str>` allocations). The
-    /// hash table is kept (lookup verifies candidates against the blob). Roughly halves
-    /// the resident dictionary bytes — the memory-bound (browser) storage mode. A no-op if
-    /// already compacted, memory-mapped, or empty.
+    /// Releases spare capacity, keeping every id. Terms are always stored packed (a small
+    /// slot each and shared text chunks), so there is no separate compacted form.
     pub fn into_blob(mut self) -> Dict {
-        #[cfg(feature = "mmap")]
-        if self.mapped.is_some() {
-            return self;
-        }
-        if self.frozen.is_some() {
-            return self; // forked: the base is already compact-shared; ids must keep resolving through it
-        }
-        if self.blob.is_some() || self.terms.is_empty() {
-            return self;
-        }
-        let mut blob: Vec<u8> = Vec::with_capacity(self.terms.len() * 8);
-        let mut offsets: Vec<u32> = Vec::with_capacity(self.terms.len());
-        for t in &self.terms {
-            assert!(
-                blob.len() <= u32::MAX as usize,
-                "dictionary term blob exceeds 4 GiB; use the mmap dict (u64 offsets) at this scale"
-            );
-            offsets.push(blob.len() as u32);
-            // Writing to a `Vec<u8>` is infallible.
-            let _ = write_record(&mut blob, &stored_as_ref(t));
-        }
-        blob.shrink_to_fit();
-        self.base = offsets.len(); // appended (delta-overlay) terms continue above the blob
-        self.blob = Some((blob, offsets));
-        self.terms = Vec::new(); // free the Stored arena (the win)
+        self.shrink_term_capacity();
         self
     }
 
@@ -1881,25 +1586,21 @@ impl Dict {
     /// loader. Interns each of the other's terms directly from its compact components —
     /// no `Term` reconstruction, no IRI concatenation.
     pub fn merge_remap(&mut self, other: &Dict) -> Vec<Id> {
-        self.terms.reserve(other.terms.len());
+        self.terms.reserve(other.len());
         {
-            let (base, terms, blob, prefixes, datatypes) =
-                (self.base, &self.terms, &self.blob, &self.prefixes, &self.datatypes);
-            self.table
-                .reserve(other.terms.len(), |&i| hash_tabled(i, base, terms, blob, prefixes, datatypes));
+            let (base, terms, prefixes, datatypes) = (self.base, &self.terms, &self.prefixes, &self.datatypes);
+            self.table.reserve(other.len(), |&i| hash_tabled(i, base, terms, prefixes, datatypes));
         }
-        let mut remap: Vec<Id> = Vec::with_capacity(other.terms.len());
-        for s in &other.terms {
-            let id = match s {
-                Stored::Iri { prefix, suffix } => self.intern_iri_parts(&other.prefixes[*prefix as usize], suffix),
-                Stored::Lit { value, datatype, lang } => self.intern_lit(value, other.datatypes[*datatype as usize].as_str(), lang.as_deref()),
-                Stored::Blank(b) => self.intern_blank(b),
+        let mut remap: Vec<Id> = Vec::with_capacity(other.len());
+        for (_, term) in other.iter() {
+            let id = match term {
                 // A triple term's components always precede it in `other` (interning
                 // pushes children first), so their remapped ids are already known.
-                Stored::Triple(ids) => {
+                TermParts::Triple(ids) => {
                     let m = |id: Id| if is_inline(id) { id } else { remap[(id - 1) as usize] };
                     self.intern_triple_ids([m(ids[0]), m(ids[1]), m(ids[2])])
                 }
+                _ => self.intern_parts(&term),
             };
             remap.push(id);
         }
@@ -1917,10 +1618,9 @@ impl Dict {
     /// components. Their remap entries are therefore populated even when `retain` returned
     /// `false` for those component ids.
     ///
-    /// The rebuild never materialises an `oxrdf::Term` and never re-interns survivors. It moves
-    /// the compact `Stored` payloads out of an arena dictionary (preserving their string
-    /// allocations), or copies compact records directly from a blob, mmap, or frozen base, then
-    /// rewrites only metadata and triple-component ids before building the lookup table once.
+    /// The rebuild never materialises an `oxrdf::Term` and never re-interns survivors. It copies
+    /// each packed record once, rewriting only metadata and triple-component ids, before building
+    /// the lookup table once. Text of dropped terms is not kept.
     /// Prefix and datatype tables are filtered too, so dead metadata does not accumulate.
     pub fn rebuild_filtered(mut self, mut retain: impl FnMut(Id) -> bool) -> (Dict, Vec<Id>) {
         let old_len = self.len();
@@ -1988,40 +1688,6 @@ impl Dict {
             }
         }
 
-        // Arena mode can move each Box<str> survivor unchanged. Compact/frozen modes expose
-        // borrowed StoredRef records, so copy those compact fields directly exactly once.
-        let mut terms = Vec::with_capacity(retained_len);
-        if self.base == 0 {
-            for (slot, stored) in std::mem::take(&mut self.terms).into_iter().enumerate() {
-                if retained[slot] {
-                    terms.push(stored);
-                }
-            }
-        } else {
-            for (slot, &keep) in retained.iter().enumerate() {
-                if !keep {
-                    continue;
-                }
-                terms.push(match self.record(slot as Id + 1) {
-                    StoredRef::Iri { prefix, suffix } => Stored::Iri {
-                        prefix,
-                        suffix: suffix.into(),
-                    },
-                    StoredRef::Lit {
-                        value,
-                        datatype,
-                        lang,
-                    } => Stored::Lit {
-                        value: value.into(),
-                        datatype,
-                        lang: lang.map(Into::into),
-                    },
-                    StoredRef::Blank(label) => Stored::Blank(label.into()),
-                    StoredRef::Triple(ids) => Stored::Triple(ids),
-                });
-            }
-        }
-
         // Move only live metadata, preserving its old-id order, and build the small reverse maps.
         self.prefix_ids = FxHashMap::default();
         let mut prefix_remap = vec![u32::MAX; self.prefixes.len()];
@@ -2058,20 +1724,19 @@ impl Dict {
                     .unwrap_or(NO_ID)
             }
         };
-        for stored in &mut terms {
-            match stored {
-                Stored::Iri { prefix, .. } => *prefix = prefix_remap[*prefix as usize],
-                Stored::Lit { datatype, .. } => {
-                    *datatype = datatype_remap[*datatype as usize];
+        let mut terms = TermArena::with_capacity(retained_len);
+        for (slot, _) in retained.iter().enumerate().filter(|(_, &keep)| keep) {
+            let term = self.record(slot as Id + 1);
+            terms.push(&match term {
+                StoredRef::Iri { prefix, suffix } => StoredRef::Iri { prefix: prefix_remap[prefix as usize], suffix },
+                StoredRef::Lit { value, datatype, lang } => {
+                    StoredRef::Lit { value, datatype: datatype_remap[datatype as usize], lang }
                 }
-                Stored::Blank(_) => {}
-                Stored::Triple(ids) => {
-                    for id in ids {
-                        *id = map_component(*id);
-                    }
-                }
-            }
+                StoredRef::Blank(_) => term,
+                StoredRef::Triple(ids) => StoredRef::Triple(ids.map(map_component)),
+            });
         }
+        terms.shrink_to_fit();
 
         let mut rebuilt = Dict {
             prefixes,
@@ -2080,13 +1745,12 @@ impl Dict {
             datatype_ids,
             terms,
             table: HashTable::new(),
-            blob: None,
             #[cfg(feature = "mmap")]
             mapped: None,
             base: 0,
             frozen: None,
         };
-        // Release the old table/blob/mapping before allocating the rebuilt lookup table.
+        // Release the old table/arena/mapping before allocating the rebuilt lookup table.
         drop(self);
         rebuilt.build_table();
         (rebuilt, remap)
@@ -2098,15 +1762,16 @@ impl Dict {
     /// hashing (the dominant cost) runs in parallel; the inserts are a fast serial pass
     /// (the table is pre-sized, so no resize re-hashing). Arena-mode only.
     pub fn build_table(&mut self) {
-        debug_assert!(self.base == 0 && self.blob.is_none(), "build_table is arena-mode only");
+        debug_assert!(self.base == 0, "build_table is arena-mode only");
+        let hash = |i| hash_tabled(i as Id + 1, 0, &self.terms, &self.prefixes, &self.datatypes);
         let hashes: Vec<u64> = {
             #[cfg(feature = "parallel")]
             {
                 use rayon::prelude::*;
-                self.terms.par_iter().map(|t| hash_stored(t, &self.prefixes, &self.datatypes)).collect()
+                (0..self.terms.len()).into_par_iter().map(hash).collect()
             }
             #[cfg(not(feature = "parallel"))]
-            self.terms.iter().map(|t| hash_stored(t, &self.prefixes, &self.datatypes)).collect()
+            (0..self.terms.len()).map(hash).collect()
         };
         let mut table = HashTable::with_capacity(self.terms.len());
         for (i, &h) in hashes.iter().enumerate() {
@@ -2124,7 +1789,7 @@ impl Dict {
     #[cfg(test)]
     pub(crate) fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        assert_eq!(self.base, 0, "Dict::save is arena-mode only; use save_mmap for blob/mmap'd (or grown) dicts");
+        assert_eq!(self.base, 0, "Dict::save is arena-mode only; use save_mmap for mmap'd (or grown) dicts");
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
         self.write_compact(&mut w)?;
         w.flush()
@@ -2190,28 +1855,34 @@ impl Dict {
         let timing = std::env::var("SPARQ_DICT_TIMING").is_ok();
         let t0 = std::time::Instant::now();
         let nt = read_u32(r)? as usize;
-        let mut terms = Vec::with_capacity(nt.min(file_len));
+        let mut terms = TermArena::with_capacity(nt.min(file_len));
         for i in 0..nt {
+            // The strings of one record: (value or suffix or label, language tag).
+            let (text, lang);
             let term = match read_u8(r)? {
-                0 => Stored::Iri {
-                    prefix: read_u32(r)?,
-                    suffix: IriSuffix::Heap(read_str_bounded_io(r, file_len)?),
-                },
-                1 => {
-                    let value = read_str_bounded_io(r, file_len)?;
-                    let datatype = read_u32(r)?;
-                    let lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
-                    Stored::Lit { value, datatype, lang }
+                0 => {
+                    let prefix = read_u32(r)?;
+                    text = read_str_bounded_io(r, file_len)?;
+                    StoredRef::Iri { prefix, suffix: &text }
                 }
-                2 => Stored::Blank(read_str_bounded_io(r, file_len)?),
-                3 => Stored::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
+                1 => {
+                    text = read_str_bounded_io(r, file_len)?;
+                    let datatype = read_u32(r)?;
+                    lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
+                    StoredRef::Lit { value: &text, datatype, lang: lang.as_deref() }
+                }
+                2 => {
+                    text = read_str_bounded_io(r, file_len)?;
+                    StoredRef::Blank(&text)
+                }
+                3 => StoredRef::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
                 other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad term tag {other}"))),
             };
             let valid = match &term {
-                Stored::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
-                Stored::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
-                Stored::Blank(_) => true,
-                Stored::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
+                StoredRef::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
+                StoredRef::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
+                StoredRef::Blank(_) => true,
+                StoredRef::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
             };
             if !valid {
                 return Err(std::io::Error::new(
@@ -2219,16 +1890,15 @@ impl Dict {
                     "invalid dictionary term reference",
                 ));
             }
-            terms.push(term);
+            terms.push(&term);
         }
         let t_parse = t0.elapsed();
         // Rebuild the hash table from the arena.
         let t1 = std::time::Instant::now();
         let mut table = HashTable::with_capacity(nt);
-        for (i, t) in terms.iter().enumerate() {
-            let id = (i as Id) + 1;
-            let hash = hash_stored(t, &prefixes, &datatypes);
-            table.insert_unique(hash, id, |&j| hash_stored(&terms[(j - 1) as usize], &prefixes, &datatypes));
+        let hash = |&id: &Id| hash_tabled(id, 0, &terms, &prefixes, &datatypes);
+        for id in 1..=terms.len() as Id {
+            table.insert_unique(hash(&id), id, hash);
         }
         if timing {
             eprintln!(
@@ -2244,7 +1914,6 @@ impl Dict {
             datatype_ids,
             terms,
             table,
-            blob: None,
             #[cfg(feature = "mmap")]
             mapped: None,
             base: 0,
@@ -2262,7 +1931,8 @@ impl Dict {
     pub(crate) fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
-        // ALL ids — the blob/mmap'd base plus any APPENDED (delta-overlay) terms — so a
+        crate::empty_derived_caches(dir)?;
+        // ALL ids — the mmap'd or frozen base plus any APPENDED (delta-overlay) terms — so a
         // grown dictionary persists totally (the compaction path relies on this).
         let n = self.len();
 
@@ -2420,9 +2090,8 @@ impl Dict {
             prefix_ids: self.prefix_ids.clone(),
             datatypes: self.datatypes.clone(),
             datatype_ids: self.datatype_ids.clone(),
-            terms: Vec::new(),
+            terms: TermArena::default(),
             table: HashTable::new(),
-            blob: None,
             #[cfg(feature = "mmap")]
             mapped: None,
             base: base_len,
@@ -2439,7 +2108,7 @@ impl Dict {
         self.frozen.is_some()
     }
 
-    /// Number of terms in the growth extension above the (blob / mmap'd / frozen)
+    /// Number of terms in the growth extension above the (mmap'd / frozen)
     /// base — the dict half of a fork's per-generation copy cost, and an input to
     /// the compaction threshold policy. 0 for a plain arena dict.
     pub fn appended_len(&self) -> usize {
@@ -2459,17 +2128,11 @@ impl Dict {
             return self.clone();
         }
         let n = self.len();
-        let mut terms: Vec<Stored> = Vec::with_capacity(n);
+        let mut terms = TermArena::with_capacity(n);
         for id in 1..=n as Id {
-            terms.push(match self.record(id) {
-                StoredRef::Iri { prefix, suffix } => Stored::Iri { prefix, suffix: suffix.into() },
-                StoredRef::Lit { value, datatype, lang } => {
-                    Stored::Lit { value: value.into(), datatype, lang: lang.map(Into::into) }
-                }
-                StoredRef::Blank(b) => Stored::Blank(b.into()),
-                StoredRef::Triple(ids) => Stored::Triple(ids),
-            });
+            terms.push(&self.record(id));
         }
+        terms.shrink_to_fit();
         // The fork's prefix/datatype tables are supersets of the frozen base's with
         // identical indices (fork-time clone + append-only growth), so every record
         // copied above stays valid against them.
@@ -2480,7 +2143,6 @@ impl Dict {
             datatype_ids: self.datatype_ids.clone(),
             terms,
             table: HashTable::new(),
-            blob: None,
             #[cfg(feature = "mmap")]
             mapped: None,
             base: 0,
@@ -2492,9 +2154,8 @@ impl Dict {
             prefix_ids: flat.prefix_ids.clone(),
             datatypes: flat.datatypes.clone(),
             datatype_ids: flat.datatype_ids.clone(),
-            terms: Vec::new(),
+            terms: TermArena::default(),
             table: HashTable::new(),
-            blob: None,
             #[cfg(feature = "mmap")]
             mapped: None,
             base: n,
@@ -2502,8 +2163,13 @@ impl Dict {
         }
     }
 
+    /// Every datatype a stored literal has (possibly more: entries are never removed).
+    pub(crate) fn datatypes(&self) -> &[NamedNode] {
+        &self.datatypes
+    }
+
     pub fn len(&self) -> usize {
-        // `base` is the blob/mmap'd record count (0 for a plain arena dict); appended
+        // `base` is the mmap'd / frozen record count (0 for a plain arena dict); appended
         // (delta-overlay) terms live in the arena above it.
         self.base + self.terms.len()
     }
@@ -2528,8 +2194,8 @@ impl Dict {
     }
 
     /// A rough estimate of the dictionary's heap footprint in bytes (for
-    /// benchmarking). Counts the compact `terms` arena (slots + suffix/value/lang
-    /// bytes), the shared prefix + datatype tables, and the hash table (bare ids).
+    /// benchmarking). Counts the packed `terms` arena (slots + text chunks), the
+    /// shared prefix + datatype tables, and the hash table (bare ids).
     pub fn heap_bytes(&self) -> usize {
         // Large file sections are mmap'd (OS page cache); small owned sections and
         // the prefix/datatype tables contribute to the reachable heap footprint.
@@ -2538,8 +2204,7 @@ impl Dict {
         // like the store's Arc-shared permutations) — after `compacted()` the ENTIRE
         // dictionary lives there (roborev 1945, same omission class as the caches).
         let frozen_base: usize = self.frozen.as_ref().map_or(0, |f| f.heap_bytes());
-        let appended: usize = self.terms.capacity() * std::mem::size_of::<Stored>()
-            + self.terms.iter().map(stored_owned_bytes).sum::<usize>();
+        let terms = self.terms.heap_bytes();
         #[cfg(feature = "mmap")]
         if let Some(mapped) = &self.mapped {
             let backing = mapped.blob.heap_bytes() + mapped.offsets.heap_bytes()
@@ -2547,35 +2212,27 @@ impl Dict {
             let prefix_bytes: usize = self.prefixes.iter().map(|p| p.len() + std::mem::size_of::<Box<str>>()).sum();
             let dt_bytes: usize = self.datatypes.iter().map(|d| d.as_str().len() + 32).sum();
             let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
-            return frozen_base + backing + appended + table + prefix_bytes + dt_bytes;
+            return frozen_base + backing + terms + table + prefix_bytes + dt_bytes;
         }
-        // Compacted (blob) mode: the term blob + u32 offsets + the kept hash table, plus
-        // the small prefix/datatype tables — no per-`Stored` slot or per-`Box<str>` term.
-        if let Some((blob, offs)) = &self.blob {
-            let prefix_bytes: usize = self.prefixes.iter().map(|p| p.len() + std::mem::size_of::<Box<str>>()).sum::<usize>() * 2;
-            let dt_bytes: usize = self.datatypes.iter().map(|d| d.as_str().len() + 32).sum();
-            let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
-            return frozen_base + appended + blob.capacity() + offs.capacity() * 4 + table + prefix_bytes + dt_bytes;
-        }
-        let term_slots = self.terms.capacity() * std::mem::size_of::<Stored>();
-        let owned: usize = self.terms.iter().map(stored_owned_bytes).sum();
         let prefix_bytes: usize =
             self.prefixes.iter().map(|p| p.len() + std::mem::size_of::<Box<str>>()).sum::<usize>() * 2; // Vec + map key
         let dt_bytes: usize = self.datatypes.iter().map(|d| d.as_str().len() + 32).sum();
         let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
-        frozen_base + term_slots + owned + prefix_bytes + dt_bytes + table
+        frozen_base + terms + prefix_bytes + dt_bytes + table
     }
 }
 
 // ---- (de)serialisation helpers for save/open --------------------------------
 
+#[cfg(any(test, feature = "mmap"))]
 pub(crate) fn write_str(w: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
     w.write_all(&(s.len() as u32).to_le_bytes())?;
     w.write_all(s.as_bytes())
 }
 
-/// Writes one compact term record (the format `parse_stored_ref` reads) and returns the
+/// Writes one compact term record (the format `parse_stored_ref_checked` reads) and returns the
 /// number of bytes written — for building the mmap term blob + its offset index.
+#[cfg(any(test, feature = "mmap"))]
 pub(crate) fn write_record(w: &mut impl std::io::Write, t: &StoredRef) -> std::io::Result<u64> {
     Ok(match t {
         StoredRef::Iri { prefix, suffix } => {
@@ -2720,26 +2377,6 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf-8 in dictionary"))
 }
 
-/// The owned heap bytes of a compact stored term's string content (suffix / value /
-/// language / blank label) — the part outside the fixed `Stored` slot. The IRI prefix
-/// and datatype live once in the shared tables, not here.
-fn stored_owned_bytes(s: &Stored) -> usize {
-    match s {
-        Stored::Iri {
-            suffix: IriSuffix::Heap(s),
-            ..
-        } => s.len(),
-        #[cfg(target_pointer_width = "64")]
-        Stored::Iri {
-            suffix: IriSuffix::Inline(_),
-            ..
-        } => 0,
-        Stored::Lit { value, lang, .. } => value.len() + lang.as_ref().map_or(0, |l| l.len()),
-        Stored::Blank(b) => b.len(),
-        Stored::Triple(_) => 0, // the three ids live inline in the slot
-    }
-}
-
 // ---- Hash-sharded dictionary for PARALLEL bulk interning --------------------------
 // The external-memory build's serial `merge_remap` (re-interning every parsed term into one
 // global dict) is the ingest bottleneck — it's latency-bound on the single growing global
@@ -2749,7 +2386,7 @@ fn stored_owned_bytes(s: &Stored) -> usize {
 // these temp ids sort in the SAME order as the final dense ids `base[shard] + local`
 // (base = prefix-sum of shard sizes, monotonic), so the externally-sorted permutations need
 // only an order-preserving remap — no re-sort. `into_merged` consumes the shards into one
-// regular `Dict` (MOVING the term strings; only the small prefix/datatype id fields are
+// regular `Dict` (MOVING the term text; only the small prefix/datatype id fields are
 // remapped to unified tables), reusing the existing `save_mmap`/`numerics_of` path. Inline
 // integer ids (≥ INLINE_BASE) are global and never enter a shard.
 
@@ -2760,7 +2397,7 @@ fn stored_owned_bytes(s: &Stored) -> usize {
 /// after every leaf consolidates (a component may live in any shard). So `shards` holds
 /// `n_leaf` LEAF shards (`shards[0..n_leaf]`, routed by `hash % n_leaf`, unchanged) PLUS one
 /// extra TRIPLE-TERM shard (`shards[n_leaf]`) interned in a serial second pass: its entries
-/// are `Stored::Triple([temp_s, temp_p, temp_o])` content-addressed by their components' TEMP
+/// are `StoredRef::Triple([temp_s, temp_p, temp_o])` content-addressed by their components' TEMP
 /// ids, resolved to final ids in `into_merged`. The triple shard sorts LAST (highest `base`),
 /// so every triple term's final id exceeds every leaf's — a triple term can only reference
 /// already-finalised leaf / earlier-triple ids, exactly the children-first ordering serial
@@ -2900,7 +2537,7 @@ impl ShardedDict {
     /// into the shared remap table (disjoint writes: a term instance `(partial, local-id)`
     /// is hash-routed to exactly one shard).
     ///
-    /// (sq-t3rt) RDF 1.2 triple terms (`Stored::Triple`) are handled in a SERIAL
+    /// (sq-t3rt) RDF 1.2 triple terms (`StoredRef::Triple`) are handled in a SERIAL
     /// second pass into the dedicated triple shard (`shards[n_leaf]`): they cannot be
     /// hash-routed (their content is their components' ids, only resolvable once the leaves
     /// are interned), so each is content-addressed by its components' already-known TEMP ids
@@ -2956,11 +2593,7 @@ impl ShardedDict {
             let reserve = |shard: &mut Dict, extra| {
                 shard.terms.reserve_exact(extra);
                 shard.table.reserve(extra, |&id| {
-                    hash_stored(
-                        &shard.terms[id as usize - 1],
-                        &shard.prefixes,
-                        &shard.datatypes,
-                    )
+                    hash_tabled(id, 0, &shard.terms, &shard.prefixes, &shard.datatypes)
                 });
             };
             if fresh {
@@ -3131,66 +2764,20 @@ impl ShardedDict {
                 .collect();
             dt_remap.push(dr);
         }
-        // Build the merged arena by MOVING each shard's Stored (only the id field remaps).
-        // The move runs PER-SHARD IN PARALLEL into disjoint slices of the target arena
-        // (offsets = the same `base` prefix sums) — at 1 B-triple scale this single pass
-        // over every distinct term was a measurable serial tail of the consolidation.
-        let total: usize = self.shards.iter().map(|s| s.terms.len()).sum();
-        let mut terms: Vec<Stored> = Vec::with_capacity(total);
-        {
-            let remap_one = |stored: Stored, pr: &[u32], dr: &[u32]| -> Stored {
-                match stored {
-                    Stored::Iri { prefix, suffix } => Stored::Iri { prefix: pr[prefix as usize], suffix },
-                    Stored::Lit { value, datatype, lang } => Stored::Lit { value, datatype: dr[datatype as usize], lang },
-                    Stored::Blank(b) => Stored::Blank(b),
-                    // (sq-t3rt) A triple term lives only in the triple shard
-                    // (`shards[n_leaf]`); its component ids are TEMP ids (leaf or earlier
-                    // nested-triple temps) — resolve each to its FINAL dense id with the same
-                    // order-preserving `remap_sharded` the perm files use. Children sort
-                    // before parents (lower base / earlier triple-shard local), so every
-                    // component's final id is already well-defined.
-                    Stored::Triple(ids) => {
-                        Stored::Triple([
-                            remap_sharded(ids[0], &base, stride),
-                            remap_sharded(ids[1], &base, stride),
-                            remap_sharded(ids[2], &base, stride),
-                        ])
-                    }
-                }
-            };
-            #[cfg(feature = "parallel")]
-            {
-                use rayon::prelude::*;
-                // Split the spare capacity into one disjoint slice per shard.
-                let mut spare: &mut [std::mem::MaybeUninit<Stored>] = &mut terms.spare_capacity_mut()[..total];
-                let mut slices: Vec<&mut [std::mem::MaybeUninit<Stored>]> = Vec::with_capacity(self.shards.len());
-                for sh in &self.shards {
-                    let (head, tail) = spare.split_at_mut(sh.terms.len());
-                    slices.push(head);
-                    spare = tail;
-                }
-                self.shards
-                    .into_par_iter()
-                    .zip(slices)
-                    .enumerate()
-                    .for_each(|(s, (sh, out))| {
-                        let (pr, dr) = (&prefix_remap[s], &dt_remap[s]);
-                        for (slot, stored) in out.iter_mut().zip(sh.terms) {
-                            slot.write(remap_one(stored, pr, dr));
-                        }
-                    });
-                // SAFETY: every one of the `total` slots was initialised exactly once above
-                // (the slices partition [0, total) and each shard fills its slice fully).
-                unsafe { terms.set_len(total) };
-            }
-            #[cfg(not(feature = "parallel"))]
-            for (s, sh) in self.shards.into_iter().enumerate() {
-                let (pr, dr) = (&prefix_remap[s], &dt_remap[s]);
-                for stored in sh.terms {
-                    terms.push(remap_one(stored, pr, dr));
-                }
-            }
-        }
+        // Join the shard arenas, MOVING their text (only the ids in each slot change).
+        //
+        // (sq-t3rt) A triple term lives only in the triple shard (`shards[n_leaf]`); its
+        // component ids are TEMP ids (leaf or earlier nested-triple temps) — resolve each to its
+        // FINAL dense id with the same order-preserving `remap_sharded` the perm files use.
+        // Children sort before parents (lower base / earlier triple-shard local), so every
+        // component's final id is already well-defined.
+        let renumber: Vec<Renumber> = prefix_remap
+            .iter()
+            .zip(&dt_remap)
+            .map(|(prefixes, datatypes)| Renumber { prefixes, datatypes })
+            .collect();
+        let shards = self.shards.into_iter().map(|sh| sh.terms).collect();
+        let terms = TermArena::concat(shards, &renumber, |id| remap_sharded(id, &base, stride));
         let prefix_ids = uni_prefixes.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
         let datatype_ids = uni_dts.iter().enumerate().map(|(i, d)| (d.as_str().into(), i as u32)).collect();
         let merged = Dict { prefixes: uni_prefixes, prefix_ids, datatypes: uni_dts, datatype_ids, terms, ..Default::default() };
@@ -3314,8 +2901,8 @@ mod tests {
         assert_eq!(t.predicate, NamedNode::new_unchecked("http://ex/p"));
         assert_eq!(t.object, int("7"));
 
-        // The same fail-closed behaviour must hold after compaction (the blob record path).
-        let d = d.into_blob();
+        // The same fail-closed behaviour must hold through a shared base.
+        let d = d.fork();
         let Term::Triple(t) = d.term(bad_subj) else { panic!("expected a triple term") };
         assert_eq!(t.subject, oxrdf::BlankNode::new_unchecked(OOR_TRIPLE_SUBJECT).into());
     }
@@ -3355,11 +2942,11 @@ mod tests {
             );
 
             // (2) Round-trip the SAME raw slot through the dictionary and materialise it
-            //     (the `oxrdf::Term` path). Both the in-arena and compacted-blob records must
+            //     (the `oxrdf::Term` path). Both the arena and shared-base records must
             //     agree with the split.
             let mut d = Dict::new();
             let id = d.intern_lit("v", xsd::STRING.as_str(), Some(slot));
-            for d in [d.clone(), d.clone().into_blob()] {
+            for d in [d.clone(), d.fork()] {
                 // The stored slot is preserved verbatim (the fast path reads exactly this).
                 let TermParts::Lit { lang: Some(stored), .. } = d.term_parts(id) else {
                     panic!("expected a lang literal for slot {slot:?}");
@@ -3529,47 +3116,29 @@ mod tests {
         }
     }
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn short_iri_suffixes_share_the_term_slot_and_match_boxed_records() {
-        assert_eq!(std::mem::size_of::<Stored>(), 40);
-        let mut d = Dict::with_capacity(128);
+    fn every_storage_mode_writes_the_same_records() {
+        let mut d = Dict::new();
         for prefix in ["http://ex/", "http://other/#"] {
-            d.intern_prefix(prefix);
-            for suffix in (0..=40)
-                .map(|n| "x".repeat(n))
-                .chain(["猫".repeat(9), format!("{}é", "x".repeat(26))])
-            {
+            for suffix in (0..=40).map(|n| "x".repeat(n)).chain(["猫".repeat(9), format!("{}é", "x".repeat(10))]) {
                 let iri = format!("{prefix}{suffix}");
-                let before = d.heap_bytes();
                 let id = d.intern_iri(&iri);
-                let slot = &d.terms[(id - 1) as usize];
-                let start = std::ptr::from_ref(slot).addr();
-                let range = start..start + std::mem::size_of_val(slot);
-                let StoredRef::Iri { suffix: stored, .. } = d.record(id) else {
-                    panic!()
-                };
-                assert_eq!(stored, suffix);
-                let inline = suffix.len() <= 27;
-                assert_eq!(range.contains(&stored.as_ptr().addr()), inline, "{iri}");
-                assert_eq!(
-                    d.heap_bytes() - before,
-                    if inline { 0 } else { suffix.len() }
-                );
                 assert_eq!(d.intern_iri(&iri), id);
+                d.intern_lit(&suffix, prefix, None);
+                d.intern_lit(&suffix, oxrdf::vocab::rdf::LANG_STRING.as_str(), Some("en"));
+                d.intern_blank(&suffix);
             }
         }
-
-        // The legacy reader retains the checked, boxed strings from the file.
         let mut bytes = Vec::new();
         d.write_compact(&mut bytes).unwrap();
-        let boxed = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
-        for dict in [&boxed, &d.fork().compacted(), &d.into_blob()] {
+        let read = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
+        let (rebuilt, _) = d.clone().rebuild_filtered(|_| true);
+        for dict in [&read, &rebuilt, &d.fork(), &d.fork().compacted(), &d.clone().into_blob()] {
             let mut actual = Vec::new();
             dict.write_compact(&mut actual).unwrap();
             assert_eq!(actual, bytes);
-            for id in 1..=boxed.len() as Id {
-                let term = boxed.term(id);
+            for id in 1..=d.len() as Id {
+                let term = d.term(id);
                 assert_eq!(dict.term(id), term);
                 assert_eq!(dict.lookup(&term), id);
             }
@@ -3608,37 +3177,26 @@ mod tests {
     }
 
     #[test]
-    fn filtered_rebuild_moves_arena_records_and_filters_metadata() {
+    fn filtered_rebuild_drops_dead_records_and_metadata() {
         let mut d = Dict::new();
-        // Use a boxed suffix so its allocation can be tracked across the move.
         let kept_iri = Term::NamedNode(NamedNode::new_unchecked(
             "http://keep.example/a-long-suffix-with-its-own-allocation",
         ));
         let dead_iri = Term::NamedNode(NamedNode::new_unchecked("http://dead.example/b"));
         let kept_lit = Term::Literal(Literal::new_typed_literal("1.5", xsd::DECIMAL));
         let dead_lit = Term::Literal(Literal::new_typed_literal(
-            "gone",
+            "gone".repeat(100),
             NamedNode::new_unchecked("http://dead.example/type"),
         ));
         let kept_blank = Term::BlankNode(oxrdf::BlankNode::new_unchecked("kept"));
-        let kept_iri_id = d.intern(&kept_iri);
         let dead_iri_id = d.intern(&dead_iri);
-        let kept_lit_id = d.intern(&kept_lit);
+        let kept_iri_id = d.intern(&kept_iri);
         let dead_lit_id = d.intern(&dead_lit);
+        let kept_lit_id = d.intern(&kept_lit);
         let kept_blank_id = d.intern(&kept_blank);
         let old_len = d.len();
 
-        // Raw payload pointers prove the arena path MOVES the compact Boxes instead of
-        // reconstructing Terms (which would allocate new suffix/value strings).
-        let kept_suffix_ptr = match d.record(kept_iri_id) {
-            StoredRef::Iri { suffix, .. } => suffix.as_ptr(),
-            _ => panic!("kept IRI did not have an IRI record"),
-        };
-        let kept_value_ptr = match d.record(kept_lit_id) {
-            StoredRef::Lit { value, .. } => value.as_ptr(),
-            _ => panic!("kept literal did not have a literal record"),
-        };
-
+        let before = d.heap_bytes();
         let (rebuilt, remap) =
             d.rebuild_filtered(|id| id == kept_iri_id || id == kept_lit_id || id == kept_blank_id);
 
@@ -3660,22 +3218,11 @@ mod tests {
         assert_eq!(rebuilt.prefix_ids.len(), 1);
         assert_eq!(rebuilt.datatypes.len(), 1);
         assert_eq!(rebuilt.datatype_ids.len(), 1);
-        match rebuilt.record(1) {
-            StoredRef::Iri { suffix, .. } => {
-                assert!(std::ptr::eq(suffix.as_ptr(), kept_suffix_ptr));
-            }
-            _ => panic!("rebuilt IRI did not have an IRI record"),
-        }
-        match rebuilt.record(2) {
-            StoredRef::Lit { value, .. } => {
-                assert!(std::ptr::eq(value.as_ptr(), kept_value_ptr));
-            }
-            _ => panic!("rebuilt literal did not have a literal record"),
-        }
+        assert!(rebuilt.heap_bytes() < before - 400, "the dropped text is still held");
     }
 
     #[test]
-    fn filtered_rebuild_from_blob_retains_nested_triple_dependencies() {
+    fn filtered_rebuild_of_a_fork_retains_nested_triple_dependencies() {
         let mut d = Dict::new();
         let inner = triple(
             "http://ex/a",
@@ -3690,7 +3237,7 @@ mod tests {
         let old_len = d.len();
 
         // Select ONLY the outer triple. Its leaves and nested triple are implicit survivors.
-        let (rebuilt, remap) = d.into_blob().rebuild_filtered(|id| id == outer_id);
+        let (rebuilt, remap) = d.fork().rebuild_filtered(|id| id == outer_id);
         let new_outer = remap[(outer_id - 1) as usize];
         let new_inner = remap[(inner_id - 1) as usize];
         assert_ne!(new_outer, NO_ID);
@@ -3760,13 +3307,13 @@ mod tests {
     }
 
     #[test]
-    fn triple_terms_survive_blob_compaction() {
+    fn triple_terms_survive_fork_compaction() {
         let mut d = Dict::new();
         let inner = triple("http://ex/a", "http://ex/b", int("7"));
         let outer = triple("http://ex/x", "http://ex/p", inner.clone());
         let plain = Term::NamedNode(NamedNode::new_unchecked("http://ex/other"));
         let ids = [d.intern(&outer), d.intern(&inner), d.intern(&plain)];
-        let d = d.into_blob();
+        let d = d.fork().compacted();
         assert_eq!(d.term(ids[0]), outer);
         assert_eq!(d.term(ids[1]), inner);
         assert_eq!(d.term(ids[2]), plain);
@@ -3862,8 +3409,8 @@ mod tests {
         for n in [1, 3, 16] {
             for pair in [
                 [first.clone(), second.clone()],
-                [first.clone().into_blob(), second.fork()],
-                [first.fork(), second.clone().into_blob()],
+                [first.fork().compacted(), second.fork()],
+                [first.fork(), second.fork().compacted()],
             ] {
                 let [a, mut b] = pair;
                 b.intern_lit("late", "urn:type", None);
@@ -4272,6 +3819,8 @@ mod tests {
         let outer = triple("http://ex/x", "http://ex/p", inner.clone());
         let local_outer = partial.intern(&outer);
         let remap = global.merge_remap(&partial);
+        // A partial that shares its base has the same terms.
+        assert_eq!(global.merge_remap(&partial.fork()), remap);
         let gid = remap[(local_outer - 1) as usize];
         assert_eq!(global.term(gid), outer);
         assert_eq!(global.lookup(&outer), gid);

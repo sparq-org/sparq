@@ -122,7 +122,7 @@ pub struct Suite {
 /// FLOORS — keep each in lock-step with its enforcer (the guard test checks the
 /// crate-test ones against source):
 /// * SPARQL  1229  — `ci.yml` job `conformance` (`RATCHET=1229`).
-/// * inference 1967 — `ci.yml` job `inference-conformance` (`RATCHET=1967`).
+/// * inference 1969 — `ci.yml` job `inference-conformance` (`RATCHET=1969`).
 ///
 /// sq-z1xv8 — every floor whose ENFORCING runner lives in another crate
 /// (SHACL core/SPARQL, both OGC GeoSPARQL lanes, Solid WAC/ACP parity + the two
@@ -441,7 +441,7 @@ pub const SUITES: &[Suite] = &[
         family: "W3C RDF Semantics + OWL + N3",
         runner: Runner::InferenceBinary,
         ci_job: "inference-conformance",
-        ratchet_floor: 1967,
+        ratchet_floor: 1969,
         floor_basis: "pass + documented divergence",
         note: "reasoning suites run against sparq-reason, plus the Turtle oracle",
     },
@@ -1338,8 +1338,9 @@ pub const SUITES: &[Suite] = &[
         ci_job: "inference-conformance",
         // sq-pbz04.2.10 — RAISED 51 → 67: ABox graduation (16 tests pass
         // via realize_graph + augment_equivalent_properties); rbox + cdomain + abox now
-        // all on in the el-suite CI lane (full shipped feature set).
-        ratchet_floor: 67,
+        // all on in the el-suite CI lane (full shipped feature set). 67 → 72 with the move
+        // to the W3C-hosted export, which selects more rows (no classifier change).
+        ratchet_floor: 72,
         floor_basis: "pass — classifier + ABox realiser compute the expected outcome (sparq \
                       EXTENSION over the EL fragment implemented, NOT a full-OWL-2-EL-conformance \
                       claim)",
@@ -1349,9 +1350,10 @@ pub const SUITES: &[Suite] = &[
                each premise classified through classify_graph (TBox closure) then realize_graph \
                (ABox rows + inconsistency verdict), then consistency / inconsistency / positive- \
                / negative-entailment via the shared bnode-homomorphism check (output-vocabulary \
-               completions: datatypes + equivalentClass + equivalentProperty); the 11 audited \
+               completions: datatypes + equivalentClass + equivalentProperty); the 15 audited \
                permanent divergences (property-chain ABox / reflexive property / annotation \
-               propagation / equivalentProperty extraction / unionOf / bottomDataProperty / \
+               propagation / equivalentProperty extraction / unionOf / anonymous individuals / \
+               bottomDataProperty / \
                FunctionalProperty) are reported separately, never faked as passes",
     },
     // sq-pbz04.4.5 (epic sq-pbz04.4) — the OWL 2 DIRECT-SEMANTICS arm's two
@@ -1383,7 +1385,7 @@ pub const SUITES: &[Suite] = &[
             feature: "dl-direct",
         },
         ci_job: "inference-conformance",
-        ratchet_floor: 93,
+        ratchet_floor: 101,
         floor_basis: "positive-tag membership passes, EXACT-pinned (sparq EXTENSION over the \
                       L1/L2 ALCH-fragment checker — scoped fragment, NOT full OWL 2 DL and NOT \
                       a W3C ProfileIdentificationTest conformance claim); re-pinned by \
@@ -1394,7 +1396,8 @@ pub const SUITES: &[Suite] = &[
                       old opaque-datatype reading); re-pinned by sq-pbz04.4.8 (L1 built-in \
                       fixed-extension property refusal: -1, 94 -> 93 — the \
                       New-Feature-BottomObjectProperty-001 EL profile row, whose premise uses \
-                      owl:bottomObjectProperty, now refuses extraction and honestly abstains)",
+                      owl:bottomObjectProperty, now refuses extraction and honestly abstains); re-pinned to 101 when \
+                      the corpus pin moved to the W3C-hosted export (no checker change)",
         note: "EXTENSION ratchet — the DIRECT-arm ProfileIdentificationTest cases whose \
                POSITIVE test:profile tags the L2 syntactic checker reproduces through the \
                REAL fail-closed L1 extraction + grammar walk; abstentions are never passes. \
@@ -1404,7 +1407,7 @@ pub const SUITES: &[Suite] = &[
                a SEPARATE lane (sq-pbz04.4.16): the export's owl:NegativePropertyAssertion \
                profile negations refuted where L2 can (134 after sq-pbz04.4.8 moved four \
                built-in-property rows out of the checkable set into honest extraction \
-               abstention), with an honest measured In-gap (181 of 315 checkable) where axiom-grammar membership \
+               abstention), with an honest measured In-gap (173 of 307 checkable) where axiom-grammar membership \
                over the ALCH shadow cannot refute full-profile membership (deferred \
                restrictions); species assertions remain unchecked (documented)",
     },

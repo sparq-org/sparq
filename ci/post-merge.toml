@@ -434,6 +434,12 @@ paths = [
   "crates/sparq-kb/shapes/**",
   ".beads/**",
   "skills/**",
+  # What `ingest_pkg.py --tree` describes besides the skills.
+  "research/**",
+  "Cargo.toml",
+  "crates/*/Cargo.toml",
+  "crates/*/README.md",
+  "bench/conformance-scoreboard.generated.json",
 ]
 
 [[suite]]
@@ -535,6 +541,21 @@ paths = [
   "bench/qlever-olympics/**",
   "scripts/ci-free-disk.sh",
   ".github/workflows/asan.yml",
+]
+
+[[suite]]
+workflow = "miri.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".config/nextest.toml",
+  "scripts/miri_classify_verdict.py",
+  ".github/workflows/miri.yml",
 ]
 
 [[suite]]

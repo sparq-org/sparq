@@ -37,6 +37,7 @@ pub fn canonicalize_nquads_bounded(
     if input.len() > limits.max_input_bytes {
         return Err(capacity("canonical input byte capacity"));
     }
+    crate::check_nesting(input)?;
     let mut quads = Vec::new();
     for quad in NQuadsParser::new().for_slice(input.as_bytes()) {
         if quads.len() == limits.max_quads {

@@ -16,9 +16,11 @@ ONE place decides two things, in this order:
      finding there rather than a silent narrowing here. (`ci_select.py` keeps its wider
      trigger table unchanged — every other workflow reads it.)
   2. TIER. `full` for the audited `_FULL_TIER` crate list below and for every
-     uncertainty; `quick` otherwise. `quick` tests the directly changed crates and
-     `full` tests their reverse closure within the shared suite. A repeat of a green
-     pull-request run keeps full Clippy but can run quick tests on the new merge.
+     uncertainty; `quick` otherwise. Both test the directly changed crates. `full` adds
+     their slow list, Clippy of every dependent, and the tests of the `WITNESSES` that
+     depend on the change; a shared input or an uncertainty tests the whole set. The
+     other dependents' tests run on main (ci-main.yml). A repeat of a green pull-request
+     run keeps full Clippy but can run quick tests on the new merge.
 
 EVERY UNCERTAINTY TAKES `everything()`: a constant set that needs no cargo metadata — a
 set narrowed through a dependency graph we have just said we do not trust would be a check
@@ -62,6 +64,11 @@ NEXTEST_TODAY = {*CORE_CRATES, "sparq-reason"}
 #: These crates have their own commands outside the shared nextest and doctest legs.
 PROOF_CRATES = {"sparq-zkrdf", "sparq-zk-exact"}
 DEDICATED = {"sparq-merkle-suite", *PROOF_CRATES}
+#: A full run tests these too when they depend on the changed crates. The access decisions
+#: rest on limits and orders of the crates below them, and a wrong decision exposes data, so
+#: it must not wait for main's run. Every other dependent is compiled by Clippy here and
+#: tested on main.
+WITNESSES = {"sparq-solid"}
 #: EVERY crate this check can run anything for. The whole set, as a CONSTANT: every
 #: fallback needs an affected set without asking cargo for the dependency graph — either
 #: because the graph is what failed, or because the change is exactly the case where the
@@ -191,6 +198,7 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-parse/**", "compressed result frames decoded from untrusted bytes"),
     ("crates/sparq-jsonld/**", "the JSON-LD document pipeline"),
     ("crates/sparq-shaclc/**", "the SHACL compact-syntax parser"),
+    ("crates/sparq-n3-patch/**", "the parser and solver for patches clients send to both servers"),
     ("crates/sparq-terse/**", "the shorthand transpiler that emits SPARQL"),
     # -- what carries bytes to and from somewhere else -------------------------
     ("crates/sparq-http3/**", "the HTTP/3-over-QUIC transport bridge"),
@@ -360,11 +368,18 @@ class Plan:
     paths: list[str] | None = None
     all_proofs: bool = False  # Also test proof crates that did not change.
     repeat_of: int | None = None  # First success of this run.
+    #: A shared input or an uncertainty: which crates depend on the change is not known, so
+    #: every crate of the set is tested.
+    whole: bool = False
 
     @property
     def scope(self) -> list[str]:
-        """The crates this plan may test: the closure in `full`, the diff in `quick`."""
-        return self.affected if self.tier == "full" else self.changed
+        """The crates this plan may test: the diff, and in `full` also its witnesses."""
+        if self.whole:
+            return self.affected
+        if self.tier == "full":
+            return sorted({*self.changed, *(WITNESSES & set(self.affected))})
+        return self.changed
 
     def touches(self, prefixes: tuple[str, ...]) -> bool:
         """Does the diff reach one of `prefixes`? An unknown diff reaches everything."""
@@ -385,7 +400,8 @@ def _whole_set(reason: str, names: set[str], touched: set[str], *, proofs: bool)
         deferred = sorted(PROOF_CRATES.intersection(affected) - touched)
         if deferred:
             reason += f" (proof suites left to main for {', '.join(deferred)})"
-    return Plan("full", True, reason, keep(NEXTEST_TODAY), affected, all_proofs=proofs)
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), affected, all_proofs=proofs,
+                whole=True)
 
 
 def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
@@ -631,11 +647,9 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     full_build = p.tier == "full" or p.repeat_of is not None
     linted = NEXTEST_TODAY | PROOF_CRATES if full_build else NEXTEST_TODAY
     clippy = sorted((set(p.affected) & linted) | set(p.changed)) if p.rust else []
-    # nextest: the closure within today's set on `full`, the changed crates on `quick`.
+    # nextest: the changed crates, and on `full` the rest of the scope within today's set.
     # The crates with a command line of their own are left off both.
-    tested = set(p.changed) - DEDICATED
-    if p.tier == "full":
-        tested |= set(p.affected) & NEXTEST_TODAY
+    tested = (set(p.changed) - DEDICATED) | (scope & NEXTEST_TODAY)
     packages = sorted(tested)
     if p.tier == "full" and packages:
         # `--profile ci` runs the slow list; those binaries fork real processes and have

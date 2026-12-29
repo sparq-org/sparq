@@ -19,6 +19,7 @@ enum Side {
 enum Class {
     Term(usize),
     Number(Fr),
+    DateTime(Fr),
     Comparable(Fr, Fr),
 }
 
@@ -38,9 +39,8 @@ type Facts = BTreeMap<(Binding, Side, Class), BTreeSet<usize>>;
 fn class(x: &Cell, id: usize) -> Class {
     match (x.kind.value(), x.value.value()) {
         (Ok(_), Ok(value)) if known(x.numeric()) => Class::Number(value),
-        (Ok(kind), Ok(value)) if known(x.comparable(x, &Bit::TRUE)) => {
-            Class::Comparable(kind, value)
-        }
+        (Ok(_), Ok(value)) if known(x.date_time()) => Class::DateTime(value),
+        (Ok(kind), Ok(value)) if known(x.comparable(x)) => Class::Comparable(kind, value),
         _ => Class::Term(id),
     }
 }

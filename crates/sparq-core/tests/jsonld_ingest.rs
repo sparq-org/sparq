@@ -346,6 +346,15 @@ fn a_loader_supplies_contexts_by_url() {
     );
     assert!(load("urn:other", &One).unwrap_err().contains("no urn:other"));
     assert!(load("urn:c", &NoopLoader).is_err());
+    // The dataset loader keeps the graph that the other one folds.
+    let doc = r#"{"@context":"urn:c","@id":"g","@graph":[{"@id":"s","p":1}]}"#;
+    let base = Some("http://ex/d/");
+    let dataset = Graph::load_jsonld_dataset_with_loader(doc, base, &One).unwrap();
+    assert_eq!((dataset.len(), dataset.named().len()), (0, 1));
+    assert_eq!(dataset.named()[0].0.to_string(), "<http://ex/d/g>");
+    assert_eq!(dataset.named()[0].1.len(), 1);
+    assert_eq!(Graph::load_jsonld_with_loader(doc, base, &One).unwrap().len(), 1);
+    assert!(Graph::load_jsonld_dataset_with_loader(doc, None, &NoopLoader).is_err());
     // The document itself is not loaded by URL.
     let string = Graph::load_jsonld_with_loader(r#""urn:c""#, None, &One);
     assert!(string.unwrap().is_empty());

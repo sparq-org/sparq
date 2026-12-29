@@ -202,7 +202,7 @@ Under this suite #col("COL-13") step 2 and #col("COL-39") admit only this encodi
 
 == Proof method entry <sec-pqx-entry>
 
-#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v14` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
+#rid("PQX-11") The entry MUST carry the method IRI, the `parameters` of #exact("EXACT-3") with the profile `algebra-bn254-v15` and as `verificationKey` the 32-byte key digest of #rref("PQX-17") for the shape of the request. It MUST omit `pseudonym`, `signedStatus` and `dataConditions`. The method IRI distinguishes the relations.
 
 == Issuer keys in requests <sec-pqx-keys>
 
@@ -575,10 +575,10 @@ Inputs: COL A.2 with the birth date `"2009-05-23"^^xsd:date` and the added tripl
   [#rref("PQX-7") digest],[`717aebeb4c5e62eef70995508c607d333c16edb255689525f8fa1b7c85e74aa8`],
   [SHA of the state signature],[`19a61b6c1b6f0f05c1f684c62384f3bf68bf461e1edcc6e7f6e334c3dd82efd7`],
   [K],[`1697c21cdeb3f6e6554b480115f0476e5b519fbe2e9eb67c7f8d8b0fb29cca04`],
-  [Ctx],[`4467e8cac26c98fd0191e36ce716f2682b6048e5773cf5ba795ad624dab9200b`],
+  [Ctx],[`d61911f0330e811756b0445b388ab5c2e8f2d27cb0cde77bf8aa35c4590ea448`],
   [auth₀ (class 1, scope 0, `sel=1`)],[`1622686d3ea4d2d1eea45f4c58b815bd11eb4d4783d8fb799be1d64762cd980a`],
-  [Binding word b],[`282f737150dcf081734f73211ae783ccb0ba709fe4f904fd4693d0e04c0e6c16`],
-  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`fcb60757f3ca15dbd7c1891080336dc6ae735e12d3cea83d8c05592c85c9ac84`],
+  [Binding word b],[`033582ff9a26efbf3f9e128a94f0dd21df700fa5338775be6bb07f02f6edfe5c`],
+  [SHA of the `le` encodings of the 88 inputs `b,0,0,1,20090523,0,(kw,root,1,1,0)×16,1,K`],[`aac5526b2118eb2ddccc063a7393e9eb14ea2513ba17b3b4322b21a46b07dbdd`],
   [s (from the holder seed)],[`02f3365948b901d2f76c0900a86bf401531f0dfd2c0c1f1158f9330610a885e3`],
   [Holder key],[`f8580c001183d560e1b1faa9fe616d7ad16821fac2dac2c9621ffff6f6f6babba835bf0de`],
   [List SHA (5,103 bytes)],[`24d452d4c8a742745ef17d47c0e60bd58150221515a6c2e14914b07d588f6806`],
@@ -594,11 +594,11 @@ This shape gives these values at the revision of #cite("ENGINE").
   [n, v, ℓ, n′, v′],[7,077, 7,152, 88, 3,733, 3,808],
   [Compilation],[Candidate PF. Pass P removes nothing, pass F matches 1,672 times. `η_D=1`, `η_E=0`, δ=6, f=4, g=5],
   [`m₀`, M, coefficient table length],[12, 12, 1,723],
-  [Circuit hash],[`ca0fb17e86e2f77915ae03a5b94fff6eca5d20f4176077c0d7b395db23a6d2ee`],
+  [Circuit hash],[`ae8027584f3f6d34e6dba500d24f975f6607c123eef26b031fe109a8860c37ea`],
   [`params`],[`04000000030000000000000002000000000000009a9999999999a93f02`],
   [cfg (6,101 bytes), SHA of cfg],[`d23efba57c53346bd110de8d206c469b6f6a421618f86e42385ab28fc61b7d96`],
-  [Key digest],[`ef47281365be937fd7c330d6d8d6b0dbf10f7b06f3136b5085f20b20a6b51d7d`],
-  [Protocol identifier],[`f258bfe1cbffed833d002dad93e389e8a8ca5a41a4e968a92671a81ef541bb12` `7db5876b1d1e0e16f414c19f5c3c6c6f93fe72cb81baf3035a2cb145b62aa617`],
+  [Key digest],[`e3c10b3f395b3e1bf023f76115c7c3638e2d9221e55a4b636f906a44e2bf7805`],
+  [Protocol identifier],[`908ca7680750aa49efc021b315320c07731c2912494eaa55d2c213be9b64ce3b` `6e9a980977f854e736b1d3992f971d9d2bc2dec2aa8562d6b51af06a574bf0f4`],
   [q, c, W, t per commitment],[Witness (67, 8, 8192, 1), round 1 (45, 4, 8192, 1), final (45, 1, 8192, 2), masks (63, 2, 16384, 1)],
   [R, Σsⱼ, Σoⱼ, F, K, B],[2, 26, 2, 128, 847, 1,889],
   [N, Hmax, total],[34,912, 90,304, 125,224 bytes],
@@ -654,7 +654,7 @@ This section is non-normative.
 
 This section is non-normative.
 
-The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT.
+The initial draft dates from 24 December 2026. On 28 December 2026 the method moved to version 2 of the exact method. On 29 December 2026 it took the profile `algebra-bn254-v14` with the sort keys and selections of EXACT, and then `algebra-bn254-v15` with its comparisons.
 
 = References <sec-pqx-refs>
 

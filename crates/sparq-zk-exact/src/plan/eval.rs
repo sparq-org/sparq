@@ -1,5 +1,7 @@
 //! Run the same program with constant field elements for the holder and with
 //! allocated wires for synthesis. Only shape data controls loop bounds.
+#[cfg(test)]
+mod comparisons;
 mod directory;
 mod expressions;
 mod filter;
@@ -157,25 +159,15 @@ impl Cell {
             sure: true,
         })
     }
-    fn comparable(&self, b: &Self, live: &Bit) -> Result<Bit> {
-        // The two signed instant keys share the same millisecond bias.
-        // With one missing zone both endpoints of the uncertainty
-        // interval are indeterminate, including for equality.
-        let mixed =
-            (self.is(DATETIME)? & b.is(LOCAL_TIME)?) | (self.is(LOCAL_TIME)? & b.is(DATETIME)?);
-        let delta = (live & &mixed).select(&(&self.value - &b.value), &constant(0))?;
-        let sign = (&delta + Fr::from(1u128 << 64)).bounded_bits(65)?;
-        let distance = sign[64].select(&delta, &(constant(0) - &delta))?;
-        let outside = (distance + Fr::from((1u128 << 64) - 50_400_001)).bounded_bits(65)?;
-        Ok((&mixed & &outside[64])
-            | (self.numeric()? & b.numeric()?)
-            | (self.kind.is_eq(&b.kind)?
-                & (self.is(DATE)?
-                    | self.is(DATETIME)?
-                    | self.is(LOCAL_TIME)?
-                    | self.is(BOOL)?
-                    | self.is(STRING)?
-                    | self.short_language()?)))
+    fn date_time(&self) -> Result<Bit> {
+        Ok(self.is(DATETIME)? | self.is(LOCAL_TIME)?)
+    }
+    fn comparable(&self, b: &Self) -> Result<Bit> {
+        // Both instant keys already count milliseconds from the same epoch.
+        // A missing time zone denotes UTC in expressions.
+        Ok((self.numeric()? & b.numeric()?)
+            | (self.date_time()? & b.date_time()?)
+            | (self.kind.is_eq(&b.kind)? & (self.is(DATE)? | self.is(BOOL)? | self.is(STRING)?)))
     }
     fn lt(&self, b: &Self, live: &Bit) -> Result<Bit> {
         // Issued comparison keys have magnitude below 2^125.
@@ -189,23 +181,18 @@ impl Cell {
         if matches!(cmp, Comparison::Same) {
             return Ok(Truth(both, same));
         }
-        let valid = self.comparable(b, live)?;
-        let active = live & &both;
+        let valid = self.comparable(b)?;
         if matches!(cmp, Comparison::Eq) {
             let resource = self.is(IRI)? | self.is(BLANK)? | b.is(IRI)? | b.is(BLANK)?;
-            let text = ((self.is(STRING)? | self.is(LONG)?) & (b.is(STRING)? | b.is(LONG)?))
-                | self.is(LANG_LONG)?
-                | self.short_language()?
-                | b.is(LANG_LONG)?
-                | b.short_language()?;
-            let disjoint = (self.is(DATE)? & (b.is(DATETIME)? | b.is(LOCAL_TIME)?))
-                | (b.is(DATE)? & (self.is(DATETIME)? | self.is(LOCAL_TIME)?));
-            let durations = self.is(DURATION)? & b.is(DURATION)?;
+            // Only distinct literal terms involving an unrecognized datatype
+            // give an error. Long and language-tagged strings use identity.
+            let unknown = self.is(OTHER)? | self.is(DURATION)? | b.is(OTHER)? | b.is(DURATION)?;
             return Ok(Truth(
-                both & (&valid | resource | text | disjoint | durations | &same),
+                both & (&same | resource | !unknown),
                 same | (valid & self.value.is_eq(&b.value)?),
             ));
         }
+        let active = live & &both;
         // A long string opposite another family, such as a number, is an
         // expression error. Text against text needs a lexical key, which a
         // long string does not carry, so such a pair has no accepted answer.

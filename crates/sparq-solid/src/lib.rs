@@ -203,7 +203,7 @@ fn wrap_read(sparql: &str) -> Result<PreparedQuery, String> {
     #[cfg(not(feature = "legacy-union-default-graph"))]
     let rewrite = rewrite::Rewrite::OptIn;
     #[cfg(feature = "legacy-union-default-graph")]
-    let rewrite = rewrite::Rewrite::Union;
+    let rewrite = rewrite::Rewrite::UnionOrOptIn;
     rewrite.prepare(sparql)
 }
 
@@ -2377,8 +2377,8 @@ impl PodStore {
     /// [`UNION_DEFAULT_GRAPH_IRI`]), which makes the default graph the union of the
     /// authorized named graphs FOR THAT REQUEST ONLY. `COUNT(*)` counts a triple once for each
     /// of those graphs that has it. The opt-in **`legacy-union-default-graph`**
-    /// feature (OFF by default) uses a union default and leaves the reserved IRI
-    /// uninterpreted. With the explicit union opt-in, `FROM NAMED` limits only the
+    /// feature (OFF by default) uses a union default for queries without the reserved
+    /// IRI too. With the explicit union opt-in, `FROM NAMED` limits only the
     /// query's `GRAPH` patterns. The reserved IRI in `FROM NAMED` is ignored.
     ///
     /// # Errors

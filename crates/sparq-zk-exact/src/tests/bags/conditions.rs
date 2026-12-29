@@ -434,7 +434,9 @@ fn tagged_text_and_opaque_operands() {
             &format!("<urn:s> <urn:payments:p> \"{s}\"@en .\n"),
         )
     };
-    check(&r, &[&tagged("six bytes")]);
+    let p = check_expressions(&r, &tagged("six bytes"));
+    assert!(!p.statement.answer);
+    assert!(valid(&local(r.shape().unwrap()), p));
     outside(&r, &[&tagged("thirteenbytes")], ShortText);
     let r = admitted(
         "ASK { ?s <https://w3id.org/security#publicKeyMultibase> ?k FILTER(?k < 'm') }",
