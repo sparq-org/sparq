@@ -318,6 +318,7 @@ jobs:
           bash scripts/tests/test_js_sbom_external_devdep.sh
           python3 scripts/tests/test_ci_native_composition_paths.py
           python3 scripts/tests/test_ci_fast_concurrency.py
+          python3 scripts/tests/test_ci_new_failure.py
           python3 scripts/check-nextest-slow-list.py --self-test
           python3 scripts/check-nextest-slow-list.py
           python3 scripts/tests/test_main_health.py
