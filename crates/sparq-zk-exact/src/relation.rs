@@ -1,5 +1,6 @@
 use crate::{
     admission::Shape,
+    joint::tape::{expose, mark, Part},
     r1cs::*,
     statement::{policy_tag, Statement, BASES, DATASET},
     status::{self, Path},
@@ -8,7 +9,7 @@ use ark_bn254::Fr;
 use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_ff::PrimeField;
-use ark_r1cs_std::prelude::*;
+use ark_r1cs_std::{fields::fp::AllocatedFp, prelude::*};
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
     schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
@@ -216,6 +217,10 @@ pub struct Relation {
     pub slots: Vec<Slot>,
     pub blinder: Scalar,
     pub pseudonym: crate::pseudonym::Opening,
+    /// The signed digests that several holders agreed on. A value for a slot
+    /// replaces the digest computed from it, and the program is left out. The
+    /// constraints of the rest do not change.
+    pub agreed: Option<Vec<Fr>>,
 }
 
 impl Relation {
@@ -225,6 +230,7 @@ impl Relation {
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
             pseudonym: Default::default(),
+            agreed: None,
         }
     }
 }
@@ -276,6 +282,7 @@ struct Prior {
 impl ConstraintSynthesizer<Fr> for Relation {
     fn generate_constraints(self, cs: Cs) -> Result<()> {
         let x = &self.statement;
+        mark(&cs, Part::Public);
         let public = x.inputs().allocate(&cs)?;
         let alloc = |v| private(&cs, v);
         let pair =
@@ -312,7 +319,9 @@ impl ConstraintSynthesizer<Fr> for Relation {
         let mut answer = Bit::FALSE;
         let zero = constant(0);
         for slot in &self.slots {
+            mark(&cs, Part::Public);
             let live = boolean(slot.selected)?;
+            mark(&cs, Part::Slot(prior.len()));
             let off = !&live;
             if let Some(prev) = prior.last() {
                 live.conditional_enforce_equal(&Bit::FALSE, &!&prev.live)?;
@@ -474,7 +483,11 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(status);
             signed.push(subject_date);
             signed.extend(roots);
-            let message = sponge(&signed)?;
+            let mut message = sponge(&signed)?;
+            let agreed = self.agreed.as_ref().and_then(|a| a.get(prior.len()));
+            if let (Some(&value), Wire::Var(own)) = (agreed, &message) {
+                message = Wire::Var(AllocatedFp::new(Some(value), own.variable, own.cs.clone()));
+            }
             if x.shape.linkable {
                 live.enforce_equal(&Bit::TRUE)?;
                 // Reveal the same signed digest used by the dataset commitment.
@@ -517,12 +530,18 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 holder,
             });
         }
+        mark(&cs, Part::Public);
         let _ = (&n - &public.minimum).to_bits_le_with_top_bits_zero(3)?;
         let live = prior.iter().map(|p| p.live.clone()).collect::<Vec<_>>();
         let d = dataset(x.shape.message_domain(), &n, &live, &messages)?;
         if let Some(plan) = &x.shape.program {
             // The digest covers every signed table that `open` read.
-            answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+            mark(&cs, Part::Program);
+            if self.agreed.is_none() {
+                answer = plan.enforce(&cs, &mut db, &x.release, &public.release, &d)?;
+                expose(&cs, |out, row| out.answer = row(&answer.clone().into()));
+            }
+            mark(&cs, Part::Public);
         }
         let bits = d.to_bits_le()?;
         // Any integer representative of the blinder commits to the same K.

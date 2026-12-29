@@ -3,6 +3,7 @@
 
 mod admission;
 mod artifacts;
+pub mod joint;
 mod plan;
 mod prover;
 mod pseudonym;
@@ -103,6 +104,8 @@ pub enum Error {
     Replay,
     Store,
     Encoding,
+    /// Another computing party disagrees, sent bad data or went away.
+    Peer,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 impl From<ark_relations::gr1cs::SynthesisError> for Error {

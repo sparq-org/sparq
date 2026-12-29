@@ -525,6 +525,19 @@ impl Statement {
     pub fn public(&self) -> Vec<Fr> {
         self.inputs().instance()
     }
+
+    /// The columns of the released words past the first `known` ones and of
+    /// the answer, or none if some words share one input.
+    pub fn result_columns(&self, known: usize) -> Option<Vec<usize>> {
+        let words = self.inputs().into_words().len();
+        if words > MAX_INPUTS {
+            return None;
+        }
+        // Column zero is the constant. The answer precedes the commitment.
+        let answer = words - 2;
+        let first = answer - self.release.words.len() + known;
+        Some((first..=answer).collect())
+    }
 }
 
 /// First word of an authorization row, without its class and holder scope.

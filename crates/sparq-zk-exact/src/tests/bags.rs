@@ -16,7 +16,7 @@ const B: &str = "ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :
 const C: &str = "SELECT ?v { ?s :amount ?v }";
 const D: &str = "SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g";
 
-fn payments(i: u8, mask: u8) -> Credential {
+pub(crate) fn payments(i: u8, mask: u8) -> Credential {
     let mut doc = licence(i, &[], false).document;
     for (j, v) in ["1250.00", "1250.00", "1310.50"].iter().enumerate() {
         if mask & (1 << j) != 0 {
@@ -41,7 +41,7 @@ _:b <urn:local> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .
     )
     .unwrap()
 }
-fn req(q: &str, slots: u8) -> Request {
+pub(crate) fn req(q: &str, slots: u8) -> Request {
     let mut r = request([1; 32]);
     r.query = format!("{PREFIX}{q}");
     r.max_results = 256;
