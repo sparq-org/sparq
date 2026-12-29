@@ -12,13 +12,14 @@
 //! splits cleanly (architecture §3.1, §4.2):
 //!
 //! - **Honest-majority** (e.g. replicated 3PC secret sharing): the performance
-//!   sweet spot, and — critically — the ONLY regime in which malicious-secure
-//!   query-evaluation correctness (Senate/ORQ) AND authenticated inputs (Dutta,
-//!   the attestation pillar) are both demonstrated.
+//!   sweet spot. Malicious-secure SQL evaluation exists here (ORQ, four parties),
+//!   and in the literature we cite it is the only setting with MPC over
+//!   authenticated inputs (Dutta, the attestation pillar).
 //! - **Dishonest-majority malicious** (SPDZ/MASCOT/Overdrive): the realistic
 //!   cross-org model for a hostile-pod federation, but pays expensive
-//!   input-independent preprocessing and has NO demonstrated query-eval
-//!   correctness in the cited literature.
+//!   input-independent preprocessing. Malicious-secure SQL evaluation exists here
+//!   too: Senate tolerates `m − 1` of `m` corrupt parties, with garbled circuits
+//!   and not with SPDZ. For SPARQL we found no such system.
 //!
 //! Network model compounds it: secret-sharing wins on LAN, garbled/constant-
 //! round wins on WAN (the federated setting). The architecture's honest verdict
@@ -29,8 +30,9 @@
 //!
 //! **Therefore this trait commits to NO primitive.** It defines the seam so an
 //! honest-majority impl (M3, first) and a dishonest-majority impl (later, if
-//! Q2 resolves that way) are swappable without touching the join or proof
-//! layers. Convention #7 (modularity is the contribution) demands exactly this.
+//! Q2 resolves that way) are swappable for a caller of the trait's own methods:
+//! sharing, the secure sum and the disclosed reconstruction. The other hidden
+//! operators do not go through it (next section).
 //!
 //! ## Q2 RESOLVED for v1 + how the trust model stays CONFIGURABLE
 //!
@@ -40,14 +42,17 @@
 //!
 //! - **Callers select a backend by [`TrustModel`], never by concrete type.** A
 //!   federation inspects [`BackendInfo`] and refuses a backend whose guarantees
-//!   don't match its threat model. The join/proof layers are written against the
-//!   `MpcBackend` trait (e.g. [`crate::join::HiddenValueJoin`] takes *a backend*,
-//!   not "Shamir"), so substituting a dishonest-majority impl touches NO caller.
+//!   don't match its threat model.
+//! - **A new backend is not enough for joins, comparisons and paths.** They take
+//!   the concrete [`crate::shamir::ShamirBackend`] or its share types
+//!   ([`crate::join::HiddenValueJoin`], [`crate::compare`],
+//!   [`crate::pipeline::run_federated`]) and use that `n ≥ 2t + 1`. Each must be
+//!   ported. `research/mpc-dishonest-majority-design.md` §3.2 lists them.
 //! - **The associated [`MpcBackend::Share`] type absorbs the scheme change.**
 //!   Shamir's share is a per-party polynomial-point vector; a SPDZ-style
 //!   dishonest-majority backend's share is an *authenticated* additive share
-//!   (value + MAC tag) with a preprocessing (triples) phase. Both hide behind
-//!   `type Share`, so the difference never leaks into the join/proof signatures.
+//!   (value + MAC tag) with a preprocessing (triples) phase. Both fit behind
+//!   `type Share`.
 //! - **What a dishonest-majority (SPDZ/MASCOT/Overdrive) backend would add, all
 //!   BEHIND this trait:** (1) an input-independent preprocessing step producing
 //!   Beaver triples + MACs (a private step, not a trait change); (2) `run_secure`
@@ -55,14 +60,13 @@
 //!   `reconstruct_disclosed` doing a MAC-check before opening (abort on cheat →
 //!   guarantee (D), malicious security). It reports
 //!   `TrustModel::DishonestMajority` + a non-`SemiHonestOnly`
-//!   [`MaliciousSecurity`] via [`BackendInfo`]. Crucially the
-//!   `share_private_input` / `run_secure` /
-//!   `reconstruct_disclosed` SIGNATURES are unchanged, so
-//!   [`crate::join::HiddenValueJoin`] and the future collaborative-proof layer
-//!   compose onto it unmodified.
+//!   [`MaliciousSecurity`] via [`BackendInfo`]. The `share_private_input` /
+//!   `run_secure` / `reconstruct_disclosed` SIGNATURES are unchanged. `run_secure`
+//!   is a sum, so it would not use a triple; multiplications happen in the
+//!   operators above.
 //!
-//! No trust model is hardcoded into the join/protocol layer: it is a property of
-//! the chosen `MpcBackend` value, surfaced via [`BackendInfo`].
+//! The trust model is a property of the chosen `MpcBackend` value, surfaced via
+//! [`BackendInfo`]. The operators above accept only an honest majority.
 
 use crate::holder::Holder;
 use crate::partial::{MpcError, PartialResult};
@@ -1110,8 +1114,25 @@ impl SecurityRequirement {
     /// fail-closed for the shipped backend set. Provided as a named constructor so
     /// the "this is the request we truthfully refuse" intent is explicit at call
     /// sites and in tests. (GOD is Cleve-impossible under a dishonest majority, so
-    /// the strongest floor reachable in that regime is identifiable abort; flooring
-    /// any weaker would let a semi-honest backend through.) `[OPUS-4.8]`
+    /// the strongest floor reachable in that regime is identifiable abort.)
+    /// `[OPUS-4.8]`
+    ///
+    /// **This refuses a plain SPDZ backend as well**, however correct: SPDZ stops
+    /// when somebody cheats, but does not say who. The floor stays this high
+    /// because a caller of this function may rely on attribution, and a lower
+    /// floor would take it away without notice. A caller that needs no culprit
+    /// states the weaker request.
+    /// Semi-honest backends still fail it, because of the adversary floor:
+    ///
+    /// ```
+    /// use sparq_mpc::{AbortKind, OutputGuarantee, SecurityRequirement};
+    ///
+    /// let with_plain_abort = SecurityRequirement {
+    ///     min_output_guarantee: OutputGuarantee::Abort(AbortKind::Selective),
+    ///     require_cheater_attribution: false,
+    ///     ..SecurityRequirement::dishonest_majority_malicious()
+    /// };
+    /// ```
     pub fn dishonest_majority_malicious() -> Self {
         SecurityRequirement {
             min_adversary: AdversaryModel::Malicious,
@@ -2060,6 +2081,43 @@ mod selection_tests {
                 );
             }
             other => panic!("expected NoBackendSatisfies, got {other:?}"),
+        }
+    }
+
+    /// Abort without a culprit, as in SPDZ, does not meet the named request. The weaker one
+    /// that its documentation gives accepts it, and still refuses a semi-honest backend and an
+    /// honest-majority one.
+    #[test]
+    fn plain_malicious_abort_needs_the_weaker_dishonest_majority_request() {
+        let spdz = SecurityDescriptor {
+            adversary: AdversaryModel::Malicious,
+            output_guarantee: OutputGuarantee::Abort(AbortKind::Selective),
+            threshold: CorruptionThreshold::DishonestMajority { t: 2 },
+            public_verifiability: PublicVerifiability(false),
+        };
+        let strict = SecurityRequirement::dishonest_majority_malicious();
+        let weaker = SecurityRequirement {
+            min_output_guarantee: OutputGuarantee::Abort(AbortKind::Selective),
+            require_cheater_attribution: false,
+            ..strict
+        };
+        let select = |desc: SecurityDescriptor, req: &SecurityRequirement| {
+            let mut reg = BackendRegistry::new();
+            reg.register(DescBackend::new("candidate", desc));
+            reg.select(req).map(drop)
+        };
+        assert!(select(spdz, &strict).is_err());
+        assert_eq!(select(spdz, &weaker), Ok(()));
+        let semi_honest = SecurityDescriptor {
+            adversary: AdversaryModel::SemiHonest,
+            ..spdz
+        };
+        let honest_majority = SecurityDescriptor {
+            threshold: CorruptionThreshold::HonestMajority { t: 2 },
+            ..spdz
+        };
+        for refused in [semi_honest, honest_majority, honest_semi_abort()] {
+            assert!(select(refused, &weaker).is_err(), "{refused:?}");
         }
     }
 

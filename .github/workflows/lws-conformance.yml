@@ -11,12 +11,6 @@
 name: lws-conformance
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "crates/sparq-lws-core/**"
-      - "crates/sparq-lws-authn*/**"
-      - ".github/workflows/lws-conformance.yml"
   push:
     branches: [main]
     paths:
@@ -32,7 +26,7 @@ on:
 
 concurrency:
   group: lws-conformance-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -69,7 +63,7 @@ jobs:
       LWS_BLOB_TEST_ACCESS_KEY: local-contract-user
       LWS_BLOB_TEST_SECRET_KEY: local-contract-password
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: lws-blob-object
@@ -125,10 +119,11 @@ jobs:
           fi
 
   touchstone:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.lane || format('{0}-touchstone-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
@@ -136,17 +131,19 @@ jobs:
         include:
           - backend: memory
             name: lws touchstone
+            lane: post-merge-lane-6
             timeout: 45
           - backend: durable
             name: lws touchstone durable
             # Initial, post-SIGTERM and post-SIGKILL full suites.
             timeout: 135
+            lane: post-merge-lane-7
     env:
       PSS_SPARQ_BACKEND: ${{ matrix.backend }}
       OUT: ${{ github.workspace }}/target/lws-touchstone-${{ matrix.backend }}
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ebremer/touchstone
           ref: ${{ env.TOUCHSTONE_REF }}
@@ -188,26 +185,27 @@ jobs:
           retention-days: 14
 
   lws-net:
-    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lws lws-net
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-lws-net', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_REF }}
           path: LWS.net
           persist-credentials: false
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lws-contrib/LWS.net
           ref: ${{ env.LWS_NET_YAML_REF }}
           path: LWS.net-yaml
           persist-credentials: false
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: elf-pavlik/lws-test-suite
           ref: ${{ env.LWS_TESTS_REF }}

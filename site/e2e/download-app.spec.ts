@@ -38,7 +38,7 @@ const RELEASES_URL = "https://github.com/sparq-org/sparq/releases";
 const FIXTURE_VERSION = "v0.4.2-e2e-fixture";
 const FIXTURE_WIN_SHA256 = "1".repeat(64);
 
-// Light site-e2e CI lane builds no wasm bundle → optional-wasm fetches 404 benignly; filter that
+// A local run may have no wasm bundle → optional-wasm fetches 404 benignly; filter that
 // class of resource error while still catching every REAL client-side fault.
 const BENIGN_RESOURCE_404 = /Failed to load resource:.*\b404\b/i;
 // Blocking the service worker makes the coi-serviceworker registration script throw a benign
