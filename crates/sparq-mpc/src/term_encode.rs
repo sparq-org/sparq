@@ -628,6 +628,11 @@ mod tests {
         let EncodeError::Collision(c) = &err;
         for rendered in [format!("{}", c), format!("{:?}", c)] {
             assert!(
+                rendered.contains("collision"),
+                "the condition is still named: {}",
+                rendered
+            );
+            assert!(
                 !rendered.contains("444555666") && !rendered.contains("777888999"),
                 "{}",
                 rendered
@@ -641,5 +646,15 @@ mod tests {
         assert_eq!(c.first, other);
         assert_eq!(c.second, real);
         assert_eq!(c.key, key);
+    }
+
+    #[test]
+    fn encoder_counts_distinct_terms() {
+        let mut enc = KeyEncoder::new();
+        assert_eq!((enc.len(), enc.is_empty()), (0, true));
+        for (term, distinct) in [("http://e/a", 1), ("http://e/b", 2), ("http://e/a", 2)] {
+            enc.encode(&iri(term)).unwrap();
+            assert_eq!((enc.len(), enc.is_empty()), (distinct, false));
+        }
     }
 }

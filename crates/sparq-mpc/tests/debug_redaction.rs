@@ -65,7 +65,8 @@ fn secret_node() -> HiddenNode {
     }
 }
 
-/// Assert that neither sentinel survives either `Debug` format of `value`.
+/// Assert that neither sentinel survives either `Debug` format of `value`, and that the
+/// format still prints something.
 ///
 /// Both formats are checked because `{:#?}` is a different code path through
 /// `Formatter`: a hand-written impl that forgets `alternate` handling, or a field
@@ -75,6 +76,12 @@ fn assert_redacted<T: std::fmt::Debug>(what: &str, value: &T) {
         ("{:?}", format!("{:?}", value)),
         ("{:#?}", format!("{:#?}", value)),
     ] {
+        assert!(
+            !rendered.is_empty(),
+            "{} still names itself through {}",
+            what,
+            how
+        );
         assert!(
             !rendered.contains(&SECRET_VALUE.to_string()),
             "{} printed the field-element sentinel through {}: {}",
