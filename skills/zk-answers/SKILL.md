@@ -202,7 +202,7 @@ method and both zkRDF matches profiles keep their N-Triples string order.
   mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
-  offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
+  offer `ZkRdf.declaration()` and allow `Mode::Hidden`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
   credentials, at most one per issuer IRI. Unused wallet entries do not count.
@@ -265,6 +265,12 @@ Query-only integer inputs use the constant rules, including subtype
 checks. The result retains each original RDF spelling.
 Its credentials, key entries and proofs are separate from `ZkRdfMatches`.
 Regenerate requests and presentations when changing the offer.
+
+For filters and BIND expressions over terms that the answer shows, issue with
+`sparq_zkrdf::Profile::CompactMatches`, authorize `Key::BbsCompactMatches` and
+use `ZkRdfCompactMatches` in the same way. It accepts the queries of the typed
+method too and replaces their range proofs by one shorter proof. See
+[expressions over shown terms](../zkrdf/SKILL.md#expressions-over-shown-terms).
 
 By default the holder refuses rows missing an OPTIONAL witness or a
 provable comparison operand. To allow the holder to omit these rows,

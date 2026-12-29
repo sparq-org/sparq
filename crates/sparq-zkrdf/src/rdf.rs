@@ -1,8 +1,8 @@
 //! Canonical ground statements plus fixed term slots under one signature.
 use crate::bbs::{message, random, Parameters, PublicKey, SecretKey, Signature, RDF};
+use crate::curve::{self, text::Text, Scalar};
 use crate::filters::number;
 use crate::{Error, Fact, Profile, Result};
-use bls12_381_plus::Scalar;
 use oxrdf::{
     vocab::{rdf, xsd},
     BlankNode, Literal, Term,
@@ -20,6 +20,7 @@ impl Profile {
             Self::AskV3 => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V2_",
             Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
             Self::TypedMatches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_TYPED_V1_",
+            Self::CompactMatches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_COMPACT_V1_",
         }
     }
 
@@ -29,6 +30,7 @@ impl Profile {
             Self::AskV3 => b"urn:sparq:vcq:zkrdf:ground-statements:v3",
             Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
             Self::TypedMatches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:typed-v1",
+            Self::CompactMatches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:compact-v1",
         }
     }
 }
@@ -209,7 +211,7 @@ fn hidden_responses(fact: &Fact) -> usize {
 pub(crate) fn statement_delta(fact: &Fact) -> i128 {
     use std::sync::LazyLock;
     static RESPONSE: LazyLock<usize> = LazyLock::new(|| {
-        crate::encode_presentation(&Scalar::ZERO)
+        crate::encode_presentation(&Text(&curve::ZERO))
             .expect("serializable scalar")
             .len()
             + 1
@@ -232,7 +234,15 @@ impl View {
         check_issuer(issuer, self.statements.iter().flatten())
     }
 
-    pub(crate) fn layout(&self, profile: Profile, key: PublicKey) -> Result<Layout> {
+    /// The messages of one signature. A verifier gives the number of hidden
+    /// responses that it received, so that a proof with another number fails
+    /// before the work on the generators.
+    pub(crate) fn layout(
+        &self,
+        profile: Profile,
+        key: PublicKey,
+        responses: Option<usize>,
+    ) -> Result<Layout> {
         if self.statements.len() > MAX_STATEMENTS || self.statements.iter().all(Option::is_none) {
             return Err(Error::InvalidProof);
         }
@@ -264,6 +274,9 @@ impl View {
                 }
             }
         }
+        if responses.is_some_and(|count| count != links.len()) {
+            return Err(Error::InvalidProof);
+        }
         Ok(Layout {
             params: Parameters::new(profile.api(), key, profile.header(), disclosed.len()),
             disclosed,
@@ -280,7 +293,7 @@ impl Credential {
     ) -> Result<(crate::bbs::Pending, Vec<u8>)> {
         #[cfg(test)]
         crate::PROOF_STARTS.with(|count| count.set(count.get() + 1));
-        let layout = view.layout(self.profile, self.issuer)?;
+        let layout = view.layout(self.profile, self.issuer, None)?;
         let mut links = layout.links.iter();
         let blindings: Vec<_> = layout
             .disclosed

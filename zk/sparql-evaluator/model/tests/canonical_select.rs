@@ -6,11 +6,17 @@ use spargebra::{Query, SparqlParser, algebra::GraphPattern};
 use sparq_engine::QueryResult;
 use sparq_proved_evaluator_model::{
     Rejected, RowOrder,
-    authenticated_rdf::{canonical_select, check_select},
+    authenticated_rdf::{canonical_select, check_select, check_select_with_method_order},
     v3::{CanonicalResult, CanonicalizationPolicy},
 };
 
+type Check = fn(&Query, &[String], &[Vec<Option<String>>]) -> Result<(), Rejected>;
+
 fn check(query: &str, vars: &[&str], rows: &[&[&str]]) -> Result<(), Rejected> {
+    check_with(check_select, query, vars, rows)
+}
+
+fn check_with(check: Check, query: &str, vars: &[&str], rows: &[&[&str]]) -> Result<(), Rejected> {
     let query = SparqlParser::new().parse_query(query).unwrap();
     let variables: Vec<_> = vars.iter().map(|v| (*v).to_owned()).collect();
     let rows: Vec<_> = rows
@@ -21,7 +27,28 @@ fn check(query: &str, vars: &[&str], rows: &[&[&str]]) -> Result<(), Rejected> {
                 .collect()
         })
         .collect();
-    check_select(&query, &variables, &rows)
+    check(&query, &variables, &rows)
+}
+
+#[test]
+fn a_method_can_declare_only_its_order_by_sequence() {
+    let check = |query: &str, rows: &[&[&str]]| {
+        check_with(check_select_with_method_order, query, &["x"], rows)
+    };
+    let ordered = "SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x";
+    let rows: &[&[&str]] = &[&["\"a\""], &["<urn:a>"]];
+    assert!(check_with(check_select, ordered, &["x"], rows).is_err());
+    check(ordered, rows).unwrap();
+    // A subquery's order does not order the table.
+    let nested = "SELECT ?x { SELECT ?x { ?s <urn:p> ?x } ORDER BY ?x }";
+    for bag in [BAG, nested] {
+        assert!(check(bag, rows).is_err(), "{bag}");
+        check(bag, &[&["<urn:a>"], &["\"a\""]]).unwrap();
+    }
+    // The other rules still apply.
+    for bad in [&["_:b1"][..], &["\"a\"@EN"], &["<urn:a>", "<urn:a>"]] {
+        assert!(check(ordered, &[bad]).is_err(), "{bad:?}");
+    }
 }
 
 const BAG: &str = "SELECT ?x { ?s <urn:p> ?x }";
