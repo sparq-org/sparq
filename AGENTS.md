@@ -261,8 +261,10 @@ Changes land on `main` via **pull requests**. For every PR:
    change touches, and dispatch the heavy suites on your branch when the change is in their
    territory (see *Working on this repo*).
 4. Squash-merge and delete the branch.
-5. **Close the GitHub issue when the fix lands on `main`**, with a comment linking the PR
-   (prefer `Closes #N` in the PR body), and close the matching bead.
+5. In the PR description, write `Closes #N` for each full fix. GitHub closes it on merge
+   into `main`. For partial work, write `Addresses #N` and say what remains. Never close
+   an epic, an issue with open sub-issues, or one waiting for a person. The same rule
+   applies to commit messages. Close the matching bead when the fix lands.
 
 **Never merge the release-plz Release PR or a stacked PR by automation.** A stacked PR (base ≠
 `main`) squash-merges into its stacked base, not `main`, when the lower PR lands — retarget it

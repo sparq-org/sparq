@@ -174,8 +174,7 @@ Use `authenticated_rdf::canonical_select` on a table evaluated with
 `QueryBudget::canonical_answers`. Use `authenticated_rdf::check_select` on
 the host to check the [result form](references/authenticated-rdf-model.md#select-results)
 against a parsed query without running a prover.
-V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
-commitment encoding. Both the exact and V5 guests use the Appendix A graph
+V5 uses RDFC-1.0 Appendix A for signature inputs. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
 only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
