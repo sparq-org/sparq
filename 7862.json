@@ -1,0 +1,19 @@
+{
+ "pr": 7862,
+ "sha": "73bc8a2f8f34440ef9453508808ba9e4943fce36",
+ "title": "fix(spargebra): print queries and updates that parse back unchanged",
+ "message": "Reverse the lowering of each query level once, so that solution modifiers, grouping, aggregates, HAVING, VALUES and blank node scope survive a round trip. Updates keep WITH, USING and an empty WHERE. SPARQ-PATCHES.md describes the change.\n",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8p1xCEw4a6DdCMtFLRdxbMxh",
+ "joined": "2026-12-29T18:08:07.412710+00:00",
+ "hold_from": "2026-12-29T20:11:58.464880+00:00",
+ "reruns": 2,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "NOT MERGED #7862: main changed crates/sparq-conformance/ crates/sparq-server/ crates/sparq-solid/ since the green run. Test with current main and pass BUILT_WITH=<that main sha>, or update and review the head. The three retries are used up. Update and review the head.",
+ "side_check_ok": "",
+ "requested": [
+  52582201119,
+  3
+ ],
+ "state": "stuck"
+}

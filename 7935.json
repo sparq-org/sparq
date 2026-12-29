@@ -1,0 +1,15 @@
+{
+ "pr": 7935,
+ "sha": "e37f6384c85eb1384ffe23262ce286f9d5bb43bd",
+ "title": "feat(gui): policy comparison, lineage and federated planning tools",
+ "message": "",
+ "thread": "cmsg_013ZakhZjfHXV6BnBpD3Dh8pR18iorzfUf7ZKtFd38ndtE",
+ "joined": "2026-12-29T21:12:04.144898+00:00",
+ "hold_from": "2026-12-29T21:12:04.144898+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "waiting for ci-fast to finish",
+ "side_check_ok": "",
+ "state": "waiting"
+}
