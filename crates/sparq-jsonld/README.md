@@ -55,6 +55,7 @@ expanded.write(&mut output);
   and quad count. `to_rdf` uses the defaults. Expansion counts merged keys once and
   repeated indexes per item. Loader validation shares context work but has a separate
   payload. Exceeding a limit returns a diagnostic without a partial dataset.
+  `to_rdf_sink` hands each quad to an `RdfSink` instead, in the sink's own terms.
 
 ### Document loading
 
@@ -105,8 +106,7 @@ references inside script data remain literal; XHTML uses XML references and CDAT
 
 Consumers control whether they link this crate. The engine uses it behind the
 default-off `serialize-rdf` feature, enabled by the native binaries' default-on
-`jsonld` feature. Enabling those consumer features does not enable `html`.
-The high-level `api` module remains a documented facade placeholder.
+`jsonld` feature. Enabling those consumer features does not enable `html`. `api` is a stub.
 
 ## 📚 Learn more
 

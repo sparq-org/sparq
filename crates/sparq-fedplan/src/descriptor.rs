@@ -366,16 +366,10 @@ impl SourceDescriptorBuilder {
         if cs.subjects == 0 || cs.predicates.len() != cs.avg_multiplicity.len() {
             return self;
         }
-        if !cs.predicates.windows(2).all(|w| w[0] < w[1]) {
-            let mut paired: Vec<(String, f64)> =
-                cs.predicates.into_iter().zip(cs.avg_multiplicity).collect();
-            paired.sort_by(|a, b| a.0.cmp(&b.0));
-            cs = CharSet {
-                predicates: paired.iter().map(|(p, _)| p.clone()).collect(),
-                avg_multiplicity: paired.iter().map(|(_, m)| *m).collect(),
-                subjects: cs.subjects,
-            };
-        }
+        let mut paired: Vec<(String, f64)> =
+            cs.predicates.into_iter().zip(cs.avg_multiplicity).collect();
+        paired.sort_by(|a, b| a.0.cmp(&b.0));
+        (cs.predicates, cs.avg_multiplicity) = paired.into_iter().unzip();
         self.char_sets.push(cs);
         self
     }
@@ -656,17 +650,15 @@ fn authority_of(iri: &str) -> Option<String> {
     Some(iri[..after + host_len].to_string())
 }
 
-/// `a ⊆ b` over two ascending-sorted string slices (merge walk).
+/// `a ⊆ b` over two ascending-sorted string slices (merge walk). Both are read as sets: a
+/// value repeated in `a` needs only one occurrence in `b`.
 fn is_subset(a: &[String], b: &[String]) -> bool {
     let mut j = 0;
     'outer: for x in a {
         while j < b.len() {
             match b[j].as_str().cmp(x.as_str()) {
                 std::cmp::Ordering::Less => j += 1,
-                std::cmp::Ordering::Equal => {
-                    j += 1;
-                    continue 'outer;
-                }
+                std::cmp::Ordering::Equal => continue 'outer,
                 std::cmp::Ordering::Greater => return false,
             }
         }
@@ -1282,6 +1274,29 @@ _:p1 <http://rdfs.org/ns/void#distinctSubjects> "100"^^<http://www.w3.org/2001/X
         assert_eq!(extended.retrieval(), Some(&cap));
     }
 
+    // ---- "Carries every predicate of q": a repeated predicate asks for nothing more, and
+    //      one the set lacks (below, between or above its members) rules the set out.
+    #[test]
+    fn star_subjects_reads_the_query_as_a_set() {
+        let d = SourceDescriptor::builder(SourceId::new("S"))
+            .char_set(CharSet {
+                predicates: vec!["b".into(), "d".into()],
+                subjects: 7,
+                avg_multiplicity: vec![1.0, 1.0],
+            })
+            .build();
+        let subjects = |q: &[&str]| {
+            let q: Vec<String> = q.iter().map(|p| p.to_string()).collect();
+            d.star_subjects(&q)
+        };
+        for q in [&["b"][..], &["d"], &["b", "d"], &["b", "b", "d"]] {
+            assert_eq!(subjects(q), 7, "{q:?}");
+        }
+        for q in [&["a"][..], &["b", "c"], &["c", "d"], &["b", "d", "e"]] {
+            assert_eq!(subjects(q), 0, "{q:?}");
+        }
+    }
+
     // ---- DETERMINISTIC merge when a served document (out of spec but possible) carries
     //      SEVERAL retrieval-capability nodes: endpoint flags OR together and the hint
     //      takes the max — independent of blank-node iteration order.
@@ -1300,7 +1315,8 @@ _:p1 <http://rdfs.org/ns/void#distinctSubjects> "100"^^<http://www.w3.org/2001/X
         let doc = format!(
             "{BASE_NT}{}{}",
             a.to_void_nt("http://s/"),
-            b.to_void_nt("http://s/")
+            // A label of its own: with one shared label the two would be a single node.
+            b.to_void_nt("http://s/").replace("_:ret ", "_:other ")
         );
         let d = SourceDescriptor::from_void_nt(SourceId::new("http://s/"), &doc).unwrap();
         assert_eq!(

@@ -396,7 +396,7 @@ function RawNTriplesDocument({
               type="button"
               className="sticky right-2 shrink-0 rounded border border-transparent bg-primary/10 px-1.5 py-0 text-[10px] text-primary hover:bg-primary/20"
               onClick={() => onExplain(fact)}
-              aria-label={`Explain inferred fact: ${fact.ntriples}`}
+              aria-label={`Why? Explain inferred fact: ${fact.ntriples}`}
               title="This fact is inferred (not asserted) — see its derivation"
               data-explain-trigger
               data-ntriples-explain

@@ -20,7 +20,7 @@ import {
 import { SparqSource, type SparqSourceOptions } from './source.js';
 import { asResultStream, ResultStream, type SparqResultStream } from './result-stream.js';
 import { DataFactory, Quad, Variable } from './terms.js';
-import { init, WasmStore } from './wasm.js';
+import { init, WasmStore, WasmStoreLoader } from './wasm.js';
 
 // [OPUS-4.8] sq-dvyi: `'jsonld'` added — the engine parses JSON-LD (oxjsonld) when the
 // wasm bundle is built with the OPT-IN `jsonld` feature, which the published `@sparq-org/sparq`
@@ -104,6 +104,28 @@ export interface ValidationReport {
   results: ValidationResult[];
 }
 
+/** Options of {@link SparqStore.serializeFramed}. */
+export interface FrameOptions {
+  /** Indent the output (default `true`). */
+  pretty?: boolean;
+  /** The indent unit (default two spaces). */
+  indent?: string;
+  /**
+   * Answers the remote contexts that the frame names by URL; without it they are refused.
+   * It must be synchronous, so fetch the contexts first. It returns the document text, or a
+   * jsonld.js-style object whose `document` is text or parsed JSON. Throw to refuse a URL.
+   */
+  documentLoader?: (url: string) =>
+    | string
+    | { document: string | object; documentUrl?: string; contentType?: string; contextUrl?: string };
+}
+
+/** The byte chunks {@link SparqStore.fromStream} reads: a `fetch` body or any iterable. */
+export type ByteChunks =
+  | ReadableStream<Uint8Array>
+  | AsyncIterable<Uint8Array>
+  | Iterable<Uint8Array>;
+
 export interface SparqStoreOptions {
   /**
    * Store the index block-compressed (~half the index memory at a bounded
@@ -130,6 +152,32 @@ export interface SparqStoreOptions {
    * load.
    */
   baseIri?: string;
+}
+
+/**
+ * The chunks of `source`. Browsers differ on whether a `ReadableStream` is async iterable, so
+ * its reader is used. Leaving the loop early cancels the stream.
+ */
+async function* byteChunks(source: ByteChunks): AsyncGenerator<Uint8Array> {
+  if (!('getReader' in source)) {
+    yield* source;
+    return;
+  }
+  const reader = source.getReader();
+  let done = false;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      done = next.done;
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    // Not awaited: one branch of a teed stream (`response.clone()`) settles its cancel only
+    // when the other branch is cancelled too, which would hold back the parse error.
+    if (!done) reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 type MatchTerm = RDF.Term | null | undefined;
@@ -246,6 +294,37 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
       ? WasmStore.loadBytes(bytes, format)
       : WasmStore.loadBytesWithBase(bytes, format, options.baseIri);
     return new SparqStore(inner);
+  }
+
+  /**
+   * Parses an RDF document from byte chunks as they arrive, so that the document is never
+   * held whole: `SparqStore.fromStream(response.body, 'turtle', { baseIri: response.url })`.
+   * A chunk may end anywhere, also inside a UTF-8 character. The result is the store
+   * {@link fromString} builds from the whole text; a leading byte order mark is skipped.
+   *
+   * `format` is `'turtle'`, `'trig'`, `'ntriples'` or `'nquads'`; JSON-LD cannot be
+   * streamed. `options.dataset` and `options.baseIri` can be combined here. A syntax error,
+   * invalid UTF-8 or a failing source rejects the promise and cancels a `ReadableStream`.
+   */
+  static async fromStream(
+    source: ByteChunks,
+    format: Exclude<RdfFormat, 'jsonld'> = 'turtle',
+    options: Pick<SparqStoreOptions, 'baseIri' | 'dataset'> = {},
+  ): Promise<SparqStore> {
+    await init();
+    const loader = new WasmStoreLoader(format, options.baseIri, options.dataset);
+    try {
+      for await (const chunk of byteChunks(source)) {
+        // The wasm binding reads anything else, an `ArrayBuffer` included, as no bytes.
+        if (Object.prototype.toString.call(chunk) !== '[object Uint8Array]') {
+          throw new TypeError('fromStream needs Uint8Array chunks');
+        }
+        loader.push(chunk);
+      }
+      return new SparqStore(loader.finish());
+    } finally {
+      loader.free();
+    }
   }
 
   /**
@@ -541,6 +620,23 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   }
 
   /**
+   * Serialises the store as **framed** JSON-LD 1.1: the nodes that match `frame`, nested in
+   * the shape the frame gives and compacted against its `@context`. `frame` is JSON text or a
+   * plain object. A frame or context the processor rejects throws, with the specification's
+   * error code first in the message. Needs the `serialize-rdf` bundle feature, like
+   * {@link serialize}.
+   */
+  serializeFramed(frame: string | object, options: FrameOptions = {}): string {
+    if (typeof this.#inner.serializeFramed !== 'function') {
+      throw new Error(
+        'SparqStore.serializeFramed requires a serialize-rdf-enabled wasm bundle (build sparq-wasm with --features serialize-rdf)',
+      );
+    }
+    const text = typeof frame === 'string' ? frame : JSON.stringify(frame);
+    return this.#inner.serializeFramed(text, options.pretty ?? true, options.indent, options.documentLoader);
+  }
+
+  /**
    * OWL 2 DL check of the store's **default graph** as the TBox, plus an optional `abox`
    * document (Turtle or N-Triples): consistency, the OWL 2 DL profile check, unsatisfiable
    * classes and inferred subsumptions. A convenience over the free {@link checkOwlDl} — the
@@ -712,6 +808,22 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   /** `applyDelta([], quads)` — incremental O(batch) removal (bnodes by label). */
   removeQuads(quads: Iterable<RDF.Quad>): void {
     this.applyDelta([], quads);
+  }
+
+  /**
+   * Rebuilds the store in place without the space that deleted triples still take: `update`
+   * and `applyDelta` mask deleted triples and never remove a term. Queries keep their
+   * solutions, though rows without an `ORDER BY` may come in another order. The freed space is reused by later writes and {@link heapBytes} falls, but
+   * WebAssembly memory never shrinks, so the tab keeps the pages it has already grown to.
+   * Costs O(store): call it after a batch of deletes, not after each write.
+   */
+  compact(): void {
+    if (typeof this.#inner.compact !== 'function') {
+      throw new Error(
+        'SparqStore.compact requires a wasm bundle built with the compact feature (build sparq-wasm with --features compact)',
+      );
+    }
+    this.#inner.compact();
   }
 
   /**
