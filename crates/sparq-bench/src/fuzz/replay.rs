@@ -7,12 +7,20 @@ use oxigraph::store::Store;
 use serde_json::{json, Value};
 use sparq_core::Graph;
 
-use super::{
-    compare_ask, compare_graph, compare_select, gen_graph, gen_query, is_bnode_iri_inequality,
-    oxi_count, query_form, spec_filter_count, Compared, DivergenceAllowlist, Form, Rng, CATEGORIES,
-};
+use super::oracle::Oxigraph;
+use super::review::{derive, Class, DivergenceAllowlist, Review};
+use super::triage::{assess, Verdict};
+use super::{gen_graph, gen_query, query_form, sparq_answer, Form, Rng, CATEGORIES};
+use sparq_difftest::answer::{Answer, Compared};
 
-const MODES: &[&str] = &["dense", "fork", "compressed", "mmap", "mmap-compressed", "dict-spill"];
+const MODES: &[&str] = &[
+    "dense",
+    "fork",
+    "compressed",
+    "mmap",
+    "mmap-compressed",
+    "dict-spill",
+];
 
 fn diagnostic(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -20,10 +28,19 @@ fn diagnostic(error: impl std::fmt::Display) -> String {
 
 fn dataset(g: &Graph) -> Vec<String> {
     let scan = g.store().scan(&[None, None, None]);
-    let mut triples: Vec<_> = scan.rows.iter().map(|row| {
-        let spo = scan.to_spo(row);
-        format!("{} {} {} .", g.dict().term(spo[0]), g.dict().term(spo[1]), g.dict().term(spo[2]))
-    }).collect();
+    let mut triples: Vec<_> = scan
+        .rows
+        .iter()
+        .map(|row| {
+            let spo = scan.to_spo(row);
+            format!(
+                "{} {} {} .",
+                g.dict().term(spo[0]),
+                g.dict().term(spo[1]),
+                g.dict().term(spo[2])
+            )
+        })
+        .collect();
     triples.sort();
     triples
 }
@@ -45,7 +62,10 @@ fn storage(ttl: &str, mode: &str, path: &Path) -> Result<Graph, String> {
         "dict-spill" => {
             // Same tiny dictionary-spill budget as the original fuzz mode.
             let nt = dataset(&graph).join("\n") + "\n";
-            let config = sparq_core::dictspill::SpillConfig { mem_budget: 1, disk_floor: 0 };
+            let config = sparq_core::dictspill::SpillConfig {
+                mem_budget: 1,
+                disk_floor: 0,
+            };
             Graph::build_external_spill(nt.as_bytes(), "ntriples", path, 64, &config)
                 .map_err(diagnostic)?;
             Graph::open(path).map_err(diagnostic)
@@ -61,35 +81,49 @@ fn native_result(graph: &Graph, query: &str) -> Result<Value, String> {
         Form::Select => {
             let result = sparq_engine::query(graph, query).map_err(diagnostic)?;
             let variables: Vec<_> = result.vars.iter().map(|v| v.as_str()).collect();
-            let rows: Vec<BTreeMap<_, _>> = result.rows.iter().map(|row| {
-                variables.iter().zip(row).map(|(v, t)| {
-                    (*v, t.as_ref().map(ToString::to_string))
-                }).collect()
-            }).collect();
+            let rows: Vec<BTreeMap<_, _>> = result
+                .rows
+                .iter()
+                .map(|row| {
+                    variables
+                        .iter()
+                        .zip(row)
+                        .map(|(v, t)| (*v, t.as_ref().map(ToString::to_string)))
+                        .collect()
+                })
+                .collect();
             Ok(json!({"kind":"select", "variables":variables, "rows":rows}))
         }
-        Form::Ask => Ok(json!({"kind":"ask", "value":sparq_engine::ask(graph, query).map_err(diagnostic)?})),
+        Form::Ask => {
+            Ok(json!({"kind":"ask", "value":sparq_engine::ask(graph, query).map_err(diagnostic)?}))
+        }
         Form::Graph => {
             let mut triples: Vec<_> = sparq_engine::construct_or_describe(graph, query)
-                .map_err(diagnostic)?.iter().map(ToString::to_string).collect();
+                .map_err(diagnostic)?
+                .iter()
+                .map(ToString::to_string)
+                .collect();
             triples.sort();
             Ok(json!({"kind":"graph", "triples":triples}))
         }
     }
 }
 
-// The legacy Store API is also the original fuzz oracle. Keep that pinned behavior.
-#[expect(deprecated, reason = "reuse the existing differential oracle API")]
 fn oracle_result(store: &Store, query: &str) -> Result<Value, String> {
-    match store.query(query).map_err(diagnostic)? {
+    match Oxigraph::execute(store, query).map_err(|e| format!("{e:?}"))? {
         oxigraph::sparql::QueryResults::Solutions(solutions) => {
-            let variables: Vec<String> = solutions.variables().iter().map(|v| v.as_str().to_owned()).collect();
+            let variables: Vec<String> = solutions
+                .variables()
+                .iter()
+                .map(|v| v.as_str().to_owned())
+                .collect();
             let mut rows = Vec::new();
             for solution in solutions {
                 let solution = solution.map_err(diagnostic)?;
-                let row: BTreeMap<_, _> = variables.iter().map(|v| {
-                    (v, solution.get(v.as_str()).map(ToString::to_string))
-                }).collect();
+                let row: BTreeMap<_, _> = variables
+                    .iter()
+                    .map(|v| (v, solution.get(v.as_str()).map(ToString::to_string)))
+                    .collect();
                 rows.push(row);
             }
             Ok(json!({"kind":"select", "variables":variables, "rows":rows}))
@@ -106,49 +140,88 @@ fn oracle_result(store: &Store, query: &str) -> Result<Value, String> {
     }
 }
 
-fn verdict(result: Result<Compared, String>) -> Value {
+fn verdict(result: Verdict) -> Value {
     match result {
-        Ok(Compared::Multiset) => json!({"status":"agreement", "comparator":"multiset"}),
-        Ok(Compared::Ordered) => json!({"status":"agreement", "comparator":"order-equivalence-classes"}),
-        Ok(Compared::Isomorphic) => json!({"status":"agreement", "comparator":"global-blank-isomorphism-order-unchecked"}),
-        Ok(Compared::AskBoolean) => json!({"status":"agreement", "comparator":"ask-boolean"}),
-        Ok(Compared::GraphIsomorphic) => json!({"status":"agreement", "comparator":"graph-isomorphism"}),
-        Ok(Compared::SkippedRowChoice) => json!({"status":"no-agreement", "reason":"arbitrary-window-row-choice"}),
-        Ok(Compared::TriageIso(reason)) => json!({"status":"no-agreement", "reason":"isomorphism-triage", "detail":reason}),
-        // No caller is allowed to relabel a missing implementation as profile rejection.
-        Ok(Compared::Unsupported) => json!({"status":"unclassified-execution", "reason":"existing-comparator-could-not-decode"}),
-        Err(detail) => json!({"status":"mismatch", "detail":detail}),
+        Verdict::Agree(Compared::Multiset) => {
+            json!({"status":"agreement", "comparator":"multiset"})
+        }
+        Verdict::Agree(Compared::Ordered) => {
+            json!({"status":"agreement", "comparator":"order-equivalence-classes"})
+        }
+        Verdict::Agree(Compared::Isomorphic) => {
+            json!({"status":"agreement", "comparator":"global-blank-isomorphism-order-unchecked"})
+        }
+        Verdict::Agree(Compared::AskBoolean) => {
+            json!({"status":"agreement", "comparator":"ask-boolean"})
+        }
+        Verdict::Agree(Compared::GraphIsomorphic) => {
+            json!({"status":"agreement", "comparator":"graph-isomorphism"})
+        }
+        Verdict::Agree(Compared::SkippedRowChoice) => {
+            json!({"status":"no-agreement", "reason":"arbitrary-window-row-choice"})
+        }
+        Verdict::TriageIso(reason) | Verdict::Agree(Compared::TriageIso(reason)) => {
+            json!({"status":"no-agreement", "reason":"isomorphism-triage", "detail":reason})
+        }
+        Verdict::NoOracle => {
+            json!({"status":"unclassified-execution", "reason":"existing-comparator-could-not-decode"})
+        }
+        _ => json!({"status":"mismatch"}),
     }
 }
 
-fn compare(graph: &Graph, store: &Store, query: &str, allow: &DivergenceAllowlist) -> Value {
-    match query_form(query) {
-        Form::Ask => verdict(compare_ask(graph, store, query)),
-        Form::Graph => verdict(compare_graph(graph, store, query)),
-        Form::Select => {
-            let native = sparq_engine::query(graph, query).map(|r| r.len());
-            let reference = oxi_count(store, query);
-            let (Ok(native), Ok(reference)) = (native, reference) else {
-                return json!({"status":"unclassified-execution", "reason":"cardinality-evaluation-failed"});
-            };
-            match sparq_engine::count(graph, query) {
-                Ok(count) if count == native => {}
-                Ok(count) => return json!({"status":"mismatch", "reason":"count-path", "native_count":native, "count":count}),
-                Err(error) => return json!({"status":"unclassified-execution", "reason":"count-path", "detail":error}),
-            }
-            if native != reference {
-                let spec = allow.cross_family_eq_type_error.then(|| spec_filter_count(store, query)).flatten();
-                if spec == Some(native) {
-                    return json!({"status":"adjudicated-count-only", "class":"cross-family-eq-type-error",
-                        "native_count":native, "reference_count":reference, "spec_count":spec});
-                }
-                if spec.is_none() && allow.bnode_iri_inequality && is_bnode_iri_inequality(store, query) {
-                    return json!({"status":"no-agreement", "reason":"adjudicated-bnode-iri-inequality"});
-                }
-                return json!({"status":"mismatch", "native_count":native, "reference_count":reference, "spec_count":spec});
-            }
-            verdict(compare_select(graph, store, query))
+fn compare(
+    graph: &Graph,
+    store: &Store,
+    data: &str,
+    query: &str,
+    allow: &DivergenceAllowlist,
+) -> Value {
+    let (Ok(native), Ok(reference)) = (sparq_answer(graph, query), Oxigraph::query(store, query))
+    else {
+        if query_form(query) == Form::Select {
+            return json!({"status":"unclassified-execution", "reason":"cardinality-evaluation-failed"});
         }
+        return verdict(Verdict::NoOracle);
+    };
+    if let Answer::Solutions(rows) = &native {
+        match sparq_engine::count(graph, query) {
+            Ok(count) if count == rows.rows.len() => {}
+            Ok(count) => {
+                return json!({"status":"mismatch", "reason":"count-path", "native_count":rows.rows.len(), "count":count})
+            }
+            Err(error) => {
+                return json!({"status":"unclassified-execution", "reason":"count-path", "detail":error})
+            }
+        }
+    }
+    let (pairs, outcome) = assess(allow, data, query, &native, &[("oxigraph", &reference)]);
+    // Preserve the v1 count fields even though review now checks whole bags.
+    if let (Answer::Solutions(a), Answer::Solutions(b)) = (&native, &reference) {
+        if a.rows.len() != b.rows.len() {
+            let spec = derive(data, query).map(|models| models.expected.rows.len());
+            return match outcome {
+                Verdict::Reviewed(Review {
+                    class: Class::CrossFamily,
+                    correct: true,
+                }) => {
+                    json!({"status":"adjudicated-count-only", "class":"cross-family-eq-type-error",
+                        "native_count":a.rows.len(), "reference_count":b.rows.len(), "spec_count":spec})
+                }
+                Verdict::Reviewed(Review {
+                    class: Class::BnodeIri,
+                    correct: true,
+                }) => json!({"status":"no-agreement", "reason":"adjudicated-bnode-iri-inequality"}),
+                _ => json!({"status":"mismatch", "native_count":a.rows.len(),
+                            "reference_count":b.rows.len(), "spec_count":spec}),
+            };
+        }
+    }
+    match outcome {
+        Verdict::SparqMismatch | Verdict::Reviewed(_) => {
+            json!({"status":"mismatch","detail":format!("{pairs:?}")})
+        }
+        _ => verdict(outcome),
     }
 }
 
@@ -179,31 +252,42 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let graph = storage(&ttl, mode, &path)?;
     let data = dataset(&graph);
     let store = Store::new().map_err(diagnostic)?;
-    store.load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes()).map_err(diagnostic)?;
-    let allow = DivergenceAllowlist::load();
+    store
+        .load_from_reader(oxigraph::io::RdfFormat::Turtle, ttl.as_bytes())
+        .map_err(diagnostic)?;
+    let allow = DivergenceAllowlist::load()?;
     let native = native_result(&graph, &query);
     let reference = oracle_result(&store, &query);
-    let comparison = compare(&graph, &store, &query, &allow);
+    let comparison = compare(&graph, &store, &ttl, &query, &allow);
     let record = json!({
         "schema":"sparq.engine-seed-replay.v1", "seed":seed, "category":category, "storage":mode,
         "input":{"query":query, "dataset":ttl, "format":"turtle", "named_graph_catalog":[]},
         "observed_ntriples":data, "native_result":native.as_ref().ok(), "reference_result":reference.as_ref().ok(),
         "native_error":native.as_ref().err(), "reference_error":reference.as_ref().err(),
         "comparison":comparison, "divergence_registry":{
-            "source":allow.source, "cross_family_eq_type_error":allow.cross_family_eq_type_error,
-            "bnode_iri_inequality":allow.bnode_iri_inequality},
+            "source":allow.source, "cross_family_eq_type_error":allow.contains(Class::CrossFamily),
+            "bnode_iri_inequality":allow.contains(Class::BnodeIri)},
         "proof_bridge":{"status":"not-prepared", "backend":null, "authority":null,
             "public_statement_sha256":null, "private_witness_sha256":null, "reuse_allowed":false},
         "proof_count":0, "verified_proof_count":0
     });
-    std::fs::write(output.join("record.json"), serde_json::to_vec_pretty(&record).map_err(diagnostic)?)
-        .map_err(diagnostic)?;
+    std::fs::write(
+        output.join("record.json"),
+        serde_json::to_vec_pretty(&record).map_err(diagnostic)?,
+    )
+    .map_err(diagnostic)?;
     drop(graph);
     // Remove only the store created inside this new output; retain replay inputs/results.
     if path.exists() {
         std::fs::remove_dir_all(path).map_err(diagnostic)?;
     }
-    if native.is_err() || reference.is_err() || matches!(comparison["status"].as_str(), Some("mismatch" | "unclassified-execution")) {
+    if native.is_err()
+        || reference.is_err()
+        || matches!(
+            comparison["status"].as_str(),
+            Some("mismatch" | "unclassified-execution")
+        )
+    {
         return Err("retained native/oracle failure; inspect record.json".into());
     }
     Ok(())
@@ -215,10 +299,14 @@ mod tests {
 
     #[test]
     fn gaps_never_become_full_result_agreement() {
-        for compared in [Compared::SkippedRowChoice, Compared::Unsupported, Compared::TriageIso("budget".into())] {
-            assert_ne!(verdict(Ok(compared))["status"], "agreement");
+        for compared in [
+            Verdict::Agree(Compared::SkippedRowChoice),
+            Verdict::NoOracle,
+            Verdict::TriageIso("budget".into()),
+        ] {
+            assert_ne!(verdict(compared)["status"], "agreement");
         }
-        assert_eq!(verdict(Err("wrong result".into()))["status"], "mismatch");
+        assert_eq!(verdict(Verdict::SparqMismatch)["status"], "mismatch");
     }
 
     #[test]
@@ -229,12 +317,21 @@ mod tests {
         let query = gen_query(&mut rng, "bgp");
         let original = Graph::load_str(&ttl, "turtle").unwrap();
         let expected = dataset(&original);
-        let base = std::env::temp_dir().join(format!("sparq_seed_replay_test_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("sparq_seed_replay_test_{}", std::process::id()));
         std::fs::create_dir(&base).unwrap();
         for mode in MODES {
             let output = base.join(mode);
-            run(&["0".into(), "bgp".into(), (*mode).into(), output.display().to_string()]).unwrap();
-            let record: Value = serde_json::from_slice(&std::fs::read(output.join("record.json")).unwrap()).unwrap();
+            run(&[
+                "0".into(),
+                "bgp".into(),
+                (*mode).into(),
+                output.display().to_string(),
+            ])
+            .unwrap();
+            let record: Value =
+                serde_json::from_slice(&std::fs::read(output.join("record.json")).unwrap())
+                    .unwrap();
             assert_eq!(record["input"]["query"], query);
             assert_eq!(record["input"]["dataset"], ttl);
             assert_eq!(record["observed_ntriples"], json!(expected));

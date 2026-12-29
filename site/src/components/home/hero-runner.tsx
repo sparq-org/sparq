@@ -26,7 +26,7 @@ import { Play, Loader2, ArrowRight, ShieldCheck } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { rovingTabIndex, useRovingTablist } from "@/lib/use-roving-tablist";
+import { onTablistKeyDown, rovingTabIndex } from "@sparq/client";
 import { SparqlEditor } from "@/components/sparql-editor";
 import { RdfEditor } from "@/components/rdf-editor";
 import { ResultCell } from "@/components/repl-result-cells";
@@ -192,8 +192,6 @@ function PreviewTable() {
 
 export function HeroQueryRunner() {
   const [tab, setTab] = React.useState<"query" | "data">("query");
-  // [FABLE-5] sq-ymr2e.9 — APG tabs keyboard contract (arrow-key roving focus).
-  const tablistKeys = useRovingTablist();
   const [query, setQuery] = React.useState(HERO_DEFAULT_QUERY);
   const [data, setData] = React.useState(HERO_SAMPLE_TURTLE);
 
@@ -316,12 +314,12 @@ export function HeroQueryRunner() {
     >
       {/* Tabs: Query (default) | Data — both editable, so the sample is inspectable.
           [FABLE-5] sq-ymr2e.9 — APG tabs keyboard contract: roving tabindex + arrow-key
-          focus movement via the shared hook (asserted by e2e/a11y-keyboard.spec.ts). */}
+          focus movement, shared by every tab widget (asserted by e2e/a11y-keyboard.spec.ts). */}
       <div
         role="tablist"
         aria-label="Runner editor"
         className="flex items-center gap-1 border-b bg-muted/25 px-2 py-1.5"
-        {...tablistKeys}
+        onKeyDown={onTablistKeyDown}
       >
         {(["query", "data"] as const).map((t) => (
           <button
