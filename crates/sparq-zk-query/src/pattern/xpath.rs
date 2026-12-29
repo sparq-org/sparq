@@ -317,6 +317,7 @@ impl Parser<'_> {
                 if self.rest.starts_with('-')
                     && !self.rest.starts_with("-[")
                     && !self.rest.starts_with("-]")
+                    && !self.rest.starts_with("--[")
                 {
                     return Err(Malformed);
                 }

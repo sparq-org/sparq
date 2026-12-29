@@ -29,7 +29,7 @@ sparq-canon = { path = "../sparq-canon", default-features = false }
 oxrdf = { workspace = true }
 oxiri = "0.2"
 regex-automata = { version = "0.4", default-features = false, features = ["nfa-thompson", "syntax"] }
-regex-syntax = { version = "0.8", default-features = false, features = ["unicode-case", "unicode-gencat"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["unicode-gencat"] }
 spargebra = { workspace = true }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 
