@@ -1,6 +1,6 @@
 //! Research-grade, externally unaudited indexed Poseidon2 member.
 //! The issuer attests both orders over the same set and the unique VC issuer.
-use crate::{key_class, poseidon as p, Error, Fr};
+use crate::{canonical, key_class, poseidon as p, Error, Fr, CANONICALIZATION_LIMITS};
 use oxrdf::{GraphName, Term};
 use sha2::{Digest, Sha256};
 use sparq_zk::{poseidon2, sig};
@@ -32,7 +32,7 @@ pub fn issue_deterministic(
 }
 
 pub fn matches(config: &str) -> bool {
-    crate::canonical_config(config, NAME).is_ok()
+    canonical::canonical_config(config, NAME, &CANONICALIZATION_LIMITS).is_ok()
 }
 
 pub fn verify(credential: &p::Credential, key: &sig::PublicKey) -> bool {
@@ -50,25 +50,9 @@ pub fn signed_message(credential: &p::Credential, key: &sig::PublicKey) -> Resul
     )
 }
 
-/// Proof metadata of this member. Where the proof configuration carries a
-/// creation time, its object is an `xsd:dateTime` literal whose comparison key
-/// under the current reading carries the zoned date-time class, and the key in
-/// its cell is the one that reading gives. The admitted set is one on which the
-/// current reading and the legacy reading that MRK-11 reserves for the two
-/// older identifiers agree, as the admitted set of `Index::build` already is
-/// for a quad.
+/// Read the checked indexed configuration using the current timezone reading.
 pub fn metadata(config: &str, key: &sig::PublicKey) -> Result<crate::metadata::Metadata, Error> {
-    let metadata =
-        crate::metadata::from_configuration_with(config, crate::metadata::key_cell(key)?, false)?;
-    if let Some(Term::Literal(created)) = &metadata.created {
-        let dated = created.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#dateTime";
-        if !dated
-            || crate::keys::current_timezone_comparison_key(created)[0] != key_class::DATE_TIME
-        {
-            return Err(Error("indexed creation time"));
-        }
-    }
-    Ok(metadata)
+    crate::metadata::from_configuration_with_key(config, NAME, crate::metadata::key_cell(key)?)
 }
 
 /// The message this member signs. One funnel for issuance and for
@@ -101,10 +85,7 @@ pub struct Index {
 
 impl Index {
     pub fn build(document: &str, salt: Fr) -> Result<Self, Error> {
-        let quads = oxttl::NQuadsParser::new()
-            .for_slice(document.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| Error("quad parsing rejected"))?;
+        let quads = canonical::check_document(document, NAME, &CANONICALIZATION_LIMITS)?;
         let mut roots = quads.iter().filter(|q| q.predicate.as_str()=="http://www.w3.org/1999/02/22-rdf-syntax-ns#type" &&
             matches!(&q.object,Term::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#VerifiableCredential"));
         let subject = &roots

@@ -249,6 +249,16 @@ fn date_time_key(lexical: &str, out: &mut [u8; KEY_BYTES], legacy_timezone: bool
     }
 }
 
+/// Whether `lexical` is in the XSD 1.1 `xsd:dateTimeStamp` lexical space: a valid
+/// `xsd:dateTime` of any year and precision with a time zone.
+pub(crate) fn is_date_time_stamp(lexical: &str) -> bool {
+    // The time of day of a valid form holds no other sign or `Z`.
+    lexical
+        .split_once('T')
+        .is_some_and(|(_, time)| time.contains(['Z', '+', '-']))
+        && date_time_millis(lexical, false) != Err(key_class::NONE)
+}
+
 // The extended key uses a four-digit year and millisecond precision before 24:00.
 // Preserve the original timezone parsing for the existing suite identifiers.
 fn date_time_millis(lexical: &str, legacy_timezone: bool) -> Result<(u8, i64), u8> {

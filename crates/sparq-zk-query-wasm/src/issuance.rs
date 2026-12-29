@@ -101,13 +101,8 @@ pub(crate) fn issue(input: &str, deterministic: bool) -> Result<Credential> {
     }
     let configuration = input
         .status
-        .map(|s| s.proof_config_n_quads)
-        .unwrap_or_else(|| {
-            format!(
-                "_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n",
-                suite::SCHNORR_POSEIDON2_MERKLE_2026
-            )
-        });
+        .ok_or("issuance requires a proof configuration")?
+        .proof_config_n_quads;
     let indexed = indexed::matches(&configuration);
     let credential = if deterministic {
         let seed = word(

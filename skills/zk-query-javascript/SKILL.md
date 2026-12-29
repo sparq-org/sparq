@@ -83,8 +83,12 @@ larger programs up front; compiler key agreement is claimed up to that bound.
 `issue({ issuer, graphNQuads, status })` draws a fresh salt;
 `testIssue({ issuer, graphNQuads, status, seedHex })` accepts only test issuers and
 uses the suite's deterministic entry point. N-Quads is the issuance input.
-`status`, if supplied, is `{ proofConfigNQuads }`, carrying the suite proof
-configuration. It does not enable status enforcement; `acceptedSnapshots` does.
+`status` is required and is `{ proofConfigNQuads }`, the complete suite proof
+configuration: on one blank node, the `DataIntegrityProof` type, the cryptosuite typed
+`cryptosuiteString`, the `assertionMethod` purpose, the verification method IRI and
+optionally `dcterms:created` as an `xsd:dateTime` with a time zone. Issuance and
+proving refuse any other statement. The [package README](../../js/zk-query/README.md) lists the exact lines.
+It does not enable status enforcement; `acceptedSnapshots` does.
 
 Policy requires `bounds`, `trustedIssuers`, `trustMembers` and `audience`.
 Each trust member is `{ issuer, verificationMethod, publicKey }`; its key set
@@ -135,10 +139,10 @@ credential's `confidenceMethod` Multikey; needs `openingProfile: 'long-objects'`
 `openingProfile: 'indexed'` and `'indexed-presence'`, each with `openedRun`
 (1 to 64, the opened run per credential and scan), select the indexed credential
 suite and open a plan's scans against its signed index tree instead of
-recomputing every signed quad. Issue those credentials with
-`status.proofConfigNQuads` naming `schnorr-poseidon2-merkle-pos-2026`;
-`issue`/`testIssue` are otherwise unchanged, and a credential of the ordinary
-member will not satisfy an indexed request. Both profiles are part of the plan
+recomputing every signed quad. For both `issue` and `testIssue`, supply the
+complete configuration above in `status.proofConfigNQuads` with the typed
+cryptosuite name `schnorr-poseidon2-merkle-pos-2026`. A credential of the
+ordinary member will not satisfy an indexed request. Both profiles are part of the plan
 hash and need their own catalogue entries; `indexed-presence` and `indexed` for
 the same query are different plans. The two have separate admission rules.
 `'indexed'` opens a scan whose pattern has a constant predicate with a variable

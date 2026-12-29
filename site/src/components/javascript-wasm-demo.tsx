@@ -262,6 +262,7 @@ function StreamingCursorPanel({ store, ready }: PanelProps) {
             {batches.map((b) => (
               <li
                 key={b.index}
+                data-cursor-batch={b.index}
                 className="rounded-lg border bg-muted/30 p-3"
               >
                 <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">

@@ -3,6 +3,8 @@
 //! New callers use this crate. The frozen detached evaluator still carries its
 //! original SHA-256 implementation; the parity test exercises the existing vectors.
 
+mod canonical;
+pub mod columns;
 /// Member signed with the stateful hash-based signature.
 pub mod hbs;
 pub mod indexed;
@@ -17,6 +19,7 @@ pub mod sha256;
 #[cfg(feature = "sha256-salted")]
 pub mod sha256_salted;
 
+pub use canonical::{configuration, CANONICALIZATION_LIMITS};
 pub use keys::{comparison_key, key_class};
 pub use sparq_zk::Fr;
 
@@ -57,31 +60,4 @@ pub struct SignedCredential {
     pub proof_config: String,
     /// Member-specific signature followed by the private salt.
     pub signature: Vec<u8>,
-}
-
-fn canonical_config(text: &str, suite: &str) -> Result<String, Error> {
-    let text = sparq_canon::canonicalize_nquads(text)
-        .map_err(|_| Error("configuration canonicalization rejected"))?;
-    check_cryptosuite(&config_quads(&text)?, |literal| literal.value() == suite)?;
-    Ok(text)
-}
-
-fn config_quads(text: &str) -> Result<Vec<oxrdf::Quad>, Error> {
-    sparq_canon::parse_nquads(text).map_err(|_| Error("configuration parsing rejected"))
-}
-
-fn check_cryptosuite(
-    quads: &[oxrdf::Quad],
-    matches_suite: impl FnOnce(&oxrdf::Literal) -> bool,
-) -> Result<(), Error> {
-    use oxrdf::Term;
-    let mut suites = quads
-        .iter()
-        .filter(|quad| quad.predicate.as_str() == "https://w3id.org/security#cryptosuite");
-    match (suites.next().map(|quad| &quad.object), suites.next()) {
-        (Some(Term::Literal(literal)), None) if matches_suite(literal) => Ok(()),
-        _ => Err(Error(
-            "configuration must name this cryptosuite exactly once",
-        )),
-    }
 }

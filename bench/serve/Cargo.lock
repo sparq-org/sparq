@@ -1152,14 +1152,17 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "memmap2",
+ "oxiri",
  "oxjsonld",
  "oxrdf",
+ "oxrdfxml",
  "oxttl",
  "quick-xml",
  "rayon",
  "rustc-hash",
  "same-file",
  "sparq-jsonld",
+ "sparq-spargebra",
  "winapi-util",
  "windows-sys",
 ]
@@ -1238,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.6"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

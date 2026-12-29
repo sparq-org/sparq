@@ -502,6 +502,11 @@ class TestWorkflowExecutors(TreeCase):
         line = "cargo test -p c --features f"
         self.assertFalse(self.covered(line, on="workflow_dispatch"))
         self.assertTrue(self.covered(line, on="{workflow_dispatch: {}, schedule: []}"))
+        # scripts/post_merge_batch.py starts the workflows of this table on main, no others.
+        self.write("ci/post-merge.toml", '[[suite]]\nworkflow = "other.yml"\nhours = 3\n')
+        self.assertFalse(self.covered(line, on="workflow_dispatch"))
+        self.write("ci/post-merge.toml", '[[suite]]\nworkflow = "w.yml"\nhours = 3\n')
+        self.assertTrue(self.covered(line, on="workflow_dispatch"))
         self.write(
             ".github/advisory-registry.json",
             '{"jobs": {"x": {"workflow": "w.yml", "job_id": "gate"}}}',

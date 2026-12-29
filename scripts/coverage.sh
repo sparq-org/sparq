@@ -213,8 +213,8 @@ PER_COMMIT_CRATES=(
   # #6121: the crates the floor file had drifted behind. A crate missing from
   # bench/coverage-floor.json now fails `coverage-gate.py --check-tracked`. Those whose surface
   # is feature-gated have a case arm in measure().
-  sparq-acbench sparq-arrow sparq-conformance-floors sparq-crdt sparq-difftest sparq-dl-wasm
-  sparq-e2ee-ng sparq-fedplan-mpc sparq-http3 sparq-jsonld-registry sparq-kb
+  sparq-acbench sparq-arrow sparq-conformance-floors sparq-control-name sparq-crdt sparq-difftest sparq-dl-wasm
+  sparq-e2ee-ng sparq-fedplan-mpc sparq-fedplan-wasm sparq-http3 sparq-jsonld-registry sparq-kb
   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi
   sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-core sparq-lws-crypt
   sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph
@@ -271,11 +271,11 @@ SHARD_GROUPS=(
   "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
    sparq-zkrdf sparq-reason-dl sparq-dl-wasm sparq-arrow sparq-metamorph sparq-difftest sparq-reason-diff sparq-wrapper sparq-acbench sparq-fedplan-mpc sparq-secprop-vocab sparq-jsonld-registry sparq-conformance-floors"
   # shard 2
-  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-zk sparq-substrate sparq-introspect \
+  "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-fedplan-wasm sparq-zk sparq-substrate sparq-introspect \
    sparq-zk-acir sparq-zk-query sparq-zk-query-wasm sparq-zk-result-wasm sparq-merkle-suite sparq-terse"
   # shard 3
   "sparq-solid sparq-server sparq-wasm sparq-canon sparq-rsp sparq-prov sparq-parse sparq-algos sparq-engine-serialize sparq-engine-service sparq-forms \
-   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-crypt sparq-lws-wasm sparq-lws-ysync sparq-http3 sparq-trust sparq-vc sparq-wac-oracle sparq-mcp sparq-kb sparq-shaclc sparq-crdt sparq-e2ee-ng sparq-query-protocol"
+   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-crypt sparq-lws-wasm sparq-lws-ysync sparq-http3 sparq-trust sparq-vc sparq-wac-oracle sparq-control-name sparq-mcp sparq-kb sparq-shaclc sparq-crdt sparq-e2ee-ng sparq-query-protocol"
   # shard 4 (#5139): the LWS server crate is as large as a shard by itself. In the nightly
   # tier this shard also measures sparq-engine (see the COVERAGE_SHARD arm below).
   "sparq-lws-core"

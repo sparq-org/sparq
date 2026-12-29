@@ -416,9 +416,9 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      to in-crate `*_through` functions taking `&mut dyn DistributedRandomness`, and
      `disclose_threshold_verdict` mints its dealer from the backend as before and hands it to the
      seam-taking helpers.
-   - The hidden-key **DISTINCT** (`hidden_distinct`) sort-and-scan stage — the key sharings via
-     `vss_own_input`, every conditional swap and AND via `degree_reduce_through`, every
-     lexicographic comparison / equality via the `compare` `*_through` chain
+   - The hidden-key **DISTINCT** (`hidden_distinct`) sort-and-scan stage — the sharings of keys and
+     packed terms via `vss_own_input`, both before the sort, and every comparison, swap and
+     equality via `shared_table::TableCircuit`
      (`distinct_hidden_pairs_slots_through`; the public functions delegate with the backend's
      dealer).
    - The hidden **property-path** chain and bounded / alternation union (`hidden_path`) — every
@@ -449,7 +449,8 @@ and the crate remains research-grade and externally unaudited (`sq-qhy4` pending
      element, and the shuffle via `oblivious_shuffle`.
 
    *Public entry points that take a source:* `pipeline::run_federated_through`,
-   `HiddenValueJoin::batched_join_through` and `fully_oblivious_batched_join_through`,
+   `HiddenValueJoin::batched_join_through` and `fully_oblivious_batched_join_through`, the three
+   `dp` entry points that end in `_through` (`dp_batched_join_through` and two for own candidates),
    `ShamirBackend::share_private_input_through` and `share_private_inputs_through`, and
    `compare::disclose_threshold_verdict_through`. With the coin-toss source they mint no dealer.
    The entry points without a source argument still use the simulated dealer.

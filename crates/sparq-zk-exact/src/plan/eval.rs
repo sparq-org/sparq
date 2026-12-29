@@ -1,0 +1,1357 @@
+//! Run the same program with constant field elements for the holder and with
+//! allocated wires for synthesis. Only shape data controls loop bounds.
+mod directory;
+mod expressions;
+mod operands;
+pub(super) mod order;
+mod paths;
+pub(super) mod product;
+mod reference;
+mod sample;
+mod schema;
+mod text;
+use super::promotion;
+use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
+use crate::{
+    admission::{ISSUERS, VERIFIED},
+    r1cs::*,
+    relation::Slot,
+};
+use ark_bn254::Fr;
+use ark_r1cs_std::prelude::*;
+use ark_relations::gr1cs::Result;
+use oxrdf::NamedNode;
+use sparq_merkle_suite::columns::table::*;
+use std::collections::BTreeMap;
+
+// The holder also evaluates without a constraint system. Apply the same
+// bounds to constants before proving and to allocated fields during synthesis.
+pub(super) trait BoundedField {
+    fn require_zero(&self) -> Result<()>;
+    fn require_zero_when(&self, on: &Bit) -> Result<()>;
+    fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>>;
+}
+impl BoundedField for Wire {
+    fn require_zero(&self) -> Result<()> {
+        if let Wire::Constant(v) = self {
+            if *v != Fr::from(0) {
+                return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+            }
+            return Ok(());
+        }
+        self.enforce_equal(&constant(0))
+    }
+    // One row for a product, instead of one for it and one for its value.
+    fn require_zero_when(&self, on: &Bit) -> Result<()> {
+        let on = Wire::from(on.clone());
+        if self.is_constant() || on.is_constant() {
+            return (on * self).require_zero();
+        }
+        on.mul_equals(self, &constant(0))
+    }
+    fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>> {
+        let (bits, rest) = self.to_bits_le_with_top_bits_zero(width)?;
+        if self.is_constant() {
+            rest.require_zero()?;
+        }
+        Ok(bits)
+    }
+}
+
+pub(super) fn alloc(cs: &Cs, v: Fr) -> Result<Wire> {
+    if cs.is_none() {
+        Ok(Wire::Constant(v))
+    } else {
+        Wire::new_witness(cs.clone(), || Ok(v))
+    }
+}
+#[derive(Clone)]
+pub(super) struct Cell {
+    pub id: Wire,
+    pub kind: Wire,
+    pub value: Wire,
+}
+impl Cell {
+    fn empty() -> Self {
+        Self {
+            id: constant(0),
+            kind: constant(0),
+            value: constant(0),
+        }
+    }
+    fn iri(id: Wire) -> Self {
+        Self {
+            id,
+            kind: constant(IRI),
+            value: constant(0),
+        }
+    }
+    fn graph(i: usize) -> Self {
+        Self {
+            id: constant(i as u64 + 1),
+            kind: constant(BLANK),
+            value: constant(0),
+        }
+    }
+    fn bound(&self) -> Result<Bit> {
+        self.id.is_neq(&constant(0))
+    }
+    pub(super) fn is(&self, kind: u64) -> Result<Bit> {
+        self.kind.is_eq(&constant(kind))
+    }
+    fn numeric(&self) -> Result<Bit> {
+        Ok(self.is(INT)? | self.is(DEC)? | self.is(DEC_ZERO)? | self.is(promotion::DOUBLE)?)
+    }
+    fn textual(&self) -> Result<Bit> {
+        Ok(self.is(STRING)? | self.is(LONG)? | self.is(LANG_LONG)? | self.short_language()?)
+    }
+    fn short_language(&self) -> Result<Bit> {
+        // All other families (including unbound) have consecutive codes.
+        (0..=promotion::DOUBLE)
+            .fold(constant(1), |p, i| p * (&self.kind - constant(i)))
+            .is_neq(&constant(0))
+    }
+    fn choose(bit: &Bit, a: &Self, b: &Self) -> Result<Self> {
+        Ok(Self {
+            id: bit.select(&a.id, &b.id)?,
+            kind: bit.select(&a.kind, &b.kind)?,
+            value: bit.select(&a.value, &b.value)?,
+        })
+    }
+    fn number(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
+        // A bounded integral multiple of the fixed unit, including the
+        // rounded quotient for AVG.
+        let _ = (&v + Fr::from(1u128 << 125)).bounded_bits(126)?;
+        Self::in_range(v, decimal, zero_scale)
+    }
+    // For a value that is in range by construction.
+    fn in_range(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
+        Ok(Self {
+            id: &v
+                + numeric_base()
+                + Fr::from(OFFSET)
+                + Wire::from(decimal.clone()) * Fr::from(2 * OFFSET)
+                + Wire::from(zero_scale.clone()) * (Fr::from(OFFSET) * Fr::from(4)),
+            kind: zero_scale.select(
+                &constant(DEC_ZERO),
+                &decimal.select(&constant(DEC), &constant(INT))?,
+            )?,
+            value: v,
+        })
+    }
+    fn comparable(&self, b: &Self, live: &Bit) -> Result<Bit> {
+        // The two signed instant keys share the same millisecond bias.
+        // With one missing zone both endpoints of the uncertainty
+        // interval are indeterminate, including for equality.
+        let mixed =
+            (self.is(DATETIME)? & b.is(LOCAL_TIME)?) | (self.is(LOCAL_TIME)? & b.is(DATETIME)?);
+        let delta = (live & &mixed).select(&(&self.value - &b.value), &constant(0))?;
+        let sign = (&delta + Fr::from(1u128 << 64)).bounded_bits(65)?;
+        let distance = sign[64].select(&delta, &(constant(0) - &delta))?;
+        let outside = (distance + Fr::from((1u128 << 64) - 50_400_001)).bounded_bits(65)?;
+        Ok((&mixed & &outside[64])
+            | (self.numeric()? & b.numeric()?)
+            | (self.kind.is_eq(&b.kind)?
+                & (self.is(DATE)?
+                    | self.is(DATETIME)?
+                    | self.is(LOCAL_TIME)?
+                    | self.is(BOOL)?
+                    | self.is(STRING)?
+                    | self.short_language()?)))
+    }
+    fn lt(&self, b: &Self, live: &Bit) -> Result<Bit> {
+        // Issued comparison keys have magnitude below 2^125.
+        let bits = (live.select(&(&self.value - &b.value), &constant(0))? + Fr::from(1u128 << 126))
+            .bounded_bits(127)?;
+        Ok(!&bits[126])
+    }
+    fn compare(&self, cmp: &Comparison, b: &Self, live: &Bit) -> Result<Truth> {
+        let both = self.bound()? & b.bound()?;
+        let same = self.id.is_eq(&b.id)?;
+        if matches!(cmp, Comparison::Same) {
+            return Ok(Truth(both, same));
+        }
+        let valid = self.comparable(b, live)?;
+        let active = live & &both;
+        if matches!(cmp, Comparison::Eq) {
+            let resource = self.is(IRI)? | self.is(BLANK)? | b.is(IRI)? | b.is(BLANK)?;
+            let text = ((self.is(STRING)? | self.is(LONG)?) & (b.is(STRING)? | b.is(LONG)?))
+                | self.is(LANG_LONG)?
+                | self.short_language()?
+                | b.is(LANG_LONG)?
+                | b.short_language()?;
+            let disjoint = (self.is(DATE)? & (b.is(DATETIME)? | b.is(LOCAL_TIME)?))
+                | (b.is(DATE)? & (self.is(DATETIME)? | self.is(LOCAL_TIME)?));
+            let durations = self.is(DURATION)? & b.is(DURATION)?;
+            return Ok(Truth(
+                both & (&valid | resource | text | disjoint | durations | &same),
+                same | (valid & self.value.is_eq(&b.value)?),
+            ));
+        }
+        // A long string opposite another family, such as a number, is an
+        // expression error. Text against text needs a lexical key, which a
+        // long string does not carry, so such a pair has no accepted answer.
+        let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
+        (long & self.textual()? & b.textual()?).conditional_enforce_equal(&Bit::FALSE, &active)?;
+        let lt = self.lt(b, &active)?;
+        let eq = self.value.is_eq(&b.value)?;
+        Ok(Truth(
+            both & valid,
+            match cmp {
+                Comparison::Lt => lt,
+                Comparison::Le => lt | eq,
+                Comparison::Gt => !(lt | eq),
+                Comparison::Ge => !lt,
+                _ => unreachable!(),
+            },
+        ))
+    }
+}
+
+// Defined, Boolean result. The second bit is immaterial on errors.
+struct Truth(Bit, Bit);
+impl Truth {
+    fn yes(&self) -> Bit {
+        &self.0 & &self.1
+    }
+    fn no(&self) -> Bit {
+        &self.0 & !&self.1
+    }
+}
+#[derive(Clone)]
+pub(super) struct Row {
+    pub live: Bit,
+    pub order: Wire,
+    cells: BTreeMap<Var, Cell>,
+}
+impl Row {
+    fn unit() -> Self {
+        Self {
+            live: Bit::TRUE,
+            order: constant(0),
+            cells: BTreeMap::new(),
+        }
+    }
+    pub fn get(&self, v: Var) -> Cell {
+        self.cells.get(&v).cloned().unwrap_or_else(Cell::empty)
+    }
+    fn bind(&mut self, v: Var, x: Cell) -> Result<()> {
+        if let Some(y) = self.cells.get(&v) {
+            let bound = y.bound()?;
+            self.live &= !(&bound & x.bound()?) | y.id.is_eq(&x.id)?;
+            self.cells.insert(v, Cell::choose(&bound, y, &x)?);
+        } else {
+            self.cells.insert(v, x);
+        }
+        Ok(())
+    }
+    fn merge(&self, b: &Self) -> Result<Self> {
+        let mut out = self.clone();
+        out.live &= &b.live;
+        for (&v, x) in &b.cells {
+            out.bind(v, x.clone())?;
+        }
+        Ok(out)
+    }
+    fn overlap(&self, b: &Self, outer: &Self) -> Result<Bit> {
+        let mut common = Bit::FALSE;
+        for (&v, x) in &self.cells {
+            if let Some(y) = b.cells.get(&v) {
+                // A substituted outer binding is a constant in both
+                // operands, so it contributes no MINUS domain overlap.
+                common |= x.bound()? & y.bound()? & !outer.get(v).bound()?;
+            }
+        }
+        Ok(common)
+    }
+    fn same(&self, b: &Self, keys: impl Iterator<Item = Var>) -> Result<Bit> {
+        let mut same = Bit::TRUE;
+        for v in keys {
+            same &= self.get(v).id.is_eq(&b.get(v).id)?;
+        }
+        Ok(same)
+    }
+}
+struct Triple {
+    live: Bit,
+    unique: Bit,
+    cells: [Cell; 3],
+    slot: usize,
+}
+#[derive(Default)]
+pub(crate) struct Database {
+    pages: BTreeMap<usize, Vec<Triple>>,
+    // The scope factor, once the data is fixed.
+    factor: Option<Wire>,
+    // The factor and its next two powers, if several credentials can meet.
+    // An identity then covers its whole cell, see [`Self::scope`].
+    powers: Option<[Wire; 3]>,
+    // The sorts of the rows that wait for the factor.
+    sorts: BTreeMap<usize, Vec<[schema::Sort; 2]>>,
+    subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
+    quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
+    // The signed words beside the cells of each row, for several credentials.
+    attached: BTreeMap<usize, Vec<Vec<Wire>>>,
+    issuers: Vec<Triple>,
+    params: Vec<Cell>,
+    lookup_keys: Vec<(usize, Wire)>,
+    pub(super) images: Vec<Wire>,
+    name_words: Vec<Vec<Wire>>,
+    pub(super) references: Vec<reference::Reference>,
+}
+// Append the complete issuer projection to this page's preimage. Even
+// empty slots occupy their full number of rows and key words.
+fn open_keys<const N: usize>(
+    cs: &Cs,
+    raw: &[[Fr; N]],
+    rows: &[Triple],
+    words: &mut Vec<Wire>,
+    keys: &mut Vec<Vec<Wire>>,
+) -> Result<()> {
+    for (i, row) in rows.iter().enumerate() {
+        let values = raw.get(i).copied().unwrap_or([Fr::from(0); N]);
+        let mut key = Vec::with_capacity(N);
+        for v in values {
+            let word = alloc(cs, v)?;
+            word.conditional_enforce_equal(&constant(0), &!&row.live)?;
+            words.push(word.clone());
+            key.push(word);
+        }
+        keys.push(key);
+    }
+    Ok(())
+}
+// Scopes. A blank node takes its credential number, from one to four.
+const IRI_SCOPE: u64 = 64;
+const _: () = assert!((crate::admission::MAX_SLOTS as u64) < IRI_SCOPE);
+// The scope of a blank node minted by a CONSTRUCT template.
+const FRESH_SCOPE: u64 = 65;
+// The scope of the names of the credential graphs.
+const GRAPH_SCOPE: u64 = 66;
+// The scopes of unused rows in the keys of groups and joins start here.
+const DEAD_SCOPE: u64 = 128;
+
+fn iri(s: &str) -> Cell {
+    Cell::iri(Wire::Constant(
+        encode(&NamedNode::new_unchecked(s).into()).expect("IRI")[0],
+    ))
+}
+impl Database {
+    pub fn open(
+        &mut self,
+        cs: &Cs,
+        plan: &Program,
+        slot: &Slot,
+        live: &Bit,
+        issuer: Wire,
+        count: &Wire,
+    ) -> Result<Vec<Wire>> {
+        let index = self.issuers.len();
+        self.issuers.push(Triple {
+            live: live.clone(),
+            unique: live.clone(),
+            cells: [Cell::graph(index), iri(VERIFIED), Cell::iri(issuer)],
+            slot: index,
+        });
+        let roots = slot
+            .table
+            .signed_roots(plan.profile)
+            .map(|r| alloc(cs, r))
+            .collect::<Result<Vec<_>>>()?;
+        for root in &roots {
+            root.conditional_enforce_equal(&constant(0), &!live)?;
+        }
+        for &page in &plan.root.reads {
+            let capacity = page_capacity(page, plan.profile);
+            let window = if let Some(code) = page.checked_sub(PAGES.len()) {
+                let (param, which) = (code / 2, code % 2);
+                let id = encode(&plan.params[param]).expect("checked lookup key")[0];
+                let key = alloc(cs, id)?;
+                self.lookup_keys.push((param, key.clone()));
+                Some((which, slot.table.directories[which].lookup(id), key))
+            } else {
+                None
+            };
+            let rows = self.pages.entry(page).or_default();
+            let sorts = self.sorts.entry(page).or_default();
+            let prior = rows.len();
+            let mut prev = live.clone();
+            let mut n = constant(0);
+            let mut words = vec![constant(TAG), constant(page as u64), constant(0)];
+            for i in 0..capacity {
+                let group = match &window {
+                    Some((_, w, _)) => &w.rows,
+                    None => &slot.table.pages[page],
+                };
+                let raw = group.get(i).copied().unwrap_or_default();
+                let w = raw
+                    .into_iter()
+                    .map(|x| alloc(cs, x))
+                    .collect::<Result<Vec<_>>>()?;
+                words.extend(w.iter().cloned());
+                let on = w[0].is_neq(&constant(0))?;
+                on.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
+                sorts.push(schema::row(
+                    plan.profile,
+                    page,
+                    &w,
+                    &on,
+                    plan.slots,
+                    plan.reads_values(),
+                )?);
+                prev = on.clone();
+                n += Wire::from(on.clone());
+                rows.push(Triple {
+                    live: on.clone(),
+                    unique: on,
+                    cells: [
+                        Cell {
+                            id: w[0].clone(),
+                            kind: w[1].clone(),
+                            value: constant(0),
+                        },
+                        Cell::iri(w[2].clone()),
+                        Cell {
+                            id: w[3].clone(),
+                            kind: w[4].clone(),
+                            value: w[5].clone(),
+                        },
+                    ],
+                    slot: index,
+                });
+            }
+            if page == 0 {
+                n.enforce_equal(count)?;
+            }
+            let mut attached = vec![vec![]; rows.len() - prior];
+            let mut attach = |words: &[Vec<Wire>]| {
+                for (row, words) in attached.iter_mut().zip(words) {
+                    row.extend_from_slice(words);
+                }
+            };
+            if let Some(resolver) = &plan.resolver {
+                let references = reference::open(
+                    cs,
+                    resolver,
+                    &slot.table.references,
+                    live,
+                    &roots,
+                    &rows[prior..],
+                )?;
+                attach(&references.iter().map(|r| r.words()).collect::<Vec<_>>());
+                self.references.extend(references);
+            }
+            if let Some(op) = &plan.text {
+                let words = text::open(cs, op, &slot.table.text, live, &roots, &rows[prior..])?;
+                attach(&words);
+                self.name_words.extend(words);
+            }
+            words[2] = n;
+            if ordered_subject(page, plan.profile) {
+                open_keys(
+                    cs,
+                    &slot.table.subject_keys[page],
+                    &rows[prior..],
+                    &mut words,
+                    self.subject_keys.entry(page).or_default(),
+                )?;
+                attach(&self.subject_keys[&page][prior..]);
+            }
+            if PAGES
+                .get(page)
+                .is_some_and(|(name, _)| quantity(name, plan.profile))
+            {
+                open_keys(
+                    cs,
+                    &slot.table.quantity_keys[page],
+                    &rows[prior..],
+                    &mut words,
+                    self.quantity_keys.entry(page).or_default(),
+                )?;
+                attach(&self.quantity_keys[&page][prior..]);
+            }
+            if plan.slots > 1 {
+                self.attached.entry(page).or_default().extend(attached);
+            }
+            if let Some((which, w, key)) = window {
+                directory::authenticate(
+                    cs,
+                    &roots[PAGES.len() + which],
+                    live,
+                    which,
+                    &w,
+                    &key,
+                    words,
+                )?;
+            } else if !cs.is_none() {
+                sponge(&words)?.conditional_enforce_equal(&roots[page], live)?;
+            }
+        }
+        Ok(roots)
+    }
+    /// What an IRI adds to its encoded identity. The analysis of public
+    /// operands has no factor and compares plain encodings.
+    pub(super) fn iri_scope(&self) -> Wire {
+        if let Some([r, ..]) = &self.powers {
+            return r * Fr::from(IRI);
+        }
+        self.factor
+            .as_ref()
+            .map_or_else(|| constant(0), |r| r * Fr::from(IRI_SCOPE))
+    }
+    /// A blank node that a CONSTRUCT template mints. Its multiple of the
+    /// scope factor differs from those of every signed sort, see
+    /// [`Self::scope`], so no signed word, not even a literal, equals it.
+    fn fresh(&self, label: usize) -> Cell {
+        let mut cell = Cell::graph(label);
+        if self.powers.is_some() {
+            cell.id += self.node_scope(FRESH_SCOPE);
+        } else if let Some(r) = &self.factor {
+            cell.id += r * Fr::from(FRESH_SCOPE);
+        }
+        cell
+    }
+    /// The name of a credential graph.
+    fn graph_name(&self, i: usize) -> Cell {
+        let mut cell = Cell::graph(i);
+        cell.id += self.node_scope(GRAPH_SCOPE);
+        cell
+    }
+    // What a blank node of a scope adds, for several credentials.
+    fn node_scope(&self, scope: u64) -> Wire {
+        self.powers.as_ref().map_or_else(
+            || constant(0),
+            |[r, _, cube]| r * Fr::from(BLANK) + cube * Fr::from(scope),
+        )
+    }
+    /// The key of the `k`-th unused row, which no cell has.
+    fn dead(&self, k: u64) -> Wire {
+        if let Some([.., cube]) = &self.powers {
+            return cube * Fr::from(DEAD_SCOPE + k);
+        }
+        let factor = self.factor.clone().unwrap_or_else(|| constant(1));
+        &factor * -Fr::from(k)
+    }
+    /// A literal, or no cell at all, that the circuit computed or encoded.
+    fn literal(&self, mut cell: Cell) -> Cell {
+        if let Some([r, square, _]) = &self.powers {
+            cell.id += &cell.kind * r + &cell.value * square;
+        }
+        cell
+    }
+    /// An identity without its kind and value.
+    fn bare(&self, x: &Cell) -> Wire {
+        self.split(x)
+            .map_or_else(|| x.id.clone(), |[encoded, _]| encoded)
+    }
+    /// The two halves of an identity `x + (kind + value * r) * r` over several
+    /// credentials: x, with the scope of a blank node, and the bracket.
+    pub(super) fn split(&self, x: &Cell) -> Option<[Wire; 2]> {
+        let [r, ..] = self.powers.as_ref()?;
+        let rest = &x.kind + &x.value * r;
+        Some([&x.id - &rest * r, rest])
+    }
+    fn iri(&self, s: &str) -> Cell {
+        let mut cell = iri(s);
+        cell.id += self.iri_scope();
+        cell
+    }
+    /// The encoded identity of an IRI or a literal. A blank node keeps its
+    /// scoped identity.
+    pub(super) fn encoded(&self, x: &Cell) -> Result<Wire> {
+        Ok(self.unscoped(x, &x.is(IRI)?.into()))
+    }
+    /// As [`Self::encoded`], where `iri` tells whether the cell is an IRI.
+    pub(super) fn unscoped(&self, x: &Cell, iri: &Wire) -> Wire {
+        if self.powers.is_some() {
+            return self.bare(x);
+        }
+        &x.id - iri * self.iri_scope()
+    }
+    // Rows and joins compare identities alone. With one credential, an identity
+    // that its table opens is `x + k * r` for a signed word x and the multiple
+    // k of its sort. The factor r is a hash that covers all signed tables. Equal identities with
+    // different multiples would make r a fixed linear function of words under
+    // that hash, which nobody can find. No word that an issuer signs can thus
+    // pass for an unbound cell (zero), for an unused row, for a minted node or
+    // for a term of another sort. Within one sort it is one more statement of
+    // the only issuer about its own rows.
+    // The names of the credential graphs have no multiple, like literals, so
+    // the schema check refuses them as signed objects.
+    //
+    // With several credentials the identity covers the kind and the value as
+    // well: `x + kind * r + value * r^2 + scope * r^3`, where only blank nodes
+    // have a scope. All four words of a cell are fixed under the hash. If two
+    // identities are equal, r is a root of the difference of two polynomials
+    // that were fixed before it. So the difference is zero, and the cells
+    // agree in all four words, although nothing else relates the identity,
+    // the kind and the value of a signed cell. Every bound cell has a kind
+    // other than zero, so none passes for an unbound one, which is all zero.
+    // Minted nodes, graph names and unused rows have scopes of their own.
+    fn scope(&mut self, plan: &Program, r: &Wire) -> Result<()> {
+        self.factor = Some(r.clone());
+        let mut fourth = None;
+        if plan.slots > 1 {
+            let square = r.square()?;
+            let cube = &square * r;
+            if self
+                .attached
+                .values()
+                .flatten()
+                .any(|words| !words.is_empty())
+            {
+                fourth = Some(square.square()?);
+            }
+            self.powers = Some([r.clone(), square, cube]);
+        }
+        let iris = self.iri_scope();
+        let name = self.node_scope(GRAPH_SCOPE);
+        for row in &mut self.issuers {
+            row.cells[0].id += &name;
+            for cell in &mut row.cells[1..] {
+                cell.id += &iris;
+            }
+        }
+        for (page, sorts) in std::mem::take(&mut self.sorts) {
+            let rows = self.pages.get_mut(&page).expect("opened page");
+            for (row, sorts) in rows.iter_mut().zip(sorts) {
+                let used = Wire::from(row.live.clone()) * &iris;
+                let [subject, predicate, object] = &mut row.cells;
+                predicate.id += &used;
+                let own = Fr::from(row.slot as u64 + 1);
+                for (cell, sort) in [subject, object].into_iter().zip(sorts) {
+                    use schema::Sort::*;
+                    let Some([_, square, cube]) = &self.powers else {
+                        match sort {
+                            Literal => (),
+                            Iri => cell.id += &used,
+                            Resource { iri, blank } | Mixed { iri, blank } => {
+                                cell.id += (iri * Fr::from(IRI_SCOPE) + blank * own) * r
+                            }
+                        }
+                        continue;
+                    };
+                    cell.id += match sort {
+                        Literal => &cell.kind * r,
+                        Iri => used.clone(),
+                        // The kind of a blank node is one more than that of
+                        // an IRI, so `used` is the rest.
+                        Resource { blank, .. } => &used + blank * (cube * own + r),
+                        Mixed { blank, .. } => &cell.kind * r + blank * (cube * own),
+                    };
+                    cell.id += &cell.value * square;
+                }
+            }
+            // Each canonical credential is already a set. Only earlier
+            // credentials can duplicate a triple in the default merge.
+            // An unused row has zero cells and never equals a live one.
+            // The schema fixes the predicate of a named page.
+            let positions: &[usize] = if schema::named(page).is_some() {
+                &[0]
+            } else {
+                &[0, 1]
+            };
+            // A copy also agrees in the words beside its cells. They are the
+            // coefficients of the next powers of the factor.
+            let mut last = rows
+                .iter()
+                .map(|r| r.cells[2].id.clone())
+                .collect::<Vec<_>>();
+            if let Some(fourth) = &fourth {
+                for (id, words) in last.iter_mut().zip(&self.attached[&page]) {
+                    let sum = words.iter().rev().fold(constant(0), |sum, w| sum * r + w);
+                    *id += sum * fourth;
+                }
+            }
+            for i in 0..rows.len() {
+                let (before, rest) = rows.split_at_mut(i);
+                let row = &mut rest[0];
+                let mut copies = None;
+                for (j, other) in before.iter().enumerate() {
+                    if other.slot == row.slot {
+                        continue;
+                    }
+                    let mut same = Bit::TRUE;
+                    for &k in positions {
+                        same &= other.cells[k].id.is_eq(&row.cells[k].id)?;
+                    }
+                    same &= last[j].is_eq(&last[i])?;
+                    *copies.get_or_insert_with(|| constant(0)) += Wire::from(same);
+                }
+                if let Some(copies) = copies {
+                    row.unique &= copies.is_eq(&constant(0))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Evaluate over the opened tables. The public words start with the
+    /// query constants and the text parameters. The factor is a hash over all
+    /// data that the tables come from, see [`Self::scope`].
+    pub(super) fn run(&mut self, p: &Program, public: &[Wire], factor: &Wire) -> Result<Vec<Row>> {
+        self.scope(p, factor)?;
+        let iris = self.iri_scope();
+        let (params, public) = public.split_at(3 * p.params.len());
+        for (i, key) in &self.lookup_keys {
+            key.enforce_equal(&params[3 * i])?;
+        }
+        for (x, term) in params.chunks_exact(3).zip(&p.params) {
+            let mut cell = Cell {
+                id: x[0].clone(),
+                kind: x[1].clone(),
+                value: x[2].clone(),
+            };
+            if matches!(term, oxrdf::Term::NamedNode(_)) {
+                cell.id += &iris;
+            } else {
+                cell = self.literal(cell);
+            }
+            self.params.push(cell);
+        }
+        if let Some(op) = &p.text {
+            let params = &public[..op.parameters().len()];
+            self.images = text::images(op, &self.name_words, params)?;
+        }
+        if let Some(key) = p.release_scan {
+            if let Some((rows, _)) = self.refined(&p.root, key, true, &Row::unit(), None)? {
+                return Ok(rows);
+            }
+        }
+        let mut rows = self.eval(&p.root, &Row::unit(), None)?;
+        if let Some(key) = p.release_scan {
+            self.rank_scan(&mut rows, key)?;
+        }
+        Ok(rows)
+    }
+    fn atom(&self, a: &Atom, row: &Row) -> Cell {
+        match a {
+            Atom::Var(v) => row.get(*v),
+            Atom::Param(i) => self.params[*i].clone(),
+        }
+    }
+    fn match_atom(&self, row: &mut Row, atom: &Atom, x: &Cell, outer: &Row) -> Result<()> {
+        match atom {
+            Atom::Var(v) => {
+                if let Some(y) = outer.cells.get(v) {
+                    row.live &= !y.bound()? | y.id.is_eq(&x.id)?;
+                }
+                row.bind(*v, x.clone())?;
+            }
+            Atom::Param(i) => row.live &= self.params[*i].id.is_eq(&x.id)?,
+        }
+        Ok(())
+    }
+    fn test(&self, t: &Test, row: &Row, graph: Option<usize>) -> Result<Truth> {
+        Ok(match t {
+            Test::Exists(n) => {
+                let rows = self.eval(n, row, graph)?;
+                Truth(Bit::TRUE, any(&rows))
+            }
+            Test::Not(t) => {
+                let Truth(ok, v) = self.test(t, row, graph)?;
+                Truth(ok, !v)
+            }
+            Test::And(a, b) | Test::Or(a, b) => {
+                let x = self.test(a, row, graph)?;
+                let mut rhs = row.clone();
+                rhs.live &= if matches!(t, Test::And(..)) {
+                    !x.no()
+                } else {
+                    !x.yes()
+                };
+                let y = self.test(b, &rhs, graph)?;
+                let both = &x.0 & &y.0;
+                if matches!(t, Test::And(..)) {
+                    Truth(both | x.no() | y.no(), x.yes() & y.yes())
+                } else {
+                    let yes = x.yes() | y.yes();
+                    Truth(both | &yes, yes)
+                }
+            }
+            Test::In(a, items) => {
+                let x = self.expr(a, row, graph)?;
+                let mut all_defined = Bit::TRUE;
+                let mut hit = Bit::FALSE;
+                for item in items {
+                    let mut rhs = row.clone();
+                    rhs.live &= !&hit & x.bound()?;
+                    let test =
+                        x.compare(&Comparison::Eq, &self.expr(item, &rhs, graph)?, &rhs.live)?;
+                    hit |= test.yes();
+                    all_defined &= test.0;
+                }
+                Truth(all_defined | &hit, hit)
+            }
+            Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
+            // SPARQL 1.2 gives a language-tagged string no Boolean value.
+            Test::Ebv(a) => {
+                let x = self.expr(a, row, graph)?;
+                Truth(
+                    x.numeric()? | x.is(BOOL)? | x.is(STRING)? | x.is(LONG)?,
+                    x.value.is_neq(&constant(0))?,
+                )
+            }
+            Test::Compare(cmp, a, b) => {
+                self.expr(a, row, graph)?
+                    .compare(cmp, &self.expr(b, row, graph)?, &row.live)?
+            }
+        })
+    }
+    fn triples(&self, page: usize, graph: Option<usize>) -> impl Iterator<Item = (&Triple, &Bit)> {
+        let triples = if graph == Some(self.issuers.len()) {
+            &self.issuers
+        } else {
+            &self.pages[&page]
+        };
+        triples
+            .iter()
+            .filter(move |t| graph.is_none_or(|i| i >= self.issuers.len() || i == t.slot))
+            .map(move |t| (t, if graph.is_none() { &t.unique } else { &t.live }))
+    }
+    fn rank_scan(&self, rows: &mut [Row], key: super::ScanOrder) -> Result<()> {
+        let ranks = order::ranks(rows, true, &self.scan_keys(key), 250)?;
+        for (row, rank) in rows.iter_mut().zip(ranks) {
+            row.order = rank;
+        }
+        Ok(())
+    }
+    /// The identity of a term without its scope, which breaks a tie between
+    /// different terms of several issuers. One issuer signs different words.
+    fn tie(&self, x: &Cell) -> Option<Wire> {
+        self.powers.as_ref().map(|_| self.bare(x))
+    }
+    fn scan_keys(&self, key: super::ScanOrder) -> Vec<Vec<Wire>> {
+        let mut rows = self.quantity_keys[&key.page].clone();
+        let terms = self.pages[&key.page].iter();
+        for (i, (row, t)) in rows.iter_mut().zip(terms).enumerate() {
+            row.extend(self.tie(&t.cells[2]));
+            if key.subject {
+                row.extend_from_slice(&self.subject_keys[&key.page][i]);
+                row.extend(self.tie(&t.cells[0]));
+            }
+        }
+        rows
+    }
+    // A subquery only sees whether the outer row is live. Its result then
+    // joins the outer bindings.
+    fn inner(outer: &Row) -> Row {
+        let mut local = Row::unit();
+        local.live = outer.live.clone();
+        local
+    }
+    fn project(mut rows: Vec<Row>, n: &Node, outer: &Row) -> Result<Vec<Row>> {
+        for row in &mut rows {
+            row.cells.retain(|v, _| n.schema.contains(v));
+            row.live = row.merge(outer)?.live;
+        }
+        Ok(rows)
+    }
+    fn eval(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
+        let mut out = vec![];
+        match &n.op {
+            Op::Scan(page, atoms) => {
+                for (t, on) in self.triples(*page, graph) {
+                    let mut row = Row::unit();
+                    row.live = on.clone();
+                    for (a, x) in atoms.iter().zip(&t.cells) {
+                        self.match_atom(&mut row, a, x, outer)?;
+                    }
+                    out.push(row);
+                }
+            }
+            Op::Values(rows) => {
+                for data in rows {
+                    let mut row = Row::unit();
+                    for (v, a) in data {
+                        self.match_atom(&mut row, &Atom::Var(*v), &self.atom(a, outer), outer)?;
+                    }
+                    out.push(row);
+                }
+            }
+            Op::Graph(name, child) => {
+                let start = if matches!(name, Atom::Param(_)) {
+                    self.issuers.len()
+                } else {
+                    0
+                };
+                for i in start..=self.issuers.len() {
+                    let (live, x) = if let Some(slot) = self.issuers.get(i) {
+                        (slot.live.clone(), self.graph_name(i))
+                    } else {
+                        (Bit::TRUE, self.iri(ISSUERS))
+                    };
+                    for mut row in self.eval(child, outer, Some(i))? {
+                        row.live &= &live;
+                        self.match_atom(&mut row, name, &x, outer)?;
+                        out.push(row);
+                    }
+                }
+            }
+            Op::Binary(op, a, b) => {
+                let left = self.eval(a, outer, graph)?;
+                let right = self.eval(b, outer, graph)?;
+                if matches!(op, Binary::Union) {
+                    return Ok(left.into_iter().chain(right).collect());
+                }
+                for mut l in left {
+                    let mut found = Bit::FALSE;
+                    for r in &right {
+                        let mut merged = l.merge(r)?;
+                        if matches!(op, Binary::Semi) {
+                            found |= &merged.live;
+                            continue;
+                        }
+                        if matches!(op, Binary::Minus) {
+                            found |= &merged.live & l.overlap(r, outer)?;
+                            continue;
+                        }
+                        if let Binary::Optional(Some(t)) = op {
+                            merged.live &= self.test(t, &merged.merge(outer)?, graph)?.yes();
+                        }
+                        found |= &merged.live;
+                        out.push(merged);
+                    }
+                    if !matches!(op, Binary::Join) {
+                        l.live &= if matches!(op, Binary::Semi) {
+                            found
+                        } else {
+                            !found
+                        };
+                        out.push(l);
+                    }
+                }
+            }
+            Op::Filter(t, child) => {
+                out = self.eval(child, outer, graph)?;
+                for row in &mut out {
+                    row.live &= self.test(t, &row.merge(outer)?, graph)?.yes();
+                }
+            }
+            Op::Hide(v, excluded, child) => {
+                out = self.eval(child, outer, graph)?;
+                for row in &mut out {
+                    let x = row.get(*v);
+                    for p in excluded {
+                        row.live &= x.id.is_neq(&self.atom(p, outer).id)?;
+                    }
+                    row.cells.remove(v);
+                }
+            }
+            Op::Closure(..) => out = self.closure(n, outer, graph)?,
+            Op::Order(keys, child) => {
+                out = self.eval(child, outer, graph)?;
+                self.order(&mut out, keys, child, outer, graph)?;
+            }
+            Op::Slice(start, end, quantity_page, child) => {
+                let counted = matches!(
+                    n.multiplicity,
+                    super::Multiplicity::Window {
+                        count_only: true,
+                        ..
+                    }
+                );
+                // Fuse the slice with the sort below it.
+                let fused = match quantity_page {
+                    _ if counted || start >= end => None,
+                    scan if (*start, *end) == (0, 1) => self.first(child, *scan, outer, graph)?,
+                    Some(scan) if *start != 0 || *end < child.bound => self
+                        .refined(child, *scan, scan.refine, outer, graph)?
+                        .map(|(mut rows, ranks)| {
+                            for (row, rank) in rows.iter_mut().zip(ranks) {
+                                order::window(row, &rank, *start, *end)?;
+                            }
+                            Ok(rows)
+                        })
+                        .transpose()?,
+                    _ => None,
+                };
+                if let Some(rows) = fused {
+                    out = rows;
+                } else if counted {
+                    out = self.eval(child, outer, graph)?;
+                    order::count_slice(&mut out, *start, *end)?;
+                } else {
+                    out = self.eval(child, outer, graph)?;
+                    // For inline input or identical tuples the rank pass
+                    // already keeps the earlier occurrence. No term id
+                    // supplies an ordering witness.
+                    let keys = quantity_page
+                        .map_or_else(|| vec![vec![]; out.len()], |key| self.scan_keys(key));
+                    order::slice(
+                        &mut out,
+                        *start,
+                        *end,
+                        child.order().is_some(),
+                        &keys,
+                        250,
+                        quantity_page.is_some_and(|key| key.refine),
+                    )?;
+                }
+            }
+            Op::Distinct(scan, child) => {
+                // DISTINCT follows ORDER BY. A projected tuple inherits
+                // its best rank even if a later projection dropped or
+                // rebound the variable supplying the original key.
+                let ordered = child.order().is_some();
+                let mut rows = self.eval(child, outer, graph)?;
+                if let Some(key) = scan {
+                    self.rank_scan(&mut rows, *key)?;
+                }
+                for mut row in rows {
+                    for prior in &mut out {
+                        let duplicate =
+                            &row.live & &prior.live & row.same(prior, n.schema.iter().copied())?;
+                        if ordered {
+                            let earlier = &duplicate & order::small_lt(&row.order, &prior.order)?;
+                            prior.order = earlier.select(&row.order, &prior.order)?;
+                        }
+                        row.live &= !duplicate;
+                    }
+                    out.push(row);
+                }
+            }
+            Op::Construct(items, child) => {
+                // Slice solutions before deduplication. Only successful
+                // template triples contribute tie keys. Fresh blank labels
+                // are template constants here, never physical row indices.
+                let (source, window) = match &child.op {
+                    Op::Slice(start, end, key, a) => (a, Some((*start, *end, *key))),
+                    _ => (child, None),
+                };
+                let mut solutions = self.eval(source, outer, graph)?;
+                for (i, r) in solutions.iter().enumerate() {
+                    for triple in items {
+                        let mut row = Row::unit();
+                        row.live = r.live.clone();
+                        for (j, part) in triple.iter().enumerate() {
+                            let x = match part {
+                                Template::Value(a) => self.atom(a, r),
+                                Template::Fresh(b) => self.fresh(32 + i * 128 + b),
+                            };
+                            row.live &= match j {
+                                0 => x.is(IRI)? | x.is(BLANK)?,
+                                1 => x.is(IRI)?,
+                                _ => x.bound()?,
+                            };
+                            row.cells.insert(j, x);
+                        }
+                        out.push(row);
+                    }
+                }
+                if let Some((start, end, key)) = window {
+                    let keys = key
+                        .map_or_else(|| vec![vec![]; solutions.len()], |key| self.scan_keys(key));
+                    order::slice(
+                        &mut solutions,
+                        start,
+                        end,
+                        source.order().is_some(),
+                        &keys,
+                        250,
+                        false,
+                    )?;
+                    for (i, row) in out.iter_mut().enumerate() {
+                        row.live &= &solutions[i / items.len()].live;
+                    }
+                }
+            }
+            Op::Project(child) => {
+                out = Self::project(self.eval(child, &Self::inner(outer), graph)?, n, outer)?;
+            }
+            Op::Extend(v, a, child) => {
+                out = self.eval(child, outer, graph)?;
+                for row in &mut out {
+                    row.cells
+                        .insert(*v, self.expr(a, &row.merge(outer)?, graph)?);
+                }
+            }
+            Op::Group(keys, aggs, child) => {
+                let rows = self.eval(child, outer, graph)?;
+                let mut keep = vec![];
+                for agg in aggs {
+                    let mut errors = Vec::new();
+                    let values = agg
+                        .arg
+                        .as_ref()
+                        .map(|arg| {
+                            rows.iter()
+                                .map(|r| {
+                                    if matches!(agg.name, F::Sum | F::Avg) {
+                                        let (cell, error) =
+                                            self.aggregate_operand(arg, r, graph)?;
+                                        errors.push(error);
+                                        Ok(cell)
+                                    } else {
+                                        self.expr(arg, r, graph)
+                                    }
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .transpose()?;
+                    let mut distinct = vec![];
+                    for (i, r) in rows.iter().enumerate() {
+                        let mut first = Bit::TRUE;
+                        if agg.distinct {
+                            for (j, prior) in rows[..i].iter().enumerate() {
+                                let same = if let Some(values) = &values {
+                                    values[i].id.is_eq(&values[j].id)?
+                                } else {
+                                    r.same(prior, agg.solution.iter().copied())?
+                                };
+                                first &=
+                                    !(&prior.live & same & r.same(prior, keys.iter().copied())?);
+                            }
+                        }
+                        distinct.push(first);
+                    }
+                    keep.push((distinct, values, errors));
+                }
+                // Rows i and j share a group when both are live and agree on
+                // the keys. The relation is symmetric, so visit each pair
+                // once. A dead row takes a first key that no cell can have.
+                let first = keys
+                    .iter()
+                    .take(1)
+                    .flat_map(|&v| rows.iter().enumerate().map(move |(i, r)| (i, r, v)))
+                    .map(|(i, r, v)| r.live.select(&r.get(v).id, &self.dead(i as u64 + 1)))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut pairs = vec![];
+                for (i, key) in first.iter().enumerate() {
+                    let mut line = vec![];
+                    for j in 0..i {
+                        let rest = rows[i].same(&rows[j], keys.iter().skip(1).copied())?;
+                        line.push(key.is_eq(&first[j])? & rest);
+                    }
+                    pairs.push(line);
+                }
+                for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
+                    let mut row = Row::unit();
+                    if !keys.is_empty() {
+                        row.live = rows[i].live.clone();
+                        for &v in keys {
+                            row.cells.insert(v, rows[i].get(v));
+                        }
+                    }
+                    let group = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| {
+                            if keys.is_empty() || i == j {
+                                r.live.clone()
+                            } else {
+                                pairs[i.max(j)][i.min(j)].clone()
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    if i > 0 {
+                        let earlier = group[..i]
+                            .iter()
+                            .fold(constant(0), |n, member| n + Wire::from(member.clone()));
+                        row.live &= earlier.is_eq(&constant(0))?;
+                    }
+                    for (agg, (first, values, errors)) in aggs.iter().zip(&keep) {
+                        let cell = self.aggregate(agg, values.as_deref(), &group, first, errors)?;
+                        row.cells.insert(agg.out, cell);
+                    }
+                    out.push(row);
+                }
+            }
+        }
+        // Propagate the evaluation mask through nested EXISTS plans.
+        for row in &mut out {
+            row.live &= &outer.live;
+        }
+        debug_assert!(out.len() <= n.bound);
+        Ok(out)
+    }
+    fn aggregate(
+        &self,
+        agg: &Aggregate,
+        values: Option<&[Cell]>,
+        group: &[Bit],
+        first: &[Bit],
+        errors: &[Bit],
+    ) -> Result<Cell> {
+        let mut count = constant(0);
+        let mut sum = constant(0);
+        // Errors are fatal for SUM/AVG even when a preceding unbound
+        // cell has the same empty identity under DISTINCT.
+        let mut bad = errors
+            .iter()
+            .zip(group)
+            .fold(Bit::FALSE, |bad, (error, member)| bad | (member & error));
+        let mut decimal = Bit::FALSE;
+        let mut integral_decimal = Bit::FALSE;
+        if agg.name == F::Sample {
+            return sample::first(group, first, values.expect("sample operand"));
+        }
+        if let F::GroupConcat { separator } = &agg.name {
+            let text = expressions::text::group(
+                values.expect("required operand"),
+                group,
+                first,
+                separator.as_deref().unwrap_or(" "),
+            )?;
+            return Ok(self.literal(text));
+        }
+        for (i, (in_group, unique)) in group.iter().zip(first).enumerate() {
+            let mut on = in_group & unique;
+            if let Some(values) = values {
+                let x = values[i].clone();
+                on &= x.bound()?;
+                match agg.name {
+                    F::Sum | F::Avg => {
+                        bad |= &on & !x.numeric()?;
+                        decimal |= &on & x.is(DEC)?;
+                        integral_decimal |= &on & x.is(DEC_ZERO)?;
+                        sum += (&on & x.numeric()?).select(&x.value, &constant(0))?;
+                    }
+                    _ => (),
+                }
+            }
+            count += Wire::from(on);
+        }
+        match agg.name {
+            // A sum of one bit for each row needs no range check.
+            F::Count => Ok(self.literal(Cell::in_range(
+                count * Fr::from(SCALE),
+                Bit::FALSE,
+                Bit::FALSE,
+            )?)),
+            F::Min | F::Max => self.extreme(agg, values.expect("extreme operand"), group, first),
+            F::Sum | F::Avg => {
+                let mut v = bad.select(&constant(0), &sum)?;
+                if agg.name == F::Avg {
+                    decimal = count.is_neq(&constant(0))?;
+                    // AVG checks COUNT first. Even an all-error group
+                    // contributes integer zero when no operand succeeded.
+                    bad &= &decimal;
+                    v = average(&v, &decimal.select(&count, &constant(1))?)?;
+                }
+                let zero_scale = integral_decimal & !&decimal;
+                let number = Cell::number(v, decimal, zero_scale)?;
+                Ok(self.literal(Cell::choose(&bad, &Cell::empty(), &number)?))
+            }
+            _ => unreachable!(),
+        }
+    }
+    /// MIN or MAX. Among equal values a signed scan order or the order of the
+    /// input decides, or else the identity of the term.
+    fn extreme(
+        &self,
+        agg: &Aggregate,
+        values: &[Cell],
+        group: &[Bit],
+        first: &[Bit],
+    ) -> Result<Cell> {
+        let keys = agg.quantity_page.map(|p| self.quantity_keys[&p].as_slice());
+        let max = agg.name == F::Max;
+        let mut live = vec![];
+        let mut tuples = vec![];
+        for (i, x) in values.iter().enumerate() {
+            let on = &group[i] & &first[i] & x.bound()?;
+            let mut tuple = vec![self.sort_key(x, &on)?];
+            if let Some(keys) = keys {
+                tuple.extend(keys[i].iter().cloned());
+            }
+            if keys.is_none() && !agg.encounter_ties || keys.is_some() && self.powers.is_some() {
+                tuple.push(on.select(&self.bare(x), &constant(0))?);
+            }
+            if max {
+                tuple.iter_mut().for_each(|w| *w = constant(0) - &*w);
+            }
+            live.push(on);
+            tuples.push(tuple);
+        }
+        let mut best = Cell::empty();
+        for (pick, x) in order::top(&live, &tuples, 250, max)?
+            .into_iter()
+            .zip(values)
+        {
+            let pick = Wire::from(pick);
+            best.id += &pick * &x.id;
+            best.kind += &pick * &x.kind;
+            best.value += pick * &x.value;
+        }
+        Ok(best)
+    }
+}
+pub(super) fn any(rows: &[Row]) -> Bit {
+    rows.iter().fold(Bit::FALSE, |b, r| b | &r.live)
+}
+// Round to nearest at the fixed scale, ties away from zero. The divisor is
+// a nonzero row count at most 8192. For m = abs(sum), constrain
+// 0 <= 2m + d - 2qd < 2d, with bounded q and a bounded signed input.
+fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
+    use ark_ff::{BigInteger, PrimeField};
+    let bits = (sum + Fr::from(1u128 << 126)).bounded_bits(127)?;
+    let positive = &bits[126];
+    let m = positive.select(sum, &(constant(0) - sum))?;
+    let small =
+        |v: Fr| u128::from_le_bytes(v.into_bigint().to_bytes_le()[..16].try_into().unwrap());
+    let quotient = || {
+        let n = small(m.value()?);
+        let den = small(d.value()?).max(1);
+        Ok(Fr::from((2 * n + den) / (2 * den)))
+    };
+    let cs = sum.cs().or(d.cs());
+    let q = if cs.is_none() {
+        Wire::Constant(quotient()?)
+    } else {
+        Wire::new_witness(cs, quotient)?
+    };
+    let _ = q.bounded_bits(126)?;
+    let remainder = (&m + &m) + d - (&q + &q) * d;
+    let _ = remainder.bounded_bits(14)?;
+    let _ = (d + d - constant(1) - remainder).bounded_bits(14)?;
+    positive.select(&q, &(constant(0) - &q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+
+    // Whether each evaluator accepts `a < b`, and what it then answers.
+    fn less(a: [u64; 3], b: [u64; 3], live: bool) -> Option<bool> {
+        let run = |cs: &Cs| -> Result<bool> {
+            let cell = |raw: [u64; 3]| -> Result<Cell> {
+                Ok(Cell {
+                    id: alloc(cs, raw[0].into())?,
+                    kind: alloc(cs, raw[1].into())?,
+                    value: alloc(cs, raw[2].into())?,
+                })
+            };
+            let live = alloc(cs, Fr::from(live))?.is_eq(&constant(1))?;
+            cell(a)?
+                .compare(&Comparison::Lt, &cell(b)?, &live)?
+                .yes()
+                .value()
+        };
+        let cs = ConstraintSystem::new_ref();
+        let proved = run(&cs).ok().filter(|_| cs.is_satisfied().unwrap_or(false));
+        assert_eq!(proved, run(&Cs::None).ok());
+        proved
+    }
+
+    #[test]
+    fn an_order_that_needs_the_rest_of_a_long_string_is_refused() {
+        let [short, other] = [[100, STRING, 1], [101, STRING, 2]];
+        assert_eq!(less(short, other, true), Some(true));
+        let tagged = [104, LANG_BASE + 1, 1];
+        for long in [[102, LONG, 0], [103, LANG_LONG, 0]] {
+            for text in [short, tagged, [105, LONG, 0], [106, LANG_LONG, 0]] {
+                for [a, b] in [[long, text], [text, long]] {
+                    assert_eq!(less(a, b, true), None);
+                    assert_eq!(less(a, b, false), Some(false));
+                }
+            }
+            // An expression error, or an unbound operand.
+            for free in [[107, INT, 3], [108, DATE, 3], [0, 0, 0]] {
+                for [a, b] in [[long, free], [free, long]] {
+                    assert_eq!(less(a, b, true), Some(false));
+                }
+            }
+        }
+    }
+}

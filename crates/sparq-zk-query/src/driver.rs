@@ -971,11 +971,15 @@ mod tests {
         use oxrdf::NamedNode;
         let key = sparq_zk::sig::SecretKey::from_seed(19);
         let source = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> <urn:o> .\n";
-        let config = "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:p <https://w3id.org/security#verificationMethod> <urn:method> .\n";
+        let config = sparq_merkle_suite::configuration(
+            sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+            &oxrdf::NamedNode::new_unchecked("urn:method"),
+            None,
+        );
         let data = [Credential {
             credential: sparq_merkle_suite::poseidon::issue(
                 source,
-                config,
+                &config,
                 &key,
                 sparq_merkle_suite::Fr::from(101u64),
             )

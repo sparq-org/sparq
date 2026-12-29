@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { issuerKeygen, testIssuerKeygen, issue, testIssue, request, prove, verify } from '../index.js';
-import { canonicalGraph, issueFixture, trustMembers } from '../scripts/test-credentials.mjs';
+import { canonicalGraph, issueFixture, proofConfiguration, trustMembers } from '../scripts/test-credentials.mjs';
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/authenticated.json', import.meta.url)));
 const vector = JSON.parse(readFileSync(new URL('./fixtures/issuance.json', import.meta.url)));
 const clone = x => structuredClone(x);
@@ -24,10 +24,42 @@ test('production issuance draws fresh randomness and test issuance refuses produ
   const issuer = issuerKeygen(), other = issuerKeygen();
   assert.notEqual(issuer.secretKeyHex, other.secretKeyHex);
   assert.throws(() => issuerKeygen(vector.issuerSeedHex), /seed/);
-  const input = { issuer, graphNQuads: vector.graphNQuads };
+  const input = { issuer, graphNQuads: vector.graphNQuads, status: proofConfiguration('urn:method') };
   assert.notEqual(issue(input).saltHex, issue(input).saltHex);
   assert.throws(() => testIssue({ ...input, seedHex: vector.seedHex }), /test issuer/);
   assert.throws(() => issue({ ...input, seedHex: vector.seedHex }), /seed/);
+});
+test('issuance requires the complete proof configuration', () => {
+  const issuer = testIssuerKeygen(vector.issuerSeedHex);
+  const issueWith = status => testIssue({ issuer, graphNQuads: vector.graphNQuads, seedHex: vector.seedHex, status });
+  assert.throws(() => issueWith(undefined), /proof configuration/);
+  const { proofConfigNQuads } = proofConfiguration('urn:method', '2026-11-13T00:00:00Z');
+  assert.match(issueWith({ proofConfigNQuads }).proofConfigNQuads, /assertionMethod/);
+  for (const [from, to] of [
+    ['#assertionMethod>', '#authentication>'],
+    ['00:00:00Z', '00:00:00'],
+    ['^^<https://w3id.org/security#cryptosuiteString>', ''],
+    ['_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n', ''],
+    [/$/, '_:proof <https://w3id.org/security#expiration> "2030-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n'],
+  ]) {
+    const changed = proofConfigNQuads.replace(from, to);
+    assert.notEqual(changed, proofConfigNQuads);
+    assert.throws(() => issueWith({ proofConfigNQuads: changed }), /configuration/);
+  }
+});
+test('the complete configuration selects indexed issuance for both issuer APIs', () => {
+  const graphNQuads = canonicalGraph('<urn:a> <urn:p> <urn:b> .\n');
+  const suite = 'schnorr-poseidon2-merkle-pos-2026';
+  const status = proofConfiguration('urn:method', '2026-11-13T00:00:00Z', suite);
+  const seeded = { issuer: testIssuerKeygen(vector.issuerSeedHex), seedHex: vector.seedHex };
+  const production = { issuer: issuerKeygen() };
+  for (const [sign, input] of [[issue, production], [testIssue, seeded]]) {
+    const signed = sign({ ...input, graphNQuads, status });
+    assert.ok(signed.proofConfigNQuads.includes(suite));
+    assert.throws(() => sign({ ...input, graphNQuads }), /proof configuration/);
+    const short = { proofConfigNQuads: status.proofConfigNQuads.split('\n').filter(line => line.includes('#cryptosuite>')).join('') + '\n' };
+    assert.throws(() => sign({ ...input, graphNQuads, status: short }), /configuration/);
+  }
 });
 test('stored request derives its plan and refuses uncatalogued plans and unsupported policies', () => {
   const r = fixture.request;

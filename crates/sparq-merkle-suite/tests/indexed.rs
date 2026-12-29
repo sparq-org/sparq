@@ -1,15 +1,18 @@
 //! Behaviour of the indexed Poseidon2 member: what it signs, what it refuses
 //! to sign, and the holder material it hands to an opening.
-use oxrdf::Quad;
+use oxrdf::{NamedNode, Quad};
 use sha2::{Digest, Sha256};
-use sparq_merkle_suite::{indexed, poseidon as p, Fr};
+use sparq_merkle_suite::{configuration, indexed, poseidon as p, Fr};
 use sparq_zk::field::field_to_hex;
 use sparq_zk::poseidon2;
 
-const CONFIG: &str = concat!(
-    "_:p <https://w3id.org/security#cryptosuite> ",
-    "\"schnorr-poseidon2-merkle-pos-2026\" .\n",
-);
+fn method() -> NamedNode {
+    NamedNode::new("urn:method:1").unwrap()
+}
+
+fn config() -> String {
+    configuration(indexed::NAME, &method(), None)
+}
 
 /// The framing every indexed document needs: one credential root with one
 /// issuer IRI and one credential subject. All three quads are themselves
@@ -37,7 +40,7 @@ fn frame_quads(subject_quad: bool) -> String {
 fn issued(document: &str) -> (p::Credential, sparq_zk::sig::PublicKey) {
     let key = p::keypair_from_seed(&[11; 32]);
     let framed = format!("{}{}", FRAME, document);
-    let credential = indexed::issue_deterministic(&framed, CONFIG, &key, &[3; 32]).unwrap();
+    let credential = indexed::issue_deterministic(&framed, &config(), &key, &[3; 32]).unwrap();
     let public = key.public_key();
     (credential, public)
 }
@@ -76,10 +79,56 @@ fn an_issued_indexed_credential_verifies_under_its_own_member_only() {
     // The ordinary member names a different suite, so the same bytes are not a
     // credential of it.
     assert!(!p::verify(&credential, &public));
-    assert!(indexed::matches(CONFIG));
-    assert!(!indexed::matches(
-        "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n"
-    ));
+    assert!(indexed::matches(&config()));
+    let ordinary = configuration(p::SCHNORR_POSEIDON2_MERKLE_2026, &method(), None);
+    assert!(!indexed::matches(&ordinary));
+    let key = p::keypair_from_seed(&[11; 32]);
+    let document = &credential.document;
+    let normal = p::issue(document, &ordinary, &key, credential.salt).unwrap();
+    assert!(p::verify(&normal, &public));
+    assert!(!indexed::verify(&normal, &public));
+    assert_eq!(
+        indexed::issue(document, &ordinary, &key, credential.salt)
+            .unwrap_err()
+            .0,
+        "configuration members"
+    );
+    assert_eq!(
+        p::issue(document, &config(), &key, credential.salt)
+            .unwrap_err()
+            .0,
+        "configuration members"
+    );
+    assert!(indexed::metadata(&ordinary, &public).is_err());
+    assert!(sparq_merkle_suite::metadata::from_configuration(&config(), &public).is_err());
+}
+
+#[test]
+fn both_endpoints_require_the_complete_indexed_configuration() {
+    let (credential, public) = issued(&literal("7", "integer"));
+    let key = p::keypair_from_seed(&[11; 32]);
+    for bad in [
+        config()
+            .lines()
+            .filter(|line| !line.contains("#proofPurpose"))
+            .map(|line| format!("{line}\n"))
+            .collect(),
+        format!("{}_:c14n0 <urn:extra> <urn:value> .\n", config()),
+        config().replace("^^<https://w3id.org/security#cryptosuiteString>", ""),
+    ] {
+        assert!(!indexed::matches(&bad));
+        assert!(indexed::issue_deterministic(&credential.document, &bad, &key, &[3; 32]).is_err());
+        let mut held = credential.clone();
+        held.proof_config = bad;
+        assert!(indexed::signed_message(&held, &public).is_err());
+        assert!(!indexed::verify(&held, &public));
+    }
+}
+
+#[test]
+fn indexed_member_keeps_its_own_literal_domain() {
+    let (credential, public) = issued("<urn:s1> <urn:p> \"a\\tb\" .\n");
+    assert!(indexed::verify(&credential, &public));
 }
 
 #[test]
@@ -96,7 +145,7 @@ fn the_signed_message_binds_both_roots_and_the_issuer_digest() {
         Fr::from(sparq_merkle_suite::metadata::METADATA_DOMAIN),
         0u64.into(),
         key,
-        0u64.into(),
+        p::term_cell(&method().into(), 0).unwrap().enc,
     ]);
     let fields = [
         Fr::from(p::MESSAGE_DOMAIN),
@@ -194,7 +243,7 @@ fn the_index_path_reconstructs_the_index_root_at_every_position() {
 fn issuance_refuses_a_document_the_index_order_cannot_bracket() {
     let key = p::keypair_from_seed(&[11; 32]);
     let refuse = |document: &str| {
-        indexed::issue_deterministic(&format!("{}{}", FRAME, document), CONFIG, &key, &[3; 32])
+        indexed::issue_deterministic(&format!("{}{}", FRAME, document), &config(), &key, &[3; 32])
             .expect_err("expected a refusal")
             .0
     };
@@ -226,7 +275,7 @@ fn issuance_refuses_a_document_the_index_order_cannot_bracket() {
     // An exact decimal is admitted, so the refusals above are not vacuous.
     assert!(indexed::issue_deterministic(
         &format!("{}{}", FRAME, literal("1.5", "decimal")),
-        CONFIG,
+        &config(),
         &key,
         &[3; 32]
     )
@@ -276,7 +325,7 @@ fn verification_requires_a_credential_subject_on_the_credential_root() {
 fn the_member_reads_a_timezone_as_the_current_key_relation_does() {
     let key = p::keypair_from_seed(&[11; 32]);
     let issue = |document: &str| {
-        indexed::issue_deterministic(&format!("{}{}", FRAME, document), CONFIG, &key, &[3; 32])
+        indexed::issue_deterministic(&format!("{}{}", FRAME, document), &config(), &key, &[3; 32])
     };
     // A zone that is neither absent, nor `Z`, nor a signed offset. The legacy
     // reading takes the characters after the `Z` as an offset and gives this a
@@ -293,67 +342,34 @@ fn the_member_reads_a_timezone_as_the_current_key_relation_does() {
     assert!(issue(&literal("2026-01-01T00:00:00", "dateTime")).is_ok());
 }
 
-/// A creation time in the proof configuration of this member is an
-/// `xsd:dateTime` literal with a timezone that the current key relation reads.
-/// The same configurations stay admitted under the two older identifiers, which
-/// keep the legacy reading. Removing the check in `indexed::metadata` makes the
-/// four refusals below fail.
+/// A zoned timestamp must also fit the indexed comparison key.
 #[test]
 fn indexed_creation_metadata_takes_a_zoned_date_time() {
     let key = p::keypair_from_seed(&[11; 32]);
     let public = key.public_key();
-    let config = |suite: &str, created: &str| {
-        format!(
-            "_:p <https://w3id.org/security#cryptosuite> \"{}\" .\n\
-             _:p <http://purl.org/dc/terms/created> {} .\n",
-            suite, created
-        )
-    };
-    let date_time = |lexical: &str| {
-        format!(
-            "\"{}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
-            lexical
-        )
-    };
     let document = format!("{}{}", FRAME, literal("2", "integer"));
-    let issue = |created: &str| {
-        indexed::issue_deterministic(&document, &config(indexed::NAME, created), &key, &[3; 32])
-    };
-    // A zone the current reading rejects, no zone at all, a malformed value and
-    // a literal of another datatype.
-    for created in [
-        date_time("2026-01-01T00:00:00Z05:30"),
-        date_time("2026-01-01T00:00:00"),
-        date_time("2026-13-01T00:00:00Z"),
-        "\"2026-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>".to_owned(),
+    let config = |time| configuration(indexed::NAME, &method(), Some(time));
+    for bad in [
+        config("2026-01-01T00:00:00Z05:30"),
+        config("2026-01-01T00:00:00"),
+        config("2026-13-01T00:00:00Z"),
+        config("2026-01-01").replace("#dateTime>", "#date>"),
+        config("2026-01-01T00:00:00.0001Z"),
     ] {
         assert_eq!(
-            indexed::metadata(&config(indexed::NAME, &created), &public)
-                .expect_err("expected a refusal")
-                .0,
-            "indexed creation time",
-            "{}",
-            created
+            indexed::metadata(&bad, &public).unwrap_err().0,
+            "indexed creation time"
         );
         assert_eq!(
-            issue(&created).expect_err("expected a refusal").0,
-            "indexed creation time",
-            "{}",
-            created
+            indexed::issue_deterministic(&document, &bad, &key, &[3; 32])
+                .unwrap_err()
+                .0,
+            "indexed creation time"
         );
-        // An older identifier reads the same creation time without this rule.
-        assert!(p::issue_deterministic(
-            &document,
-            &config(p::SCHNORR_POSEIDON2_MERKLE_2026, &created),
-            &key,
-            &[3; 32]
-        )
-        .is_ok());
     }
-    // `Z` and a signed offset are admitted, so the refusals are about the zone
-    // form and the datatype rather than about creation times.
-    for created in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+05:30"] {
-        let credential = issue(&date_time(created)).expect("a zoned creation time");
+    for time in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+05:30"] {
+        let config = config(time);
+        let credential = indexed::issue_deterministic(&document, &config, &key, &[3; 32]).unwrap();
         assert!(indexed::verify(&credential, &public));
         assert!(indexed::metadata(&credential.proof_config, &public).is_ok());
     }
@@ -365,7 +381,7 @@ fn indexed_creation_metadata_takes_a_zoned_date_time() {
 #[test]
 fn issuance_requires_a_credential_subject_on_the_credential_root() {
     let key = p::keypair_from_seed(&[11; 32]);
-    let issue = |document: &str| indexed::issue_deterministic(document, CONFIG, &key, &[3; 32]);
+    let issue = |document: &str| indexed::issue_deterministic(document, &config(), &key, &[3; 32]);
     let claim = literal("2", "integer");
     let root = frame_quads(false);
     assert_eq!(
@@ -414,8 +430,8 @@ fn the_index_order_is_predicate_then_object_value_then_subject() {
 fn a_fresh_salt_differs_between_issuances_of_the_same_document() {
     let key = p::keypair_from_seed(&[11; 32]);
     let document = format!("{}{}", FRAME, literal("2", "integer"));
-    let one = sparq_merkle_suite::random::issue_indexed(&document, CONFIG, &key).unwrap();
-    let two = sparq_merkle_suite::random::issue_indexed(&document, CONFIG, &key).unwrap();
+    let one = sparq_merkle_suite::random::issue_indexed(&document, &config(), &key).unwrap();
+    let two = sparq_merkle_suite::random::issue_indexed(&document, &config(), &key).unwrap();
     assert!(indexed::verify(&one, &key.public_key()));
     assert!(indexed::verify(&two, &key.public_key()));
     assert_ne!(one.salt, two.salt);

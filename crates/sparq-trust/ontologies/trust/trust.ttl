@@ -100,7 +100,7 @@ trust:issuerKey a rdf:Property, owl:ObjectProperty ;
 
 trust:issuerDid a rdf:Property, owl:ObjectProperty ;
   rdfs:label "issuer DID"@en ;
-  rdfs:comment "The source's Decentralised Identifier (DID), resolved to its verifying key by a pluggable DID resolver (did:key offline self-cert / pluggable did:web). A rule may name its issuer by trust:issuerDid INSTEAD of the operator-asserted trust:issuerKey hex — the sq-pfae.3 issuer-key-binding term that narrows forgery vector D'. did:key is self-certifying (not a trust anchor); did:web is only as strong as host/TLS control. Resolution is opt-in (sparq-trust `did` cargo feature)."@en ;
+  rdfs:comment "The source's Decentralised Identifier (a did:key, or the did:web URL of one verification method including its fragment), resolved to its verifying key by a pluggable DID resolver (did:key offline self-cert / pluggable did:web). A rule may name its issuer by trust:issuerDid INSTEAD of the operator-asserted trust:issuerKey hex — the sq-pfae.3 issuer-key-binding term that narrows forgery vector D'. did:key is self-certifying (not a trust anchor); did:web is only as strong as host/TLS control. Resolution is opt-in (sparq-trust `did` cargo feature)."@en ;
   rdfs:domain trust:Source ;
   rdfs:range rdfs:Resource ;
   rdfs:isDefinedBy trust: .

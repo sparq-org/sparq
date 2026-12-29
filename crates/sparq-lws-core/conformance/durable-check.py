@@ -4,6 +4,7 @@
 The manifest contains response bytes and validators, never credentials. Solid's test
 trees include the surviving suite resources and their ACLs. Touchstone's run.json
 names its PUT targets, including resources its per-test cleanup has removed.
+`encrypted` reads a stopped server's data directory instead of the network.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import tempfile
@@ -280,11 +282,50 @@ def check(client, args):
     print("Post-restart bytes, ETags and deletions match")
 
 
+def encrypted(args):
+    """Every stored body is an envelope, and neither the key nor a known body is on the volume."""
+    data = Path(args.data_dir)
+    marker = json.loads((data / "format.json").read_text())["blobs"]
+    if marker.get("major") != 2 or marker.get("encryption") != "envelope-v1":
+        raise ValueError("format.json does not mark an encrypted byte plane")
+    envelopes = 0
+    for plane in ("objects", "pool"):
+        for path in (data / "blobs" / plane).rglob("*"):
+            if not path.is_file():
+                continue
+            # The server first booted encrypted, so no legacy plaintext name can be present.
+            if not re.fullmatch(r"(\$pool\$)?e1-[0-9a-f]{32}", path.name):
+                raise ValueError("unencrypted blob name: " + path.name)
+            with path.open("rb") as stream:
+                if stream.read(5) != b"SQLB\x01":
+                    raise ValueError("blob is not an envelope: " + path.name)
+            envelopes += 1
+    if not envelopes:
+        raise ValueError("no stored body witnesses encryption")
+    manifest = json.loads(Path(args.manifest).read_text())
+    bodies = [unb64(row["body"]) for row in manifest["resources"]
+              if row["url"] in manifest["probes"] and row["status"] == 200]
+    if not bodies or not all(bodies):
+        raise ValueError("no captured probe body to search for")
+    kek = Path(args.kek).read_bytes()
+    if len(kek) != 32:
+        raise ValueError("expected a 32-byte key-encryption key")
+    for path in data.rglob("*"):
+        if path.is_file():
+            stored = path.read_bytes()
+            if kek in stored:
+                raise ValueError("key-encryption key found in the data directory")
+            # The index holds RDF in plaintext by design; only resource bytes are encrypted.
+            if data / "blobs" in path.parents and any(body in stored for body in bodies):
+                raise ValueError("plaintext body found in the byte plane")
+    print("Every stored body is encrypted")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("capture", "check"))
-    parser.add_argument("--protocol", choices=("solid", "lws"), required=True)
-    parser.add_argument("--base", required=True)
+    parser.add_argument("command", choices=("capture", "check", "encrypted"))
+    parser.add_argument("--protocol", choices=("solid", "lws"))
+    parser.add_argument("--base")
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--phase", choices=("term", "kill"), default="term")
     parser.add_argument("--env-file")
@@ -292,7 +333,16 @@ def main():
     parser.add_argument("--key")
     parser.add_argument("--owner")
     parser.add_argument("--runs")
+    parser.add_argument("--data-dir")
+    parser.add_argument("--kek")
     args = parser.parse_args()
+    if args.command == "encrypted":
+        if not args.data_dir or not args.kek:
+            parser.error("encrypted requires --data-dir and --kek")
+        encrypted(args)
+        return
+    if not args.protocol or not args.base:
+        parser.error(args.command + " requires --protocol and --base")
     with tempfile.TemporaryDirectory(prefix="sparq-conformance-auth-") as directory:
         client = Client(args, directory)
         (capture if args.command == "capture" else check)(client, args)

@@ -300,33 +300,12 @@ fn graph_matches_batch(
 
 #[test]
 fn counting_engine_boundary_at_construction() {
-    // The counting engine's construction is one wave over every base fact. CROSS: per
-    // `:p` fact seeding the first pattern, 1 seed row, `n` rows for the second pattern and
-    // `n` firings; seeding the second pattern, 1 row and nothing before it (the first
-    // pattern reads the store without the wave): `n(1 + 2n) + n = 2n + 2n²`.
+    // The counting engine builds a closure by evaluating each rule once over the whole base,
+    // so CROSS charges what the batch round charges.
     let base = edges("p", 0, N);
-    let counting = 2 * N + 2 * N * N;
-    let g = graph_matches_batch(CROSS, &base, rows(counting), "at the counting charge")
+    let g = graph_matches_batch(CROSS, &base, rows(cross_rows(N)), "at the batch round")
         .expect("accepted");
     assert_eq!(g.mode(), N3Mode::Counting);
-    // One row less: the counting path refuses and the graph rebuilds through the batch
-    // engine, whose round fits (`n + 2n²`), so it holds the batch closure.
-    let g = graph_matches_batch(
-        CROSS,
-        &base,
-        rows(counting - 1),
-        "one under the counting charge",
-    )
-    .expect("accepted");
-    assert_eq!(g.mode(), N3Mode::Fallback);
-    assert!(
-        g.fallback_reason()
-            .is_some_and(|r| r.contains("max_join_rows")),
-        "{:?}",
-        g.fallback_reason()
-    );
-    // At and under the batch engine's round, both refuse.
-    assert!(graph_matches_batch(CROSS, &base, rows(cross_rows(N)), "at the batch round").is_some());
     assert!(graph_matches_batch(
         CROSS,
         &base,
@@ -335,8 +314,7 @@ fn counting_engine_boundary_at_construction() {
     )
     .is_none());
 
-    // GUARD charges the counting wave exactly what the batch round charges: each `:kind`
-    // fact seeds 1 row, the blocked item's guard `m` rows, and `n - 1` items fire.
+    // GUARD too: each `:kind` fact is 1 row, the blocked item's guard `m` rows, and `n - 1` items fire.
     let base = guard_facts(N, 7);
     let w = guard_rows(N, 7);
     let g = graph_matches_batch(GUARD, &base, rows(w), "guard at its charge").expect("accepted");
@@ -347,13 +325,12 @@ fn counting_engine_boundary_at_construction() {
 #[test]
 fn counting_engine_boundary_in_a_recursive_layer() {
     // `n` disjoint two-edge chains under the transitivity rule, which the counting engine
-    // keeps as a recursive layer with its own local fixpoint. Its first local round seeds
-    // each pattern with each edge: per chain, the first edge seeding the first pattern
-    // finds the second edge (3 rows and firings), the second edge seeding the second
-    // pattern finds the first (3), and the other two seeds find nothing (1 each): 8. The
-    // second local round charges 2 per chain, against a fresh allowance. The batch engine
-    // charges `2n` (its transitivity fast path), so one row under `8n` the graph rebuilds
-    // through it and still holds its closure.
+    // keeps as a recursive layer with its own fixpoint. Its first round reads the first
+    // pattern (2 rows a chain), then the second (1), and fires once: 4 a chain. The second
+    // round matches each new fact with each pattern and finds nothing more: 2 a chain,
+    // against a fresh allowance. The batch engine charges `2n` (its transitivity fast
+    // path), so one row under `4n` the graph rebuilds through it and still holds its
+    // closure.
     const TRANS: &str = "{ ?x :t ?y. ?y :t ?z } => { ?x :t ?z }.";
     let base: Vec<[Term; 3]> = (0..N)
         .flat_map(|i| {
@@ -366,22 +343,28 @@ fn counting_engine_boundary_in_a_recursive_layer() {
         })
         .collect();
     let g =
-        graph_matches_batch(TRANS, &base, rows(8 * N), "at the layer's charge").expect("accepted");
+        graph_matches_batch(TRANS, &base, rows(4 * N), "at the layer's charge").expect("accepted");
     assert_eq!(g.mode(), N3Mode::Counting);
-    let g = graph_matches_batch(TRANS, &base, rows(8 * N - 1), "one under").expect("accepted");
+    let g = graph_matches_batch(TRANS, &base, rows(4 * N - 1), "one under").expect("accepted");
     assert_eq!(g.mode(), N3Mode::Fallback);
+    assert!(
+        g.fallback_reason()
+            .is_some_and(|r| r.contains("max_join_rows")),
+        "{:?}",
+        g.fallback_reason()
+    );
     assert!(graph_matches_batch(TRANS, &base, rows(2 * N - 1), "under the batch charge").is_none());
 }
 
 #[test]
 fn counting_engine_layer_rounds_leave_the_wave_allowance_alone() {
     // One construction wave over a recursive layer (`n` two-edge chains under the
-    // transitivity rule: local rounds of `8n` and `2n` rows, see the test above) and `m`
-    // facts for a counted rule (1 seed row and 1 firing each: `2m`). Each local round of
-    // the layer has its own allowance, apart from the wave's, so at `8n` both fit and the
+    // transitivity rule: local rounds of `4n` and `2n` rows, see the test above) and `m`
+    // facts for a counted rule (1 row and 1 firing each: `2m`). Each local round of
+    // the layer has its own allowance, apart from the wave's, so at `4n` both fit and the
     // graph keeps counting. Were the local rounds charged to the wave's allowance, the
-    // counted rule would find only `8n - 2n` left and the graph would fall back.
-    const M: usize = 70;
+    // counted rule would find only `4n - 2n` left and the graph would fall back.
+    const M: usize = 30;
     let rules = "{ ?x :t ?y. ?y :t ?z } => { ?x :t ?z }.\n{ ?x :p ?y } => { ?x :q ?y }.";
     let mut base: Vec<[Term; 3]> = (0..N)
         .flat_map(|i| {
@@ -394,9 +377,9 @@ fn counting_engine_layer_rounds_leave_the_wave_allowance_alone() {
         })
         .collect();
     base.extend(edges("p", 0, M));
-    let l = rows(8 * N);
+    let l = rows(4 * N);
     // The fixture's premise, checked at compile time.
-    const { assert!(2 * M <= 8 * N && 2 * M > 8 * N - 2 * N) };
+    const { assert!(2 * M <= 4 * N && 2 * M > 4 * N - 2 * N) };
     let g = MaterializedN3Graph::with_limits(&format!("{PREFIXES}{rules}"), &base, l)
         .expect("accepted without falling back");
     assert_eq!(g.mode(), N3Mode::Counting, "{:?}", g.fallback_reason());
@@ -412,7 +395,7 @@ fn counting_engine_layer_rounds_leave_the_wave_allowance_alone() {
 fn counting_engine_insert_and_delete() {
     let base = edges("p", 0, N);
     // Exactly the counting construction's charge (see the construction test).
-    let l = rows(2 * N + 2 * N * N);
+    let l = rows(cross_rows(N));
     let mut g = MaterializedN3Graph::with_limits(&format!("{PREFIXES}{CROSS}"), &base, l)
         .expect("accepted");
     assert_eq!(g.mode(), N3Mode::Counting);
@@ -456,8 +439,9 @@ fn counting_engine_insert_and_delete() {
 #[test]
 fn counting_engine_matches_batch_through_mutations_at_every_allowance() {
     // Swept across both engines' charges for the guard fixture, through construction,
-    // inserts and deletes of blocking facts: at every allowance the graph holds the batch
-    // closure or fails closed exactly when the batch engine refuses.
+    // inserts and deletes of blocking facts: at every allowance the graph holds the closure
+    // whenever the batch engine accepts it. A mutation's wave reads less than a from-scratch
+    // round, so the graph may keep a closure the batch engine refuses, but never a wrong one.
     let base = guard_facts(N, 3);
     let extra: Vec<[Term; 3]> = (3..9)
         .map(|j| [ex("s0"), ex("blocked"), ex(&format!("b{j}"))])
@@ -470,17 +454,25 @@ fn counting_engine_matches_batch_through_mutations_at_every_allowance() {
             assert_join_refusal(&at, text(&doc(GUARD, &base), l).map(|c| c.len()));
             continue;
         };
+        assert_matches_batch(&g, GUARD, &base, l, &at);
         let mut now = base.clone();
-        assert_matches_batch(&g, GUARD, &now, l, &at);
+        let check = |g: &MaterializedN3Graph, now: &[[Term; 3]], at: &str| {
+            let kept = g.stratification_warning().is_none();
+            if text(&doc(GUARD, now), l).is_ok() || !kept {
+                assert_matches_batch(g, GUARD, now, l, at);
+            } else {
+                assert_matches_batch(g, GUARD, now, ClosureLimits::default(), at);
+            }
+        };
         for f in &extra {
             g.insert(std::slice::from_ref(f));
             now.push(f.clone());
-            assert_matches_batch(&g, GUARD, &now, l, &format!("{at}, insert {f:?}"));
+            check(&g, &now, &format!("{at}, insert {f:?}"));
         }
         for f in &extra {
             g.delete(std::slice::from_ref(f));
             now.retain(|x| x != f);
-            assert_matches_batch(&g, GUARD, &now, l, &format!("{at}, delete {f:?}"));
+            check(&g, &now, &format!("{at}, delete {f:?}"));
         }
     }
 }

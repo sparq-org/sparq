@@ -2,13 +2,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { issue, issuerKeygen, prove, request, testIssue, testIssuerKeygen, verify } from '../index.js';
-import { trustMembers } from '../scripts/test-credentials.mjs';
+import { proofConfiguration, trustMembers } from '../scripts/test-credentials.mjs';
 
 const SUITE = 'schnorr-poseidon2-merkle-pos-2026';
-const config = suite => ({
-  proofConfigNQuads: `_:proof <https://w3id.org/security#cryptosuite> "${suite}" .\n`
-    + '_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n',
-});
+const config = suite => proofConfiguration('urn:method', undefined, suite);
 // The indexed member signs a verifiable credential: a typed root with one
 // issuer IRI and one credential subject, then the claims.
 const indexedGraph = claims =>

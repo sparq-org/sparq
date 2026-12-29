@@ -75,3 +75,24 @@ before/after run of this harness on the EC2 runner.
 ## License
 
 MIT (workspace default).
+
+## Cross-commit server timings
+
+Full runs of `scripts/ci-bench.sh` use the same corpus generator for a warm
+COUNT over 40,000 triples. One client calls the real HTTP router in process
+and reads the entire response. Each batch checks every status and the typed
+integer answer outside the timer. The example also runs the
+[result writers](../serialize/README.md#cross-commit-result-writing) to
+share the server build.
+
+The serving-core example measures publishing a prebuilt snapshot and
+rebuilding a generation ring by replaying a fixed history. Checks cover the
+generation, snapshot sizes, pod epochs and retained history. Both examples
+use one warmup and five measured batches, reporting median time per operation.
+
+Run from the repository root to inspect the measurements directly.
+
+```sh
+RAYON_NUM_THREADS=1 cargo run --locked --release -p sparq-serve --example bench -- --ci
+RAYON_NUM_THREADS=1 cargo run --locked --release --manifest-path bench/serve-throughput/Cargo.toml --example ci_series
+```
