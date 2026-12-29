@@ -76,6 +76,11 @@ g.ask("PREFIX ex: <http://ex/> ASK { ex:alice ex:knows ex:bob }")   # -> True
   Arc-shared snapshot (O(pending delta), not O(triples)); the original and copy
   mutate separately. `g.save("./mydb")` / `sparq.Graph.open("./mydb")` persist and
   reopen with memory-mapped indexes (out-of-core path).
+- **Notebook magic** — after `%load_ext sparq`, a cell that starts with `%%sparq g` runs its
+  SPARQL on the graph `g`, and `%%sparq http://…/sparql` on an endpoint. Bindings show as a
+  table, and `-o name` keeps them. Updates need `--update`. `pip install sparq-rdf[notebook]`
+  adds IPython; `import sparq` never needs it. See the
+  [notebook section](../../skills/python/SKILL.md#notebooks).
 - **GIL-friendly.** Long-running calls (load, query, update, reason, text search)
   release the GIL. `Graph.load` treats a `str` as a **file path** only when a file
   with that name exists and the string has no newline; `os.PathLike` is always a

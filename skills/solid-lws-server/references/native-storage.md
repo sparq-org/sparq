@@ -37,7 +37,7 @@ options are not recorded and may rotate without changing the namespace. Do not r
 With `SOLID_SERVER_CRYPT_PROVIDER=local`, a build with `crypt` upgrades blobs to
 `{"major":2,"encryption":"envelope-v1"}` under the index lock after validating
 existing keys. This is one-way; `none` and older binaries refuse the upgraded
-directory. See [blob encryption](blob-encryption.md) for KEK backup and format details.
+directory, and [online snapshots](#online-snapshots) taken before it cannot be restored. See [blob encryption](blob-encryption.md) for KEK backup and format details.
 
 `EmbeddedSparqClient::open_or_create(dir)` delegates empty-store creation,
 interrupted-swap recovery and exclusive locking to the core. Its I/O result preserves
@@ -90,12 +90,49 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-By default SIGTERM or Ctrl-C stops accepting and gives open requests ten seconds to finish. A
-connection still busy then, such as a client that has stopped reading its response, is
-abandoned so that it cannot hold up the steps below. The [time limits](#time-limits) also bound
-writes in progress. Allow for them, plus time for compaction, in an orchestrator's stop
-timeout. The periodic reconciler is stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
-actor for a directory-backed index. Successful compaction empties its journals;
+By default a directory-backed embedded index is compacted at shutdown and for each
+[online snapshot](#online-snapshots). `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` (default
+unset, `0` is the same) also compacts it when its logs reach a size. With a positive
+byte count the native server checks the combined size of root and named graph
+`wal.log` files once per minute, off the actor. At or above the count it queues
+compaction on the actor. The count is a trigger and writes can exceed it between checks.
+
+Every request that reads or writes the index waits while the actor compacts it. A
+compaction rewrites every named graph, and each resource is one, so the pause grows
+with the number of resources. With many resources it can exceed the request timeout,
+and those requests then fail. A write that timed out can still commit afterwards.
+`/livez` and `/readyz` do not use the index and stay green. The threshold decides how
+often the server pauses and has no effect on how long: a lower value only makes the
+pauses more frequent. Try it on a copy of the data before you enable it.
+
+The server writes a line to standard error when a triggered compaction starts and
+another when it ends, with its duration: `WAL compaction started`, then `WAL compaction
+complete after ... seconds` or a warning with the reason. A shutdown during a compaction
+finishes it without that second line.
+
+Compaction writes a complete second copy of the index beside the live one, then
+renames it into place. Mount the data volume above the index directory. A directory
+that is itself a mount point cannot be replaced, so compaction fails there, at
+shutdown too. A triggered compaction logs a warning and is skipped when the index and
+its parent are on different devices or, on Linux, when the index is a mount point. That
+includes a bind mount from the same filesystem.
+
+Keep more free space on the index volume than the index takes, plus a quarter of its
+size and 64 MiB. A triggered compaction that finds less is skipped in the same way.
+Retained snapshots hold full index copies on the same volume and count against that
+space. A copy that fails part-way is removed at once, and the live index and its
+journals stay in use. After each skipped or failed attempt in a row the server waits
+twice as long before the next check, up to one hour. A platform that cannot report
+free space relies on that cleanup and delay alone.
+
+By default SIGTERM or Ctrl-C stops accepting and gives open TCP requests ten seconds to finish.
+HTTP/3 connections close at once. A TCP connection still busy then, such as a client that has
+stopped reading its response, is abandoned so that it cannot hold up the steps below. The
+[time limits](#time-limits) also bound writes in progress. Allow for them, plus time for
+compaction, in an orchestrator's stop timeout. The server stops WAL monitoring and the periodic
+reconciler at once and ends re-encryption before its next body or blob cleanup and a key rewrap
+before its next key. It waits for them before `EmbeddedSparqClient::compact()` runs on the
+embedded actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
 
@@ -114,25 +151,28 @@ to `1` or `true` (also `TRUE` or `True`; surrounding whitespace is ignored;
 default off) for the same transition on Unix SIGTERM. Startup logs when it is
 on. Other values and Ctrl-C retain ordinary graceful shutdown.
 
-The first trigger wins. At drain start the server cancels the periodic blob
-reconciler, changes `/readyz` to 503 and keeps `/livez` up. It rejects new
-mutations before dispatch with `503`, `Content-Type: application/problem+json`,
-`Cache-Control: no-store` and `Retry-After: 2`. GET, HEAD, OPTIONS, QUERY and
-the enabled query-only SPARQL POST continue through normal authorization.
-New WebSocket upgrades get the same 503 as writes. Active collaboration
-sockets finish the current frame and disconnect. Edits the relay accepted are
-stored before the checkpoint, within the limits below. Keep unacknowledged edits locally for
-[resynchronization](collaboration.md) after reconnecting. History sweeps and
-LWS subscription expiry stop at drain start; a notification stream that ends
-during the drain keeps its stored subscription until it expires, and a webhook
-that fails then keeps its own. A snapshot in progress completes before the
-checkpoint, and `POST /admin/snapshot` gets the same 503 as other mutations.
-Once admitted requests and their held work finish, collaboration rooms have
-stored their accepted edits and GC has joined, the actor compacts and syncs the
-durable index. Ordinary graceful shutdown waits for the same work after the
-listeners stop. The listeners then shut down
-gracefully. Event streams end so clients can reconnect. The graph keeps its
-locks until the last handle drops. Compaction errors propagate to process exit.
+The first trigger wins. At drain start the server cancels the periodic blob reconciler
+and WAL monitoring, ends re-encryption before its next body or blob cleanup and a key
+rewrap before its next key, changes `/readyz` to 503 and keeps `/livez` up. It rejects
+new mutations before dispatch with `503`, `Content-Type: application/problem+json`,
+`Cache-Control: no-store` and `Retry-After: 2`. GET, HEAD, OPTIONS, QUERY and the
+enabled query-only SPARQL POST continue through normal authorization. New WebSocket
+upgrades get the same 503 as writes. Active collaboration sockets finish the current
+frame and disconnect. Edits the relay accepted are stored before the checkpoint, within
+the limits below. Keep unacknowledged edits locally for
+[resynchronization](collaboration.md) after reconnecting. History sweeps and LWS
+subscription expiry stop at drain start; a notification stream that ends during the
+drain keeps its stored subscription until it expires, and a webhook that fails then
+keeps its own. A snapshot in progress completes before the checkpoint, and
+`POST /admin/snapshot` and the `/admin/crypt/` routes get the same 503 as other mutations.
+Repeat an interrupted [rewrap or
+re-encryption](blob-encryption.md#rotation-and-recovery) on the replacement. Once
+admitted requests and their held work finish, collaboration rooms have stored their
+accepted edits and GC has joined, the actor compacts and syncs the durable index.
+Ordinary graceful shutdown waits for the same work after the listeners stop. The
+listeners then shut down gracefully. Event streams end so clients can reconnect. The
+graph keeps its locks until the last handle drops. Compaction errors propagate to
+process exit.
 
 ### Time limits
 
@@ -149,6 +189,9 @@ shutdown, these limits apply in order:
 4. Listeners get ten seconds to close their connections: after the checkpoint
    in a drain, and from the start in an ordinary shutdown.
 
+With encryption, the checkpoint also waits for the key or body that key maintenance is
+working on. That can take a minute or more when the key service is slow.
+
 If admitted work is still running at the end, the process exits at once and logs
 it. It keeps the index locked until it is gone, so that work cannot write after a
 replacement takes over. An index update that reached the journal is recovered by
@@ -159,25 +202,32 @@ the lock. It starts the optional reconciler at listener readiness after opening
 both planes. Only one instance serves the data directory at a time. Allow for
 read retries across the listener gap. See the [deployment and rollback recipes](../../../deploy/lws-handover.md).
 
-For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per
-process and call `wrap(router, cors, query_path)` on the assembled router.
-Pass the exact read-only SPARQL POST path, including any mount prefix, or
-`None` when absent. Also set `LwsConfig::drain` (LWS) or `LdpState::drain`
-(Solid) to the same `Drain` so background maintenance stops at drain start. After binding call
-`ready(|| None)` or return the periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
-listener stop and await `drain.run(serving, signal, compact)`. The signal
-future yields `true` for handover and `false` for ordinary shutdown. The serving
-and checkpoint futures return the same result type. A host may also call
-`begin(true)` directly. If `unfinished()` is true after `run` returns, end the
-process while still holding a client clone. Otherwise drop all router and client clones at shutdown so the
-next owner can take the lock.
+For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per process and
+call `wrap(router, cors, query_path)` on the assembled router. Pass the exact read-only
+SPARQL POST path, including any mount prefix, or `None` when absent. Also set
+`LwsConfig::drain` (LWS) or `LdpState::drain` (Solid) to the same `Drain` so background
+maintenance stops at drain start. After binding call `ready(|| None)` or return the
+periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
+listener stop and await `drain.run(serving, signal, compact)`. `run` does not know about
+other background work: stop it when `drain.draining()` resolves and wait for its end at
+the start of the `compact` future. The signal future yields `true` for handover and
+`false` for ordinary shutdown. The serving and checkpoint futures return the same result
+type. A host may also call `begin(true)` directly. If `unfinished()` is true after `run`
+returns, end the process while still holding a client clone. Otherwise drop all router
+and client clones at shutdown so the next owner can take the lock.
 
 ## Online snapshots
 
 Use this procedure to roll back a native `SOLID_SERVER_DATA_DIR` on its existing
 volume and blob backend. It works in Solid and LWS mode. A snapshot shares
 immutable bytes with the live store, so keep an independent backup for loss
-of the volume, bucket or external key material.
+of the volume, bucket or external key material. Restore is a rollback for a
+healthy index: it opens the live index first, to take its lock, and does not repair
+a missing or damaged one. Use a backup for that.
+
+A snapshot taken before encryption is first enabled cannot be restored afterwards.
+The first encrypted start changes `format.json`, which must match exactly. Make an
+[offline backup](#make-an-offline-backup) as the rollback point for that upgrade.
 
 1. Configure a dedicated random `SOLID_SERVER_SNAPSHOT_TOKEN` through your secret
    manager at startup. The default is unset, which leaves the route unregistered.
@@ -200,7 +250,7 @@ of the volume, bucket or external key material.
    returns `500`. Wait for completion. The actor finishes earlier writes, compacts,
    copies the index and publishes the manifest before processing later index
    jobs. Requests can queue during this work. Reserve space for compaction and
-   an independent index copy. A disconnected request may still complete.
+   an independent index copy, which stays until the snapshot is expired. A disconnected request may still complete.
 3. The server publishes `snapshots/<timestamp>/` by rename after syncing the
    copied `index/`, `format.json`, sorted `blob-keys.txt` and its
    `blob-keys.sha256` checksum. Each line is one logical key, including any
@@ -235,6 +285,9 @@ Retaining a base does not retain later inserts outside the saved manifest.
 To expire a snapshot, stop the server, move its complete timestamp
 directory out of `snapshots/` and restart. Keys still used by the live index
 or another snapshot stay pinned. A moved snapshot loses retention protection.
+Only the periodic orphan sweep frees the bytes that it alone kept, and the sweep is
+off by default. Set `SOLID_SERVER_RECONCILE_INTERVAL_SECS` to a positive integer, or
+those bytes stay on the backend.
 Use a snapshot-aware binary while retaining snapshots.
 
 For object storage, enable bucket versioning and configure lifecycle rules to
@@ -243,15 +296,17 @@ in the dedicated prefix available for the lifetime of their references.
 Restore externally removed objects to their original keys before running the
 command. The server uses the current objects and never selects older versions.
 For encrypted storage, retain the matching KEK separately along with the
-protocol and pod scope. Restore applies the startup key checks to wrapped
+protocol and pod scope. A snapshot taken before a rewrap needs the previous KEK. Restore applies the startup key checks to wrapped
 key records in the snapshot index before replacing the live index.
 
 Rust integrations validate the marker and open the data root with
 `EmbeddedSparqClient::open_data_dir(data)` to load pins under lock. Use
 `client.snapshot().await?` to create a snapshot. `EmbeddedSparqClient::open_snapshot(data, id)`
-returns a read-only graph and its checked key set for offline use under the
-live index lock. Use `EmbeddedSparqClient::over(image.fork())` for an isolated
-actor over a fork of that graph. For encrypted restores, validate the keys
+returns a writable fork of the saved graph and its checked key set for offline use
+under the live index lock. The saved files stay unchanged. The fork leaves out insert
+records of documents that were being deleted as the snapshot was taken.
+Use `EmbeddedSparqClient::over(image.fork())` for an isolated
+actor over a further fork of that graph. For encrypted restores, validate the keys
 on one such actor. Then call `into_restore_image().await?` on another, while
 it has no other handle, and pass the returned graph to `live.restore_in_place`.
 The saved wrapped keys remain available for reads. The next write in each pod
@@ -260,6 +315,14 @@ Bare `open`, `open_or_create` and `save` operate only on graph
 directories and do not manage retained blob references.
 
 ## Backup and restore
+
+Encrypted blobs protect against lost or stolen volumes and snapshots, storage
+admins and cloud or backup operators with byte-plane access and no key grant.
+Root on a running host can still read memory and the mmap'd index.
+**The sparq index stores RDF in plaintext on disk and requires a CMK-encrypted
+block volume (EBS, Azure Disk or dm-crypt).** Application-level index encryption
+is research (#2567). Equal plaintext and media types can yield equal ETags across
+pods. Stored inserts use opaque tags.
 
 This procedure uses the durable `SOLID_SERVER_DATA_DIR` contract with the default
 native build and filesystem blob backend described above. It applies to both Solid
@@ -282,14 +345,17 @@ separately, retain its restricted permissions, and restore that same KEK before
 starting a build with `crypt` and `SOLID_SERVER_CRYPT_PROVIDER=local`. Preserve
 the protocol and configured pod scope used to wrap keys. Provider `none` refuses
 the restored major-2 directory; a missing or different KEK prevents decryption.
-The data-directory archive does not include a KEK stored outside that directory.
+For a backup taken during [rotation](blob-encryption.md#rotation-and-recovery),
+preserve and restore both KEK files. The data-directory archive does not include
+a KEK stored outside that directory.
 The format upgrade preserves an object backend's recorded backend and URL.
 
 ### Make an offline backup
 
 1. Send SIGTERM to the server and **wait for the process to exit successfully**.
-   Exit status zero means requests have drained, the reconciler has stopped and
-   shutdown compaction has completed. Sending the signal alone is insufficient.
+   Exit status zero means requests have drained or reached their [time limits](#time-limits),
+   the reconciler has stopped and shutdown compaction has completed. Sending the
+   signal alone is insufficient.
    Run `wait` in the shell that owns the server process, or use the service
    manager's stop-and-wait operation and inspect the exit status.
 2. With the server stopped, archive the **whole data directory**, including

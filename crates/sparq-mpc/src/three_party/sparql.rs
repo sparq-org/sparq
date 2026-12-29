@@ -20,6 +20,9 @@
 //!
 //! A holder can evaluate each block alone: a solution of the first kind comes from one graph, so
 //! from one holder. In the other two kinds, a solution that two holders find counts once.
+//!
+//! Filters take the effective boolean value of SPARQL 1.2, as the proof of a holder's input does. A
+//! `VERSION` other than "1.2" is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,7 +34,9 @@ use spargebra::algebra::{
 use spargebra::term::NamedNodePattern;
 use spargebra::{Query as Sparql, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared, PreparedQuery, QueryResult};
+use sparq_engine::{
+    query_prepared_with_budget, EbvSemantics, PreparedQuery, QueryBudget, QueryResult,
+};
 
 use super::{
     Answer, FactRow, HolderRows, Join, JoinKey, Layout, Output, Plan, Query, RegisterRow, Weight,
@@ -113,6 +118,11 @@ impl SumQuery {
         let whole = SparqlParser::new()
             .parse_query(text)
             .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
+        let announced = PreparedQuery::parse(text)
+            .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
+        if announced.versions().iter().any(|version| version != "1.2") {
+            return refuse("the query announces another VERSION than SPARQL 1.2");
+        }
         let Sparql::Select {
             dataset: None,
             pattern,
@@ -695,7 +705,11 @@ fn select(
 }
 
 fn evaluate(graph: &Graph, query: &Sparql) -> Result<QueryResult, MpcError> {
-    query_prepared(graph, &PreparedQuery::from(query.clone()))
+    let budget = QueryBudget {
+        ebv_semantics: Some(EbvSemantics::Draft20260912),
+        ..QueryBudget::default()
+    };
+    query_prepared_with_budget(graph, &PreparedQuery::from(query.clone()), &budget)
         .map_err(|e| MpcError::Protocol(format!("a holder could not evaluate its table: {e}")))
 }
 
