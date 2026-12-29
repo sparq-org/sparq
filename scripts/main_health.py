@@ -42,7 +42,7 @@ RULES THIS FILE KEEPS:
     run the moment someone re-ran it and let the previous pass answer in its place, so no
     status filter is used and an unfinished newest run reads as unknown.
   * NOT FINISHED IS NOT BROKEN. The version commit lands on main and the tag job starts
-    within seconds, while the suites need an hour or more, so the release gate always
+    within seconds, while the suites need far longer, so the release gate always
     refuses the first time. With nothing red it says NOT READY YET and prints what to do.
 
 Exit codes: 0 every suite passed · 1 at least one suite is red · 2 nothing red but at least

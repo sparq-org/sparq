@@ -271,7 +271,43 @@ class Plan(unittest.TestCase):
         self.assertEqual((listed.tier, listed.scope), ("full", ["core", "engine", "server"]))
         self.assertEqual((other.tier, other.scope), ("quick", ["leaf"]))
 
+    def test_the_whole_set_attributes_a_path_as_a_narrow_plan_does(self):
+        """A file the map gives to a crate, next to one that redefines the build: the
+        wider answer must still contain the crate the narrow one would have tested."""
+        for entry in ('crates = ["leaf"]', 'safe = true\nreaders = ["leaf"]'):
+            with self.subTest(entry):
+                self.setUp()
+                (self.root / "ci/path-ownership.toml").write_text(
+                    f'[[map]]\npattern = "circuits/**"\n{entry}\nreason = "x"\n')
+                self.commit("map")
+                self.make_merge("circuits/a.nr")
+                self.assertEqual(self.plan().changed, ["leaf"])
+                for label, p in (("stacked", self.plan(base="claude/parent")),
+                                 ("whole build", self.plan_for("circuits/a.nr", "Cargo.toml"))):
+                    with self.subTest(label):
+                        self.assertIn("leaf", p.changed)
+                        self.assertIn("leaf", p.affected)
+
     # -- a path the planner must not lose ---------------------------------------
+    def test_a_name_that_is_not_utf_8_is_still_attributed_to_its_crate(self):
+        name = os.fsdecode(b"crates/leaf/src/\xff\n.rs")
+        try:
+            self.make_merge(name)
+        except OSError as exc:  # a filesystem that only stores UTF-8 names
+            self.skipTest(f"cannot create the file here: {exc}")
+        self.assertEqual((self.plan().tier, self.plan().changed), ("quick", ["leaf"]))
+        self.assertIn("leaf", self.plan(base="claude/parent").changed)
+        # ...and a reason that quotes such a name can be printed and stays on one line.
+        out = self.root / "output"
+        reason = f"{name}: why"
+        with patch.object(ci_fast_scope, "plan", lambda *_: ci_fast_scope.everything(reason)), \
+                patch.dict(os.environ, {"GITHUB_OUTPUT": str(out)}), \
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")) as shown:
+            self.assertEqual(ci_fast_scope.main([]), 0)
+            shown.flush()
+            printed = shown.buffer.getvalue().decode()
+        self.assertIn("why", printed.splitlines()[0])
+
     def test_a_name_git_would_quote_is_still_attributed_to_its_crate(self):
         """Through the real `git diff`, whose plain output quotes such a name. A quoted
         name is in no crate directory, so it would read as a path nothing depends on."""
@@ -355,7 +391,18 @@ class Plan(unittest.TestCase):
                 self.setUp()
                 p = self._lock_merge(merged)
                 self.assertEqual(p.tier, "full")
-                self.assertEqual(p.affected, ci_fast_scope.EVERYTHING)
+                self.assertLessEqual(set(ci_fast_scope.EVERYTHING), set(p.affected))
+
+    def test_the_whole_set_includes_the_crates_whose_dependencies_moved(self):
+        """An upgrade of a dependency no core crate uses: the crates that do use it are
+        the ones to test, and the whole set does not contain them by itself."""
+        old, new = ("dep", "1.0.0", self.REG), ("dep", "1.0.1", self.REG)
+        p = self._lock_plan(
+            self._lock(("core", "0.1.0", None), ("leaf", "0.1.0", None, "dep"), old),
+            self._lock(("core", "0.2.0", None), ("leaf", "0.1.0", None, "dep"), new))
+        self.assertIn("Cargo.lock", p.reason)
+        self.assertIn("leaf", p.changed)
+        self.assertNotIn("core", p.changed, "a new version number alone moves no dependency")
 
     def _lock_plan(self, before: str, after: str) -> ci_fast_scope.Plan:
         (self.root / "Cargo.lock").write_text(before)

@@ -807,7 +807,8 @@ def validate_map(
 def _run(cmd: list[str], cwd: str | None = None) -> str:
     try:
         out = subprocess.run(
-            cmd, cwd=cwd, check=True, capture_output=True, text=True, timeout=180
+            cmd, cwd=cwd, check=True, capture_output=True, text=True, timeout=180,
+            errors="surrogateescape",  # a file name need not be UTF-8
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
         detail = (getattr(exc, "stderr", None) or "").strip()

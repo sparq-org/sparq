@@ -240,10 +240,11 @@ def _members(root: Path) -> dict[str, str]:
     return out
 
 
-def _lock_records(text: str) -> tuple[dict[tuple, tuple], dict[str, tuple]]:
+def _lock_records(text: str) -> tuple[dict[tuple, tuple], dict[str, frozenset]]:
     """What a Cargo.lock resolves: (external packages, the packages with no source).
 
-    Each maps to everything the lock says of it, its dependency edges included. An edge is
+    An external package maps to its checksum and its dependency edges. One of this repo
+    maps to its edges alone: its version comes from a manifest, which is in the diff. An edge is
     written as short as the lock allows (`foo`, `foo 1.2.3` once there are two versions,
     then the source as well), so each is resolved to the package it names before it is
     compared; otherwise a second version of `foo` would look like a change to every
@@ -271,25 +272,24 @@ def _lock_records(text: str) -> tuple[dict[tuple, tuple], dict[str, tuple]]:
         if p.get("source"):
             externals[p["name"], p["version"], p["source"]] = (p.get("checksum"), edges)
         else:
-            local[p["name"]] = (p["version"], edges)
+            local[p["name"]] = edges
     return externals, local
 
 
-def _lock_changes(root: Path, base: str) -> set[str] | None:
-    """The packages of this repo whose own Cargo.lock record this change edits, or None
-    when an EXTERNAL package the base resolved is gone or differs in anything.
+def _lock_changes(root: Path, base: str) -> tuple[set[str], bool]:
+    """(the crates of this repo whose resolved dependencies this change moves, whether
+    every EXTERNAL package the base resolved is still there and the same in everything).
 
-    None is attributable to no crate and takes the whole set. Otherwise every external
-    package is as it was, the diff only ADDS some, and what it can change is reachable
-    through the crates whose records or files it edits. A lock that cannot be read raises,
-    which is itself an uncertainty.
+    When the second is false the difference is attributable to no crate and takes the
+    whole set. Otherwise the diff only ADDS external packages, and what it can change is
+    reachable through the crates whose files or dependencies it edits. A lock that cannot
+    be read raises, which is itself an uncertainty.
     """
     before, ours_before = _lock_records(_git(root, "show", f"{base}:Cargo.lock"))
     after, ours = _lock_records((root / "Cargo.lock").read_text(encoding="utf-8"))
-    if any(after.get(key) != record for key, record in before.items()):
-        return None
-    return {name for name in ours_before.keys() | ours.keys()
-            if ours_before.get(name) != ours.get(name)}
+    moved = {name for name in ours_before.keys() | ours.keys()
+             if ours_before.get(name) != ours.get(name)}
+    return moved, all(after.get(key) == record for key, record in before.items())
 
 
 # ---------------------------------------------------------------------------
@@ -354,12 +354,15 @@ class Plan:
                    for p in self.paths for x in prefixes)
 
 
-def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT) -> Plan:
+def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
+               base: str = "HEAD^1") -> Plan:
     """The whole set: every crate this check can run anything for, PLUS every workspace
-    member `paths` touches, so the widest answer never runs less than a narrow one would.
+    member `paths` changes, attributed exactly as a narrow plan attributes them, so the
+    widest answer never runs less than a narrow one would.
 
-    `paths` only ever ADDS crates here, so a best-effort list is welcome (`_touched`). The
-    plan itself carries no diff, and every step keyed on one runs.
+    Best effort where a narrow plan would raise: this only ever ADDS crates, so what
+    cannot be read adds none. The plan itself carries no diff, and every step keyed on one
+    runs.
 
     Derived from NO cargo metadata: a fallback is exactly the case where the dependency
     graph is what cannot be trusted. A listed crate with no manifest in the tree being
@@ -368,8 +371,17 @@ def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT) -
     """
     members = _members(root)
     names = set(members.values())
-    touched = {name for path in paths or [] for directory, name in members.items()
-               if _under(path, directory)}
+    try:
+        ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
+    except Exception:
+        ownership = []
+    touched = set().union(*(_attributed(path, members, ownership) for path in paths or []))
+    if "Cargo.lock" in (paths or []):
+        try:
+            touched |= _lock_changes(root, base)[0]
+        except Exception:
+            pass
+    touched &= names
 
     def keep(crates: set[str] | list[str]) -> list[str]:
         return sorted((set(crates) & names if names else set(crates)) | touched)
@@ -406,38 +418,43 @@ def _touched(root: Path) -> list[str] | None:
         return None
 
 
-def _changed_crates(paths: list[str], members: dict[str, str],
-                    ownership: list[dict]) -> set[str]:
-    """The workspace members this diff changes.
+def _attributed(path: str, members: dict[str, str], ownership: list[dict]) -> set[str]:
+    """The crates one path counts for, by name, whether or not each is a member.
 
     THE OWNERSHIP MAP IS READ FIRST, wherever the path sits: what it attributes to crates
     counts for those crates even outside `crates/`, and its `readers` entries only ever
     add. The crate DIRECTORY the path sits in counts too, and is dropped only for a
-    `safe = true` path — the map's own proof that nothing reads it. A name the map gives
-    that is no member of the tree raises, because an attribution this cannot honour has to
-    widen the check rather than shrink it. So does a path under `crates/` that nothing
-    accounts for: its crate's manifest is missing or unreadable, and "no crate reads it"
-    is then the one thing this cannot say.
+    `safe = true` path — the map's own proof that nothing reads it.
+    """
+    out = set(ci_select.additional_readers(path, ownership))
+    verdict = ci_select.apply_ownership_map(path, ownership)
+    if verdict is None or verdict[0] != "safe":
+        out.update(verdict[1] if verdict else [])
+        out.update(name for directory, name in members.items() if _under(path, directory))
+    return out
+
+
+def _changed_crates(paths: list[str], members: dict[str, str],
+                    ownership: list[dict]) -> set[str]:
+    """The workspace members this diff changes.
+
+    A name the map gives that is no member of the tree raises, because an attribution this
+    cannot honour has to widen the check rather than shrink it. So does a path under
+    `crates/` that nothing accounts for: its crate's manifest is missing or unreadable, and
+    "no crate reads it" is then the one thing this cannot say.
     """
     names = set(members.values())
     out: set[str] = set()
     for path in paths:
-        verdict = ci_select.apply_ownership_map(path, ownership)
-        declared = list(ci_select.additional_readers(path, ownership))
-        if verdict is None or verdict[0] != "safe":
-            declared += verdict[1] if verdict else []
-            owner = next((name for directory, name in members.items()
-                          if _under(path, directory)), None)
-            if owner is not None:
-                out.add(owner)
-            elif verdict is None and not declared and _under(path, "crates"):
-                raise ci_select.SelectorError(
-                    f"{path} is in no crate this tree has a readable manifest for")
-        for crate in declared:
-            if crate not in names:
-                raise ci_select.SelectorError(
-                    f"ci/path-ownership.toml gives {path} to {crate}, which is no member")
-            out.add(crate)
+        crates = _attributed(path, members, ownership)
+        if strangers := sorted(crates - names):
+            raise ci_select.SelectorError(
+                f"ci/path-ownership.toml gives {path} to {strangers[0]}, which is no member")
+        if (not crates and _under(path, "crates")
+                and ci_select.apply_ownership_map(path, ownership) is None):
+            raise ci_select.SelectorError(
+                f"{path} is in no crate this tree has a readable manifest for")
+        out |= crates
     return out
 
 
@@ -454,6 +471,7 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
         return everything("not a pull request into main: its result would stay on the "
                           "commit after a retarget", _touched(root), root)
     paths: list[str] | None = None
+    base_rev = "HEAD^1"
     try:
         base_rev, paths = _diff(root, base)
         if not paths:
@@ -462,16 +480,16 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
         # build wherever it sits in the diff.
         for path in paths:
             if (why := everything_match(path)) is not None:
-                return everything(f"{path}: {why}", paths, root)
+                return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
         changed = _changed_crates(paths, members, ownership)
         if "Cargo.lock" in paths:
-            edited = _lock_changes(root, base_rev)
-            if edited is None:
+            moved, same_externals = _lock_changes(root, base_rev)
+            if not same_externals:
                 return everything("Cargo.lock: an external package the base resolved is "
-                                  "gone or differs", paths, root)
-            changed |= edited  # one that is no member raises below
+                                  "gone or differs", paths, root, base_rev)
+            changed |= moved  # one that is no member raises below
         if not changed:
             # No crate reads any of it, so no Rust build or test here can see it: no
             # toolchain, no cache, no cargo. Not even `cargo metadata`, which under a
@@ -495,7 +513,7 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
         return Plan("quick", True, f"quick tier: {' '.join(sorted(changed))} changed",
                     sorted(changed), affected, paths)
     except Exception as exc:  # fail closed: an error never narrows the check
-        return everything(f"selection failed: {exc}", paths or _touched(root), root)
+        return everything(f"selection failed: {exc}", paths or _touched(root), root, base_rev)
 
 
 def _packages(crates: list[str]) -> str:
@@ -639,7 +657,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         p = plan(root, args.base)
     values = outputs(p, tables)
-    print(f"{p.reason}\ntier={p.tier} rust={p.rust}")
+    # A reason can hold a file name, and a file name can hold anything.
+    print(p.reason.encode("unicode_escape").decode("ascii"))
+    print(f"tier={p.tier} rust={p.rust}")
     print(f"directly changed: {' '.join(p.changed) or 'none'}")
     print(f"affected: {' '.join(p.affected) or 'none'}")
     if args.base:
