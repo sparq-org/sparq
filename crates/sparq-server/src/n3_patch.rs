@@ -25,8 +25,7 @@ pub(crate) struct GraphPatch {
     patch: N3Patch,
     /// `None` is the default graph.
     target: Option<NamedNode>,
-    /// The document, for the running-query list.
-    #[cfg(feature = "query-registry")]
+    /// The document, for the running-query list and the slow-query log.
     pub(crate) text: String,
 }
 
@@ -71,7 +70,6 @@ impl GraphPatch {
         Ok(GraphPatch {
             patch,
             target,
-            #[cfg(feature = "query-registry")]
             text: String::from_utf8_lossy(body).into_owned(),
         })
     }
