@@ -22,8 +22,9 @@
   and `sh:RuleSet` regimes execute before validation; without the feature these
   regimes are unsupported. See [Advanced Features](advanced-features.md) for
   selection, scheduling and failure behavior.
-- **The SHACL Compact Syntax parser is OPT-IN behind the `scs` cargo feature.**
-  With it off the `scs` module and the `parse_scs` / `parse_scs_to_graph` / `ScsError`
+- **The hand-written SHACL Compact Syntax parser is DEPRECATED, and OPT-IN behind the
+  `scs` cargo feature.** Use `sparq_shaclc::parse_strict` instead (the
+  `shacl-compact-syntax` skill). With the feature off the `scs` module and the `parse_scs` / `parse_scs_to_graph` / `ScsError`
   / `DEFAULT_BASE` symbols are absent (zero parser code compiled in). It adds no new
   dependencies. Coverage is honest: any construct outside the supported grammar
   returns a typed `ScsError` rather than mis-parsing. Both the SCS parse and the

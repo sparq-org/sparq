@@ -9,6 +9,20 @@ Use `sparq-shaclc` as a separate opt-in parser/writer crate. Its crate-root API
 emits `oxrdf::Triple` values; add `sparq-shacl` only when the resulting shapes
 must be validated against data.
 
+This is the parser the products use. `Store.parseShaclCompact` of the browser build
+calls `parse_strict` (see the `javascript-wasm` skill). The hand-written parser
+behind the `scs` feature of `sparq-shacl` (`parse_scs`, `parse_scs_to_graph`) is
+deprecated and stays for one more release. To move from it, call `parse_strict` and
+pass the triples to `sparq_shacl::graph_from_triples`, as below. For documents that
+both parsers read, these things differ:
+
+- Blank nodes are labelled `b0`, `b1`, … from the start of each document, so rename
+  them before you merge the triples of two documents.
+- A minimum count below zero, or a zero with a sign or more digits (`[-1..2]`,
+  `[00..2]`), states no `sh:minCount`.
+- The point directly after an integer ends the constraint (`hasValue=1.class=ex:C .`).
+  The deprecated parser reads the decimal `1.` there.
+
 <!-- PR #2136: public usage surface for sparq-shaclc. -->
 
 ## Parse shapes

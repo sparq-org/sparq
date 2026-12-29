@@ -351,9 +351,10 @@ export class Store {
      *
      * `text` is an SCS document (the W3C compact syntax — `shape`/`shapeClass`,
      * path expressions, `[min..max]`, `nodeKind`, `@`shape-refs, `param=value`,
-     * `!`/`|`, nested `{…}` and `[…]`, directives). `base` (optional) is the base
-     * IRI that relative IRIs and the `owl:Ontology` subject resolve against; pass
-     * `undefined`/`null` for the SCS no-`BASE` convention
+     * `!`/`|`, nested `{…}` and `[…]`, directives — and its RDF 1.2 additions, such
+     * as triple terms; the extended constructs of `sparq-shaclc` are refused). `base`
+     * (optional) is the absolute base IRI that relative IRIs and the `owl:Ontology`
+     * subject resolve against; pass `undefined`/`null` for the SCS no-`BASE` convention
      * (`urn:x-base:default`). A document-level `BASE` directive overrides it.
      *
      * The returned Turtle is byte-for-byte what [`serialize`](Self::serialize)
@@ -368,7 +369,8 @@ export class Store {
      * This is a **stateless** one-shot — it does not consult the receiver's stored
      * triples (build a throwaway store with `Store.load("", "turtle")` to call it).
      * Errors only when SCS parsing fails (a `JsError` carrying the parser's message
-     * + 1-based line); serialising the parsed graph is infallible. Available only
+     * + 1-based line) or `base` is not an absolute IRI; serialising the parsed graph
+     * is infallible. Available only
      * when the crate is built with the OPT-IN `scs` feature (which implies `shacl`
      * + `serialize-rdf`) — the site REPL bundle enables it; the lean default bundle
      * does not.

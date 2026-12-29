@@ -7164,6 +7164,7 @@ dependencies = [
  "sparq-jsonld",
  "sparq-policy",
  "sparq-shacl",
+ "sparq-shaclc",
  "wasm-bindgen",
  "wasm-bindgen-test",
 ]

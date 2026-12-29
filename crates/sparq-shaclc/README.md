@@ -3,8 +3,10 @@
 SHACL Compact Syntax (1.2 + extended) parser for the sparq RDF engine —
 **generated** from one [rdf-shuttle](https://github.com/jeswr/rdf-shuttle)
 Shuttle grammar, emitting the same `oxrdf` shapes triples `sparq-shacl`
-validates. Opt-in by construction: nothing in the workspace depends on this
-crate, so core builds and bundles carry zero SCS code.
+validates. This is the compact-syntax parser the products use: `sparq-wasm`'s
+opt-in feature `scs` calls `parse_strict` for `Store.parseShaclCompact`. No
+default build depends on this crate, so core builds and the lean bundle carry
+zero SCS code.
 
 ## 🚀 Quick start
 
@@ -48,7 +50,7 @@ shape body and can refuse graphs at triple depth 64 or greater.
   recorded pin — no Node in the build graph or the test loop.
 - **Tested three ways**: the vendored shaclc-js/rdf12 corpus against an
   independent `oxttl` oracle (graph isomorphism); a differential against
-  `sparq-shacl`'s hand-rolled `scs` parser on every fixture both accept
+  `sparq-shacl`'s deprecated hand-rolled `scs` parser on every fixture both accept
   (divergences are root-caused, beaded, and pinned so the list can only
   shrink); and push-vs-one-shot chunking invariance.
 - **Both directions**: `write(...)` is the derived residual-consumption
