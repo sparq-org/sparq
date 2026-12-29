@@ -478,7 +478,9 @@ fn reclaim_scope(
     };
     let mut referencing = Vec::new();
     for key in retired {
-        referencing.extend(graph.blob_references.graphs(&graph.graph, key).cloned());
+        let graphs = graph.blob_references.graphs(&graph.graph, key);
+        let graphs = graphs.map_err(|e| engine_err("subtree/scope", e.to_string()))?;
+        referencing.extend(graphs.cloned());
     }
     let reclaiming = oxrdf::NamedNode::new_unchecked(sparql::RECLAIMING).into();
     let mut seen = HashSet::new();

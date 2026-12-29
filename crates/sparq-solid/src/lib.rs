@@ -937,7 +937,7 @@ impl PodStore {
             .filter_map(|doc| doc.strip_suffix(loader::ACR_SUFFIX).map(|r| (r, doc)))
             .map(|(r, doc)| {
                 let name = Term::NamedNode(NamedNode::new_unchecked(doc.as_str()));
-                (r, self.graph.named_graph(&name).is_some())
+                (r, self.graph.named_graph_index(&name).is_some())
             })
             .collect();
         let controlled = |r: &str| changed.get(r).copied().unwrap_or_else(|| was(r));

@@ -446,7 +446,7 @@ impl PodStore {
     #[cfg(feature = "odrl-bridge")]
     fn partial_sources(&self) -> impl Iterator<Item = NamedNode> + '_ {
         let names = self.odrl.pattern_sources().map(NamedNode::new_unchecked);
-        names.filter(|g| self.graph.named_graph(&Term::NamedNode(g.clone())).is_some())
+        names.filter(|g| self.graph.named_graph_index(&Term::NamedNode(g.clone())).is_some())
     }
 
     /// What grants give `s` of `graph` in `mode`, before any pattern prohibition: everything

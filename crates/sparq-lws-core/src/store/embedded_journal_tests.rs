@@ -2692,10 +2692,11 @@ impl Unreachable {
     fn new(dir: &Directory, name: &str) -> Self {
         let name = oxrdf::Term::from(oxrdf::NamedNode::new(name).unwrap());
         // No graph was dropped, so a graph's position is its slot.
-        let slot = Graph::open(&dir.0)
-            .unwrap()
-            .named_graph_index(&name)
-            .unwrap();
+        let graph = Graph::open(&dir.0).unwrap();
+        Self::at(dir, graph.named_graph_index(&name).unwrap())
+    }
+
+    fn at(dir: &Directory, slot: usize) -> Self {
         let slot = dir.0.join("named").join(slot.to_string());
         Self {
             aside: dir.0.join("aside"),
@@ -2730,6 +2731,12 @@ async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
             c.get_meta(lost).await.unwrap_err(),
             c.put_meta(lost, meta("refused")).await.unwrap_err(),
             c.read_plan(lost, &[]).await.map(drop).unwrap_err(),
+            // A reclaim must know that no record names the bytes, so it needs every graph.
+            c.begin_reclaim("gone").await.map(drop).unwrap_err(),
+            c.begin_reclaim_with_appends("gone")
+                .await
+                .map(drop)
+                .unwrap_err(),
         ];
         if container {
             errors.push(c.list_children(PARENT).await.unwrap_err());
@@ -2756,12 +2763,45 @@ async fn a_graph_that_cannot_be_opened_fails_only_the_requests_that_need_it() {
         let expected = if container { "parent" } else { "child" };
         assert_eq!(c.get_meta(lost).await.unwrap(), meta(expected));
         c.put_meta(lost, meta(expected)).await.unwrap();
+        assert!(c.begin_reclaim("gone").await.unwrap());
+        c.end_reclaim("gone").await.unwrap();
         drop(c);
     }
     let c = dir.open();
     let mut children = c.list_children(PARENT).await.unwrap();
     children.sort();
     assert_eq!(children, [CHILD, OTHER]);
+}
+
+/// A compaction closes the slots again while the reference index stays built. A commit that
+/// then cannot read a graph it changes discards the index instead of stopping the actor.
+#[tokio::test]
+async fn a_drop_of_a_graph_that_cannot_be_opened_keeps_the_reference_index_right() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    assert!(!c.begin_reclaim(&meta("child").blob_key).await.unwrap());
+    c.compact().await.unwrap();
+    let child = oxrdf::NamedNode::new_unchecked(CHILD).into();
+    let slot = c
+        .dispatch(move |graph| Ok(graph.named_graph_index(&child).unwrap()))
+        .await
+        .unwrap();
+    let files = Unreachable::at(&dir, slot);
+    files.take_away();
+    let drop_child = format!("DROP SILENT GRAPH <{CHILD}>");
+    let dropped = c
+        .dispatch(move |graph| commit(graph, &drop_child, "drop"))
+        .await;
+    assert_eq!(c.get_meta(PARENT).await.unwrap(), meta("parent"));
+    files.put_back();
+    // Whether or not the drop went through, the answer agrees with the records.
+    let live = c.get_meta(CHILD).await.is_ok();
+    assert_eq!(live, dropped.is_err(), "{dropped:?}");
+    let reclaimed = c.begin_reclaim(&meta("child").blob_key).await.unwrap();
+    assert_eq!(reclaimed, !live);
+    assert!(!c.begin_reclaim(&meta("parent").blob_key).await.unwrap());
 }
 
 #[tokio::test]

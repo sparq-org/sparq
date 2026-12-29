@@ -194,11 +194,11 @@ struct ActorGraph {
 
 impl ActorGraph {
     /// Whether a record in any named graph names `key` as its bytes.
-    fn blob_referenced(&mut self, key: &str) -> bool {
+    fn blob_referenced(&mut self, key: &str) -> Result<bool, SparqError> {
         self.blob_references
             .graphs(&self.graph, key)
-            .next()
-            .is_some()
+            .map(|mut graphs| graphs.next().is_some())
+            .map_err(|e| engine_err("blob_referenced", e.to_string()))
     }
 
     // A saved dataset can have several slots for one name. A drop removes only
@@ -693,7 +693,7 @@ fn hold_names_live_bytes(graph: &mut ActorGraph, dir: &str, key: &str) -> Result
         Ok(_) | Err(SparqError::NotFound) => {}
         Err(e) => return Err(e),
     }
-    Ok(graph.blob_referenced(key))
+    graph.blob_referenced(key)
 }
 
 /// Every key whose bytes are being reclaimed.
@@ -1308,7 +1308,7 @@ impl SparqClient for EmbeddedSparqClient {
         let update = sparql::update_mark_reclaiming(blob_key);
         let appends = sparql::ask_exists(&super::append_dir(blob_key))?;
         self.dispatch(move |graph| {
-            if graph.blob_referenced(&key) {
+            if graph.blob_referenced(&key)? {
                 return Ok((false, false));
             }
             commit(graph, &update, "begin_reclaim")?;
@@ -1324,7 +1324,7 @@ impl SparqClient for EmbeddedSparqClient {
         let key = blob_key.to_owned();
         let u = sparql::update_mark_reclaiming(blob_key);
         self.dispatch(move |graph| {
-            if graph.blob_referenced(&key) {
+            if graph.blob_referenced(&key)? {
                 return Ok(false);
             }
             commit(graph, &u, "begin_reclaim")?;
