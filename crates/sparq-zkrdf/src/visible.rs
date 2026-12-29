@@ -32,8 +32,7 @@ const COMPARED: Need = 1;
 /// No language tag. The specification does not order tagged strings.
 const UNTAGGED: Need = 2;
 /// Not a float or a double. Its conversion to a decimal is up to the engine.
-/// The engine casts it to a float or a double through a text, which rounds a
-/// second time and has no valid spelling for an infinite value.
+/// The method does not cast one to a float or a double.
 const EXACT: Need = 4;
 /// Only ASCII. The case of other letters depends on the Unicode version.
 const ASCII: Need = 8;
