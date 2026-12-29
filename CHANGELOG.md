@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **OWL 2 EL, QL and RL membership** on the full structural model in `sparq-reason-dl`.
+  `owl2dl::check_profiles` combines the OWL 2 DL report with the profile grammars and
+  EL property chain restrictions. It reports each violation with source triple indices
+  and leaves membership undecided when checks remain open. Both W3C profile tag
+  directions use this check. ALCH reasoner routing is unchanged.
+
 - **OWL 2 QL query rewriting** is available in workspace builds of `sparq-cli` with
   `--features ql`. Use `query <file> <format> --reason ql '<sparql>'` for conjunctive
   SELECT and ASK queries, including unions. The CLI checks consistency and runs the
