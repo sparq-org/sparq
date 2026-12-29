@@ -395,6 +395,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.12.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.bls12_381]]
+version = "0.8.0"
+criteria = "safe-to-deploy"
+notes = "BLS12-381 arithmetic of the zkVM guest backend in opt-in, unpublished sparq-zkrdf, and of its tests. The guest patches it to the RISC Zero fork. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.bls12_381_plus]]
 version = "0.8.18"
 criteria = "safe-to-deploy"
@@ -1259,6 +1264,11 @@ criteria = "safe-to-deploy"
 version = "1.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.include_bytes_aligned]]
+version = "0.1.4"
+criteria = "safe-to-deploy"
+notes = "Dependency of risc0-bigint2 in the authenticated RDF and MPC input guests of the detached evaluator. The whole crate was read for this entry: one no_std macro that expands at compile time to include_bytes! in an aligned constant, with no unsafe code, build script, procedural macro or dependency. This is a short source read, not a recorded audit. No matching imported audit."
+
 [[exemptions.indexmap]]
 version = "1.9.3"
 criteria = "safe-to-deploy"
@@ -1724,6 +1734,11 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.oxsdatatypes]]
+version = "0.2.5"
+criteria = "safe-to-deploy"
+notes = "XSD datatypes of the authenticated RDF and MPC input guests in the detached evaluator. The source difference from the exempted 0.2.2 was read for this entry. It changes some results: xsd:float and xsd:double rounding of negative halves and negative zero, decimal rounding, multiplication, conversion and formatting, and date-time normalisation with negative values. It is stricter for times with hour 24, accepts --02-29 as a month-day, and returns errors in place of panics on overflow. The only unsafe code is the existing opt-in custom-now hook; no build script, network, file or process access. The 0.2.2 baseline stays exempted, so this is not a full audit. No matching imported audit."
+
 [[exemptions.oxttl]]
 version = "0.1.8"
 criteria = "safe-to-deploy"
@@ -2120,6 +2135,11 @@ notes = "RustCrypto-org crate; transitive dep of the OFF-by-default vc-bridge fe
 version = "0.17.14"
 criteria = "safe-to-deploy"
 
+[[exemptions.risc0-bigint2]]
+version = "1.4.14"
+criteria = "safe-to-deploy"
+notes = "Guest wrapper for the zkVM big-integer accelerator, used by the pinned bls12_381 fork of the authenticated RDF and MPC input guests in the detached evaluator. The Rust source was read for this entry: unsafe code is limited to accelerator system calls with fixed-size buffers, and there is no build script, network, file or process access. The bundled accelerator programs (.blob files) are opaque and were not reviewed. Not an audit. No matching imported audit."
+
 [[exemptions.risc0-binfmt]]
 version = "3.0.5"
 criteria = "safe-to-deploy"
@@ -2265,6 +2285,11 @@ criteria = "safe-to-deploy"
 [[exemptions.ryu-js]]
 version = "1.0.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.ryu-js]]
+version = "1.0.4"
+criteria = "safe-to-deploy"
+notes = "ECMAScript number formatting used by the JSON-LD parser in the detached evaluator and its authenticated RDF and MPC input guests. The source difference from the exempted 1.0.2 was read for this entry: a corrected buffer index when to_fixed rounds up through every digit, leading zeros in to_fixed for small numbers, unsigned cursor indices, one removed dead statement in the 32-bit path, and pointer arithmetic rewritten without a change of meaning. No build script or new dependency. The 1.0.2 baseline stays exempted, so this is not a full audit. No matching imported audit."
 
 [[exemptions.rzup]]
 version = "0.5.2"
