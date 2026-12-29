@@ -510,6 +510,10 @@ assert_eq!(g.named().len(), 1);          // each named graph is its own sub-Grap
 
 **3. Load an HDT archive (and read its header metadata).**
 
+A store saved from an HDT file with an earlier version of sparq keeps
+`rdf:langString` for literals with a base direction. If the file contains
+such literals, convert it again to store them as `rdf:dirLangString`.
+
 ```rust
 let g    = sparq_hdt::load("dataset.hdt")?;        // .hdt / .hdt.gz / .hdt.zst / .hdt.bz2 (by magic bytes)
 let meta = sparq_hdt::header("dataset.hdt")?;      // VoID stats / provenance as a queryable Graph
