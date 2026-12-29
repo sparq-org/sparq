@@ -1,0 +1,14 @@
+{
+ "pr": 7960,
+ "sha": "298b04b4d86c11bebd3557a5da838b946abc95f2",
+ "title": "feat(server): complete the terms of one named graph",
+ "message": "",
+ "thread": "cmsg_01SxfworQBfyevnJT75QXMSGQgwnDCRQ5XWC68w4ZypPqX",
+ "joined": "2026-12-29T22:39:44.605313+00:00",
+ "hold_from": "2026-12-29T22:39:44.605313+00:00",
+ "reruns": 0,
+ "built_with": "",
+ "fixes_main": "",
+ "note": "",
+ "side_check_ok": ""
+}
