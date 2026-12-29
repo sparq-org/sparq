@@ -30,7 +30,7 @@ use the same source for the live core count (MS-G5).
 | ID | Gap | Sev | Remediation | Bead (to create) |
 |---|---|---|---|---|
 | ~~MS-G3~~ | ~~No standalone AddressSanitizer lane outside cargo-fuzz.~~ | ~~Low~~ | **CLOSED (sq-hybl, [OPUS-4.8]).** Added `.github/workflows/asan.yml` — a standalone ASan lane that runs the deterministic mmap corruption corpus (`crates/sparq-core/tests/mmap_corruption_oracle.rs` under `--features mmap,dict-spill`, plus the `sparq-vectors` `store`/`diskann` open-validation corpus) under `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu`. So the B5 reads now execute under ASan against the *deterministic* corpus, not only as deep as the fuzz corpus reaches. **Nightly schedule + workflow_dispatch only** (no PR/merge_group trigger — `-Zbuild-std` rebuilds std under ASan, many minutes), so it is a non-blocking UB safety net (cf. miri.yml / the nightly fuzz tier) and the `ci-summary / gate` aggregator never discovers/waits on it; the job name also carries the `informational` token belt-and-braces. | — (done) |
-| **MS-G4** | **No formal verification / model checking of the unsafe core.** Assurance is Miri + oracle + fuzz + per-site argument (strong *testing/justification*) but not a *proof* of the mmap validators (`MappedDict::validate`, `VectorStore::open_validated`, DiskANN `open`). | **Low** (assurance ceiling, not a defect) | **PARTLY ADDRESSED (sq-hkud, [OPUS-4.8]) — see the feasibility verdict below.** Kani is a *tractable + worthwhile* fit for the `.spqv` validator and a bounded proof now exists for it. The dict mmap validator has an mmap-free seam (sq-ueuk) and harnesses, but its two totality proofs exceed the lane's time budget. | sq-hkud, sq-ueuk (done); sq-og8u8 (bound the dict proofs) |
+| **MS-G4** | **No formal verification / model checking of the unsafe core.** Assurance is Miri + oracle + fuzz + per-site argument (strong *testing/justification*) but not a *proof* of the mmap validators (`MappedDict::validate`, `VectorStore::open_validated`, DiskANN `open`). | **Low** (assurance ceiling, not a defect) | **PARTLY ADDRESSED (sq-hkud, [OPUS-4.8]) — see the feasibility verdict below.** Kani is a *tractable + worthwhile* fit for the `.spqv` validator and a bounded proof now exists for it. The dict mmap validator has one too, over its mmap-free seam. The DiskANN `open` has none. | sq-hkud, sq-ueuk, sq-og8u8 (done) |
 | ~~MS-G5~~ | ~~Cross-doc unsafe-count drift.~~ | ~~Low~~ | **CLOSED.** The threat model and register refer to the `sparq-core` row of `python3 scripts/unsafe-gate.py --check` for the live count and snapshot ceiling. Use `--verify-register` to confirm the site locations. | — (done) |
 
 ## MS-G4 — Kani feasibility verdict (sq-hkud, [OPUS-4.8])
@@ -38,8 +38,8 @@ use the same source for the live core count (MS-G5).
 MS-G4 was an *evaluate-then-deliver* task: is a Kani bounded-proof of the mmap on-disk-format
 validators feasible and worthwhile against the existing Miri + oracle + fuzz + ASan coverage?
 
-**Verdict: tractable and worthwhile for the `.spqv` (vectors) validator — a bounded proof
-now exists for it. The dict mmap validator has harnesses that do not finish yet.**
+**Verdict: tractable and worthwhile for the `.spqv` (vectors) validator and the dict mmap
+validator — a bounded proof now exists for each.**
 
 What Kani adds over the existing coverage. The Miri (UB), oracle (deterministic corruption
 sweep), fuzz (libFuzzer corpus) and ASan (sanitised corpus) lanes are all *execution-based*:
@@ -66,9 +66,11 @@ outside the claim.
 
 The dict mmap validator (`MappedDict::validate`, `dict.rs`) is reachable only via
 `Dict::open_mmap`, which needs a live `memmap2::Mmap` that Kani cannot model. Its logic now sits
-behind a plain `&[u8]` seam, `validate_dict_bytes` (sq-ueuk), so Kani can call it. The two
-totality harnesses over that seam exceed the lane's time budget and are recorded as TIMEOUT
-(sq-og8u8), so they are not evidence yet.
+behind a plain `&[u8]` seam, `validate_dict_bytes` (sq-ueuk), so Kani can call it. The proof
+is split by term count: `validate_dict_bytes_rejects_wrong_sizes` covers every wrong region size, up to the bound,
+and shows that no record is read before the sizes are checked, and
+`validate_dict_bytes_{one_term,two_terms}_never_panics` cover all contents of one and two terms.
+They stub error formatting and the standard library's UTF-8 check.
 
 The certificate-grade *external* formal-methods review + accredited third-party B5 audit
 remain external by definition; the AUDIT-READY label stands.

@@ -244,6 +244,13 @@ jobs:
         # checks that say the bridge refuses a wrong image — still run on every commit.
         run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt -- --skip answer_fixture_matches_the_embedded_guest
 
+      - name: Lint the MPC input proof and execute its guest
+        if: steps.changes.outputs.proof_required == 'true'
+        # Runs the guest in the executor; this step makes no proof.
+        run: |
+          cargo clippy --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator -p sparq-mpc-input --features sparq-proved-evaluator/mpc-input --all-targets -- -D warnings
+          cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features mpc-input --test actual_mpc_input -- --include-ignored
+
       - name: Export source-bound actual guest and genuine proof evidence
         if: steps.changes.outputs.proof_required == 'true'
         # Executes native regressions, every real guest/proof test, and Clippy.
