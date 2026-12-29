@@ -155,6 +155,14 @@ verifies that member as well. The steps that start from a JSON-LD document and t
 project tracks each difference between the code and this document as an implementation
 task.
 
+Since commit `b7306dd0e` the five implemented members check the complete proof configuration
+of #link("../zk-merkle-cryptosuite/#req-mrk-29")[MRK-29] and
+#link("../zk-merkle-cryptosuite/#req-mrk-30")[MRK-30] at issuance and at verification, with the
+module `canonical` of `sparq-merkle-suite`. That module also bounds canonicalization of the document
+and of the configuration
+(#link("../zk-merkle-cryptosuite/#req-mrk-28")[MRK-28]). `tests/configuration.rs` covers these
+checks for every implemented member.
+
 #table(
   columns: (1.7fr, 0.8fr, 1.9fr, 1.9fr, 1.3fr),
   table.header[Member][Specified][Implemented: issue and verify over canonical
@@ -226,6 +234,3 @@ At sparq commit `941bc2de2`, the `sha256_salted` module of
 `eddsa-sha256-merkle-salted-2026`. Conformance to
 #link("../zk-term-encodings/#req-enc-12")[ENC-12] remains unestablished for
 the `sha256` module and the zkVM authorization table (`zk/sparql-evaluator/model`).
-Evidence for #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] remains
-open for these four members, whose code canonicalizes with the same
-function (`sparq_canon::canonicalize_nquads`).

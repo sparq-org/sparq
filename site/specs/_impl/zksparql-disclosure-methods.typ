@@ -119,5 +119,7 @@ At sparq revision `941bc2de2`:
   `authenticated_rdf::sd`) uses the BBS module of `sparq-zkrdf`, which follows
   draft-irtf-cfrg-bbs-signatures-15.
 
-At `3ecb1ba21` (not merged) full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
-the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3.
+Since `ad7ad1c61` full disclosure uses `urn:sparq:vcq:method:full-disclosure:v4` and frames
+the dataset string of #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] step 3. The verifier takes the credentials in the
+order of the commitment and gives SELECT rows in the canonical row order of
+#link("../zksparql-answers/#sec-canonical-result")[Answers].
