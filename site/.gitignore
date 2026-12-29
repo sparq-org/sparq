@@ -1,6 +1,7 @@
 /node_modules
 /.next
 /out
+/out-dev-react
 *.tsbuildinfo
 next-env.d.ts
 
