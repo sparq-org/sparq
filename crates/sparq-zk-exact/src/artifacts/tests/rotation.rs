@@ -90,8 +90,7 @@ fn subject_binding_requires_a_separate_template() {
     );
 }
 
-// max_results caps admission. The canonical header records the compiled
-// result width even when the caller allows more rows.
+// The canonical header records the smaller of max_results and the live bound.
 fn check_result_limit() {
     let mut req = request([1; 32]);
     req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
@@ -109,7 +108,7 @@ fn check_result_limit() {
         let plan = first.validated(&req).unwrap();
         assert_eq!(comparisons(), 1);
         req.max_results = 7;
-        assert_eq!(req.shape_for_generation().unwrap_err(), Error::Capacity);
+        assert_ne!(req.shape_for_generation().unwrap(), first.verifier.shape);
         assert_eq!(first.validated(&req).unwrap_err(), Error::Refused);
         assert_eq!(comparisons(), 1);
         req.max_results = 9;
@@ -123,8 +122,9 @@ fn check_result_limit() {
     let shape = req.shape_for_generation().unwrap();
     assert!(first.verifier.shape.same_template(&shape));
 
-    // Smaller bounds fail admission. Larger noncanonical headers fail decoding.
-    for (bound, error) in [(7u16, Error::Capacity), (9, Error::Key)] {
+    // A smaller prefix needs different matrices. A header larger than
+    // the live bound is noncanonical.
+    for (bound, error) in [(7u16, Error::Plan), (9, Error::Key)] {
         bytes[5..7].copy_from_slice(&bound.to_be_bytes());
         assert_eq!(cache.prefetch(pin, &bytes).err(), Some(error));
     }

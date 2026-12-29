@@ -42,7 +42,9 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "scripts" / "tests")]
 import main_health  # noqa: E402
 import nightly_alert  # noqa: E402
 from lib import post_merge  # noqa: E402
+import _side_checks  # noqa: E402
 from _yaml_seam import yaml_or_local_skip  # noqa: E402
+from test_ci_new_failure import COMMANDS, COUNTS  # noqa: E402
 
 yaml = yaml_or_local_skip()
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -50,9 +52,9 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 # Every workflow that may start on a pull request, and why.
 ALLOWED_ON_PULL_REQUEST = {
     "ci-fast.yml": "the one required check; docs/branch-protection.md",
-    "docs-quality.yml": "the local merge queue checks the workflow result",
-    "actionlint.yml": "lints the workflow files a pull request edits",
-    "pr-title.yml": "checks the title and which issues the PR would close",
+    "docs-quality.yml": "the one side job: every check that needs no compiler, each only when "
+                        "the change has a path it reads; the merge queue waits for it",
+    "pr-title.yml": "the title and which issues the PR would close, after an edit of them",
     "site-preview.yml": "publishes the preview a reviewer opens",
     "bench.yml": "no-ops unless the pull request carries the `bench` label",
     "zk-toolchain.yml": "the forge suite: a wrongly ACCEPTED proof must not merge",
@@ -73,7 +75,7 @@ ALLOWED_ON_PULL_REQUEST = {
 # out unnoticed.
 TABLE = post_merge.suites()
 BESIDES_THE_RELEASE_SUITES = frozenset({
-    "actionlint.yml", "bench.yml", "container-scan.yml", "deploy-lint.yml",
+    "bench.yml", "container-scan.yml", "deploy-lint.yml",
     "deploy-terraform-lint.yml", "docs-quality.yml", "pages.yml", "pkg-ingest.yml",
     "supply-chain.yml", "vectorized-feature-off.yml"})
 # The long checks that no release waits for, with the hours between two runs.
@@ -200,33 +202,37 @@ def documents() -> dict[str, dict]:
 
 
 class PullRequestQueue(unittest.TestCase):
-    def test_title_and_issue_links_share_one_read_only_job(self):
+    def test_the_title_and_the_issue_links_are_checked_for_commits_and_for_edits(self):
         docs = documents()
-        workflow = docs["pr-title.yml"]
-        self.assertEqual(triggers(workflow), {
-            "pull_request": {"types": ["opened", "edited", "reopened", "synchronize"]}})
-        self.assertEqual(workflow["permissions"], {
-            "contents": "read", "issues": "read", "pull-requests": "read"})
-        self.assertEqual(list(workflow["jobs"]), ["validate"])
-        job = workflow["jobs"]["validate"]
+        edited, side = docs["pr-title.yml"], docs["docs-quality.yml"]
+        self.assertEqual(triggers(edited), {"pull_request": {"types": ["edited"]}})
+        self.assertEqual(triggers(side)["pull_request"], {
+            "types": ["opened", "synchronize", "reopened"]})
+        for workflow in (edited, side):
+            self.assertEqual(workflow["permissions"], {
+                "contents": "read", "issues": "read", "pull-requests": "read"})
+        self.assertEqual(list(edited["jobs"]), ["validate"])
+        job = edited["jobs"]["validate"]
         self.assertEqual(set(job), {"name", "runs-on", "steps"})
         self.assertEqual(job["name"], "conventional-commits (advisory)")
-        self.assertEqual(len(job["steps"]), 3)
         checkout, title, links = job["steps"]
         self.assertRegex(checkout["uses"], r"^actions/checkout@[0-9a-f]{40}$")
         self.assertEqual(checkout["with"], {"sparse-checkout": "scripts", "persist-credentials": False})
-        self.assertNotIn("if", checkout)
-        self.assertRegex(title["uses"], r"^amannn/action-semantic-pull-request@[0-9a-f]{40}$")
-        self.assertNotIn("if", title)
-        self.assertEqual(links.get("if"), "always()")
-        self.assertEqual(links.get("env"), {"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
-                                            "PR": "${{ github.event.pull_request.number }}"})
-        self.assertEqual(links.get("run"), 'python3 scripts/check-issue-links.py "$PR"')
-        self.assertNotIn("continue-on-error", links)
-        steps = docs["docs-quality.yml"]["jobs"]["quick-gates"]["steps"]
-        tests = [s for s in steps if s.get("run") == "python3 scripts/tests/test_check_issue_links.py"]
-        self.assertEqual(len(tests), 1)
-        self.assertEqual(set(tests[0]), {"name", "run"})
+        self.assertEqual({"if", "continue-on-error"} & (set(checkout) | set(title)), set())
+        self.assertEqual(links["if"], "always()")
+        steps = side["jobs"]["quick-gates"]["steps"]
+        for step, command, env in (
+                (title, "python3 scripts/side_checks.py title",
+                 {"PR_TITLE": "${{ github.event.pull_request.title }}"}),
+                (links, 'python3 scripts/check-issue-links.py "$PR"',
+                 {"GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                  "PR": "${{ github.event.pull_request.number }}"})):
+            [same] = [s for s in steps if s.get("run") == command]
+            self.assertEqual((step["run"], step["env"], same["env"]), (command, env, env))
+            self.assertEqual(same["if"], "${{ !cancelled() && github.event_name == 'pull_request' }}")
+        self.assertNotIn("continue-on-error", {*links, *same})
+        self.assertEqual(_side_checks.needs_of("python3 scripts/tests/test_check_issue_links.py", side),
+                         ["tools"])
 
     def test_only_the_allowed_workflows_start_on_a_pull_request(self):
         on_pr = {name for name, doc in documents().items()
@@ -837,7 +843,7 @@ class RunnerLanes(unittest.TestCase):
         for name, holder, group in (
                 ("ci-fast.yml", "ci-fast", alerts), ("ci-fast.yml", None, alerts),
                 ("ci-fast.yml", None, "ci-fast"), ("ci-fast.yml", None, "${{ github.ref }}"),
-                ("actionlint.yml", None, "pages"), ("js.yml", "zk-query", "js-packages"),
+                ("docs-quality.yml", None, "pages"), ("js.yml", "zk-query", "js-packages"),
                 ("miri.yml", None, "CI-fast-${{ github.ref }}")):
             with self.subTest(name=name, holder=holder, group=group):
                 docs = copy.deepcopy(self.docs)
@@ -932,65 +938,72 @@ class Starter(unittest.TestCase):
                 self.assertEqual(result.returncode, 17)
 
 
-class DocsQualityCostFilter(unittest.TestCase):
-    """docs-quality still runs on every pull request; its slowest suites are input-gated."""
+class OneSideJob(unittest.TestCase):
+    """docs-quality is the one job beside ci-fast, and only what a change cannot affect waits."""
 
-    CONDITION = "github.event_name != 'pull_request' || steps.changes.outputs.zk_gate == 'true'"
-    GATED = (
-        "python3 scripts/check-zk-toolchain-gate.py --self-test",
-        "python3 scripts/tests/test_zk_toolchain_gate.py",
-        "python3 scripts/tests/test_zk_query_package_ci.py",
+    #: These read the tree, so no change may leave them out.
+    ALWAYS = (
+        "bash scripts/check-privacy-claims.sh", "python3 scripts/check-terminology.py",
+        "python3 scripts/check-no-perf-numbers.py --enforce",
+        "python3 scripts/check-readme-template.py --enforce",
+        "python3 scripts/check-skill-frontmatter.py",
+        "python3 scripts/check-raw-commitment-signers.py",
+        "python3 scripts/check-no-dyn-dispatch.py",
+        "python3 scripts/check-advisory-registry.py",
+        "python3 bench/zk-compose/scripts/constraint_pack.py --check",
+        "python3 site/scripts/gen-vcq-requirements.py --check",
+        "python3 site/scripts/check-vcq-methods.py",
+        "python3 scripts/tests/test_side_checks.py",
     )
+    #: A step outside the list may wait for one of these and nothing else.
+    CONDITIONS = {
+        "steps.scope.outputs.docs != 'false'", "steps.scope.outputs.workflows != 'false'",
+        "${{ !cancelled() && steps.scope.outputs.workflows != 'false' }}",
+        "steps.scope.outputs.tools != 'false'",
+        "${{ !cancelled() && steps.scope.outputs.docs != 'false' }}",
+        "${{ !cancelled() && github.event_name == 'pull_request' }}",
+    }
 
     def setUp(self):
-        self.job = documents()["docs-quality.yml"]["jobs"]["quick-gates"]
+        self.doc = documents()["docs-quality.yml"]
+        self.steps = self.doc["jobs"]["quick-gates"]["steps"]
 
-    def test_the_queue_and_retry_suites_run_unconditionally_with_the_alerts(self):
-        command = "python3 -m unittest scripts/tests/test_merge_queue.py scripts/tests/test_retry_unstarted.py"
-        self.assertNotIn("if", self.job)
-        self.assertNotIn("continue-on-error", self.job)
-        steps = [s for s in self.job["steps"] if command in s.get("run", "").splitlines()]
-        self.assertEqual(len(steps), 1)
-        self.assertIn("python3 scripts/tests/test_nightly_alerts.py", steps[0]["run"].splitlines())
-        self.assertNotIn("if", steps[0])
-        self.assertNotIn("continue-on-error", steps[0])
+    def test_it_is_one_job(self):
+        self.assertEqual(list(self.doc["jobs"]), ["quick-gates"])
+        self.assertNotIn("paths", triggers(self.doc)["pull_request"])
 
-    def test_the_filter_itself_runs_only_on_a_pull_request(self):
-        # So its outputs are empty elsewhere and the disjunct above lets every suite run.
-        filters = [s for s in self.job["steps"] if "dorny/paths-filter" in str(s.get("uses"))]
-        self.assertEqual(len(filters), 1)
-        self.assertEqual(filters[0]["if"], "github.event_name == 'pull_request'")
-        self.assertEqual(filters[0]["id"], "changes")
-        # The SHA pin keeps its version comment, which PyYAML strips: read the raw text.
-        raw = (WORKFLOWS / "docs-quality.yml").read_text(encoding="utf-8")
-        self.assertIn(f"uses: {filters[0]['uses']} # v", raw)
-        self.assertRegex(filters[0]["uses"], r"^dorny/paths-filter@[0-9a-f]{40}$")
-
-    def test_each_gated_suite_still_runs_on_main_and_on_its_own_inputs(self):
-        runs = {str(s.get("run", "")).strip(): s for s in self.job["steps"]}
-        for command in self.GATED:
+    def test_the_gates_over_the_tree_run_on_every_change(self):
+        for command in self.ALWAYS:
             with self.subTest(command=command):
-                self.assertIn(command, runs, "the suite left docs-quality entirely")
-                self.assertEqual(runs[command]["if"], self.CONDITION)
-                self.assertNotIn("continue-on-error", runs[command])
-        self.assertNotIn("continue-on-error", self.job)
+                self.assertIsNone(_side_checks.needs_of(command, self.doc))
 
-    def test_the_gates_themselves_are_never_input_gated(self):
-        # Only checker SELF-TESTS may be narrowed. These run on every pull request.
-        always = ("bash scripts/check-privacy-claims.sh", "python3 scripts/check-terminology.py",
-                  "python3 scripts/check-no-perf-numbers.py --enforce",
-                  "python3 scripts/check-readme-template.py --enforce",
-                  "python3 scripts/check-skill-frontmatter.py")
-        runs = {str(s.get("run", "")).strip(): s for s in self.job["steps"]}
-        for command in always:
-            with self.subTest(command=command):
-                self.assertIn(command, runs)
-                self.assertNotIn("if", runs[command])
+    def test_what_is_left_to_ci_fast_on_a_pull_request_is_what_ci_fast_runs(self):
+        left = {c.line for c in _side_checks.commands(self.doc) if c.in_ci_fast}
+        [step] = [s for s in documents()["ci-fast.yml"]["jobs"]["ci-fast"]["steps"]
+                  if s.get("name") == "The recorded counts match their sources"]
+        self.assertEqual(set(step), {"name", "run"}, "the step can be skipped")
+        # test_ci_new_failure.py runs that step and holds it to this list.
+        self.assertEqual(left, {f"python3 {c}" for c in COMMANDS[COUNTS]})
+        self.assertGreater(len(left), 1)
 
-    def test_the_lane_still_starts_on_every_pull_request(self):
-        events = triggers(documents()["docs-quality.yml"])
-        self.assertIn("pull_request", events)
-        self.assertNotIn("paths", events["pull_request"] or {})
+    def test_every_condition_runs_its_step_when_the_scope_says_nothing(self):
+        # `!= 'false'`: an output that is missing leaves nothing out.
+        self.assertLessEqual({s["if"] for s in self.steps if "if" in s}, self.CONDITIONS)
+        # A red list hides nothing that comes after it.
+        [listed] = [i for i, s in enumerate(self.steps) if s.get("shell") == _side_checks.SHELL]
+        for step in self.steps[listed + 1:]:
+            self.assertTrue(step["if"].startswith("${{ !cancelled() && "), step["name"])
+        [scope] = [s for s in self.steps if s.get("id") == "scope"]
+        self.assertEqual(scope["run"], "python3 scripts/side_checks.py plan")
+        self.assertLessEqual({"if", "continue-on-error"} & set(scope), set())
+        self.assertGreaterEqual(self.steps[0]["with"]["fetch-depth"], 2)
+
+    def test_only_the_steps_named_advisory_may_fail_quietly(self):
+        quiet = [s["name"] for s in self.steps if "continue-on-error" in s]
+        self.assertEqual(quiet, [s.get("name") for s in self.steps][-len(quiet):])
+        for step in self.steps:
+            with self.subTest(step=step.get("name")):
+                self.assertEqual("(advisory)" in step.get("name", ""), "continue-on-error" in step)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,6 @@ on:
     types: [completed]
     branches: [main]
     workflows:
-      - actionlint
       - asan
       - Benchmarks
       - CI
