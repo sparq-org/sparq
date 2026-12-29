@@ -36,6 +36,8 @@ pub(crate) fn check(
     let profile = zkrdf::extended_profile(method);
     let extended = profile.is_some();
     if exact {
+        // The shared rules come first, so a refused query is not a size error.
+        auth::check_query(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
         sparq_zk_exact::Plan::bounded(&req.query, 1, req.max_result_size).map_err(|e| match e {
             sparq_zk_exact::Error::Capacity => Rejection::Capacity,
             _ => Rejection::UnsupportedQuery,
