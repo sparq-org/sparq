@@ -15,15 +15,10 @@ auditor re-runs the command and re-reads the cited file to confirm the claim.
 
 ## Confined unsafe surface (A.8.27 / A.8.28)
 
-```sh
-grep -rl 'forbid(unsafe_code)' crates/ --include='*.rs' | sed 's#crates/##;s#/src.*##' | sort -u | wc -l
-```
-→ **26** crates (of 31 total) carry `#![forbid(unsafe_code)]` (verified on this branch via
-the per-crate-deduped count above); the 5 with `unsafe` are sparq-core/-vectors/-cli/
--zk-compose/-bench. A new `unsafe` in a forbid crate fails to compile. The confined unsafe
-surface and its per-site register are
-the `memsafety` framework's deliverable — `compliance/memsafety/unsafe-register.md`. This
-control points there rather than re-deriving it.
+Run the [MS-1 commands](../memsafety/evidence.md#ms-1--confined-unsafe-surface) to count
+crates carrying `#![forbid(unsafe_code)]` and compare them with the unsafe-site snapshot.
+The compiler rejects new `unsafe` where the attribute applies. The
+[register](../memsafety/unsafe-register.md) documents the counted sites.
 
 ## Lint + secure-coding gate (A.8.28 Secure coding)
 

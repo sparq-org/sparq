@@ -1,11 +1,19 @@
-"""Check complete, positive timing batches before adding them to ci-bench."""
+"""Check complete, positive measurement batches before adding them to ci-bench."""
 
 import math
 from pathlib import Path
 import sys
 
 
+RETRIEVAL_ALLOCS = (
+    "introspect_build_allocs", "sim_most_similar_allocs", "nlq_ask_allocs",
+    "vectors_diskann_build_allocs", "vectors_diskann_query_allocs",
+)
+
+
 def expected_batch(batch):
+    if batch == "retrieval":
+        return {name: ("count", None) for name in RETRIEVAL_ALLOCS}
     if batch == "ring":
         return {"serve_publish_ns": ("ns/publish", None),
                 "serve_ring_rebuild_ns": ("ns/rebuild", None)}
@@ -42,18 +50,20 @@ def checked_batch(batch, stream):
     for line in stream:
         name, unit, value, *counts = line.rstrip("\n").split("\t")
         if name not in remaining:
-            raise ValueError(f"unexpected or duplicate timing: {name}")
+            raise ValueError(f"unexpected or duplicate measurement: {name}")
         expected_unit, count = remaining.pop(name)
         if unit != expected_unit:
             raise ValueError(f"wrong unit for {name}: {unit}")
         if counts != ([] if count is None else [count]):
             raise ValueError(f"wrong row count for {name}: {counts}, expected {count}")
+        if unit == "count" and not value.isdecimal():
+            raise ValueError(f"expected integer count for {name}: {value}")
         reading = float(value)
         if not math.isfinite(reading) or reading <= 0:
-            raise ValueError(f"invalid timing for {name}: {value}")
+            raise ValueError(f"invalid measurement for {name}: {value}")
         rows.append(f"{name}\t{unit}\t{value}\n")
     if remaining:
-        raise ValueError(f"missing timings: {sorted(remaining)}")
+        raise ValueError(f"missing measurements: {sorted(remaining)}")
     return rows
 
 
