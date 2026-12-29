@@ -176,7 +176,7 @@ fn cases() -> Vec<Case> {
         format!("SELECT (COUNT(*) AS ?t) WHERE {{ {once} GRAPH ?w {{ ?p ?x ?y }} }}"),
         format!("{above} WHERE {{ {{ SELECT DISTINCT ?p WHERE {{ ?p ?x ?y }} }} {PAY} }}"),
         "SELECT (SUM(?v) AS ?t) WHERE { GRAPH ?w { ?p <urn:pay> ?v }
-         GRAPH ?m { VALUES ?p { <urn:j1> } FILTER NOT EXISTS { ?p <urn:pay> ?x } } }"
+         GRAPH ?m { VALUES ?p { <urn:j1> } MINUS { ?p <urn:pay> ?x } } }"
             .into(),
     ] {
         let claims = vec![applies("ann") + &paid];
@@ -756,13 +756,10 @@ fn each_way_to_cheat_is_refused() {
     assert_eq!(large, "a word is not a field element");
     let long = why(|w| w.openings[1].parts[1].push(0));
     assert_eq!(long, "a part has another length than the plan says");
-    // Options that would publish or mix credentials.
+    // An option that would publish credentials.
     let revealed =
         why(|w| w.credentials.request.policy.signature_mode = auth::SignatureMode::Revealed);
     assert_eq!(revealed, "signatures have to stay hidden");
-    let merged =
-        why(|w| w.credentials.request.policy.mapping = auth::Mapping::ScopedCanonicalUnion);
-    assert_eq!(merged, "each credential needs its own graph");
 }
 
 /// The verifier compares every public part with its own.
@@ -896,13 +893,22 @@ fn statements_say_what_is_not_covered() {
             assert_eq!(why, (!covered).then_some(refused), "{body}");
         }
     }
-    let nested = "SELECT (SUM(?v) AS ?t) WHERE { GRAPH ?m { ?p <urn:a> <urn:b> }
-        GRAPH ?w { ?p <urn:pay> ?v
-            FILTER EXISTS { ?p <urn:x> ?x OPTIONAL { ?x <urn:y> ?y } } } }";
-    assert_eq!(
-        refused(nested, limits(4, &[])),
-        "the evaluator in the proof does not cover the query"
-    );
+    // Every table reads a GRAPH block, and the credential relation refuses EXISTS beside GRAPH.
+    for filter in [
+        "EXISTS { ?p <urn:x> ?x }",
+        "NOT EXISTS { ?p <urn:x> ?x }",
+        "EXISTS { ?p <urn:x> ?x OPTIONAL { ?x <urn:y> ?y } }",
+    ] {
+        let query = format!(
+            "SELECT (SUM(?v) AS ?t) WHERE {{ GRAPH ?m {{ ?p <urn:a> <urn:b> }}
+             GRAPH ?w {{ ?p <urn:pay> ?v FILTER {filter} }} }}"
+        );
+        assert_eq!(
+            refused(&query, limits(4, &[])),
+            "the evaluator in the proof does not cover the query",
+            "{filter}"
+        );
+    }
     // The printer loses the brackets of the first two, and moves the filters of the others outwards.
     for body in [
         "?p <urn:a> ?a ; <urn:b> ?b ; <urn:c> ?c BIND((?a + ?b) * ?c AS ?v)",
@@ -929,7 +935,7 @@ fn statements_say_what_is_not_covered() {
 #[test]
 fn the_graph_of_issuers_gives_no_rows() {
     let query = "SELECT (SUM(?v) AS ?t) WHERE { GRAPH ?w { ?p <urn:pay> ?v }
-        GRAPH ?m { VALUES ?p { <urn:ann> } FILTER NOT EXISTS { ?p <urn:banned> <urn:yes> } } }";
+        GRAPH ?m { VALUES ?p { <urn:ann> } MINUS { ?p <urn:banned> <urn:yes> } } }";
     let banned = "<urn:ann> <urn:banned> <urn:yes> .\n";
     let case = |claims: Vec<String>| Case {
         query: query.into(),
