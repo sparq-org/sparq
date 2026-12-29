@@ -9,9 +9,10 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use der::Encode;
-use rsa::RsaPrivateKey;
-use rsa::pkcs1v15::{Signature, SigningKey};
-use rsa::pkcs8::DecodePrivateKey;
+use der::asn1::BitString;
+use p384::ecdsa::signature::{Error, Keypair, Signer};
+use ring::rand::SystemRandom;
+use ring::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::DatasetAuthority;
@@ -23,7 +24,10 @@ use x509_cert::builder::{Builder, CertificateBuilder, Profile};
 use x509_cert::ext::pkix::BasicConstraints;
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
-use x509_cert::spki::SubjectPublicKeyInfoOwned;
+use x509_cert::spki::{
+    self, AlgorithmIdentifierOwned, Document, DynSignatureAlgorithmIdentifier, EncodePublicKey,
+    ObjectIdentifier, SignatureBitStringEncoding, SubjectPublicKeyInfoOwned,
+};
 use x509_cert::time::Validity;
 
 #[path = "support/confidential_space.rs"]
@@ -39,31 +43,95 @@ const CA: &str = "CN=Test Attestation CA";
 
 type Edit = (&'static str, Value, &'static str);
 
-fn rsa_key(der: &[u8]) -> RsaPrivateKey {
-    RsaPrivateKey::from_pkcs8_der(der).unwrap()
+const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+
+fn algorithm(oid: ObjectIdentifier) -> AlgorithmIdentifierOwned {
+    AlgorithmIdentifierOwned {
+        oid,
+        parameters: Some(der::Any::null()),
+    }
 }
 
-/// The token signing key, and the key of every certificate authority.
-fn leaf_key() -> RsaPrivateKey {
-    rsa_key(include_bytes!("fixtures/rs256-test-a.pk8"))
+/// `sha256WithRSAEncryption` over certificates, as the certificate builder calls it.
+struct CertSigner(RsaKeyPair);
+
+#[derive(Clone)]
+struct PublicKey(Vec<u8>);
+
+struct CertSignature(Vec<u8>);
+
+impl EncodePublicKey for PublicKey {
+    fn to_public_key_der(&self) -> spki::Result<Document> {
+        SubjectPublicKeyInfoOwned {
+            algorithm: algorithm(RSA_ENCRYPTION),
+            subject_public_key: BitString::from_bytes(&self.0)?,
+        }
+        .try_into()
+    }
 }
 
-fn ca_key() -> RsaPrivateKey {
-    rsa_key(include_bytes!("fixtures/rs256-test-b.pk8"))
+impl SignatureBitStringEncoding for CertSignature {
+    fn to_bitstring(&self) -> der::Result<BitString> {
+        BitString::from_bytes(&self.0)
+    }
+}
+
+impl Keypair for CertSigner {
+    type VerifyingKey = PublicKey;
+
+    fn verifying_key(&self) -> PublicKey {
+        public(&self.0)
+    }
+}
+
+impl DynSignatureAlgorithmIdentifier for CertSigner {
+    fn signature_algorithm_identifier(&self) -> spki::Result<AlgorithmIdentifierOwned> {
+        Ok(algorithm(SHA256_WITH_RSA))
+    }
+}
+
+impl Signer<CertSignature> for CertSigner {
+    fn try_sign(&self, message: &[u8]) -> Result<CertSignature, Error> {
+        let mut signature = vec![0; self.0.public().modulus_len()];
+        self.0
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                message,
+                &mut signature,
+            )
+            .map_err(|_| Error::new())?;
+        Ok(CertSignature(signature))
+    }
+}
+
+fn public(key: &RsaKeyPair) -> PublicKey {
+    PublicKey(key.public_key().as_ref().to_vec())
+}
+
+/// The token signing key.
+fn leaf_key() -> RsaKeyPair {
+    key_a()
+}
+
+/// The key of every certificate authority.
+fn ca_key() -> RsaKeyPair {
+    key_b()
 }
 
 fn name(text: &str) -> Name {
     Name::from_str(text).unwrap()
 }
 
-fn cert(profile: Profile, subject: &str, key: &RsaPrivateKey, constraints: bool) -> Vec<u8> {
-    let signer = SigningKey::<Sha256>::new(ca_key());
+fn cert(profile: Profile, subject: &str, key: &RsaKeyPair, constraints: bool) -> Vec<u8> {
+    let signer = CertSigner(ca_key());
     let mut builder = CertificateBuilder::new(
         profile,
         SerialNumber::from(1u32),
         Validity::from_now(Duration::from_secs(3600)).unwrap(),
         name(subject),
-        SubjectPublicKeyInfoOwned::from_key(key.to_public_key()).unwrap(),
+        SubjectPublicKeyInfoOwned::from_key(public(key)).unwrap(),
         &signer,
     )
     .unwrap();
@@ -75,7 +143,7 @@ fn cert(profile: Profile, subject: &str, key: &RsaPrivateKey, constraints: bool)
             })
             .unwrap();
     }
-    builder.build::<Signature>().unwrap().to_der().unwrap()
+    builder.build::<CertSignature>().unwrap().to_der().unwrap()
 }
 
 fn root() -> Vec<u8> {
@@ -90,7 +158,7 @@ fn intermediate() -> Vec<u8> {
     cert(profile, CA, &ca_key(), false)
 }
 
-fn end_entity(issuer: &str, key: &RsaPrivateKey) -> Vec<u8> {
+fn end_entity(issuer: &str, key: &RsaKeyPair) -> Vec<u8> {
     let profile = Profile::Leaf {
         issuer: name(issuer),
         enable_key_agreement: false,
