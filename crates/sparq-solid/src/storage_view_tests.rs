@@ -339,7 +339,8 @@ fn constructor_keeps_a_store_with_an_unfinished_frame_attached() {
         agent: Some(ALICE),
         ..Session::default()
     };
-    let mut graph = store.graph;
+    drop(store);
+    let mut graph = Graph::open(&dir).unwrap();
     graph
         .commit_txn_ops(&[sparq_core::TxnOp::Drop(named(DOC))])
         .unwrap();
