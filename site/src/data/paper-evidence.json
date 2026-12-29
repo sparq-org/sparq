@@ -263,7 +263,7 @@
         "kind": "path-count",
         "file": "crates/*/Cargo.toml"
       },
-      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (66) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 87 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
+      "note": "Total first-party crates in the workspace. Deterministic structural count. The forbid-in-src set (66) and the unsafe-bearing set (12) overlap on five crates: sparq-py, sparq-lws-core, sparq-reason, sparq-solid and sparq-mpc, and 15 crates carry neither, so the two do NOT partition the 88 cleanly — see evidence.md MS-1. The binding counts the crate manifests themselves; evidence.md states the same total."
     },
     "memsafety.unsafe_sites_core": {
       "value": 50,
