@@ -1117,7 +1117,7 @@ pub(crate) fn named_graphs(graph: &Graph) -> impl Iterator<Item = (&str, &Graph)
     graph
         .named()
         .iter()
-        .filter_map(|(n, g)| Some((graph_iri(n)?, g)))
+        .filter_map(|(n, g)| Some((graph_iri(n)?, &**g)))
 }
 
 /// Assemble the full fact set: structural facts + the access-control graphs +
