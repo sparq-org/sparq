@@ -508,7 +508,7 @@ fn dl_is_a_prerequisite_and_diagnostics_accumulate() {
     for p in [&report.el, &report.ql, &report.rl] {
         for v in &dl.violations {
             assert!(p.violations.iter().any(|d| d.kind == Kind::Dl(v.kind)
-                && d.message == v.message
+                && d.message.as_ref() == v.message
                 && *d.source == v.source));
         }
     }
@@ -825,4 +825,122 @@ fn seeded_comparison_with_alch_routing() {
     }
     assert!(accepted.iter().all(|&n| n > 0 && n < 512));
     assert!(differences[0] > 0 && differences[1] > 0);
+}
+
+#[test]
+fn a_shared_union_reports_each_construct_once_and_shares_messages() {
+    use std::fmt::Write;
+    use std::sync::Arc;
+    let mut body = format!(
+        "@prefix long: <http://ex/{}> . long: a owl:ObjectProperty .
+        _:n0 a owl:Restriction ; owl:onProperty [ owl:inverseOf long: ] ; owl:minCardinality 2 .",
+        "漢".repeat(2048)
+    );
+    for i in 0..10 {
+        writeln!(
+            body,
+            "_:n{} a owl:Class ; owl:unionOf (_:n{i} _:n{i}) .",
+            i + 1
+        )
+        .unwrap();
+    }
+    body.push_str(":A rdfs:subClassOf _:n10 .");
+    let r = grammar(&body, "---");
+    assert_eq!(r.el.violations.len(), 3);
+    assert_eq!(r.ql.violations.len(), 2);
+    assert_eq!(r.rl.violations.len(), 2);
+    for v in &r.ql.violations {
+        assert!(r
+            .el
+            .violations
+            .iter()
+            .any(|w| Arc::ptr_eq(&w.message, &v.message)));
+    }
+    // RL permits the nested unions in subclass position. Only the outer
+    // union fails, so its diagnostic identifies a different position.
+    assert!(r.ql.violations[1].message.contains("ObjectUnionOf"));
+    assert!(r.ql.violations[1].message.contains("subclass expression"));
+    assert!(r.rl.violations[1].message.contains("superclass expression"));
+    assert!(r.rl.violations[0].message.contains("ObjectMinCardinality"));
+    assert!(Arc::ptr_eq(
+        &r.rl.violations[0].message,
+        &r.ql.violations[0].message
+    ));
+    let inv =
+        r.el.violations
+            .iter()
+            .find(|v| v.kind == Kind::InverseProperty)
+            .unwrap();
+    assert!(inv.message.contains("漢…>"));
+    assert!(inv.message.len() < 200);
+}
+
+#[test]
+fn many_axioms_bound_term_text_without_merging_distinct_entities() {
+    use std::fmt::Write;
+    let mut body = format!(
+        "@prefix long: <http://ex/{}> . long:p a owl:ObjectProperty . long:q a owl:ObjectProperty .",
+        "x".repeat(8192)
+    );
+    for i in 0..128 {
+        writeln!(
+            body,
+            ":h{i} a owl:ObjectProperty ; owl:propertyChainAxiom
+            ([ owl:inverseOf long:p ] [ owl:inverseOf long:p ] [ owl:inverseOf long:q ]) ."
+        )
+        .unwrap();
+    }
+    let r = grammar(&body, "--R");
+    assert_eq!(r.el.violations.len(), 256);
+    for vs in r.el.violations.chunks_exact(2) {
+        assert_eq!(vs[0].source, vs[1].source);
+        for v in vs {
+            assert_eq!(v.kind, Kind::InverseProperty);
+            assert!(v.message.contains('…'));
+            assert!(v.message.len() < 200);
+        }
+    }
+}
+
+#[test]
+fn inherited_messages_are_shared_and_bounded() {
+    use std::sync::Arc;
+    let body = format!(":A rdfs:subClassOf <http://ex/{}> .", "é".repeat(4096));
+    let (dict, triples) = parse(&body);
+    let onto = extract(&dict, &triples).unwrap();
+    let dl = check_dl(&dict, &onto);
+    assert_eq!(dl.violations.len(), 1);
+    assert!(dl.violations[0].message.len() > 4096);
+    let r = check_profiles(&dict, &onto, &dl);
+    for check in [&r.el, &r.ql, &r.rl] {
+        assert_eq!(check.violations.len(), 1);
+        let v = &check.violations[0];
+        assert!(v.message.contains('…'));
+        assert!(v.message.ends_with("but not declared"));
+        assert!(v.message.len() <= 256);
+        assert!(Arc::ptr_eq(&r.el.violations[0].message, &v.message));
+        assert_eq!(*v.source, dl.violations[0].source);
+    }
+}
+
+#[test]
+fn inherited_repeated_uses_are_grouped_per_axiom() {
+    let body = ":p a owl:TransitiveProperty .
+        _:r a owl:Restriction ; owl:onProperty :p ; owl:minCardinality 2 .
+        _:u a owl:Class ; owl:unionOf (_:r _:r _:r) .
+        :A rdfs:subClassOf _:u . :B rdfs:subClassOf _:u .";
+    let (dict, triples) = parse(body);
+    let onto = extract(&dict, &triples).unwrap();
+    let dl = check_dl(&dict, &onto);
+    assert_eq!(dl.violations.len(), 6);
+    let r = check_profiles(&dict, &onto, &dl);
+    for p in [&r.el, &r.ql, &r.rl] {
+        let inherited: Vec<_> = p
+            .violations
+            .iter()
+            .filter(|v| matches!(v.kind, Kind::Dl(_)))
+            .collect();
+        assert_eq!(inherited.len(), 2);
+        assert_ne!(inherited[0].source, inherited[1].source);
+    }
 }

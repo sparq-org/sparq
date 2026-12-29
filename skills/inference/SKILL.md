@@ -797,11 +797,18 @@ for (name, profile) in [("EL", report.el), ("QL", report.ql), ("RL", report.rl)]
 `ProfileReport` holds three `ProfileCheck` values. A DL or profile violation gives
 `Some(false)` even if another check remains open. With no violations, an empty
 `unchecked` list gives `Some(true)` and any open check gives `None`. Source indices
-refer to the original triples. EL also checks that each range imposed on the head
-of a property chain applies to its last property, following explicit subproperty
-axioms. Each failing chain gets one diagnostic for the first missing range in axiom
-order. It cites the chain triples and the first source index of the range axiom.
-An unloaded import can supply a missing range. The checker never fetches it.
+refer to the original triples. Each grammar finding appears once per axiom, construct
+and entity. Profiles share matching `ProfileViolation.message` values as `Arc<str>`.
+An ellipsis marks shortened text. Use `source` to retrieve the full terms.
+
+EL checks that each range imposed on a chain head applies to its last property.
+Profiles §2.2.6 defines the relation through simple SubObjectPropertyOf axioms
+only, so the check ignores `owl:equivalentProperty`. Each failing chain gets one
+diagnostic for the first missing range in axiom order. It cites the chain triples
+and the first source index of the range axiom. If the check reaches
+`owl2dl::EL_CHAIN_RANGE_BUDGET`, EL keeps completed findings and records an
+`Unchecked` entry. An unloaded import can supply a missing range, so the checker
+leaves that rule open without fetching the import.
 
 **ALCH extraction (L1)**
 

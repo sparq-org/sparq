@@ -20,9 +20,10 @@ with that report. [The example](src/owl2dl/mod.rs) checks all three profiles.
 `report.el.verdict()`, `report.ql.verdict()` and `report.rl.verdict()` return `Some(true)`
 only for confirmed DL and profile membership, including EL's chain and range rule.
 Any violation gives `Some(false)`. An incomplete check with no violations gives `None`.
-Inspect `violations` for kinds, messages and source triple indices, and `unchecked` for
-open checks such as unloaded imports. For each chain missing required ranges,
-EL reports the first one in axiom order and cites the chain and range axioms.
+Each grammar finding appears once per axiom, construct and entity. Messages share
+`Arc<str>` storage and abbreviate long terms. Use `source` for the original triples.
+EL cites the first missing range per chain in axiom order. Unloaded imports and
+exhaustion of `owl2dl::EL_CHAIN_RANGE_BUDGET` appear in `unchecked`.
 
 For ALCH routing, use the smaller model from `sparq_reason_dl::extract`.
 

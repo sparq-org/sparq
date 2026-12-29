@@ -5,16 +5,17 @@
 //! explicit subproperty axioms in the axiom closure, without running a reasoner.
 
 use super::datatypes::{builtin, Builtin};
-use super::dl_profile::{canonical_class, sources_of, DlProfileReport, Unchecked, ViolationKind};
+use super::dl_profile::{DlProfileReport, Unchecked, ViolationKind};
 use super::model::{
     AnnotationSubject, AnnotationValue, Axiom, ClassExpression, DataRange, EntityKind, Individual,
     Literal, ObjectProperty, Ontology,
 };
-use super::vocab::{iri_of, render_term, Vocab};
-use rustc_hash::FxHashMap;
-use sparq_core::dict::{Dict, Id};
-use std::collections::VecDeque;
+use super::vocab::Vocab;
+use rustc_hash::{FxHashMap, FxHashSet};
+use sparq_core::dict::{Dict, Id, TermParts, NO_ID};
 use std::sync::Arc;
+
+mod chain;
 
 /// The rule behind one profile violation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -45,8 +46,9 @@ pub enum ProfileViolationKind {
 pub struct ProfileViolation {
     /// The rejected construct or global rule.
     pub kind: ProfileViolationKind,
-    /// An explanation naming the construct.
-    pub message: String,
+    /// Shared explanation. An ellipsis marks shortened text. The source
+    /// indices still identify the original terms.
+    pub message: Arc<str>,
     /// Source triples shared by violations of the same axiom. A chain range
     /// violation cites the chain and the first source index of the range axiom.
     pub source: Arc<[usize]>,
@@ -56,9 +58,10 @@ pub struct ProfileViolation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileCheck {
     /// Definite violations, even if another rule could not be checked.
+    /// Each grammar finding is reported once per construct and entity per axiom.
     /// EL reports at most one missing range per chain axiom.
     pub violations: Vec<ProfileViolation>,
-    /// Outstanding checks inherited from [`super::check_dl`].
+    /// Outstanding DL checks and any unfinished EL range check.
     pub unchecked: Vec<Unchecked>,
 }
 
@@ -88,20 +91,36 @@ pub struct ProfileReport {
     pub rl: ProfileCheck,
 }
 
+/// Maximum edge and range visits in the batched EL range check.
+pub const EL_CHAIN_RANGE_BUDGET: usize = 300_000_000;
+
 /// Check OWL 2 EL, QL and RL on the full structural model. Supply the report from
 /// [`super::check_dl`] for the same dictionary and ontology. No imports are loaded.
+///
+/// Each profile reports a given grammar violation once per axiom, construct
+/// and entity. Shared messages abbreviate long terms with an ellipsis. Use
+/// [`ProfileViolation::source`] to look up the full text.
+///
+/// EL §2.2.6 follows only simple SubObjectPropertyOf axioms. It does not
+/// follow `owl:equivalentProperty`. After collapsing cycles, each batch of
+/// up to 64 distinct chain endpoint pairs costs one visit per component edge
+/// and two per range axiom. On exhausting [`EL_CHAIN_RANGE_BUDGET`], EL
+/// retains completed violations and adds an [`Unchecked`] entry. Its verdict
+/// is then `None` unless a violation already establishes `Some(false)`.
 #[must_use]
 pub fn check_profiles(dict: &Dict, onto: &Ontology, dl: &DlProfileReport) -> ProfileReport {
     let v = Vocab::intern(dict);
     // Several DL violations may cite the same long axiom.
     let mut sources = FxHashMap::default();
+    let mut seen = FxHashSet::default();
     let base = ProfileCheck {
         violations: dl
             .violations
             .iter()
+            .filter(|v| seen.insert((v.kind, v.message.as_str(), v.source.as_slice())))
             .map(|violation| ProfileViolation {
                 kind: ProfileViolationKind::Dl(violation.kind),
-                message: violation.message.clone(),
+                message: dl_message(&violation.message),
                 source: Arc::clone(
                     sources
                         .entry(violation.source.as_slice())
@@ -124,7 +143,7 @@ pub fn check_profiles(dict: &Dict, onto: &Ontology, dl: &DlProfileReport) -> Pro
     }
     // An import could supply a missing range or subproperty axiom.
     if onto.imports.is_empty() {
-        check_chain_ranges(dict, onto, &mut report.el);
+        chain::check_chain_ranges(dict, onto, &mut report.el, EL_CHAIN_RANGE_BUDGET);
     }
     report
 }
@@ -148,12 +167,60 @@ enum Position {
     Assertion,
 }
 
+// Clip before formatting. In particular a dictionary prefix may itself be
+// large and shared by many otherwise small axioms.
+fn shorten(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut end = limit - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+const TERM_LIMIT: usize = 128;
+
+// The DL check supplies formatted text. Keep both ends so that an IRI
+// at the beginning cannot crowd out the explanation that follows it.
+fn dl_message(text: &str) -> Arc<str> {
+    if text.len() <= 2 * TERM_LIMIT {
+        return text.into();
+    }
+    let mut start = text.len() - TERM_LIMIT;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}{}", shorten(text, TERM_LIMIT), &text[start..]).into()
+}
+
+fn term(dict: &Dict, id: Id) -> String {
+    match dict.term_parts(id) {
+        TermParts::Iri { prefix, suffix } => {
+            let mut name: String = prefix
+                .chars()
+                .chain(suffix.chars())
+                .take(TERM_LIMIT)
+                .collect();
+            if name.len() < prefix.len() + suffix.len() {
+                name.push('…');
+            }
+            format!("<{}>", shorten(&name, TERM_LIMIT))
+        }
+        TermParts::Blank(label) => format!("_:{}", shorten(label, TERM_LIMIT)),
+        TermParts::Lit { value, .. } => shorten(value, TERM_LIMIT),
+        TermParts::Triple(_) => "triple term".into(),
+    }
+}
+
 struct Visitor<'a> {
     dict: &'a Dict,
     v: &'a Vocab,
     report: &'a mut ProfileReport,
     source: &'a [usize],
     shared: Option<Arc<[usize]>>,
+    seen: FxHashMap<(Kind, &'a str, Id), [bool; 3]>,
 }
 
 impl<'a> Visitor<'a> {
@@ -169,16 +236,34 @@ impl<'a> Visitor<'a> {
             report,
             source,
             shared: None,
+            seen: FxHashMap::default(),
         }
     }
 
-    fn rule(&mut self, allowed: [bool; 3], kind: Kind, message: impl FnOnce() -> String) {
+    fn rule(
+        &mut self,
+        mut allowed: [bool; 3],
+        kind: Kind,
+        construct: &'a str,
+        entity: Id,
+        message: impl FnOnce() -> String,
+    ) {
+        if allowed == ALL {
+            return;
+        }
+        // Key on identity, never on shortened text. The same constructor
+        // can be allowed in one position and forbidden in another.
+        let seen = self.seen.entry((kind, construct, entity)).or_default();
+        for (skip, reported) in allowed.iter_mut().zip(seen) {
+            *skip |= *reported;
+            *reported |= !*skip;
+        }
         if allowed == ALL {
             return;
         }
         // A large axiom can have a violation at every node. Copy its source only once.
         let source = self.shared.get_or_insert_with(|| Arc::from(self.source));
-        let message = message();
+        let message: Arc<str> = message().into();
         let ProfileReport { el, ql, rl } = self.report;
         for (check, ok) in [el, ql, rl].into_iter().zip(allowed) {
             if !ok {
@@ -191,7 +276,7 @@ impl<'a> Visitor<'a> {
         }
     }
 
-    fn axiom(&mut self, axiom: &Axiom) {
+    fn axiom(&mut self, axiom: &'a Axiom) {
         use Axiom as A;
         use Position::*;
         let (name, allowed) = match axiom {
@@ -329,16 +414,18 @@ impl<'a> Visitor<'a> {
             | A::AnnotationPropertyDomain(..)
             | A::AnnotationPropertyRange(..) => return,
         };
-        self.rule(allowed, Kind::Axiom, || format!("{name} is not allowed"));
+        self.rule(allowed, Kind::Axiom, name, NO_ID, || {
+            format!("{name} is not allowed")
+        });
     }
 
-    fn classes(&mut self, cs: &[ClassExpression], pos: Position) {
+    fn classes(&mut self, cs: &'a [ClassExpression], pos: Position) {
         for c in cs {
             self.class(c, pos);
         }
     }
 
-    fn class(&mut self, c: &ClassExpression, pos: Position) {
+    fn class(&mut self, c: &'a ClassExpression, pos: Position) {
         use ClassExpression as C;
         use Position::*;
         // QL equivalents use subClassExpression and assertions require Class.
@@ -434,7 +521,7 @@ impl<'a> Visitor<'a> {
                 ("DataMaxCardinality", [false, false, rl_super && *n <= 1])
             }
         };
-        self.rule(allowed, Kind::ClassExpression, || {
+        self.rule(allowed, Kind::ClassExpression, name, NO_ID, || {
             let context = match pos {
                 Sub => "a subclass expression",
                 Super => "a superclass expression",
@@ -447,13 +534,13 @@ impl<'a> Visitor<'a> {
 
     // RL admits a direct owl:Thing filler on SomeValuesFrom and MaxCardinality.
     // It also stands for an omitted filler on every unqualified cardinality.
-    fn sub_filler(&mut self, filler: &ClassExpression) {
+    fn sub_filler(&mut self, filler: &'a ClassExpression) {
         if !matches!(filler, ClassExpression::Thing) {
             self.class(filler, Position::Sub);
         }
     }
 
-    fn range(&mut self, r: &DataRange) {
+    fn range(&mut self, r: &'a DataRange) {
         use DataRange as D;
         let (name, allowed) = match r {
             D::TopLiteral => return,
@@ -483,44 +570,63 @@ impl<'a> Visitor<'a> {
                     self.literal(value);
                 }
                 let dict = self.dict;
-                return self.rule(NONE, Kind::DataRange, || {
-                    let names: Vec<_> = facets.iter().map(|(f, _)| render_term(dict, *f)).collect();
-                    format!(
-                        "DatatypeRestriction with facets {} is not allowed",
-                        names.join(", ")
-                    )
-                });
+                for &(facet, _) in facets {
+                    self.rule(NONE, Kind::DataRange, "DatatypeRestriction", facet, || {
+                        format!(
+                            "DatatypeRestriction with facet {} is not allowed",
+                            term(dict, facet)
+                        )
+                    });
+                }
+                if !facets.is_empty() {
+                    return;
+                }
+                ("DatatypeRestriction", NONE)
             }
         };
-        self.rule(allowed, Kind::DataRange, || {
+        self.rule(allowed, Kind::DataRange, name, NO_ID, || {
             format!("{name} is not an allowed data range")
         });
     }
 
     fn datatype(&mut self, id: Id, defining: bool) {
-        let iri = iri_of(self.dict, id).unwrap_or_default();
-        // A declaration or DatatypeDefinition can introduce a fresh name. The range
-        // productions (§§2.2.4, 3.2.4, 4.2.4) require predefined datatypes.
-        let dt = builtin(&iri);
+        // Classify the full IRI independently of the diagnostic. All OWL
+        // datatype map entries fit in this buffer, even with a split prefix.
+        let mut buf = [0; 128];
+        let dt = if let TermParts::Iri { prefix, suffix } = self.dict.term_parts(id) {
+            let len = prefix.len() + suffix.len();
+            buf.get_mut(..len).and_then(|bytes| {
+                bytes[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                bytes[prefix.len()..].copy_from_slice(suffix.as_bytes());
+                builtin(std::str::from_utf8(bytes).ok()?)
+            })
+        } else {
+            None
+        };
+        // Only a declaration or DatatypeDefinition can introduce a fresh name.
         if !defining || dt.is_some() {
-            self.rule(datatypes(dt), Kind::Datatype, || {
-                format!("Datatype <{iri}> is not supported")
+            let dict = self.dict;
+            self.rule(datatypes(dt), Kind::Datatype, "Datatype", id, || {
+                format!("Datatype {} is not supported", term(dict, id))
             });
         }
     }
 
-    fn literal(&mut self, l: &Literal) {
+    fn literal(&mut self, l: &'a Literal) {
         // The RDF parser represents stringLiteralWithLanguage as rdf:langString.
         let dt = builtin(&l.datatype);
         if dt == Some(Builtin::LangString) && l.lang.is_some() {
             return;
         }
-        self.rule(datatypes(dt), Kind::Datatype, || {
-            format!("Literal datatype <{}> is not supported", l.datatype)
+        self.rule(datatypes(dt), Kind::Datatype, &l.datatype, NO_ID, || {
+            format!(
+                "Literal datatype <{}> is not supported",
+                shorten(&l.datatype, TERM_LIMIT)
+            )
         });
     }
 
-    fn annotation_value(&mut self, value: &AnnotationValue) {
+    fn annotation_value(&mut self, value: &'a AnnotationValue) {
         match value {
             AnnotationValue::Anonymous(i) => self.individual(Individual::Anonymous(*i)),
             AnnotationValue::Literal(l) => self.literal(l),
@@ -537,11 +643,8 @@ impl<'a> Visitor<'a> {
     fn individual(&mut self, i: Individual) {
         if let Individual::Anonymous(id) = i {
             let dict = self.dict;
-            self.rule(RL, Kind::AnonymousIndividual, || {
-                format!(
-                    "AnonymousIndividual {} is not allowed",
-                    render_term(dict, id)
-                )
+            self.rule(RL, Kind::AnonymousIndividual, "", id, || {
+                format!("AnonymousIndividual {} is not allowed", term(dict, id))
             });
         }
     }
@@ -555,8 +658,8 @@ impl<'a> Visitor<'a> {
     fn object(&mut self, p: ObjectProperty) {
         if let ObjectProperty::Inverse(id) = p {
             let dict = self.dict;
-            self.rule(QL_RL, Kind::InverseProperty, || {
-                format!("ObjectInverseOf({}) is not allowed", render_term(dict, id))
+            self.rule(QL_RL, Kind::InverseProperty, "", id, || {
+                format!("ObjectInverseOf({}) is not allowed", term(dict, id))
             });
         }
         self.property(p.named());
@@ -579,8 +682,8 @@ impl<'a> Visitor<'a> {
         .contains(&p)
         {
             let dict = self.dict;
-            self.rule(EL_QL, Kind::BuiltinProperty, || {
-                format!("Built-in property {} is not allowed", render_term(dict, p))
+            self.rule(EL_QL, Kind::BuiltinProperty, "", p, || {
+                format!("Built-in property {} is not allowed", term(dict, p))
             });
         }
     }
@@ -611,126 +714,87 @@ fn datatypes(dt: Option<Builtin>) -> [bool; 3] {
     }
 }
 
-// One bit per chain. Follow only explicit, single-property inclusions (§2.2.6)
-// upwards from its head or last property. New bits re-open a node even in a cycle.
-fn ancestors(
-    supers: &FxHashMap<Id, Vec<Id>>,
-    starts: impl Iterator<Item = Id>,
-) -> FxHashMap<Id, u64> {
-    let mut reached = FxHashMap::default();
-    let mut work = VecDeque::new();
-    for (i, p) in starts.enumerate() {
-        let mask = reached.entry(p).or_insert(0);
-        if *mask == 0 {
-            work.push_back(p);
-        }
-        *mask |= 1u64 << i;
-    }
-    while let Some(p) = work.pop_front() {
-        let bits = reached[&p];
-        if let Some(parents) = supers.get(&p) {
-            for &parent in parents {
-                let mask = reached.entry(parent).or_default();
-                if bits & !*mask != 0 {
-                    *mask |= bits;
-                    work.push_back(parent);
-                }
-            }
-        }
-    }
-    reached
-}
+#[cfg(test)]
+mod chain_tests {
+    use super::{chain::check_chain_ranges, ProfileCheck};
+    use crate::owl2dl::extract;
+    use sparq_core::Graph;
+    use std::fmt::Write;
 
-fn check_chain_ranges(dict: &Dict, onto: &Ontology, el: &mut ProfileCheck) {
-    use ObjectProperty::Named;
-    let mut supers: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
-    let mut chains = Vec::new();
-    for rec in &onto.axioms {
-        if let Axiom::SubObjectPropertyOf(chain, Named(head)) = &rec.axiom {
-            if let [Named(sub)] = chain.as_slice() {
-                supers.entry(*sub).or_default().push(*head);
-            } else if let [_, .., Named(last)] = chain.as_slice() {
-                chains.push((*head, *last, rec));
-            }
-        }
-    }
-    if chains.is_empty() {
-        return;
-    }
-    // Keep axiom order for witnesses, but compare ranges by structural equivalence.
-    let mut classes = FxHashMap::default();
-    let mut ranges = Vec::new();
-    for (i, rec) in onto.axioms.iter().enumerate() {
-        if let Axiom::ObjectPropertyRange(Named(p), c) = &rec.axiom {
-            let next = classes.len();
-            let class = *classes.entry(canonical_class(c)).or_insert(next);
-            ranges.push((*p, class, i, c));
-        }
-    }
-    if ranges.is_empty() {
-        return;
+    fn run(body: &str, budget: usize) -> ProfileCheck {
+        let ttl = format!(
+            "@prefix : <http://ex/> .
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             :a a owl:ObjectProperty . :A a owl:Class . {body}"
+        );
+        let (dict, triples) = Graph::parse_to_triples(&ttl, "turtle").unwrap();
+        let onto = extract(&dict, &triples).unwrap();
+        let mut el = ProfileCheck {
+            violations: vec![],
+            unchecked: vec![],
+        };
+        check_chain_ranges(&dict, &onto, &mut el, budget);
+        el
     }
 
-    // Within a batch, each set of chains fits in one word. A class is
-    // supplied if any of its range axioms is reachable from the last property.
-    for batch in chains.chunks(u64::BITS as usize) {
-        let heads = ancestors(&supers, batch.iter().map(|&(head, _, _)| head));
-        let lasts = ancestors(&supers, batch.iter().map(|&(_, last, _)| last));
-        let mut supplied = vec![0; classes.len()];
-        for &(p, class, _, _) in &ranges {
-            if let Some(bits) = lasts.get(&p) {
-                supplied[class] |= bits;
-            }
+    #[test]
+    fn scattered_heads_cost_one_edge_sweep_per_batch() {
+        let mut body = String::from(":h129 a owl:ObjectProperty ; rdfs:range :A .");
+        for i in 0..129 {
+            writeln!(
+                body,
+                ":h{i} a owl:ObjectProperty ; rdfs:subPropertyOf :h{} .",
+                i + 1
+            )
+            .unwrap();
         }
+        for i in 0..129 {
+            writeln!(
+                body,
+                ":h{} owl:propertyChainAxiom (:a :a) .",
+                (i * 71) % 129
+            )
+            .unwrap();
+        }
+        let cost = 129 + 2;
+        let partial = run(&body, 2 * cost);
+        assert_eq!(partial.verdict(), Some(false));
+        assert_eq!(partial.violations.len(), 128);
+        assert_eq!(partial.unchecked.len(), 1);
+        assert!(partial.unchecked[0].rule.contains("§2.2.6"));
+        let complete = run(&body, 3 * cost);
+        assert!(complete.unchecked.is_empty());
+        assert_eq!(complete.violations.len(), 129);
+        assert_eq!(&complete.violations[..128], partial.violations);
 
-        let mut first = [None; u64::BITS as usize];
-        let mut reported = 0;
-        for &(p, class, i, c) in &ranges {
-            let Some(&required) = heads.get(&p) else {
-                continue;
-            };
-            let mut missing = required & !supplied[class] & !reported;
-            reported |= missing;
-            while missing != 0 {
-                first[missing.trailing_zeros() as usize] = Some((p, i, c));
-                missing &= missing - 1;
-            }
-            if reported.count_ones() as usize == batch.len() {
-                break;
-            }
+        body.push_str(":a rdfs:range :A .");
+        let all = 3 * (129 + 4);
+        let short = run(&body, all - 1);
+        assert_eq!(short.verdict(), None);
+        assert_eq!(short.unchecked.len(), 1);
+        assert_eq!(run(&body, all).verdict(), Some(true));
+    }
+
+    #[test]
+    fn cycles_and_repeated_pairs_share_work_but_keep_every_chain() {
+        let mut body = String::from(
+            ":h0 rdfs:subPropertyOf :h1 . :h1 rdfs:subPropertyOf :h2 .
+             :h2 rdfs:subPropertyOf :h0 ; rdfs:range :A .
+             :h1 rdfs:subPropertyOf :irrelevant . :irrelevant rdfs:subPropertyOf :end .",
+        );
+        for i in 0..130 {
+            writeln!(body, ":h{} owl:propertyChainAxiom (:p{i} :a) .", i % 3).unwrap();
         }
-        for (&(head, last, chain), found) in batch.iter().zip(first) {
-            let Some((carrier, i, class)) = found else {
-                continue;
-            };
-            let range = if let ClassExpression::Class(id) = class {
-                render_term(dict, *id)
-            } else if class == &ClassExpression::Thing {
-                "owl:Thing".into()
-            } else if class == &ClassExpression::Nothing {
-                "owl:Nothing".into()
-            } else {
-                format!("the class expression in axiom {i}")
-            };
-            // A single large range can be cited by every chain. Identify it by
-            // axiom index and one source triple instead of repeating its tree.
-            let mut source = sources_of(&[chain]);
-            if let Some(&at) = onto.axioms[i].source.first() {
-                if let Err(pos) = source.binary_search(&at) {
-                    source.insert(pos, at);
-                }
-            }
-            el.violations.push(ProfileViolation {
-                kind: Kind::ChainRange,
-                message: format!(
-                    "ObjectPropertyChain for {} ends in {}, which lacks the range {range} \
-                     imposed by ObjectPropertyRange on {} (§2.2.6)",
-                    render_term(dict, head),
-                    render_term(dict, last),
-                    render_term(dict, carrier)
-                ),
-                source: source.into(),
-            });
+        // One component and one pair, no useful edges, two range visits.
+        let result = run(&body, 2);
+        assert!(result.unchecked.is_empty());
+        assert_eq!(result.violations.len(), 130);
+        for (i, v) in result.violations.iter().enumerate() {
+            assert!(v.message.contains(&format!("for <http://ex/h{}>", i % 3)));
+            assert!(v.message.contains("on <http://ex/h2>"));
         }
+        body.push_str(":a rdfs:subPropertyOf :h0 .");
+        assert_eq!(run(&body, 3).verdict(), Some(true));
     }
 }

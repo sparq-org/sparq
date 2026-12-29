@@ -9,7 +9,10 @@
 //! and RL grammars and the EL property chain rule. Each [`ProfileCheck::verdict`]
 //! requires a complete DL check for membership. Any definite violation rules
 //! out the profile even if another check remains open. For each chain missing
-//! required ranges, EL reports the first such range in axiom order.
+//! required ranges, EL reports the first such range in axiom order. Only simple
+//! SubObjectPropertyOf axioms propagate ranges (§2.2.6). The check ignores
+//! `owl:equivalentProperty` and records an open check if it exhausts
+//! [`EL_CHAIN_RANGE_BUDGET`].
 //!
 //! ```rust
 //! use sparq_core::Graph;
@@ -55,6 +58,7 @@ pub use justify::{justify, Justification, Justifications};
 pub use model::Ontology;
 pub use profiles::{
     check_profiles, ProfileCheck, ProfileReport, ProfileViolation, ProfileViolationKind,
+    EL_CHAIN_RANGE_BUDGET,
 };
 pub use reasoner::{
     check, check_with_datatype_map, Budget, Classification, Consistency, DlReport, Reasoner,

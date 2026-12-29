@@ -873,7 +873,7 @@ fn refused(error: &owl2dl::ExtractError) -> Membership {
         // The extractor also refuses unreferenced expression structures. Failing
         // to find a consuming axiom alone does not prove a DL violation.
         ExtractErrorKind::Unparsed => Membership::Unknown("unparsed OWL triples".into()),
-        // Implementation bounds on depth, expansion and cardinality are not OWL rules.
+        // Implementation limits and unhandled mapping patterns leave membership open.
         ExtractErrorKind::Unsupported => Membership::Unknown("unsupported OWL input".into()),
     }
 }
@@ -881,7 +881,7 @@ fn refused(error: &owl2dl::ExtractError) -> Membership {
 fn membership(check: &ProfileCheck) -> Membership {
     match check.verdict() {
         Some(true) => Membership::In,
-        Some(false) => Membership::NotIn(check.violations[0].message.clone()),
+        Some(false) => Membership::NotIn(check.violations[0].message.to_string()),
         None => Membership::Unknown(check.unchecked[0].rule.to_string()),
     }
 }

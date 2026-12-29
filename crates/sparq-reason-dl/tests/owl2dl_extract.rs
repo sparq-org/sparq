@@ -1671,3 +1671,106 @@ fn a_chain_above_shared_parts_costs_only_the_shared_parts() {
         ExtractErrorKind::Unsupported
     );
 }
+
+#[test]
+fn owl1_data_range_enumerations_follow_table_14() {
+    use sparq_reason_dl::owl2dl::check_profiles;
+
+    for ty in [
+        "owl:DataRange",
+        "owl:DataRange, rdfs:Class",
+        "rdfs:Datatype",
+    ] {
+        let (d, _, o) = ok(&format!(
+            ":d a owl:DatatypeProperty ; rdfs:range [ a {ty} ; owl:oneOf (1) ] ."
+        ));
+        assert_eq!(
+            logical(&o),
+            [Axiom::DataPropertyRange(
+                ex(&d, "d"),
+                DR::OneOf(vec![lit("1", "integer")])
+            )]
+        );
+        let dl = check_dl(&d, &o);
+        assert!(dl.is_dl());
+        let r = check_profiles(&d, &o, &dl);
+        assert_eq!(
+            [r.el.verdict(), r.ql.verdict(), r.rl.verdict()],
+            [Some(true), Some(false), Some(false)]
+        );
+    }
+    let (d, _, o) =
+        ok(":d a owl:DatatypeProperty ; rdfs:range [ a owl:DataRange ; owl:oneOf () ] .");
+    assert_eq!(
+        logical(&o),
+        [Axiom::DataPropertyRange(
+            ex(&d, "d"),
+            DR::ComplementOf(Box::new(DR::TopLiteral))
+        )]
+    );
+    for shape in [
+        "a rdfs:Datatype ; owl:oneOf ()",
+        "a owl:DataRange ; owl:oneOf (:i)",
+        "a owl:DataRange, rdfs:Datatype ; owl:oneOf (1)",
+        "a owl:DataRange ; owl:unionOf (xsd:string xsd:integer)",
+    ] {
+        assert_eq!(
+            err(&format!(
+                ":d a owl:DatatypeProperty ; rdfs:range [ {shape} ] ."
+            ))
+            .kind,
+            ExtractErrorKind::Malformed
+        );
+    }
+}
+
+#[test]
+fn only_ontology_property_targets_of_ontologies_are_redundant_headers() {
+    use sparq_reason_dl::owl2dl::check_profiles;
+
+    for target in [":o2", "_:o2"] {
+        let (d, _, o) = ok(&format!(
+            "{target} a owl:Ontology . :o a owl:Ontology ; :w {target} . :w a owl:OntologyProperty ."
+        ));
+        assert_eq!(o.iri, Some(ex(&d, "o")));
+        assert_eq!(o.annotations.len(), 1);
+        assert_eq!(
+            o.annotations[0].target,
+            AnnotationTarget::Ontology(ex(&d, "o"))
+        );
+        assert_eq!(o.annotations[0].property, ex(&d, "w"));
+        let dl = check_dl(&d, &o);
+        let expected_dl = (target == ":o2").then_some(true);
+        assert_eq!(dl.verdict(), expected_dl);
+        let r = check_profiles(&d, &o, &dl);
+        assert_eq!(r.el.verdict(), Some(target == ":o2"));
+        assert_eq!(r.ql.verdict(), Some(target == ":o2"));
+        assert_eq!(r.rl.verdict(), expected_dl);
+    }
+    let (_, _, o) =
+        ok("[] a owl:Ontology ; :w :o2 . :o2 a owl:Ontology . :w a owl:OntologyProperty .");
+    assert!(o.iri.is_none());
+    assert_eq!(o.annotations.len(), 1);
+    for links in [
+        ":o :w :o2 . :w a owl:AnnotationProperty .",
+        ":x :w :o2 . :w a owl:OntologyProperty .",
+        ":o :w :o2 . :o2 :w :o . :w a owl:OntologyProperty .",
+        ":o :w :o2 . :w a owl:OntologyProperty . :o3 a owl:Ontology .",
+    ] {
+        assert_eq!(
+            err(&format!(":o a owl:Ontology . :o2 a owl:Ontology . {links}")).kind,
+            ExtractErrorKind::Malformed
+        );
+    }
+}
+
+#[test]
+fn overlapping_mapping_patterns_are_not_evidence_against_membership() {
+    for body in [
+        ":p a owl:ObjectProperty . :q a owl:ObjectProperty . _:x owl:inverseOf :p, :q ; rdfs:domain owl:Thing .",
+        ":p a owl:TransitiveProperty . [ a owl:Axiom ; owl:annotatedSource :p ; owl:annotatedProperty rdf:type ; owl:annotatedTarget owl:ObjectProperty ; rdfs:comment \"decl\" ] .",
+        ":d a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; owl:onDatatype xsd:string ; owl:withRestrictions ( [ xsd:length 1 ; rdfs:comment \"facet\" ] ) ] .",
+    ] {
+        assert_eq!(err(body).kind, ExtractErrorKind::Unsupported, "{body}");
+    }
+}
