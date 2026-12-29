@@ -298,11 +298,19 @@ fn engine(reps: usize, credentials: &[&Credential], text: &str, line: &mut serde
     let load = || sparq_core::Graph::load_str(&union, "ntriples").expect("loads");
     let graph = load();
     let ask = text.contains("ASK");
+    // The effective boolean value rules that the proof methods use.
+    let budget = sparq_engine::QueryBudget {
+        ebv_semantics: Some(sparq_proved_evaluator_model::authenticated_rdf::EBV_SEMANTICS),
+        ..Default::default()
+    };
     let run = |g: &sparq_core::Graph| -> usize {
         if ask {
-            usize::from(sparq_engine::ask(g, text).expect("evaluates"))
+            usize::from(sparq_engine::ask_with_budget(g, text, &budget).expect("evaluates"))
         } else {
-            sparq_engine::query(g, text).expect("evaluates").rows.len()
+            sparq_engine::query_with_budget(g, text, &budget)
+                .expect("evaluates")
+                .rows
+                .len()
         }
     };
     line["result_rows"] = run(&graph).into();
@@ -367,7 +375,7 @@ fn main() {
                             let mut relation = base.clone();
                             let admitted = tee(0, &creds, &q.text, &mut relation);
                             line["method"] =
-                                "urn:sparq:vcq:method:risc0-authenticated-rdf:v5".into();
+                                "urn:sparq:vcq:method:risc0-authenticated-rdf:v6".into();
                             line["stage"] =
                                 "native execution of the guest relation; no receipt".into();
                             line["admitted"] = admitted.into();

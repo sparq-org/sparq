@@ -69,6 +69,7 @@ MOVED_TO_MAIN = (
     "ci-main.yml",
     "gui.yml", "python.yml", "site-e2e.yml",
     "site-e2e-hero.yml", "site-visual.yml", "windows-store.yml", "lws-conformance.yml",
+    "lws-flip-drill.yml",
     "vectors-aarch64.yml", "xpath-differential.yml", "notation3tests.yml", "docs.yml",
     "sparql-crdt-lean.yml", "zk-sparql-lean.yml", "vc-api-interop.yml",
     "zk-native-composition.yml", "deploy-lint.yml", "deploy-terraform-lint.yml",
@@ -110,7 +111,6 @@ ALONE_IN_A_LANE = frozenset({
 NOT_A_PUSH = "not push"
 NOT_STARTED_BY_A_PUSH = {
     "gui.yml:tauri-e2e-probe": "workflow_dispatch",
-    "lws-conformance.yml:blob-object": "workflow_dispatch",
     "zk-toolchain.yml:query-agreement-shard": NOT_A_PUSH,
     "zk-toolchain.yml:query-agreement": NOT_A_PUSH,
     "zk-toolchain.yml:query-shard": NOT_A_PUSH,
@@ -163,11 +163,40 @@ class PullRequestQueue(unittest.TestCase):
 
 
 class PostMergeLanes(unittest.TestCase):
-    def test_no_merge_loses_its_feature_off_comparison(self):
-        # It compares each merge with its parent, so a cancelled run is never made up for.
-        self.assertEqual(documents()["vectorized-feature-off.yml"]["concurrency"], {
-            "group": "vectorized-feature-off-${{ github.ref }}",
-            "cancel-in-progress": False, "queue": "max"})
+    def test_no_merge_escapes_the_feature_off_check(self):
+        # A newer run replaces a waiting one, so each run must check the whole tree. The script
+        # holds all the logic, and test_vectorized_feature_off.py tests it; here the workflow
+        # must call each leg once, unconditionally, and let its failure through.
+        doc = documents()["vectorized-feature-off.yml"]
+        script = "python3 scripts/check-vectorized-feature-off.py"
+        self.assertEqual(doc["concurrency"], {
+            "group": "vectorized-feature-off-${{ github.ref }}", "cancel-in-progress": False})
+        self.assertNotIn("defaults", doc)
+        self.assertEqual(sorted(doc["jobs"]), ["default-build", "quick-gates"])
+        for job in doc["jobs"].values():
+            self.assertEqual(sorted(job), ["concurrency", "name", "runs-on", "steps"])
+            for step in job["steps"]:
+                self.assertLessEqual(set(step), {"name", "uses", "with", "run", "env", "if"})
+        runs = [step for step in doc["jobs"]["default-build"]["steps"] if "run" in step]
+        self.assertEqual([(step["run"], step.get("if"), step.get("env")) for step in runs], [
+            (f"{script} --leg2", None, None),
+            ("python3 scripts/tests/test_vectorized_feature_off.py", "always()", None)])
+        quick = doc["jobs"]["quick-gates"]["steps"]
+        self.assertFalse([step for step in quick if "if" in step])
+        for command in (f"{script} --leg1 metadata.json", f"{script} --self-test",
+                        f"{script} --leg3"):
+            self.assertTrue([step for step in quick if command in step.get("run", "").split("\n")],
+                            command)
+
+    def test_the_feature_off_check_runs_when_its_inputs_change(self):
+        events = triggers(documents()["vectorized-feature-off.yml"])
+        self.assertIsNone(events["workflow_dispatch"])
+        self.assertEqual(set(events["push"]["paths"]), {
+            "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**",
+            "js/package.json", "crates/sparq-wasm/npm.toml",
+            ".github/workflows/vectorized-feature-off.yml",
+            "scripts/check-vectorized-feature-off.py",
+            "scripts/tests/test_vectorized_feature_off.py"})
 
     def test_every_moved_lane_still_runs_on_main_and_by_hand(self):
         docs = documents()
@@ -299,12 +328,22 @@ def names_a_lane(holder: dict) -> bool:
 
 
 def machines_of(job: dict, lane: str | None) -> list[tuple[str, str]]:
-    """(what it runs on, its lane) for each leg; `lane` is the one all legs share, if any."""
-    matrix = (job.get("strategy") or {}).get("matrix")
-    rows = matrix.get("include", [{}]) if isinstance(matrix, dict) else [{}]
+    """(what it runs on, its lane) for each leg; `lane` is the one all legs share, if any.
+
+    Raises ValueError when the machines come from the matrix in a way this cannot read."""
     machine = str(job.get("runs-on"))
-    return [(f"{machine} {row}".lower() if "matrix." in machine else machine.lower(),
-             lane or str(row.get("lane"))) for row in rows]
+    if not re.search(r"\bmatrix\b", machine):
+        return [(machine.lower(), str(lane))]
+    axis = re.fullmatch(r"\$\{\{\s*matrix(?:\.([\w-]+)|\['([^']+)'\])\s*\}\}", machine.strip())
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not axis or not isinstance(matrix, dict):
+        raise ValueError(f"cannot read the machines of {machine}")
+    key = axis[1] or axis[2]
+    values, rows = matrix.get(key, []), matrix.get("include", [])
+    if not isinstance(values, list) or not isinstance(rows, list):
+        raise ValueError(f"cannot read the machines of {machine}")
+    return ([(str(value).lower(), str(lane)) for value in values]
+            + [(str(row[key]).lower(), lane or str(row.get("lane"))) for row in rows if key in row])
 
 
 def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
@@ -325,7 +364,8 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     literal = re.search(rf"'({prefix}[^']*)'", group)
     if literal:
         lanes, named = {literal[1]}, f"'{literal[1]}'"
-    elif isinstance(matrix, dict) and set(matrix) == {"include"}:
+    elif (isinstance(matrix, dict) and set(matrix) == {"include"}
+          and isinstance(matrix["include"], list)):
         lanes, named = {str(row.get("lane")) for row in matrix["include"]}, "matrix.lane"
     else:
         lanes, named = set(), "'<lane>'"
@@ -333,7 +373,12 @@ def lanes_of(name: str, job_id: str, job: dict) -> tuple[set[str], list[str]]:
     if group != expected:
         problems.append(f"{where}: the group is {group!r}, expected {expected!r}")
     problems += [f"{where}: {lane} is not a declared lane" for lane in sorted(lanes - declared)]
-    for system, lane in machines_of(job, literal[1] if literal else None):
+    try:
+        machines = machines_of(job, literal[1] if literal else None)
+    except ValueError as error:
+        machines = []
+        problems.append(f"{where}: {error}")
+    for system, lane in machines:
         if lane in LANES and (lane == MAC_LANE) != ("macos" in system):
             problems.append(f"{where}: {system} in {lane}, but {MAC_LANE} is for Mac jobs alone")
     return lanes, problems
@@ -386,6 +431,14 @@ def required_terms(condition: str) -> list[str]:
     return [term.strip() for term in terms]
 
 
+def spread_over(job: dict, systems, lane=None, runs_on="${{ matrix.os }}", **more) -> None:
+    """Run `job`, which has a lane and no matrix, once for each of `systems`."""
+    lane = lane or re.search(rf"'({LANE}[^']*)'", job["concurrency"]["group"])[1]
+    job["strategy"] = {"matrix": {**({} if systems is None else {"os": systems}), **more}}
+    job["runs-on"] = runs_on
+    job["concurrency"]["group"] = lane_group(f"'{lane}'", "store-tests", matrix=True)
+
+
 class RunnerLanes(unittest.TestCase):
     """The suites a merge starts hold at most LANE_COUNT runners between them, and a Mac."""
 
@@ -431,6 +484,9 @@ class RunnerLanes(unittest.TestCase):
             job["concurrency"]["group"] = re.sub(old, new, group)
             self.assertNotEqual(job["concurrency"]["group"], group)
 
+        def spread(docs, systems, lane=None, runs_on="${{ matrix.os }}", **more):
+            return spread_over(store(docs), systems, lane, runs_on, **more)
+
         a_lane = {"group": f"{LANE}1", "queue": "max"}
         faults = (
             ("no lane", lambda docs: store(docs).pop("concurrency")),
@@ -471,6 +527,20 @@ class RunnerLanes(unittest.TestCase):
              lambda docs: regroup(store(docs), LANE + r"\d+", MAC_LANE)),
             (f"{MAC_LANE} is for Mac jobs alone",
              lambda docs: store(docs).update({"runs-on": "macos-15"})),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: spread(docs, ["macos-15", "windows-latest"])),
+            (f"{MAC_LANE} is for Mac jobs alone",
+             lambda docs: spread(docs, ["macos-15"], include=[{"extra": 1}])),
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: spread(
+                docs, None, include=[{"os": "macos-15"}], runs_on="${{ matrix['os'] }}")),
+            (f"{MAC_LANE} is for Mac jobs alone", lambda docs: spread(
+                docs, None, lane=MAC_LANE, include=[{"os": "ubuntu-latest", "label": "macos-cross"}])),
+            ("cannot read the machines", lambda docs: spread(docs, ["a"], include=None)),
+            ("cannot read the machines", lambda docs: spread(docs, "${{ fromJSON(inputs.os) }}")),
+            ("cannot read the machines",
+             lambda docs: spread(docs, ["a"], runs_on="${{ matrix.os || 'macos-15' }}")),
+            ("tauri-build: the group is", lambda docs: rows(docs)["strategy"]["matrix"].update(
+                include="${{ fromJSON(inputs.rows) }}")),
             ("a job that takes hours", lambda docs: regroup(store(docs), LANE + r"\d+", f"{LANE}4")),
             ("ci-fast.yml:ci-fast: names a lane", lambda docs: docs["ci-fast.yml"]["jobs"][
                 "ci-fast"].update(concurrency={"group": "Post-Merge-Lane-3"})),
@@ -513,6 +583,14 @@ class RunnerLanes(unittest.TestCase):
                 put_in(docs)
                 found = lane_problems(docs)
                 self.assertTrue(any(message in problem for problem in found), found)
+
+    def test_a_mac_job_spread_over_an_axis_may_use_the_mac_lane(self):
+        for systems, lane in ((["macos-15", "macos-15-intel"], MAC_LANE),
+                              (["ubuntu-latest", "windows-latest"], None)):
+            with self.subTest(systems):
+                docs = copy.deepcopy(self.docs)
+                spread_over(docs["windows-store.yml"]["jobs"]["store-tests"], systems, lane)
+                self.assertEqual(lane_problems(docs), [])
 
     def test_each_way_to_share_a_group_is_reported(self):
         alerts = "Nightly-Alerts-${{ github.event.workflow_run.workflow_id }}"

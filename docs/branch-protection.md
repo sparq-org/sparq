@@ -138,8 +138,8 @@ and the slow list. Neither is the whole workspace: `cargo test --workspace`,
   crate that depends on them. A `sparq-engine` change runs the engine's own tests and the
   1229-test W3C ratchet, but not `sparq-server`'s or `sparq-solid`'s suites.
 - **The `[sparq.slow-tests]` list** in [`.config/nextest.toml`](../.config/nextest.toml) —
-  today the `durable_restart` and `backup_restore` binaries, which fork real servers,
-  SIGKILL them and restore backups single-threaded. Each filter names its exact package
+  today the `durable_restart`, `backup_restore` and `lockdown` binaries, which fork real
+  servers, restart or SIGKILL them and restore backups single-threaded. Each filter names its exact package
   AND its exact binary (`package(=p) & binary(=b)`), because nextest's bare `binary(x)` is
   a substring match over every crate's test binaries. Each entry carries its reason and the
   `ci-main.yml` step that still runs it after the merge;
@@ -280,7 +280,7 @@ receipt verifier tests, `js`'s ZK package tests for a change to those packages, 
 each entry and fails if any other workflow gains one.) Every other informational suite runs on
 the push to `main` and on `workflow_dispatch`, so an author can run one on a branch before
 merging: `gui`, the rest of `js`, `python`, the site suites, `windows-store`, `lws-conformance`,
-`vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
+`lws-flip-drill`, `vectors-aarch64`, `xpath-differential`, `notation3tests`, `docs`, `vc-api-interop`, the Lean
 and native-composition lanes, the deploy lints and the proving jobs. None of them is required,
 so none can shadow `ci-fast`.
 

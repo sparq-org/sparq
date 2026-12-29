@@ -75,6 +75,7 @@
 //! like every other. There has been no external review (sq-qhy4).
 
 use crate::field::Fp;
+use crate::joint_mac::{Channel, HonestChannel};
 use crate::oblivious::{SecretColumn, ShuffleCost, WaksmanNetwork};
 use crate::partial::MpcError;
 use crate::randomness::{require_canonical_sharing, DistributedRandomness, RandomnessModel};
@@ -108,15 +109,18 @@ const MAX_ZERO_REDRAWS: usize = 4;
 ///
 /// Not `Clone`: a copy would issue the same masks again.
 pub struct CoinTossRandomness {
-    n: usize,
-    t: usize,
+    pub(crate) n: usize,
+    pub(crate) t: usize,
     /// The generator of party `i` at index `i − 1`. A party contributes from its own only.
-    parties: Vec<Box<dyn MpcRng>>,
+    pub(crate) parties: Vec<Box<dyn MpcRng>>,
     /// The generator of the holder that is sharing its own input. The trait does not say
     /// which party that is, so this stands in for the holder's local randomness.
-    holder: Box<dyn MpcRng>,
+    pub(crate) holder: Box<dyn MpcRng>,
     /// How many control bits one sharing carries.
     bits_at_once: usize,
+    /// The channels of a session with MACs ([`crate::joint_mac`]). The methods of
+    /// [`DistributedRandomness`] do not use them.
+    pub(crate) channel: Box<dyn Channel>,
 }
 
 impl std::fmt::Debug for CoinTossRandomness {
@@ -184,7 +188,7 @@ impl TossParty {
 ///
 /// The sharings are independent, so real parties run all of them in the same three rounds.
 /// One rejected sharing stops the toss.
-fn toss<'w>(
+pub(crate) fn toss<'w>(
     count: usize,
     parties: &mut [Box<dyn MpcRng>],
     wire: &mut dyn FnMut(u64) -> Box<dyn Wire + 'w>,
@@ -248,6 +252,7 @@ impl CoinTossRandomness {
             parties: (0..n).map(&mut *make).collect(),
             holder: make(n),
             bits_at_once: VssParams::max_values(n),
+            channel: Box::new(HonestChannel),
         })
     }
 
@@ -276,7 +281,7 @@ impl CoinTossRandomness {
 
     /// Party `party` chooses a random permutation of `0..m`. Returns its control bits, which
     /// only this party knows.
-    fn choose_control_bits(
+    pub(crate) fn choose_control_bits(
         &mut self,
         party: usize,
         net: &WaksmanNetwork,

@@ -16,7 +16,7 @@ for the full rule list. Its consumers are the optional, off-by-default `vcq`
 feature of the detached exact-evaluator host crate (see [vcq exact adapter](vcq-exact-adapter.md))
 and, since zkp-14.6, its `vcq-authenticated` feature: a V5 issuer-authenticated RDF adapter
 whose registry entry keeps `adapter_available` false, because an independently audited genuine
-receipt covers only one of its six tuples, `select-bag-verifier-agreed`, on one public synthetic
+receipt covers only one tuple of the earlier union mapping, `select-bag-verifier-agreed`, on one public synthetic
 fixture (see [vcq authenticated-RDF adapter](vcq-authenticated-rdf-adapter.md)). That adapter
 is the first source to declare `SourceEvidence::IssuerAuthenticated` tuples with a suite. It
 names its guest relation as the authenticity enforcer; that is a source declaration, exercised
@@ -1077,9 +1077,9 @@ For split SELECT plans use `Trace::witness_result` for the proved columns.
 Both `Compiler::verify` and `Compiler::verify_with_issuer_decision` replay the released
 checks on the full answer. [Open issuers](#issuer-policy) require the latter.
 Direct holder binding requires one common key across all issuers. For optional
-`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. With no time
-policy, other signed literal datatypes within the opening limits return
-`Unsupported("ACIR creation requires xsd:dateTime")`. Freshness needs a known instant.
+`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. Opening a
+Merkle credential refuses other creation datatypes, a missing time zone and any other
+departure from its [proof configuration](../../merkle-credentials/SKILL.md). Freshness needs a known instant.
 Status requires a signed revocation entry, the exact string index `"0"` and
 canonical field words for the root and both paths. A padded zero such as `"00"`
 with matching revocation evidence returns `Unsupported("ACIR padded status index")`.

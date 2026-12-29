@@ -303,6 +303,35 @@ mod tests {
         assert_eq!(serde_json::to_value(result).unwrap(), expected);
     }
     #[test]
+    fn issuance_requires_the_complete_configuration() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/issuance.json"
+        ))
+        .unwrap();
+        let issue = |status: Value| {
+            let key = issuance::test_keygen(v["issuerSeedHex"].as_str().unwrap()).unwrap();
+            let input = value!({
+                "issuer": key, "graphNQuads": v["graphNQuads"],
+                "seedHex": v["seedHex"], "status": status,
+            });
+            issuance::issue(&input.to_string(), true)
+        };
+        let config = v["proofConfigNQuads"].as_str().unwrap();
+        assert!(issue(value!({"proofConfigNQuads": config})).is_ok());
+        assert_eq!(
+            issue(Value::Null).err().unwrap(),
+            "issuance requires a proof configuration"
+        );
+        let changed = config.replace("#assertionMethod>", "#authentication>");
+        assert_ne!(changed, config);
+        assert_eq!(
+            issue(value!({ "proofConfigNQuads": changed }))
+                .err()
+                .unwrap(),
+            "configuration members"
+        );
+    }
+    #[test]
     fn construct_requires_a_native_plan() {
         let policy = input().request.policy;
         assert_eq!(

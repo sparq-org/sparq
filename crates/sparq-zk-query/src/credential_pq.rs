@@ -176,10 +176,10 @@ impl PqCredential {
     pub fn metadata(&self) -> Result<Metadata, Error> {
         sparq_merkle_suite::metadata::from_configuration_with_key(
             &self.proof_config,
+            self.suite().name(),
             self.key_cell()?,
         )
         .map_err(suite_error)
-        .and_then(credential::zoned_creation)
     }
     pub(crate) fn config_digest(&self) -> [u8; 32] {
         Sha256::digest(self.proof_config.as_bytes()).into()

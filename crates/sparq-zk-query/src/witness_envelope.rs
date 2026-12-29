@@ -401,10 +401,7 @@ mod tests {
                     "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
                     "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
                 ),
-                concat!(
-                    "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n",
-                    "_:p <https://w3id.org/security#verificationMethod> <urn:method> .\n",
-                ),
+                &sparq_merkle_suite::configuration(sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026, &oxrdf::NamedNode::new_unchecked("urn:method"), None),
                 &key,
                 101u64.into(),
             )

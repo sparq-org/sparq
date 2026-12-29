@@ -71,6 +71,10 @@
 //! only the generic `hasProperty`/`overDimension`/`atLeast` machinery — one rule, not
 //! one per leftOperand.
 //!
+//! `secx:forbidsAssumption` ([`FORBIDS_ASSUMPTION`], issue #3610) is the exception. It
+//! names an assumption the method must not rest on, takes `odrl:eq`, and has its own
+//! rules in `sparq-trust`'s `admissibility` module.
+//!
 //! ## Opt-in by construction
 //!
 //! This whole module (and the `.ttl` it pins) is behind the **default-OFF
@@ -161,6 +165,12 @@ pub const REQUIRES_ADVERSARY_MODEL: &str =
 /// mechanically removes every honest-majority-only protocol.
 pub const REQUIRES_CORRUPTION_THRESHOLD: &str =
     "https://w3id.org/zkp-sparql/sec-prop#requiresCorruptionThreshold";
+/// `secx:forbidsAssumption` — the method must **not** rest on the assumption the right
+/// operand names (issue #3610), e.g. `forbidsAssumption eq secx:SemiHonest`. Unlike the
+/// `secx:requires…` operands it takes `odrl:eq` and an assumption IRI, not `odrl:gteq`
+/// and a level. A method whose annotations say nothing about that assumption does not
+/// satisfy it.
+pub const FORBIDS_ASSUMPTION: &str = "https://w3id.org/zkp-sparql/sec-prop#forbidsAssumption";
 
 // ── the dimension IRIs (the `secx:overDimension` targets) ────────────────────
 //
@@ -212,6 +222,9 @@ pub use sparq_secprop_vocab::SECX_ADVERSARY_MODEL as DIM_ADVERSARY_MODEL;
 /// `secx:CorruptionThreshold` dimension (`DishonestMajority ⊐ HonestMajority ⊐
 /// SuperHonestMajority`; issue #6186).
 pub use sparq_secprop_vocab::SECX_CORRUPTION_THRESHOLD as DIM_CORRUPTION_THRESHOLD;
+/// `secx:Assumption` — what [`FORBIDS_ASSUMPTION`] ranges over (issue #3610). It is the
+/// class of assumptions, not an ordered security-property dimension.
+pub use sparq_secprop_vocab::SECX_ASSUMPTION_CLASS as DIM_ASSUMPTION;
 
 /// The complete `(leftOperand, dimension)` map of the sparq security-property
 /// profile — one entry per requireable dimension, in declaration order. The **single
@@ -219,7 +232,8 @@ pub use sparq_secprop_vocab::SECX_CORRUPTION_THRESHOLD as DIM_CORRUPTION_THRESHO
 ///
 /// Each pair is the `secx:requiresX secx:overDimension secx:Dim` fact the profile
 /// declares: a constraint over the leftOperand `.0` ranges over the security-property
-/// dimension `.1`.
+/// dimension `.1`. The last entry, [`FORBIDS_ASSUMPTION`], ranges over the
+/// `secx:Assumption` class instead of a dimension.
 pub const SECPROP_LEFT_OPERANDS: &[(&str, &str)] = &[
     (REQUIRES_UNLINKABILITY_SCOPE, DIM_UNLINKABILITY_SCOPE),
     (REQUIRES_UNLINKABILITY_STRENGTH, DIM_UNLINKABILITY_STRENGTH),
@@ -238,9 +252,10 @@ pub const SECPROP_LEFT_OPERANDS: &[(&str, &str)] = &[
     (REQUIRES_ASSURANCE, DIM_ASSURANCE_LEVEL),
     (REQUIRES_ADVERSARY_MODEL, DIM_ADVERSARY_MODEL),
     (REQUIRES_CORRUPTION_THRESHOLD, DIM_CORRUPTION_THRESHOLD),
+    (FORBIDS_ASSUMPTION, DIM_ASSUMPTION),
 ];
 
-/// True iff `left_operand` is a `secx:requires…` leftOperand this profile declares
+/// True iff `left_operand` is a leftOperand this profile declares
 /// (i.e. a [`crate::Constraint::left`] the security-property bridge recognises).
 ///
 /// A policy carrying a recognised leftOperand SHOULD assert `odrl:profile
@@ -252,12 +267,13 @@ pub fn is_secprop_left_operand(left_operand: &str) -> bool {
         .any(|(lo, _)| *lo == left_operand)
 }
 
-/// The `secx:` security-property **dimension** IRI a `secx:requires…` leftOperand
-/// ranges over (its `secx:overDimension`), or `None` if `left_operand` is not a
+/// The `secx:` security-property **dimension** IRI a leftOperand of this profile
+/// ranges over (its `secx:overDimension`; `secx:Assumption` for
+/// [`FORBIDS_ASSUMPTION`]), or `None` if `left_operand` is not a
 /// leftOperand of this profile.
 ///
-/// This is the one fact the admissibility reduction (Phase 2) reads: a constraint
-/// over `left_operand` is discharged by a method whose asserted level for
+/// For a `secx:requires…` leftOperand this is the one fact the admissibility reduction
+/// (Phase 2) reads: a constraint over `left_operand` is discharged by a method whose asserted level for
 /// `over_dimension(left_operand)` meets the constraint's right-operand level.
 pub fn over_dimension(left_operand: &str) -> Option<&'static str> {
     SECPROP_LEFT_OPERANDS
@@ -302,7 +318,8 @@ pub struct DischargeObligation {
     /// The constraint's [`crate::Operator`] (`odrl:gteq` for the usual "at least this
     /// level" preference).
     pub operator: Operator,
-    /// The constraint's right operand — the required level.
+    /// The constraint's right operand — the required level, or for
+    /// [`FORBIDS_ASSUMPTION`] the assumption the method must not rest on.
     pub required: Value,
 }
 
@@ -1105,30 +1122,24 @@ mod tests {
         let declared: Vec<&str> = TTL
             .lines()
             .filter_map(|line| {
-                let t = line.trim_start();
-                let rest = t.strip_prefix("secx:requires")?;
-                let name = rest.split_whitespace().next()?;
                 // A leftOperand declaration line: `secx:requiresFoo a owl:NamedIndividual …`
-                if rest[name.len()..].trim_start().starts_with("a ") {
-                    Some(name)
-                } else {
-                    None
-                }
+                let (name, rest) = line.trim_start().strip_prefix("secx:")?.split_once(' ')?;
+                rest.starts_with("a owl:NamedIndividual, odrl:LeftOperand").then_some(name)
             })
             .collect();
         assert!(
             !declared.is_empty(),
-            "no secx:requires… leftOperand declarations found in the profile TTL — \
+            "no leftOperand declarations found in the profile TTL — \
              parser/format drift",
         );
         let constant_locals: std::collections::HashSet<&str> = SECPROP_LEFT_OPERANDS
             .iter()
-            .filter_map(|(lo, _)| lo.strip_prefix(&format!("{}requires", SECX_NS)))
+            .filter_map(|(lo, _)| lo.strip_prefix(SECX_NS))
             .collect();
         for name in declared {
             assert!(
                 constant_locals.contains(name),
-                "odrl-secprop-profile.ttl declares `secx:requires{}` but no Rust constant \
+                "odrl-secprop-profile.ttl declares `secx:{}` but no Rust constant \
                  names it — add the constant or remove the term (sq-uor3g)",
                 name
             );

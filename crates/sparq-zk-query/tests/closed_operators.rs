@@ -1144,7 +1144,11 @@ fn check_issuer_registry() {
     let key = sparq_zk::sig::SecretKey::from_seed(7);
     let credential = sparq_merkle_suite::poseidon::issue(
         "<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
-        "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n",
+        &sparq_merkle_suite::configuration(
+            sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+            &oxrdf::NamedNode::new_unchecked("urn:method"),
+            None,
+        ),
         &key,
         sparq_merkle_suite::Fr::from(19u64),
     )
@@ -1175,7 +1179,11 @@ fn check_literal_types() {
     let key = sparq_zk::sig::SecretKey::from_seed(7);
     let credential = sparq_merkle_suite::poseidon::issue(
         "<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n",
-        "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n",
+        &sparq_merkle_suite::configuration(
+            sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+            &oxrdf::NamedNode::new_unchecked("urn:method"),
+            None,
+        ),
         &key,
         sparq_merkle_suite::Fr::from(19u64),
     ).unwrap();

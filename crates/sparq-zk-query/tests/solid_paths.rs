@@ -1756,7 +1756,11 @@ mod post_quantum {
         fn issue(&mut self, document: &str, issuer: usize, salt: Fr) -> PqCredential {
             match self {
                 Self::HashBased(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026, method(issuer));
+                    let config = sparq_merkle_suite::configuration(
+                        member_hbs::LMS_POSEIDON2_MERKLE_2026,
+                        &method(issuer),
+                        None,
+                    );
                     let key = &mut keys[issuer];
                     let public = key.public_key();
                     PqCredential::hash_based(
@@ -1765,7 +1769,11 @@ mod post_quantum {
                     )
                 }
                 Self::MlDsa(keys) => {
-                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> {} .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026, method(issuer));
+                    let config = sparq_merkle_suite::configuration(
+                        member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026,
+                        &method(issuer),
+                        None,
+                    );
                     PqCredential::ml_dsa(
                         member_mldsa::issue(document, &config, &keys[issuer], salt).unwrap(),
                         member_mldsa::public_key(&keys[issuer]),

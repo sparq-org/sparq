@@ -6,7 +6,7 @@
 //! (bound-prefix range scan on the best permutation), never a full-graph filter.
 
 use oxrdf::{NamedNode, Term};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
 use sparq_core::store::Perm;
 use sparq_core::Graph;
@@ -100,6 +100,15 @@ impl<'g> GraphView<'g> {
         self.g.dict().term(id)
     }
 
+    /// The distinct predicates of the triples with subject `s`.
+    pub(crate) fn predicate_ids(&self, s: &Term) -> FxHashSet<Id> {
+        let Some(s) = self.id_of(s) else {
+            return FxHashSet::default();
+        };
+        let scan = self.g.store().scan(&[Some(s), None, None]);
+        scan.rows.iter().map(|row| scan.to_spo(row)[1]).collect()
+    }
+
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
     pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         last_column(point_rows(self.g, s, p, true))
@@ -186,7 +195,7 @@ impl<'g> GraphView<'g> {
     /// Walks an `rdf:first`/`rdf:rest` list from `head` (cycle-safe).
     pub fn list(&self, head: &Term) -> Vec<Term> {
         let mut out = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
+        let mut seen: FxHashSet<Term> = FxHashSet::default();
         let mut cur = head.clone();
         loop {
             if matches!(&cur, Term::NamedNode(n) if n.as_str() == RDF_NIL) {
@@ -221,7 +230,7 @@ impl<'g> GraphView<'g> {
             return None; // a literal is never a SHACL list
         }
         let mut out = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
+        let mut seen: FxHashSet<Term> = FxHashSet::default();
         let mut cur = head.clone();
         loop {
             if matches!(&cur, Term::NamedNode(n) if n.as_str() == RDF_NIL) {
@@ -249,7 +258,7 @@ impl<'g> GraphView<'g> {
     /// `rdfs:subClassOf`-descendant of it (closure computed within this graph).
     pub fn instances_of(&self, class: &Term) -> Vec<Term> {
         let mut out = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
+        let mut seen: FxHashSet<Term> = FxHashSet::default();
         for c in self.subclass_closure(class) {
             for s in self.subjects(RDF_TYPE, &c) {
                 if seen.insert(s.clone()) {
@@ -288,7 +297,7 @@ impl<'g> GraphView<'g> {
             }
             // Walk ty's superclasses looking for `class`.
             let mut stack = vec![ty];
-            let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
+            let mut seen: FxHashSet<Term> = FxHashSet::default();
             while let Some(t) = stack.pop() {
                 if !seen.insert(t.clone()) {
                     continue;
@@ -458,7 +467,7 @@ fn last_column(rows: Cow<'_, [[Id; 3]]>) -> impl ExactSizeIterator<Item = Id> + 
 
 /// Order-preserving dedup.
 pub(crate) fn dedup(items: impl IntoIterator<Item = Term>) -> Vec<Term> {
-    let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
+    let mut seen: FxHashSet<Term> = FxHashSet::default();
     let mut out = Vec::new();
     for t in items {
         if seen.insert(t.clone()) {

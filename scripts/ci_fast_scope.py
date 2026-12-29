@@ -149,6 +149,8 @@ _FULL_TIER: list[tuple[str, str]] = [
     ("crates/sparq-policy/**", "the policy engine"),
     ("crates/sparq-trust/**", "the trust graph that admits principals"),
     ("crates/sparq-wac-oracle/**", "the Web Access Control decision oracle"),
+    ("crates/sparq-control-name/**",
+     "the control-document name rule that decides which writes need Control"),
     ("crates/sparq-secprop-vocab/**",
      "the security-property IRIs every policy decision compares against"),
     # -- the ZK / proof estate and the formats its verifiers are bound to -----
@@ -616,7 +618,7 @@ def _local_commands(values: dict[str, str]) -> list[str]:
         out.append("cargo nextest run -p sparq-lws-core --features authn-saml "
                    f"--profile {values['profile']} --no-fail-fast -E \"not ({values['slow']})\"")
     if values["durable"] == "true":
-        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore"
+        out.append("cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown"
                    " --no-fail-fast -- --test-threads=1")
     if values["merkle"] == "true":
         out.append("cargo test -p sparq-merkle-suite --locked --test sha_parity")

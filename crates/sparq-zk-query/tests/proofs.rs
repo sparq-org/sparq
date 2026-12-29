@@ -2985,7 +2985,11 @@ fn pq_request_round_trip(suite: sparq_zk_query::plan::IssuerSuite) {
     let document = authenticated::canonical_sign("<urn:a> <urn:p> <urn:b> .", 0)
         .credential
         .document;
-    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n", suite.name());
+    let config = sparq_merkle_suite::configuration(
+        suite.name(),
+        &oxrdf::NamedNode::new_unchecked("urn:method"),
+        None,
+    );
     let salt = Fr::from(101u64);
     let credential = match suite {
         IssuerSuite::HashBased => {

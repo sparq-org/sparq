@@ -127,7 +127,8 @@ Field-by-field, each is a **ceiling** the closure can only narrow, never widen:
 
 - `trust:source` + `trust:issuerKey` — a certification is anchored only if its certifier
   IRI **and** key both match a rule here (`trust:issuerDid` works too, behind the `did` /
-  `trust-graph-did` features).
+  `trust-graph-did` features: a `did:key`, or a `did:web` URL with the fragment of the
+  verification method).
 - `trust:forShape` / `trust:forPredicate` — the statement-type ceiling: a SHACL node-shape
   (a `forPredicate` is desugared into a single-predicate shape). The derived rule's shape
   is `anchor.shape ∩ cert.scope`.

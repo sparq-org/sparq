@@ -91,10 +91,14 @@ pub(crate) mod accept;
 mod accept_specificity;
 pub mod body_limit;
 mod clock;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod describe;
 #[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
 pub mod crdt;
+#[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+mod crypt_http;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod describe;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod drain;
 pub(crate) mod entity_tag;
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,6 +110,9 @@ pub(crate) mod http_date;
 /// apply), served GET/HEAD-only by a Host-keyed route with no authorization.
 pub mod identity;
 pub mod ldp;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub mod operator;
 // The W3C Linked Web Storage protocol (LWS 1.0); documented in the module itself, whose links
 // resolve in its own scope only while it has no outer doc comment here.
 #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +140,10 @@ pub mod seed;
 mod sparql_endpoint;
 #[cfg(feature = "sparql-endpoint")]
 mod sparql_protocol;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql_view;
+#[cfg(feature = "sparql-endpoint")]
+pub use sparql_view::SparqlLimits;
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;

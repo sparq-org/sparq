@@ -67,6 +67,7 @@ Importing this `test` gives you, with no boilerplate:
 | `hermetic-net.ts` | request classifier + block/route policy + `HermeticController` |
 | `app-ready.ts` | `waitForAppReady` / `gotoAppReady` / `waitForCoiReload` (SW-reload + hydration barrier, no sleep) |
 | `runner-state.ts` | `RunnerState` × surface → stable-locator map; `expectRunnerState` |
+| `surface-demo.ts` | for one-surface specs: a `test` that fails on console errors, `requiresBundle` (skip gate), `openDemo`, table readers |
 | `page-objects/base-page.ts` | `BasePage` (nav + ⌘K palette + runner-state); subclass per surface |
 | `test-data/github.ts` + `fixtures/*.json` | the checked-in releases/latest fixtures + matcher |
 | `test-data/rdf.ts` | small deterministic RDF/SPARQL fixtures for the home + runner journeys |

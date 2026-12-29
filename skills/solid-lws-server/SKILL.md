@@ -226,6 +226,8 @@ Without a data directory, the native binary uses in-memory blobs.
 | `SOLID_SERVER_BLOB_OPTIONS` | JSON object of provider option names to string values (default unset, empty map); requires `SOLID_SERVER_BLOB_URL`. Unknown keys fail startup. Credentials belong here or in provider-default discovery, never in the URL. Values are never logged or recorded in the marker. |
 | `SOLID_SERVER_SPARQ_DIR` | Legacy existing index snapshot (default unset); retains the durable-index/in-memory-blob refusal. A directory-backed index opened through this path also compacts on graceful shutdown. |
 | `SOLID_SERVER_WAIT_FOR_LOCK_SECS` | Non-negative integer seconds to retry the data-directory index lock (default `0`). |
+| `SOLID_SERVER_DRAIN_ON_SIGTERM` | Set to `1` or `true` (also `TRUE`/`True`, whitespace ignored) to start handover on Unix SIGTERM. Default off, other values keep ordinary graceful shutdown. |
+| `SOLID_SERVER_DRAIN_TOKEN` | Operator bearer token for `POST /admin/drain` (default unset, route disabled). Use a random secret of at least 32 printable ASCII characters without spaces; send it over TLS or loopback only. |
 | `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY` | `1` permits only the durable-blob/ephemeral-index mismatch (default unset). |
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
@@ -234,6 +236,16 @@ Journal checkpoints can upgrade the index's named-graph manifest. With the outsi
 lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
 Keep a pre-upgrade backup or save a fresh index image with the current build before
 running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
+
+For [drain and handover](references/native-storage.md#drain-and-handover), start
+the compatible replacement with a positive lock wait. Send the private
+origin-level `POST /admin/drain` with `Authorization: Bearer <operator-token>`
+to the old instance or use opt-in SIGTERM. A 202 means accepted. Readiness
+becomes 503, reconciliation stops and new mutations receive
+`503 application/problem+json` with `Retry-After: 2`. Retry on the new ready
+instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
+and the native storage guide for the Rust `drain::Drain` API. Clients that never
+finish a request cannot hold the lock beyond the [time limits](references/native-storage.md#time-limits).
 
 ### How to run the P0-9 measurement
 
@@ -333,8 +345,8 @@ With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, 
 
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
-and wait for exit status zero: shutdown has drained requests and completed
-compaction. Then archive the **whole** data directory, including `format.json`,
+and wait for exit status zero: requests have drained or reached their time
+limits, and shutdown compaction has completed. Then archive the **whole** data directory, including `format.json`,
 `index/`, `blobs/` and the advisory lock files (harmless to copy).
 
 Restore by unpacking into an **empty** directory and starting the server with
@@ -498,7 +510,7 @@ only for an ephemeral test instance.
 ## Encryption at rest
 
 Build the native server with `cargo build -p sparq-lws-core --features crypt`
-and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the P1-2 decorator
+and set `SOLID_SERVER_CRYPT_PROVIDER=local` to enable the encryption decorator
 `store::blob_crypt::EncryptingBlobStore` over the P1-1
 [envelope and key-provider API](../../crates/sparq-lws-crypt/README.md).
 `BlobStore::put_scoped(&BlobScope, key, body)` defaults to `put` for ordinary
@@ -538,16 +550,20 @@ generation. A later independent request can retry after a failed call.
 |---|---|---|
 | `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature, `aws-kms` requires `crypt-aws-kms`, `azure-kv` requires `crypt-azure-kv`. A provider this binary was not built with aborts the boot and names the missing feature. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
+| `SOLID_SERVER_CRYPT_LOCAL_PREVIOUS_KEK_FILE` | unset | Optional unwrap-only local KEK during rotation. Same file requirements as the active KEK. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN (recommended), key id or alias. Recorded in each wrapped key, so the spelling must stay stable; pointing an alias at a new key makes every existing data key fail with `wrong KEK`. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_PREVIOUS_KEY_ID` | unset | Optional: the key being replaced, spelled as before, while moving to another key in the same region. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
 | `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | `https://<host>[:port]` override for a VPC interface endpoint, a partition outside `amazonaws.com` such as `aws-cn`, or a local test endpoint (`http` only for loopback). Anything else aborts the boot. |
 | `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. Public Azure cloud only. |
+| `SOLID_SERVER_CRYPT_AZURE_PREVIOUS_KEY_URL` | unset | Optional: the key being replaced, in the same form, while moving to another key, vault or Managed HSM. |
 | `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW` (Managed HSM). Only `A256KW` authenticates wrapped keys; see the threat model below. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
+| `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES` | unset | Integer bytes across all index WALs. Unset or `0` runs no size check, and shutdown still compacts. With a positive value a directory-backed embedded server checks once per minute, independently of encryption, and compacts while running. Index requests wait meanwhile, for a time that grows with the number of resources and can exceed the request timeout. Compaction needs free space for a second copy of the index, on the same device as the index directory, which must not be a mount point itself, and is otherwise skipped with a warning. See [durability and shutdown](references/native-storage.md#durability-and-shutdown). |
 
-Each provider reads only its own variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
-with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
+Each provider reads only its own key variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
+(and `ReEncrypt` for a rewrap from the previous key) with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
 identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the ECS /
 EKS Pod Identity container credential endpoint; instance-metadata and web-identity
 credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
@@ -557,7 +573,7 @@ Container Apps require for one); because those operations take no
 additional authenticated data, the server seals a commitment to the pod and scheme inside
 the wrapped block and refuses a data key it issued when presented under another pod's
 context. Both providers hold the configured key reference in every wrapped-key record and refuse a record
-naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
+naming neither that key nor the previous one before contacting the service. `deploy/aws/crypt-kms-*.json` and
 `deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity;
 their READMEs say which other principals could still obtain them.
 A token file named by `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is read again on every
@@ -568,16 +584,38 @@ A refused call logs a warning with the HTTP status and the service's error code.
 server errors and lost connections are tried again a few times within a fixed time limit;
 an authentication, permission or wrong-key answer fails at once.
 Native boot constructs one decorator per exclusive index, before sharing it with
-the router and reconciler. Boot checks every record's provider and local KEK
-identity, then unwraps one existing DEK plus every current DEK,
-without repeating the probe if it is current. Other DEKs unwrap lazily on first
-read through the same TTL cache and single-flight. A different local KEK fails
-startup with `WrongKek` (reported as `wrong KEK`).
+the router and reconciler. Boot checks every record's provider and KEK
+identity against the configuration, then unwraps the newest record. `local` also
+unwraps every current DEK; a cloud provider does not, so startup needs one unwrap
+call however many pods there are. Other DEKs unwrap on first
+use through the same TTL cache and single-flight. A wrapped record naming an
+unconfigured KEK fails startup with `WrongKek` (reported as `wrong KEK`).
 The protocol's fixed wrapping-context `scheme` is `solid` or `lws`.
+
+The native `crypt` build reserves three admin POST paths. They require an
+authenticated caller with Write on the storage root (Modify in LWS).
+Use `/admin/crypt/rotate-dek?pod=…` for future writes and
+`/admin/crypt/reencrypt?pod=…` for a background pass over legacy and retired-key
+bodies. Supply the URL-encoded exact pod identity, including its trailing slash
+for a URL root. A Solid base of `https://pods.example/tenant/solid` uses
+`https://pods.example/tenant/` unless a fixed scope is configured.
+The pass retries concurrent snapshot changes and reports incomplete migration
+if writes keep winning, a hold or a retained online snapshot keeps a plaintext body
+or cleanup fails. The server log names the pod when a pass starts and when it ends
+as complete or incomplete. Both per-pod calls return 404 for a pod
+with [no stored data](references/blob-encryption.md#rotation-and-recovery). Native Solid startup on an exclusive
+index and each pass retry pending reclaims even with history off. Startup limits
+the time it spends on them.
+To move to another KEK, restart with the new key and the provider's previous-key
+setting, POST `/admin/crypt/rewrap`, then remove the previous setting once it has succeeded.
+KMS key rotation needs none of this. A new Azure key version needs only the POST.
+Keep the old KEK for older backups and retained online snapshots. See the [rotation procedure](references/blob-encryption.md#rotation-and-recovery)
+for retry behavior, holds and the Rust maintenance API.
 
 Opening a data directory with encryption atomically changes `format.json` to
 `"blobs":{"major":2,"encryption":"envelope-v1"}`. This is a **one-way major
 bump**: older binaries reject it, and provider `none` refuses to open it.
+Online snapshots taken before it cannot be restored afterwards.
 Existing plaintext remains readable; subsequent writes are encrypted.
 Bodies written with encryption enabled must be envelopes; non-envelope bytes
 for them are refused, including after restart.
@@ -592,6 +630,14 @@ Reinstate restores a held record only to its original resource, with or without
 without a recorded original IRI fail with a storage error when reinstated;
 they remain available for release.
 
+**Network lockdown.** No operator route returns resource bytes or index rows, an
+operator token opens no resource or query endpoint, and `/sparql` and
+`/.lws/sparql` answer only from resources the caller may read. The deployment
+supplies the rest: keep `/admin/*` off the public listener, let only the server's
+identity reach the data volume, bucket and key, and turn on audit logging.
+Follow the [lockdown guide](../../deploy/lws-network-lockdown.md), which has an S3 bucket
+policy to start from.
+
 Blob encryption protects lost/stolen volumes and snapshots, cloud/backup
 operators with byte-plane access and no KMS grant, and storage admins without
 the KEK. Someone who can write the index can replace a wrapped-key record: `local`,
@@ -602,7 +648,7 @@ mmap'd index on the running host (P3 scope). The sparq index directory holds the
 RDF graph in plaintext on disk; P1 requires a CMK-encrypted block volume
 (EBS/Azure Disk/dm-crypt). Application-level index encryption is research
 ([#2567](https://github.com/sparq-org/sparq/issues/2567)).
-Full replacements derive ETags from plaintext. Stored inserts use fresh opaque
+Full replacements derive ETags from plaintext, so equal bodies of the same type can share tags across pods. Stored inserts use fresh opaque
 ETags, so equal bodies need not have equal tags.
 
 ## Authenticate requests
@@ -763,7 +809,10 @@ curl -i -X POST \
 collision-resistant child IRI below a container, `PATCH` accepts supported
 Solid/SPARQL patch forms, and `DELETE` removes a resource or an empty
 container. Use `If-Match`, `If-None-Match` and `If-Unmodified-Since` for
-conditional mutations. A concrete tag in `If-Match` or `If-None-Match`
+conditional mutations. One server process runs one LDP mutation at a time, from its
+precondition check to its commit, with or without the `sparql-endpoint` feature. With the
+embedded index, of two overlapping writes that name the same tag one succeeds and the other
+gets `412`. Processes that share an index do not exclude each other. A concrete tag in `If-Match` or `If-None-Match`
 requires the target's read permission (`Control` for an ACL document).
 LDP PUT, POST and DELETE exempt bare `*`: writers without Read can use
 `If-None-Match: *` to create without overwriting, or `If-Match: *` to require
@@ -794,7 +843,15 @@ same bytes.
 
 Use a trailing slash for containers. A resource and container cannot coexist at
 slash-equivalent paths. ACL resources use the sibling `.acl` convention and
-are themselves protected by `acl:Control`. A name ending in `.meta` (any case, %-decoded too)
+are themselves protected by `acl:Control`. A create follows the wider rule `sparq-solid`
+applies, `is_control_document_name` (shared through the dependency-free `sparq-control-name`
+crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
+`POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
+missing ancestor container of such a name, and a restore from trash to one need `acl:Control`; for
+every spelling but `.acl` that is in addition to the mode the operation needs on any name. Only
+`.acl` itself governs access: what is stored under the other names is read and deleted as an
+ordinary resource. `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
+not `PUT` such a name, although a holder of `acl:Write` may still delete it. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
 whichever surfaces are enabled. A container of that name (`X.meta/`) and what lies under it are
@@ -907,13 +964,20 @@ return SPARQL Results JSON; `CONSTRUCT` returns N-Triples. LWS also accepts
 `DESCRIBE` as N-Triples. Solid retains its existing rejection of `DESCRIBE`.
 LWS includes readable containers and non-RDF or malformed RDF resources as
 empty named graphs, so `GRAPH ?g {}` lists them. Service records and linksets
-are absent. LWS Update forms receive `405`. Under sustained writes, queries switch from
+are absent. LWS Update forms receive `405`. In both modes a query answers from one storage
+generation without holding up writes while it evaluates. Under sustained writes, queries switch from
 optimistic attempts to a fair assembly barrier. The barrier covers enumeration,
 authorization and reads; parsing, dataset construction and evaluation run in
-one blocking task after release. `LwsConfig::sparql_barrier_budget`
-defaults to 500 ms for waiting and reads together; set it with
-`SOLID_SERVER_LWS_SPARQL_BARRIER_MS`. Exhaustion returns `503` problem details
-with `Retry-After`. Independent mutations retain shared leases.
+one blocking task after release. Both modes share `SparqlLimits` (`LwsConfig::sparql`,
+`LdpState::set_sparql_limits`) and the `SOLID_SERVER_LWS_SPARQL_*` variables. The request
+timeout bounds the whole query (`504`), and the working limit what collecting the view holds
+in memory (`413`). Setting the working limit also bounds the evaluation and a SELECT response,
+and [disables some query plans](references/query.md#limits). At most one query per processor
+parses and evaluates at a time. LWS also bounds the
+readable resources (`507`), the RDF bytes (`413`) and the `barrier_budget`, which is 500 ms
+for waiting and reads together (`503` with `Retry-After`). Solid has no default for these three:
+a barrier then lasts until the view is collected or the request times out. A listing, authorization check or body that cannot be read fails the
+query instead of leaving a graph out; the server logs which resource. Independent LWS mutations retain shared leases.
 Recovery publishes restored resource visibility through the same generation gate.
 
 See [query requests, access context and bounds](references/query.md) for examples,
@@ -1090,9 +1154,10 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_MOUNT_BASE_PATH` | Native LWS mode only: `1`, `true`, `True`, `TRUE` mount the router at the path in `SOLID_SERVER_BASE_URL`; unset, empty, `0`, `false`, `False`, `FALSE` are off (default, proxy-relative request paths). Whitespace is trimmed; any other value fails startup. See [request mapping](#native-lws-request-mapping). |
 | `SOLID_SERVER_LWS_OWNER` | Agent IRI allowed every action on the storage, and the only one who may list or issue grants. |
 | `SOLID_SERVER_LWS_OPEN` (or `SOLID_SERVER_OPEN_MODE`) | `1` disables authorization entirely and implies `SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH`. Test-suite use only. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000. With `sparql-endpoint`, bounds readable resources assembled by one LWS query; exceeding it returns `507` with problem details. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB). With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per LWS query; exceeding it returns `413` with problem details. |
-| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` problem details with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000 in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds readable resources assembled by one query; exceeding it returns `507`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB) in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query; exceeding it returns `413`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; unset by default. With `sparql-endpoint`, bounds what each stage of one query holds in memory, in both modes; exceeding it returns `413`. While unset, only collecting the view is bounded, at 16 GiB, and an evaluation can use any amount of memory until its first check after the deadline. Setting it, to any value, [disables some query plans](references/query.md#limits). The process needs more than this, so set it well below what the host can spare. |
+| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode, no limit but the request timeout in Solid mode. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |
 | `SOLID_SERVER_LWS_AS_PREVIOUS_KEY_FILE` | Key rotation: the P-256 JWK (public or private; only the public part is used) the access-token key replaced. It must exist and be a different key from the current one. Keys generated by older builds all carry `kid` `lws-as-1`; when both keys do, the current key goes by its thumbprint instead and the previous key keeps `lws-as-1`, so its tokens still verify. Startup still fails when both files hold the same key, or when the kids collide even after that. It is published in the JWKS, and tokens whose `kid` names it still validate until they expire. To rotate, move the old key file here and point `SOLID_SERVER_LWS_AS_KEY_FILE` at a new path; drop this variable once the token lifetime has passed. |

@@ -16,9 +16,30 @@ it is unpublished and does not enter the engine's default dependency graph.
 with RDFC-1.0, computes comparison keys, orders quads by their unsigned field
 hashes, builds the salted tree, and signs the member's message. `salt` is a fresh
 uniform BN254 field element, shared only with the holder. Reuse
-`sparq_zk::sig::SecretKey` for the issuer key. The configuration must contain
-exactly one `https://w3id.org/security#cryptosuite` statement whose object is the
-literal `schnorr-poseidon2-merkle-2026`.
+`sparq_zk::sig::SecretKey` for the issuer key.
+
+Build `proof_config` for any member with
+`sparq_merkle_suite::configuration(suite, &method, created)`. Issuance and
+verification accept exactly these statements about one blank node in the default
+graph, and refuse any other, including an expiry or a proof value:
+
+- `rdf:type` `sec:DataIntegrityProof`
+- `sec:cryptosuite`, the member identifier typed `sec:cryptosuiteString`
+- `sec:proofPurpose` `sec:assertionMethod`
+- `sec:verificationMethod`, an IRI
+- optionally `dcterms:created`, an `xsd:dateTime` literal with a valid date, time and
+  time zone (`Z` or an offset, including `-00:00`)
+
+Issuance canonicalizes an equivalent configuration. Verification requires the
+canonical text. Issuance and verification of every member also refuse a document literal that
+contains U+0000 to U+0009, U+000B, U+000C, U+000E to U+001F, U+007F, U+FFFE or U+FFFF.
+
+For blank-node hashing and canonical output every member uses
+[RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads).
+`CANONICALIZATION_LIMITS` allows the document and the configuration each
+up to 4 MiB of raw text and canonical text, 16,384 parsed quads before
+deduplication, 4,000 Hash N-Degree Quads calls and 20,000 permutation steps.
+Verification also caps the document at 16,384 physical lines.
 
 For reproducible runs, call `poseidon::keypair_from_seed(&key_seed)` with a private
 byte-array seed, then `poseidon::issue_deterministic(document, proof_config,
@@ -29,8 +50,13 @@ never reused across different content. For example:
 use sparq_merkle_suite::poseidon;
 let key = poseidon::keypair_from_seed(&[7; 32]);
 let document = "<urn:subject> <urn:claim> \"example\" .\n";
-let config = "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n";
-let credential = poseidon::issue_deterministic(document, config, &key, &[9; 32]).unwrap();
+let method = oxrdf::NamedNode::new("https://issuer.example/#key").unwrap();
+let config = sparq_merkle_suite::configuration(
+    poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+    &method,
+    Some("2026-01-01T00:00:00Z"),
+);
+let credential = poseidon::issue_deterministic(document, &config, &key, &[9; 32]).unwrap();
 assert!(poseidon::verify(&credential, &key.public_key()));
 ```
 
@@ -58,8 +84,7 @@ scope for low-level encoding. Both lay out subject,
 predicate, object and graph cells. Triple terms are refused.
 
 `sha256::{encode_term, leaf, root, signed_message, issue, verify}` provides the
-Ed25519/SHA-256 member. Its configuration must name `eddsa-sha256-merkle-2026`
-under the same predicate. It uses the frozen datatype profile. Its
+Ed25519/SHA-256 member, `eddsa-sha256-merkle-2026`. It uses the frozen datatype profile. Its
 `SignedCredential` carries the signature followed by
 the private byte salt. The detached evaluator still holds its frozen second
 copy; existing vectors are parity-checked, while its key dispatch remains frozen.
@@ -67,10 +92,7 @@ copy; existing vectors are parity-checked, while its key dispatch remains frozen
 Enable the default-off `sha256-salted` feature to select the native successor.
 Call `sha256_salted::issue(document, proof_config, &signing_key, salt)` with a fresh,
 uniformly random `[u8; 32]` from a cryptographic random source. The proof
-configuration must contain one cryptosuite statement naming
-`eddsa-sha256-merkle-salted-2026` as an `xsd:string` or an
-`https://w3id.org/security#cryptosuiteString` literal. Omit
-`https://w3id.org/security#proofValue` from the configuration. The issuer
+configuration names `eddsa-sha256-merkle-salted-2026`. The issuer
 canonicalizes the RDF dataset and sorts its quads by unsigned digest. It derives
 private leaf salts by HMAC-SHA-256 over the suite's leaf-salt domain and each
 zero-based index. Treat the resulting `SignedCredential`, including
@@ -78,12 +100,8 @@ zero-based index. Treat the resulting `SignedCredential`, including
 and issuer key to `sha256_salted::verify(&credential, &verifying_key)`. Each SHA
 verifier accepts only its declared suite.
 
-Successor issuance and verification use [RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads)
-for blank-node hashing and canonical output. The document and configuration each
-allow up to 4 MiB of raw text and canonical text, 16,384 parsed quads before
-deduplication, 4,000 Hash N-Degree Quads calls and 20,000 permutation steps.
-Verification also caps the document at 16,384 physical lines and checks the
-96-byte proof value and canonical Ed25519 public key encoding before canonicalization.
+Successor verification checks the 96-byte proof value and canonical Ed25519
+public key encoding before canonicalization.
 
 For private tree reconstruction, `sha256_salted::quad_hash` hashes a canonical
 RDFC-1.0 quad. It refuses triple terms, directional language-tagged literals and
@@ -278,8 +296,11 @@ The signed message includes a dedicated metadata digest over the creation term,
 the verification key's Multikey literal and the verification-method IRI. Those
 fields are reconstructed before hashing; the full canonical configuration digest
 also remains bound. `poseidon::verify_and_open` checks the signature before
-returning native metadata. `metadata::from_configuration` alone is an extraction
-helper, not a verification result.
+returning native metadata. `metadata::from_configuration` checks the configuration's
+members and reads them; it is not a verification result.
+`metadata::from_configuration_with_key(configuration, suite, key_cell)` does the same
+for another member. `metadata::digest(created, &key_cell, &method)` computes the
+signed metadata digest alone.
 
 The Multikey profile uses lower-case base16 Multibase and a private-use multicodec
 followed by canonical big-endian coordinates. It is not a registered interoperable
