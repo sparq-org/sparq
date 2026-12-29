@@ -375,6 +375,20 @@ class Runners(unittest.TestCase):
         box, _ = self.case("fuseki", FUSEKI_BACKEND="docker")
         self.assertEqual((box / "out/rows.tsv").read_bytes(), b"q0\t1\t125\nq1\t0\t125\n")
 
+    def test_optional_client_gets_a_running_server_and_keeps_its_status(self):
+        for name in HTTP:
+            for status in (0, 7):
+                with self.subTest(name=name, status=status):
+                    directory = tempfile.TemporaryDirectory()
+                    self.addCleanup(directory.cleanup)
+                    client = Path(directory.name) / "client"
+                    # The second argument is the server's PID or its container's name.
+                    stub(client, 'if [[ $2 =~ ^[0-9]+$ ]]; then kill -0 "$2"; else [[ -e $BOX/container ]]; fi\n'
+                                 f'echo "$1" > "$BOX/client"\nexit {status}')
+                    box, _ = self.case(name, status, SAME_BOX_CLIENT=client)
+                    self.assertRegex((box / "client").read_text(), r"^http://(?:127\.0\.0\.1|localhost):\d+/")
+                    self.assertFalse((box / "out/rows.tsv").exists())
+
     def test_qlever_preserves_fractional_timing(self):
         box, _ = self.case("qlever", TICK="0.0001254")
         self.assertEqual((box / "out/rows.tsv").read_bytes(), b"q0\t1\t125.4\nq1\t0\t125.4\n")

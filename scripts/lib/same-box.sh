@@ -132,6 +132,15 @@ sb_sparql_probe() {
     -H 'Accept: application/sparql-results+json' "$2"
 }
 
+# sb_client ENDPOINT ID: an optional driver, SAME_BOX_CLIENT, takes over the
+# readiness probe and all requests. The server is torn down when it returns.
+sb_client() {
+  if [[ -n ${SAME_BOX_CLIENT:-} ]]; then
+    "$SAME_BOX_CLIENT" "$@"
+    exit 0
+  fi
+}
+
 # sb_wait_ready SECONDS INTERVAL ALIVE ID LOG PROBE [ARGS...]
 # ALIVE receives the PID/container ID and a time limit. PROBE receives the
 # remaining cap before its arguments. LOG is a file or '-' for container logs.

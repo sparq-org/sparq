@@ -187,6 +187,7 @@ jobs:
 
           # needs: tools bench/pss-update-set/**
           python3 scripts/tests/test_same_box.py
+          python3 scripts/tests/test_resource_paper.py
 
           # needs: tools crates/sparq-shacl/**
           python3 scripts/tests/test_shacl_earl_runner.py

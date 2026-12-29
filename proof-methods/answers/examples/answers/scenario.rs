@@ -166,6 +166,14 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     )
 }
 
+/// The offers for one cryptosuite. A request lists each method IRI once, so a
+/// verifier that accepts several suites sends one request for each.
+pub fn for_suite<'a>(methods: &[&'a dyn ProofMethod], suite: &str) -> Vec<&'a dyn ProofMethod> {
+    let mut methods = methods.to_vec();
+    methods.retain(|m| m.declaration().suite == suite);
+    methods
+}
+
 pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) -> Request {
     let mut challenge = [0; 32];
     OsRng.fill_bytes(&mut challenge);

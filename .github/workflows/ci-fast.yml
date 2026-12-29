@@ -152,6 +152,8 @@ jobs:
       # .github/ moves and always on the full tier, so a prose-only change pays nothing.
       - name: The selection's own guards
         if: steps.plan.outputs.guards == 'true'
+        env:
+          TMPDIR: /dev/shm
         run: |
           python3 -m unittest scripts.tests.test_ci_fast_scope scripts.tests.test_path_ownership scripts.tests.test_ci_exact_evaluator_paths scripts.tests.test_ci_new_failure
           python3 scripts/check-nextest-slow-list.py --self-test
@@ -211,13 +213,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # --- clippy first: it is the cheapest step that reds on a real defect ----------
+      # `clippy_features` builds the LWS server's opt-in SAML suite in, as the tests below do.
       - name: clippy (deny warnings, affected and changed crates)
         if: steps.plan.outputs.clippy_any == 'true'
-        run: cargo clippy ${{ steps.plan.outputs.clippy }} --all-targets -- -D warnings
-      # The LWS server's opt-in SAML suite: its integration code is behind `authn-saml`.
-      - name: clippy (deny warnings, LWS server with the SAML suite)
-        if: steps.plan.outputs.lws_saml == 'true'
-        run: cargo clippy -p sparq-lws-core --features authn-saml --all-targets -- -D warnings
+        run: >-
+          cargo clippy ${{ steps.plan.outputs.clippy }} ${{ steps.plan.outputs.clippy_features }}
+          --all-targets -- -D warnings
+      # The same server as it builds by default. Its test code without SAML is ci-main's.
+      # The same packages and one test target resolve the features of every other crate as
+      # above, so only the server is checked again.
+      - name: clippy (deny warnings, LWS server without the SAML suite)
+        if: steps.plan.outputs.lws_default == 'true'
+        run: >-
+          cargo clippy ${{ steps.plan.outputs.clippy }}
+          --lib --bins --test storage_boot -- -D warnings
 
       # --- the W3C ratchet: unchanged command, unchanged floor ----------------------
       # It keys on the REVERSE CLOSURE in both tiers, so an engine change still runs it.
@@ -287,13 +296,24 @@ jobs:
       # `--profile quick` = the same retries with the `[sparq.slow-tests]` list left out.
       # A retried-then-passed test is reported FLAKY in the summary; a test failing every
       # attempt reds the job under both profiles.
+      #
+      # `features` builds the LWS server's SAML suite in, so one build and one run cover the
+      # crate's tests and every test the feature adds. ci-main.yml also runs the crate's
+      # suite without it. Every later step that reuses this build passes the same packages
+      # and features: another selection resolves other features and compiles it all again.
+      # `--tests` leaves the examples out: nextest links them all and runs none, and clippy
+      # compiles them above.
+      #
+      # TMPDIR in memory: the journal and durability suites sync small files thousands of
+      # times and mostly wait for the runner's disk. ci-main.yml runs them on a real one.
       - name: Tests (nextest)
         if: steps.plan.outputs.tests_any == 'true'
         env:
           FILTERSET: ${{ steps.plan.outputs.filterset }}
+          TMPDIR: /dev/shm
         run: >-
-          cargo nextest run ${{ steps.plan.outputs.packages }}
-          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
+          cargo nextest run ${{ steps.plan.outputs.packages }} ${{ steps.plan.outputs.features }}
+          --tests --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
       # No retries: these tests use no network, so a second attempt could only hide a
       # proof that fails for some random coins.
@@ -302,38 +322,27 @@ jobs:
         run: |
           filterset=$(python3 scripts/check-exact-tests.py pr-filter)
           cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"
-      # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
-      # feature set and then runs that crate's whole suite a second time, and every path
-      # the SAML suite is about — authentication, authorisation, access control, policy —
-      # is on the full-tier list, so a quick-tier diff cannot reach one. What the quick
-      # tier gives up is a non-auth change that breaks the crate under `authn-saml`
-      # alone; the SAML clippy leg above still builds that feature set on every tier.
-      #
-      # `-E` and not the profile alone: under `--profile ci` nothing would otherwise keep
-      # the slow list out of this leg, and those binaries fork real servers and must run
-      # single-threaded in the dedicated step below. The expression is rendered from the
-      # same `[sparq.slow-tests]` table, so there is still one list.
-      - name: Tests (LWS server with the SAML suite)
-        if: steps.plan.outputs.lws_saml_tests == 'true'
-        env:
-          SLOW: ${{ steps.plan.outputs.slow }}
-        run: >-
-          cargo nextest run -p sparq-lws-core --features authn-saml
-          --profile ${{ steps.plan.outputs.profile }} --no-fail-fast -E "not ($SLOW)"
-      # Real Unix processes: one crash run in each protocol mode, with no nextest retries.
+      # Real Unix processes: one crash run in each protocol mode, and never a retry.
       # These are the `[sparq.slow-tests]` list, so the quick tier leaves them out and
-      # only the full tier and main run them. The shared boot helpers stay covered by
-      # storage_boot in the nextest steps above.
+      # only the full tier and main run them. nextest gives each test a process of its own,
+      # so they may run side by side; each has its own directory and port. The lockdown tests
+      # run with nothing beside them (.config/nextest.toml). The shared boot
+      # helpers stay covered by storage_boot in the nextest step above.
       - name: Durable restart, SIGKILL, offline restore and lockdown (Solid and LWS)
         if: steps.plan.outputs.durable == 'true'
         timeout-minutes: 15
-        run: cargo test -p sparq-lws-core --test durable_restart --test backup_restore --test lockdown --no-fail-fast -- --test-threads=1
+        env:
+          SLOW: ${{ steps.plan.outputs.slow }}
+          TMPDIR: /dev/shm
+        run: >-
+          cargo nextest run ${{ steps.plan.outputs.packages }} ${{ steps.plan.outputs.features }}
+          --tests --profile ci --retries 0 --no-fail-fast -E "$SLOW"
       # `doc_packages` and not `packages`: a command line of ONLY lib-less members exits
       # 101 with "no library targets found in package", and the quick tier's set is
       # whatever the diff touched — sparq-cli, sparq-bench and sparq-py have no library.
       - name: Doctests (nextest does not run these)
         if: steps.plan.outputs.doc_packages != ''
-        run: cargo test ${{ steps.plan.outputs.doc_packages }} --doc
+        run: cargo test ${{ steps.plan.outputs.doc_packages }} ${{ steps.plan.outputs.features }} --doc
       - name: Frozen SHA Merkle suite compatibility
         if: steps.plan.outputs.merkle == 'true'
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
@@ -371,10 +380,15 @@ jobs:
       # before the test legs, a swallowed failure would make every later step's implicit
       # `success()` the only thing standing between a formatting nit and a green check
       # with no tests run. Flip to gating (drop continue-on-error) once that reformat
-      # merges, and it can move back up.
+      # merges, and it can move back up. It names the changed files that are not formatted.
       - name: rustfmt (non-blocking until the workspace reformat lands)
         if: steps.plan.outputs.rust == 'true'
         continue-on-error: true # swallow-ok: until the workspace reformat lands (above)
         run: |
           cargo fmt --version
-          cargo fmt --all -- --check
+          git diff --name-only --diff-filter=d HEAD^1 HEAD -- 'crates/*.rs' | sort > "$RUNNER_TEMP/changed"
+          # rustfmt follows `mod` lines into other files, so keep only the changed ones.
+          xargs -r -d '\n' -a "$RUNNER_TEMP/changed" rustfmt --check -l | sed "s|^$PWD/||" \
+            | sort -u | comm -12 - "$RUNNER_TEMP/changed" > "$RUNNER_TEMP/unformatted"
+          cat "$RUNNER_TEMP/unformatted"
+          test ! -s "$RUNNER_TEMP/unformatted"
