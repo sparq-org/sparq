@@ -1950,7 +1950,7 @@ def check_hosted_job(doc: dict, job: object) -> list[Finding]:
             "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{query_ledger("hosted")}" --profile query-hosted',
         },
     })
-    if str(job.get("if", "")).strip() != "needs.forge-suite.outputs.zk == 'true'" or job.get("needs") != "forge-suite":
+    if str(job.get("if", "")).strip() != QUERY_POST_MERGE or job.get("needs") != "forge-suite":
         findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
     if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in job.get("steps") or []):
         findings.append(Finding(jid, "D", "query job must install the shared pinned tools"))
@@ -1958,9 +1958,13 @@ def check_hosted_job(doc: dict, job: object) -> list[Finding]:
 
 
 QUERY_SWEEP_CRON = "41 7 * * 6"
-QUERY_SWEEP = ("((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) "
+# A pull request pays for forge-suite alone, the one leg whose failure means a forged proof
+# verified. The hosted and package profiles also run after a merge. The agreement subset and
+# the complete sweep are scheduled or dispatched only. See zk-toolchain.yml's header.
+QUERY_POST_MERGE = "needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'"
+QUERY_SWEEP = ("github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) "
                f"|| github.event.schedule == '{QUERY_SWEEP_CRON}')")
-QUERY_ADMISSION = "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+QUERY_ADMISSION = "github.event_name != 'push' && github.event_name != 'pull_request'"
 QUERY_EVIDENCE = "${{ github.workspace }}/.zk-query-evidence"
 PINNED_ARTIFACT = re.compile(r"actions/(upload|download)-artifact@[0-9a-f]{40}")
 
@@ -2060,14 +2064,14 @@ def check_full_jobs(policy: dict, doc: dict, jobs: dict) -> list[Finding]:
 
 
 def check_representative_jobs(policy: dict, doc: dict, jobs: dict) -> list[Finding]:
-    """The bounded compiler agreement of every admitted event. Both jobs must say
+    """The bounded compiler agreement of the nightly and dispatched runs. Both jobs must say
     that they cover a subset, and neither may share records with the sweep."""
     profile, shards = policy["REPRESENTATIVE"], policy["REPRESENTATIVE_SHARDS"]
     matrix, aggregate, artifact = "query-agreement-shard", "query-agreement", "zk-query-agreement-evidence"
     findings = check_matrix_job(matrix, doc, jobs.get(matrix), profile, shards, " " + policy["REPRESENTATIVE_LIMITS"],
                                 QUERY_ADMISSION, artifact)
     findings += check_aggregate_job(aggregate, doc, jobs.get(aggregate), profile, shards, matrix, f" --of {profile}", "",
-                                    profile, f"always() && ({QUERY_ADMISSION})", artifact)
+                                    profile, f"always() && {QUERY_ADMISSION}", artifact)
     for jid in (matrix, aggregate):
         name = str((jobs.get(jid) or {}).get("name", ""))
         if "SUBSET" not in name or "not full evidence" not in name:
@@ -2090,7 +2094,7 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
     ledger = '${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt'
     steps = job.get("steps") or []
     verify = f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-package'
-    if job.get("if") != QUERY_ADMISSION or job.get("needs") is not None:
+    if job.get("if") != "github.event_name != 'pull_request'" or job.get("needs") is not None:
         findings.append(Finding("query-package", "D", "package execution admission changed"))
     if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
         findings.append(Finding("query-package", "D", "package ledger must be set literally at job level"))

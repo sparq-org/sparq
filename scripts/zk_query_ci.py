@@ -12,7 +12,7 @@ passing manifest case, every Noir core test and every host test.
 
 A run with `--only` is partial and its aggregate never reports a full result.
 
-`representative` is the bounded part of the sweep that a pull request runs: both
+`representative` is the bounded part of the sweep that the nightly run covers: both
 compiler agreement drivers over one program per operator family. The selection
 is computed from the generated programs (tests/support/representatives.rs). Its
 units, records and summaries carry their own names, so they never complete a
@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import signal
@@ -236,7 +238,7 @@ def steps(root: Path, profile: str) -> list[tuple[list[str], Path]]:
         raise ValueError("query execution profile")
     core = root / CORE
     result = common_steps(root) + [
-        (["nargo", "test", "--test-threads", "1", *NOIR_FILTERS], core),
+        (["nargo", "test", "--test-threads", "4", *NOIR_FILTERS], core),
         (["cargo", "check", "-p", "sparq-zk-query", "--target", "wasm32-unknown-unknown"], root),
         (["cargo", "check", "-p", "sparq-zk-query", "--target", "wasm32-unknown-unknown", "--features", "ordered-json"], root),
     ]
@@ -250,6 +252,34 @@ def steps(root: Path, profile: str) -> list[tuple[list[str], Path]]:
         result.append((["cargo", "test", "-p", "sparq-zk-query", "--test", Path(source).stem,
                         test, "--", "--include-ignored", "--exact", "--test-threads=1"], root))
     return result
+
+
+def single_cpu(command: list[str]) -> bool:
+    """A hosted live test, which runs pinned to one CPU beside the others."""
+    return "--exact" in command
+
+
+def run_pinned(commands: list[tuple[list[str], Path]], env: dict[str, str], root: Path) -> None:
+    """Run every command on one CPU, as many at once as there are CPUs."""
+    cpus = queue.SimpleQueue()
+    for cpu in (available := os.sched_getaffinity(0)):
+        cpus.put(cpu)
+
+    def run(step: tuple[list[str], Path]) -> subprocess.CompletedProcess:
+        command, cwd = step
+        name = " ".join(("Running", str(cwd.relative_to(root)), *command))
+        # One write per message, so lines from other workers cannot split it.
+        print(name + "\n", end="", flush=True)
+        done = subprocess.run(command, cwd=cwd, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(f"Output of {name}\n{done.stdout}\n", end="", flush=True)
+        return done
+
+    # On Linux the affinity belongs to the worker thread, and its children inherit it.
+    with ThreadPoolExecutor(len(available), initializer=lambda: os.sched_setaffinity(0, {cpus.get()})) as pool:
+        results = list(pool.map(run, commands))
+    for done in results:
+        done.check_returncode()
 
 
 def listed_core_tests(output: str) -> set[str]:
@@ -1055,16 +1085,17 @@ def run_hosted(root: Path, args: argparse.Namespace) -> int:
         for command, cwd in commands:
             print(cwd.relative_to(root), *command)
         return 0
-    # Nested expression tests inherit this CPU affinity. Their default nargo
-    # thread count then remains serial without modifying owned fixtures or tools.
-    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     env = os.environ.copy()
     for name in CASE_ENV:
         env.pop(name, None)
     env["RAYON_NUM_THREADS"] = "1"
     env["SPARQ_NOIR_QUERY_PROOF_PROFILE"] = "smoke"
     env["SPARQ_NOIR_QUERY_SEED"] = "0"
+    pinned = []
     for command, cwd in commands:
+        if single_cpu(command):
+            pinned.append((command, cwd))
+            continue
         print("Running", cwd.relative_to(root), *command, flush=True)
         if command[:2] == ["nargo", "test"] and cwd == root / CORE:
             listing = subprocess.run([*command, "--list-tests"], cwd=cwd, env=env,
@@ -1072,6 +1103,7 @@ def run_hosted(root: Path, args: argparse.Namespace) -> int:
             check_noir_listing(listing.stdout)
             check_policy_listing(listing.stdout)
         subprocess.run(command, cwd=cwd, env=env, check=True)
+    run_pinned(pinned, env, root)
     return 0
 
 

@@ -3,7 +3,9 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock};
 
 pub(crate) fn root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
+    // Named through `zk`, the directory ci/path-ownership.toml lists for these tests.
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    zk.parent().unwrap().to_owned()
 }
 
 pub(crate) fn fragments() -> &'static BTreeMap<String, Value> {

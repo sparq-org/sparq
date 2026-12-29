@@ -1,6 +1,36 @@
 //! Research grade and not externally audited. Live package contracts.
 #[path = "../../sparq-zk-compose/tests/support/mod.rs"]
 mod support;
+
+use std::path::{Path, PathBuf};
+
+/// The proof contracts. Each file proves on one thread, so files run side by side.
+/// Compiler agreement over the corpus programs runs in `compiler-agreement-part.mjs`.
+const PROOFS: [&str; 8] = [
+    "scripts/live-tests.mjs",
+    "scripts/targets-live.mjs",
+    "scripts/consumer-live.mjs",
+    "test/binary.live.js",
+    "test/disclosure.live.js",
+    "test/revealed.live.js",
+    "test/scan.live.js",
+    "test/layout.live.js",
+];
+const PROOF_JOBS: &str = "3";
+
+fn package() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../js/zk-query")
+}
+
+/// Node skips a listed file that does not exist, so check them all first.
+fn live_files(package: &Path) -> Vec<PathBuf> {
+    let files: Vec<_> = PROOFS.iter().map(|file| package.join(file)).collect();
+    for file in &files {
+        assert!(file.is_file(), "missing live contract {}", file.display());
+    }
+    files
+}
+
 #[test]
 fn node_split_prover_and_operator_agreement() {
     let Some(gate) = support::gate(
@@ -9,15 +39,14 @@ fn node_split_prover_and_operator_agreement() {
     ) else {
         return;
     };
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../js/zk-query/scripts/live-tests.mjs");
     let directory = std::env::var_os("SPARQ_QUERY_TEST_DIR")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("sparq-query-live-evidence"));
     let output = support::live_tool(&gate, "node")
         .arg("--test")
-        .arg(script)
-        .env("SPARQ_QUERY_TEST_DIR", directory)
+        .arg(format!("--test-concurrency={PROOF_JOBS}"))
+        .args(live_files(&package()))
+        .env("SPARQ_QUERY_TEST_DIR", &directory)
         .output()
         .unwrap();
     assert!(
@@ -40,8 +69,7 @@ fn native_and_js_corpus_programs_match() {
     let Some(gate) = support::gate("native_and_js_corpus_programs_match", &["node"]) else {
         return;
     };
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../js/zk-query/scripts/fixture-identities.mjs");
+    let script = package().join("./scripts/fixture-identities.mjs");
     let output = support::live_tool(&gate, "node")
         .arg(script)
         .output()
@@ -95,4 +123,10 @@ fn native_and_js_corpus_programs_match() {
         expected.keys()
     );
     support::complete(gate);
+}
+
+#[test]
+#[should_panic(expected = "missing live contract")]
+fn a_missing_live_file_fails_before_anything_runs() {
+    live_files(Path::new("/nonexistent"));
 }

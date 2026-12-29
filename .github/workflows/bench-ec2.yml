@@ -108,7 +108,7 @@ jobs:
       contents: write
     timeout-minutes: 45        # hard wall-clock cap (backstop to the script's own cleanup)
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -197,7 +197,7 @@ jobs:
       issues: write
     timeout-minutes: 45        # hard wall-clock cap (backstop to the script's own cleanup trap)
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -299,12 +299,15 @@ jobs:
             echo "no last-green-nightly baseline — skipping attribution (first nightly)."; exit 0
           fi
           # Deepen history so git log baseline..HEAD resolves (checkout was shallow).
+          # swallow-ok: attribution over a shallow range is still worth filing.
           git fetch --unshallow origin 2>/dev/null || git fetch --deepen=200 origin 2>/dev/null || true
+          # swallow-ok: triage only reports; the bench steps above own this job's verdict.
           python3 scripts/bench-triage.py --mode build-comparison \
             --results nightly-bench-results.json \
             --prev-data-js prev-nightly-data.js \
             --suite 'sparq engine (nightly full suite)' \
             --out nightly-comparison.json || { echo "::warning::comparison build failed (non-fatal)"; exit 0; }
+          # swallow-ok: as above.
           python3 scripts/bench-triage.py --mode nightly \
             --comparison nightly-comparison.json \
             --soft 175 --hard 200 \

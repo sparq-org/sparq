@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { agreementCache, checkPrograms, selectPrograms } from '../scripts/compiler-agreement.mjs';
 
@@ -112,7 +113,7 @@ test('each agreement input invalidates a completed cache entry', async t => {
   assert.equal(cache(process.execPath, otherTool).read(result.sourceHash), undefined, 'bb version');
 });
 
-test('an unset cache checks each attempt and keeps completed evidence after a failed retry', t => {
+test('an unset cache checks each attempt and keeps completed evidence after a failed retry', async t => {
   const claims = [{ id: 'case' }];
   const key = Buffer.from([0, 1, 255]);
   let checked = 0;
@@ -120,19 +121,19 @@ test('an unset cache checks each attempt and keeps completed evidence after a fa
     directory: scratch(t),
     cache: agreementCache(undefined),
     prepare: () => ({ name: 'program', files: {} }),
-    check(work, _generated, sourceHash, step) {
+    async check(work, _generated, sourceHash, step) {
       assert.deepEqual(readdirSync(work), []);
       checked++;
-      if (checked === 3) step('native compile', () => { throw new Error('retry failed'); });
+      if (checked === 3) await step('native compile', () => { throw new Error('retry failed'); });
       writeFileSync(join(work, 'vk'), key);
       return completed(sourceHash);
     },
   };
-  const [first] = checkPrograms(claims, options);
+  const [first] = await checkPrograms(claims, options);
   assert.equal(first.cached, undefined);
-  assert.deepEqual(checkPrograms(claims, options), [first]);
+  assert.deepEqual(await checkPrograms(claims, options), [first]);
   assert.equal(checked, 2);
-  assert.throws(() => checkPrograms(claims, options), /compiler agreement case \(program\): native compile: retry failed/);
+  await assert.rejects(checkPrograms(claims, options), /compiler agreement case \(program\): native compile: retry failed/);
   assert.deepEqual(readFileSync(join(options.directory, 'program/vk')), key);
   assert.deepEqual(readdirSync(options.directory), ['program']);
 });
@@ -220,7 +221,7 @@ export function compilerControl({ directory }) {
   await assert.rejects(agreement(options), /duplicate coverage fixture: expression/);
 });
 
-test('one pass reports all failures and retains completed program checks', t => {
+test('one pass reports all failures and retains completed program checks', async t => {
   const directory = scratch(t);
   const cache = agreementCache(join(directory, 'cache'), ['pins'], expectedStatus);
   const claims = [
@@ -240,18 +241,18 @@ test('one pass reports all failures and retains completed program checks', t => 
       if (name === 'bad-query') throw 'SPARQL parse error: expected SELECT';
       return { name, files: { 'src/main.nr': name } };
     },
-    check(work, { name }, sourceHash, step) {
+    async check(work, { name }, sourceHash, step) {
       assert(!checked.has(name), 'duplicate program reached the toolchain');
       checked.set(name, sourceHash);
-      if (name === 'bad-compile') step('native compile', () => { throw Object.assign(new Error('compile failed'), { stderr: 'first line\nsecond line\nthird line\nlast line\n' }); });
-      if (name === 'bad-key') step('key agreement', () => { throw new Error('keys differ'); });
+      if (name === 'bad-compile') await step('native compile', () => { throw Object.assign(new Error('compile failed'), { stderr: 'first line\nsecond line\nthird line\nlast line\n' }); });
+      if (name === 'bad-key') await step('key agreement', () => { throw new Error('keys differ'); });
       writeFileSync(join(work, 'vk'), 'native key');
       if (name === 'known-trap') return { ...completed(sourceHash), status: 'native-key-wasm-compiler-trap' };
       return completed(sourceHash);
     },
   };
 
-  assert.throws(() => checkPrograms(claims, options), {
+  await assert.rejects(checkPrograms(claims, options), {
     message: 'compiler agreement failures:\ncompiler agreement a (bad-compile): native compile: second line | third line | last line\ncompiler agreement c (bad-key): key agreement: keys differ\ncompiler agreement f (unknown program): generate program: SPARQL parse error: expected SELECT',
   });
   assert.deepEqual([...checked.keys()], ['bad-compile', 'ok', 'bad-key', 'known-trap']);
@@ -262,13 +263,38 @@ test('one pass reports all failures and retains completed program checks', t => 
 
   const hit = { ...success, cached: true };
   for (const evidenceDir of [scratch(t), directory]) {
-    const results = checkPrograms([claims[1], { id: 'alias', name: 'ok' }], { ...options, directory: evidenceDir });
+    const results = await checkPrograms([claims[1], { id: 'alias', name: 'ok' }], { ...options, directory: evidenceDir });
     assert.deepEqual(results, [{ case: 'b', ...hit }, { case: 'alias', ...hit }]);
     assert.deepEqual(evidence(evidenceDir), hit);
     assert.deepEqual(readdirSync(join(evidenceDir, 'ok')), ['agreement-result.json']);
   }
-  assert.throws(() => checkPrograms([claims[1], { id: 'different', name: 'ok' }], {
+  await assert.rejects(checkPrograms([claims[1], { id: 'different', name: 'ok' }], {
     ...options,
     prepare: claim => claim.id === 'different' ? { name: 'ok', files: {} } : options.prepare(claim),
   }), /compiler agreement different \(ok\): plan source identity: one plan hash generated different programs/);
+});
+
+test('parallel jobs keep claim order, check each program once and report every failure', async t => {
+  const names = ['slow', 'bad', 'quick', 'slow', 'last'];
+  const claims = names.map((name, id) => ({ id, name }));
+  const started = [];
+  let active = 0, peak = 0;
+  const run = (claims, jobs) => checkPrograms(claims, {
+    directory: scratch(t),
+    jobs,
+    prepare: ({ name }) => ({ name, files: { name } }),
+    async check(_work, { name }, sourceHash, step) {
+      started.push(name);
+      peak = Math.max(peak, ++active);
+      await setTimeout(name === 'slow' ? 50 : 1);
+      active--;
+      if (name === 'bad') await step('native compile', () => { throw new Error('refused'); });
+      return completed(sourceHash);
+    },
+  });
+  await assert.rejects(run(claims, 2), { message: 'compiler agreement failures:\ncompiler agreement 1 (bad): native compile: refused' });
+  assert.deepEqual(started, ['slow', 'bad', 'quick', 'last']);
+  assert.equal(peak, 2);
+  const passing = claims.filter(({ name }) => name !== 'bad');
+  assert.deepEqual((await run(passing, 3)).map(result => result.case), [0, 2, 3, 4]);
 });

@@ -58,6 +58,8 @@ secprop-annotations = ["dep:sparq-secprop-vocab"]
 # locally via this engine and ships only partial results, never raw graphs.
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
+# Reads the queries that `three_party::sparql` turns into runs.
+spargebra = { workspace = true }
 # Term model — local partial results are carried as oxrdf terms (the same
 # row shape sparq-engine's QueryResult uses), so a holder never has to
 # re-encode its own data to hand a partial to the join layer.
@@ -102,6 +104,9 @@ sha2 = "0.11"
 # Holders sign their input commitments and the outcome (`signed_outcome`). The `zeroize`
 # feature overwrites the signing key on drop. Other crates in the workspace already use it.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+
+# Threads for the local work of a party in `three_party`. Other crates already use it.
+rayon = { workspace = true }
 
 # OPTIONAL — `secprop-annotations` feature only (#3275/#6186). The shared
 # `sec-prop:`/`secx:` IRI constants, single-sourced in a ZERO-dependency leaf so the

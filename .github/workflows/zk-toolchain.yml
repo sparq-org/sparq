@@ -58,8 +58,8 @@ on:
     # Nightly safety net at 04:23 UTC (offset from ci.yml's 03:17 coverage tier so
     # the two heavy nightly lanes don't contend for the same runner window).
     - cron: "23 4 * * *"
-    # The complete query sweep, weekly. Pull requests and the nightly run cover the
-    # representative programs only.
+    # The complete query sweep, weekly. The nightly run covers the representative
+    # programs only.
     - cron: "41 7 * * 6"
   workflow_dispatch:
     inputs:
@@ -75,6 +75,12 @@ on:
         description: Re-run only the work units matching this regular expression (a partial run, never full evidence)
         type: string
         default: ''
+  # THE ONE HEAVY LANE THAT STAYS ON PULL REQUESTS, and only for the ZK VERIFIER and the
+  # CIRCUITS it proves: a forged proof that verifies must be caught BEFORE it merges, because
+  # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
+  # runs here (see its `if:` and the two query jobs' `if:`), and the paths below are narrowed
+  # to the verifier crates and the in-tree Noir trees. The `push` leg keeps the FULL input
+  # set, so every input this filter drops is still covered on main.
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
     types: [opened, synchronize, reopened, ready_for_review]
@@ -83,32 +89,16 @@ on:
       - "crates/sparq-zk/**"
       - "crates/sparq-zk-compose/**"
       - "crates/sparq-zk-acir/**"
-      - "bench/zk-paper/assurance/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zk-query-wasm/**"
-      - "js/zk-query/**"
-      - "js/zk-shared/**"
-      - "zk/noir-query/**"
-      # sq-5reoy: narrowed from zk/** to zk/compose/** — the zk/ieee754 and
-      # zk/xpath trees were externalized to the sparq-org/noir_IEEE754 and
-      # sparq-org/noir_XPath face repos (#1599), whose own CI covers their nargo tests
-      # and the ieee754 differential oracle. zk/compose is the only in-tree Noir tree that
-      # PROVES anything. This lane also tests the dual-leaf constants library and
-      # the separate credential suite library and ABI fixtures under zk/noir-query.
-      - "zk/noir-query/**"
+      # sq-5reoy: zk/compose is the only in-tree Noir tree that PROVES anything; the
+      # zk/ieee754 and zk/xpath trees moved to their face repos (#1599). zk/noir-query holds
+      # the credential suite library and ABI fixtures, zk/dual-leaf-v2 the constants library.
       - "zk/compose/**"
+      - "zk/noir-query/**"
       - "zk/dual-leaf-v2/**"
-      - "bench/zk-compose/campaigns/**"
-      - "bench/zk-bindings/**"
-      - "crates/sparq-conformance/examples/proof_corpus.rs"
-      - "zk/sparql-evaluator/model/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
-      - "scripts/zk_query_ci.py"
-      - "scripts/check-zk-toolchain-gate.py"
-      - "scripts/tests/test_zk_query_ci.py"
-      - "scripts/tests/test_zk_query_package_ci.py"
-      - "scripts/tests/test_zk_toolchain_gate.py"
   # (2026-07-18 maintainer directive, merge-queue subset) merge_group
   # REMOVED: the forge suite already ran + gated on any zk-touching PR (paths filter
   # above), re-runs on zk-touching push-to-main below (post-merge detection), and
@@ -116,6 +106,9 @@ on:
   # `detect zk changes` step in `forge-suite` stays — it short-circuits to zk=true
   # on every remaining event, so paths-filtered behaviour is unchanged and the
   # merge_group branch is dead code kept for a cheap revert.
+  # The FULL input set: every path the pull_request leg above drops is covered here, so
+  # nothing this workflow can catch is lost by narrowing that leg. The `query-package` and
+  # `query-hosted` jobs run only on this leg (and on dispatch).
   push:
     branches: [main]
     paths:
@@ -131,7 +124,6 @@ on:
       - "zk/noir-query/**"
       # sq-5reoy: narrowed from zk/** to zk/compose/** (see the pull_request
       # paths note above — the ieee754/xpath trees moved to their face repos, #1599).
-      - "zk/noir-query/**"
       - "zk/compose/**"
       - "zk/dual-leaf-v2/**"
       - "bench/zk-compose/campaigns/**"
@@ -140,6 +132,7 @@ on:
       - "zk/sparql-evaluator/model/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
+      - ".github/actions/wasm-bindgen/**"
       - "scripts/zk_query_ci.py"
       - "scripts/check-zk-toolchain-gate.py"
       - "scripts/tests/test_zk_query_ci.py"
@@ -151,9 +144,12 @@ permissions:
   contents: read
 
 concurrency:
-  # A complete query sweep lasts for hours, so later runs on its ref must not cancel it.
-  group: zk-toolchain-${{ github.workflow }}-${{ github.ref }}${{ (inputs.full_query_proofs || github.event.schedule == '41 7 * * 6') && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  # A complete query sweep lasts for hours, so it has a group of its own: no other run
+  # waits behind it, and no newer run takes its place.
+  group: zk-toolchain-${{ github.ref }}${{ (inputs.full_query_proofs || github.event.schedule == '41 7 * * 6') && format('-{0}', github.run_id) || '' }}
+  # On main: one run at a time, only the newest waiting run kept, and never cancel the run
+  # that is already proving. On a pull request a new push still supersedes the old run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -190,12 +186,17 @@ env:
 jobs:
   query-package:
     name: Noir query Node package contracts
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    # Post-merge only: the package contracts rebuild the whole catalogue (hours), and a
+    # regression in them cannot accept a forged proof. forge-suite is the pre-merge leg.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    # Rebuilds the whole catalogue (including the Solid targets) against its pins and
-    # runs every live Node contract and the WebAssembly proofs serially. Compiler
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
+      queue: max
+    # Rebuilds the whole catalogue (including the Solid targets) against its pins, then
+    # runs every live Node contract and the WebAssembly proofs a few at a time. Compiler
     # agreement over the corpus programs runs in query-agreement-shard.
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -204,7 +205,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -218,6 +219,7 @@ jobs:
       - name: Install package gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - uses: ./.github/actions/noir-toolchain
+      - uses: ./.github/actions/wasm-bindgen
       - name: Add portable package target
         run: rustup target add wasm32-unknown-unknown
       - name: Cache native query catalogue compilations
@@ -232,8 +234,6 @@ jobs:
           export SPARQ_BB="$(command -v bb)"
           # The runner context is unavailable in job-level env.
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
-          bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
-          cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
           npm ci --prefix js/zk-query --ignore-scripts
           node js/zk-query/scripts/build.mjs
           node js/zk-query/scripts/build-circuits.mjs
@@ -246,16 +246,20 @@ jobs:
   query-hosted:
     name: Noir query hosted contracts
     needs: forge-suite
-    if: needs.forge-suite.outputs.zk == 'true'
+    # Post-merge only, for the same reason as query-package.
+    if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      queue: max
+    timeout-minutes: 180
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -281,16 +285,16 @@ jobs:
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Check direct ACIR against the pinned query tools
-        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=1
+        run: cargo test --locked -p sparq-zk-acir -- --include-ignored --test-threads=4
       - name: Verify hosted query ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-hosted-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-hosted
 
-  # The bounded compiler agreement of every admitted event: both agreement drivers
-  # over one corpus program per operator family. scripts/zk_query_ci.py names its
+  # The bounded compiler agreement of the nightly and dispatched runs: both agreement
+  # drivers over one corpus program per operator family. A merge does not start it. scripts/zk_query_ci.py names its
   # units and records `representative`, so they never count towards the full sweep.
   query-agreement-shard:
     name: Noir query agreement SUBSET ${{ matrix.shard }}/3 (not full evidence)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    if: github.event_name != 'push' && github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -303,11 +307,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           key: zk-query-agreement
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
@@ -346,13 +350,13 @@ jobs:
   query-agreement:
     name: Noir query agreement SUBSET (not full evidence)
     needs: query-agreement-shard
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true)
+    if: always() && github.event_name != 'push' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-representative-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Download query shard evidence
@@ -372,7 +376,7 @@ jobs:
   # when the merged records equal the complete inventory.
   query-shard:
     name: Noir query shard ${{ matrix.shard }}/24
-    if: ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6')
+    if: github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6')
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.full_query_parallel || '8') }}
@@ -387,7 +391,7 @@ jobs:
       QUERY_ONLY: ${{ inputs.full_query_only }}
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Restore query build cache
@@ -430,13 +434,13 @@ jobs:
   query-full:
     name: Noir query full contracts
     needs: query-shard
-    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only == ''
+    if: always() && github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Download query shard evidence
@@ -452,14 +456,14 @@ jobs:
   query-partial:
     name: Noir query PARTIAL selection (not full evidence)
     needs: query-shard
-    if: always() && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only != ''
+    if: always() && github.event_name != 'push' && ((github.event_name == 'workflow_dispatch' && inputs.full_query_proofs) || github.event.schedule == '41 7 * * 6') && inputs.full_query_only != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       QUERY_ONLY: ${{ inputs.full_query_only }}
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-query-full-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install query gate dependencies
         run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Download query shard evidence
@@ -477,6 +481,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
     outputs:
@@ -492,7 +499,7 @@ jobs:
       # This records accidental omissions; test code shares access to the path.
       SPARQ_ZK_LIVE_LEDGER: ${{ github.workspace }}/.zk-live-ledger-${{ github.run_id }}-${{ github.run_attempt }}.txt
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # sq-9jnj — changed-files gate for the merge queue. The `merge_group`
       # event ignores `paths` filters, so without this the ~60min forge suite would run
@@ -951,9 +958,7 @@ jobs:
 
       # The OFF-by-default `extended-fragment` lane's regression cases live INLINE
       # in `src/verifier.rs` (`verifier::fragment_dispatch_tests`), so
-      # `scripts/check-feature-test-execution.py` cannot see them (it scans
-      # `tests/` files and `required-features`, not inline `#[cfg(feature = ...)]`
-      # tests in `src/`), the workspace lane compiles them to nothing, and the
+      # the workspace lane compiles them to nothing, and the
       # step above passes no `--features`. The feature-matrix leg
       # `opt-in sparq-zk-compose (extended-fragment + dual-leaf ...)` builds and
       # runs the module; THIS step additionally asserts, by name, that the lane's

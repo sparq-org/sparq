@@ -1685,27 +1685,24 @@ fn compiler_agreement_for_every_passing_plan() {
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         let artifact = driver.compile().unwrap();
         let cache = workspace.0.join("wasm-cache");
-        let check = |key: &std::path::Path| {
-            let output = support::live_tool(&gate, "node")
-                .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
-                .arg(workspace.0.join(&package.name))
-                .arg(&artifact)
-                .arg(key)
-                .arg(&cache)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        // Every passing plan, XPath plans included, needs bytecode and key agreement.
-        check(std::path::Path::new("--compile-only"));
         let key_file = workspace.0.join("agreement.vk");
         std::fs::write(&key_file, driver.canonical_vk(&workspace.0).unwrap()).unwrap();
-        check(&key_file);
+        // Every passing plan, XPath plans included, needs bytecode and key agreement.
+        // One call checks both: the ABI and bytecode first, then the key.
+        let output = support::live_tool(&gate, "node")
+            .arg(root().join("zk/noir-query/compiler-agreement/check.mjs"))
+            .arg(workspace.0.join(&package.name))
+            .arg(&artifact)
+            .arg(&key_file)
+            .arg(&cache)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         let record: Value =
             serde_json::from_slice(&std::fs::read(cache.join("compiler-agreement.json")).unwrap())
                 .unwrap();
