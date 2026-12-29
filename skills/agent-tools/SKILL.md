@@ -117,13 +117,13 @@ next constraint. `top_k` (default 10, at most 50) bounds every list. Without `pr
 default graph, and a call without a filter scans all of it. A malformed IRI or term is a tool error, never an
 empty answer.
 
-`complete` turns the start of a name into exact IRIs: `{"prefix": "ali", "limit": 20}`
-matches full IRIs, local names and `rdfs:label` / `skos:prefLabel` values, ignoring case.
-`kind` says which one matched (`iri`, `localName`, `label`); one IRI can appear once per
-match. Order is by key, `limit` is at most 100 and `truncated` says that more exist. The
-index is built on the first call and again on the first call after an update. It lists the
-IRIs that the store has seen, so one whose triples were all deleted can still appear. Labelled
-blank nodes are left out.
+With the `text` feature, call `complete` with a nonempty prefix, for example
+`{"prefix": "ali", "limit": 20}`. It searches IRIs used in default graph triples, excluding blank
+nodes. It matches the start of a full IRI, local name or `rdfs:label` / `skos:prefLabel` value
+using Unicode case folding. Each candidate gives the exact `iri`, folded `key` and `kind`
+(`iri`, `localName` or `label`). One IRI can match several times. Results are in key order.
+`limit` defaults to 20 and accepts 1 through 100. `truncated` indicates more matches.
+The first call after an update rebuilds the index, so deletions take effect too.
 
 The pod server (`SolidMcpServer`) offers neither: both count or list over the whole store,
 which would disclose documents that the session may not read.

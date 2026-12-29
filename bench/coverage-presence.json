@@ -85,6 +85,10 @@
       "had_integration_dir": false,
       "min_tests": 115
     },
+    "sparq-fedplan-wasm": {
+      "had_integration_dir": true,
+      "min_tests": 6
+    },
     "sparq-forms": {
       "had_integration_dir": true,
       "min_tests": 44,
