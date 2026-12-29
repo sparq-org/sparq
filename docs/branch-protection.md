@@ -104,7 +104,7 @@ authentication / authorisation / access-control / policy surface (`sparq-lws-aut
 with no carve-out** — `sparq-lws-core`, `sparq-solid`, `sparq-server`, every other
 `sparq-lws-*` crate, `sparq-lws-crypt`, `sparq-lws-blob-fs` and `sparq-e2ee-ng`); the
 format decoders and network transports that parse untrusted bytes (`sparq-hdt`,
-`sparq-parse`, `sparq-jsonld`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
+`sparq-parse`, `sparq-jsonld`, `sparq-n3-patch`, `sparq-shaclc`, `sparq-terse`, `sparq-http3`,
 `sparq-fedclient`, `sparq-serve`, `sparq-mcp`); the ZK and proof estate
 (`sparq-zk*`, `sparq-zkrdf`, `sparq-merkle-suite`, `sparq-vc`, `sparq-canon`,
 `sparq-query-protocol`, `sparq-mpc`). Every entry is a crate directory, so each one
