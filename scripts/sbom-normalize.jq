@@ -179,6 +179,9 @@ def derive_supplier($author):
     elif (($ref | test("^path\\+file://.*/proof-methods/(disclosed|tee)#"))
           and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    elif (($ref | test("^path\\+file://.*/proof-methods/tee/vbs/(host|request|enclave-std)#"))
+          and (.name | test("^sparq[-_]vcq[-_]tee[-_]vbs([-_](request|enclave[-_]std))?$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/answers#"))
           and (.name | test("^sparq[-_](zk[-_]answers|vcq[-_]tee[-_]cs)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
