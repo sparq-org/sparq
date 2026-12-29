@@ -461,7 +461,8 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
         };
     }
 
-    let auth_id = format!("<{}#wac-auth>", row.resource_uri);
+    // Named inside the ACL document, which may describe only its own nodes.
+    let auth_id = format!("<{}.acl#wac-auth>", row.resource_uri);
     let resource = format!("<{}>", row.resource_uri);
     let mut triples: Vec<String> = Vec::new();
     let mut expressibility = Expressibility::Native;
@@ -581,10 +582,10 @@ pub fn compile_wac(row: &IntentRow) -> CompiledPolicy {
 ///
 /// ```text
 /// <resource.acr> acp:accessControl  <resource.acr#c>        # or memberAccessControl
-/// <resource.acr#c> acp:apply        <resource#acp-policy>
-/// <resource#acp-policy> acp:allow   acl:Read                 # note: acl:, NOT acp:
-/// <resource#acp-policy> acp:anyOf   <resource#acp-matcher>
-/// <resource#acp-matcher> acp:agent  <principal>
+/// <resource.acr#c> acp:apply        <resource.acr#acp-policy>
+/// <resource.acr#acp-policy> acp:allow   acl:Read                 # note: acl:, NOT acp:
+/// <resource.acr#acp-policy> acp:anyOf   <resource.acr#acp-matcher>
+/// <resource.acr#acp-matcher> acp:agent  <principal>
 /// ```
 ///
 /// **Mode IRIs** — the engine (rules/acp-c.n3) maps modes via
@@ -655,14 +656,14 @@ pub fn compile_acp(row: &IntentRow, group_members: &[String]) -> CompiledPolicy 
     let frag = format!("acp-{h:08x}");
 
     let acr_iri = format!("{}.acr", row.resource_uri);
-    let policy_id = format!("<{}#{frag}-pol>", row.resource_uri);
+    let policy_id = format!("<{acr_iri}#{frag}-pol>");
     let acr = format!("<{acr_iri}>");
     let ac_node = format!("<{acr_iri}#{frag}-c>");
-    let matcher_id = format!("<{}#{frag}-m>", row.resource_uri);
+    let matcher_id = format!("<{acr_iri}#{frag}-m>");
     let mut triples: Vec<String> = Vec::new();
     let mut expressibility = Expressibility::Native;
 
-    // rdf:type acp:Policy — first triple so derive_acl_graph can extract the base IRI.
+    // rdf:type acp:Policy — first triple so derive_acl_graph can read the document IRI.
     triples.push(format!(
         "{policy_id} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/solid/acp#Policy> ."
     ));
