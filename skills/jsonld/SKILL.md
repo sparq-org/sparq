@@ -1,6 +1,6 @@
 ---
 name: jsonld
-description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld[-compact] --context`; CLI framing is planned, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
+description: Parse, expand, flatten, compact, and frame W3C JSON-LD 1.1 with sparq — the native document-level pipeline in the `sparq-jsonld` crate (expand/flatten/compact/frame/toRdf/fromRdf over a JSON AST, deny-by-default document loader) and how each surface exposes it (native CLI `dump … jsonld-compact --context` / `jsonld-framed --frame`, Python `Graph.serialize` and `sparq.expand/compact/flatten/frame`, the HTTP server's `application/ld+json` content-negotiation, the Solid/LWS server's profile-aware expanded/compacted negotiation, the wasm `serializeCompact`, the engine's RDF-first writer matrix). Use when converting JSON-LD document forms, choosing a surface, or reasoning about the honest conformance / remote-loading posture.
 license: MIT
 metadata:
   version: "0.1.0"
@@ -28,9 +28,14 @@ JSON-LD document processing, RDF writing and Graph ingest are distinct surfaces:
    `jsonld-compact` and "what `sparq_jsonld::compact` produces" are the same code. The
    `JsonLdForm::{Expanded, Flattened, Compacted}` writer (the prefix-only `@context` form) is
    still the engine's own, so this skill says which is which for every surface.
-3. **Graph JSON-LD ingest** — `sparq-core` uses oxjsonld when loading JSON-LD.
-   It does not call native `sparq_jsonld::to_rdf`; the native API conformance count
-   does not describe `Graph::load_*(..., "jsonld")` behavior.
+3. **Graph JSON-LD ingest** — `Graph::load_str`, `load_file`, `load_dataset` and their variants
+   run the native conversion, with random labels for unlabelled blank nodes. So do the CLI
+   and the server, for files too. They refuse remote contexts, unless `Graph::load_jsonld_with_loader` gives
+   them a `DocumentLoader`. A string with a language and a base direction becomes an RDF 1.2
+   `rdf:dirLangString`. `Graph::load_reader` reads the
+   whole document first. The conversion's own limits apply to every loader: nesting and chains
+   of term definitions of about 128, context work, memory for very many small values, and the
+   text that the quads repeat (`rdf_text`). `JsonLdError::limit_message()` names the limit that a document passed.
 
 ## Native pipeline — the `sparq-jsonld` crate
 
@@ -50,10 +55,11 @@ link. Compaction can still reuse matching scopes within a call. The existing
 root context cache works with either setting.
 
 The value type is the crate's own tiny `Json` AST (no `serde_json`). Parse with
-`Json::parse(&str)`, render with `value.write(&mut String)`. `Json::parse` rejects arrays
+`Json::parse(&str)`, render with `value.write(&mut String)`; `json::write_string(&str, &mut String)`
+appends one quoted JSON string without building a value. `Json::parse` rejects arrays
 and objects nested deeper than `json::MAX_DEPTH` with a `JsonParseError`, so the recursive
-walks over a parsed value stay within the stack. Before handing untrusted bytes to a JSON-LD
-processor that recurses (such as `oxjsonld`), run `untrusted::check_untrusted_jsonld(bytes)`:
+walks over a parsed value stay within the stack. The crate's own processor
+bounds itself. Before handing untrusted bytes to another that recurses (such as `oxjsonld`), run `untrusted::check_untrusted_jsonld(bytes)`:
 an iterative check that refuses, with a `JsonParseError` instead of a stack overflow, arrays
 and objects nested more than `json::MAX_UNTRUSTED_NESTING` (128) deep and term definitions in
 a `@context` that chain more than 128 long (`{"t0": "t1:x", "t1": "t2:x", …}`), a `@context`
@@ -69,8 +75,8 @@ TriG, N-Triples, N-Quads and N3. The check returns a `RecursionCost`; when remot
 check each and add their `total()`s, and check the document with
 `check_untrusted_jsonld_with_contexts`, which takes the context documents too.
 `json::check_nesting` / `json::NestingCheck` check nesting alone, the latter over input that
-arrives in pieces. The `sparq-core` JSON-LD loaders, the Solid/LWS server and the wasm
-`loadJsonLdWithContexts` run it on every JSON-LD document.
+arrives in pieces. The Solid/LWS server runs it on every JSON-LD document. The
+`sparq-core` loaders, and with them the wasm ones, use this crate's processor and its limits instead.
 
 ### The four operations
 
@@ -164,7 +170,7 @@ JSON literals and scalar values. `rdf_direction` supports both direction encodin
 `produce_generalized_rdf` defaults to false and enables blank-node predicates when true.
 Blank-node subjects, objects, types and ordinary/reverse predicates share the same
 identifier issuer, preserving their identity when relabeled.
-The CLI/server and `Graph::load_str(doc, "jsonld")` continue to use oxjsonld.
+`Graph::load_str(doc, "jsonld")` runs the same conversion.
 
 To bound conversion, pass a `ToRdfLimits` value as the final argument to
 `to_rdf_with_limits`. The ordinary `to_rdf` call uses `ToRdfLimits::default()`.
@@ -177,25 +183,43 @@ let limits = ToRdfLimits { max_quads: 4096, ..Default::default() };
 let quads = to_rdf_with_limits(&input, &options, &NoopLoader, limits)?;
 ```
 
-The defaults bound input container depth to 64, context work and emitted quads
-to `1 << 22` each, and each payload stage to `256 << 20` bytes. The processor's
+The defaults bound input container depth to 64, context work to `1 << 24`, emitted
+quads to `1 << 22`, and each payload stage to `256 << 20` bytes. The processor's
 recursion and context ceilings still apply when callers raise limits.
-`max_context_work` charges term definitions and table copies, including cached
-context applications. `max_bytes` counts keys and scalar bytes plus one per JSON
-value, with separate allowances for input (including the expansion context,
-base and loader bodies), expansion and RDF term text. Expansion counts each
-retained property name once per object, even when aliases merge. An `@index`
-map that adds the same index to several items pays for each copy. During expansion,
-the processor counts retained value objects, graph wrappers and list wrappers.
-If a loader validates a response with `expand` or `to_rdf`, that temporary
-expansion uses none of the caller's expanded byte allowance. Context work
-remains shared, including cache hits. The returned body still counts against
-the caller's input byte and depth limits.
-These logical limits exclude allocator overhead. Bound raw input before calling `Json::parse`.
-Exhaustion returns a `JsonLdError` with the `ContextOverflow` code and a
-diagnostic, including when loading a scoped context. The dataset is discarded.
-Errors returned by a context loader keep the usual context error mapping
-regardless of their diagnostic text.
+`ToRdfLimits::for_input_len(len)`, which the Graph loaders use, instead grows with the
+document: it refuses none for its size alone, but still one whose contexts expand it far
+beyond that, one that applies a large context, or the scoped contexts of its terms, in very
+many different ways, and a large one that is little else than tiny values.
+`max_context_work` charges term definitions (four each), copies of a term table (one for
+every four terms) and the longer IRIs that contexts build or references resolve to. A
+conversion applies a context once however many nodes use it on the same active context,
+unless it has too many to remember. `max_memory`, which only `for_input_len` sets, estimates
+the memory of the input, its expansion and the term definitions in use, one item at a time
+if the document is read item by item. `max_bytes` counts keys and scalar bytes plus one per
+JSON value, with separate allowances for input (including the expansion context, base and
+loader bodies, each URL once), expansion and RDF term text. Expansion counts each retained
+property name once per object, even when aliases merge. An `@index` map that adds the same
+index to several items pays for each copy. During expansion, the processor counts retained
+value objects, graph wrappers and list wrappers. If a loader validates a response with
+`expand` or `to_rdf`, that temporary expansion uses none of the caller's expanded byte
+allowance. Context work remains shared. The returned body still counts against the caller's
+input byte and depth limits. These logical limits exclude allocator overhead. Bound raw
+input before calling `Json::parse`. Exhaustion returns a `JsonLdError` with the
+`ContextOverflow` code and a diagnostic, including when loading a scoped context. The
+dataset is discarded. Errors returned by a context loader keep the usual context error
+mapping regardless of their diagnostic text.
+
+To load a store without an intermediate `Vec<RdfQuad>`, implement `to_rdf::RdfSink`
+and call `to_rdf_sink(&input, &options, &loader, limits, &mut sink)`. The sink makes
+its own term for each IRI, blank node and literal, keeps the document's blank-node
+labels (any string, so check them) apart from fresh ones, and receives the quads as the
+document is walked, those of a nested node before the quad that links to it. It must
+tolerate a repeated quad, and must discard what it holds if the call fails.
+`to_rdf_sink_str` takes the document's text instead, and holds one item at a time of a
+top-level array, or of the `@graph` array in an object with only a `@context` before it. The
+sink gets the quads of the items before a mistake in the JSON, too. If the sink keeps each term once, set `RdfSink::INTERNS`: then
+`max_bytes` counts the input and the expanded document, but not the terms of every quad.
+A sink that returns `true` from `stopped` ends the conversion with an error after that quad.
 
 For compacted flattening, call
 `flatten::flatten_with_context(&input, Some(&context), &options, &loader)`.
@@ -224,6 +248,15 @@ confusion in JSON-LD 1.1 mode is checked only after term, vocabulary and compact
 selection fail, before base-relative compaction. JSON-LD 1.0 compatibility mode
 retains the legacy behavior without that error, including a property whose IRI
 spelling becomes a compact IRI under a frame's context.
+
+Compaction keeps the data where the recommendation would change it: a value whose
+`@direction` a `@language` container cannot give back uses another term or the full IRI,
+and an IRI that no relative reference resolves back to stays absolute. The same holds for
+what a `@json` or `@list` term would read differently, such as a second JSON literal or a
+list with an `@index`. A `@json` term takes its whole value as one JSON literal, whatever its
+`@container`; under a map container, where some other processors read an object as a map,
+compaction gives an object literal another term. Where the full IRI is itself a term whose `@container` or `@json` type
+can read the value differently, compaction fails with `invalid set or list object`.
 
 ### Document loading is deny-by-default
 
@@ -282,30 +315,35 @@ exception, `sq-oy1f.4`), so JSON-LD read/write works out of the box; drop it wit
 #           | jsonld[-expanded|-flattened|-compacted]
 #           | jsonld-pretty[-expanded|-flattened|-compacted]
 #           | jsonld-compact[-pretty]   (FULL W3C Compaction; needs --context <ctx.jsonld>)
+#           | jsonld-framed[-pretty]    (W3C Framing; needs --frame <frame.jsonld>)
 sparq-cli dump data.ttl turtle jsonld-flattened
 sparq-cli dump data.ttl turtle jsonld-compact --context ctx.jsonld
+sparq-cli dump data.ttl turtle jsonld-framed --frame frame.jsonld
 ```
 
 Bare `jsonld` == `jsonld-expanded`. `jsonld-compacted` is the *light* prefix-only
 `@context` (CURIE abbreviation); `jsonld-compact --context` runs the **full** W3C
-Compaction Algorithm against your own context. Framing on the CLI (`jsonld-framed
---frame`) is planned (`sq-oy1f.42`), not yet a CLI out-format.
+Compaction Algorithm against your own context, and `jsonld-framed --frame` runs Framing.
+Both exit 1 with the specification's error code when the context or frame is rejected.
+`--jsonld-base`, `--rdf-direction` and the opt-in `--allow-remote-contexts` set the
+processor options; see `skills/cli/SKILL.md`.
 
 ### HTTP server (`sparq-server`, `jsonld` default-on)
 
 The server negotiates `application/ld+json` (gated on the `jsonld` feature, which the
 server default build enables). A CONSTRUCT/DESCRIBE or Graph Store read requested as
-`application/ld+json` returns the engine's **flattened** JSON-LD serialisation — that is
-the only verified wire form today. Profile-parameterised negotiation for the expanded /
-compacted / framed forms (`Accept: application/ld+json;profile=…`) is planned
-(`sq-oy1f.34`); it is **not** a current server capability. See
-`skills/http-server/SKILL.md` for content negotiation generally.
+`application/ld+json` returns the engine's **flattened** JSON-LD serialisation. A
+`profile` on the range (`Accept: application/ld+json;profile="http://www.w3.org/ns/json-ld#…"`)
+selects `expanded`, `flattened`, `compacted` or `framed` instead. The context and frame come
+from the request's `Link` headers and resolve only to files the operator supplied with
+`--jsonld-document IRI PATH`; the server never fetches one. See "Document forms" in
+`skills/http-server/SKILL.md`.
 
 ### Solid/LWS server (`sparq-lws-core`, experimental)
 
 The experimental Solid/LDP server serialises RDF resource reads through the
 vendored oxjsonld writer (neither the native pipeline nor the engine writer) and —
-unlike `sparq-server` — already honours the JSON-LD `profile` media-type parameter on
+like `sparq-server` — honours the JSON-LD `profile` media-type parameter on
 an explicit `Accept: application/ld+json;profile="…"` range, for the LDP and identity
 read paths. The honoured profile is echoed back quoted in the response `Content-Type`
 (`NegotiatedFormat::content_type`; `JsonLdProfileParam::iri` pins the canonical IRIs).
@@ -325,27 +363,32 @@ The lean wasm bundle keeps JSON-LD **opt-in** (the `jsonld` / `serialize-rdf` ca
 features on `sparq-wasm`) so the default browser byte-floor stays small. When built with
 it, the wasm `Store` exposes `serializeCompact(context, pretty, indent?)` — byte-identical
 to the engine's `graph_to_jsonld_compact`. The expanded / flattened / compacted forms
-come from the engine writer via the store's serialize methods; a wasm `serializeFramed`
-is **not** implemented (`sq-oy1f.44`). See `skills/javascript-wasm/SKILL.md`.
+come from the engine writer via the store's serialize methods.
+`serializeFramed(frame, pretty, indent?, documentLoader?)` frames the store and throws the
+specification's error for a rejected frame. Remote contexts are answered only by the
+caller's synchronous `documentLoader`. See `skills/javascript-wasm/SKILL.md`.
 
-### Python (`sparq-rdf`, JSON-LD ingest default-on)
+### Python (`sparq-rdf`, JSON-LD default-on)
 
-The Python wheel enables JSON-LD **ingest** by default (`sq-oy1f.20`); the document-form
-**output** operations are not yet a Python surface (`sq-oy1f.43`).
+The Python wheel reads and writes JSON-LD by default. `Graph.serialize(format=…)` takes the
+CLI's out-format names, with `context=` and `frame=` as Python values. `sparq.expand`,
+`sparq.compact`, `sparq.flatten` and `sparq.frame` transform JSON-LD documents with pyld's
+signatures and option names. They fetch nothing unless `options["documentLoader"]` is given.
+See `skills/python/SKILL.md`.
 
 ## Honest conformance status
 
 sparq drives the official `w3c/json-ld-api` and the separate `w3c/json-ld-framing`
-suites through eight API ratcheted lanes plus a separate Graph ingest ratchet.
+suites through eight ratcheted lanes.
 Floors are measured minimum pass counts at the pinned revision and may only rise.
 The JSON-LD EARL report measures JSON-LD 1.1 API operations via `sparq-jsonld`
-(expand, compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph JSON-LD
-ingest uses oxjsonld and is not what EARL measures. These counts do not measure
+(expand, compact, flatten, frame, toRdf, fromRdf). `sparq-core`'s Graph loaders run the
+same conversion. These counts do not measure
 HTTP negotiation, CLI flags, Python bindings, or wasm bundle contents.
 
 | Lane | Measured floor | Oracle |
 | ---- | -------------: | ------ |
-| toRdf | 454 / 467 | native RDF dataset comparison for 1.1; legacy oxjsonld for 1.0-only |
+| toRdf | 460 / 467 | native RDF dataset comparison, which each entry's load into a Graph must equal |
 | fromRdf | 52 / 53 | native document comparison + RDF round-trip |
 | expand | 381 / 385 | native document comparison |
 | flatten | 55 / 58 | native document comparison, including context and negative cases |
@@ -353,17 +396,10 @@ HTTP negotiation, CLI flags, Python bindings, or wasm bundle contents.
 | frame | 92 / 92 | native normative document comparison |
 | html | 49 / 50 | native expand/compact/flatten/toRdf with HTML/XHTML extraction |
 | remote-doc | 18 / 18 | native expansion through virtual manifest responses |
-| toRdf-ingest (excluded from EARL) | 429 / 467 | Graph acceptance + oxjsonld canonical dataset; base only; rejection-only negatives |
 
-`TOTAL toRdf-ingest 429 38 0` covers the same 467 toRdf manifest entries, with a
-pass floor of 429 and failure ceiling of 38. It passes the raw input and base to
-`parse_jsonld_dataset`: Graph must accept the input, then oxjsonld supplies the
-canonical dataset preserving named graphs. Unsupported options and remote loading
-are not emulated. All entries execute, including generalized-RDF cases that the
-oxrdf dataset model cannot represent. Negative cases check rejection without an
-exact W3C error code. This ratchet never contributes EARL assertions. The native
-toRdf lane's 454 passes include legacy 1.0-only compatibility entries; its EARL
-subset is 448 / 448, within the API report's 1295 / 1296 applicable entries.
+The Graph comparison gives the processor the raw input and base only, as the loader has no
+options and refuses remote contexts. The toRdf lane's 460 passes include legacy 1.0-only
+entries, which run in the processor's 1.0 mode; its EARL subset is 448 / 448, within the API report's 1295 / 1296 applicable entries.
 
 The authoritative constants are in `crates/sparq-conformance/src/floors/`.
 EARL excludes only JSON-LD 1.0-only entries. All other unexecuted entries fail;

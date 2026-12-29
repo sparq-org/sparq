@@ -66,6 +66,9 @@ fn record(kind: &str) -> Value {
         "build_commit": option_env!("SPARQ_BENCH_BUILD_COMMIT"),
         "build_dirty": build_dirty,
         "image_id": image_id,
+        "method": METHOD,
+        "relation_version": RELATION_VERSION,
+        "wire_version": auth::VERSION,
         "dev_mode": false,
     })
 }
@@ -126,7 +129,7 @@ fn witness(
     let policy = Policy::new(vec![AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: key().verifying_key().to_bytes(),
+        public_key: key().verifying_key().to_bytes().to_vec(),
     }])
     .with_cryptosuite(suite)
     .with_signature_mode(mode);
@@ -208,17 +211,68 @@ fn expected(case: &MatchedCase, n: usize) -> Value {
     }
 }
 
-fn comparable_result(result: &CanonicalResult) -> Value {
+pub(super) fn expected_answer(set: &str, id: &str, input: &Witness) -> Option<Value> {
+    if set == "main" {
+        Some(expected_payment(id, input.dataset.credentials.len()))
+    } else {
+        coverage::expected(id, input)
+    }
+}
+
+fn expected_payment(id: &str, n: usize) -> Value {
+    if let Some(case) = MATCHED.iter().find(|case| case.fixture == id) {
+        return expected(case, n);
+    }
+    match id {
+        "q3-construct-amounts" => {
+            let mut lines = Vec::new();
+            for index in 0..n {
+                let segment = if index == 0 {
+                    String::new()
+                } else {
+                    format!("{index}/")
+                };
+                for (month, amount) in [("06", "1250.00"), ("07", "1250.00"), ("08", "1310.50")] {
+                    lines.push(format!("<https://bank.example/payments/{segment}2026-{month}> <https://bank.example/vocab#amount> \"{amount}\"^^<{XSD}decimal> .\n"));
+                }
+            }
+            lines.sort();
+            json!({"ntriples": lines.concat()})
+        }
+        "q5-string-filter" => {
+            json!({"variables": ["p"], "rows": [["<https://bank.example/payments/2026-07>"]]})
+        }
+        #[cfg(test)]
+        "native-fixture" => json!({"boolean": true}),
+        _ => panic!("unknown payment fixture: {id}"),
+    }
+}
+
+pub(super) fn comparable_result(result: &CanonicalResult) -> Value {
     match result {
         CanonicalResult::Ask(value) => json!({"boolean": value}),
         CanonicalResult::Select {
-            variables, rows, ..
+            variables,
+            rows,
+            order,
         } => {
             let mut rows = rows.clone();
-            rows.sort();
+            // The canonicalizer can number the result's blank nodes in any
+            // order. Compare distinct identities independently of those labels.
+            let mut labels = std::collections::BTreeMap::new();
+            for term in rows.iter_mut().flatten().flatten() {
+                if term.starts_with("_:") {
+                    let next = labels.len();
+                    let index = labels.entry(term.clone()).or_insert(next);
+                    *term = format!("_:blank{index}");
+                }
+            }
+            if *order == sparq_proved_evaluator_model::RowOrder::Bag {
+                rows.sort();
+            }
             json!({"variables": variables, "rows": rows})
         }
-        result => json!(result),
+        CanonicalResult::Graph { ntriples } => json!({"ntriples": ntriples}),
     }
 }
 
@@ -431,7 +485,7 @@ fn matched_configuration(
         "statements_per_credential": credentials.first().map(|credential| credential.document.lines().count()),
         "suite": suite.name(),
         "mode": mode.as_str(),
-        "match_notes": "The signed RDF claims are identical as quad sets per credential. The circuit signs a Poseidon2 commitment with a Schnorr key and uses the bank #key-1 verification method, urn:proof, and a plain schnorr-poseidon2-merkle-2026 cryptosuite literal. RDFC signs the canonical document and proof configuration with a pinned Ed25519 did:key and uses a blank proof node, a typed eddsa-rdfc-2022 cryptosuite literal, DataIntegrityProof type and assertionMethod purpose. The issuer IRI and created value agree. The circuit derives verified-issuer triples from trust evidence that these queries never read.",
+        "match_notes": "The signed claims agree as quad sets. Both proof configurations use a blank proof node, DataIntegrityProof type, typed cryptosuite, assertionMethod purpose and the same creation time. The circuit uses schnorr-poseidon2-merkle-2026 with the bank #key-1 method. The zkVM uses eddsa-rdfc-2022 with an Ed25519 did:key. These queries read the default graph and never read the verified issuer graph.",
         "signed_claims_nquads": credentials.iter().map(|credential| &credential.document).collect::<Vec<_>>(),
         "credential_proof_config_nquads": credentials.first().map(|credential| &credential.proof_config),
         "expected_result": expected,
@@ -469,6 +523,7 @@ fn matched_configuration(
         }
         Err(error) => Some(Failure::new("native", "native_rejection", error.0)),
     };
+    record["answer_matches"] = json!(failure.is_none());
     for repetition in 1..=args.prove {
         if failure.is_some() {
             break;
@@ -477,9 +532,10 @@ fn matched_configuration(
             |(answer, request, mut sample)| {
                 let (journal, timing) = verify(&answer, &request, guest)?;
                 if comparable_result(&journal.result) != expected
-                    || native
-                        .as_ref()
-                        .is_ok_and(|oracle| journal.dataset_commitment != oracle.dataset_commitment)
+                    || !native.as_ref().is_ok_and(|oracle| {
+                        journal.result == oracle.result
+                            && journal.dataset_commitment == oracle.dataset_commitment
+                    })
                 {
                     return Err(Failure::new(
                         "verify",
@@ -514,6 +570,9 @@ fn matched_configuration(
             },
         );
         if let Err(error) = result {
+            if error.reason == "answer_mismatch" {
+                record["answer_matches"] = json!(false);
+            }
             failure = Some(error);
         }
     }

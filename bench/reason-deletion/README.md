@@ -19,13 +19,10 @@ deletion is orders of magnitude cheaper than from-scratch across every tier, so 
 FBF-style over-deletion optimization is warranted** — the counting design already avoids the
 cost FBF was invented to remove. The one residual cost axis is the *full-rebuild fallbacks*
 (TBox / guard-predicate / recursive-layer ownership-transfer deltas), tracked as follow-up
-bead `sq-6tykl.6`. Of those, the N3 **recursive-layer ownership transfer** is now settled by
-targeted local re-derivation instead of a rebuild — the affected layer's own local fixpoint
-decides the base↔layer hand-off, so it costs at most one layer recompute (already paid in that
-round) rather than a from-scratch closure, and nothing at all when the assertion contributes no
-delta and the hand-off defers to the next recompute of that layer (an inert interim state, see
-the note in `crates/sparq-reason/src/incremental.rs`); the TBox and guard-predicate axes remain
-open. The
+bead `sq-6tykl.6`. The N3 axes are closed: a guard-predicate delta is maintained like any other
+(GH #2895), and a recursive layer is maintained by delete-and-rederive, under which an ownership
+transfer is a hand-off that leaves the closure alone (see the notes in
+`crates/sparq-reason/src/incremental.rs`). The TBox axis remains open. The
 re-derivation correctness invariant itself is guarded in-crate by
 `crates/sparq-reason/tests/incremental_deletion_heavy.rs`, and the transfer's incrementality
 by `incremental_n3_prop::ownership_transfer_deltas_stay_incremental_and_match_from_scratch`.
@@ -40,7 +37,7 @@ REASONDEL_TIERS="small medium large" bash bench/reason-deletion/run.sh   # + nig
 1. `gen.sh <units>` → a deterministic LUBM-class synthetic ABox (`gen_reason_deletion.py`;
    1 unit = 1 athlete + 1 result = 8 triples; shared teams/games/events scale
    sub-linearly, like LUBM's departments-per-university).
-2. The **existing, unmodified** driver
+2. The benchmark driver
    `crates/sparq-reason/examples/incremental_olympics_bench.rs` runs on that corpus. The
    driver itself performs the randomized (fixed-seed xorshift) insert/delete batches over
    three workloads — RDFS (`MaterializedGraph`), OWL 2 RL mono + fixpoint
@@ -74,13 +71,10 @@ geometry (fixture constants), not measured performance.
   domain/range/subPropertyOf/inverseOf-typed properties) bound to the vocabulary the
   driver's TBox actually ranges over, so the closure is materially larger than the ABox
   and deletion has real re-derivation work.
-- **Round tier sizes (`sq-x58ow` fixed):** the driver's delete-sampler now mirrors
-  `MaterializedOwlGraph::triggers_rebuild` — it excludes the six TBox *predicates* AND
-  axiom-typing triples (`p == rdf:type` && an axiom-class object such as
-  `owl:TransitiveProperty`) AND occurrence-guarded ids — so no ABox delta can ever
-  spuriously take the rebuild path. Tier unit counts are therefore round (`3000`, not the
-  old draw-safe `3020`); the closure fixtures in `expected.tsv` are re-validated for the
-  new sizes.
+- **ABox sampling.** Before timing a batch, the driver deletes each candidate from
+  a separate single-triple OWL graph. It skips any deletion that increments the
+  reasoner's rebuild counter. The same rule applies to both workloads, including
+  axiom declarations and guarded identifiers in any triple position.
 - **Timing scope:** delta timings are single-shot (the driver measures one batch per
   size) and machine-dependent — comparative claims belong in envelope-carrying gathers
   on a quiet box, per `bench/CATALOG.md`. The RDFox/GraphDB competitor comparison is the

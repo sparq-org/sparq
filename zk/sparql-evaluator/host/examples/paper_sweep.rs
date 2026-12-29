@@ -51,12 +51,14 @@ mod scoped;
 use std::path::{Path, PathBuf};
 use std::{hint::black_box, time::Instant};
 
+// The method revision is independent of the request and journal wire version.
+const RELATION_VERSION: u32 = 6;
+const METHOD: &str = "urn:sparq:vcq:method:risc0-authenticated-rdf:v6";
 const TEST1_SECRET: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 const ISSUER: &str = "https://issuer.example/sweep";
 const VM: &str = "https://issuer.example/sweep#key-1";
 const PAYMENT_ISSUER: &str = "https://bank.example/issuers/1";
-const PAYMENT_VM: &str =
-    "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw#z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
+const PAYMENT_VM: &str = "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw#z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
 const SESSION_LIMIT: u64 = 1 << 25;
 /// The V6 guest's abort text as the pinned SDK renders it.
 const GUEST_ABORT: &str = "Guest panicked: bounded authenticated-RDF relation rejected";
@@ -119,13 +121,40 @@ fn args() -> Args {
             "--size" => args.size = Some(value().parse().expect("--size Q")),
             "--blank-free" => args.blank_free = true,
             "--reps" => args.reps = Some(value().parse().expect("--reps N")),
-            "--timeout-seconds" => args.timeout_seconds = Some(value().parse().expect("--timeout-seconds N")),
+            "--timeout-seconds" => {
+                args.timeout_seconds = Some(value().parse().expect("--timeout-seconds N"))
+            }
             "--retain" => args.retain = Some(value().into()),
             "--proof-dir" => args.proof_dir = Some(value().into()),
             other => panic!("unknown argument {other}"),
         }
     }
-    assert!(!args.phases || cfg!(feature = "phase-cycles"), "--phases needs the phase-cycles feature");
+    assert!(
+        matches!(
+            args.set.as_str(),
+            "main"
+                | "sweep"
+                | "determinism"
+                | "scoped"
+                | "matched"
+                | "roles"
+                | "coverage"
+                | "identity"
+        ),
+        "unknown --set"
+    );
+    assert!(
+        matches!(args.mode.as_deref(), None | Some("hidden" | "revealed")),
+        "--mode must be hidden or revealed"
+    );
+    assert!(
+        matches!(args.suite.as_deref(), None | Some("eddsa" | "merkle")),
+        "--suite must be eddsa or merkle"
+    );
+    assert!(
+        !args.phases || cfg!(feature = "phase-cycles"),
+        "--phases needs the phase-cycles feature"
+    );
     args
 }
 
@@ -155,9 +184,15 @@ fn proof_config(method: &str, suite: Cryptosuite) -> String {
 fn sweep_document(i: usize, size: usize, blank_free: bool) -> String {
     let vc = format!("<urn:vc:sweep{i}>");
     let p = format!("<did:example:person{i}>");
-    let holder = if blank_free { format!("<did:example:holder{i}>") } else { "_:holder".to_owned() };
+    let holder = if blank_free {
+        format!("<did:example:holder{i}>")
+    } else {
+        "_:holder".to_owned()
+    };
     let mut lines = vec![
-        format!("{vc} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{CRED}VerifiableCredential> ."),
+        format!(
+            "{vc} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{CRED}VerifiableCredential> ."
+        ),
         format!("{vc} <{CRED}issuer> <{ISSUER}> ."),
         format!("{vc} <{CRED}credentialSubject> {p} ."),
         format!("{vc} <{CRED}credentialSubject> {holder} ."),
@@ -165,17 +200,28 @@ fn sweep_document(i: usize, size: usize, blank_free: bool) -> String {
         format!("{p} <http://ex/name> \"Alice{i}\" ."),
         format!("{p} <http://ex/label> \"Bonjour\"@fr ."),
         format!("{p} <http://ex/age> \"{}\"^^<{XSD}integer> .", 30 + i),
-        format!("{p} <http://ex/balance> \"{}.50\"^^<{XSD}decimal> .", 1250 + i),
+        format!(
+            "{p} <http://ex/balance> \"{}.50\"^^<{XSD}decimal> .",
+            1250 + i
+        ),
         format!("{p} <http://ex/score> \"0.75\"^^<{XSD}double> ."),
-        format!("{p} <http://ex/since> \"2020-01-0{}T00:00:00Z\"^^<{XSD}dateTime> .", 1 + i % 9),
+        format!(
+            "{p} <http://ex/since> \"2020-01-0{}T00:00:00Z\"^^<{XSD}dateTime> .",
+            1 + i % 9
+        ),
         format!("{p} <http://ex/active> \"true\"^^<{XSD}boolean> ."),
         format!("{p} <http://ex/knows> <did:example:friend{i}_0> ."),
     ];
     for k in 0..6 {
-        lines.push(format!("<did:example:friend{i}_{k}> <http://ex/knows> <did:example:friend{i}_{}> .", k + 1));
+        lines.push(format!(
+            "<did:example:friend{i}_{k}> <http://ex/knows> <did:example:friend{i}_{}> .",
+            k + 1
+        ));
     }
     for k in 0..7 {
-        lines.push(format!("<did:example:friend{i}_{k}> <http://ex/name> \"Friend{i}_{k}\" ."));
+        lines.push(format!(
+            "<did:example:friend{i}_{k}> <http://ex/name> \"Friend{i}_{k}\" ."
+        ));
     }
     let mut tag = 0;
     while lines.len() < size {
@@ -187,8 +233,16 @@ fn sweep_document(i: usize, size: usize, blank_free: bool) -> String {
 
 /// The payment credential behind Q1–Q5 for subject `i`; `i = 0` is the recorded fixture.
 fn payment_document(i: usize) -> String {
-    let subject = if i == 0 { "did:example:abcdefgh".to_owned() } else { format!("did:example:customer{i}") };
-    let vc = if i == 0 { "urn:uuid:7d1c2b4e-6f0a-4c39-9a51-2b8e3f4d5a60".to_owned() } else { format!("urn:vc:payments{i}") };
+    let subject = if i == 0 {
+        "did:example:abcdefgh".to_owned()
+    } else {
+        format!("did:example:customer{i}")
+    };
+    let vc = if i == 0 {
+        "urn:uuid:7d1c2b4e-6f0a-4c39-9a51-2b8e3f4d5a60".to_owned()
+    } else {
+        format!("urn:vc:payments{i}")
+    };
     let bank = "https://bank.example/vocab#";
     let mut lines = Vec::new();
     for (month, amount) in [("06", "1250.00"), ("07", "1250.00"), ("08", "1310.50")] {
@@ -198,15 +252,25 @@ fn payment_document(i: usize) -> String {
             format!("https://bank.example/payments/{i}/2026-{month}")
         };
         lines.push(format!("<{subject}> <{bank}payment> <{payment}> ."));
-        lines.push(format!("<{payment}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{bank}Payment> ."));
-        lines.push(format!("<{payment}> <{bank}amount> \"{amount}\"^^<{XSD}decimal> ."));
-        lines.push(format!("<{payment}> <{bank}paymentStatus> <{bank}Settled> ."));
+        lines.push(format!(
+            "<{payment}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{bank}Payment> ."
+        ));
+        lines.push(format!(
+            "<{payment}> <{bank}amount> \"{amount}\"^^<{XSD}decimal> ."
+        ));
+        lines.push(format!(
+            "<{payment}> <{bank}paymentStatus> <{bank}Settled> ."
+        ));
     }
     lines.push(format!("<{vc}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{bank}PaymentHistoryCredential> ."));
-    lines.push(format!("<{vc}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{CRED}VerifiableCredential> ."));
+    lines.push(format!(
+        "<{vc}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{CRED}VerifiableCredential> ."
+    ));
     lines.push(format!("<{vc}> <{CRED}credentialSubject> <{subject}> ."));
     lines.push(format!("<{vc}> <{CRED}issuer> <{PAYMENT_ISSUER}> ."));
-    lines.push(format!("<{vc}> <{CRED}validFrom> \"2026-09-01T00:00:00Z\"^^<{XSD}dateTime> ."));
+    lines.push(format!(
+        "<{vc}> <{CRED}validFrom> \"2026-09-01T00:00:00Z\"^^<{XSD}dateTime> ."
+    ));
     lines.join("\n") + "\n"
 }
 
@@ -222,10 +286,6 @@ struct Config {
     mode: SignatureMode,
     n: usize,
     size: usize,
-}
-
-fn suite_name(suite: Cryptosuite) -> &'static str {
-    suite.name()
 }
 
 #[derive(Default)]
@@ -247,19 +307,32 @@ fn executor() -> ExternalProver {
 }
 
 fn input(witness: &Witness) -> Vec<u8> {
-    risc0_zkvm::serde::to_vec(witness).unwrap().into_iter().flat_map(u32::to_le_bytes).collect()
+    risc0_zkvm::serde::to_vec(witness)
+        .unwrap()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
 }
 
-fn execute(witness: &Witness, artifact: &[u8], stdout: Option<&mut Vec<u8>>) -> Result<Value, String> {
+fn execute(
+    witness: &Witness,
+    artifact: &[u8],
+    stdout: Option<&mut Vec<u8>>,
+) -> Result<Value, String> {
     let bytes = input(witness);
     let mut builder = ExecutorEnv::builder();
-    builder.session_limit(Some(SESSION_LIMIT)).segment_limit_po2(SEGMENT_LIMIT_PO2).write_slice(&bytes);
+    builder
+        .session_limit(Some(SESSION_LIMIT))
+        .segment_limit_po2(SEGMENT_LIMIT_PO2)
+        .write_slice(&bytes);
     if let Some(out) = stdout {
         builder.stdout(out);
     }
     let env = builder.build().map_err(|e| e.to_string())?;
     let start = Instant::now();
-    let session = executor().execute(env, artifact).map_err(|e| format!("{e:#}"))?;
+    let session = executor()
+        .execute(env, artifact)
+        .map_err(|e| format!("{e:#}"))?;
     let elapsed = start.elapsed().as_nanos();
     let journal: auth::Journal = session
         .journal
@@ -268,8 +341,14 @@ fn execute(witness: &Witness, artifact: &[u8], stdout: Option<&mut Vec<u8>>) -> 
     if journal.version != witness.request.version {
         return Err("authenticated RDF execution journal version differs from the request".into());
     }
+    // Actual guest output must equal the complete native sparq-engine journal.
+    // Keep the oracle outside the executor timer.
+    if auth::evaluate(witness).as_ref() != Ok(&journal) {
+        return Err("guest journal differs from native evaluation".into());
+    }
     Ok(json!({
-        "relation_version": journal.version,
+        "relation_version": RELATION_VERSION,
+        "wire_version": journal.version,
         "user_cycles": session.cycles(),
         "padded_cycles": session.segments.iter().map(|s| 1u64 << s.po2).sum::<u64>(),
         "segments": session.segments.len(),
@@ -285,9 +364,17 @@ fn execute(witness: &Witness, artifact: &[u8], stdout: Option<&mut Vec<u8>>) -> 
 #[cfg(feature = "phase-cycles")]
 fn phases(witness: &Witness) -> Result<(Value, Value), String> {
     let mut out = Vec::new();
-    let execution = execute(witness, sparq_proved_evaluator_methods::SPARQ_AUTHRDF_PHASES_GUEST_ELF, Some(&mut out))?;
-    let words: Vec<u32> = out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    let marks: Vec<(Option<auth::Phase>, u64)> = risc0_zkvm::serde::from_slice(&words).map_err(|e| e.to_string())?;
+    let execution = execute(
+        witness,
+        sparq_proved_evaluator_methods::SPARQ_AUTHRDF_PHASES_GUEST_ELF,
+        Some(&mut out),
+    )?;
+    let words: Vec<u32> = out
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let marks: Vec<(Option<auth::Phase>, u64)> =
+        risc0_zkvm::serde::from_slice(&words).map_err(|e| e.to_string())?;
     let mut totals = serde_json::Map::new();
     let mut previous = marks.first().map(|m| m.1).unwrap_or(0);
     totals.insert("input".into(), json!(previous));
@@ -303,6 +390,44 @@ fn phases(witness: &Witness) -> Result<(Value, Value), String> {
 #[cfg(not(feature = "phase-cycles"))]
 fn phases(_: &Witness) -> Result<(Value, Value), String> {
     unreachable!("checked in args()")
+}
+
+/// Apply both the public entry point and native admission. Preserve the specific
+/// host reason even if the evaluator checks the credential or query first.
+fn admission(
+    record: &mut Value,
+    witness: &Witness,
+    native: Result<auth::Journal, Rejected>,
+    run_guest: bool,
+) -> Option<auth::Journal> {
+    let profile = check_query_profile(&witness.request)
+        .err()
+        .map(|error| error.0);
+    record["query_profile"] = json!(profile.unwrap_or("accepted"));
+    let reason = match native {
+        Ok(journal) if profile.is_none() => {
+            record["admitted"] = json!(true);
+            return Some(journal);
+        }
+        Ok(_) => profile.expect("profile refusal"),
+        Err(error) => {
+            record["native_rejection"] = json!(error.0);
+            profile.unwrap_or(error.0)
+        }
+    };
+    record["admitted"] = json!(false);
+    record["status"] = json!("refused");
+    record["rejection"] = json!(reason);
+    if run_guest {
+        let outcome = execute(witness, guest_artifact(), None);
+        record["guest_aborted"] = json!(outcome.as_ref().is_err_and(|e| e.contains(GUEST_ABORT)));
+        match outcome {
+            Ok(execution) => record["execution"] = execution,
+            Err(error) if !error.contains(GUEST_ABORT) => record["guest_error"] = json!(error),
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 fn run(
@@ -399,7 +524,7 @@ fn run(
     .with_signature_mode(config.mode);
     let nonce: [u8; 32] = Sha256::digest(format!(
         "{id}:{}:{:?}:{}:{}",
-        suite_name(config.suite),
+        config.suite.name(),
         config.mode,
         config.n,
         config.size
@@ -423,7 +548,8 @@ fn run(
         "schema": "sparq.zk-paper-sweep.v3",
         "set": set,
         "id": id,
-        "suite": suite_name(config.suite),
+        "query": query,
+        "suite": config.suite.name(),
         "mode": config.mode.as_str(),
         "n": config.n,
         "statements_per_credential": statements,
@@ -440,7 +566,9 @@ fn run(
         "verifier_split_status": "not_measured_no_receipt",
         "credential_bytes": credential_bytes,
         "signature_bytes": 64,
-        "relation_version": request.version,
+        "method": METHOD,
+        "relation_version": RELATION_VERSION,
+        "wire_version": request.version,
         "proving_configuration": proving_configuration(),
     });
     if args.execute {
@@ -448,38 +576,29 @@ fn run(
         record["witness_sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
         record["artifact_sha256"] = json!(format!("{:x}", Sha256::digest(guest_artifact())));
     }
-    // The host query profile check that proving and verification apply; the guest
-    // is still executed below so the record also shows what the image itself does.
-    let profile = check_query_profile(&request);
-    record["query_profile"] = json!(profile.as_ref().map_or_else(|e| e.0, |()| "accepted"));
     let native_input = black_box(&witness);
     let start = Instant::now();
     let native = black_box(auth::evaluate(native_input));
     record["native_evaluate_ns"] = json!(start.elapsed().as_nanos());
-    record["native_evaluate_runs"] = native_baseline(&witness, &signed_messages, &presented).0;
-    let journal = match native {
-        Ok(journal) => journal,
-        Err(rejected) => {
-            record["admitted"] = json!(false);
-            record["rejection"] = json!(rejected.0);
-            if args.execute {
-                // Guest-level evidence: the production image must abort on it too.
-                let outcome = execute(&witness, guest_artifact(), None);
-                record["guest_aborted"] =
-                    json!(outcome.as_ref().is_err_and(|e| e.contains(GUEST_ABORT)));
-                match outcome {
-                    Ok(execution) => record["execution"] = execution,
-                    // Any other executor error (for example the session limit) is kept verbatim.
-                    Err(error) if !error.contains(GUEST_ABORT) => {
-                        record["guest_error"] = json!(error)
-                    }
-                    Err(_) => {}
-                }
-            }
-            return record;
-        }
+    let (runs, oracle) = native_baseline(&witness, &signed_messages, &presented);
+    record["native_evaluate_runs"] = runs;
+    assert_eq!(
+        native, oracle,
+        "native evaluation disagrees with the disclosed baseline"
+    );
+    let Some(journal) = admission(&mut record, &witness, native, args.execute) else {
+        return record;
     };
-    record["admitted"] = json!(true);
+    let result = evidence::comparable_result(&journal.result);
+    let expected = evidence::expected_answer(set, id, &witness);
+    record["result"] = result;
+    record["expected_answer"] = expected.unwrap_or(Value::Null);
+    record["answer_matches"] = json!(record["result"] == record["expected_answer"]);
+    if record["answer_matches"] != true {
+        record["status"] = json!("failed");
+        record["error"] = json!("native result differs from expected answer");
+        return record;
+    }
     if args.phases {
         let native_bytes: Vec<u8> = risc0_zkvm::serde::to_vec(&journal)
             .unwrap()
@@ -510,6 +629,11 @@ fn run(
     if args.execute {
         record["execution"] =
             execute(&witness, guest_artifact(), None).unwrap_or_else(|e| json!({"error": e}));
+        if record["execution"].get("error").is_some() {
+            record["status"] = json!("failed");
+            record["answer_matches"] = json!(false);
+            return record;
+        }
     }
     if args.phases {
         match phases(&witness) {
@@ -517,10 +641,14 @@ fn run(
                 record["phase_cycles"] = counts;
                 record["phase_execution"] = execution;
             }
-            Err(error) => record["phase_cycles"] = json!({"error": error}),
+            Err(error) => {
+                record["phase_cycles"] = json!({"error": error});
+                record["status"] = json!("failed");
+                return record;
+            }
         }
     }
-    if args.prove > 0 && profile.is_ok() {
+    if args.prove > 0 {
         let r0vm = PathBuf::from(std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH"));
         let mut runs = Vec::new();
         for attempt in 0..args.prove {
@@ -568,6 +696,15 @@ fn run(
         record["proofs"] = json!(runs);
         record["verifier_split_status"] = json!("measured");
     }
+    record["status"] = json!(if args.prove > 0 {
+        "verified"
+    } else if args.execute {
+        "executed"
+    } else if args.phases {
+        "phases"
+    } else {
+        "native"
+    });
     record
 }
 
@@ -619,8 +756,9 @@ fn native_baseline_repeated(
                 let ordered = order_signatures(&journal, signed_messages, signatures)?;
                 let inputs = black_box((&journal, request, ordered.as_slice()));
                 let start = Instant::now();
-                let verified =
-                    black_box(auth::check_revealed_signatures(inputs.0, inputs.1, inputs.2));
+                let verified = black_box(auth::check_revealed_signatures(
+                    inputs.0, inputs.1, inputs.2,
+                ));
                 detached_signature_ns = Some(start.elapsed().as_nanos());
                 verified?;
             }
@@ -638,6 +776,12 @@ fn native_baseline_repeated(
             "phase_ns": split,
             "detached_signature_ns": detached_signature_ns,
         }));
+        if let Some(previous) = &last {
+            assert_eq!(
+                previous, &result,
+                "inconsistent native baseline repetitions"
+            );
+        }
         last = Some(result);
     }
     (runs, last.expect("at least one baseline run"))
@@ -667,7 +811,9 @@ fn order_signatures(
 }
 
 fn receipt_json_len(presentation: &sparq_proved_evaluator::Presentation) -> usize {
-    serde_json::to_vec(&presentation.receipt).map(|b| b.len()).unwrap_or(0)
+    serde_json::to_vec(&presentation.receipt)
+        .map(|b| b.len())
+        .unwrap_or(0)
 }
 
 fn guest_artifact() -> &'static [u8] {
@@ -676,7 +822,10 @@ fn guest_artifact() -> &'static [u8] {
 
 fn main() {
     let args = args();
-    if matches!(args.set.as_str(), "matched" | "roles" | "coverage" | "identity") {
+    if matches!(
+        args.set.as_str(),
+        "matched" | "roles" | "coverage" | "identity"
+    ) {
         if let Err(error) = evidence::run(&args) {
             eprintln!("{error}");
             std::process::exit(1);
@@ -689,7 +838,7 @@ fn main() {
     )
     .expect("embedded V6 guest matches its pin");
     if args.set == "scoped" {
-        scoped::run_all(&args, &guest);
+        scoped::run_all(&args);
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/paper");
@@ -702,22 +851,48 @@ fn main() {
         names.sort();
         names
             .into_iter()
-            .map(|n| (n.trim_end_matches(".rq").to_owned(), std::fs::read_to_string(root.join(&n)).unwrap()))
+            .map(|n| {
+                (
+                    n.trim_end_matches(".rq").to_owned(),
+                    std::fs::read_to_string(root.join(&n)).unwrap(),
+                )
+            })
             .collect()
     } else {
-        let filename = if args.set == "determinism" { "determinism.json" } else { "sweep.json" };
-        let sweep: Value = serde_json::from_str(&std::fs::read_to_string(root.join(filename)).unwrap()).unwrap();
+        let filename = if args.set == "determinism" {
+            "determinism.json"
+        } else {
+            "sweep.json"
+        };
+        let sweep: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(filename)).unwrap()).unwrap();
         sweep["cases"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|c| (c["id"].as_str().unwrap().to_owned(), c["query"].as_str().unwrap().to_owned()))
+            .map(|c| {
+                (
+                    c["id"].as_str().unwrap().to_owned(),
+                    c["query"].as_str().unwrap().to_owned(),
+                )
+            })
             .collect()
     };
-    let suites = [("eddsa", Cryptosuite::EddsaRdfc2022), ("merkle", Cryptosuite::EddsaSha256Merkle2026)];
-    let modes = [("hidden", SignatureMode::Hidden), ("revealed", SignatureMode::Revealed)];
-    let (counts, sizes): (Vec<usize>, Vec<usize>) =
-        if args.set == "main" { (vec![1, 4], vec![16]) } else { (vec![1, 4], vec![32, 64]) };
+    let suites = [
+        ("eddsa", Cryptosuite::EddsaRdfc2022),
+        ("merkle", Cryptosuite::EddsaSha256Merkle2026),
+    ];
+    let modes = [
+        ("hidden", SignatureMode::Hidden),
+        ("revealed", SignatureMode::Revealed),
+    ];
+    let (counts, sizes): (Vec<usize>, Vec<usize>) = if args.set == "main" {
+        (vec![1, 4], vec![16])
+    } else {
+        (vec![1, 4], vec![32, 64])
+    };
+    let mut selected = false;
+    let mut failed = false;
     for (id, query) in &cases {
         if args.only.as_ref().is_some_and(|only| only != id) {
             continue;
@@ -738,20 +913,32 @@ fn main() {
                         if args.size.is_some_and(|only| only != size) {
                             continue;
                         }
+                        selected = true;
                         let record = run(
                             &args,
                             &args.set,
                             id,
                             query,
-                            &Config { suite, mode, n, size },
+                            &Config {
+                                suite,
+                                mode,
+                                n,
+                                size,
+                            },
                             &guest,
                             issue_with_message,
                         );
+                        failed |=
+                            record["status"] == "failed" || record.get("guest_error").is_some();
                         println!("{record}");
                     }
                 }
             }
         }
+    }
+    assert!(selected, "no matching paper_sweep configuration");
+    if failed {
+        std::process::exit(1);
     }
 }
 

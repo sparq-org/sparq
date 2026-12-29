@@ -137,6 +137,12 @@ def regenerate(args, record):
         or not metadata_path.is_file()
     ):
         raise ValueError("completed evidence differs from the declared case or image")
+    # The genuine driver also compares the complete guest journal to native
+    # sparq-engine evaluation. Check its hand-defined fixture before reporting.
+    record["expected_answer"] = details["expected"]
+    record["answer_matches"] = outcome["journal"]["result"] == details["expected"]
+    if not record["answer_matches"] or details["expected"] is None:
+        raise ValueError("receipt result differs from the declared fixture")
     record["receipt_verified"] = True
     record["presentation_accepted"] = outcome["protocol_accepted"]
     expected_acceptance = case != "select-bag-row-bound"
@@ -149,8 +155,7 @@ def regenerate(args, record):
             or rejection["phase"] != "Verify"
             or "vcq-released-rows" not in rejection["code"]
             or rejection["original_challenge_store_calls"] != 0
-            or rejection.get("underlying_v6_verified_with_test_nonces",
-                             rejection.get("underlying_v5_verified_with_test_nonces")) is not True
+            or rejection.get("underlying_v5_verified_with_test_nonces") is not True
         ):
             raise ValueError("the verified receipt did not reproduce the released-row refusal")
         record["presentation_rejection"] = rejection
@@ -161,7 +166,7 @@ def regenerate(args, record):
     record["dataset_commitment"] = outcome["journal"]["dataset_commitment"]
     record["receipt_sha256"] = completed["receipt_sha256"]
     record["journal_sha256"] = completed["journal_sha256"]
-    record["status"] = "completed"
+    record["status"] = "completed" if expected_acceptance else "refused"
     return 0
 
 

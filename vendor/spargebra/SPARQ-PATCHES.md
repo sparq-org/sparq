@@ -17,13 +17,15 @@ release — see the release watch below.
 Published sparq crates must keep these patches (§8 is a security control, §10 is load-bearing
 for `sparq-engine`), and a `[patch]` section never reaches crates.io consumers. So this tree
 is published as **`sparq-spargebra`** (library name still `spargebra`), and the workspace
-dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.6", path =
+dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.8", path =
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
-independently of the workspace: bump its version for any change here and publish it by hand
-(docs/release.md §4) before the release that needs it. The detached bench/* and zk/xpath
-workspaces point their own `[patch.crates-io] spargebra` at the same shim.
+independently of the workspace. Changes can share an unpublished fork version.
+For changes after publication, bump the fork version and workspace requirement, then
+publish the fork by hand (docs/release.md §4) before the release that needs it.
+The detached bench/* and zk/xpath workspaces point their own `[patch.crates-io] spargebra`
+at the same shim.
 
 ## Upstream release watch (bead `sq-98w7z.8`)
 
@@ -453,6 +455,10 @@ ordinary syntax error for each of these.
   written once and copied at every use, and each level of nested `SELECT *` lists the
   variables in scope again. The copies may add `EXPANSION_PER_BYTE`
   bytes per byte of the request plus `EXPANSION_FLOOR`, reported as `ExpandsTooFar`.
+  A relative IRI counts at least the length of the base, which resolution reads.
+  So a request of nearly a megabyte that repeats a long subject, predicate and graph
+  name over a hundred thousand very short relative IRIs can be refused, although its
+  copies alone would fit.
 - **Alternatives.** A PEG alternative that fails after a nested construct makes the
   next one read it again, so the time could double at every level. The rules are
   written to read each construct once, also when the request is invalid: what differs
@@ -477,3 +483,78 @@ tests here run those on a thread with a larger stack. Release builds are within 
 `tests/size_limits.rs` covers each limit, the shapes on both sides of it, nested
 constructs and long lists that must be read in time, and ordinary long requests that
 must still parse.
+
+## 18. A prologue before each update operation
+
+`Update ::= Prologue ( Update1 ( ';' Update )? )?` ([SPARQL 1.1, rule 29](https://www.w3.org/TR/sparql11-query/#rUpdate))
+is recursive, so `PREFIX` and `BASE` may come before every operation and after
+the last `;`. Upstream reads one prologue, at the start of the request. A later
+declaration adds to the earlier ones or replaces them. Each operation consumes
+its own optional separator and the declarations that follow it, so a trailing
+relative `BASE` resolves once. A separator requires a preceding operation.
+A later `VERSION` (SPARQL 1.2) is still a syntax error because the engine
+checks version labels only in the initial prologue. See `tests/update_prologue.rs`.
+
+## 19. The insert behind `ADD`, `COPY` and `MOVE` can be recognised
+
+The parser rewrites these operations as SPARQL 1.1 Update defines, to `DROP` and an insert
+that reads the source graph. Upstream names the variables of that insert `s`, `p` and `o`, so
+nothing tells it from `INSERT { GRAPH <b> { ?s ?p ?o } } WHERE { ?s ?p ?o }`. Here they have
+reserved names, and `GraphUpdateOperation::is_graph_copy` reports it. `sparq-server` refuses such
+an operation when the request names a dataset for its `WHERE` clauses. A request that uses the
+reserved names itself is refused in that case too. `tests/update_prologue.rs` covers it.
+
+## 20. Resolve relative IRI references consistently
+
+The fork exports `spargebra::resolve_iri_reference` starting with version
+`0.4.7`. The IRIREF rule uses it for parsed terms and relative BASE and
+PREFIX declarations in queries and updates. Query evaluation uses the
+same function for string operands of IRI and URI, including in updates (patch 23).
+It removes dot segments after merging relative paths, including when
+the reference supplies an authority or the base directory contains dot
+segments. Absolute RDF terms retain their spelling. If the merged path
+starts with `//` without an authority, resolution fails. Serializing such
+a path would introduce an authority. See
+[RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
+and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.
+
+## 21. Bind variable aliases in GROUP BY
+
+Starting with `0.4.8`, the parser uses a bare variable directly only
+when it has no alias. For `GROUP BY (?x AS ?k)` it extends the input
+with `?k` bound to `?x`, then groups on `?k`. HAVING and projection
+can both use the key. The regression in
+`crates/sparq-engine/tests/aggregate_identity.rs` compares both forms
+against explicit typed answers.
+
+An alias must introduce a fresh variable, as for BIND. Given
+`VALUES (?x ?y) {(1 1)(2 1)}`, both `GROUP BY (?x AS ?y)` and
+`GROUP BY (?x AS ?k) (?y AS ?k)` are parse errors. This applies to
+expression aliases and unbound columns too. Use `GROUP BY ?x` to group
+on an existing variable. The same regression checks that an earlier key
+can be read and a variable hidden by a subquery can be reused.
+
+Check the keys in source order. A leading bare key reserves its name,
+so `GROUP BY ?k (?x AS ?k)` fails. The reverse order
+`GROUP BY (?x AS ?k) ?k` introduces a fresh alias and reads it again.
+It groups like `BIND(?x AS ?k)` followed by `GROUP BY ?k ?k`.
+
+## 22. Separate the ADJUST algebra from its grammar
+
+The optional `sep-0002-algebra` feature exposes `Function::Adjust` and
+its formatting for exhaustive visitors. Only `sep-0002` enables ADJUST
+syntax. It includes the algebra feature. A production build alongside
+the exact planner therefore keeps the default parser grammar.
+
+## 23. Preserve update bases and empty templates
+
+`Update::base_of(index)` gives the base for evaluating an operation, including
+each part of an expanded `ADD`, `COPY` or `MOVE`. The parser leaves
+`operation_bases` empty when every operation uses the final `base_iri`.
+Otherwise the vector follows `operations` in order, including entries without a base.
+
+The printer emits base changes, including a trailing declaration. Parsing an
+absolute IRI under a base preserves its dot segments. Relative references still
+resolve against the current base. The printer writes the `WHERE` pattern directly
+to avoid adding a projection, and emits `INSERT { }` when both templates are empty.
+See `tests/update_prologue.rs`.

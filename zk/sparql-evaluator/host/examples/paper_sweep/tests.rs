@@ -29,6 +29,10 @@ fn native_records_include_complete_credential_sizes_without_receipt_work() {
             );
             assert_eq!(record["schema"], "sparq.zk-paper-sweep.v3");
             assert_eq!(record["admitted"], true);
+            assert_eq!(record["status"], "native");
+            assert_eq!(record["relation_version"], 6);
+            assert_eq!(record["wire_version"], auth::VERSION);
+            assert_eq!(record["answer_matches"], true);
             assert_eq!(record["verifier_split_status"], "not_measured_no_receipt");
             assert!(record.get("proofs").is_none());
             assert_eq!(record["issuer_sign_ns"].as_array().unwrap().len(), 1);
@@ -97,4 +101,31 @@ fn run_fails_loudly_on_issuer_drift_before_native_admission() {
             (credential, timings, message)
         },
     );
+}
+
+#[test]
+fn payment_result_mismatch_is_never_a_success() {
+    let guest = AcceptedGuest::from_artifact(
+        embedded_authrdf_artifact().to_vec(),
+        &embedded_authrdf_pin(),
+    )
+    .unwrap();
+    let record = run(
+        &Args::default(),
+        "main",
+        "q1-ask-payment-returned",
+        "ASK {}",
+        &Config {
+            suite: Cryptosuite::EddsaRdfc2022,
+            mode: SignatureMode::Hidden,
+            n: 1,
+            size: 16,
+        },
+        &guest,
+        issue_with_message,
+    );
+    assert_eq!(record["admitted"], true);
+    assert_eq!(record["status"], "failed");
+    assert_eq!(record["answer_matches"], false);
+    assert!(record.get("proofs").is_none());
 }

@@ -5,7 +5,17 @@ are the legacy schema; readers also accept `sparq.zk-paper-sweep.v1`. The audit
 loader validates v2 and v3 records and keeps reading legacy archives. V3 adds
 bincode companion sizes; the existing JSON size fields and encoding identifiers
 retain their previous meanings.
-All `*_ns` values are wall-clock nanoseconds and local samples, not canonical evidence.
+All `*_ns` values are local wall-clock samples in nanoseconds.
+
+The authenticated RDF method is `urn:sparq:vcq:method:risc0-authenticated-rdf:v6`.
+The records distinguish its `relation_version` of 6 from the request and journal
+`wire_version` of 5. The harness uses the embedded guest and pin from this checkout.
+Each credential supplies a named graph. The default graph merges the claims,
+and `GRAPH vcq:verifiedIssuers` links each credential graph to its authorized
+issuer. The runner checks the native `sparq-engine` result against the synthetic
+fixture. Executor runs additionally compare the complete guest and native
+journals. A refused entry retains the host's `query_profile` and the evaluator's
+`native_rejection` when available. These may differ because of check order.
 
 | Field | Boundary |
 | --- | --- |
@@ -208,17 +218,19 @@ save its first verified answer and independent request in a new directory.
 
 ### Issuer-scoped controls
 
-`--set scoped` joins the reserved verified-issuer graph to each credential graph.
-The returned-payment check uses the same graph as the positive record pattern.
-The `e2-q1-credential-issuer-shared-record` control uses two credentials that
-share a record IRI. In revealed mode the baseline verifies the detached
-signatures in journal order before emitting an answer.
+The original ASK and SELECT controls join the reserved issuer graph to a
+credential graph. Their returned-payment conditions combine `GRAPH` with
+`NOT EXISTS` or `EXISTS`. The current admission profile refuses every such
+control, including `e2-q1-credential-issuer-shared-record`. The harness
+preserves their queries, IDs and fixture expectations and reports the
+refusal. With `--execute` it also records whether the guest aborted.
+Use the existing `--set determinism --only credential-graph-issuers` case to
+exercise an admitted issuer-graph join.
 
-The paper campaign defaults `SPARQ_BENCH_ISSUER_GRAPH` to
-`https://w3id.org/sparq/vcq#verifiedIssuers` for the circuit queries. An empty
-value selects the historical default-graph fixture. On Azure,
-`SPARQ_BENCH_EXPECTED_IMAGE_ID` optionally records the expected image ID for
-the selected checkout.
+The circuit harness accepts only `https://w3id.org/sparq/vcq#verifiedIssuers`
+for `SPARQ_BENCH_ISSUER_GRAPH` and uses that value when the variable is unset.
+On Azure, `SPARQ_BENCH_EXPECTED_IMAGE_ID` optionally records the expected
+image ID for the selected checkout.
 
 ### Genuine receipts and feature coverage
 

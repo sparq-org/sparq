@@ -6,12 +6,15 @@ Needs tomlkit (.github/requirements/publish-strip.txt), like the script itself.
 from __future__ import annotations
 
 import importlib.util
+import re
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "publish_strip", REPO_ROOT / "scripts" / "publish-strip.py"
 )
@@ -29,7 +32,8 @@ def _fixture(root: Path, *, research_optional: bool = True, default_research=Fal
     _write(
         root,
         "Cargo.toml",
-        '[workspace]\nmembers = ["crates/core", "crates/server", "crates/zk", "crates/conf"]\n'
+        '[workspace]\nmembers = ["crates/*"]\n'
+        'default-members = ["crates/server", "crates/zk", "crates/core"]\n'
         '[workspace.package]\nversion = "0.2.0"\n'
         '[patch.crates-io]\nspargebra = { path = "vendor/shim" }\n',
     )
@@ -90,6 +94,7 @@ class PublishStripTest(unittest.TestCase):
             self.assertIn("examples/zk_demo.rs", server["package"]["exclude"])
             ws = tomllib.loads((root / "Cargo.toml").read_text())
             self.assertEqual(ws["workspace"]["members"], ["crates/core", "crates/server"])
+            self.assertEqual(ws["workspace"]["default-members"], ["crates/server", "crates/core"])
             self.assertNotIn("patch", ws)
 
     def test_check_mode_writes_nothing(self) -> None:
@@ -99,6 +104,15 @@ class PublishStripTest(unittest.TestCase):
             before = (root / "crates/server/Cargo.toml").read_text()
             self.assertEqual(strip.main(["--check", "--root", str(root)]), 0)
             self.assertEqual((root / "crates/server/Cargo.toml").read_text(), before)
+
+    def test_does_not_write_an_empty_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = '[workspace]\nmembers = ["crates/*"]\n'
+            _write(root, "Cargo.toml", manifest)
+            _write(root, "crates/private/Cargo.toml", '[package]\nname = "private"\npublish = false\n')
+            self.assertEqual(strip.main(["--root", str(root)]), 1)
+            self.assertEqual((root / "Cargo.toml").read_text(), manifest)
 
     def test_refuses_non_optional_edge_to_unpublished_crate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,20 +130,39 @@ class PublishStripTest(unittest.TestCase):
         members = strip.load_workspace(REPO_ROOT)
         removed_deps, _, removed_feats = strip.plan(members)
         published = {n for n, (_, _, pub) in members.items() if pub}
+        self.assertIn("sparq-reason-ql", removed_deps["sparq-cli"])
+        self.assertIn("ql", removed_feats["sparq-cli"])
         for name in published:
             self.assertNotIn("default", removed_feats[name], name)
             for dep in removed_deps[name]:
                 self.assertNotIn(dep, published, f"{name} strips published crate {dep}")
 
+    def test_parser_dependency_requires_the_fork_with_iri_resolution(self) -> None:
+        workspace = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())["workspace"]
+        parser = workspace["dependencies"]["spargebra"]
+        manifest = REPO_ROOT / parser["path"] / "Cargo.toml"
+        fork = tomllib.loads(manifest.read_text())["package"]
+        self.assertEqual(parser["package"], "sparq-spargebra")
+        self.assertEqual(parser["package"], fork["name"])
+        # Local path builds can succeed even if a packaged consumer can
+        # still select a version without resolve_iri_reference.
+        self.assertEqual(parser["version"], fork["version"])
+        self.assertGreaterEqual(tuple(map(int, parser["version"].split("."))), (0, 4, 7))
 
     def test_book_crate_table_matches_publish_set(self) -> None:
-        import re
-
         members = strip.load_workspace(REPO_ROOT)
         published = {n for n, (_, _, pub) in members.items() if pub}
         page = (REPO_ROOT / "book/src/getting-started/rust-crates.md").read_text()
         rows = set(re.findall(r"^\| \[`(sparq-[a-z0-9-]+)`\]", page, re.MULTILINE))
-        self.assertEqual(rows, published)
+        self.assertEqual(
+            rows,
+            published,
+            "book/src/getting-started/rust-crates.md must have one row per published crate",
+        )
+        guides = re.findall(r"/blob/main/(skills/[^)#]+)", page)
+        self.assertEqual(len(guides), len(rows), "every row links a usage guide")
+        for guide in guides:
+            self.assertTrue((REPO_ROOT / guide).is_file(), guide)
 
 
 if __name__ == "__main__":

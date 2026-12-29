@@ -51,7 +51,27 @@ def validate_record(record):
     n = record["n"]
     require(integer(n) and n > 0, "invalid credential count")
     merkle = record["suite"] == "eddsa-sha256-merkle-2026"
+    require(record["mode"] in ("hidden", "revealed"), "unknown signature mode")
     hidden = record["mode"] == "hidden"
+    if record.get("relation_version") == 6:
+        require(record.get("wire_version") == 5, "wrong request wire version")
+        execution = record.get("execution")
+        if record["admitted"]:
+            require(record.get("query_profile") == "accepted" and not record.get("rejection"),
+                    "admission disagrees with the host profile")
+            if isinstance(execution, dict) and "error" not in execution:
+                require(execution.get("relation_version") == 6 and execution.get("wire_version") == 5,
+                        "execution differs from the requested relation")
+                require(record.get("status") in ("executed", "verified")
+                        and record.get("answer_matches") is True
+                        and record.get("result") is not None
+                        and record["result"] == record.get("expected_answer")
+                        and not record.get("guest_aborted") and not record.get("guest_error"),
+                        "execution lacks a matching answer")
+        else:
+            require(record.get("status") == "refused" and bool(record.get("rejection"))
+                    and not execution and not record.get("proofs"),
+                    "refused case has contradictory evidence")
     baseline = record.get("native_evaluate_runs", [])
     if any("detached_signature_ns" in run for run in baseline):
         for run in baseline:
@@ -141,7 +161,10 @@ def main():
         grid.setdefault(config, []).append(r)
     configurations = []
     for (suite, mode, n, size), rows in sorted(grid.items()):
-        executed = [r for r in rows if r["admitted"] and "error" not in r.get("execution", {})]
+        for r in rows:
+            if r["admitted"] and not isinstance(r.get("execution"), dict):
+                sys.exit(f"{r['id']}: missing guest execution")
+        executed = [r for r in rows if r["admitted"] and "error" not in r["execution"]]
         over = [r["id"] for r in rows if r["admitted"] and "error" in r.get("execution", {})]
         for r in rows:
             error = r.get("execution", {}).get("error")

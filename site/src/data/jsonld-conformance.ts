@@ -1,14 +1,13 @@
-// Public snapshot of the API and Graph ingest ratchets at json-ld-api 8654ac2
+// Public snapshot of the API ratchets at json-ld-api 8654ac2
 // and json-ld-framing 3bf782b. Full-manifest floors include 1.0 compatibility
 // entries; the separate EARL summary includes only applicable 1.1 entries.
 
 export interface JsonLdConformanceLane {
-  id: "toRdf" | "toRdf-ingest" | "expand" | "flatten" | "compact" | "frame" | "fromRdf" | "html" | "remote-doc";
+  id: "toRdf" | "expand" | "flatten" | "compact" | "frame" | "fromRdf" | "html" | "remote-doc";
   label: string;
   component: string;
   floor: number;
   total: number;
-  failureCeiling?: number;
 }
 
 export const jsonLdEarlReport = {
@@ -20,8 +19,7 @@ export const jsonLdEarlReport = {
 } as const;
 
 export const jsonLdConformanceLanes = [
-  { id: "toRdf", label: "Processor API: toRdf", component: "sparq-jsonld (1.1); oxjsonld (1.0-only compatibility)", floor: 454, total: 467 },
-  { id: "toRdf-ingest", label: "Store ingest: toRdf", component: "sparq-core Graph over oxjsonld", floor: 429, total: 467, failureCeiling: 38 },
+  { id: "toRdf", label: "JSON-LD to RDF", component: "sparq-jsonld, and sparq-core Graph loading through it", floor: 460, total: 467 },
   { id: "expand", label: "Expansion", component: "sparq-jsonld", floor: 381, total: 385 },
   { id: "flatten", label: "Flattening", component: "sparq-jsonld", floor: 55, total: 58 },
   { id: "compact", label: "Compaction", component: "sparq-jsonld", floor: 244, total: 246 },

@@ -132,15 +132,11 @@ impl Fixture {
             let doc = source.as_str().unwrap();
             let issuer = x["issuers"][i].as_str().unwrap_or("urn:issuer");
             let method = x["methods"][i].as_str().unwrap_or("urn:method");
-            let mut config=format!("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n");
-            if let Some(date) = x["created"].as_str() {
-                let datatype = x["createdDatatype"].as_str().unwrap_or("dateTime");
-                let datatype =
-                    oxrdf::NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{datatype}"))
-                        .unwrap();
-                let created = oxrdf::Literal::new_typed_literal(date, datatype);
-                config += &format!("<urn:proof> <http://purl.org/dc/terms/created> {created} .\n");
-            }
+            let config = sparq_merkle_suite::configuration(
+                poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+                &oxrdf::NamedNode::new(method).unwrap(),
+                x["created"].as_str(),
+            );
             let seed = match roster {
                 Some(roster) => roster[issuer].as_u64().unwrap(),
                 None if plan.envelope_features().status => 19 + i as u64,

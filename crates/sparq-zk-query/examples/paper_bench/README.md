@@ -17,8 +17,7 @@ Use `--suite` to select `running-example`, `issuer-scoped`,
 `scaling`. Use `--case` (a comma-separated list) to narrow the selection and
 `--reps` to set the repetition count. `--resume` skips successful repetitions
 and recorded negative-control and scaling-probe refusals of this schema revision.
-A fresh working
-directory isolates the compiled program and key for each repetition.
+A fresh working directory isolates the compiled program and key for each repetition.
 `--compile-once` reuses the prepared program across repetitions and across
 consecutive cases with the same plan hash; `compile_cache` marks each record
 `cold` or `reused`. After restarting
@@ -35,8 +34,11 @@ completeness statement, a record signed by another trusted issuer that claims
 the bank, and overlapping records. All controls share one set of public bounds,
 so each query has one program. `issuer-scoped-capacity` probes those bounds
 with more records, payments and rows to find the first refused input; run it
-with `--host-only`. The verified-issuer pattern reads the default graph unless
-`--issuer-graph IRI` (or `SPARQ_BENCH_ISSUER_GRAPH`) names the reserved graph.
+with `--host-only`. The verified-issuer pattern always reads
+`GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers>`. The compatibility options
+`--issuer-graph IRI` and `SPARQ_BENCH_ISSUER_GRAPH` accept only that IRI.
+Omitting both uses the same graph. Each credential has its own named graph
+and the default graph merges their claims.
 Records add the occupied quads, each table's capacity and the host-interpreted
 row count of each intermediate table. The manifest supplies the intended input
 and purpose of each control. The capacity manifest runs host admission and
@@ -58,6 +60,12 @@ qualifying record. It records the engine answer even when circuit admission
 refuses the query.
 Use `--signature-mode hidden|revealed` (default `hidden`) for the authenticated
 proof lane of `issuer-scoped` and `issuer-scoped-universal`.
+
+For a true ASK proof use `--suite running-example --case q1-true-n1 --reps 1`.
+The original Q3 IDs `q3-refusal-n1`, `q3-refusal-n2` and `q3-refusal-n4`
+now measure CONSTRUCT. The harness checks the canonical N-Triples graph
+against the payment fixture and `sparq-engine`. Use the record's `status`
+to classify a run. Q5 records the query method's STRSTARTS refusal.
 
 In `running-example`, join the unscoped ASK, duplicate-preserving SELECT and
 numeric FILTER records to the zkVM sweep on `matched_configuration`, which
@@ -96,7 +104,15 @@ output path when resuming.
 
 The `sparq.noir-paper-bench.v1` schema records the query, request bounds and
 envelope, answer checks, outcome and machine context per repetition.
-Revision 2 adds the build commit and dirty flag from
+Revision 3 requires agreement with the expected answer and the independent
+`sparq-engine` evaluation. The holder approves the exact fixture plan and
+row buckets. The public statement binds the complete canonical result.
+Revealed mode also binds each credential's signed message, key, verification
+method and issuer. The summary separates signature modes and measurement
+scopes. A gates-only record can establish a gate count. A skipped proof,
+failed verification or mismatched answer never counts as a successful proof.
+
+Revision 2 added the build commit and dirty flag from
 `SPARQ_BENCH_BUILD_COMMIT` and `SPARQ_BENCH_BUILD_DIRTY` supplied at build
 time. Use `true` or `false` for the flag. Unset values are JSON null.
 `environment.git_commit` is the invocation checkout's HEAD.
@@ -146,7 +162,12 @@ native proof and records initialization and verification separately.
 To benchmark the published Node API, also run `build-circuits.mjs` with
 `--cache` pointing outside the repository. Set `SPARQ_NARGO` and `SPARQ_BB`
 to the pinned binaries and keep catalogue builds serial. Run the Node wrapper
-with `--backend native` or `--backend wasm`.
+with `--backend native` or `--backend wasm`. Build the Rust example first
+so the runner can compare the actual signed claims with `sparq-engine` outside
+the proving and verification timers. It looks under `CARGO_TARGET_DIR`
+(default `target`), first in `release/examples` and then in `debug/examples`.
+The paper suite keeps its original fixture set and excludes the later
+`released-bindings` catalogue entry.
 
 ```sh
 node js/zk-query/scripts/paper-bench.mjs --backend native --out /tmp/sparq-paper-node.jsonl

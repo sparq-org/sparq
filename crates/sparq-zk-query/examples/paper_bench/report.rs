@@ -1,4 +1,4 @@
-use crate::{measure, AnyResult, SCHEMA, SCHEMA_REVISION};
+use crate::{measure, AnyResult, Options, SCHEMA, SCHEMA_REVISION};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,13 +14,80 @@ pub(super) struct Output {
     completed: BTreeSet<Key>,
 }
 
+// Apply the same evidence checks when writing, resuming and summarizing.
+// In particular, a host answer or gate count cannot stand in for a proof.
+fn complete(record: &Value) -> bool {
+    if record["status"] != "ok"
+        || record["schema_revision"] != SCHEMA_REVISION
+        || ["error", "skip_reason", "proof_skip_reason", "refusal"]
+            .iter()
+            .any(|key| !record[key].is_null())
+        || !matches!(&record["signature_mode"], Value::Null | Value::String(_))
+        || record["signature_mode"]
+            .as_str()
+            .is_some_and(|mode| !matches!(mode, "hidden" | "revealed"))
+    {
+        return false;
+    }
+    let positive = |field: &str| record[field].as_u64().is_some_and(|n| n > 0);
+    if record["suite"] == "issuer-signing" {
+        return record["signing_s"].is_number() && record["issuance_s"].is_number();
+    }
+    if record["record_type"] == "gates" {
+        return positive("gates_circuit_size");
+    }
+    if record["answer_matches"] != true
+        || record["engine_answer_matches"] != true
+        || record["answer"].is_null()
+        || record["engine_answer"].is_null()
+    {
+        return false;
+    }
+    if record["measurement_scope"] == "gates-only" {
+        return record["suite"] == "scaling" && positive("gates_circuit_size");
+    }
+    if !positive("proof_bytes") {
+        return false;
+    }
+    if record["record_type"] == "proof" {
+        return record["verified"] == true;
+    }
+    record["measurement_scope"] == "proof"
+        && record["answer_source"] == "native-verified"
+        && record["proved_answer"] == record["answer"]
+        && record["verifiers"].as_array().is_some_and(|checks| {
+            !checks.is_empty() && checks.iter().all(|check| check["outcome"] == "ok")
+        })
+        && (record["node_status"].is_null()
+            || (record["node_status"] == "ok" && record["node_verified"] == true))
+}
+
+fn reusable(record: &Value, options: &Options) -> bool {
+    if record["schema"] != SCHEMA || record["schema_revision"] != SCHEMA_REVISION {
+        return false;
+    }
+    if record["status"] == "refused" {
+        return record["refusal"].is_string()
+            && (record["suite"] == "issuer-scoped-negative"
+                || record["record_type"] == "capacity-probe");
+    }
+    complete(record)
+        && options
+            .scoped_signature_mode_name()
+            .is_none_or(|mode| record["signature_mode"] == mode)
+        && (!options.node_verify || record["node_verified"] == true)
+        && (record["suite"] != "scaling"
+            || (record["measurement_scope"] == "proof") == options.prove_log2.is_some())
+}
+
 impl Output {
-    pub fn open(path: &Path, resume: bool, signature_mode: Option<&str>) -> AnyResult<Self> {
+    pub fn open(options: &Options) -> AnyResult<Self> {
+        let resume = options.resume;
         let file = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
-            .open(path)?;
+            .open(&options.out)?;
         let mut completed = BTreeSet::new();
         let mut reader = BufReader::new(&file);
         let mut offset = 0;
@@ -39,17 +106,7 @@ impl Output {
                     }
                     Err(error) => return Err(format!("JSONL line {line_number}: {error}").into()),
                 };
-                if resume
-                    && record["schema"] == SCHEMA
-                    && record["schema_revision"] == SCHEMA_REVISION
-                    && signature_mode.is_none_or(|mode| {
-                        record["signature_mode"].as_str().unwrap_or("hidden") == mode
-                    })
-                    && (record["status"] == "ok"
-                        || (record["status"] == "refused"
-                            && (record["suite"] == "issuer-scoped-negative"
-                                || record["record_type"] == "capacity-probe")))
-                {
+                if resume && reusable(&record, options) {
                     if let (Some(suite), Some(id), Some(rep)) = (
                         record["suite"].as_str(),
                         record["case_id"].as_str(),
@@ -75,6 +132,9 @@ impl Output {
     }
 
     pub fn append(&mut self, value: &Value) -> AnyResult<()> {
+        if value["status"] == "ok" && !complete(value) {
+            return Err("refusing to write an incomplete success record".into());
+        }
         let mut line = serde_json::to_vec(value)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
@@ -124,7 +184,7 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
     }
 
     type Samples = BTreeMap<String, Vec<f64>>;
-    let mut groups = BTreeMap::<(String, String), Samples>::new();
+    let mut groups = BTreeMap::<(String, String, String, String), Samples>::new();
     let mut proved_scaling = BTreeMap::<String, BTreeMap<[u64; 3], String>>::new();
     let mut issues = vec![];
     for record in records(&File::open(input)?) {
@@ -135,10 +195,17 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
         ) {
             continue;
         }
-        if record["status"] == "ok" {
+        if complete(&record) {
             let suite = record["suite"].as_str().ok_or("missing suite")?;
             let case = record["case_id"].as_str().ok_or("missing case_id")?;
-            let samples = groups.entry((suite.into(), case.into())).or_default();
+            let scope = record["measurement_scope"]
+                .as_str()
+                .or(record["record_type"].as_str())
+                .unwrap_or("signing");
+            let mode = record["signature_mode"].as_str().unwrap_or_default();
+            let samples = groups
+                .entry((suite.into(), case.into(), scope.into(), mode.into()))
+                .or_default();
             for (key, value) in record.as_object().ok_or("record must be an object")? {
                 if let Some(value) = value.as_f64().filter(|_| is_metric(key)) {
                     samples.entry(key.clone()).or_default().push(value);
@@ -160,16 +227,6 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
                     }
                 }
             }
-            if let Some(reason) = record["proof_skip_reason"].as_str() {
-                issues.push(issue(&record, "proof-skipped", Some(reason)));
-            }
-            if record["node_status"] == "skipped" {
-                issues.push(issue(
-                    &record,
-                    "node-verification-skipped",
-                    record["node_reason"].as_str(),
-                ));
-            }
             if suite == "scaling"
                 && record["measurement_scope"] == "proof"
                 && record["proof_bytes"].is_u64()
@@ -189,6 +246,12 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
                     .or_default()
                     .insert([credentials?, quads?, rows?], case.into());
             }
+        } else if record["status"] == "ok" {
+            issues.push(issue(
+                &record,
+                "incomplete",
+                Some("missing or incompatible measurement evidence"),
+            ));
         } else {
             issues.push(issue(
                 &record,
@@ -200,9 +263,9 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
             ));
         }
     }
-    let mut markdown = String::from("# Paper benchmark summary\n\n| Suite | Case | Metric | Samples | Median | Q1 | Q3 | Min | Max |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    let mut markdown = String::from("# Paper benchmark summary\n\n| Suite | Case | Scope | Signature mode | Metric | Samples | Median | Q1 | Q3 | Min | Max |\n| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     let mut result = vec![];
-    for ((suite, case), samples) in groups {
+    for ((suite, case, scope, mode), samples) in groups {
         let mut metrics = Map::new();
         for (metric, mut samples) in samples {
             samples.sort_by(f64::total_cmp);
@@ -212,16 +275,19 @@ pub(super) fn summarize(root: &Path, args: &[String]) -> AnyResult<()> {
             use std::fmt::Write;
             writeln!(
                 markdown,
-                "| {} | {} | {metric} | {n} | {median} | {q1} | {q3} | {min} | {max} |",
+                "| {} | {} | {} | {} | {metric} | {n} | {median} | {q1} | {q3} | {min} | {max} |",
                 escape(&suite),
-                escape(&case)
+                escape(&case),
+                escape(&scope),
+                escape(&mode)
             )?;
             metrics.insert(
                 metric,
                 json!({"n":n,"median":median,"q1":q1,"q3":q3,"min":min,"max":max}),
             );
         }
-        result.push(json!({"suite":suite,"case_id":case,"metrics":metrics}));
+        result.push(json!({"suite":suite,"case_id":case,"metrics":metrics,
+            "measurement_scope": scope, "signature_mode": (!mode.is_empty()).then_some(mode)}));
     }
     let mut largest = Vec::new();
     for (query, proved) in proved_scaling {
@@ -309,6 +375,31 @@ fn issue(record: &Value, status: &str, reason: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_proofs_are_never_reused_or_summarized_as_successes() {
+        let good = json!({
+            "schema_revision": SCHEMA_REVISION, "status":"ok", "measurement_scope":"proof",
+            "answer_matches":true, "engine_answer_matches":true, "proof_bytes":1,
+            "answer":{"boolean":true}, "engine_answer":{"boolean":true}, "proved_answer":{"boolean":true},
+            "answer_source":"native-verified", "verifiers":[{"outcome":"ok"}]
+        });
+        assert!(complete(&good));
+        for (field, bad) in [
+            ("answer_matches", json!(false)),
+            ("engine_answer_matches", Value::Null),
+            ("node_status", json!("skipped")),
+            ("skip_reason", json!("over threshold")),
+            ("refusal", json!("unsupported")),
+            ("verifiers", json!([])),
+            ("answer_source", json!("host-interpreted")),
+            ("signature_mode", json!("unknown")),
+        ] {
+            let mut changed = good.clone();
+            changed[field] = bad;
+            assert!(!complete(&changed), "accepted {field}");
+        }
+    }
 
     #[test]
     fn quartiles_interpolate_between_adjacent_observations() {

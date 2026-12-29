@@ -86,9 +86,11 @@ CONDITIONS = {
         "The presented credentials form the default graph. The dataset has no named graphs.",
     ],
     6: [
-        "The presented credentials form a deduplicated default graph and one blank-named graph per credential. The reserved verifiedIssuers graph links each credential graph to its authorized issuer.",
-        "The host and guest reject DESCRIBE, FROM and FROM NAMED. host_query_profile records the host's static admission check.",
-        "EXISTS and NOT EXISTS follow the authenticated-RDF correlation rules. Queries without GRAPH require blank-node-free claims to use EXISTS or NOT EXISTS.",
+        "Each credential is a named graph with a fresh blank node as its name. Blank nodes in its claims are scoped to that credential. The default graph is the RDF merge of the credential graphs.",
+        "The relation writes one vcq:verifiedIssuer triple per credential in GRAPH vcq:verifiedIssuers, linking its graph name to the issuer authorized for the signing key.",
+        "The method uses SPARQL 1.2 effective boolean values. The host and guest reject DESCRIBE, FROM, FROM NAMED, VERSION other than 1.2 and MINUS inside EXISTS or NOT EXISTS.",
+        "EXISTS and NOT EXISTS require both a query without GRAPH and credentials without blank nodes. GROUP_CONCAT is refused if its operand may be a blank node.",
+        "host_query_profile records the static host check. Evaluation also applies the bounded graph-results profile and checks the credential data.",
     ],
 }
 
@@ -135,10 +137,15 @@ def artifact_profile(records):
         reported = record.get("relation_version", 5 if version == 5 else None)
         if reported != version:
             sys.exit(f"{record['id']}: unrecognized relation version for artifact {digest}")
+        # The method revision is independent of the request and journal codec.
+        if version == 6 and record.get("wire_version") != 5:
+            sys.exit(f"{record['id']}: wrong authenticated-RDF request wire version")
         execution = record.get("execution")
         if record["admitted"] and isinstance(execution, dict) and "error" not in execution:
             if execution.get("relation_version", 5 if version == 5 else None) != version:
                 sys.exit(f"{record['id']}: execution journal has the wrong relation version")
+            if version == 6 and execution.get("wire_version") != record["wire_version"]:
+                sys.exit(f"{record['id']}: execution journal has the wrong wire version")
             executed |= bool(execution.get("user_cycles"))
     if version == 6 and not executed:
         sys.exit("coverage requires a successful execution to identify the guest revision")
@@ -173,12 +180,28 @@ def status(record, blank_nodes):
     for key, value in expected.items():
         if record.get(key) != value:
             sys.exit(f"{record['id']}: {key} is {record.get(key)!r}, expected {value!r}")
+    if type(record.get("admitted")) is not bool:
+        sys.exit(f"{record['id']}: missing admission outcome")
     if record["admitted"]:
+        if record.get("rejection") or record.get("guest_aborted") or record.get("guest_error"):
+            sys.exit(f"{record['id']}: conflicting guest outcomes")
+        if record.get("relation_version") == 6 and (
+            record.get("query_profile") != "accepted"
+            or record.get("status") not in ("executed", "verified")
+            or record.get("answer_matches") is not True
+            or record.get("result") is None
+            or record["result"] != record.get("expected_answer")
+        ):
+            sys.exit(f"{record['id']}: missing admission or answer agreement")
         execution = record.get("execution")
         if not isinstance(execution, dict) or "error" in execution or not execution.get("user_cycles"):
             sys.exit(f"{record['id']}: admitted natively but has no successful guest execution")
         return "guest_executed"
-    if not record.get("guest_aborted"):
+    if record.get("relation_version") == 6 and (
+        record.get("status") != "refused" or not record.get("rejection") or record.get("proofs")
+    ):
+        sys.exit(f"{record['id']}: missing or inconsistent refusal")
+    if record.get("guest_aborted") is not True or record.get("execution") or record.get("guest_error"):
         sys.exit(f"{record['id']}: rejected natively but the guest did not run to an abort")
     return "rejected_in_guest"
 
@@ -204,12 +227,16 @@ def main():
         data, blank_free = load(coverage_path), load(args.blank_free)
         digest, version = artifact_profile([*data.values(), *blank_free.values()])
         provenance = {"artifact_sha256": digest}
+        if version == 6:
+            provenance["wire_version"] = 5
     notes = COMMON_NOTES | (LEGACY_NOTES if version == 5 else GRAPH_NOTES)
     features = []
     for case in cases:
         if case["id"] not in data:
             sys.exit(f"{case['id']}: no record in {coverage_path}")
         record = data[case["id"]]
+        if version == 6 and record.get("query") != case["query"]:
+            sys.exit(f"{case['id']}: record has a different query")
         feature = {
             "id": case["id"],
             "class": case["class"],
@@ -228,6 +255,8 @@ def main():
             feature["host_query_profile_rejection"] = record["query_profile"]
         if case["id"] in blank_free:
             other = blank_free[case["id"]]
+            if version == 6 and other.get("query") != case["query"]:
+                sys.exit(f"{case['id']}: blank-free record has a different query")
             feature["blank_node_free_data"] = status(other, False)
             if other.get("rejection"):
                 feature["blank_node_free_data_rejection"] = other["rejection"]

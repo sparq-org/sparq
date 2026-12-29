@@ -94,6 +94,23 @@ class PaperSchemaTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "detached signature phase"):
                 validate_record(row)
 
+    def test_v6_requires_actual_admission_and_checked_execution(self):
+        row = record(compact=True)
+        row.update(relation_version=6, wire_version=5, admitted=True, query_profile="accepted",
+                   status="executed", answer_matches=True, result={"boolean": False},
+                   expected_answer={"boolean": False}, execution=dict(relation_version=6, wire_version=5))
+        validate_record(row)
+        for field, bad in [("wire_version", 6), ("mode", "unknown"), ("status", "skipped"),
+                           ("query_profile", "refused"), ("guest_aborted", True),
+                           ("answer_matches", False), ("result", {"boolean": True})]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_record(row | {field: bad})
+        refused = row | dict(admitted=False, status="refused", rejection="profile")
+        with self.assertRaises(ValueError):
+            validate_record(refused)
+        del refused["execution"]
+        validate_record(refused)
+
     def test_incomplete_or_overlapping_measurements_are_rejected(self):
         original = record(merkle=True, hidden=False, proof=True)
         changes = [

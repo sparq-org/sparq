@@ -39,8 +39,9 @@
 # (scripts/ci_report_finding.py). nightly-alerts.yml posts that report on the
 # lane's one open issue.
 #
-# TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
-# differential.yml: this workflow never produces a check-run on a PR head
+# TRIGGER — HEAVY tier ONLY: on main at most once a day, when a crate changed since its last run,
+# and once a week anyway, because each run tries new seeds (ci/post-merge.toml); and by hand.
+# Like differential.yml: this workflow never produces a check-run on a PR head
 # commit. The per-PR guarantee for this crate is its self-test suite
 # (which includes the driver's non-vacuity tests) in the normal CI lanes.
 #
@@ -60,11 +61,6 @@ on:
         description: "seeds for the nightly shard (smoke keeps its fixed window)"
         required: false
         default: ""
-  # Daily heavy tier. 04:07 UTC — offset from ci.yml's coverage cron (03:17),
-  # differential.yml (03:53), fuzz.yml (04:23) and differential-update.yml
-  # (04:37) per the existing nightly stagger convention.
-  schedule:
-    - cron: "7 4 * * *"
 
 permissions:
   contents: read
@@ -86,6 +82,9 @@ jobs:
   metamorph:
     name: nightly metamorphic TLP/NoREC (${{ matrix.name }})
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-metamorph-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 45
     strategy:
       # Run both shards even if one finds a bug — a red smoke (regression) and a

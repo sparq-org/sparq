@@ -39,8 +39,11 @@ pub(super) fn probes(run: &Run, output: &mut report::Output) -> AnyResult<()> {
     let opening = |len| -> AnyResult<Credential> {
         let object = format!("urn:{}", "a".repeat(len - "urn:".len()));
         let signed = poseidon::issue(
-            &format!("<urn:vc> <urn:p> <{object}> .\n"),
-            &roles::proof_config(),
+            &format!(
+                "{}<urn:vc> <urn:p> <{object}> .\n",
+                cases::root_quads("urn:vc", "urn:issuer", "urn:subject")
+            ),
+            &cases::proof_config("urn:method", None),
             &key,
             Fr::from(101u64),
         )?;

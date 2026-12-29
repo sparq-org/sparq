@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { request, prove, verify, testIssuerKeygen } from '../index.js';
 import { examplePolicy } from './catalogue-example.mjs';
 import { consumerCases } from './consumer-cases.mjs';
@@ -64,7 +67,7 @@ function fixtureFor(name) {
 function expectedN0(result, name) {
   const rdfType = '<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>';
   const issuer = '<https://www.w3.org/2018/credentials#issuer>';
-  const verifiedIssuer = '<https://w3id.org/sparq/vcq#verifiedIssuer>';
+  const subject = '<https://www.w3.org/2018/credentials#credentialSubject>';
   const integer = n => `"${n}"^^<${xsd}integer>`;
   const a = '<urn:a>', b = '<urn:b>', p = '<urn:p>';
   const expected = {
@@ -77,8 +80,8 @@ function expectedN0(result, name) {
     'date-range': { variables: ['s'], rows: [[a]] },
     membership: { variables: ['s'], rows: [[a]] },
     values: { variables: ['s'], rows: [[a], [a], [b]] },
-    'projection-bag': { variables: ['p'], rows: [[p], [p], [issuer], [rdfType], [verifiedIssuer]] },
-    distinct: { variables: ['p'], rows: [[p], [issuer], [rdfType], [verifiedIssuer]] },
+    'projection-bag': { variables: ['p'], rows: [[p], [p], [issuer], [rdfType], [subject]] },
+    distinct: { variables: ['p'], rows: [[p], [issuer], [rdfType], [subject]] },
   };
   // Without ORDER BY the slice may select either eligible row.
   if (name === 'slice') {
@@ -97,6 +100,30 @@ function expectedN0(result, name) {
 }
 
 const sortedRows = rows => rows.map(row => JSON.stringify(row)).sort();
+
+// Evaluate the signed claims with sparq-engine outside both proof timers.
+function engineAnswer(query, credentials, policy) {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
+  const binary = ['release', 'debug'].map(profile => resolve(target, profile, 'examples/paper_bench')).find(existsSync);
+  assert(binary, 'build the Rust paper_bench example for the sparq-engine comparison');
+  const documents = credentials.map(credential => {
+    const members = policy.trustMembers.filter(member => member.publicKey === credential.issuer);
+    assert.equal(members.length, 1, 'fixture must identify one authorized signer per key');
+    return { claims: credential.graphNQuads, issuer: members[0].issuer };
+  });
+  return JSON.parse(execFileSync(binary, ['__engine-answer'], {
+    input: JSON.stringify({ query, documents }), encoding: 'utf8',
+  }));
+}
+
+function checkFixture(answer, name, fixture) {
+  if (!fixture.expectedRows) return expectedN0(answer, name);
+  const variable = name === 'target-recycled-having' ? 'lot'
+    : name.startsWith('consumer-degree') ? (name.endsWith('-hidden') ? 'subject' : 'value') : 'result';
+  assert.deepEqual(answer.variables, [variable]);
+  assert.deepEqual(sortedRows(answer.rows), sortedRows(fixture.expectedRows));
+}
 
 async function measure(name, type, rep, record) {
   const entry = table.entries.find(candidate => candidate.example.name === name);
@@ -161,9 +188,21 @@ async function measure(name, type, rep, record) {
   assert.equal(checked.verified, true, checked.reason);
   assert.deepEqual(checked.released, result);
   record.answer_matches = false;
-  if (fixture.expectedRows) assert.deepEqual(result.rows, fixture.expectedRows);
-  else expectedN0(result, name);
+  checkFixture(result, name, fixture);
   record.answer_matches = true;
+  record.engine_answer_matches = false;
+  const engine = engineAnswer(stored.query, fixture.credentials, policy);
+  record.engine_answer = engine;
+  checkFixture(engine, name, fixture);
+  // A slice without ORDER BY may choose a different eligible solution.
+  if (name !== 'slice') {
+    if ('boolean' in engine) assert.deepEqual(result, engine);
+    else {
+      assert.deepEqual(result.variables, engine.variables);
+      assert.deepEqual(sortedRows(result.rows), sortedRows(engine.rows));
+    }
+  }
+  record.engine_answer_matches = true;
   record.status = 'ok';
 }
 

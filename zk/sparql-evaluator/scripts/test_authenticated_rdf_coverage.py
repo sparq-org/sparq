@@ -15,6 +15,7 @@ CURRENT = "a" * 64
 
 
 def records(digest, blank_nodes, version=None):
+    queries = {case["id"]: case["query"] for case in json.loads(SWEEP.read_text())["cases"]}
     for case in sorted(CASE_IDS):
         admitted = version is None or case == "probe-graph"
         record = {
@@ -31,13 +32,21 @@ def records(digest, blank_nodes, version=None):
         }
         if version is not None:
             record["relation_version"] = version
+            record["wire_version"] = 5
+            record["query"] = queries[case]
         if admitted:
             execution = {"artifact_sha256": digest, "user_cycles": 1}
             if version is not None:
                 execution["relation_version"] = version
+                execution["wire_version"] = 5
+                record["status"] = "executed"
+                record["answer_matches"] = True
+                record["result"] = record["expected_answer"] = {"variables": ["s"], "rows": [["<urn:example>"]]}
             record["execution"] = execution
         else:
             record["guest_aborted"] = True
+            record["status"] = "refused"
+            record["rejection"] = "profile rejection"
         yield record
 
 
@@ -123,12 +132,29 @@ class AuthenticatedRdfCoverageTests(unittest.TestCase):
                     state = "guest_executed"
                 else:
                     self.assertIn("each named graph", features["probe-graph"]["note"])
-                    self.assertIn("verifiedIssuers", " ".join(manifest["conditions"]))
+                    conditions = " ".join(manifest["conditions"])
+                    for phrase in ["vcq:verifiedIssuers", "RDF merge", "SPARQL 1.2",
+                                   "without GRAPH", "MINUS inside EXISTS", "GROUP_CONCAT"]:
+                        self.assertIn(phrase, conditions)
+                    self.assertEqual(manifest["evidence"]["wire_version"], 5)
                     state = "rejected_in_guest"
                 for case in CASE_IDS - {"probe-graph"}:
                     self.assertEqual(features[case]["with_blank_node_data"], state)
                     if version == 6:
                         self.assertIn("host and guest reject", features[case]["note"])
+
+    def test_rejects_stale_wire_version_and_conflicting_success(self):
+        for field, value in [
+            ("wire_version", 6), ("answer_matches", False), ("guest_aborted", True),
+            ("query_profile", "EXISTS with GRAPH is not admitted"),
+            ("query", "ASK {}"), ("status", "skipped"), ("result", {"boolean": False}),
+        ]:
+            with self.subTest(field=field):
+                rows = list(records(CURRENT, True, 6))
+                next(row for row in rows if row["admitted"])[field] = value
+                run = self.generate(rows, records(CURRENT, False, 6))
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "")
 
     def test_rejects_mixed_artifacts_even_if_the_versions_match(self):
         for digest, version in [(HISTORICAL, None), ("b" * 64, 6)]:

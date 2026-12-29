@@ -1,5 +1,156 @@
 use super::*;
 
+fn select<const N: usize>(
+    variables: [&str; N],
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> Value {
+    let mut rows = rows.into_iter().map(Vec::from).collect::<Vec<_>>();
+    rows.sort();
+    json!({"variables": variables.as_slice(), "rows": rows})
+}
+
+fn column(name: &str, values: impl IntoIterator<Item = String>) -> Value {
+    select([name], values.into_iter().map(|value| [value]))
+}
+
+// Derive the paper fixture answers from the synthetic facts independently of
+// query execution. Each person starts a chain of seven named friends.
+pub(super) fn expected(id: &str, input: &Witness) -> Option<Value> {
+    let credentials = &input.dataset.credentials;
+    let n = credentials.len();
+    let person = |i| format!("<did:example:person{i}>");
+    let friend = |i, j| format!("<did:example:friend{i}_{j}>");
+    let alice = |i| format!("\"Alice{i}\"");
+    let friends = |i, first| (first..7).map(move |j| format!("\"Friend{i}_{j}\""));
+    let names = || (0..n).flat_map(|i| std::iter::once(alice(i)).chain(friends(i, 0)));
+    let subjects = |count| {
+        (0..n).flat_map(move |i| {
+            std::iter::once(person(i)).chain((0..count).map(move |j| friend(i, j)))
+        })
+    };
+    let integer = |x: usize| format!("\"{x}\"^^<{XSD}integer>");
+    let age = |i: usize| integer(30 + i);
+    Some(match id {
+        "bgp-1" | "probe-query-blank-node" => column("n", names()),
+        "bgp-3-star" => select(
+            ["n", "a", "b"],
+            (0..n).map(|i| {
+                [
+                    alice(i),
+                    age(i),
+                    format!("\"{}.50\"^^<{XSD}decimal>", 1250 + i),
+                ]
+            }),
+        ),
+        "bgp-3-chain" | "path-sequence" => column("n", (0..n).flat_map(|i| friends(i, 1))),
+        "bgp-6-star" => column("n", (0..n).map(alice)),
+        "bgp-6-chain" => column("n", (0..n).flat_map(|i| friends(i, 4))),
+        "optional" => {
+            let mut rows = names().map(|name| [Some(name), None]).collect::<Vec<_>>();
+            rows.sort();
+            json!({"variables": ["n","k"], "rows": rows})
+        }
+        "union" | "path-alternative" => column(
+            "v",
+            names().chain((0..n).map(|_| "\"Bonjour\"@fr".to_owned())),
+        ),
+        "minus" | "probe-graph" => column("s", subjects(7)),
+        "filter-exists" => column("s", subjects(6)),
+        "filter-not-exists" => column("s", (0..n).map(|i| friend(i, 6))),
+        "bind" => select(
+            ["s", "d"],
+            (0..n).map(|i| [person(i), integer(2 * (30 + i))]),
+        ),
+        "values" => column("s", (0..n.min(2)).map(person)),
+        "subquery" => column("s", [person(n - 1)]),
+        "cmp-iri-eq" => column("n", [alice(0)]),
+        "cmp-string-eq" | "fn-regex" => column("s", [person(0)]),
+        "cmp-langstring-eq" | "cmp-double" | "fn-strstarts" | "fn-contains" | "fn-langmatches" => {
+            column("s", (0..n).map(person))
+        }
+        "cmp-integer" | "cmp-decimal" | "cmp-datetime" => column("s", (1..n).map(person)),
+        "agg-count-group" => select(["a", "c"], (0..n).map(|i| [age(i), integer(1)])),
+        "agg-sum" => {
+            let twice = n * (2500 + n);
+            column(
+                "t",
+                [format!(
+                    "\"{}.{}\"^^<{XSD}decimal>",
+                    twice / 2,
+                    5 * (twice % 2)
+                )],
+            )
+        }
+        "agg-min-max" => select(["lo", "hi"], [[age(0), age(n - 1)]]),
+        "agg-having" => select(["s", "c"], subjects(6).map(|s| [s, integer(1)])),
+        "distinct" => column("c", [format!("\"0.75\"^^<{XSD}double>")]),
+        "order-limit-offset" => {
+            let mut values = names().collect::<Vec<_>>();
+            values.sort();
+            column("n", values.into_iter().skip(1).take(2))
+        }
+        "path-inverse" => column("a", subjects(6)),
+        "path-one-or-more" | "path-zero-or-more" => {
+            // One endpoint pair for each earlier node in the chain. The
+            // reflexive closure also visits every distinct subject or object.
+            let mut values = Vec::new();
+            for i in 0..n {
+                for j in 0..7 {
+                    values.extend(std::iter::repeat_n(friend(i, j), j + 1));
+                }
+            }
+            if id == "path-zero-or-more" {
+                let mut nodes = std::collections::BTreeSet::new();
+                for (i, credential) in credentials.iter().enumerate() {
+                    for quad in oxttl::NQuadsParser::new().for_slice(credential.document.as_bytes())
+                    {
+                        let quad = quad.ok()?;
+                        for term in [quad.subject.to_string(), quad.object.to_string()] {
+                            nodes.insert(if term == "_:holder" {
+                                format!("_:blank{i}")
+                            } else {
+                                term
+                            });
+                        }
+                    }
+                }
+                values.extend(nodes);
+            }
+            column("o", values)
+        }
+        "form-select" => select(["a", "s"], (0..n).map(|i| [age(i), person(i)])),
+        "form-ask-true" => json!({"boolean": true}),
+        "form-ask-false" => json!({"boolean": false}),
+        "form-construct" => {
+            let graph: String = (0..n)
+                .map(|i| format!("{} <http://ex/years> {} .\n", person(i), age(i)))
+                .collect();
+            json!({"ntriples": graph})
+        }
+        "blank-node-data" => column("n", (0..n).map(|i| format!("\"Ali{i}\""))),
+        "distinct-values" => column("x", [integer(1), integer(2)]),
+        "count-distinct-values" => column("n", [integer(2)]),
+        "concat-distinct-values" => column("text", ["\"a|b\"".to_owned()]),
+        "cyclic-variable-bgp" => select(["a", "b", "c"], []),
+        "regex-replace-captures" => column("r", ["\"aabbaa\"".to_owned()]),
+        "canonical-blank-table" => column(
+            "x",
+            credentials.iter().enumerate().map(|(i, c)| {
+                if c.document.contains("_:holder") {
+                    format!("_:blank{i}")
+                } else {
+                    format!("<did:example:holder{i}>")
+                }
+            }),
+        ),
+        "credential-graph-issuers" => select(
+            ["g", "i"],
+            (0..n).map(|i| [format!("_:blank{i}"), format!("<{ISSUER}>")]),
+        ),
+        _ => return None,
+    })
+}
+
 pub(super) fn run(args: &Args) -> Result<(), String> {
     if args.prove > 0
         || args.phases
@@ -63,6 +214,13 @@ pub(super) fn run(args: &Args) -> Result<(), String> {
                 "native_signatures_checked": signatures_checked,
                 "entry_point_profile_refusal": profile_reason,
             });
+            let matches = native.as_ref().is_ok_and(|journal| {
+                expected(id, &input)
+                    .is_some_and(|value| value == comparable_result(&journal.result))
+            });
+            if native.is_ok() {
+                observed["answer_matches"] = json!(matches);
+            }
             let (executed, refused) = if args.execute {
                 match (native, execute(&input, guest_artifact(), None)) {
                     (Ok(journal), Ok(execution)) => {
@@ -85,7 +243,7 @@ pub(super) fn run(args: &Args) -> Result<(), String> {
             } else {
                 (native.is_ok(), native.is_err())
             };
-            let executed = executed && signatures_checked == 1;
+            let executed = executed && matches && signatures_checked == 1;
             passed &= executed || refused;
             observed["evaluator"] = json!(if executed {
                 "executed"

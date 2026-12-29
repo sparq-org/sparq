@@ -1,5 +1,5 @@
 use crate::{hex, AnyResult};
-use oxrdf::{Literal, NamedNode, Term};
+use oxrdf::{GraphName, Literal, NamedNode, Term};
 use serde_json::{json, Value};
 use spargebra::{algebra::GraphPattern, Query, SparqlParser};
 use sparq_core::Graph;
@@ -17,6 +17,7 @@ use sparq_zk_query::{
     witness::{CredentialEvidence, EnvelopeWitness, HolderWitness, StatusWitness},
     Error,
 };
+use std::fmt::Write;
 use std::{collections::HashMap, fs, path::Path};
 
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -56,13 +57,8 @@ enum Kind {
     Solid(&'static str),
     Consumer(&'static str),
     Degree,
-    Scaling {
-        closed: bool,
-    },
-    Scoped {
-        control: usize,
-        issuer_graph: Option<String>,
-    },
+    Scaling { closed: bool },
+    Scoped { control: usize },
 }
 
 #[derive(Clone)]
@@ -126,35 +122,19 @@ impl Fixture {
         }).collect()
     }
 
-    /// Row counts of every intermediate table of the host interpretation.
-    pub fn intermediate_rows(&self, plan: &Plan) -> Result<Vec<usize>, Error> {
+    fn evaluate(&self, plan: &Plan, record: &mut Value) -> Result<Answer, Error> {
         let dataset = credential::assemble_issuer_dataset(
             &self.credentials,
             &self.policy.trust_members,
             [7; 32],
         )?;
-        let trace = interp::evaluate_dataset(plan, &dataset, &SuiteEncoder)?;
-        Ok(trace.tables.iter().map(|table| table.rows.len()).collect())
-    }
-
-    pub fn evaluate(&self, plan: &Plan) -> Result<Answer, Error> {
-        let dataset = credential::assemble_issuer_dataset(
-            &self.credentials,
-            &self.policy.trust_members,
-            [7; 32],
-        )?;
-        let trace = interp::evaluate_dataset(plan, &dataset, &SuiteEncoder)?;
-        let mut vocabulary = vec![NamedNode::new_unchecked(credential::VERIFIED_ISSUER).into()];
-        vocabulary.extend(self.computed_terms());
-        for credential in &self.credentials {
-            for quad in
-                oxttl::NQuadsParser::new().for_slice(credential.credential.document.as_bytes())
-            {
-                let q = quad.map_err(|error| Error::Invalid(error.to_string()))?;
-                vocabulary.extend([q.subject.into(), q.predicate.into(), q.object]);
-            }
-        }
-        Answer::release(&trace.result, plan, &vocabulary, &SuiteEncoder)
+        let mut trace = interp::evaluate_dataset(plan, &dataset, &SuiteEncoder)?;
+        let rows: Vec<_> = trace.tables.iter().map(|table| table.rows.len()).collect();
+        record["peak_rows_per_table"] = json!(rows.iter().max());
+        record["intermediate_rows"] = json!(rows);
+        let vocabulary =
+            sparq_zk_query::driver::release_vocabulary(&self.credentials, &self.computed_terms)?;
+        trace.release(plan, &vocabulary, &SuiteEncoder)
     }
 
     pub fn computed_terms(&self) -> Vec<Term> {
@@ -242,7 +222,7 @@ impl Case {
     pub fn issue(&self) -> AnyResult<Fixture> {
         match &self.kind {
             Kind::Payment => payment_fixture(self),
-            Kind::N0(sources, index) => n0_fixture(sources, *index),
+            Kind::N0(sources, index) => n0_fixture(&self.id, sources, *index),
             Kind::Solid(target) => solid_fixture(target, false),
             Kind::Consumer(target) => solid_fixture(target, true),
             Kind::Degree => degree_fixture(&self.id),
@@ -284,7 +264,7 @@ impl Case {
             pattern: *inner,
             base_iri,
         });
-        let result = sparq_engine::query_prepared(&fixture.engine_graph(self)?, &unsliced)?;
+        let result = sparq_engine::query_prepared(&fixture.engine_graph()?, &unsliced)?;
         Ok(AnswerCheck::UnorderedSliceSubset(result.rows))
     }
 
@@ -374,7 +354,7 @@ impl Case {
         if !matches!(self.kind, Kind::Payment) {
             let plan = self.plan(bounds, profile)?;
             fixture.check_bounds(&plan)?;
-            let actual = fixture.evaluate(&plan)?;
+            let actual = fixture.evaluate(&plan, record)?;
             return Ok((plan, actual));
         }
 
@@ -396,7 +376,7 @@ impl Case {
             record["rows_per_table"] = json!(previous);
             let result = self.plan(bucket, profile).and_then(|plan| {
                 fixture.check_bounds(&plan)?;
-                Ok((fixture.evaluate(&plan)?, plan))
+                Ok((fixture.evaluate(&plan, record)?, plan))
             });
             match result {
                 Ok((actual, plan)) => {
@@ -494,9 +474,10 @@ pub(super) fn catalogue(root: &Path, suite: &str) -> AnyResult<Vec<Case>> {
                 name if name.starts_with("consumer-degree") => Kind::Degree,
                 _ => continue,
             }
-        } else if entry["wasmProving"] == true {
+        } else if entry["wasmProving"] == true && name != "released-bindings" {
+            // This suite covers the original N0 fixtures and the authenticated smoke case.
             if name == "authenticated-smoke" {
-                Kind::N0(vec![root_quads("urn:vc", "urn:issuer")], 0)
+                Kind::N0(vec![root_quads("urn:vc", "urn:issuer", "urn:subject")], 0)
             } else {
                 let (index, sample) = n0
                     .iter()
@@ -610,8 +591,12 @@ pub(super) fn scaling(creds: &[u32], quads: &[u32], rows: &[u32]) -> Vec<Case> {
     cases
 }
 
-fn root_quads(vc: &str, issuer: &str) -> String {
-    format!("<{vc}> <{TYPE}> <{CRED}VerifiableCredential> .\n<{vc}> <{CRED}issuer> <{issuer}> .\n")
+pub(super) fn root_quads(vc: &str, issuer: &str, subject: &str) -> String {
+    format!(
+        "<{vc}> <{TYPE}> <{CRED}VerifiableCredential> .\n\
+             <{vc}> <{CRED}issuer> <{issuer}> .\n\
+             <{vc}> <{CRED}credentialSubject> <{subject}> .\n"
+    )
 }
 
 fn typed(s: &str, p: &str, value: &str, datatype: &str) -> String {
@@ -639,6 +624,7 @@ fn select(vars: &[&str], rows: impl IntoIterator<Item = Vec<Term>>) -> Answer {
 pub(super) fn answer_json(answer: &Answer) -> Value {
     match answer {
         Answer::Ask(value) => json!({"boolean":value}),
+        Answer::Construct { ntriples } => json!({"ntriples":ntriples}),
         Answer::Select { variables, rows } => json!({
             "variables":variables,
             "rows":rows.iter().map(|row| row.iter().map(|t| t.as_ref().map(ToString::to_string)).collect::<Vec<_>>()).collect::<Vec<_>>(),
@@ -725,28 +711,66 @@ fn slice_subset(actual: &Answer, expected: &Answer, unsliced: &[Vec<Option<Term>
     })
 }
 
-fn engine_graph(credentials: &[Credential]) -> AnyResult<Graph> {
-    let mut document = String::new();
-    for (slot, credential) in credentials.iter().enumerate() {
-        document.push_str(&credential.credential.document);
-        let issuer = credential.trust_member()?.issuer;
-        document.push_str(&format!(
-            "<urn:spq:oracle:credential:{slot}> <{}> {issuer} .\n",
-            credential::VERIFIED_ISSUER
-        ));
+/// Build the engine dataset from RDF independently of the plan interpreter.
+/// The named graphs and the merge share the same per-credential blank-node scope.
+pub(super) fn engine_graph<'a>(
+    documents: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> AnyResult<Graph> {
+    let mut dataset = String::new();
+    for (slot, (document, issuer)) in documents.into_iter().enumerate() {
+        let scoped = |term: Term| match term {
+            Term::BlankNode(node) => Term::BlankNode(oxrdf::BlankNode::new_unchecked(format!(
+                "c{slot}_{}",
+                node.as_str()
+            ))),
+            other => other,
+        };
+        for quad in oxttl::NQuadsParser::new().for_slice(document.as_bytes()) {
+            let quad = quad?;
+            if !quad.graph_name.is_default_graph() {
+                return Err("credential contains a named graph".into());
+            }
+            let (s, p, o) = (
+                scoped(quad.subject.into()),
+                quad.predicate,
+                scoped(quad.object),
+            );
+            writeln!(dataset, "{s} {p} {o} .")?;
+            writeln!(dataset, "{s} {p} {o} _:g{slot} .")?;
+        }
+        writeln!(
+            dataset,
+            "_:g{slot} <{}> {} <{}> .",
+            credential::VERIFIED_ISSUER,
+            NamedNode::new(issuer)?,
+            credential::VERIFIED_ISSUERS
+        )?;
     }
-    Ok(Graph::load_dataset(&document, "nquads")?)
+    Ok(Graph::load_dataset(&dataset, "nquads")?)
 }
 
-fn engine_answer(query: &str, graph: &Graph) -> AnyResult<Answer> {
-    if query.trim_start().starts_with("ASK") || query.contains("\nASK") {
-        return Ok(Answer::Ask(sparq_engine::ask(graph, query)?));
+pub(super) fn engine_answer(query: &str, graph: &Graph) -> AnyResult<Answer> {
+    let prepared = PreparedQuery::parse(query)?;
+    match prepared.query() {
+        Query::Ask { .. } => Ok(Answer::Ask(sparq_engine::ask(graph, query)?)),
+        Query::Construct { .. } => {
+            let quads = sparq_engine::construct_prepared(graph, &prepared)?
+                .into_iter()
+                .map(|triple| triple.in_graph(GraphName::DefaultGraph))
+                .collect::<Vec<_>>();
+            let ntriples =
+                sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None)?;
+            Ok(Answer::Construct { ntriples })
+        }
+        Query::Select { .. } => {
+            let result = sparq_engine::query_prepared(graph, &prepared)?;
+            Ok(Answer::Select {
+                variables: result.vars.iter().map(|v| v.as_str().into()).collect(),
+                rows: result.rows,
+            })
+        }
+        Query::Describe { .. } => Err("no DESCRIBE fixture".into()),
     }
-    let result = sparq_engine::query(graph, query)?;
-    Ok(Answer::Select {
-        variables: result.vars.iter().map(|v| v.as_str().into()).collect(),
-        rows: result.rows,
-    })
 }
 
 fn trust(issuer: &str, method: &str, key: &sig::SecretKey) -> TrustMember {
@@ -757,20 +781,12 @@ fn trust(issuer: &str, method: &str, key: &sig::SecretKey) -> TrustMember {
     }
 }
 
-fn proof_config(method: &str, created: Option<&str>) -> String {
-    let mut config = format!(
-        "<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\
-         <urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n"
-    );
-    if let Some(created) = created {
-        config += &typed(
-            "urn:proof",
-            "http://purl.org/dc/terms/created",
-            created,
-            "dateTime",
-        );
-    }
-    config
+pub(super) fn proof_config(method: &str, created: Option<&str>) -> String {
+    sparq_merkle_suite::configuration(
+        poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        &NamedNode::new_unchecked(method),
+        created,
+    )
 }
 
 fn issued(credential: poseidon::Credential, key: &sig::SecretKey) -> Credential {
@@ -811,8 +827,8 @@ fn payment_fixture(case: &Case) -> AnyResult<Fixture> {
                 format!("did:example:customer{i}"),
             )
         };
-        let mut document = root_quads(&vc, BANK_ISSUER);
-        document += &format!("<{vc}> <{TYPE}> <{BANK}PaymentHistoryCredential> .\n<{vc}> <{CRED}credentialSubject> <{subject}> .\n");
+        let mut document = root_quads(&vc, BANK_ISSUER, &subject);
+        document += &format!("<{vc}> <{TYPE}> <{BANK}PaymentHistoryCredential> .\n");
         document += &typed(&vc, &format!("{CRED}validFrom"), BANK_CREATED, "dateTime");
         for (month, amount) in [("06", "1250.00"), ("07", "1250.00"), ("08", "1310.50")] {
             let payment = payment_iri(i, month);
@@ -854,6 +870,23 @@ fn payment_fixture(case: &Case) -> AnyResult<Fixture> {
                 ["1250.00", "1250.00", "1310.50"].map(|v| vec![literal(v, "decimal")])
             }),
         )),
+        "q3" => {
+            // All terms are ground. RDFC orders these triples by payment IRI.
+            let mut triples = Vec::new();
+            for i in 0..n {
+                for (month, amount) in [("06", "1250.00"), ("07", "1250.00"), ("08", "1310.50")] {
+                    triples.push(format!(
+                        "<{}> <{BANK}amount> \"{amount}\"^^<{XSD}decimal> .\n",
+                        payment_iri(i, month)
+                    ));
+                }
+            }
+            triples.sort();
+            Some(Answer::Construct {
+                ntriples: triples.concat(),
+            })
+        }
+        "q5" => Some(select(&["p"], [vec![iri(&payment_iri(0, "07"))]])),
         "q4" => Some(select(
             &["p"],
             (0..n).map(|i| vec![iri(&payment_iri(i, "08"))]),
@@ -863,14 +896,14 @@ fn payment_fixture(case: &Case) -> AnyResult<Fixture> {
     Ok(fixture)
 }
 
-fn n0_fixture(sources: &[String], index: u8) -> AnyResult<Fixture> {
+fn n0_fixture(name: &str, sources: &[String], index: u8) -> AnyResult<Fixture> {
     let mut fixture = Fixture::empty();
     let key = poseidon::keypair_from_seed(&[0; 32]);
     fixture
         .policy
         .trust_members
         .push(trust("urn:issuer", "urn:method", &key));
-    let config = proof_config("urn:method", None).replace("<urn:proof>", "_:proof");
+    let config = proof_config("urn:method", None);
     for (slot, source) in sources.iter().enumerate() {
         let seed = [index + u8::try_from(slot)? + 1; 32];
         fixture.credentials.push(issued(
@@ -878,6 +911,34 @@ fn n0_fixture(sources: &[String], index: u8) -> AnyResult<Fixture> {
             &key,
         ));
     }
+    let a = iri("urn:a");
+    let b = iri("urn:b");
+    let p = iri("urn:p");
+    let predicates = || {
+        [
+            iri(TYPE),
+            iri(&format!("{CRED}credentialSubject")),
+            iri(&format!("{CRED}issuer")),
+            p.clone(),
+        ]
+    };
+    fixture.expected = Some(match name {
+        "authenticated-smoke" | "ask-true" => Answer::Ask(true),
+        "ask-false" => Answer::Ask(false),
+        "bgp" => select(
+            &["s", "x"],
+            [
+                vec![a, literal("1", "integer")],
+                vec![b, literal("2", "integer")],
+            ],
+        ),
+        "join-one-credential" | "join-two-credentials" => select(&["s"], [vec![a], vec![b]]),
+        "integer-range" | "date-range" | "membership" | "slice" => select(&["s"], [vec![a]]),
+        "values" => select(&["s"], [vec![a.clone()], vec![a], vec![b]]),
+        "projection-bag" => select(&["p"], predicates().into_iter().chain([p]).map(|t| vec![t])),
+        "distinct" => select(&["p"], predicates().map(|t| vec![t])),
+        _ => return Err(format!("no N0 expectation for {name}").into()),
+    });
     Ok(fixture)
 }
 
@@ -894,17 +955,20 @@ fn scaling_fixture(case: &Case, closed: bool) -> AnyResult<Fixture> {
         rows_per_table,
     } = case.bounds;
     case.bounds.capacity()?;
-    if quads_per_credential < 4 {
-        return Err("scaling needs room for the credential root and query facts".into());
+    if quads_per_credential < 5 {
+        return Err(Error::Capacity(
+            "scaling needs room for the credential root and query facts".into(),
+        )
+        .into());
     }
     let mut remaining = rows_per_table;
     let mut matches = vec![];
     for slot in 0..credentials {
         let vc = format!("urn:vc:scale:{slot}");
-        let mut document = root_quads(&vc, "urn:issuer");
-        let count = remaining.min((quads_per_credential - 2) / 2);
+        let mut document = root_quads(&vc, "urn:issuer", "urn:subject");
+        let count = remaining.min((quads_per_credential - 3) / 2);
         remaining -= count;
-        let mut used = 2;
+        let mut used = 3;
         for i in 0..count {
             let s = format!("urn:ex:subject:{slot}:{i}");
             if closed {
@@ -1049,8 +1113,7 @@ fn solid_fixture(target: &str, consumer: bool) -> AnyResult<Fixture> {
         let key = sig::SecretKey::from_seed(19 + slot as u64);
         let method = format!("urn:method:{slot}");
         let list = format!("urn:list:{slot}");
-        let mut source = root_quads("urn:credential", issuer) + &facts;
-        source += &format!("<urn:credential> <{CRED}credentialSubject> <urn:subject> .\n");
+        let mut source = root_quads("urn:credential", issuer, "urn:subject") + &facts;
         source += &typed(
             "urn:credential",
             &format!("{CRED}validFrom"),
@@ -1104,9 +1167,9 @@ fn degree_fixture(name: &str) -> AnyResult<Fixture> {
     } else {
         Literal::new_simple_literal("BSc").into()
     };
-    let source = root_quads("urn:vc", issuer)
+    let source = root_quads("urn:vc", issuer, "urn:subject")
         + &format!("<urn:subject> <urn:claim:degree.level> {value} .\n");
-    let config = proof_config("urn:method", None).replace("<urn:proof>", "_:proof");
+    let config = proof_config("urn:method", None);
     fixture.credentials.push(issued(
         poseidon::issue_deterministic(&source, &config, &key, &[0x60; 32])?,
         &key,
@@ -1188,28 +1251,31 @@ impl Fixture {
     }
 
     pub fn check_engine(&mut self, case: &Case) -> AnyResult<()> {
-        match case.kind {
-            Kind::N0(..) => {
-                self.expected = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
-            }
-            Kind::Payment | Kind::Scaling { .. } if self.expected.is_some() => {
-                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
-            }
-            Kind::Scoped { .. } => {
-                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
-            }
-            _ => {}
-        }
+        self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph()?)?);
         Ok(())
     }
 
-    fn engine_graph(&self, case: &Case) -> AnyResult<Graph> {
-        match &case.kind {
-            Kind::Scoped { issuer_graph, .. } => {
-                engine_graph_named(&self.credentials, issuer_graph.as_deref())
-            }
-            _ => engine_graph(&self.credentials),
-        }
+    fn engine_graph(&self) -> AnyResult<Graph> {
+        let documents = self
+            .credentials
+            .iter()
+            .map(|credential| -> AnyResult<_> {
+                let method = credential.trust_member()?.verification_method;
+                let signer = self
+                    .policy
+                    .trust_members
+                    .iter()
+                    .find(|member| {
+                        member.key == credential.issuer && member.verification_method == method
+                    })
+                    .ok_or("fixture signer missing from the issuer policy")?;
+                Ok((
+                    credential.credential.document.as_str(),
+                    signer.issuer.as_str(),
+                ))
+            })
+            .collect::<AnyResult<Vec<_>>>()?;
+        engine_graph(documents)
     }
 }
 
@@ -1239,18 +1305,15 @@ pub(super) const SCOPED_BOUNDS: Bounds = Bounds {
     rows_per_table: 8,
 };
 
-/// Q1 and its SELECT variant. `issuer_graph` names the reserved graph that holds
-/// the verified-issuer triples; `None` reads them from the default graph, as the
-/// method does at the measured commit.
-fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, String); 3] {
+/// Read issuers only from the reserved graph generated by the relation.
+fn scoped_queries() -> [(&'static str, String); 3] {
     let p = format!(
         "PREFIX bank: <{BANK}>\nPREFIX vcq: <https://w3id.org/sparq/vcq#>\nPREFIX xsd: <{XSD}>\n"
     );
-    let verified = format!("?g vcq:verifiedIssuer <{BANK_ISSUER}> .");
-    let verified = match issuer_graph {
-        Some(graph) => format!("GRAPH <{graph}> {{ {verified} }}"),
-        None => verified,
-    };
+    let verified = format!(
+        "GRAPH <{}> {{ ?g vcq:verifiedIssuer <{BANK_ISSUER}> . }}",
+        credential::VERIFIED_ISSUERS
+    );
     let record = format!(
         "  {verified}\n  GRAPH ?g {{ ?s bank:account <{HOLDER}> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end . }}\n  FILTER(?start <= \"{PERIOD_START}\"^^xsd:date && ?end >= \"{PERIOD_END}\"^^xsd:date)\n"
     );
@@ -1487,14 +1550,14 @@ fn scoped_controls() -> Vec<(String, Vec<ScopedRecord>, Expected)> {
     controls
 }
 
-pub(super) fn scoped(probes: bool, issuer_graph: Option<&str>) -> Vec<Case> {
-    let [ask, select, _] = scoped_queries(issuer_graph);
-    scoped_cases([ask, select], probes, issuer_graph)
+pub(super) fn scoped(probes: bool) -> Vec<Case> {
+    let [ask, select, _] = scoped_queries();
+    scoped_cases([ask, select], probes)
 }
 
-pub(super) fn universal(issuer_graph: Option<&str>) -> Vec<Case> {
-    let [_, _, query] = scoped_queries(issuer_graph);
-    let mut cases = scoped_cases([query], false, issuer_graph);
+pub(super) fn universal() -> Vec<Case> {
+    let [_, _, query] = scoped_queries();
+    let mut cases = scoped_cases([query], false);
     cases.retain(|case| case.id.starts_with("e2-q1-universal-overlap-"));
     cases
 }
@@ -1502,7 +1565,6 @@ pub(super) fn universal(issuer_graph: Option<&str>) -> Vec<Case> {
 fn scoped_cases(
     queries: impl IntoIterator<Item = (&'static str, String)>,
     probes: bool,
-    issuer_graph: Option<&str>,
 ) -> Vec<Case> {
     let names: Vec<String> = scoped_controls()
         .into_iter()
@@ -1518,21 +1580,14 @@ fn scoped_cases(
                 id: format!("{query_id}-{name}-n{}", SCOPED_BOUNDS.credentials),
                 query_id: query_id.into(),
                 query: query.clone(),
-                variant: if issuer_graph.is_some() {
-                    "issuer-scoped-reserved-graph"
-                } else {
-                    "issuer-scoped-default-graph"
-                },
+                variant: "issuer-scoped-reserved-graph",
                 bounds: SCOPED_BOUNDS,
                 slots: None,
                 table_rows: None,
                 profile: OpeningProfile::Extended,
                 features: EnvelopeFeatures::default(),
                 catalogue_hash: None,
-                kind: Kind::Scoped {
-                    control: index,
-                    issuer_graph: issuer_graph.map(str::to_owned),
-                },
+                kind: Kind::Scoped { control: index },
             });
         }
     }
@@ -1542,10 +1597,8 @@ fn scoped_cases(
 fn scoped_document(index: usize, rec: &ScopedRecord) -> String {
     let vc = format!("urn:uuid:5b0e6c1a-2f3d-4e8b-9c7a-{index:012}");
     let statement = format!("https://bank.example/records/{index}");
-    let mut document = root_quads(&vc, rec.claimed_issuer);
-    document += &format!(
-        "<{vc}> <{TYPE}> <{BANK}PaymentRecordCredential> .\n<{vc}> <{CRED}credentialSubject> <{statement}> .\n"
-    );
+    let mut document = root_quads(&vc, rec.claimed_issuer, &statement);
+    document += &format!("<{vc}> <{TYPE}> <{BANK}PaymentRecordCredential> .\n");
     document += &typed(&vc, &format!("{CRED}validFrom"), BANK_CREATED, "dateTime");
     document += &format!("<{statement}> <{BANK}account> <{}> .\n", rec.account);
     if rec.complete {
@@ -1613,27 +1666,4 @@ fn scoped_fixture(case: &Case, control: usize) -> AnyResult<Fixture> {
         ),
     });
     Ok(fixture)
-}
-
-/// The method's input dataset has the merged claims as the
-/// default graph, each credential also in its own named graph, and the
-/// verified-issuer triples in the default graph or in `issuer_graph`.
-fn engine_graph_named(credentials: &[Credential], issuer_graph: Option<&str>) -> AnyResult<Graph> {
-    let mut document = String::new();
-    for (slot, credential) in credentials.iter().enumerate() {
-        let graph = format!("<urn:spq:oracle:credential:{slot}>");
-        for line in credential.credential.document.lines() {
-            let Some(triple) = line.trim_end().strip_suffix(" .") else {
-                continue;
-            };
-            document.push_str(&format!("{triple} .\n{triple} {graph} .\n"));
-        }
-        let issuer = credential.trust_member()?.issuer;
-        let target = issuer_graph.map_or_else(String::new, |g| format!(" <{g}>"));
-        document.push_str(&format!(
-            "{graph} <{}> {issuer}{target} .\n",
-            credential::VERIFIED_ISSUER
-        ));
-    }
-    Ok(Graph::load_dataset(&document, "nquads")?)
 }

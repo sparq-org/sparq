@@ -223,6 +223,41 @@ async fn sparql_update_patch_named_with_in_body_using_conflicts() {
     assert_eq!(resp.status(), 400);
 }
 
+/// `MOVE` has no WHERE clause to scope to the patched graph. It is refused and drops nothing.
+#[tokio::test]
+async fn sparql_update_patch_named_refuses_a_graph_move() {
+    let base = spawn().await;
+    let c = client();
+    let ask = |g: &str| format!("ASK {{ GRAPH <{g}> {{ <http://ex/s> ?p ?o }} }}");
+    let seed = "INSERT DATA { GRAPH <http://ex/a> { <http://ex/s> <http://ex/p> 1 } \
+                GRAPH <http://ex/b> { <http://ex/s> <http://ex/p> 2 } }";
+    let resp = c
+        .post(format!("{base}/sparql"))
+        .header("content-type", "application/sparql-update")
+        .body(seed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    let resp = c
+        .patch(format!("{base}/sparql/graph?graph=http://ex/g"))
+        .header("content-type", "application/sparql-update")
+        .body("MOVE <http://ex/a> TO <http://ex/b>")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    for g in ["http://ex/a", "http://ex/b"] {
+        let resp = c
+            .get(format!("{base}/sparql"))
+            .query(&[("query", ask(g))])
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.text().await.unwrap().contains("true"), "{g}");
+    }
+}
+
 /// An unsupported PATCH body Content-Type is a 415.
 #[tokio::test]
 async fn patch_unsupported_content_type_is_415() {

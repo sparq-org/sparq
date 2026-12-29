@@ -121,6 +121,14 @@ function collectGates(record, entry, bb, directory, env) {
   record.gates_functions = functions;
   record.gates_circuit_size = functions.reduce((total, f) => total + f.circuit_size, 0);
   record.gates_acir_opcodes = functions.reduce((total, f) => total + f.acir_opcodes, 0);
+  record.status = 'ok';
+}
+
+function complete(record) {
+  if (record.status !== 'ok' || record.error || record.skip_reason || record.refusal) return false;
+  if (record.record_type === 'gates') return record.gates_circuit_size > 0;
+  return record.record_type === 'proof' && record.verified === true && record.proof_bytes > 0 &&
+    record.answer_matches === true && record.engine_answer_matches === true;
 }
 
 function collectProof(record, type, rep, directory, env) {
@@ -158,7 +166,8 @@ function main() {
   const output = externalOutput(config.out);
   const table = JSON.parse(readFileSync(join(assets, 'catalogue.json')));
   const only = config.only === undefined ? null : new Set(config.only.split(','));
-  const entries = table.entries.filter(entry => !only || only.has(entry.example.name));
+  // The later released-bindings example is outside the paper fixture set.
+  const entries = table.entries.filter(({ example }) => example.name !== 'released-bindings' && (!only || only.has(example.name)));
   if (!entries.length || (only && entries.length !== only.size)) throw new Error('--only contains an unknown catalogue entry');
   const bb = tool('bb'), nargo = tool('nargo');
   const env = {
@@ -170,7 +179,7 @@ function main() {
   const prior = readPrior(output);
   const completed = new Set();
   for (const record of prior.records) {
-    if (record.schema === schema && record.schema_revision === 2 && record.status === 'ok') {
+    if (record.schema === schema && record.schema_revision === 3 && complete(record)) {
       if (record.record_type === 'gates' || config.resume) {
         completed.add(key(record.case_id, record.record_type, record.backend, record.rep));
       }
@@ -186,7 +195,7 @@ function main() {
         const id = key(example.name, record_type, backend, rep);
         if (completed.has(id)) return;
         const value = {
-          schema, schema_revision: 2, run_id: config.runId, suite: `catalogue-node-${backend ?? 'gates'}`,
+          schema, schema_revision: 3, run_id: config.runId, suite: `catalogue-node-${backend ?? 'gates'}`,
           case_id: example.name, query_id: example.name, query: example.query,
           query_sha256: sha256(example.query), plan_hash: entry.planHash,
           program_sha256: entry.acirSha256, vk_sha256: entry.vkSha256,
@@ -199,10 +208,15 @@ function main() {
           table_row_bounds: example.envelope?.tableRowBounds ?? null,
           opening_profile: example.envelope?.openingProfile ?? 'solid',
           envelope: Object.fromEntries(['holder', 'status', 'validity', 'freshness'].map(feature => [feature, Boolean(example.envelope?.[feature])])),
-          wasm_proving: entry.wasmProving, variant: 'honest', record_type, backend, rep, status: 'ok',
+          wasm_proving: entry.wasmProving, variant: 'honest', record_type, backend, rep, status: 'failed',
           environment: { ...machine, timestamp_utc: new Date().toISOString(), load_1m_start: load() },
         };
-        try { measure(value); }
+        try {
+          measure(value);
+          if (!complete(value) && !(value.status === 'skipped' && value.skip_reason)) {
+            throw new Error(value.error || 'incomplete benchmark measurement');
+          }
+        }
         catch (error) { value.status = 'failed'; value.error = error.stack || String(error); }
         value.environment.load_1m_end = load();
         writeSync(fd, JSON.stringify(value) + '\n');

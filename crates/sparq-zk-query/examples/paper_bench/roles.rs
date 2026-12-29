@@ -3,14 +3,6 @@ use sparq_merkle_suite::{poseidon, Fr};
 use sparq_zk::sig;
 use sparq_zk_query::credential::Credential;
 
-pub(super) fn proof_config() -> String {
-    format!(
-        "_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n\
-         _:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n",
-        poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
-    )
-}
-
 pub(super) fn signing(root: &Path, options: &Options) -> AnyResult<()> {
     let catalogue: Value =
         serde_json::from_slice(&fs::read(root.join("js/zk-query/assets/catalogue.json"))?)?;
@@ -46,17 +38,16 @@ pub(super) fn signing(root: &Path, options: &Options) -> AnyResult<()> {
     if sizes.is_empty() {
         return Err("no issuer signing sizes match the selection".into());
     }
-    let mut output = report::Output::open(&options.out, options.resume, None)?;
+    let mut output = report::Output::open(options)?;
     let key = sig::SecretKey::from_seed(19);
     let public_key = key.public_key();
     let environment = measure::environment(root, None);
-    let config = proof_config();
+    let config = cases::proof_config("urn:method", None);
     let mut failed = false;
     for size in sizes {
         let id = format!("sign-q{size}");
-        let mut source = "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
-            <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n".to_owned();
-        for i in 2..size {
+        let mut source = cases::root_quads("urn:vc", "urn:issuer", "urn:subject");
+        for i in 3..size {
             use std::fmt::Write;
             writeln!(source, "<urn:vc> <urn:claim> <urn:claim:{i}> .")?;
         }

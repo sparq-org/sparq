@@ -343,5 +343,13 @@ pub(super) fn issue_with_key(
     salt: [u8; 32],
     key: &ed25519_dalek::SigningKey,
 ) -> (SignedCredential, Vec<u8>) {
-    issue_staged(document, config, suite, salt, key, &mut Timings::default(), &())
+    issue_staged(
+        document,
+        config,
+        suite,
+        salt,
+        key,
+        &mut Timings::default(),
+        &(),
+    )
 }

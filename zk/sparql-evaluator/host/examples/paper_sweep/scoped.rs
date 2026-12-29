@@ -98,11 +98,13 @@ fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
         ),
         (
             "no-bank-record",
-            vec![Rec {
-                account: "did:example:customer1",
-                ..other_bank
-            }
-            .record(summer, &SUMMER, None)],
+            vec![
+                Rec {
+                    account: "did:example:customer1",
+                    ..other_bank
+                }
+                .record(summer, &SUMMER, None),
+            ],
             (false, vec![]),
         ),
         (
@@ -125,20 +127,24 @@ fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
         ),
         (
             "wrong-account",
-            vec![Rec {
-                account: "did:example:customer1",
-                ..BANK_REC
-            }
-            .record(summer, &SUMMER, None)],
+            vec![
+                Rec {
+                    account: "did:example:customer1",
+                    ..BANK_REC
+                }
+                .record(summer, &SUMMER, None),
+            ],
             (false, vec![]),
         ),
         (
             "no-completeness-statement",
-            vec![Rec {
-                complete: false,
-                ..BANK_REC
-            }
-            .record(summer, &SUMMER, None)],
+            vec![
+                Rec {
+                    complete: false,
+                    ..BANK_REC
+                }
+                .record(summer, &SUMMER, None),
+            ],
             (false, vec![]),
         ),
         (
@@ -148,11 +154,13 @@ fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
         ),
         (
             "forged-issuer-claim",
-            vec![Rec {
-                claimed: PAYMENT_ISSUER,
-                ..other_bank
-            }
-            .record(summer, &SUMMER, None)],
+            vec![
+                Rec {
+                    claimed: PAYMENT_ISSUER,
+                    ..other_bank
+                }
+                .record(summer, &SUMMER, None),
+            ],
             (false, vec![]),
         ),
         (
@@ -189,10 +197,15 @@ pub(super) fn queries() -> [(&'static str, String); 2] {
         "GRAPH ?g {{ ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . }} FILTER(?d >= \"{START}\"^^xsd:date && ?d <= \"{END}\"^^xsd:date)"
     );
     [
-        ("e2-q1-credential-issuer", format!("{p}ASK {{\n{record}  FILTER NOT EXISTS {{ {returned} }}\n}}\n")),
+        (
+            "e2-q1-credential-issuer",
+            format!("{p}ASK {{\n{record}  FILTER NOT EXISTS {{ {returned} }}\n}}\n"),
+        ),
         (
             "e2-q1-select-credential-issuer",
-            format!("{p}SELECT ?start ?end ?returned WHERE {{\n{record}  BIND(EXISTS {{ {returned} }} AS ?returned)\n}}\n"),
+            format!(
+                "{p}SELECT ?start ?end ?returned WHERE {{\n{record}  BIND(EXISTS {{ {returned} }} AS ?returned)\n}}\n"
+            ),
         ),
     ]
 }
@@ -206,13 +219,18 @@ fn document(index: usize, r: &Record) -> String {
         "<{vc}> <{ty}> <{CRED}VerifiableCredential> .\n<{vc}> <{CRED}issuer> <{}> .\n",
         r.claimed
     );
-    d += &format!("<{vc}> <{ty}> <{BANK}PaymentRecordCredential> .\n<{vc}> <{CRED}credentialSubject> <{st}> .\n");
+    d += &format!(
+        "<{vc}> <{ty}> <{BANK}PaymentRecordCredential> .\n<{vc}> <{CRED}credentialSubject> <{st}> .\n"
+    );
     d += &format!("<{vc}> <{CRED}validFrom> \"2026-09-01T00:00:00Z\"^^<{XSD}dateTime> .\n");
     d += &format!("<{st}> <{BANK}account> <{}> .\n", r.account);
     if r.complete {
         d += &format!("<{st}> <{BANK}completeness> <{BANK}AllPayments> .\n");
     }
-    d += &format!("<{st}> <{BANK}periodStart> \"{}\"^^<{XSD}date> .\n<{st}> <{BANK}periodEnd> \"{}\"^^<{XSD}date> .\n", r.start, r.end);
+    d += &format!(
+        "<{st}> <{BANK}periodStart> \"{}\"^^<{XSD}date> .\n<{st}> <{BANK}periodEnd> \"{}\"^^<{XSD}date> .\n",
+        r.start, r.end
+    );
     for (n, date) in r.payments.iter().enumerate() {
         let p = format!("https://bank.example/payments/{index}/{n}");
         let status = if r.returned == Some(date.as_str()) {
@@ -220,7 +238,9 @@ fn document(index: usize, r: &Record) -> String {
         } else {
             "Settled"
         };
-        d += &format!("<{st}> <{BANK}payment> <{p}> .\n<{p}> <{ty}> <{BANK}Payment> .\n<{p}> <{BANK}paymentStatus> <{BANK}{status}> .\n");
+        d += &format!(
+            "<{st}> <{BANK}payment> <{p}> .\n<{p}> <{ty}> <{BANK}Payment> .\n<{p}> <{BANK}paymentStatus> <{BANK}{status}> .\n"
+        );
         d += &format!("<{p}> <{BANK}paymentDate> \"{date}\"^^<{XSD}date> .\n");
     }
     d
@@ -235,7 +255,13 @@ fn expected_json(query_id: &str, expected: &Expected) -> Value {
 }
 
 /// One JSON record per query, control, suite and mode.
-pub(super) fn run_all(args: &Args, guest: &AcceptedGuest) {
+pub(super) fn run_all(args: &Args) {
+    assert!(
+        args.n.is_none() && args.size.is_none() && !args.blank_free,
+        "scoped controls have fixed credentials"
+    );
+    let mut selected = false;
+    let mut failed = false;
     let bank = key();
     let other = SigningKey::from_bytes(&hex(TEST2_SECRET));
     let suites = [
@@ -258,24 +284,28 @@ pub(super) fn run_all(args: &Args, guest: &AcceptedGuest) {
                 }
                 let mode = match args.mode.as_deref() {
                     Some("revealed") => SignatureMode::Revealed,
-                    _ => SignatureMode::Hidden,
+                    None | Some("hidden") => SignatureMode::Hidden,
+                    Some(_) => unreachable!("mode checked by args"),
                 };
-                println!(
-                    "{}",
-                    run_one(
-                        args,
-                        guest,
-                        &id,
-                        query_id,
-                        &query,
-                        control,
-                        &expected,
-                        policy(suite, mode, &bank, &other),
-                        issue_records(&records, suite, &bank, &other),
-                    )
+                selected = true;
+                let record = run_one(
+                    args,
+                    &id,
+                    query_id,
+                    &query,
+                    control,
+                    &expected,
+                    policy(suite, mode, &bank, &other),
+                    issue_records(&records, suite, &bank, &other),
                 );
+                failed |= record["status"] == "failed" || record.get("guest_error").is_some();
+                println!("{record}");
             }
         }
+    }
+    assert!(selected, "no matching scoped configuration");
+    if failed {
+        std::process::exit(1);
     }
 }
 
@@ -322,47 +352,34 @@ fn policy(
         AuthorizedKey {
             issuer: PAYMENT_ISSUER.into(),
             verification_method: PAYMENT_VM.into(),
-            public_key: bank.verifying_key().to_bytes(),
+            public_key: bank.verifying_key().to_bytes().to_vec(),
         },
         AuthorizedKey {
             issuer: OTHER_ISSUER.into(),
             verification_method: OTHER_VM.into(),
-            public_key: other.verifying_key().to_bytes(),
+            public_key: other.verifying_key().to_bytes().to_vec(),
         },
     ])
     .with_cryptosuite(suite)
     .with_signature_mode(mode)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_one(
-    args: &Args,
-    guest: &AcceptedGuest,
+fn scoped_witness(
     id: &str,
-    query_id: &str,
     query: &str,
-    control: &str,
-    expected: &Expected,
     policy: Policy,
     issued: Vec<(SignedCredential, auth::SignedMessage)>,
-) -> Value {
+) -> (Witness, Vec<auth::SignedMessage>, Vec<Vec<u8>>) {
     let suite = policy.cryptosuite;
     let mode = policy.signature_mode;
     let (mut credentials, signed_messages): (Vec<_>, Vec<_>) = issued.into_iter().unzip();
-    let statements: Vec<usize> = credentials
-        .iter()
-        .map(|c| c.document.lines().filter(|l| !l.trim().is_empty()).count())
-        .collect();
-    let credential_encoded_bytes: Vec<usize> =
-        credentials.iter().map(credential_encoded_len).collect();
     let mut presented = Vec::new();
     if mode == SignatureMode::Revealed {
         for credential in &mut credentials {
             presented.push(credential.signature.drain(..64).collect::<Vec<u8>>());
         }
     }
-    let nonce: [u8; 32] =
-        Sha256::digest(format!("scoped:{id}:{}:{:?}", suite_name(suite), mode)).into();
+    let nonce: [u8; 32] = Sha256::digest(format!("scoped:{id}:{}:{:?}", suite.name(), mode)).into();
     let request = Request {
         version: auth::VERSION,
         query: query.into(),
@@ -371,12 +388,34 @@ fn run_one(
         nonce,
     };
     let witness = Witness {
-        request: request.clone(),
+        request,
         dataset: PrivateCredentials {
             credentials,
             salt: [0x5a; 32],
         },
     };
+    (witness, signed_messages, presented)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one(
+    args: &Args,
+    id: &str,
+    query_id: &str,
+    query: &str,
+    control: &str,
+    expected: &Expected,
+    policy: Policy,
+    issued: Vec<(SignedCredential, auth::SignedMessage)>,
+) -> Value {
+    let credentials = issued.iter().map(|(credential, _)| credential);
+    let statements: Vec<usize> = credentials
+        .clone()
+        .map(|c| c.document.lines().count())
+        .collect();
+    let credential_encoded_bytes: Vec<usize> = credentials.map(credential_encoded_len).collect();
+    let (witness, signed_messages, presented) = scoped_witness(id, query, policy, issued);
+    let request = &witness.request;
     let mut record = json!({
         "schema": "sparq.zk-paper-sweep.v3",
         "set": "scoped",
@@ -384,9 +423,11 @@ fn run_one(
         "query_id": query_id,
         "control": control,
         "query": query,
-        "suite": suite_name(suite),
-        "mode": mode.as_str(),
-        "relation_version": request.version,
+        "suite": request.policy.cryptosuite.name(),
+        "mode": request.policy.signature_mode.as_str(),
+        "method": METHOD,
+        "relation_version": RELATION_VERSION,
+        "wire_version": request.version,
         "n": statements.len(),
         "statements_per_credential": statements,
         "occupied_statements": statements.iter().sum::<usize>(),
@@ -395,116 +436,15 @@ fn run_one(
         "expected_answer": expected_json(query_id, expected),
         "proving_configuration": proving_configuration(),
     });
-    let profile = check_query_profile(&request);
-    record["query_profile"] = json!(profile.as_ref().map_or_else(|e| e.0, |()| "accepted"));
-    // Disclosed baseline (E5) on the same credentials.
     let (runs, native) = native_baseline(&witness, &signed_messages, &presented);
     record["native_evaluate_runs"] = runs;
-    let journal = match native {
-        Ok(journal) => journal,
-        Err(rejected) => {
-            record["admitted"] = json!(false);
-            record["rejection"] = json!(rejected.0);
-            if args.execute {
-                let outcome = execute(&witness, guest_artifact(), None);
-                record["guest_aborted"] =
-                    json!(outcome.as_ref().is_err_and(|e| e.contains(GUEST_ABORT)));
-                match outcome.as_ref() {
-                    Err(error) if !error.contains(GUEST_ABORT) => {
-                        record["guest_error"] = json!(error)
-                    }
-                    _ => {}
-                }
-            }
-            return record;
-        }
-    };
-    record["admitted"] = json!(true);
-    record["result"] = serde_json::to_value(&journal.result).unwrap();
-    record["result_bytes"] = json!(serde_json::to_vec(&journal.result).unwrap().len());
-    record["answer_matches"] = json!(matches_expected(
-        &record["result"],
-        &record["expected_answer"]
-    ));
-    if args.execute {
-        record["execution"] =
-            execute(&witness, guest_artifact(), None).unwrap_or_else(|e| json!({"error": e}));
-    }
-    if args.phases {
-        match phases(&witness) {
-            Ok((counts, execution)) => {
-                record["phase_cycles"] = counts;
-                record["phase_execution"] = execution;
-            }
-            Err(error) => record["phase_cycles"] = json!({"error": error}),
-        }
-    }
-    if args.prove > 0 && profile.is_ok() && mode == SignatureMode::Hidden {
-        let r0vm = PathBuf::from(std::env::var_os("RISC0_SERVER_PATH").expect("RISC0_SERVER_PATH"));
-        let mut runs = Vec::new();
-        for attempt in 0..args.prove {
-            let mut witness = witness.clone();
-            witness.request.nonce[0] ^= attempt as u8 + 1;
-            let start = Instant::now();
-            let presentation =
-                prove_with_artifact(&witness, Path::new(&r0vm), guest).expect("prove");
-            let prove_ns = start.elapsed().as_nanos();
-            let receipt_bytes = receipt_json_len(&presentation);
-            let answer = AnswerPresentation {
-                presentation,
-                signatures: None,
-            };
-            let encoded = serde_json::to_vec(&answer).expect("answer encoding");
-            let answer: AnswerPresentation =
-                serde_json::from_slice(&encoded).expect("answer decoding");
-            let mut nonces = CountingNonces::default();
-            let start = Instant::now();
-            let (verified, _) =
-                verify_answer_with_artifact_timed(&answer, &witness.request, &mut nonces, guest)
-                    .expect("verify");
-            let verify_ns = start.elapsed().as_nanos();
-            assert_eq!(verified, auth::evaluate(&witness).expect("native oracle"));
-            runs.push(
-                json!({"prove_ns": prove_ns, "verify_ns": verify_ns, "receipt_bytes": receipt_bytes,
-                "presentation_encoded_bytes": encoded.len(), "receipt_kind": "succinct"}),
-            );
-        }
-        record["proofs"] = json!(runs);
+    // Both historical queries combine GRAPH with EXISTS or NOT EXISTS. Keep
+    // their original text and IDs and ask the current relation for its reason.
+    if admission(&mut record, &witness, native, args.execute).is_some() {
+        record["status"] = json!("failed");
+        record["error"] = json!("unexpected admission of GRAPH with EXISTS");
     }
     record
-}
-
-fn matches_expected(result: &Value, expected: &Value) -> bool {
-    if let Some(ask) = result.get("Ask") {
-        return Some(ask) == expected.get("boolean");
-    }
-    let lexical = |v: &Value| {
-        v.as_str()
-            .map(|s| s.split('"').nth(1).unwrap_or(s).to_owned())
-    };
-    let mut actual: Vec<Vec<Option<String>>> = result["Select"]["rows"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .map(|row| row.as_array().unwrap().iter().map(lexical).collect())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut wanted: Vec<Vec<Option<String>>> = expected["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            row.as_array()
-                .unwrap()
-                .iter()
-                .map(|v| Some(v.as_str().map_or_else(|| v.to_string(), str::to_owned)))
-                .collect()
-        })
-        .collect();
-    actual.sort();
-    wanted.sort();
-    actual == wanted
 }
 
 #[cfg(test)]
@@ -512,90 +452,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_record_control_and_detached_issuer_signatures() {
+    fn shared_record_queries_keep_the_profile_refusal_and_original_ids() {
         let bank = key();
         let other = SigningKey::from_bytes(&hex(TEST2_SECRET));
         let (control, records, expected) = controls()
             .into_iter()
             .find(|(control, _, _)| *control == "shared-record")
             .unwrap();
-        let guest =
-            AcceptedGuest::from_artifact(guest_artifact().to_vec(), &embedded_authrdf_pin())
-                .unwrap();
-        let args = Args::default();
         for suite in [
             Cryptosuite::EddsaRdfc2022,
             Cryptosuite::EddsaSha256Merkle2026,
         ] {
-            let main = run(
-                &args,
-                "main",
-                "native-fixture",
-                "ASK { ?s ?p ?o }",
-                &Config {
-                    suite,
-                    mode: SignatureMode::Revealed,
-                    n: 2,
-                    size: 16,
-                },
-                &guest,
-                issue_with_message,
-            );
-            assert_eq!(main["admitted"], true);
-            let main_runs = main["native_evaluate_runs"].as_array().unwrap();
-            assert!(!main_runs.is_empty());
             for (query_id, query) in queries() {
-                let record = |mode, reverse, swap| {
-                    let mut issued = issue_records(&records, suite, &bank, &other);
-                    if reverse {
-                        issued.reverse();
-                    }
-                    if swap {
-                        let (first, rest) = issued.split_at_mut(1);
-                        first[0].0.signature[..64].swap_with_slice(&mut rest[0].0.signature[..64]);
-                    }
-                    run_one(
-                        &args,
-                        &guest,
-                        query_id,
+                let id = format!("{query_id}-{control}");
+                for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+                    let record = run_one(
+                        &Args::default(),
+                        &id,
                         query_id,
                         &query,
                         control,
                         &expected,
                         policy(suite, mode, &bank, &other),
-                        issued,
-                    )
-                };
-                let hidden = record(SignatureMode::Hidden, false, false);
-                assert_eq!(hidden["answer_matches"], true);
-                for run in hidden["native_evaluate_runs"].as_array().unwrap() {
-                    assert!(run.get("detached_signature_ns").is_some_and(Value::is_null));
+                        issue_records(&records, suite, &bank, &other),
+                    );
+                    assert_eq!(record["id"], id);
+                    assert_eq!(record["admitted"], false);
+                    assert_eq!(record["status"], "refused");
+                    assert_eq!(record["rejection"], "EXISTS with GRAPH is not admitted");
+                    assert!(record.get("result").is_none());
+                    assert!(record.get("proofs").is_none());
                 }
-                for reverse in [false, true] {
-                    let revealed = record(SignatureMode::Revealed, reverse, false);
-                    assert_eq!(revealed["admitted"], true);
-                    assert_eq!(revealed["result"], hidden["result"]);
-                    let scoped_runs = revealed["native_evaluate_runs"].as_array().unwrap();
-                    assert_eq!(scoped_runs.len(), main_runs.len());
-                    for (main, scoped) in main_runs.iter().zip(scoped_runs) {
-                        let main = main.as_object().unwrap();
-                        let scoped = scoped.as_object().unwrap();
-                        assert!(main.keys().eq(scoped.keys()));
-                        assert_eq!(scoped.len(), 3);
-                        for run in [main, scoped] {
-                            assert!(run["total_ns"].is_u64());
-                            assert!(run["phase_ns"].is_object());
-                            assert!(run["detached_signature_ns"].is_u64());
-                        }
-                    }
+            }
+        }
+    }
+
+    #[test]
+    fn detached_issuer_signatures_follow_credential_graphs() {
+        let bank = key();
+        let other = SigningKey::from_bytes(&hex(TEST2_SECRET));
+        let (_, records, _) = controls()
+            .into_iter()
+            .find(|(control, _, _)| *control == "shared-record")
+            .unwrap();
+        let query = format!(
+            "PREFIX vcq: <{VCQ}> ASK {{ GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{PAYMENT_ISSUER}> }} GRAPH ?g {{ ?s ?p ?o }} }}"
+        );
+        for suite in [
+            Cryptosuite::EddsaRdfc2022,
+            Cryptosuite::EddsaSha256Merkle2026,
+        ] {
+            for reverse in [false, true] {
+                let mut issued = issue_records(&records, suite, &bank, &other);
+                if reverse {
+                    issued.reverse();
                 }
-                let swapped = record(SignatureMode::Revealed, false, true);
-                assert_eq!(swapped["admitted"], false);
+                let (input, messages, mut signatures) = scoped_witness(
+                    "shared-record",
+                    &query,
+                    policy(suite, SignatureMode::Revealed, &bank, &other),
+                    issued,
+                );
+                let (runs, result) = native_baseline_repeated(&input, 1, &messages, &signatures);
                 assert_eq!(
-                    swapped["rejection"],
+                    result.unwrap().result,
+                    sparq_proved_evaluator_model::v3::CanonicalResult::Ask(true)
+                );
+                assert!(runs[0]["detached_signature_ns"].is_u64());
+                signatures.swap(0, 1);
+                let (_, swapped) = native_baseline_repeated(&input, 1, &messages, &signatures);
+                assert_eq!(
+                    swapped.unwrap_err().0,
                     "Ed25519 signature verification failed"
                 );
-                assert!(swapped.get("result").is_none());
             }
         }
     }

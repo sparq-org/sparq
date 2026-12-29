@@ -20,9 +20,9 @@ use sha2::{Digest, Sha256};
 use sparq_query_protocol::*;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
-    capacity::Bounds,
+    capacity::{Bounds, BucketPolicy},
     codegen,
-    credential::SuiteEncoder,
+    credential::{SuiteEncoder, VERIFIED_ISSUERS},
     method::{Compiler, Prepared},
     plan::{Plan, ResultForm},
     request::{Request, SignatureMode, DIALECT, PROFILE, SUITE},
@@ -39,7 +39,7 @@ use std::{
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-const SCHEMA_REVISION: u32 = 2;
+const SCHEMA_REVISION: u32 = 3;
 const SCHEMA: &str = "sparq.noir-paper-bench.v1";
 const NOW: u64 = 1_794_576_000;
 const AUDIENCE: &str = "urn:sparq:paper-bench:verifier";
@@ -76,7 +76,6 @@ struct Options {
     resume: bool,
     smoke: bool,
     host_only: bool,
-    issuer_graph: Option<String>,
     signature_mode: Option<SignatureMode>,
     prove_log2: Option<u32>,
     pinned_crs_only: bool,
@@ -100,9 +99,6 @@ impl Options {
             resume: false,
             smoke: false,
             host_only: false,
-            issuer_graph: std::env::var("SPARQ_BENCH_ISSUER_GRAPH")
-                .ok()
-                .filter(|g| !g.is_empty()),
             signature_mode: None,
             prove_log2: None,
             pinned_crs_only: false,
@@ -110,6 +106,7 @@ impl Options {
             quads: vec![16, 64],
             rows: vec![4, 16, 32],
         };
+        let mut issuer_graph = env::var("SPARQ_BENCH_ISSUER_GRAPH").ok();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || {
@@ -129,7 +126,7 @@ impl Options {
                 "--resume" => options.resume = true,
                 "--smoke" => options.smoke = true,
                 "--host-only" => options.host_only = true,
-                "--issuer-graph" => options.issuer_graph = Some(value()?),
+                "--issuer-graph" => issuer_graph = Some(value()?),
                 "--signature-mode" => {
                     options.signature_mode = Some(match value()?.as_str() {
                         "hidden" => SignatureMode::Hidden,
@@ -151,6 +148,12 @@ impl Options {
                 _ => return Err(format!("unknown option {flag}").into()),
             }
         }
+        if issuer_graph
+            .as_deref()
+            .is_some_and(|graph| graph != VERIFIED_ISSUERS)
+        {
+            return Err(format!("the issuer graph must be {VERIFIED_ISSUERS}").into());
+        }
         if options.out.as_os_str().is_empty() || options.reps == 0 {
             return Err("--out and a positive repetition count are required".into());
         }
@@ -158,8 +161,15 @@ impl Options {
             return Err("--prove-upto-log2 must fit the dyadic circuit size".into());
         }
         if options.smoke {
-            options.suite = "running-example".into();
-            options.case = Some("q1-false-n1".into());
+            if options.suite != "running-example" {
+                return Err("--smoke requires the running-example suite".into());
+            }
+            options.case.get_or_insert_with(|| "q1-false-n1".into());
+        }
+        if options.suite == "scaling" && options.prove_log2.is_none() && options.node_verify {
+            return Err(
+                "--node-verify requires a proof, but this scaling run is gates-only".into(),
+            );
         }
         if options.smoke || options.suite == "scaling" {
             options.reps = 1;
@@ -198,12 +208,34 @@ fn axis(input: &str) -> AnyResult<Vec<u32>> {
     Ok(values)
 }
 
+// The Node catalogue runner supplies just the query, signed claims and
+// issuer IRIs resolved through its trust policy, outside its proof timers.
+fn catalogue_engine_answer() -> AnyResult<()> {
+    let input: Value = serde_json::from_reader(std::io::stdin().lock())?;
+    let query = input["query"].as_str().ok_or("missing catalogue query")?;
+    let documents = input["documents"]
+        .as_array()
+        .ok_or("missing credentials")?
+        .iter()
+        .map(|doc| -> AnyResult<_> {
+            Ok((
+                doc["claims"].as_str().ok_or("missing claims")?,
+                doc["issuer"].as_str().ok_or("missing issuer")?,
+            ))
+        })
+        .collect::<AnyResult<Vec<_>>>()?;
+    let graph = cases::engine_graph(documents)?;
+    println!("{}", answer_json(&cases::engine_answer(query, &graph)?));
+    Ok(())
+}
+
 fn main() -> AnyResult<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("__engine-answer") => return catalogue_engine_answer(),
         Some("__extend-crs") => return measure::extend_crs(&root),
         Some("corpus") => return corpus::run(&root, &args[1..]),
         Some("manifest") => return manifest(&root, &args[1..]),
@@ -224,24 +256,28 @@ fn main() -> AnyResult<()> {
             cases::catalogue(&root, suite)?
         }
         "scaling" => cases::scaling(&options.creds, &options.quads, &options.rows),
-        "issuer-scoped" => cases::scoped(false, options.issuer_graph.as_deref()),
-        "issuer-scoped-capacity" => cases::scoped(true, options.issuer_graph.as_deref()),
-        "issuer-scoped-negative" => negative::cases(options.issuer_graph.as_deref())?,
-        "issuer-scoped-universal" => cases::universal(options.issuer_graph.as_deref()),
+        "issuer-scoped" => cases::scoped(false),
+        "issuer-scoped-capacity" => cases::scoped(true),
+        "issuer-scoped-negative" => negative::cases()?,
+        "issuer-scoped-universal" => cases::universal(),
         _ => return Err(format!("unknown Rust suite {}", options.suite).into()),
     };
     // A comma-separated list of exact case IDs or `<case>` prefixes of `<case>-n<k>`.
     if let Some(filters) = &options.case {
-        let filters: Vec<&str> = filters.split(',').collect();
-        cases.retain(|case| {
-            filters.iter().any(|filter| {
-                case.id == *filter
-                    || case
-                        .id
-                        .strip_prefix(filter)
-                        .is_some_and(|s| s.starts_with("-n"))
-            })
-        });
+        let selectors: Vec<&str> = filters.split(',').collect();
+        let matches = |case: &Case, selector: &str| {
+            case.id == selector
+                || case
+                    .id
+                    .strip_prefix(selector)
+                    .is_some_and(|suffix| suffix.starts_with("-n"))
+        };
+        for selector in &selectors {
+            if !cases.iter().any(|case| matches(case, selector)) {
+                return Err(format!("unknown case {selector} in {}", options.suite).into());
+            }
+        }
+        cases.retain(|case| selectors.iter().any(|selector| matches(case, selector)));
     }
     let run_probes = options.suite == "scaling" && options.case.is_none();
     if cases.is_empty() {
@@ -250,11 +286,7 @@ fn main() -> AnyResult<()> {
     if options.suite == "issuer-scoped-negative" && options.host_only {
         return Err("issuer-scoped-negative requires circuit execution".into());
     }
-    let mut output = report::Output::open(
-        &options.out,
-        options.resume,
-        options.scoped_signature_mode_name(),
-    )?;
+    let mut output = report::Output::open(&options)?;
     let tools = (!options.host_only).then(Tools::install).transpose()?;
     env::set_var("SPARQ_BENCH_CRS", &options.crs);
     let environment = measure::environment(&root, tools.as_ref());
@@ -332,7 +364,7 @@ fn manifest(root: &Path, args: &[String]) -> AnyResult<()> {
     };
     let mut entries = Vec::new();
     let mut failed = false;
-    for case in cases::scoped(probes, options.issuer_graph.as_deref()) {
+    for case in cases::scoped(probes) {
         let mut fixture = case.issue()?;
         let mut entry = json!({
             "schema": SCHEMA, "schema_revision": SCHEMA_REVISION,
@@ -344,7 +376,18 @@ fn manifest(root: &Path, args: &[String]) -> AnyResult<()> {
             fixture.check_engine(&case)?;
             entry["capacity_resource"] = json!(case.scoped_probe_resource());
             match case.admit(&fixture, &mut json!({})) {
-                Ok(_) => entry["status"] = json!("admitted"),
+                Ok((_, answer)) => {
+                    let check = case.answer_check(&fixture)?;
+                    match check_answer(&check, &fixture, &answer, &mut entry) {
+                        Ok(()) => entry["status"] = json!("admitted"),
+                        Err(error) => {
+                            failed = true;
+                            entry["status"] = json!("failed");
+                            entry["failure_stage"] = json!("answer check");
+                            entry["error"] = json!(error.to_string());
+                        }
+                    }
+                }
                 Err(error @ Error::Capacity(_)) => {
                     entry["status"] = json!("refused");
                     entry["refusal_stage"] = json!("admission");
@@ -377,8 +420,8 @@ fn manifest(root: &Path, args: &[String]) -> AnyResult<()> {
         &options.out,
         &json!({
             "schema": SCHEMA, "schema_revision": SCHEMA_REVISION, "suite": options.suite,
-            "issuer_graph_switch": if options.issuer_graph.is_some() { "reserved" } else { "default" },
-            "issuer_graph_iri": options.issuer_graph, "cases": entries,
+            "issuer_graph_switch": "reserved",
+            "issuer_graph_iri": VERIFIED_ISSUERS, "cases": entries,
         }),
     )?;
     if failed {
@@ -439,8 +482,8 @@ impl Run {
             "build_commit": BUILD_COMMIT,
             "build_dirty": build_dirty(),
             "circuit_library": self.circuit_library,
-            "issuer_graph_switch": if self.options.issuer_graph.is_some() { "reserved" } else { "default" },
-            "issuer_graph_iri": self.options.issuer_graph,
+            "issuer_graph_switch": "reserved",
+            "issuer_graph_iri": VERIFIED_ISSUERS,
             "driver": if self.options.host_only { "native host admission and plan interpreter" } else { "native nargo+bb via sparq-zk-compose ProgramProver" },
             "verifiers": measure::verifiers(self.options.node_verify),
             "verify_scope": null,
@@ -476,14 +519,23 @@ impl Run {
         let start = Instant::now();
         let fixture = case.issue();
         record["issuance_s"] = json!(start.elapsed().as_secs_f64());
-        let mut fixture = fixture?;
+        let mut fixture = match fixture {
+            Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Capacity(_))) => {
+                record["refusal_stage"] = json!("admission");
+                record["refusal"] = json!(error.to_string());
+                return Ok("refused");
+            }
+            other => other?,
+        };
         let count = fixture.credentials.len();
         record["credential_count"] = json!(count);
         if self.options.suite == "running-example" {
             let query = match case.query_id.as_str() {
                 "q1" => "q1-ask-payment-returned",
                 "q2" => "q2-select-bag-amounts",
+                "q3" => "q3-construct-amounts",
                 "q4" => "q4-numeric-filter",
+                "q5" => "q5-string-filter",
                 other => other,
             };
             record["matched_configuration"] = json!(format!("{query}-n{count}"));
@@ -516,25 +568,12 @@ impl Run {
             Err(error @ (Error::Excluded(_) | Error::Unsupported(_) | Error::Capacity(_)))
                 if alteration.is_none() =>
             {
-                let expected = match case.query_id.as_str() {
-                    "q3" => Some("CONSTRUCT"),
-                    "q5" => Some("STRSTARTS"),
-                    _ => None,
-                };
-                if let Some(expected) = expected {
-                    if !matches!(&error, Error::Unsupported(reason) if reason == expected) {
-                        return Err(format!("expected refusal for {expected}: {error}").into());
-                    }
-                }
                 record["refusal_stage"] = json!("admission");
                 record["refusal"] = json!(error.to_string());
                 return Ok("refused");
             }
             Err(error) => return Err(error.into()),
         };
-        if fixture.expected.is_none() {
-            return Err("expected lowering refusal but the query was admitted".into());
-        }
         cases::check_catalogue(case, &plan)?;
         if cached
             .as_ref()
@@ -558,9 +597,6 @@ impl Run {
             .iter()
             .map(|node| node.output.capacity)
             .collect::<Vec<_>>());
-        let intermediate_rows = fixture.intermediate_rows(&plan)?;
-        record["peak_rows_per_table"] = json!(intermediate_rows.iter().max());
-        record["intermediate_rows"] = json!(intermediate_rows);
         let answer_check = case.answer_check(&fixture)?;
         check_answer(&answer_check, &fixture, &interpreted, record)?;
         if self.options.host_only {
@@ -594,13 +630,12 @@ impl Run {
                     return Ok("refused");
                 }
             }
-            if !self.options.prove_log2.is_some_and(|k| dyadic <= 1u64 << k) {
-                record["proof_skip_reason"] = json!(if self.options.prove_log2.is_some() {
-                    "dyadic circuit exceeds selected proof threshold"
-                } else {
-                    "scaling configured to measure gates only"
-                });
+            let Some(limit) = self.options.prove_log2 else {
                 return Ok("ok");
+            };
+            if dyadic > 1u64 << limit {
+                record["skip_reason"] = json!("dyadic circuit exceeds selected proof threshold");
+                return Ok("skipped");
             }
         }
         if !self.crs_ready {
@@ -608,6 +643,10 @@ impl Run {
             self.crs_ready = true;
         }
         record["measurement_scope"] = json!("proof");
+        record["signature_mode"] = json!(match self.options.signature_mode.unwrap_or_default() {
+            SignatureMode::Hidden => "hidden",
+            SignatureMode::Revealed => "revealed",
+        });
         let owned;
         let prepared_run = if let Some(existing) = cached {
             existing
@@ -633,6 +672,10 @@ impl Run {
             return self.run_negative(case, &fixture, prepared_run, record, rep, alteration);
         }
         self.prove(case, &fixture, prepared_run, record, rep, &answer_check)?;
+        if record["node_status"] == "skipped" {
+            record["skip_reason"] = record["node_reason"].clone();
+            return Ok("skipped");
+        }
         record["crs_cached_g1_bytes"] = json!(fs::metadata(self.options.crs.join("bn254_g1.dat"))
             .ok()
             .map(|m| m.len()));
@@ -647,8 +690,12 @@ impl Run {
         record: &mut Value,
     ) -> AnyResult<PreparedRun> {
         let workspace = scratch()?;
-        let compiler =
-            Compiler::new(workspace.path(), &self.options.zk)?.with_crs_path(&self.options.crs);
+        // The holder approves only this fixture's independently selected plan.
+        let mut buckets = BucketPolicy::default();
+        buckets.allow_plan(plan);
+        let compiler = Compiler::new(workspace.path(), &self.options.zk)?
+            .with_bucket_policy(buckets)
+            .with_crs_path(&self.options.crs);
         let prepared = tools.phase(record, "prepare", || {
             compiler.prepare_with_table_rows(
                 &case.query,
@@ -708,12 +755,13 @@ impl Run {
         record["proof_bytes"] = json!(presentation.proof.len());
         record["presentation_bytes"] = json!(presentation.encoded()?.len());
         record["failure_stage"] = json!("verification");
-        let statement = Statement {
-            request_digest: presentation.request_digest,
-            input_commitment: presentation.input_commitment,
-            signature_mode: presentation.signature_mode,
-            result: presentation.result.encode(&SuiteEncoder)?,
-        };
+        let statement = Statement::for_answer(
+            &prepared.plan,
+            request.digest(),
+            presentation.input_commitment,
+            request.signature_mode().word(),
+            &presentation.result,
+        )?;
         let revealed = request.revealed_inputs(&presentation)?;
         let words = Layout::new(&prepared.plan).reconstruct_authenticated_mode(
             &prepared.plan,
@@ -777,13 +825,15 @@ fn check_answer(
     record["answer_check"] = json!(check.name());
     let expected_matches = check.matches(answer, expected);
     record["answer_matches"] = json!(expected_matches);
-    if let Some(engine) = &fixture.engine_answer {
-        record["engine_answer"] = answer_json(engine);
-        let matches = check.matches(answer, engine);
-        record["engine_answer_matches"] = json!(matches);
-        if !matches {
-            return Err("answer differs from sparq-engine".into());
-        }
+    let engine = fixture
+        .engine_answer
+        .as_ref()
+        .ok_or("sparq-engine answer missing")?;
+    record["engine_answer"] = answer_json(engine);
+    let matches = check.matches(answer, engine);
+    record["engine_answer_matches"] = json!(matches);
+    if !matches {
+        return Err("answer differs from sparq-engine".into());
     }
     if !expected_matches {
         return Err("answer differs from the expected answer".into());
@@ -810,15 +860,15 @@ fn make_request_with_challenge(
 ) -> AnyResult<Request> {
     let plan = &prepared.plan;
     let features = plan.envelope_features();
-    let ask = plan.form() == ResultForm::Ask;
+    let (form, contract) = match plan.form() {
+        ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
+        ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
+        ResultForm::Construct => (QueryForm::Construct, ResultContract::GraphRdfc10),
+    };
     let id = |s: &str| Identifier::new(s);
     let stored = StoredRequest::new(StoredRequestSpec {
         requirements: QueryRequirements::new(RequirementsSpec {
-            contract: if ask {
-                ResultContract::AskBoolean
-            } else {
-                ResultContract::SelectSequence
-            },
+            contract,
             mode: EvaluationMode::ExactBounded,
             authority: ScopeAuthority::HolderDeclared,
             anchor: None,
@@ -849,11 +899,7 @@ fn make_request_with_challenge(
         audience: id(AUDIENCE)?,
         not_before: NOW - 60,
         not_after: NOW + 3_600,
-        form: if ask {
-            QueryForm::Ask
-        } else {
-            QueryForm::Select
-        },
+        form,
         base_iri: None,
         describe_policy: None,
     })?;
@@ -927,6 +973,44 @@ mod tests {
     use sparq_zk_query::answer::Answer;
 
     #[test]
+    fn running_graph_is_measured_and_string_filter_retains_its_refusal() -> AnyResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cases = cases::running(&root)?;
+        let case = cases
+            .iter()
+            .find(|case| case.id == "q3-refusal-n1")
+            .unwrap();
+        let mut fixture = case.issue()?;
+        fixture.check_engine(case)?;
+        let mut record = json!({});
+        let (plan, answer) = case.admit(&fixture, &mut record)?;
+        assert_eq!(plan.form(), ResultForm::Construct);
+        check_answer(
+            &case.answer_check(&fixture)?,
+            &fixture,
+            &answer,
+            &mut record,
+        )?;
+        assert_eq!(
+            record["answer"]["ntriples"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+
+        let case = cases
+            .iter()
+            .find(|case| case.id == "q5-refusal-n1")
+            .unwrap();
+        let error = case.admit(&case.issue()?, &mut json!({})).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)));
+        assert!(error.to_string().contains("STRSTARTS"));
+        Ok(())
+    }
+
+    #[test]
     fn scaling_interleaves_templates_in_ascending_bound_product() {
         let cases = cases::scaling(&[4, 2], &[6, 3], &[10, 5]);
         let ids: Vec<_> = cases.into_iter().map(|case| case.id).collect();
@@ -958,7 +1042,7 @@ mod tests {
         let mut fixture = case.issue()?;
         fixture.check_engine(&case)?;
         let expected = fixture.expected.clone().expect("sliced engine answer");
-        fixture.engine_answer = Some(expected.clone());
+
         let check = case.answer_check(&fixture)?;
 
         let select = |variable: &str, iris: &[&str]| Answer::Select {
@@ -993,14 +1077,20 @@ mod tests {
         case.query = "SELECT ?s WHERE {?s <urn:p> ?x} LIMIT 2".into();
         fixture.check_engine(&case)?;
         let check = case.answer_check(&fixture)?;
-        let expected = fixture.expected.as_ref().expect("two-row engine answer");
+        let expected = fixture
+            .engine_answer
+            .as_ref()
+            .expect("two-row engine answer");
         assert!(check.matches(expected, expected));
         assert!(!check.matches(&select("s", &["urn:a", "urn:a"]), expected));
 
         case.query = "SELECT DISTINCT ?s WHERE {?s <urn:p> ?x} ORDER\nBY ?s LIMIT 2".into();
         fixture.check_engine(&case)?;
         let check = case.answer_check(&fixture)?;
-        let expected = fixture.expected.as_ref().expect("ordered engine answer");
+        let expected = fixture
+            .engine_answer
+            .as_ref()
+            .expect("ordered engine answer");
         assert_eq!(check.name(), "exact");
         assert!(check.matches(&select("s", &["urn:a", "urn:b"]), expected));
         assert!(!check.matches(&select("s", &["urn:b", "urn:a"]), expected));

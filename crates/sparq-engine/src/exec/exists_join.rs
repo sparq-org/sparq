@@ -21,6 +21,8 @@ thread_local! {
     pub(super) static POLLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CANCEL_AT: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
         const { std::cell::RefCell::new(None) };
+    /// Rows offered to successful probes on this thread.
+    pub(super) static PROBE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Index lookups for a single triple pattern, on all threads that work for this one.
     pub(super) static LOOKUPS: std::sync::Arc<std::sync::atomic::AtomicUsize> = std::sync::Arc::default();
 }
@@ -307,7 +309,9 @@ pub(super) fn probe(
                 #[cfg(test)]
                 lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut found = false;
-                let _ = graph.store().scan_batches(&bound, None, |_| {
+                let _ = graph.store().scan_batches(&bound, None, |_batch| {
+                    #[cfg(test)]
+                    PROBE_ROWS.set(PROBE_ROWS.get() + _batch.rows.len());
                     found = true;
                     std::ops::ControlFlow::Break(())
                 });

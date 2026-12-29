@@ -133,7 +133,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn from_pred(p: &str) -> Option<(Mode, bool)> {
+    pub(crate) fn from_pred(p: &str) -> Option<(Mode, bool)> {
         let local = p.strip_prefix(AUTH_NS)?;
         Some(match local {
             "read" => (Mode::Read, true),
@@ -221,7 +221,7 @@ enum Accepts {
     Undecided,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct ConditionalGrant {
     allow: bool,
     agent: String,  // principal-space: WebID | auth:Public | auth:Authenticated
@@ -287,7 +287,7 @@ pub(crate) const REJECTED_ACL: &str = "https://sparq.dev/ns/auth#rejectedAcl";
 pub(crate) const ACCEPTED_ACL: &str = "https://sparq.dev/ns/auth#acceptedAcl";
 
 /// The resources withheld from every grant source.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Withheld {
     /// ACP: resources (and, for a container, everything below it) whose access-control
     /// document was rejected.
@@ -299,6 +299,16 @@ struct Withheld {
 }
 
 impl Withheld {
+    /// The resources the view marks with `predicate`, when it is a mark.
+    fn marks(&mut self, predicate: &str) -> Option<&mut FxHashSet<String>> {
+        match predicate {
+            WITHHELD => Some(&mut self.acp),
+            REJECTED_ACL => Some(&mut self.rejected_acl),
+            ACCEPTED_ACL => Some(&mut self.accepted_acl),
+            _ => None,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.acp.is_empty() && self.rejected_acl.is_empty()
     }
@@ -338,7 +348,7 @@ impl Withheld {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AuthIndex {
     /// (principal IRI, mode) → per-graph-ORIGIN → graphs, for simple allow / deny triples.
     ///
@@ -389,30 +399,121 @@ impl AuthIndex {
         let Some(sub) = graph.named_graph(&auth_name) else {
             return ix;
         };
+        ix.add(graph_triples(sub).iter());
+        ix
+    }
+
+    /// Every fact the index holds, whatever the order it read them in.
+    #[cfg(test)]
+    pub(crate) fn canonical(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for (kind, map) in [("allow", &self.allow), ("deny", &self.deny)] {
+            for ((p, m), by_origin) in map {
+                for (o, graphs) in by_origin {
+                    out.extend(graphs.iter().map(|g| format!("{kind} {p} {m:?} {o} {g}")));
+                }
+            }
+        }
+        for (o, grants) in &self.cond {
+            for g in grants {
+                let mut g = g.clone();
+                g.except.sort();
+                out.insert(format!("cond {o} {g:?}"));
+            }
+        }
+        for (kind, map) in [
+            ("agents", &self.matcher_agents),
+            ("clients", &self.matcher_clients),
+            ("issuers", &self.matcher_issuers),
+        ] {
+            for (m, accepts) in map {
+                out.extend(accepts.iter().map(|a| format!("{kind} {m} {a}")));
+            }
+        }
+        let undecided = self.matcher_undecided.iter();
+        out.extend(undecided.map(|m| format!("undecided {m}")));
+        for (kind, marks) in [
+            ("withheld", &self.withheld.acp),
+            ("rejected", &self.withheld.rejected_acl),
+            ("accepted", &self.withheld.accepted_acl),
+        ] {
+            out.extend(marks.iter().map(|r| format!("{kind} {r}")));
+        }
+        out
+    }
+
+    /// Replace what the index holds of the origins `replaced` names, each with the triples of
+    /// the view about it before, by `now`, the triples about all of them now. The parts of
+    /// the view about the other origins must be as they were, down to the facts of every
+    /// exception matcher they name (what [`crate::scoped`] derives; it hands the index no
+    /// matcher another origin uses).
+    pub(crate) fn replace<'t>(
+        &mut self,
+        replaced: &[(String, Vec<[Term; 3]>)],
+        now: impl Iterator<Item = &'t [Term; 3]> + Clone,
+    ) {
+        for (origin, triples) in replaced {
+            self.cond.remove(origin);
+            for t in triples {
+                let (Term::NamedNode(s), Term::NamedNode(p)) = (&t[0], &t[1]) else {
+                    continue;
+                };
+                let (s, p) = (s.as_str(), p.as_str());
+                if let Some((mode, is_allow)) = Mode::from_pred(p) {
+                    let map = if is_allow {
+                        &mut self.allow
+                    } else {
+                        &mut self.deny
+                    };
+                    let key = (s.to_owned(), mode);
+                    if let Some(buckets) = map.get_mut(&key) {
+                        buckets.remove(origin);
+                        if buckets.is_empty() {
+                            map.remove(&key);
+                        }
+                    }
+                } else if crate::materialize::MATCHER_FACTS.contains(&p) {
+                    self.matcher_agents.remove(s);
+                    self.matcher_clients.remove(s);
+                    self.matcher_issuers.remove(s);
+                    self.matcher_undecided.remove(s);
+                } else if let Some(marks) = self.withheld.marks(p) {
+                    marks.remove(s);
+                }
+            }
+        }
+        self.add(now);
+    }
+
+    /// Index `triples` of the view. Every triple about a conditional grant node, and every
+    /// mark that can withhold a resource a triple grants, must be among them or indexed.
+    fn add<'t>(&mut self, triples: impl Iterator<Item = &'t [Term; 3]> + Clone) {
+        for t in triples.clone() {
+            if let (Term::NamedNode(s), Term::NamedNode(p)) = (&t[0], &t[1]) {
+                if let Some(marks) = self.withheld.marks(p.as_str()) {
+                    marks.insert(s.as_str().to_owned());
+                }
+            }
+        }
+        // Withheld resources get no grant from any source; denies stay.
+        let withheld = std::mem::take(&mut self.withheld);
+        let open = |g: &NamedNode| withheld.is_empty() || !withheld.holds(g.as_str());
+        let ix = self;
         let mut cond: FxHashMap<String, ConditionalGrant> = FxHashMap::default();
-        for t in graph_triples(sub) {
+        for t in triples {
             let Term::NamedNode(p) = &t[1] else { continue };
             let subj = match &t[0] {
                 Term::NamedNode(n) => n.as_str().to_owned(),
                 _ => continue,
             };
-            match p.as_str() {
-                WITHHELD => {
-                    ix.withheld.acp.insert(subj);
-                    continue;
-                }
-                REJECTED_ACL => {
-                    ix.withheld.rejected_acl.insert(subj);
-                    continue;
-                }
-                ACCEPTED_ACL => {
-                    ix.withheld.accepted_acl.insert(subj);
-                    continue;
-                }
-                _ => {}
+            if matches!(p.as_str(), WITHHELD | REJECTED_ACL | ACCEPTED_ACL) {
+                continue;
             }
             if let Some((mode, is_allow)) = Mode::from_pred(p.as_str()) {
                 if let Term::NamedNode(g) = &t[2] {
+                    if is_allow && !open(g) {
+                        continue;
+                    }
                     let map = if is_allow { &mut ix.allow } else { &mut ix.deny };
                     // sq-b7k7u: bucket the grant under its graph's origin.
                     let origin = crate::loader::iri_origin(g.as_str()).to_owned();
@@ -468,24 +569,13 @@ impl AuthIndex {
         // sq-b7k7u: bucket each conditional grant under its target graph's
         // origin (empty-origin key when it has no target graph — such a grant is inert).
         for g in cond.into_values() {
+            if g.allow && !g.graph.as_ref().is_none_or(open) {
+                continue;
+            }
             let origin = g.graph.as_ref().map(|n| crate::loader::iri_origin(n.as_str()).to_owned()).unwrap_or_default();
             ix.cond.entry(origin).or_default().push(g);
         }
-        // Withheld resources get no grant from any source; denies stay.
-        if !ix.withheld.is_empty() {
-            let withheld = std::mem::take(&mut ix.withheld);
-            let open = |g: &NamedNode| !withheld.holds(g.as_str());
-            for buckets in ix.allow.values_mut() {
-                for graphs in buckets.values_mut() {
-                    graphs.retain(open);
-                }
-            }
-            for grants in ix.cond.values_mut() {
-                grants.retain(|g| !g.allow || g.graph.as_ref().is_none_or(open));
-            }
-            ix.withheld = withheld;
-        }
-        ix
+        ix.withheld = withheld;
     }
 
     /// Whether `graph` is withheld: its access-control document, or a container's above
@@ -943,7 +1033,8 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         None => (s, None),
     };
     let (year, month, dom) = parse_ymd(date)?;
-    let epoch_day = days_from_civil(year, month, dom)?;
+    // An instant whose day number does not fit an i64 is rejected like any other bad date.
+    let epoch_day = i64::try_from(sparq_core::civil::days_from_civil(year, month, dom)).ok()?;
     let Some(rest) = rest else {
         return Some(UtcInstant { day: epoch_day, nanos_in_day: 0 });
     };
@@ -955,7 +1046,7 @@ fn parse_utc_instant(s: &str) -> Option<UtcInstant> {
         + frac_nanos;
     let utc_nanos = local_nanos - (offset_min as i64) * 60_000_000_000;
     Some(UtcInstant {
-        day: epoch_day + utc_nanos.div_euclid(86_400_000_000_000),
+        day: epoch_day.checked_add(utc_nanos.div_euclid(86_400_000_000_000))?,
         nanos_in_day: utc_nanos.rem_euclid(86_400_000_000_000),
     })
 }
@@ -1051,18 +1142,6 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
         2 => 28,
         _ => return None,
     })
-}
-
-/// Days since 1970-01-01 (Howard Hinnant's proleptic-Gregorian `days_from_civil`).
-#[cfg(any(not(feature = "odrl-bridge"), test))]
-fn days_from_civil(year: i64, month: u32, dom: u32) -> Option<i64> {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + dom as i64 - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    Some(era * 146_097 + doe - 719_468)
 }
 
 #[cfg(test)]
@@ -1166,6 +1245,11 @@ mod window_tests {
         assert!(!window_admits(None, Some("not-a-date"), Some(T1)), "bad notAfter → deny");
         assert!(!window_admits(Some("garbage"), None, Some(T1)), "bad notBefore → deny");
         assert!(!window_admits(None, Some(T2), Some("???")), "bad clock → deny");
+        // The day number of these years does not fit an i64.
+        for far in ["30000000000000000-01-01", "-9223372036854775807-01-01T00:00:00Z"] {
+            assert!(!window_admits(Some(far), None, Some(T1)), "notBefore {far} → deny");
+            assert!(!window_admits(None, Some(far), Some(T1)), "notAfter {far} → deny");
+        }
     }
 
     /// sq-0q7n — the feature-off fallback comparator MUST agree with the
@@ -1180,6 +1264,8 @@ mod window_tests {
             ("2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z"),      // equal
             ("2026-06-15T23:00:00-02:00", "2026-06-16T01:00:00Z"), // both 2026-06-16T01:00Z
             ("not-a-date", "2026-06-16T12:00:00Z"),                // None
+            ("30000000000000000-01-01T00:00:00Z", "2026-06-16T12:00:00Z"), // None
+            ("-9223372036854775807-01-01", "2026-06-16T12:00:00Z"), // None
         ] {
             assert_eq!(
                 super::cmp_datetime_instant_local(a, b),

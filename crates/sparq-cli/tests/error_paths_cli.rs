@@ -187,3 +187,42 @@ fn reason_datalog_without_a_rules_file_exits_2() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn reason_ql_has_no_closure() {
+    let dir = scratch("ql-closure");
+    let data = write_nt(&dir);
+    assert_contract(
+        &["reason", s(&data), "ntriples", "ql"],
+        2,
+        "rewrites queries and produces no closure",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(not(feature = "ql"))]
+#[test]
+fn query_ql_without_the_feature_exits_two() {
+    let dir = scratch("ql-disabled");
+    let data = write_nt(&dir);
+    assert_contract(
+        &["query", s(&data), "ntriples", "--reason", "ql", "ASK {}"],
+        2,
+        "--features ql",
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// (sq-lsp7k.2.3) `--shapes` without a file is a usage error in both feature states.
+/// Without the opt-in `shacl` feature the flag is refused by name, not ignored.
+#[test]
+fn shapes_flag_misuse_exits_2() {
+    let dir = scratch("shapes-flag");
+    let data = write_nt(&dir);
+    let query = "ASK { ?s ?p ?o }";
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes"], 2, "needs a SHACL shapes file");
+    assert_contract(&["query-mmap", s(&dir), query, "--shapes"], 2, "needs a SHACL shapes file");
+    #[cfg(not(feature = "shacl"))]
+    assert_contract(&["query", s(&data), "ntriples", query, "--shapes", s(&data)], 2, "opt-in `shacl` cargo feature");
+    let _ = std::fs::remove_dir_all(dir);
+}

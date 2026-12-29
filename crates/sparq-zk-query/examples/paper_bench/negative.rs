@@ -3,6 +3,7 @@ use sparq_merkle_suite::poseidon;
 use sparq_zk::sig;
 use sparq_zk_compose::driver::DriverError;
 use sparq_zk_query::{
+    answer::Answer,
     credential,
     interp::{self, ResultValue, Trace, Word},
     plan::Operator,
@@ -30,8 +31,8 @@ fn alterations() -> impl Iterator<Item = &'static str> {
         .chain([REQUEST_AT_VERIFICATION, COMMITMENT_AT_VERIFICATION])
 }
 
-pub(super) fn cases(graph: Option<&str>) -> AnyResult<Vec<Case>> {
-    let baseline = cases::scoped(false, graph)
+pub(super) fn cases() -> AnyResult<Vec<Case>> {
+    let baseline = cases::scoped(false)
         .into_iter()
         .find(|case| case.id.starts_with("e2-q1-covering-returned-"))
         .ok_or("missing covering-returned ASK control")?;
@@ -231,12 +232,13 @@ impl Run {
         record["failure_stage"] = json!("verification");
         let words = Layout::new(&prepared.plan).reconstruct_authenticated_with_envelope(
             &prepared.plan,
-            &Statement {
-                request_digest: request.digest(),
-                input_commitment: presentation.input_commitment,
-                signature_mode: presentation.signature_mode,
-                result: presentation.result.encode(&SuiteEncoder)?,
-            },
+            &Statement::for_answer(
+                &prepared.plan,
+                request.digest(),
+                presentation.input_commitment,
+                request.signature_mode().word(),
+                &presentation.result,
+            )?,
             &request.envelope_inputs()?,
         )?;
         let honest_inputs = public_input_bytes(&words);
@@ -427,20 +429,33 @@ fn witnesses(
     if trace.result != ResultValue::Ask(false) {
         return Err("covering-returned control must have a false ASK answer".into());
     }
+    let answer = trace.release(plan, &[], &SuiteEncoder)?;
     let honest = render(plan, fixture, digest, &trace)?;
     let envelope: EnvelopeInputs = sparq_zk_query::envelope_policy::derive(&fixture.policy)?.into();
     let commitment = credential::dataset_commitment(&fixture.credentials, SALT)?;
-    let mut statement = Statement {
-        request_digest: digest,
-        input_commitment: commitment,
-        signature_mode: 1,
-        result: trace.result.clone(),
-    };
+    let mut statement = Statement::for_answer(
+        plan,
+        digest,
+        commitment,
+        SignatureMode::Hidden.word(),
+        &answer,
+    )?;
     let (mut altered, detail) = match alteration {
         "public-result-true" => {
-            statement.result = ResultValue::Ask(true);
+            statement = Statement::for_answer(
+                plan,
+                digest,
+                commitment,
+                SignatureMode::Hidden.word(),
+                &Answer::Ask(true),
+            )?;
+            let changed = replace_field(&honest, "result", "true")?;
             (
-                replace_field(&honest, "result", "true")?,
+                replace_field(
+                    &changed,
+                    "result_digest",
+                    &json!(statement.result_digest).to_string(),
+                )?,
                 json!({"result":true}),
             )
         }
@@ -678,16 +693,17 @@ mod tests {
 
     #[test]
     fn verification_alterations_replace_only_the_target_public_words() -> AnyResult<()> {
-        let cases = cases(None)?;
+        let cases = cases()?;
         let case = &cases[0];
         let fixture = case.issue()?;
         let (plan, _) = case.admit(&fixture, &mut json!({}))?;
-        let statement = Statement {
-            request_digest: [7; 32],
-            input_commitment: credential::dataset_commitment(&fixture.credentials, SALT)?,
-            signature_mode: 1,
-            result: ResultValue::Ask(false),
-        };
+        let statement = Statement::for_answer(
+            &plan,
+            [7; 32],
+            credential::dataset_commitment(&fixture.credentials, SALT)?,
+            SignatureMode::Hidden.word(),
+            &Answer::Ask(false),
+        )?;
         let words = Layout::new(&plan).reconstruct_authenticated_with_envelope(
             &plan,
             &statement,
@@ -756,7 +772,7 @@ mod tests {
 
     #[test]
     fn all_alterations_reach_the_circuit_witness_boundary() -> AnyResult<()> {
-        for case in cases(None)? {
+        for case in cases()? {
             let alteration = alteration(&case).unwrap();
             if !ALTERATIONS.contains(&alteration) {
                 continue;
@@ -780,7 +796,13 @@ mod tests {
                 )
             );
             match alteration {
-                "public-result-true" => assert_eq!(field(&altered, "result")?, "true"),
+                "public-result-true" => {
+                    assert_eq!(field(&altered, "result")?, "true");
+                    assert_ne!(
+                        field(&altered, "result_digest")?,
+                        field(&honest, "result_digest")?
+                    );
+                }
                 "anti-join-row-removed" => {
                     let table = format!("t{}", detail["table"]);
                     assert!(field(&honest, &table)?.starts_with("{ len = 1,"));

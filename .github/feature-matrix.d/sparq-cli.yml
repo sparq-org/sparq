@@ -104,6 +104,13 @@
   features: "el"
   test: true
 
+# Exercise the query rewriter against the built CLI. The default job tests the missing feature.
+# shacl is on because one test checks that --shapes is refused.
+- name: "sparq-cli (ql — OWL 2 QL query rewriting)"
+  crate: "sparq-cli"
+  features: "ql,shacl"
+  test: true
+
 # sq-p4zci: the stratified-Datalog surface — `--reason datalog:<rules.dlog>` on
 # `query` and `reason <f> <fmt> datalog:<rules.dlog>` (forwards `sparq-reason/datalog`). Same
 # gap as the legs above: `load_datalog` and the whole `tests/datalog_cli.rs` suite are
@@ -121,6 +128,21 @@
 - name: "sparq-cli (datalog — stratified Datalog reasoning profile)"
   crate: "sparq-cli"
   features: "datalog"
+  test: true
+
+# `dump --allow-remote-contexts`: the HTTP context loader and its loopback tests in
+# tests/dump_cli.rs (redirects, `Link` alternates, and that an unlisted host is never dialled)
+# are `#[cfg(feature = "remote-contexts")]`. The feature-OFF refusal runs in the default lane.
+- name: "sparq-cli (remote-contexts)"
+  crate: "sparq-cli"
+  features: "remote-contexts"
+  test: true
+
+# sq-lsp7k.2.3: `--shapes` and the SHACL SERVICE in `query` / `query-mmap`.
+# tests/shacl_cli.rs compiles only with the feature.
+- name: "sparq-cli (shacl)"
+  crate: "sparq-cli"
+  features: "shacl"
   test: true
 
 # Executor for tests/emit_format_v2.rs. Kept out of the `hdt` leg so each format fails alone.

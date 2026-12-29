@@ -64,6 +64,8 @@ sparq-zk = { path = "../sparq-zk", version = "0.1.10", optional = true }
 # version): `sparq-vc` is `publish = false`, so like `trust-graph` this is a research-only
 # feature and is not part of sparq-solid's published feature set.
 sparq-vc = { path = "../sparq-vc", version = "0.1.10", optional = true }
+# The control-document name rule, shared with the LWS server.
+sparq-control-name = { path = "../sparq-control-name" }
 oxrdf.workspace = true
 spargebra.workspace = true
 rustc-hash.workspace = true
@@ -105,7 +107,8 @@ trust-graph = ["dep:sparq-trust", "dep:sparq-zk"]
 trust-graph-did = ["trust-graph", "sparq-trust/did"]
 
 # sq-lrtc3.3 (epic sq-lrtc3): pattern-scoped (sub-named-graph) result masking —
-# an ODRL target as a set of allow/deny TRIPLE PATTERNS over a source graph, enforced by
+# a set of allow/deny TRIPLE PATTERNS over a source graph (with `odrl-bridge`, also the
+# target of an ODRL rule: `attach_odrl_policy_graph`, issue #2730), enforced by
 # MATERIALIZING the masked sub-graph replica so masked triples are physically absent from
 # the evaluated dataset (oracle-equivalent under OPTIONAL/EXISTS/MINUS/aggregates/COUNT by
 # construction — no per-scan filtering, no engine change). OFF by default; adds NO
@@ -150,15 +153,16 @@ legacy-union-default-graph = []
 # What this OPT-IN feature adds is only the machinery that POPULATES the channel:
 # `VcRequirement` + `VerifiedCredentials::admit_data_integrity`, which verify a presented
 # credential's W3C Data Integrity proof (`eddsa-rdfc-2022` = Ed25519 over RDFC-1.0) via
-# `sparq-vc`, check the signer is an accepted issuer, and check the credential type and
-# exact-match claims. OFF by default, so the default build carries no crypto dependency.
+# `sparq-vc`, check the signer is an accepted issuer, the validity periods, the credential
+# type and exact-match claims. OFF by default, so the default build carries no crypto dependency.
 #
 # HONEST SCOPE: trust-the-issuer only — authenticity, integrity, non-repudiation. It reveals
 # the whole credential to the verifier and makes NO privacy, unlinkability, zero-knowledge or
 # selective-disclosure claim. The zero-knowledge backend (prove an attribute without
 # revealing the credential) is NOT wired here: it needs the ZK estate, whose external
-# accredited-cryptographer audit is still PENDING (sq-qhy4). Revocation and credential expiry
-# are not checked either — a holding lasts until the caller re-materializes.
+# accredited-cryptographer audit is still PENDING (sq-qhy4). Revocation is not
+# checked and expiry only at the time supplied — a holding lasts until the caller
+# re-materializes.
 acp-vc = ["dep:sparq-vc"]
 
 # sq-gq28y (issue #1546): the vendored solid-sparql-query query-semantics

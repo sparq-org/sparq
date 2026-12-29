@@ -88,10 +88,21 @@ secret material for the suite's key derivation. `issuerKeygen()` takes no seed.
 issuance entry point and refuses production issuer objects. Ordinary `issue`
 draws a fresh platform-CSPRNG salt and refuses an issuance seed.
 
-`status`, when supplied to issuance, is `{ proofConfigNQuads }`: the exact Data
-Integrity proof configuration, including the suite declaration, with optional
-creation and verification-method metadata. Omission selects the suite-only
-configuration. This argument is a configuration carrier, not status enforcement.
+Issuance requires `status`, `{ proofConfigNQuads }`: the complete Data Integrity
+proof configuration. It has exactly these statements about one blank node, with an
+optional `<http://purl.org/dc/terms/created>` statement whose `xsd:dateTime` literal
+has a time zone:
+
+```turtle
+_:proof <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .
+_:proof <https://w3id.org/security#cryptosuite> "schnorr-poseidon2-merkle-2026"^^<https://w3id.org/security#cryptosuiteString> .
+_:proof <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .
+_:proof <https://w3id.org/security#verificationMethod> <https://issuer.example/#key> .
+```
+
+Issuance and proving refuse a missing configuration, any other statement and a graph
+literal with a control character (except line feed and carriage return), U+FFFE or
+U+FFFF. This argument is a configuration carrier, not status enforcement.
 
 ### Credential envelope
 
@@ -257,6 +268,9 @@ pins and offline wrapper aligned.
 ## Maintainer checks
 
 Run `node js/zk-query/scripts/paper-bench.mjs --help` for the catalogue benchmark.
+Build `cargo build --locked --release -p sparq-zk-query --example paper_bench`
+for the independent engine check and follow the [paper harness setup](../../crates/sparq-zk-query/examples/paper_bench/README.md)
+for the Node assets and pinned tools.
 
 Install locked dependencies with `npm ci --ignore-scripts --prefix js/zk-query`,
 then build with `node js/zk-query/scripts/build.mjs`. The build also generates

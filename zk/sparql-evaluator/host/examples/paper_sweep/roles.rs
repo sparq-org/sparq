@@ -125,13 +125,25 @@ fn verifier_roles(
                 "presentation does not carry one signature per credential",
             ));
         }
+        if !COUNTS.contains(&n) {
+            return Err(preparation_error("unexpected payment credential count"));
+        }
+        let case = MATCHED
+            .iter()
+            .find(|case| case.query == request.query)
+            .ok_or_else(|| preparation_error("request does not use a matched payment query"))?;
+        let credentials = signed_payment(n, Cryptosuite::EddsaRdfc2022);
+        let mut oracle = payment_witness(case, &credentials, mode, 1);
+        oracle.request.nonce = request.nonce;
+        if mode == SignatureMode::Revealed {
+            for credential in &mut oracle.dataset.credentials {
+                credential.signature.clear();
+            }
+        }
+        let native = auth::evaluate(&oracle).map_err(|error| preparation_error(error.0))?;
         for _ in 0..reps {
             let (journal, sample) = verify(&answer, &request, guest)?;
-            let case = MATCHED
-                .iter()
-                .find(|case| case.query == request.query)
-                .ok_or_else(|| preparation_error("request does not use a matched payment query"))?;
-            if comparable_result(&journal.result) != expected(case, n) {
+            if journal != native || comparable_result(&journal.result) != expected(case, n) {
                 return Err(Failure::new(
                     "verify",
                     "answer_mismatch",
@@ -161,6 +173,7 @@ fn verifier_roles(
         record["failure"] =
             json!({"stage": error.stage, "reason": error.reason, "detail": error.detail});
     } else {
+        record["answer_matches"] = json!(true);
         record["status"] = json!("verified");
     }
     println!("{record}");

@@ -214,10 +214,16 @@ fn encode(term: &oxrdf::Term) -> Result<Cell, Error> {
 }
 
 fn prepare(plan: &Plan, query: &str, source: &str, expected: Option<&Value>) -> AnyResult<String> {
+    let mut vocabulary = Vec::new();
     let mut quads = oxttl::NTriplesParser::new()
         .for_slice(source.as_bytes())
         .map(|triple| -> AnyResult<[Cell; 4]> {
             let triple = triple?;
+            vocabulary.extend([
+                triple.subject.clone().into(),
+                triple.predicate.clone().into(),
+                triple.object.clone(),
+            ]);
             Ok([
                 encode(&triple.subject.into())?,
                 encode(&triple.predicate.into())?,
@@ -229,9 +235,23 @@ fn prepare(plan: &Plan, query: &str, source: &str, expected: Option<&Value>) -> 
     quads.sort_by_key(|quad| quad.map(|cell| cell.enc));
     quads.dedup();
     let data = [CredentialCells { quads }];
-    let trace = interp::evaluate(plan, &data, &SuiteEncoder)?;
+    let mut trace = interp::evaluate(plan, &data, &SuiteEncoder)?;
     let graph = Graph::load_str(source, "ntriples")?;
     match &trace.result {
+        ResultValue::Construct(_) => {
+            let answer = trace.release(plan, &vocabulary, &SuiteEncoder)?;
+            let sparq_zk_query::answer::Answer::Construct { ntriples } = &answer else {
+                return Err("CONSTRUCT did not release a graph".into());
+            };
+            if expected.is_some_and(|e| e["Graph"]["ntriples"] != *ntriples)
+                || cases::engine_answer(query, &graph)? != answer
+            {
+                return Err(
+                    "CONSTRUCT graph differs across the engine, fixture and plan interpreter"
+                        .into(),
+                );
+            }
+        }
         ResultValue::Ask(actual) => {
             if expected.is_some_and(|e| e["Ask"].as_bool() != Some(*actual))
                 || sparq_engine::ask(&graph, query)? != *actual

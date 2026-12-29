@@ -27,12 +27,11 @@
 #
 # TRIGGER (deliberately OFF the fast per-PR critical path — the toolchain install +
 # real proving is slow):
-#   • schedule (nightly 04:23 UTC)  — the standing safety net.
-#   • workflow_dispatch             — on demand.
-#   • pull_request / push to main RESTRICTED by a path filter to ZK-touching paths
-#     (crates/sparq-zk*/**, zk/compose/**, this workflow) — so a ZK change DOES get the forge
-#     suite run, while a non-ZK PR never triggers this workflow at all (it stays a nightly
-#     safety net, not a per-PR tax).
+#   • workflow_dispatch — on demand, and on main after merges that touch its inputs or any
+#     crate it builds, once a day at most (ci/post-merge.toml).
+#   • pull_request RESTRICTED by a path filter to ZK-touching paths (crates/sparq-zk*/**,
+#     zk/compose/**, this workflow) — so a ZK change DOES get the forge suite run before it
+#     merges, while a non-ZK PR never triggers this workflow at all.
 #
 # TOOLCHAIN PINNING (supply-chain): the Noir/Barretenberg toolchain is version-managed
 # by `noirup` / `bbup` (there is no published GitHub Action for it). The bootstrappers
@@ -53,10 +52,6 @@
 name: zk-toolchain
 
 on:
-  schedule:
-    # Nightly safety net at 04:23 UTC (offset from ci.yml's 03:17 coverage tier so
-    # the two heavy nightly lanes don't contend for the same runner window).
-    - cron: "23 4 * * *"
   workflow_dispatch:
     inputs:
       full_query_proofs:
@@ -67,8 +62,9 @@ on:
   # CIRCUITS it proves: a forged proof that verifies must be caught BEFORE it merges, because
   # no post-merge revert un-publishes a soundness claim. `forge-suite` is the only job that
   # runs here (see its `if:` and the two query jobs' `if:`), and the paths below are narrowed
-  # to the verifier crates and the in-tree Noir trees. The `push` leg keeps the FULL input
-  # set, so every input this filter drops is still covered on main.
+  # to the verifier crates and the in-tree Noir trees. ci/post-merge.toml keeps the FULL input
+  # set, so every input this filter drops is still covered on main. There is no `merge_group`
+  # leg; the `detect zk changes` step in `forge-suite` still has the branch for one.
   pull_request:
     # + ready_for_review so the un-draft moment re-runs this lane.
     types: [opened, synchronize, reopened, ready_for_review]
@@ -87,45 +83,6 @@ on:
       - "zk/dual-leaf-v2/**"
       - ".github/workflows/zk-toolchain.yml"
       - ".github/actions/noir-toolchain/**"
-  # (2026-07-18 maintainer directive, merge-queue subset) merge_group
-  # REMOVED: the forge suite already ran + gated on any zk-touching PR (paths filter
-  # above), re-runs on zk-touching push-to-main below (post-merge detection), and
-  # the daily schedule is the standing backstop. The sq-9jnj
-  # `detect zk changes` step in `forge-suite` stays — it short-circuits to zk=true
-  # on every remaining event, so paths-filtered behaviour is unchanged and the
-  # merge_group branch is dead code kept for a cheap revert.
-  # The FULL input set: every path the pull_request leg above drops is covered here, so
-  # nothing this workflow can catch is lost by narrowing that leg. The `query-package` and
-  # `query-hosted` jobs run only on this leg (and on dispatch).
-  push:
-    branches: [main]
-    paths:
-      - "crates/sparq-merkle-suite/**"
-      - "crates/sparq-zk/**"
-      - "crates/sparq-zk-compose/**"
-      - "crates/sparq-zk-acir/**"
-      - "bench/zk-paper/assurance/**"
-      - "crates/sparq-zk-query/**"
-      - "crates/sparq-zk-query-wasm/**"
-      - "js/zk-query/**"
-      - "js/zk-shared/**"
-      - "zk/noir-query/**"
-      # sq-5reoy: narrowed from zk/** to zk/compose/** (see the pull_request
-      # paths note above — the ieee754/xpath trees moved to their face repos, #1599).
-      - "zk/compose/**"
-      - "zk/dual-leaf-v2/**"
-      - "bench/zk-compose/campaigns/**"
-      - "bench/zk-bindings/**"
-      - "crates/sparq-conformance/examples/proof_corpus.rs"
-      - "zk/sparql-evaluator/model/**"
-      - ".github/workflows/zk-toolchain.yml"
-      - ".github/actions/noir-toolchain/**"
-      - ".github/actions/wasm-bindgen/**"
-      - "scripts/zk_query_ci.py"
-      - "scripts/check-zk-toolchain-gate.py"
-      - "scripts/tests/test_zk_query_ci.py"
-      - "scripts/tests/test_zk_query_package_ci.py"
-      - "scripts/tests/test_zk_toolchain_gate.py"
 
 # Least-privilege: this lane only reads the repo + runs tests.
 permissions:
@@ -177,7 +134,7 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-1' || format('{0}-query-package', github.run_id) }}
       queue: max
     # Rebuilds the whole catalogue (including the Solid targets), then runs every live
     # Node contract and the WebAssembly proofs a few at a time, then compiler agreement serially.
@@ -257,7 +214,7 @@ jobs:
     if: needs.forge-suite.outputs.zk == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-query-hosted', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-1' || format('{0}-query-hosted', github.run_id) }}
       queue: max
     timeout-minutes: 180
     env:
@@ -338,7 +295,7 @@ jobs:
     name: zk forge + anchor suite (nargo/bb)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-3' || format('{0}-forge-suite', github.run_id) }}
       queue: max
     # The estate proof sweep retains its independent timeout.
     timeout-minutes: 360
@@ -362,12 +319,12 @@ jobs:
       # on EVERY queue enqueue. This cheap step decides whether the queued batch touched
       # any ZK-relevant path; the heavy steps below are gated on its `zk` output.
       #
-      # The path set MUST stay in lock-step with the `pull_request`/`push` paths filter
-      # above (crates/sparq-zk/**, crates/sparq-zk-compose/**, zk/compose/**, zk/dual-leaf-v2/**, this workflow).
+      # The path set MUST stay in lock-step with this workflow's own inputs in
+      # ci/post-merge.toml (crates/sparq-zk/**, crates/sparq-zk-compose/**, zk/compose/**, zk/dual-leaf-v2/**, this workflow).
       #
       # SAFE-BY-DEFAULT: zk defaults to "true". Only the `merge_group` branch can flip it
       # to "false", and only after a SUCCESSFUL diff that found no ZK paths. So:
-      #   • every non-merge_group event (pull_request / push / schedule / dispatch) →
+      #   • every non-merge_group event (pull_request / dispatch) →
       #     zk=true → full suite, behaviour UNCHANGED (those events are already
       #     paths-gated, so the workflow only triggers when zk paths changed anyway);
       #   • merge_group + zk paths changed → zk=true → full suite GATES (soundness kept);
