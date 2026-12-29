@@ -195,7 +195,10 @@ use an index shortcut. These guards also run repeatedly under the observer.
 The example's additive `--set determinism` option selects these cases; its
 existing main and sweep selections and configuration filters are unchanged.
 
-Pins: RISC Zero SDK/build/server 3.0.6, guest Rust 1.97.0, host repository Rust
+Receipts made with an earlier SDK version do not verify with this one and have to be made
+again. The evidence files in this directory record the SDK version that they were made with.
+
+Pins: RISC Zero SDK and server 3.2.0, `risc0-build` 3.0.8, guest Rust 1.97.0, host repository Rust
 1.97.1. The workspace and guest Cargo lockfiles are checked in. The build uses the local toolchain
 selected by `RISC0_HOME` and requires an explicitly supplied local `r0vm` path.
 It never delegates private inputs to a hosted prover.
@@ -247,7 +250,7 @@ RISC0_BUILD_LOCKED=1 cargo test --locked \
 ```
 
 For the proof command, set `RISC0_HOME` to the installed guest toolchain directory
-and `RISC0_SERVER_PATH` to the real 3.0.6 server. The workflow demonstrates pinned,
+and `RISC0_SERVER_PATH` to the real 3.2.0 server. The workflow demonstrates pinned,
 checksum-verified installation. Library entry points are `prove(witness, r0vm)`
 and `verify(presentation, expected_request, nonce_store)`. The SDK's mock mode is
 disabled, fake receipts are explicitly rejected, and verifier context forbids it.
@@ -266,7 +269,7 @@ The upstream model targets perfect zero knowledge but explicitly cautions users
 with critical privacy requirements while its mathematical argument is outstanding.
 Its [open advisory](https://github.com/risc0/risc0/security/advisories/GHSA-5xgj-pmjj-gw49)
 continues to list all versions. This is an inherited assurance limitation, not a
-claim of a demonstrated attack on this adapter or of an advisory fix in 3.0.6.
+claim of a demonstrated attack on this adapter.
 Published [audit reports](https://github.com/risc0/rz-security/tree/main/audits)
 cover their stated code and commits; they are not a blanket audit of this program.
 

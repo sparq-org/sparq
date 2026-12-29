@@ -860,7 +860,7 @@ def samples():
         ],
     )
     receipt = {
-        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct",
+        "backend": "urn:sparq:vcq:backend:risc0-zkvm:3.2.0:succinct",
         "artifactDigest": DIGEST,
         "cryptosuite": "eddsa-sha256-merkle-2026",
     }
