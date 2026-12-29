@@ -329,7 +329,7 @@ Pushing the tag triggers `.github/workflows/release.yml`:
    commit and does not count for the release; the log of `post-merge.yml` then says so. A suite whose
    run on the version commit was cancelled is started again once. After that, use the command the
    gate prints, or `gh workflow run post-merge.yml --ref main -f all=true` while the version
-   commit is still the newest.
+   commit is still the newest. That leaves out the long daily checks, which no release needs.
 
    **After a version PR merges, the whole procedure is:** watch the suites on the version
    commit; run `python3 scripts/main_health.py --commit <version commit>` to see where they
@@ -492,13 +492,16 @@ drift.
   what is stripped. It refuses a non-optional edge to an unpublished crate, a stripped
   `default` feature, or one published crate enabling a stripped feature of another.
 - **The spargebra fork ships as `sparq-spargebra`.** Every sparq crate depends on
-  `spargebra = { package = "sparq-spargebra", version = "0.4.6", path = "vendor/spargebra" }`,
+  `spargebra = { package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra" }`,
   so the published crates keep the SPARQ-PATCHES.md fixes, including §8's recursion-depth
   cap on the unauthenticated `/sparql` endpoint and §10's `MULTIPLICITY()`. (A plain
   `spargebra = "0.4"` would silently resolve unpatched upstream on crates.io.) The library is
   still named `spargebra`, so no source changes. It is versioned independently of the
   workspace, sits outside release-plz's version group, and is published by hand only when
-  its own version changes. Third-party crates that name upstream `spargebra` (oxigraph in
+  its own version changes. Publish the fork before the crates that use it. Version
+  `0.4.8` fixes variable aliases in GROUP BY. Publish the fork before releasing dependent crates.
+  `0.4.7` is the minimum for `resolve_iri_reference`, which `sparq-core` re-exports
+  under the `iri-resolution` feature. Third-party crates that name upstream `spargebra` (oxigraph in
   the bench/differential harnesses) are routed to it through the unpublished re-export shim
   `vendor/spargebra-shim` in `[patch.crates-io]`.
 

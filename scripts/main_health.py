@@ -95,6 +95,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 SUITES = (
     "ci-main.yml",
     "zk-toolchain.yml",
+    "zk-exact-engine.yml",
     "zk-exact-evaluator.yml",
     "zk-native-composition.yml",
     "proof-methods.yml",
@@ -233,7 +234,7 @@ def job_notes(job_id: int) -> tuple[str, ...]:
     data = rest(f"check-runs/{job_id}/annotations?per_page=100")
     if not isinstance(data, list):
         raise Unreadable(f"job {job_id}: no annotation list")
-    return tuple(a["message"] for a in data if a.get("annotation_level") == "failure")
+    return tuple(a["message"] or "" for a in data if a.get("annotation_level") == "failure")
 
 
 # Job conclusions that are something going wrong, as opposed to a pass or a skip.

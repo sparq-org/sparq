@@ -27,6 +27,7 @@ import io
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -185,6 +186,8 @@ class Plan(unittest.TestCase):
             "crates/sparq-lws-authn/src/lib.rs", "crates/sparq-lws-authn-saml/src/lib.rs",
             "crates/sparq-lws-crypt/src/lib.rs", "crates/sparq-lws-blob-fs/src/lib.rs",
             "crates/sparq-e2ee-ng/src/lib.rs",
+            "crates/sparq-e2ee-ng-broker/src/lib.rs", "crates/sparq-e2ee-sync/src/lib.rs",
+            "crates/sparq-crdt/src/lib.rs",
             "crates/sparq-policy/src/lib.rs", "crates/sparq-trust/src/lib.rs",
             "crates/sparq-wac-oracle/src/lib.rs", "crates/sparq-secprop-vocab/src/lib.rs",
             "crates/sparq-control-name/src/lib.rs",
@@ -220,6 +223,7 @@ class Plan(unittest.TestCase):
             ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml",
             "scripts/ci_fast_scope.py", "scripts/ci_select.py",
             "scripts/ci_audit_inputs.py", "ci/path-ownership.toml",
+            "scripts/check-exact-tests.py",
             ".config/nextest.toml", "scripts/fetch-conformance.sh",
             "scripts/lib/fetch-retry.sh", "scripts/ci-free-disk.sh",
         }
@@ -528,6 +532,7 @@ class Plan(unittest.TestCase):
                     self.assertIn(step, ran, f"{label} would report green without {step}")
                 self.assertIn("Run conformance suite", ran)
                 self.assertIn("Install cargo-nextest", ran)
+                self.assertIn("Exact proofs (short suite)", ran)
 
     def test_the_full_tier_cannot_be_constructed_with_nothing_to_run(self):
         """Belt to the braces above: the outputs refuse to be written at all."""
@@ -536,10 +541,10 @@ class Plan(unittest.TestCase):
             ci_fast_scope.outputs(empty)
 
     def test_a_crate_with_a_leg_of_its_own_is_not_nothing_to_run(self):
-        """m2: sparq-zkrdf and sparq-merkle-suite are tested by a command line of their
-        own, so an empty nextest set is the right answer for a diff confined to them —
-        and must not be mistaken for a check that runs nothing."""
-        legs = {"sparq-zkrdf": "zkrdf", "sparq-merkle-suite": "merkle"}
+        """A dedicated command can be the only test step for a change."""
+        legs = {"sparq-zkrdf": "zkrdf", "sparq-merkle-suite": "merkle",
+                "sparq-zk-exact": "zk_exact"}
+        self.assertEqual(set(legs), ci_fast_scope.DEDICATED)
         for crate, output in sorted(legs.items()):
             with self.subTest(crate):
                 values = ci_fast_scope.outputs(
@@ -547,6 +552,22 @@ class Plan(unittest.TestCase):
                 self.assertEqual((values["tests_any"], values[output]), ("false", "true"))
                 self.assertIn("clippy (deny warnings, affected and changed crates)",
                               steps_that_run(values))
+
+    def test_exact_suite_follows_direct_changes_only_in_either_tier(self):
+        crate = "sparq-zk-exact"
+        for tier in ("quick", "full"):
+            for changed in ([crate], ["sparq-core"], ["sparq-core", crate]):
+                with self.subTest(tier=tier, changed=changed):
+                    plan = ci_fast_scope.Plan(tier, True, "", changed, sorted(set(changed) | {crate}))
+                    values = ci_fast_scope.outputs(plan)
+                    self.assertEqual(values["zk_exact"], str(crate in changed).lower())
+                    self.assertEqual(crate in values["clippy"], crate in changed)
+                    for key in ("packages", "filterset", "doc_packages"):
+                        self.assertNotIn(crate, values[key])
+                    ran = steps_that_run(values)
+                    self.assertEqual("Exact proofs (short suite)" in ran, crate in changed)
+                    self.assertIn("Install cargo-nextest", ran)
+                    self.assertEqual("Tests (nextest)" in ran, "sparq-core" in changed)
 
     # -- no Rust effect --------------------------------------------------------
     #: Outside `crates/` and `vendor/`, a path is inert unless the two tables name it or
@@ -670,7 +691,7 @@ class Plan(unittest.TestCase):
                          sorted({*ci_fast_scope.NEXTEST_TODAY, *ci_fast_scope.DEDICATED,
                                  "sparq-conformance"}))
         values = ci_fast_scope.outputs(ci_fast_scope.everything("why"))
-        for key in ("clippy_any", "tests_any", "durable", "merkle", "zkrdf", "conformance",
+        for key in ("clippy_any", "tests_any", "durable", "merkle", "zkrdf", "zk_exact", "conformance",
                     "lws_saml", "lws_saml_tests", "guards", "audit", "unsafe_register"):
             with self.subTest(key):
                 self.assertEqual(values[key], "true")
@@ -1086,8 +1107,9 @@ class Wiring(unittest.TestCase):
     def test_a_job_that_may_test_the_noir_crates_has_the_tools_or_says_it_does_not(self):
         """Their live tests fail without nargo and bb unless the workflow declares that.
         This job tests whichever crate a pull request changes, so it reaches them."""
-        self.assertEqual(ci_fast_scope.EVERYTHING, sorted(
-            {c for c in ci_fast_scope.EVERYTHING if not re.match(r"sparq-zk(-|$)", c)}))
+        # The exact prover is native and does not invoke Noir.
+        self.assertEqual([c for c in ci_fast_scope.EVERYTHING if re.match(r"sparq-zk(-|$)", c)],
+                         ["sparq-zk-exact"])
         name = "SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN"
         reaches = re.compile(r"cargo (?:nextest run|test)\b[^\n]*"
                              r"(?:--workspace|-p sparq-zk(?:-compose|-query)?\s|"
@@ -1259,6 +1281,65 @@ class Wiring(unittest.TestCase):
         self.assertIn("--profile ${{ steps.plan.outputs.profile }}", step["run"])
         self.assertEqual(step["env"], {"FILTERSET": "${{ steps.plan.outputs.filterset }}"})
         self.assertIn('-E "$FILTERSET"', step["run"])
+
+    def test_exact_step_uses_only_the_deferred_names(self):
+        checker = ci_fast_scope.ROOT / "scripts/check-exact-tests.py"
+        names = runpy.run_path(str(checker))["DEFERRED"]
+        self.assertTrue(names)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse({"tests::e2e", "tests::checks::checked_exchange"} & set(names))
+        expression = subprocess.check_output([sys.executable, str(checker), "pr-filter"], text=True)
+        self.assertEqual(expression.strip(), "not (" + " + ".join(f"test(={n})" for n in names) + ")")
+
+        step, = [s for s in self.gate["steps"] if "sparq-zk-exact" in s.get("run", "")]
+        self.assertEqual(step["if"], "steps.plan.outputs.zk_exact == 'true'")
+        self.assertEqual(step["run"].splitlines(), [
+            "filterset=$(python3 scripts/check-exact-tests.py pr-filter)",
+            'cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"',
+        ])
+        local = ci_fast_scope._local_commands(ci_fast_scope.outputs(ci_fast_scope.everything("why")))
+        self.assertIn(" && ".join(step["run"].splitlines()), local)
+
+    def test_deferred_tests_exist_and_must_pass_after_merge(self):
+        """Follow the crate's file and inline modules without invoking Cargo.
+
+        The full-suite checker also requires the compiled name, so a cfg change
+        or an ignored test cannot get past the post-merge run.
+        """
+        root = ci_fast_scope.ROOT
+        checker = runpy.run_path(str(root / "scripts/check-exact-tests.py"))
+        for name in checker["DEFERRED"]:
+            with self.subTest(name=name):
+                self.assertIn(name, checker["SUITES"]["native"])
+                directory = root / "crates/sparq-zk-exact/src"
+                source = (directory / "lib.rs").read_text()
+                *modules, function = name.split("::")
+                for module in modules:
+                    self.assertRegex(module, r"^\w+$")
+                    decl = re.search(rf"(?m)^([ \t]*)(?:pub\(super\) )?mod {module}\s*([;{{])", source)
+                    self.assertIsNotNone(decl, module)
+                    directory /= module
+                    if decl[2] == ";":
+                        source = directory.with_suffix(".rs").read_text()
+                    else:
+                        source = source[decl.end():].split("\n" + decl[1] + "}", 1)[0]
+                self.assertRegex(source, rf"(?m)^\s*#\[test\]\s+fn {re.escape(function)}\(")
+
+    def test_the_full_exact_suites_accept_no_missing_or_ignored_test(self):
+        checker = ci_fast_scope.ROOT / "scripts/check-exact-tests.py"
+        names = runpy.run_path(str(checker))["SUITES"]["ordered-json"]
+        good = [f"test {name} ... ok" for name in names]
+        summary = f"test result: ok. {len(names)} passed; 0 failed; 0 ignored"
+        for lines, code in (
+            ([*good, summary], 0),
+            ([*good[1:], summary], 1),
+            (good, 1),
+            ([*good, "test another ... ignored, slow", summary], 1),
+        ):
+            with self.subTest(lines=lines):
+                run = subprocess.run([sys.executable, str(checker), "ordered-json"], text=True,
+                                     input="\n".join(lines) + "\n", capture_output=True)
+                self.assertEqual(run.returncode, code)
 
     def test_nothing_swallowed_runs_before_a_step_that_gates(self):
         """A `continue-on-error` step that failed is recorded `conclusion: success`, so

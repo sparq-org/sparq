@@ -2114,6 +2114,20 @@ featured    = false
 status      = "planning"
 
 [[benchmark]]
+id = "e2ee-ng-broker-contract"
+name = "E2EE-NG broker protocol contract"
+category = "conformance"
+measures = "protocol encoding, admission, limits, convergence and persistence correctness"
+invoke = "cargo test -p sparq-e2ee-ng --test broker_protocol && cargo test -p sparq-e2ee-ng-broker"
+source = "crates/sparq-e2ee-ng/tests/broker_protocol.rs; crates/sparq-e2ee-ng-broker/tests/"
+dataset = "generated blocks and in-process peers"
+quiet_box_sensitive = false
+pinning = "source-controlled golden vectors and assertions"
+records_to = "test output"
+featured = false
+status = "ok"
+
+[[benchmark]]
 id          = "control-name"
 name        = "Shared access-control document name rule — registry stub"
 category    = "storage"
@@ -2279,3 +2293,17 @@ pinning = "the generators' pins, credentialise.py's deterministic holder choice,
 records_to = "stdout SPARQ-BENCH-RESULT JSON lines"
 featured = false
 status = "ok"
+
+[[benchmark]]
+id = "zk-exact-age"
+name = "Exact age answer routing"
+category = "zk"
+measures = "column issuance, verifier setup, holder key validation, proof and verification through both carriers"
+invoke = "SKIP_CIRCUIT=1 proof-methods/bench-routing.sh"
+source = "crates/sparq-zk-exact/; proof-methods/answers/examples/measure_routing/"
+dataset = "synthetic driving licence"
+quiet_box_sensitive = true
+pinning = "workspace and proof-methods lockfiles"
+records_to = "stdout"
+featured = false
+status = "diagnostic"

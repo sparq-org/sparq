@@ -43,6 +43,7 @@ EVALUATOR = ROOT / "zk/sparql-evaluator"
 CI_FAST = ROOT / ".github/workflows/ci-fast.yml"
 #: The per-job layout the required check used to share a file with.
 CI_MAIN = ROOT / ".github/workflows/ci-main.yml"
+ENGINE_WORKFLOW = ROOT / ".github/workflows/zk-exact-engine.yml"
 EXACT_WORKFLOW = ROOT / ".github/workflows/zk-exact-evaluator.yml"
 
 
@@ -238,6 +239,133 @@ class EvaluatorDocumentationGate(unittest.TestCase):
                         "scripts.tests.test_ci_exact_evaluator_paths"):
             with self.subTest(command):
                 self.assertIn(command, gate)
+
+
+class ExactEngine(unittest.TestCase):
+    def test_the_run_on_main_covers_engine_and_adapter_inputs(self):
+        paths = suite_paths("zk-exact-engine.yml")
+        self.assertFalse(any(path.startswith("!") for path in paths))
+        for crate in ("sparq-zk-exact", "sparq-core", "sparq-engine", "sparq-substrate",
+                      "sparq-merkle-suite", "sparq-zk", "sparq-canon"):
+            self.assertIn(f"crates/{crate}/**", paths)
+        for path in ("vendor/spargebra/**", "vendor/spargebra-shim/**", "proof-methods/answers/**",
+                     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+                     ENGINE_WORKFLOW.relative_to(ROOT).as_posix()):
+            self.assertIn(path, paths)
+        for script in re.findall(r"(?:python3|bash) (scripts/\S+)", ENGINE_WORKFLOW.read_text()):
+            self.assertIn(script, paths)
+        for lint in (trigger_paths(ROOT / ".github/workflows/actionlint.yml", "pull_request"),
+                     suite_paths("actionlint.yml")):
+            self.assertIn(".github/workflows/**", lint)
+
+    def test_whole_suite_on_each_backend(self):
+        jobs = workflow_jobs(ENGINE_WORKFLOW)
+        self.assertEqual(set(jobs), {"portable", "arkworks", "compact"})
+        for backend, flags in (("portable", ""), ("arkworks", " --release --no-default-features")):
+            job = jobs[backend]
+            self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error|matrix):")
+            self.assertIn(f"SPARQ_EXPECT_EXACT_PROVER={backend} cargo test --locked "
+                          f"-p sparq-zk-exact{flags} -- ", job)
+            self.assertIn("| python3 scripts/check-exact-tests.py native", job)
+        self.assertIn("bash scripts/tests/test_exact_json.sh", jobs["portable"])
+        self.assertNotIn("test_exact_routing.sh", jobs["portable"])
+        self.assertIn("EXPECTED: arkworks", jobs["arkworks"])
+        self.assertIn("bash scripts/tests/test_exact_routing.sh --no-default-features", jobs["arkworks"])
+        for suite in ("test_exact_blinding", "test_bench_routing"):
+            self.assertIn(f"python3 scripts/tests/{suite}.py", jobs["arkworks"])
+
+    def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
+        job = workflow_jobs(ENGINE_WORKFLOW)["compact"]
+        self.assertNotRegex(job, r"(?m)^ +(?:if|continue-on-error):")
+        step = next(s for s in job.split("\n      - ")
+                    if s.startswith("name: Check the canonical predicate scan with the compact index\n"))
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        canonical = [
+            "max_spelling_controls_having_across_subjects",
+            "subject_cut_uses_object_then_iri_across_slots",
+            "tied_sequences_do_not_depend_on_the_slot_bound_or_page",
+            "masked_values_keep_their_encounter_order_through_release",
+            "construct_scans_charge_only_the_template_dependencies",
+            "quantity_aliases_follow_the_original_object_until_a_scope_boundary",
+            "distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden",
+            "raw_prefix_iris_and_long_iri_copies_keep_the_compact_order",
+            "a_primary_subject_key_does_not_replace_the_object_tie_break",
+            "an_iri_subject_guarantee_permits_a_complete_public_sort",
+            "fixed_subject_and_exported_copies_keep_quantity_order",
+            "visible_object_rank_uses_its_projected_position",
+            "no_identity_order_across_unknown_sources",
+            "subject_aliases_cover_pages_in_either_direction",
+            "private_pages_check_the_effective_order_operand",
+            "order_ignores_unrelated_lookups",
+            "fractional_and_iri_branches_can_order_pages",
+            "projected_page_keys_use_legal_scan_terms",
+            "private_cuts_respect_conjunctive_filter_constants",
+            "fixed_subject_and_trimmed_orders_reject_swapped_rows",
+            "restricted_pages_keep_the_varying_branch",
+            "unbound_columns_are_identical_on_ties",
+            "sample_subquery_starts_with_its_own_scope",
+            "bound_copies_share_public_sort_and_count_demand",
+            "lookup_keys_order_the_issued_rows",
+            "bound_fallbacks_keep_the_direct_matrix",
+            "distinct_subject_cuts",
+            "count_discards_ranks_but_keeps_distinct_membership",
+            "object_copies_use_one_public_tie_or_one_signed_key",
+            "error_and_zero_are_distinct_sort_keys",
+            "pages::ordered_page_admission_follows_the_key_operands",
+            "pages::ordered_page_lookup_pairs_use_one_document",
+            "pages::every_operator_can_supply_a_page_key",
+            "request_policy_does_not_change_ordered_admission",
+            "ordered_filters_keep_boolean_requirements_in_scope",
+            "ordered_values_keep_rows_with_a_required_lookup",
+            "ordered_pages_follow_only_live_bindings",
+            "independent_type_lookups_keep_ordered_pages",
+            "ordered_pages_enforce_signed_times_and_issuer_selection",
+        ]
+        expected = [f"test tests::bags::windows::canonical::{name} ... ok" for name in canonical]
+        expected.append("test tests::bags::windows::extrema::"
+                        "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
+        expected.extend([
+            "test tests::bags::windows::aggregates::sum_and_avg_follow_the_engines_missing_variable_rule ... ok",
+            "test plan::bounds::a_missing_domain_cannot_establish_tie_order ... ok",
+        ])
+        self.check_results(script, expected, "SPARQ_EXPECT_COMPACT", "sparq-core/compact-index")
+
+    def test_ordered_json_requires_each_result_and_a_successful_cargo_run(self):
+        job = workflow_jobs(ENGINE_WORKFLOW)["compact"]
+        step = next(s for s in job.split("\n      - ") if s.startswith("name: Check insertion-ordered JSON\n"))
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        names = [
+            "plan::release::canonical_json_blank_node_ties_use_sorted_object_keys",
+            "service::canonical_json_request_matches_the_default_profile",
+            "service::profile_screen_precedes_setup_and_requires_one_unambiguous_method",
+            "service::canonical_json_select_preserves_row_order_and_multiplicity",
+            "tests::bags::canonical_json_numeric_variable_names_and_utf8",
+            "tests::bags::canonical_json_construct_round_trip",
+        ]
+        self.check_results(script, [f"test {name} ... ok" for name in names],
+                           "SPARQ_EXPECT_ORDERED_JSON", "serde_json/preserve_order")
+
+    def check_results(self, script, expected, flag, feature):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text(f"""#!/bin/bash
+set -eu
+test "${flag}" = 1
+[[ " $* " == *" --features {feature} "* ]]
+printf '%s\\n' "$RESULT"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            cases = [(expected, 0, True), ([], 0, False), (expected, 1, False)]
+            cases.append((expected + expected[:1], 0, False))
+            cases.extend((expected[:i] + expected[i + 1:], 0, False) for i in range(len(expected)))
+            for names, code, ok in cases:
+                with self.subTest(names=names, code=code):
+                    summary = f"test result: ok. {len(names)} passed; 0 failed;"
+                    env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                               RUNNER_TEMP=tmp, RESULT="\n".join([*names, summary]), STATUS=str(code))
+                    result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
 
 
 class ExactEvaluatorSelection(unittest.TestCase):

@@ -40,6 +40,8 @@ BIN="${SANDBOX}/bin"
 CORPUS="${SANDBOX}/corpus"
 mkdir -p "${REPO}/scripts/bench" "${REPO}/target/release/examples" "$BIN" \
   "${SANDBOX}/jena/bin" "${CORPUS}/a" "${CORPUS}/b" "${CORPUS}/x"
+mkdir -p "$REPO/scripts/lib"
+cp "$ROOT/scripts/lib/same-box.sh" "$REPO/scripts/lib/"
 cp "$SRC" "${REPO}/scripts/bench/reason-dl-same-box.sh"
 
 # No-op cargo stub — the full-mode `cargo build` must not touch the real workspace.

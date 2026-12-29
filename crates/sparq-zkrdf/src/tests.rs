@@ -7,6 +7,8 @@ thread_local! {
     pub(super) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SIGNED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The credential of `present` that gets the signature of another one.
+    pub(super) static FORGED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static INDICES: std::cell::Cell<Option<&'static [usize]>> = const { std::cell::Cell::new(None) };
 }
 
@@ -101,7 +103,7 @@ fn present_range(
          <urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> ."
     )
     };
-    let credentials = [
+    let mut credentials = [
         profile
             .issue(
                 &registry,
@@ -122,6 +124,9 @@ fn present_range(
             )
             .unwrap(),
     ];
+    if let Some(i) = FORGED.get() {
+        credentials[i].signature = credentials[1 - i].signature.clone();
+    }
     let subject = Term::BlankNode(BlankNode::default());
     let node = BlankNode::default();
     let mut view = vec![
@@ -208,6 +213,21 @@ fn each_signed_root_must_name_the_issuer_of_its_own_key() {
         };
         assert_eq!(verify(&req, &p), expected);
     }
+}
+
+// Everything but the pairing equation holds in these presentations.
+#[test]
+fn a_view_without_a_signature_of_its_issuer_is_refused() {
+    for forged in [None, Some(0), Some(1)] {
+        FORGED.set(forged);
+        let (req, p) = present("urn:alice", 21, Answer::Ask(true));
+        let expected = match forged {
+            None => Ok(ResultKind::Contained),
+            Some(_) => Err(Error::InvalidProof),
+        };
+        assert_eq!(verify(&req, &p), expected);
+    }
+    FORGED.set(None);
 }
 
 #[test]
@@ -379,13 +399,16 @@ fn verify_signature_and_range_after_outer_digest_checks() {
 fn proof_initializations_require_exact_response_and_bit_counts() {
     let (req, p) = present("urn:alice", 21, Answer::Ask(true));
     let layout = p.view[0]
-        .layout(req.profile, req.trusted_issuers[0].key)
+        .layout(req.profile, req.trusted_issuers[0].key, None)
         .unwrap();
     let mut proof = p.signatures[0].clone();
     let check = |proof: &Proof| {
-        layout
-            .params
-            .verify_init(proof, &layout.disclosed, p.challenge)
+        layout.params.verify_init(
+            proof,
+            &layout.disclosed,
+            p.challenge,
+            &mut bbs::Pairings::new(),
+        )
     };
     assert!(check(&proof).is_ok());
     proof.hidden.push(bbs::random());
@@ -398,7 +421,7 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
     let response = *p.signatures[0].hidden.last().unwrap();
     for outside in [17, 32] {
         assert!(matches!(
-            range::init(bounds, outside, Scalar::ONE, &mut vec![]),
+            range::init(bounds, outside, curve::ONE, &mut vec![]),
             Err(Error::InvalidProof)
         ));
     }
@@ -685,10 +708,10 @@ fn signed_message_distinguishes_equal_numeric_and_temporal_values() {
         assert!(!seen.contains(&slot));
         seen.push(slot);
     }
-    assert_eq!(Kind::Integer.encode(i64::MIN), Scalar::ONE);
+    assert_eq!(Kind::Integer.encode(i64::MIN), curve::ONE);
     assert_eq!(
         Kind::Date.encode(i64::MIN),
-        Kind::Integer.encode(i64::MAX) + Scalar::ONE
+        Kind::Integer.encode(i64::MAX) + curve::ONE
     );
 }
 
@@ -2204,20 +2227,16 @@ pub(crate) fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Creden
     cover_document_for(Profile::Matches, keys, i, body)
 }
 
-fn cover_document_for(profile: Profile, keys: &[SecretKey], i: usize, body: &str) -> Credential {
-    document_at(profile, "urn:r", keys, i, body)
-}
-
-pub(crate) fn cover_document_at(
-    root: &str,
+pub(crate) fn cover_document_for(
+    profile: Profile,
     keys: &[SecretKey],
     i: usize,
     body: &str,
 ) -> Credential {
-    document_at(Profile::Matches, root, keys, i, body)
+    document_at(profile, "urn:r", keys, i, body)
 }
 
-fn document_at(
+pub(crate) fn document_at(
     profile: Profile,
     root: &str,
     keys: &[SecretKey],
@@ -3133,6 +3152,17 @@ fn an_oversized_join_is_a_capacity_refusal() {
 }
 
 #[test]
+fn a_wrong_number_of_responses_fails_with_the_layout() {
+    let (req, p) = present("urn:alice", 21, Answer::Ask(true));
+    let (key, count) = (req.trusted_issuers[0].key, p.signatures[0].hidden.len());
+    for (responses, valid) in [(count - 1, false), (count, true), (count + 1, false)] {
+        let layout = p.view[0].layout(req.profile, key, Some(responses));
+        let expected = valid.then_some(()).ok_or(Error::InvalidProof);
+        assert_eq!(layout.map(|_| ()), expected);
+    }
+}
+
+#[test]
 fn only_the_original_ask_can_prove_a_directional_literal() {
     let key = SecretKey::generate();
     let word = Literal::new_directional_language_tagged_literal_unchecked(
@@ -3145,6 +3175,7 @@ fn only_the_original_ask_can_prove_a_directional_literal() {
         Profile::AskV3,
         Profile::Matches,
         Profile::TypedMatches,
+        Profile::CompactMatches,
     ] {
         let view = View {
             issuer: 0,
@@ -3154,7 +3185,7 @@ fn only_the_original_ask_can_prove_a_directional_literal() {
                 word.clone().into(),
             ])],
         };
-        let layout = view.layout(profile, key.public_key()).map(|_| ());
+        let layout = view.layout(profile, key.public_key(), None).map(|_| ());
         let expected = if profile == Profile::Ask {
             Ok(())
         } else {

@@ -265,7 +265,7 @@ jobs:
       # version, so the version is pinned here and in ci-main.yml's jobs rather than
       # floating to whatever is newest on the day.
       - name: Install cargo-nextest
-        if: steps.plan.outputs.tests_any == 'true'
+        if: steps.plan.outputs.tests_any == 'true' || steps.plan.outputs.zk_exact == 'true'
         uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: nextest@0.9.108
@@ -281,6 +281,13 @@ jobs:
           cargo nextest run ${{ steps.plan.outputs.packages }}
           --profile ${{ steps.plan.outputs.profile }} --no-fail-fast --no-tests=pass
           -E "$FILTERSET"
+      # No retries: these tests use no network, so a second attempt could only hide a
+      # proof that fails for some random coins.
+      - name: Exact proofs (short suite)
+        if: steps.plan.outputs.zk_exact == 'true'
+        run: |
+          filterset=$(python3 scripts/check-exact-tests.py pr-filter)
+          cargo nextest run --locked -p sparq-zk-exact --profile ci --retries 0 --no-fail-fast -E "$filterset"
       # FULL TIER AND MAIN ONLY. This leg recompiles sparq-lws-core under a second
       # feature set and then runs that crate's whole suite a second time, and every path
       # the SAML suite is about — authentication, authorisation, access control, policy —
@@ -319,6 +326,17 @@ jobs:
       - name: Run the zkRDF unit, integration and documentation tests
         if: steps.plan.outputs.zkrdf == 'true'
         run: cargo test --locked -p sparq-zkrdf
+      - name: Count the instructions of products with private scalars
+        if: steps.plan.outputs.zkrdf == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends valgrind
+          test_name=curve::tests::secret_products_take_the_same_instructions_for_every_scalar
+          cargo test --locked -p sparq-zkrdf --lib -- \
+            --ignored --exact "$test_name" --format pretty --color never | tee "$RUNNER_TEMP/zkrdf-count.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/zkrdf-count.log"
       - name: Exchange zkRDF ASK proofs with the published verifier
         if: steps.plan.outputs.zkrdf == 'true'
         shell: bash

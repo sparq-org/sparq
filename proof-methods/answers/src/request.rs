@@ -20,6 +20,7 @@ pub enum Key {
     Es256([u8; 33]),
     Ed25519Merkle(Digest),
     Bbs2023(sparq_zkrdf::bbs::PublicKey),
+    Columns(sparq_zk::sig::PublicKey),
     Schnorr(sparq_zk::sig::PublicKey),
     /// Legacy true-ASK credential suite.
     Bbs(sparq_zkrdf::bbs::PublicKey),
@@ -29,6 +30,8 @@ pub enum Key {
     BbsMatches(sparq_zkrdf::bbs::PublicKey),
     /// Dedicated authority for matches with typed comparison constants.
     BbsTypedMatches(sparq_zkrdf::bbs::PublicKey),
+    /// Dedicated authority for matches with compact range proofs.
+    BbsCompactMatches(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -41,12 +44,18 @@ impl Key {
             Self::P256Rdfc(_) => sparq_vc::ECDSA_RDFC_2019,
             Self::Ed25519Merkle(_) => VmSuite::EddsaSha256Merkle2026.name(),
             Self::Bbs2023(_) => sd::BBS_SUITE,
+            Self::Columns(_) => sparq_merkle_suite::columns::SUITE,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
             Self::BbsAskV3(_) => sparq_zkrdf::Profile::AskV3.declaration().cryptosuite,
             Self::BbsMatches(_) => sparq_zkrdf::Profile::Matches.declaration().cryptosuite,
             Self::BbsTypedMatches(_) => {
                 sparq_zkrdf::Profile::TypedMatches.declaration().cryptosuite
+            }
+            Self::BbsCompactMatches(_) => {
+                sparq_zkrdf::Profile::CompactMatches
+                    .declaration()
+                    .cryptosuite
             }
         }
     }
@@ -63,8 +72,9 @@ impl Key {
             | Self::BbsAskV3(pk)
             | Self::BbsMatches(pk)
             | Self::BbsTypedMatches(pk)
+            | Self::BbsCompactMatches(pk)
             | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
-            Self::Schnorr(pk) => {
+            Self::Columns(pk) | Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }
         };
@@ -178,7 +188,6 @@ impl Request {
             let name = match mode {
                 Mode::Hidden => "hidden",
                 Mode::Revealed => "revealed",
-                Mode::Disclosed => "disclosed",
             };
             emit("_:r", VCQ, "signatureMode", format!("<{VCQ}{name}>"));
         }

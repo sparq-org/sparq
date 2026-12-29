@@ -109,6 +109,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
         .unwrap()
         .to_nquads();
     let wallet = Wallet {
+        columns: Vec::new(),
         vc_jwt: Vec::new(),
         ed25519: vec![ed_credential],
         mldsa44: vec![sign_mldsa44(&doc, "urn:bank:ml", &mldsa).unwrap()],
@@ -173,7 +174,7 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
         query: query.into(),
         keys: keys.to_vec(),
         methods: methods.iter().map(|m| m.declaration()).collect(),
-        modes: vec![Mode::Hidden, Mode::Disclosed],
+        modes: vec![Mode::Hidden, Mode::Revealed],
         challenge,
         audience: AUDIENCE.into(),
         valid_from: start,
