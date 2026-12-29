@@ -136,6 +136,7 @@ pub fn verify(
         ));
     }
     validate_path(
+        &[webpki::ring::ECDSA_P384_SHA384],
         root,
         &bundle[1..],
         &fields.certificate,
@@ -143,6 +144,7 @@ pub fn verify(
         "attestation certificate is not valid at the document's time",
     )?;
     validate_path(
+        &[webpki::ring::ECDSA_P384_SHA384],
         root,
         &bundle[1..],
         &fields.certificate,
@@ -365,9 +367,10 @@ fn pcr_map(value: Value) -> Result<Vec<(u64, Vec<u8>)>, Rejected> {
 }
 
 /// Validates the path from `leaf` through `intermediates` to `root` at
-/// `unix_seconds` with ECDSA P-384 / SHA-384 as the only signature algorithm.
+/// `unix_seconds`, accepting only certificate signatures in `algorithms`.
 /// `expired` is the rejection for a certificate outside its validity period.
-fn validate_path(
+pub(crate) fn validate_path(
+    algorithms: &[&dyn rustls_pki_types::SignatureVerificationAlgorithm],
     root: &[u8],
     intermediates: &[Vec<u8>],
     leaf: &[u8],
@@ -388,7 +391,7 @@ fn validate_path(
     let leaf =
         webpki::EndEntityCert::try_from(&leaf).map_err(|_| Rejected("malformed certificate"))?;
     leaf.verify_for_usage(
-        &[webpki::ring::ECDSA_P384_SHA384],
+        algorithms,
         &[anchor],
         &intermediates,
         UnixTime::since_unix_epoch(std::time::Duration::from_secs(unix_seconds)),
@@ -442,7 +445,9 @@ fn is_ca(cert: &Certificate) -> bool {
     })
 }
 
-fn key_usage(cert: &Certificate) -> Result<Option<x509_cert::ext::pkix::KeyUsage>, Rejected> {
+pub(crate) fn key_usage(
+    cert: &Certificate,
+) -> Result<Option<x509_cert::ext::pkix::KeyUsage>, Rejected> {
     let Some(extensions) = &cert.tbs_certificate.extensions else {
         return Ok(None);
     };
