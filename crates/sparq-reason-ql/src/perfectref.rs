@@ -88,11 +88,33 @@ pub struct Cq {
 impl Cq {
     /// Canonicalise a CQ: sort + dedup the atoms so two structurally-equal CQs (built in any
     /// order) hash/compare equal — the fixpoint dedup and the tree-witness folding both rely on
-    /// this. `pub(crate)` so [`crate::treewitness`] can build canonical folded disjuncts without
+    /// this. The names of `_`s mean nothing, so they are numbered by their place, and a query and
+    /// its renaming are one. Without that, the rewriting of cyclic inclusions has no end.
+    /// `pub(crate)` so [`crate::treewitness`] can build canonical folded disjuncts without
     /// duplicating the normalisation logic (which would risk drift).
     pub(crate) fn normalised(mut atoms: Vec<Atom>, answer: Vec<String>) -> Cq {
-        atoms.sort();
+        atoms.sort_by_cached_key(|atom| {
+            let mut unnamed = atom.clone();
+            map_terms(&mut unnamed, |t| match t {
+                Term::Unbound(_) => Term::Unbound(0),
+                t => t.clone(),
+            });
+            (unnamed, atom.clone())
+        });
         atoms.dedup();
+        let mut ids: Vec<u32> = Vec::new();
+        for atom in &mut atoms {
+            map_terms(atom, |t| match t {
+                Term::Unbound(id) => {
+                    let at = ids.iter().position(|i| i == id).unwrap_or_else(|| {
+                        ids.push(*id);
+                        ids.len() - 1
+                    });
+                    Term::Unbound(at as u32)
+                }
+                t => t.clone(),
+            });
+        }
         Cq { atoms, answer }
     }
 }
@@ -141,9 +163,19 @@ fn is_bound_var(cq: &Cq, name: &str) -> bool {
 /// A term position is "_-eligible" (may be consumed by an existential-introducing inclusion) iff
 /// it is an `Unbound`, OR a `Var` that is neither distinguished nor shared (so it is morally a
 /// `_`). Constants and literals are never eligible. sq-pbz04.3.1: `Literal` added.
-fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
+pub(crate) fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
     match t {
-        Term::Unbound(_) => true,
+        // A blank node of the query is an `_` too, and may be shared.
+        Term::Unbound(_) => {
+            let mut count = 0;
+            for atom in &cq.atoms {
+                match atom {
+                    Atom::Class { arg, .. } => count += usize::from(arg == t),
+                    Atom::Role { s, o, .. } => count += usize::from(s == t) + usize::from(o == t),
+                }
+            }
+            count < 2
+        }
         Term::Var(name) => !is_bound_var(cq, name),
         Term::Const(_) => false,
         // B2: a literal constant is never an unbound position — the applicability condition
@@ -156,13 +188,13 @@ fn underscore_eligible(cq: &Cq, t: &Term) -> bool {
 /// under TBox `T` into the UCQ of certain-answer-preserving CQs. Returns the set of CQs (the
 /// input query is always included). Deterministic ordering is imposed at emission, not here.
 pub fn perfect_ref(atoms: Vec<Atom>, answer: Vec<String>, tbox: &TBox) -> Vec<Cq> {
-    let mut fresh = Fresh(seed_fresh(&atoms));
     let start = Cq::normalised(atoms, answer);
     let mut seen: FxHashSet<Cq> = FxHashSet::default();
     let mut worklist: Vec<Cq> = vec![start.clone()];
     seen.insert(start);
 
     while let Some(cq) = worklist.pop() {
+        let mut fresh = Fresh(seed_fresh(&cq.atoms));
         // (a) REWRITE every atom by every applicable positive inclusion.
         for (i, atom) in cq.atoms.iter().enumerate() {
             for rewritten in rewrite_atom(&cq, atom, tbox, &mut fresh) {
@@ -191,8 +223,8 @@ fn push_cq(cq: Cq, seen: &mut FxHashSet<Cq>, worklist: &mut Vec<Cq>) {
     }
 }
 
-/// Seed the fresh-id counter above any `Unbound` already present (there are none in a parsed
-/// query, but keep the API total). `Literal` terms carry no id. sq-pbz04.3.1.
+/// Seed the fresh-id counter above any `Unbound` already present. `Literal` terms carry no id.
+/// sq-pbz04.3.1.
 fn seed_fresh(atoms: &[Atom]) -> u32 {
     let mut max = 0u32;
     let mut bump = |t: &Term| {
