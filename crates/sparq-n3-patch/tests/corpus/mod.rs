@@ -269,5 +269,11 @@ pub const CASES: &[Case] = &[
         PEOPLE,
         "_:p a solid:InsertDeletePatch; solid:inserts { :a :says { :b :nick 'B' } }.",
     ),
+    refused(
+        "a where that is not a formula",
+        422,
+        PEOPLE,
+        "_:p a solid:InsertDeletePatch; solid:where [ :name 'Cy' ]; solid:deletes { :a :age 30 }.",
+    ),
     refused("nothing to do", 422, PEOPLE, "_:p a solid:InsertDeletePatch."),
 ];

@@ -119,8 +119,9 @@ tower = "0.5"
 # quoted-triple variants explicitly (rejected fail-closed in the N3 Patch surface, `sparq-n3-patch`).
 oxrdf.workspace = true
 oxttl.workspace = true
-# The Solid N3 Patch parser and `solid:where` solver sparq-server also uses. It depends on nothing
-# but the two crates above, so it adds no new crate to the native or the wasm graph.
+# The Solid N3 Patch parser and `solid:where` solver sparq-server also uses. Its own
+# dependencies are the two crates above and `sparq-jsonld`, which this crate already has, so it adds
+# no other crate to the native or the wasm graph.
 sparq-n3-patch = { path = "../sparq-n3-patch" }
 oxjsonld.workspace = true
 # Dependency-free JSON-LD crate, on every target: `check_untrusted_jsonld` bounds a JSON-LD

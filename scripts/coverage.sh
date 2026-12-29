@@ -217,7 +217,7 @@ PER_COMMIT_CRATES=(
   sparq-e2ee-ng sparq-fedplan-mpc sparq-fedplan-wasm sparq-http3 sparq-jsonld-registry sparq-kb
   sparq-lws-authn sparq-lws-authn-openid sparq-lws-authn-saml sparq-lws-authn-ssi
   sparq-lws-blob-fs sparq-lws-blob-key sparq-lws-blob-object sparq-lws-core sparq-lws-crypt
-  sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph
+  sparq-lws-wasm sparq-lws-ysync sparq-mcp sparq-merkle-suite sparq-metamorph sparq-n3-patch
   sparq-query-protocol sparq-reason-diff sparq-reason-dl sparq-secprop-vocab sparq-shaclc
   sparq-terse sparq-trust sparq-vc sparq-wac-oracle sparq-wrapper sparq-zk-acir sparq-zk-query
   sparq-zk-query-wasm sparq-zk-result-wasm sparq-zkrdf
@@ -268,7 +268,7 @@ SHARD_GROUPS=(
   # matrices hold one leg per entry (scripts/tests/test_coverage_shards.py). The second line
   # of each entry is the #6121 crates, placed with the shard that builds most of their deps.
   # shard 1
-  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld \
+  "sparq-core sparq-mpc sparq-fedclient sparq-geo sparq-cli sparq-conformance sparq-text sparq-policy sparq-nlq sparq-sim sparq-jsonld sparq-n3-patch \
    sparq-zkrdf sparq-reason-dl sparq-dl-wasm sparq-arrow sparq-metamorph sparq-difftest sparq-reason-diff sparq-wrapper sparq-acbench sparq-fedplan-mpc sparq-secprop-vocab sparq-jsonld-registry sparq-conformance-floors"
   # shard 2
   "sparq-vectors sparq-zk-compose sparq-gpu sparq-serve sparq-reason sparq-reason-el sparq-reason-ql sparq-hdt sparq-shacl sparq-fedplan sparq-fedplan-wasm sparq-zk sparq-substrate sparq-introspect \

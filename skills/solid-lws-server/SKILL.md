@@ -667,7 +667,8 @@ proof fails because its `jti` is replay-protected. A valid token proves identity
 but does not bypass WAC; the applicable resource or inherited container ACL
 must grant the requested `acl:Read`, `acl:Write`, `acl:Append`, or
 `acl:Control` mode. An N3 `PATCH` with a `solid:where` or `solid:deletes` reads the target, so
-it needs `acl:Read` too (`acl:Control` for an `.acl`). A `PUT`'s or `PATCH`'s response carries
+it needs `acl:Read` too (`acl:Control` for an `.acl`). The patch must have the type
+`solid:InsertDeletePatch`; without it the answer is `422`. A `PUT`'s or `PATCH`'s response carries
 the new `ETag` only to a writer that may read the target. An insert-only `PATCH` by a writer
 without `acl:Read` stores N-Triples lines beside the document, without reading or rewriting
 its bytes. Readers see those lines in its Turtle, N-Triples or N-Quads representation,

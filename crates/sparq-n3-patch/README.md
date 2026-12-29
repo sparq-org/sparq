@@ -51,6 +51,10 @@ assert_eq!(changes.inserts.len(), 1);
 
 A blank node in `solid:where` stands for any term; the same label in one formula is the same term.
 
+The N3 parser reports an empty formula `{}` and a bare `[]` alike. So `solid:where []` means what
+`solid:where {}` does, no condition, and a `{}` inside `solid:where` stands for any term, as `[]`
+does there. Every other object that is not a formula is refused.
+
 ## 📚 Learn more
 
 - [`skills/http-server`](../../skills/http-server/SKILL.md) and

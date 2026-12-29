@@ -10914,6 +10914,32 @@ mod touched_pods_tests {
         has(update, GLOBAL_POD)
     }
 
+    /// An N3 Patch writes the addressed graph alone, so it invalidates that one, or for the default
+    /// graph everything.
+    #[cfg(feature = "n3-patch")]
+    #[test]
+    fn an_n3_patch_touches_the_addressed_graph() {
+        use super::{AppState, PodId, ServerConfig};
+        const PODS: [&str; 3] = ["http://ex/a", "http://ex/b", GLOBAL_POD];
+        let state = AppState::with_config(Default::default(), ServerConfig::default());
+        let epochs = || PODS.map(|pod| state.current().epochs().epoch(&PodId::new(pod)));
+        let before = epochs();
+        let patch = |target: Option<&str>| {
+            let body = b"@prefix solid: <http://www.w3.org/ns/solid/terms#>.
+                _:p a solid:InsertDeletePatch; solid:inserts { <http://ex/s> <http://ex/p> 1 }.";
+            let target = target.map(oxrdf::NamedNode::new_unchecked);
+            let Ok(patch) = crate::n3_patch::GraphPatch::parse(body, target, false) else {
+                panic!("a valid patch was refused");
+            };
+            state.apply_n3_patch(patch).unwrap();
+        };
+        patch(Some("http://ex/a"));
+        let [a, b, global] = before;
+        assert_eq!(epochs(), [a + 1, b, global]);
+        patch(None);
+        assert_eq!(epochs(), [a + 1, b, global + 1]);
+    }
+
     /// A GRAPH-scoped INSERT/DELETE DATA touches exactly that named graph — never global,
     /// and never any OTHER graph (the A-not-B property at the extraction layer).
     #[test]

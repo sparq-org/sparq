@@ -395,7 +395,11 @@ impl<I: Copy + Eq> Step<I> {
     /// Bind the variables this step meets first to the terms of `row`. False if one of them is
     /// there twice and the terms differ.
     fn bind(&self, row: [I; 3], values: &mut [Option<I>]) -> bool {
-        for (at, id) in row.into_iter().enumerate().filter(|&(at, _)| !self.bound[at]) {
+        for (at, id) in row
+            .into_iter()
+            .enumerate()
+            .filter(|&(at, _)| !self.bound[at])
+        {
             let Slot::Var(v) = self.pattern[at] else {
                 continue;
             };

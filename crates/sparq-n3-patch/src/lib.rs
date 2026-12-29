@@ -116,6 +116,15 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
         quads.push(quad);
     }
 
+    // `[ … ]` and `( … )` are blank nodes too, and what they say is in the default graph.
+    let described: HashSet<&BlankNode> = quads
+        .iter()
+        .filter(|q| q.graph_name.is_default_graph())
+        .filter_map(|q| match &q.subject {
+            N3Term::BlankNode(b) => Some(b),
+            _ => None,
+        })
+        .collect();
     let mut patch: Option<&N3Term> = None;
     let mut typed = false;
     let (mut inserts, mut deletes, mut conditions) = (None, None, None);
@@ -156,6 +165,14 @@ pub fn parse(document: &[u8], base: Option<&str>) -> Result<N3Patch, PatchError>
                     "solid:inserts/deletes/where object must be a formula",
                 ));
             };
+            // The parser names a formula with a random number of 128 bits. A label from the document
+            // is no number, or a small one: `_:f` reads as 15.
+            let id = graph.as_ref().unique_id();
+            if id.is_none_or(|id| id >> 64 == 0) || described.contains(graph) {
+                return Err(PatchError::Invalid(
+                    "solid:inserts/deletes/where object must be a formula",
+                ));
+            }
             if formula.replace(graph).is_some() {
                 return Err(PatchError::Invalid(
                     "a patch may have at most one each of solid:inserts, solid:deletes and solid:where",

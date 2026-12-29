@@ -289,7 +289,7 @@ shacl = ["server", "dep:sparq-shacl"]
 # method, submitted through the SAME sequenced group-commit writer as the
 # `application/sparql-update` dialect, which is ALWAYS-ON and NOT behind this feature. It pulls
 # `sparq-n3-patch`, the parser and `solid:where` solver sparq-lws-core also uses, whose own
-# dependencies (oxrdf, oxttl) this crate already has. Without the feature a `text/n3` PATCH body is a
+# dependencies (oxrdf, oxttl, sparq-jsonld) this crate already has. Without the feature a `text/n3` PATCH body is a
 # plain `415` and nothing of it is compiled. STILL OFF AT RUNTIME by default even when compiled in —
 # the operator must additionally set `--n3-patch` / `SPARQ_N3_PATCH=1` (`ServerConfig::n3_patch`),
 # mirroring `tpf` / `shacl` / `federation-descriptors`.

@@ -572,6 +572,33 @@ async fn n3_patch_reads_only_the_addressed_graph() {
     assert!(alice.contains("30"), "{alice}");
 }
 
+/// A graph name with characters an IRI may not have is one graph for a patch and for the other
+/// methods.
+#[cfg(feature = "n3-patch")]
+#[tokio::test]
+async fn n3_patch_names_the_graph_as_put_does() {
+    let base = spawn_n3().await;
+    let url = format!("{base}/sparql/graph?graph=http://ex/a%20b");
+    let send = |method, kind: &str, body: &'static str| {
+        client()
+            .request(method, &url)
+            .header("content-type", kind)
+            .body(body)
+            .send()
+    };
+    let put = send(reqwest::Method::PUT, "text/turtle", "<http://ex/s> <http://ex/p> 1 .").await;
+    assert!(put.unwrap().status().is_success());
+    let patch = send(
+        reqwest::Method::PATCH,
+        "text/n3",
+        "@prefix solid: <http://www.w3.org/ns/solid/terms#>. _:p a solid:InsertDeletePatch;
+         solid:where { ?s <http://ex/p> 1 }; solid:inserts { ?s <http://ex/p> 2 }.",
+    );
+    assert_eq!(patch.await.unwrap().status(), 204);
+    let both = select(&base, "SELECT ?o { GRAPH <http://ex/a%20b> { <http://ex/s> ?p ?o } }").await;
+    assert_eq!(both.matches("\"value\"").count(), 2, "{both}");
+}
+
 /// Solving and applying are one step of the writer: of many patches that each replace the same
 /// value, exactly one finds it.
 #[cfg(feature = "n3-patch")]

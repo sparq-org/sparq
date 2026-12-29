@@ -122,6 +122,34 @@ fn every_static_rule_refuses_the_document() {
             format!("_:p a solid:InsertDeletePatch; {ok}; solid:where :f."),
         ),
         (
+            "where is a described blank node",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where [ :a :b ]."),
+        ),
+        (
+            "where is a list",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where ( :a :b )."),
+        ),
+        (
+            "where is an empty list",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where ()."),
+        ),
+        (
+            "where is a labelled blank node",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where _:w."),
+        ),
+        (
+            "where is a blank node with a label that is a number",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where _:f."),
+        ),
+        (
+            "where is a labelled blank node, described",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:where _:w. _:w :a :b."),
+        ),
+        (
+            "deletes is a described blank node",
+            format!("_:p a solid:InsertDeletePatch; {ok}; solid:deletes [ :a :b ]."),
+        ),
+        (
             "literal patch resource",
             format!("'p' a solid:InsertDeletePatch; {ok}."),
         ),
@@ -416,7 +444,9 @@ fn the_caller_limits_the_work() {
     // The rarest condition is first, so this one is over at once.
     let ended = endless.resolve(&Triples::new(&clique), steps(10));
     assert_eq!(ended, Err(ResolveError::Conflict(Conflict::NoSolution)));
-    let ends: String = (0..200).map(|i| format!(":n{} :end :z{i}. ", i % 10)).collect();
+    let ends: String = (0..200)
+        .map(|i| format!(":n{} :end :z{i}. ", i % 10))
+        .collect();
     let ends = [clique, triples(&ends)].concat();
     assert!(matches!(
         endless.resolve(&Triples::new(&ends), steps(100_000)),
@@ -496,7 +526,9 @@ fn a_document_that_expands_or_nests_too_far_is_refused() {
     let wide = format!(
         "@prefix l: <http://h/{}/>. _:p a solid:InsertDeletePatch; solid:inserts {{ {} }}.",
         "a".repeat(100_000),
-        (0..2_000).map(|i| format!("l:s{i} l:p l:o. ")).collect::<String>()
+        (0..2_000)
+            .map(|i| format!("l:s{i} l:p l:o. "))
+            .collect::<String>()
     );
     for description in [deep, wide] {
         assert!(matches!(read(&description), Err(PatchError::Syntax(_))));
