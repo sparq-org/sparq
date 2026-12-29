@@ -87,12 +87,18 @@ fn strings(rows: Vec<Vec<Option<Term>>>) -> Vec<Row> {
 }
 
 impl Answer {
-    fn native(graph: &Graph, query: &str, ask: bool) -> Self {
+    fn native(graph: &Graph, query: &str, ask: bool, ordered: bool) -> Self {
         let q = format!("VERSION '1.2' {query}");
+        // The generated order and slice cases exercise encounter order.
+        // The remaining families have no ORDER BY, MIN or MAX.
+        let budget = sparq_engine::QueryBudget {
+            canonical_answers: !ordered,
+            ..Default::default()
+        };
         if ask {
-            return Self::Ask(sparq_engine::ask(graph, &q).unwrap());
+            return Self::Ask(sparq_engine::ask_with_budget(graph, &q, &budget).unwrap());
         }
-        let result = sparq_engine::query(graph, &q).unwrap();
+        let result = sparq_engine::query_with_budget(graph, &q, &budget).unwrap();
         Self::Select(
             result.vars.iter().map(|v| v.as_str().to_owned()).collect(),
             strings(result.rows),
@@ -154,7 +160,7 @@ impl Answer {
 fn slice(graph: &Graph, query: &str, native: &Answer) -> Answer {
     let (full, page) = query.split_once(" OFFSET ").unwrap();
     let (start, limit) = page.split_once(" LIMIT ").unwrap();
-    let Answer::Select(vars, mut rows) = Answer::native(graph, full, false) else {
+    let Answer::Select(vars, mut rows) = Answer::native(graph, full, false, true) else {
         unreachable!()
     };
     let key = |row: &Row| {
@@ -285,7 +291,8 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
         };
         let (wallet, plain) = case.inputs();
         let graph = Graph::load_str(&plain, "ntriples").unwrap();
-        let mut native = Answer::native(&graph, &case.query, ask);
+        let ordered = case.query.contains("ORDER BY");
+        let mut native = Answer::native(&graph, &case.query, ask, ordered);
         let Some((bit, select)) = evaluate(&req, &plan, &wallet) else {
             if req.checks.conditions.is_empty() {
                 *before += 1;
@@ -299,7 +306,6 @@ pub(super) fn run(default_count: u64, evaluate: Evaluate) {
         } else if case.family == "order" {
             native = order(&exact, native);
         }
-        let ordered = case.query.contains("ORDER BY");
         native.normalize(ordered);
         exact.normalize(ordered);
         assert_eq!(exact, native, "{case:?}");

@@ -1104,9 +1104,9 @@ fn canonical_json_request_matches_the_default_profile() {
     let (bytes, digest) = request_bytes(&req).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "6491ea106c09653864d546c1402c83f4ffc7c1508d50aaa874976f87f79306c1"
+        "060f4cc316fe11579347e64566bee905f19b1be2a3b3414715d7ee994859e5ae"
     );
-    assert_eq!(mb(&digest), "uq4eUsEk0ecpGud4HgmwiuTUecyRL3gVfUV_nUszaHes");
+    assert_eq!(mb(&digest), "ugPYVZNMDG7OsBkNbIyTWk_-HyWPuswiC7Ej3008Tb0w");
     StoredRequest::check_profile(&bytes).unwrap();
     let parse = |b: &[u8]| StoredRequest::parse(b, req.issuers.clone(), None, [1; 32]);
     let parsed = parse(&bytes).unwrap();
@@ -1159,7 +1159,7 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     let bytes = presentation(&req, &e);
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),
-        "080f8b13b014b6f2e6b41d1f5b235bea5a8c5cbb5a4d65281b41836e55df3186"
+        "38a0c84f30aeebacf9200826d77e9c8a81863d321c644d18b012ccd6449be938"
     );
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(crate::Select::read(&doc["result"]).unwrap(), select);
@@ -1176,8 +1176,8 @@ fn canonical_json_select_preserves_row_order_and_multiplicity() {
     assert_eq!(
         statement.context,
         [
-            Fr::from(0xd929b9b27238919b249d52385ead0488_u128),
-            Fr::from(0xf64b75a45c0eee4ee842f5a6775976b9_u128),
+            Fr::from(0x16881ef1c4c59f455354082338172c1a_u128),
+            Fr::from(0x7964632c4bc8e4e0bba2afa555885f27_u128),
         ]
     );
 }
@@ -1189,7 +1189,14 @@ fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
     assert_eq!(screen(&bytes), Ok(()));
     let valid: Value = serde_json::from_slice(&bytes).unwrap();
     let mut wrong = valid.clone();
-    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v12".into();
+    for old in [
+        "algebra-bn254-v12",
+        "algebra-bn254-v13",
+        "algebra-bn254-v14",
+    ] {
+        wrong["proofMethod"][0]["parameters"]["profile"] = old.into();
+        assert_eq!(screen(wrong.to_string().as_bytes()), Err(Error::Refused));
+    }
     let mut wrong_type = valid.clone();
     wrong_type["type"] = "QueryResponse".into();
     let mut wrong_method = valid.clone();

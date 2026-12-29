@@ -9,7 +9,8 @@ fn oversized_setup_reports_the_size_before_refusing_admission_and_generation() {
         let request = Request {
             query: "PREFIX : <urn:payments:> CONSTRUCT { ?s :q ?v } WHERE {
                 ?s <https://schema.org/name> ?v
-                FILTER(?v NOT IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16))
+                FILTER(?v NOT IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23)
+                    && ?v NOT IN (24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47))
             }"
             .into(),
             digest: [8; 32],

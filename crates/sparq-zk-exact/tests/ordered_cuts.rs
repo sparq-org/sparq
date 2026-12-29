@@ -529,8 +529,9 @@ fn boolean_and_temporal_pins_follow_their_bindings() {
     let date = |t: &str| format!(r#""{t}"^^<http://www.w3.org/2001/XMLSchema#dateTime>"#);
     let a = date("2024-01-01T00:00:00Z");
     let b = date("2024-01-01T01:00:00+01:00");
+    let local = date("2024-01-01T00:00:00");
     let times = format!(
-        "VALUES (?s ?x) {{ (<urn:a> {a}) (<urn:b> {b}) (<urn:c> 1) }} FILTER EXISTS {{ ?s :p ?n }}"
+        "VALUES (?s ?x) {{ (<urn:a> {a}) (<urn:b> {b}) (<urn:c> 1) (<urn:d> {local}) }} FILTER EXISTS {{ ?s :p ?n }}"
     );
     let test = "BIND(?x=5 AS ?b)";
     for cut in ["LIMIT 1", "OFFSET 1"] {
@@ -555,6 +556,14 @@ fn boolean_and_temporal_pins_follow_their_bindings() {
             (format!("{times} FILTER(?x IN ({a},{b}))"), "?x", FIXED),
             (format!("{times} FILTER(?x>={a} && ?x<={b})"), "?x", FIXED),
             (format!("{times} FILTER(?x={a} || ?x={b})"), "?x", FIXED),
+            (format!("{times} FILTER(?x IN ({b},{local}))"), "?x", FIXED),
+            (
+                format!("{times} FILTER(?x>={local} && ?x<={a})"),
+                "?x",
+                FIXED,
+            ),
+            (format!("{times} FILTER(?x={local} || ?x={b})"), "?x", FIXED),
+            (format!("{times} FILTER(?x={local})"), "(TZ(?x))", None),
         ] {
             let q = format!("SELECT ?s {{ {body} }} ORDER BY {key} {cut}");
             check_cut(&q, expected);

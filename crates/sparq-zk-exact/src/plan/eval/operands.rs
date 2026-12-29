@@ -17,10 +17,7 @@ fn known(b: Result<Bit>) -> bool {
 
 // Whether distinct RDF terms can compare equal to this one.
 fn respelled(x: &Cell) -> bool {
-    known(x.numeric())
-        || [BOOL, DATE, DATETIME, LOCAL_TIME]
-            .iter()
-            .any(|k| known(x.is(*k)))
+    known(x.numeric()) || known(x.date_time()) || known(x.is(BOOL)) || known(x.is(DATE))
 }
 
 fn within_i64(x: &Cell) -> bool {

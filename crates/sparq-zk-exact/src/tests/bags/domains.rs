@@ -1,7 +1,7 @@
 use super::*;
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
-fn signed(extra: &str) -> Credential {
+pub(super) fn signed(extra: &str) -> Credential {
     let doc = licence(1, &[], false).document + extra;
     columns::issue(
         &doc,
@@ -60,7 +60,7 @@ fn temporal_window_and_disjoint_types() {
             ),
             1,
         );
-        check_result(&r, &doc);
+        check_expressions(&r, &doc);
     }
     for stamp in [
         "2023-12-31T09:59:59Z",
@@ -77,7 +77,7 @@ fn temporal_window_and_disjoint_types() {
             ),
             1,
         );
-        let p = check_result(&r, &doc);
+        let p = check_expressions(&r, &doc);
         if stamp.ends_with("14:00:01Z") || stamp.ends_with("14:00:00Z") {
             constrained(&r, &p);
         }
@@ -498,7 +498,7 @@ fn fractional_instants_retain_lexical_identity() {
         "SELECT ?p { ?p :category ?d FILTER(?d < '2026-01-01T14:00:00.002Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }",
     ] {
         let r=req(q,1);
-        let p=check_result(&r,&doc);
+        let p=check_expressions(&r,&doc);
         constrained(&r,&p);
     }
     let time = doc.document.replace("00:00:00Z", "00:00:00.001Z");
