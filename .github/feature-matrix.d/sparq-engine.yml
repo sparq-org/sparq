@@ -353,8 +353,7 @@
 # Verified `cargo nextest list -p sparq-engine --features id-filter-fastpath` shows the 19
 # `idfast_unit` tests and `cargo test -p sparq-engine --features id-filter-fastpath` runs
 # them green. (The feature-OFF path is NOT byte-identical to base — an always-compiled
-# EXISTS-re-entry refactor moved bytes, declared in bench/feature-off-declarations/1785.json —
-# but is behaviour-identical.)
+# EXISTS-re-entry refactor moved bytes (#1785) — but is behaviour-identical.)
 - name: "sparq-engine (id-filter-fastpath)"
   crate: "sparq-engine"
   features: "id-filter-fastpath"
