@@ -9,6 +9,7 @@ import { Braces, FilePenLine, LoaderCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FormRenderer } from "@/components/workbench/form-renderer";
+import { useHandoff } from "@/components/workbench/workbench-context";
 import { useEngine, type FormResource } from "@/lib/engine-context";
 import {
   deriveForm,
@@ -66,6 +67,21 @@ export function FormsTool() {
 
   const ready = status.kind === "ready";
 
+  const handoff = useHandoff("forms");
+  const [appliedHandoff, setAppliedHandoff] = React.useState(0);
+  /** The form on screen has changes that deriving another one would drop. */
+  const [edited, setEdited] = React.useState(false);
+  /** An IRI another tool asked for, waiting for the person to agree to lose those changes. */
+  const [asked, setAsked] = React.useState<string | null>(null);
+  const pickerRef = React.useRef<HTMLSelectElement>(null);
+  /** The IRI opened last from another tool: the store may hold more than the picker lists. */
+  const [opened, setOpened] = React.useState<string | null>(null);
+  const openIri = (iri: string) => {
+    setAsked(null);
+    setOpened(iri);
+    setSelection({ focus: { kind: "iri", value: iri }, mode: selection?.mode ?? "edit" });
+  };
+
   // Every content epoch (workspace hydration, import, or update) replaces the candidate list.
   const candidates = React.useMemo(() => {
     try {
@@ -81,7 +97,12 @@ export function FormsTool() {
       };
     }
   }, [ready, storeEpoch, listFormResources]);
-  const { resources } = candidates;
+  const resources = React.useMemo<FormResource[]>(() => {
+    const listed = candidates.resources;
+    return opened === null || listed.length === 0 || listed.some((r) => r.kind === "iri" && r.value === opened)
+      ? listed
+      : [{ kind: "iri", value: opened }, ...listed];
+  }, [candidates, opened]);
   const [previousCandidates, setPreviousCandidates] = React.useState<typeof candidates | null>(null);
   if (previousCandidates !== candidates) {
     setPreviousCandidates(candidates);
@@ -99,6 +120,13 @@ export function FormsTool() {
         setDescriptionOrigin(null);
       }
     }
+  } else if (handoff && handoff.seq !== appliedHandoff) {
+    // After the reconciliation above, which would otherwise put its own choice back.
+    setAppliedHandoff(handoff.seq);
+    const isOpen = selection?.focus.kind === "iri" && selection.focus.value === handoff.iri;
+    if (isOpen) setAsked(null);
+    else if (edited) setAsked(handoff.iri);
+    else openIri(handoff.iri);
   }
   // Resolve resources and selection first; an unselected/manual form needs no dataset copy.
   // Wait for candidate reconciliation so a store epoch serializes only the resolved selection.
@@ -144,6 +172,8 @@ export function FormsTool() {
       .then((result) => {
         if (cancelled || generation !== requestGeneration.current) return;
         setDescription(result.description);
+        setEdited(false);
+        setAsked(null);
         setDescriptionOrigin("workspace");
         setManualError(null);
         setDerivation({ selection, storeEpoch, state: { kind: "ready", source: result.source } });
@@ -176,6 +206,8 @@ export function FormsTool() {
       requestGeneration.current += 1;
       setSelection(null);
       setDescription(parsed);
+      setEdited(false);
+      setAsked(null);
       setDescriptionOrigin("manual");
       setManualError(null);
       setDerivation({ selection: null, storeEpoch, state: { kind: "idle" } });
@@ -228,6 +260,7 @@ export function FormsTool() {
               <label className="min-w-64 flex-1 text-[10px] font-medium text-muted-foreground">
                 Focus resource
                 <select
+                  ref={pickerRef}
                   className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   value={selection ? resourceKey(selection.focus) : ""}
                   onChange={(event) => chooseFocus(event.currentTarget.value)}
@@ -307,10 +340,50 @@ export function FormsTool() {
             </div>
           </details>
 
+          {asked !== null && edited ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/5 p-2 text-xs"
+              data-form-leave
+            >
+              <span className="min-w-0 flex-1 break-all">
+                This form has edits. Opening {asked} discards them.
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  setEdited(false);
+                  openIri(asked);
+                  pickerRef.current?.focus();
+                }}
+                data-form-leave-discard
+              >
+                Discard edits and continue
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setAsked(null);
+                  pickerRef.current?.focus();
+                }}
+                data-form-leave-stay
+              >
+                Keep editing
+              </Button>
+            </div>
+          ) : null}
+
           {description ? (
             <FormRenderer
               description={description}
-              onDescriptionChange={setDescription}
+              onDescriptionChange={(next) => {
+                setDescription(next);
+                setEdited(true);
+              }}
               onModeRequest={descriptionOrigin === "workspace" ? onModeRequest : undefined}
               onShapeRequest={descriptionOrigin === "workspace" ? onShapeRequest : undefined}
             />
