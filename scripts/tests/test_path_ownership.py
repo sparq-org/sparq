@@ -170,6 +170,9 @@ class TriggerMirrorTests(unittest.TestCase):
         self.assertEqual(declared, builtin,
                          "ci/path-ownership.toml [triggers] drifted from ci_select._FULL_TRIGGERS")
 
+    def test_wasm_lane_mirrors_selector(self):
+        self.assertCountEqual(_raw_toml()["lanes"]["wasm"], cs._LANE_SEEDS["wasm"])
+
 
 class TriggerClassTests(unittest.TestCase):
     """One test per §4.1 row: a change there forces mode=full, map notwithstanding."""

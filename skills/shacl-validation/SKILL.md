@@ -469,7 +469,10 @@ SHACL instance of ANY listed class, subclass-aware). The comparand of `sh:equals
 `sh:disjoint` / `sh:lessThan` / `sh:lessThanOrEquals` — and the new `sh:subsetOf`
 (path value set ⊆ comparand value set) — is a full SHACL property PATH (often an
 RDF-list sequence `( ex:p ex:q )`), not just a predicate IRI; a bare IRI parses to a
-trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:someValue [ shape ]`
+trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:equals`,
+`sh:disjoint` and `sh:subsetOf` check exact RDF terms and retain repeated violations
+in path order. For `sh:equals`, missing path values precede missing comparand values.
+`sh:someValue [ shape ]`
 checks whether any value node conforms to the nested shape. If one conforms, the
 constraint succeeds even when another candidate produces a processing failure. If none
 conform, processing failures surface through `validate_strict`, or an ordinary

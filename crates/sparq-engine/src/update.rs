@@ -675,6 +675,12 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
     Ok(())
 }
 
+/// Installs the base of operation `index` where it differs from the one the
+/// whole update shares, which the caller installs once.
+fn operation_base(update: &Update, index: usize) -> Option<crate::exec::QueryBaseGuard> {
+    update.operation_bases.get(index).map(crate::exec::query_base_worker_install)
+}
+
 /// The shared rebuild loop over an ALREADY-PARSED `Update` (decode → apply ops →
 /// rebuild). Shared by [`update`] and, under the `params` feature, the parameterized
 /// prepared-update path so the bound algebra is applied DIRECTLY (no re-serialise /
@@ -682,9 +688,11 @@ fn require_update_budget(budget: &crate::QueryBudget) -> Result<(), String> {
 fn apply_update_rebuild(graph: &Graph, upd: &Update) -> Result<Graph, String> {
     // A graph that refuses writes (opened read-only) is not updated, not even into a copy.
     graph.check_writable()?;
-    crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, || {
+    crate::exec::budget::with_query_budget(&crate::QueryBudget::unlimited(), crate::EbvSemantics::Rec2013, false, || {
         let mut ds = Dataset::decode(graph);
-        for op in &upd.operations {
+        let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
+        for (index, op) in upd.operations.iter().enumerate() {
+            let _base = operation_base(upd, index);
             apply_op(&mut ds, op)?;
         }
         Ok(ds.build())
@@ -870,6 +878,9 @@ pub fn update_in_place(graph: &mut Graph, sparql: &str) -> Result<(), String> {
 /// CLEAR/DROP/CREATE/LOAD) do not consult the budget — they are bounded by their operand
 /// size, which the request body-size limit already caps — so an unlimited budget (the
 /// default, via [`update_in_place`]) is byte-for-byte the previous behaviour.
+///
+/// When an operation fails, the ones before it stay applied. Use
+/// [`update_in_place_atomic_with_budget`] to apply all or none.
 pub fn update_in_place_with_budget(
     graph: &mut Graph,
     sparql: &str,
@@ -965,6 +976,8 @@ pub fn where_update_effects_over(
     require_update_budget(budget)?;
     let _view = reads.map(crate::exec::view::install_reads);
     let (dels, inss) = crate::exec::budget::with_budget(budget, || {
+        let base = upd.operation_bases.first().unwrap_or(&upd.base_iri);
+        let _base = crate::exec::query_base_worker_install(base);
         instantiate_on_store(active, store, using.as_ref(), delete, insert, pattern)
     })?;
     let mut effects = Vec::new();
@@ -1046,7 +1059,9 @@ fn apply_update_in_place(
     mut sink: EffectSink,
     mut authorize: Option<&mut WriteAuthorizer<'_>>,
 ) -> Result<(), String> {
-    for op in &upd.operations {
+    let _shared = crate::exec::query_base_worker_install(&upd.base_iri);
+    for (index, op) in upd.operations.iter().enumerate() {
+        let _base = operation_base(upd, index);
         match op {
             GraphUpdateOperation::InsertData { data } => {
                 // Fresh blank nodes for the whole operation (roborev 1646) — see apply_op.
@@ -1919,6 +1934,71 @@ mod tests {
         // CLEAR empties the default graph.
         let g = update(&g, "CLEAR ALL").unwrap();
         assert_eq!(count(&g), 0);
+    }
+
+    #[test]
+    fn expressions_use_each_operation_base() {
+        let request = r#"BASE <http://e/> INSERT { <s> <p> ?i } WHERE { BIND(IRI("x") AS ?i) };
+        BASE <sub/> INSERT { <s> <p> ?i } WHERE { BIND(URI("y") AS ?i) }"#;
+        let expected = "ASK { <http://e/s> <http://e/p> <http://e/x> .
+                          <http://e/sub/s> <http://e/sub/p> <http://e/sub/y> }";
+        let mut graph = Graph::new();
+        update_in_place(&mut graph, request).unwrap();
+        assert!(crate::ask(&graph, expected).unwrap());
+        assert!(crate::ask(&update(&Graph::new(), request).unwrap(), expected).unwrap());
+    }
+
+    #[test]
+    fn a_shared_base_is_installed_once() {
+        for (request, per_operation) in [
+            ("BASE <http://e/> CLEAR ALL ; INSERT DATA {} ; CLEAR ALL", false),
+            ("BASE <http://e/> CLEAR ALL ; BASE <http://f/> CLEAR ALL", true),
+        ] {
+            let update = parse_update_rec2013(request).unwrap();
+            for index in 0..update.operations.len() {
+                assert_eq!(operation_base(&update, index).is_some(), per_operation);
+            }
+        }
+    }
+
+    #[test]
+    fn where_effects_use_the_operation_base() {
+        let upd = parse_update_rec2013(
+            r#"BASE <http://e/> INSERT { <s> <p> ?i } WHERE { BIND(IRI("x") AS ?i) }"#,
+        )
+        .unwrap();
+        let effects =
+            where_update_effects(&Graph::new(), &upd, None, &crate::QueryBudget::unlimited())
+                .unwrap()
+                .unwrap();
+        assert!(matches!(&effects[..], [UpdateEffect::Delta { inserts, .. }]
+        if inserts[0][2].to_string() == "<http://e/x>"));
+    }
+
+    #[test]
+    fn operation_base_restored_after_error() {
+        let _outer = crate::exec::set_query_base(Some("http://outer/"));
+        let upd =
+            parse_update_rec2013("BASE <http://inner/> INSERT { <s> <p> <o> } WHERE {}").unwrap();
+        let error = update_in_place_algebra_with_budget(
+            &mut Graph::new(),
+            &upd,
+            None,
+            Some(&mut |_, _| {
+                assert_eq!(
+                    crate::exec::query_base_snapshot().unwrap().as_str(),
+                    "http://inner/"
+                );
+                Err("denied".into())
+            }),
+            &crate::QueryBudget::unlimited(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "denied");
+        assert_eq!(
+            crate::exec::query_base_snapshot().unwrap().as_str(),
+            "http://outer/"
+        );
     }
 
     #[test]
@@ -2949,4 +3029,3 @@ mod capture_replay {
         assert_eq!(dump(&captured), dump(&mirror), "re-applying the effect log does not diverge");
     }
 }
-

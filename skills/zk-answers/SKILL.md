@@ -41,18 +41,21 @@ images. See the crate README for the toolchains.
 Construct a trusted `Request` with the original query, issuer keys and verification
 method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
 [VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
-only once per request. To follow the spec, offer `FullDisclosure` and
-`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+only once per request, and `Request::digest` refuses a repeated IRI with
+`Rejection::InvalidRequest`. Offer `FullDisclosure` and
+`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v4`.
+A request with an agreed `commitment` may offer only `ResultKind::Exact`
+methods and is refused the same way otherwise.
 
-Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
-allows the same IRI for different suites and rejects duplicate pairs.
 Choose the trusted adapter matching both `method` and `suite` in the local presentation.
 
 Write the query in SPARQL 1.2. A `VERSION` other than `"1.2"`, or
 `MINUS` inside `EXISTS` or `NOT EXISTS`, returns `Rejection::UnsupportedQuery`.
+So does `EXISTS` together with `GRAPH` in the zkVM, re-evaluation and TEE methods;
+`MINUS` or full disclosure covers such a query.
 
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
-limits and use a half-open validity window in Unix seconds. This bearer profile
+limits and use a validity window in Unix seconds, both ends included. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
 
 ```rust
@@ -85,17 +88,20 @@ and instances. Use `Options::salt` only to reopen an agreed commitment. The
 evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
-  RDF triples with a `sparq_vc::SigningKey`. `GRAPH` reads the
-  credential graphs, whose names are blank nodes, and `vcq:verifiedIssuers`.
-  `ZkVm::development()` uses public evidence for replay.
-- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
-  (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
+   RDF triples with a `sparq_vc::SigningKey`. Full disclosure needs at least one
+   `cred:credentialSubject` on the credential root for every suite,
+   and orders SELECT rows by the specification's canonical row order. `GRAPH`
+   reads the credential graphs, whose names are blank nodes, and
+   `vcq:verifiedIssuers`. `ZkVm::development()` uses public evidence for replay.
+- `DisclosedReevaluation` (`disclosed-reevaluation:v2`) and `TeeAttestation`
+  (`tee-attestation:v2`) default to `Wallet::ed25519`. Like `ZkVm`, both
   support all seven V5 suites and use `request.digest()?` as the V5 nonce.
   Use `DisclosedReevaluation.with_suite(suite)` for public evidence and
   `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or
   `TeeAttestation::nitro(root, pcr0, max_age_ms)?.with_suite(suite)` for
   private evaluation. Both constructors return `Err(Rejection::InvalidRequest)`
-  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). The prover also
+  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). On Confidential
+  Space, a launch that overrides the command or the environment is refused. The prover also
   needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
   `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
   returns `Rejection::BackendUnavailable`. Use the common `verify` above
@@ -472,6 +478,11 @@ signature post-quantum. Groth16 soundness remains classical.
 The routing driver includes both native schemes alongside hidden age,
 join-absence, payment-bag and group-count. `Approved::constraints()` reports
 the matrix size. Linkable proof bytes include all digest and signature pairs.
+
+### Joint exact answers
+
+Several holders can answer one request without showing each other their credentials. Three computing parties make the proof on secret shares with `Approved::joint`, `joint::Session::contribute`, `joint::Session::compute` and `StoredRequest::present_joint`. The verifier's code and the presentation are the ordinary ones.
+Soundness does not depend on the parties. Privacy needs at least two honest parties and a third that follows the protocol. Read [how to run it, what it covers and who learns what](references/exact-joint.md).
 
 ### General exact queries
 
