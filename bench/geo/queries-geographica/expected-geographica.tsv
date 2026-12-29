@@ -5,7 +5,7 @@
 # Format: <workload>\t<count>.
 #
 # COUNTS-NOT-COORDINATES: floating-point geometry is NOT bit-stable, so only
-# result-set SIZES are pinned — never a coordinate value. Every count below was
+# result-set SIZES are pinned — never a coordinate value. Each count except q19 was
 # DERIVED BY RUNNING (not guessed) BOTH engines on the pinned corpus at pin
 # time — sparq (bench_geo query, in-process geof: registry) and
 # jena-fuseki-geosparql 5.4.0 (HTTP replay of the same pinned .rq files) —
@@ -16,22 +16,12 @@
 #
 # scripts/bench/geo-same-box.sh (GEO_GEOGRAPHICA=1) cross-checks sparq's live
 # counts against this file (drift => timing WITHHELD, recorded as a result)
-# and jena's live counts against sparq's. This file is an ORACLE for the
-# opt-in comparison family only — the hard per-commit gate stays
-# bench/geo/expected.tsv + bench/geo/run.sh.
+# and jena's live counts against sparq's. This file is for the optional
+# comparison. CI uses bench/geo/run.sh and bench_geo join-checks.
 #
-# q19_join_intersects_geonames_lgd (the ~21 990 x 12 097 naive cross-product
-# spatial join): count 0 pinned from a SINGLE-ENGINE derivation — sparq's run
-# completed well past the default per-workload cap (roughly 10x over it on the
-# pin-time box); jena-fuseki-geosparql did NOT complete inside a ~2x-cap probe
-# (no indexed spatial-join path on either side), so its cross-check is PENDING
-# a long-cap run. 0 is the geometrically expected value (a POINT intersects a
-# LINESTRING only when it lies exactly on it in float space) and the join path
-# itself is validated non-vacuously: a synthetic corpus with a GeoNames-
-# predicate point placed exactly on an LGD linestring vertex yields count 1
-# through the same pinned query. At default caps both engines record honest
-# ERROR(timeout) rows — that absence of an indexed path IS the comparative
-# result (the jena cross-check + indexed-join follow-up is bead sq-xcly5).
+# The q19 pin comes from the original sparq cross-product plan alone.
+# The comparator timed out during pinning. Issue #2756 tracks the independent
+# check. The sparq runner now indexes the original two layer predicates.
 q04_buffer_geonames	21990
 q05_buffer_lgd	12097
 q07_equals_lgd_line	1

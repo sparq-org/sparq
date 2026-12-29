@@ -301,7 +301,9 @@ pub struct QueryBudget {
     /// is refused even if a later operator (e.g. LIMIT) would have shrunk it.
     /// If a faster plan exceeds this or `max_bytes`, a repeatable query retries
     /// once with the ordinary plan before emitting output. Queries containing
-    /// SERVICE or calls to registered functions or aggregates start with that plan.
+    /// SERVICE or calls to registered functions or aggregates run only once.
+    /// An installed spatial provider may prune geometry pairs in that attempt.
+    /// A spatial join charges candidate rows before applying its exact FILTER.
     pub max_rows: Option<usize>,
     /// [OPUS-4.8] (sq-s5is) Upper bound, in BYTES, on the estimated working-set size of
     /// any materialised (intermediate or final) result — the byte-accounted twin of
@@ -603,6 +605,25 @@ pub enum SpatialQuery<'a> {
     BboxIntersects { arg_wkt: &'a str },
 }
 
+/// A necessary condition for two geometry bindings to pass a spatial FILTER.
+/// The original expression decides the operand order and any strict boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpatialJoinRelation<'a> {
+    /// A topology relation requiring a common point between non-empty geometries.
+    CommonPoint,
+    /// A metric distance at most `radius` in the given unit.
+    DistanceWithin { radius: f64, unit_iri: &'a str },
+}
+
+/// The two distinct sets of indexed literal IDs for one join. The smaller set
+/// supplies the probes. Both sets and the dictionary stay fixed across batches.
+pub struct SpatialJoinQuery<'a> {
+    pub dict: &'a sparq_core::dict::Dict,
+    pub relation: SpatialJoinRelation<'a>,
+    pub probes: &'a [sparq_core::dict::Id],
+    pub targets: &'a [sparq_core::dict::Id],
+}
+
 /// A request for an EXACT-certified candidate set — see
 /// [`SpatialProvider::candidates_exact`]. Separate from [`SpatialQuery`] on
 /// purpose: a `SpatialQuery` names a WINDOW the provider may over-approximate,
@@ -682,6 +703,22 @@ pub trait SpatialProvider: Send + Sync {
         None
     }
 
+    /// For each ID in `query.probes[batch]`, in order, return a superset of its
+    /// matching indexed targets. IDs outside the target set are harmless. The
+    /// engine expands IDs to rows, pairs unindexed rows with the entire other
+    /// side, and applies the original FILTER to every candidate.
+    ///
+    /// Batches start at zero and run in order. Decline on a stale or different
+    /// dictionary, unsupported relation, or any doubt. Serving a join assumes
+    /// the registered functions are deterministic and agree with this index.
+    fn join_candidates(
+        &self,
+        _query: &SpatialJoinQuery<'_>,
+        _batch: std::ops::Range<usize>,
+    ) -> Option<Vec<Vec<sparq_core::dict::Id>>> {
+        None
+    }
+
     /// An EXACT-certified candidate set, or `None` for "no exact certification"
     /// (the default — the engine then uses the superset [`candidates`](Self::candidates)
     /// + residual-FILTER path, always correct). [FABLE-5] (sq-lk3aw.4)
@@ -726,8 +763,9 @@ pub trait SpatialProvider: Send + Sync {
 /// want BOTH: the registry does the exact refinement, the index the pushdown) in
 /// either nesting order. [OPUS-4.8]
 ///
-/// If the `geof:` function is not registered, a query that evaluates its FILTER fails.
-/// When the index leaves no row to evaluate, the result is empty instead.
+/// A join between geometry variables requires a registered function. This preserves
+/// the query error from evaluating an unknown function, even if no boxes overlap.
+/// A constant window can still leave no rows on which to evaluate its FILTER.
 pub fn with_spatial_index<T>(idx: std::sync::Arc<dyn SpatialProvider>, f: impl FnOnce() -> T) -> T {
     let _guard = exec::spatial::install(idx);
     f()

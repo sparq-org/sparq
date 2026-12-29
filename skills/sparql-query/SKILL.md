@@ -194,8 +194,9 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
   retries once with the ordinary plan and returns that outcome. The deadline and cancellation
   flag span both attempts. A limited query can do its work twice, so a query that once
   finished close to its deadline can time out. With the `zk` recorder armed, a limited
-  query uses the ordinary plan from the start and records a single attempt. The same
-  plan applies to SERVICE and registered functions or aggregates, even inside EXISTS.
+  query uses the ordinary plan from the start and records a single attempt.
+  SERVICE and registered functions or aggregates also run once, even inside EXISTS.
+  An installed spatial provider can still prune pairs in that attempt.
   Built-ins and unary XSD casts still allow retries. Streaming output ends the retry window.
   Tests can use `with_ordinary_plans(|| …)` to compare capped plans on the calling thread.
   `with_cancel(Arc<AtomicBool>)` adds a cross-thread
@@ -1503,6 +1504,16 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
+- **Spatial joins** use [the GeoSPARQL provider](../geosparql/SKILL.md) installed with
+  `with_spatial_index` and matching registered functions. For a mandatory filter such
+  as `geof:sfIntersects(?a, ?b)` between disconnected groups, the engine batches
+  the smaller set of distinct indexed IDs. `SpatialProvider::join_candidates`
+  receives a `SpatialJoinQuery` and a probe range. Return one superset of target
+  IDs per probe in order, or `None` (the default) on a dictionary mismatch or
+  unsupported `SpatialJoinRelation`. The engine pairs unindexed values with the
+  entire opposite group, charges candidates before filtering and rechecks the
+  original expression. EXPLAIN shows a conditional plan. ANALYZE records actual use.
+  A usable value join takes priority when both edges are present.
 - **Equality-FILTER → value join** is the `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
   sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
@@ -1525,7 +1536,7 @@ SPARQL Update `USING` identity behavior.
   The original FILTER rechecks candidates, so decimals that round to the same floating-point
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
-  Both optimizations require mandatory equality conjuncts, filters without function calls or
+  The value planner itself requires mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no strict numeric capacity or temporal year range, and no
   proof trace. The join charges a row or byte budget and polls a deadline or cancellation
   flag. Literal seeding declines correlated evaluation and constants

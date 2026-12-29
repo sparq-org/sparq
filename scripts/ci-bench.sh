@@ -722,7 +722,7 @@ fi
 # `geo_compliance_deficit` (= GEO_COMPLIANCE_MAX - passed; mode:auto in bench/perf-baseline.json,
 # so geo compliance can only TIGHTEN). run.sh failing (a geo correctness regression) fails the
 # whole ci-bench run, exactly like LUBM/SHACL. Skipped gracefully when cargo is absent.
-GEO_BIN=target/release/examples/bench_geo
+GEO_BIN="$TARGET_DIR/release/examples/bench_geo"
 GEO_COMPLIANCE_MAX=25
 # PR-tier skip: run only on main (or locally, where GITHUB_REF is unset) — mirrors the
 # main-only-toolchain skip the LUBM/SHACL hooks get for free (javac/rapper are installed only on
@@ -740,6 +740,10 @@ elif command -v cargo >/dev/null 2>&1 && [ -x "$GEO_RUN" ]; then
     echo "ERROR: bench_geo example failed to build" >&2
     exit 1
   fi
+  # The runner checks the full answer before reporting exact predicate calls.
+  checks="$("$GEO_BIN" join-checks)"
+  positive_reading geo_join_exact_checks "$checks"
+  add geo_join_exact_checks checks "$checks"
   if BENCH_GEO="$GEO_BIN" ITERS=3 bash "$GEO_RUN" > "$TMP/geo.tsv" 2>"$TMP/geo.err"; then
     while IFS=$'\t' read -r name count us; do
       [ "${count:-}" = "ERROR" ] && continue

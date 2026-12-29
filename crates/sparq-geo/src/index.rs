@@ -2,17 +2,15 @@
 //!
 //! ## Extraction (GeoSPARQL core RDF shape)
 //!
-//! [`GeoIndex::build`] scans the graph's `geo:asWKT` triples — in the DEFAULT
-//! graph and in every NAMED graph ([`Graph::named`]). For each
-//! `(?g, geo:asWKT, "..."^^geo:wktLiteral)` the indexed ENTITY is every
-//! feature `?f` with `?f geo:hasGeometry ?g` or `?f geo:hasDefaultGeometry
-//! ?g` (resolved within the same graph); when a geometry node has no owning
-//! feature the geometry node itself is the entity (datasets often attach
-//! `geo:asWKT` straight to the thing). Each [`Entry`] records which graph it
-//! came from ([`Entry::graph`], `None` for the default graph) and its
-//! `geo:asWKT` subject ([`Entry::node`]). Literals that fail to parse, are
-//! EMPTY, carry a non-geographic CRS, or are not `geo:wktLiteral`-typed are
-//! counted in [`GeoIndex::skipped`] rather than aborting the build.
+//! [`GeoIndex::build`] scans `geo:asWKT` and `geo:asGML` in the default graph and
+//! each named graph. [`GeoIndex::build_with_predicates`] takes an explicit list
+//! of serialization predicates for layers that use their own vocabulary.
+//! Each [`Entry`] records the graph and the subject of the serialization.
+//! Its entity is the feature linked to that subject by `geo:hasGeometry` or
+//! `geo:hasDefaultGeometry` in the same graph, with one entry per owner.
+//! An unowned subject is its own entity. [`GeoIndex::skipped`] counts objects
+//! without a supported geometry datatype, parse failures, empty geometries
+//! and geometries in non-geographic coordinate systems.
 //!
 //! ## Index design
 //!
@@ -50,7 +48,7 @@
 use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
 use crate::{geof, vocab};
-use geo::{BoundingRect, Intersects};
+use geo::{BoundingRect, CoordsIter, Intersects};
 #[cfg(feature = "topology_index")]
 use geo::{PreparedGeometry, Relate};
 use geo_types::Point;
@@ -70,21 +68,16 @@ const HALF_EARTH_METERS: f64 = std::f64::consts::PI * 6_371_008.8;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     /// The entity term answers are reported as: the owning feature via
-    /// `geo:hasGeometry` / `geo:hasDefaultGeometry`, else the `geo:asWKT`
-    /// subject itself.
+    /// `geo:hasGeometry` / `geo:hasDefaultGeometry`, else the subject itself.
     pub entity: Term,
-    /// The `geo:asWKT` subject this entry was extracted from (the geometry
-    /// node; equal to `entity` when the feature carries `geo:asWKT` directly).
+    /// The serialization subject, equal to `entity` for a direct serialization.
     pub node: Term,
-    /// The original `geo:wktLiteral` term (the `geo:asWKT` OBJECT) this entry was
-    /// parsed from — the exact `Term` a SPARQL geometry variable binds to. The
-    /// spatial-pushdown candidate methods return THIS so the engine can map a
-    /// candidate back to a dictionary id by `Term` identity.
+    /// The original literal, preserving its datatype and lexical form.
     pub literal: Term,
     /// The build-time dictionary `Id` of [`literal`](Self::literal) in the `dict` of
     /// the graph the entry came from (each named graph has its own) — the id the
     /// engine's scanned geometry column holds for a row bound to this literal.
-    /// Populated from the `geo:asWKT` OBJECT id at extraction (see
+    /// Populated from the object ID at extraction (see
     /// [`GeoIndex::indexed_ids_for`]); valid only against that SAME dict (for the
     /// default graph, the one the index's private `dict_ptr` token names).
     pub literal_id: Id,
@@ -129,8 +122,66 @@ impl SelectionFunction<TreeItem> for SelectSlot {
     }
 }
 
+/// A distance join has at least one point operand. The other geometry's
+/// great-circle segments can leave their planar box, even across the date
+/// line. A parent box bounds the span of every segment below it.
+#[cfg(feature = "engine")]
+struct DistanceWindow {
+    probe: AABB<[f64; 2]>,
+    meters: f64,
+}
+
+#[cfg(feature = "engine")]
+impl SelectionFunction<TreeItem> for DistanceWindow {
+    fn should_unpack_parent(&self, target: &AABB<[f64; 2]>) -> bool {
+        let span = |env: &AABB<[f64; 2]>| {
+            let [x, y] = env.lower();
+            let [u, v] = env.upper();
+            if x < -180.0 || u > 180.0 || y < -90.0 || v > 90.0 {
+                return f64::INFINITY;
+            }
+            ((u - x) + (v - y)) * METERS_PER_DEGREE
+        };
+        let [x, y] = self.probe.lower();
+        let intersects = |center, radius| {
+            GeoIndex::ball_windows(center, radius)
+                .iter()
+                .any(|w| w.intersects(target))
+        };
+        let extent = span(&self.probe) + span(target);
+        let center = Point::new(x, y);
+        if extent == 0.0 {
+            // Near the antipode, turning a rounded haversine distance back
+            // into a latitude bound can exclude the point that produced it.
+            use geo::{Distance, Haversine};
+            let [u, v] = target.lower();
+            let distance = Haversine.distance(center, Point::new(u, v));
+            return !distance.is_finite() || distance <= self.meters;
+        }
+
+        // In radians, a box span s bounds both travel from its corner to
+        // any vertex and the turn of the local coordinate frame. For an
+        // interior projection, the two endpoint bearing tests bound the
+        // along-track component of the point's unit vector by s. The
+        // cross-track component is at most the angular radius r. Thus its
+        // angle to the start or its antipode is at most pi/2 * (s+r).
+        // Add s to reach the box corner. Endpoints and planar containment
+        // need only s+r. Keep out-of-domain coordinates unconditionally.
+        let reach = 3.0 * extent + 2.0 * self.meters;
+        reach >= HALF_EARTH_METERS
+            || intersects(center, reach)
+            || intersects(Point::new(x - x.signum() * 180.0, -y), reach)
+    }
+
+    fn should_unpack_leaf(&self, leaf: &TreeItem) -> bool {
+        self.should_unpack_parent(&leaf.env)
+    }
+}
+
 /// A spatial index over the geometries of a sparq [`Graph`].
 pub struct GeoIndex {
+    /// Literal predicates shared by the bulk load and incremental updates.
+    predicates: Vec<NamedNode>,
     /// Entry slots; `None` slots were removed by a delta and may be reused.
     slots: Vec<Option<Entry>>,
     /// Reusable (tombstoned) slot indices.
@@ -146,6 +197,8 @@ pub struct GeoIndex {
     /// engine uses the per-row `is_indexed` fallback ([`apply_delta`](Self::apply_delta)
     /// sets it to `None` if the graph's dict moved).
     dict_ptr: Option<usize>,
+    #[cfg(feature = "engine")]
+    pub(crate) dict_len: usize,
     /// The set of live DEFAULT-graph `Entry::literal_id`s — the id-level indexed universe,
     /// maintained in LOCKSTEP with `slots`/`free` (an id enters when its entry is
     /// inserted, leaves when the LAST entry carrying it is dropped). Valid only
@@ -158,9 +211,12 @@ pub struct GeoIndex {
     literal_id_refs: FxHashMap<Id, u32>,
 }
 
-/// The `(entity, geometry)` rows extracted from ONE graph's `geo:asWKT`
-/// scan, plus the number of skipped literals.
-fn extract_graph(graph: &Graph, graph_name: Option<&Term>) -> (Vec<Entry>, usize) {
+/// Extract one graph's entries and count the skipped objects.
+fn extract_graph(
+    graph: &Graph,
+    graph_name: Option<&Term>,
+    predicates: &[NamedNode],
+) -> (Vec<Entry>, usize) {
     // geometry node id -> owning feature ids (geo:hasGeometry / geo:hasDefaultGeometry).
     let mut owners: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
     for pred in [vocab::HAS_GEOMETRY, vocab::HAS_DEFAULT_GEOMETRY] {
@@ -179,11 +235,8 @@ fn extract_graph(graph: &Graph, graph_name: Option<&Term>) -> (Vec<Entry>, usize
 
     let mut entries: Vec<Entry> = Vec::new();
     let mut skipped = 0usize;
-    // Scan both geometry-serialization predicates: geo:asWKT (wktLiteral) and
-    // geo:asGML (gmlLiteral). Both flow through the same dispatch.
-    for serial_pred in [vocab::AS_WKT, vocab::AS_GML] {
-        let pred = NamedNode::new_unchecked(serial_pred);
-        let Some(pattern) = graph.pattern(None, Some(&pred), None) else {
+    for pred in predicates {
+        let Some(pattern) = graph.pattern(None, Some(pred), None) else {
             continue;
         };
         let scan = graph.store().scan(&pattern);
@@ -212,9 +265,7 @@ fn extract_graph(graph: &Graph, graph_name: Option<&Term>) -> (Vec<Entry>, usize
             };
             let node = graph.dict().term(s);
             let literal = Term::Literal(lit.clone());
-            // `o` is the geo:asWKT OBJECT id in THIS graph's dict — the id the
-            // engine's scanned geometry column binds for a row on this literal.
-            // Thread it so the pushdown can decide `is_indexed` at the id level.
+            // Keep the ID from the same dictionary that supplies the scan.
             let literal_id = o;
             match owners.get(&s) {
                 Some(features) => {
@@ -245,9 +296,13 @@ fn extract_graph(graph: &Graph, graph_name: Option<&Term>) -> (Vec<Entry>, usize
 
 /// The degree-space AABB of a (non-empty) geometry.
 fn geometry_env(g: &GeoGeometry) -> AABB<[f64; 2]> {
-    // Non-empty by construction (empties are skipped during extraction).
-    let rect = g.geometry.bounding_rect().expect("non-empty geometry");
-    AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y])
+    // Distance visits every ring. A syntactically valid polygon can have
+    // an inner ring outside the exterior used by BoundingRect.
+    let mut env = AABB::new_empty();
+    for c in g.geometry.coords_iter() {
+        env.merge(&AABB::from_point([c.x, c.y]));
+    }
+    env
 }
 
 impl GeoIndex {
@@ -256,9 +311,30 @@ impl GeoIndex {
     /// the R-tree. A graph with no GeoSPARQL vocabulary yields an empty (but
     /// usable) index.
     pub fn build(graph: &Graph) -> GeoIndex {
-        let (mut entries, mut skipped) = extract_graph(graph, None);
+        Self::build_with_predicates(
+            graph,
+            &[
+                NamedNode::new_unchecked(vocab::AS_WKT),
+                NamedNode::new_unchecked(vocab::AS_GML),
+            ],
+        )
+    }
+
+    /// Like [`build`](Self::build), with an explicit list of geometry serialization
+    /// predicates in place of `geo:asWKT` and `geo:asGML`. This lets each layer
+    /// keep its own predicate in the graph. The same datatype and CRS checks
+    /// apply, including on [`apply_delta`](Self::apply_delta).
+    pub fn build_with_predicates(graph: &Graph, predicates: &[NamedNode]) -> GeoIndex {
+        let mut unique = Vec::new();
+        for pred in predicates {
+            if !unique.contains(pred) {
+                unique.push(pred.clone());
+            }
+        }
+        let predicates = unique;
+        let (mut entries, mut skipped) = extract_graph(graph, None, &predicates);
         for (name, g) in graph.named() {
-            let (more, more_skipped) = extract_graph(g, Some(name));
+            let (more, more_skipped) = extract_graph(g, Some(name), &predicates);
             entries.extend(more);
             skipped += more_skipped;
         }
@@ -278,12 +354,15 @@ impl GeoIndex {
             literal_ids.insert(e.literal_id);
         }
         GeoIndex {
+            predicates,
             slots: entries.into_iter().map(Some).collect(),
             free: Vec::new(),
             tree: RTree::bulk_load(items),
             skipped,
             // The freshness token: the source dict's address (opaque; no live borrow).
             dict_ptr: Some(std::ptr::from_ref(graph.dict()) as usize),
+            #[cfg(feature = "engine")]
+            dict_len: graph.dict().len(),
             literal_ids,
             literal_id_refs,
         }
@@ -355,6 +434,10 @@ impl GeoIndex {
         if self.dict_ptr != Some(now_ptr) {
             self.dict_ptr = None;
         }
+        #[cfg(feature = "engine")]
+        {
+            self.dict_len = graph.dict().len();
+        }
         // 1. The geometry nodes whose extracted state may have changed.
         let mut nodes: Vec<Term> = Vec::new();
         let mut push_unique = |t: &Term| {
@@ -364,10 +447,7 @@ impl GeoIndex {
         };
         for [s, p, o] in inserts.iter().chain(deletes) {
             match p {
-                // Both geometry-serialization predicates touch the subject node.
-                Term::NamedNode(p) if p.as_str() == vocab::AS_WKT || p.as_str() == vocab::AS_GML => {
-                    push_unique(s)
-                }
+                Term::NamedNode(p) if self.predicates.contains(p) => push_unique(s),
                 Term::NamedNode(p)
                     if p.as_str() == vocab::HAS_GEOMETRY
                         || p.as_str() == vocab::HAS_DEFAULT_GEOMETRY =>
@@ -410,6 +490,7 @@ impl GeoIndex {
         }
 
         // 3. Re-extract the affected nodes from the graph's current state.
+        let predicates = self.predicates.clone();
         for node in &nodes {
             // The node's owning features, post-delta.
             let mut owners: Vec<Term> = Vec::new();
@@ -426,11 +507,9 @@ impl GeoIndex {
                     }
                 }
             }
-            // The node's geometry literals, post-delta, over BOTH serialization
-            // predicates (same skip rules as build).
-            for serial_pred in [vocab::AS_WKT, vocab::AS_GML] {
-                let pred = NamedNode::new_unchecked(serial_pred);
-                let Some(pattern) = graph.pattern(Some(node), Some(&pred), None) else {
+            // Match the predicates and skip rules used at build time.
+            for pred in &predicates {
+                let Some(pattern) = graph.pattern(Some(node), Some(pred), None) else {
                     continue;
                 };
                 let scan = graph.store().scan(&pattern);
@@ -672,6 +751,51 @@ impl GeoIndex {
     // before the exact `geof:` refinement runs — so a candidate set that is a superset of
     // the true matches is necessary and sufficient for correctness (false positives are
     // removed by the residual FILTER; false negatives would be a bug).
+
+    /// One live slot per default-graph literal. Slots can have gaps after deltas.
+    #[cfg(feature = "engine")]
+    pub(crate) fn literal_slots(&self) -> FxHashMap<Id, usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| {
+                let e = entry.as_ref()?;
+                e.graph.is_none().then_some((e.literal_id, slot))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn entry_at(&self, slot: usize) -> &Entry {
+        self.slots[slot].as_ref().expect("live slot")
+    }
+
+    /// Only one leaf per literal is needed. The join expands its rows.
+    #[cfg(feature = "engine")]
+    pub(crate) fn join_window(
+        &self,
+        probe: &Entry,
+        meters: Option<f64>,
+        slots: &FxHashMap<Id, usize>,
+    ) -> Vec<Id> {
+        let probe = geometry_env(&probe.geometry);
+        let id = |item: &TreeItem| {
+            let slot = item.idx as usize;
+            let e = self.entry_at(slot);
+            (e.graph.is_none() && slots.get(&e.literal_id) == Some(&slot)).then_some(e.literal_id)
+        };
+        if let Some(meters) = meters {
+            self.tree
+                .locate_with_selection_function(DistanceWindow { probe, meters })
+                .filter_map(id)
+                .collect()
+        } else {
+            self.tree
+                .locate_in_envelope_intersecting(probe)
+                .filter_map(id)
+                .collect()
+        }
+    }
 
     /// The distinct geometry LITERALS whose geometry lies within `meters` great-circle
     /// metres of `center` — a candidate superset for `geof:distance(?g, center) <(=) r`.
