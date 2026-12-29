@@ -37,7 +37,8 @@ does not change this rule.
    The idempotent POST returns 202 for acceptance. The process exits after
    draining. Alternatively set `SOLID_SERVER_DRAIN_ON_SIGTERM=1` (or `true`) and terminate
    blue through the scheduler. Prevent it from relaunching the old writer.
-4. Blue stops periodic blob reconciliation immediately and fails readiness.
+4. Blue stops periodic blob reconciliation and any re-encryption or key rewrap
+   immediately and fails readiness. Repeat an interrupted pass on green.
    It still serves reads while admitted requests finish and the actor compacts.
    A client that never finishes its request is cut off after ten seconds.
    New mutations receive `503 application/problem+json` with `Retry-After: 2`.

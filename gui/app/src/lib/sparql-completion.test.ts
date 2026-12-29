@@ -47,6 +47,7 @@ function terms(marked: string, iris: string[]): string[] {
 
 test("finds the token at the caret and what accepting would replace", () => {
   assert.equal(contextAt("SELECT ?na|me WHERE"), "variable ?name na");
+  assert.equal(contextAt("FILTER(?na|-1 > 0)"), "variable ?na na");
   assert.equal(contextAt("SELECT $|"), "variable $ ");
   assert.equal(contextAt("{ ?s foaf:na| }"), "prefixed foaf:na foaf:na");
   assert.equal(contextAt("{ ?s foaf:na|me. }"), "prefixed foaf:name foaf:na");

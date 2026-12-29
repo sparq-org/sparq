@@ -72,3 +72,21 @@ fn a_triple_both_deleted_and_inserted_is_kept() {
         &[[iri("http://e/x"), iri(RDFS_LABEL), text("No")]],
     );
 }
+
+#[test]
+fn entities_sharing_a_key_stay_in_order() {
+    let entity = |i: usize| iri(&format!("http://e/{i}/profile"));
+    let labels: Vec<_> = (0..6)
+        .map(|i| [entity(i), iri(RDFS_LABEL), text("Profile")])
+        .collect();
+    let edges: Vec<_> = (0..6)
+        .map(|i| [entity(i), iri("http://e/p"), iri("http://e/o")])
+        .collect();
+    let mut graph = Graph::load_str("", "turtle").unwrap();
+    graph.apply_delta(&edges, &[]).unwrap();
+    graph.apply_delta(&labels, &[]).unwrap();
+    let mut index = CompletionIndex::build(&graph);
+    for label in labels {
+        apply(&mut graph, &mut index, &[], &[label]);
+    }
+}

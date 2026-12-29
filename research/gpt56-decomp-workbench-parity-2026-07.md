@@ -100,7 +100,7 @@ facet endpoint (feature + flag + `AppState`-held index reconciled on
 staleness); PageRank wiring + GUI consumption + the 100M-triple p99 bench stay
 architect-tier (cross-crate + perf claims).
 
-**Revised since.** The index now covers only terms in use, follows deletions, compares text by
+**Revised since.** The current index covers terms in use, follows deletions, compares text by
 Unicode case folding and canonical composition, filters labels by language, and has an opt-in
 typo tolerance; ties are broken by content instead of id. The server can rank by PageRank
 (`complete-rank`). The workbench's SPARQL editor completes from an index in the lazily loaded

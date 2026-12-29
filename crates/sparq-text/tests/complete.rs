@@ -493,3 +493,10 @@ fn candidate_kinds_have_stable_names() {
         "label"
     );
 }
+
+#[test]
+fn a_percent_sign_that_decodes_to_itself_is_offered_once() {
+    let graph = Graph::load_str("<http://e/a%zz> <http://e/p> <http://e/o> .", "ntriples").unwrap();
+    let query = CompletionQuery::new("a%", 10);
+    assert_eq!(iris(&graph, &query), ["http://e/a%zz"]);
+}
