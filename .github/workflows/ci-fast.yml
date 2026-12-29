@@ -80,23 +80,46 @@ jobs:
       # narrow its own check: dropping its crate from the list, or adding a
       # `scripts/<stdlib name>.py` that shadows an import, both read as "nothing to do".
       # `git archive` of the first parent is the base copy (fetch-depth 2 has it) and `-I`
-      # keeps the working tree off the import path. If the copy cannot be had, the whole
-      # set runs. Rewriting THIS FILE is still outside what the selector can see; only
-      # review or a ruleset-level required workflow covers that (docs/branch-protection.md).
+      # keeps the working tree off the import path. Rewriting THIS FILE is still outside what
+      # the selector can see; only review or a ruleset-level required workflow covers that
+      # (docs/branch-protection.md).
+      #
+      # A STEP WHOSE OUTPUT IS UNSET IS SKIPPED, so a base copy that predates an output this
+      # file reads would report green with nothing run. Every `steps.plan.outputs` name in
+      # this file must therefore be in the plan. If the base copy is missing, fails or
+      # leaves one out, the pull request's own copy emits the whole set, and a name missing
+      # from that plan too fails the job.
       - name: What must this change run?
         id: plan
         run: |
           set -uo pipefail
-          base=$(git rev-parse --verify --quiet "HEAD^1") || base=
           planner=scripts/ci_fast_scope.py
-          if [ -n "$base" ] && git cat-file -e "$base:$planner" 2>/dev/null; then
-            dir=$(mktemp -d)
-            git archive "$base" scripts ci | tar -x -C "$dir"
+          plan="$RUNNER_TEMP/plan"
+          names=$(grep -oE 'steps\.plan\.outputs\.[a-z_]+' .github/workflows/ci-fast.yml | sed 's/.*\.//' | sort -u)
+          [ -n "$names" ] || { echo "::error::no plan outputs found in ci-fast.yml"; exit 1; }
+          complete() {
+            local name
+            for name in $names; do
+              grep -q "^$name=" "$plan" || { echo "the plan has no '$name'"; return 1; }
+            done
+          }
+          from_base() {
+            local base dir
+            base=$(git rev-parse --verify --quiet "HEAD^1") || return 1
+            git cat-file -e "$base:$planner" 2>/dev/null || return 1
+            dir=$(mktemp -d) || return 1
+            git archive "$base" scripts ci | tar -x -C "$dir" || return 1
             echo "planning with $planner from $base"
-            python3 -I "$dir/$planner" --repo-root "$PWD"
-          else
-            python3 -I "$planner" --everything "the base commit has no copy of the selector"
+            GITHUB_OUTPUT="$plan" python3 -I "$dir/$planner" --repo-root "$PWD" || return 1
+            complete
+          }
+          : > "$plan"
+          if ! from_base; then
+            : > "$plan"
+            GITHUB_OUTPUT="$plan" python3 -I "$planner" --everything "the base commit has no selector this workflow can use"
+            complete || { echo "::error::ci_fast_scope.py does not write every output ci-fast.yml reads"; exit 1; }
           fi
+          cat "$plan" >> "$GITHUB_OUTPUT"
       # The unsafe register and its count ratchet, keyed on the plan's own diff rather
       # than on a second path filter reading a file list the API caps. Off the
       # pull-request path the `lint` job of ci-main.yml runs the same three checks.

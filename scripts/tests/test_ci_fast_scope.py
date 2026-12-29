@@ -23,6 +23,7 @@ import contextlib
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -720,6 +721,74 @@ class Wiring(unittest.TestCase):
         self.assertIn("--everything", run, "no base copy must fall back to the whole set")
         checkout = next(s for s in self.gate["steps"] if "actions/checkout" in str(s.get("uses")))
         self.assertGreaterEqual(int(checkout["with"]["fetch-depth"]), 2)
+
+    def _run_plan_step(self, base_planner: str | None) -> tuple[int, dict[str, str]]:
+        """Execute the real plan step on a two-parent merge whose base has `base_planner`."""
+        run = next(s for s in self.gate["steps"] if s.get("id") == "plan")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, temp = Path(tmp, "repo"), Path(tmp, "temp")
+            temp.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org",
+                                "-c", "commit.gpgsign=false", *args],
+                               cwd=repo, check=True, capture_output=True)
+
+            def tree(planner):
+                for rel in ("scripts", "ci", ".config", ".github/workflows"):
+                    shutil.copytree(ci_fast_scope.ROOT / rel, repo / rel, dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
+                target = repo / "scripts/ci_fast_scope.py"
+                if planner is None:
+                    target.unlink()
+                elif planner:
+                    target.write_text(planner)
+
+            repo.mkdir()
+            git("init", "-q", "-b", "main")
+            tree(base_planner)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            git("checkout", "-qb", "change")
+            tree("")
+            (repo / "note.md").write_text("x")
+            git("add", "-A")
+            git("commit", "-qm", "change")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "merge", "change")
+            out = temp / "output"
+            out.write_text("")
+            env = dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(out),
+                       GITHUB_EVENT_NAME="merge_group")
+            done = subprocess.run(["bash", "-e", "-c", run], cwd=repo, env=env,
+                                  capture_output=True, text=True)
+            return done.returncode, dict(line.split("=", 1)
+                                         for line in out.read_text().splitlines())
+
+    def test_a_base_selector_that_misses_an_output_runs_everything(self):
+        """An unset output skips its step. A base copy from before an output existed, a
+        broken one and a missing one must each run the whole set, not nothing."""
+        speaks_old = ("import os\n"
+                      "open(os.environ['GITHUB_OUTPUT'], 'a').write('affected=x\\nany=true\\n')\n")
+        for label, planner in (("older outputs", speaks_old), ("crash", "raise SystemExit(3)\n"),
+                               ("missing", None)):
+            with self.subTest(base=label):
+                code, values = self._run_plan_step(planner)
+                self.assertEqual(code, 0)
+                self.assertEqual(values.get("tier"), "full")
+                self.assertNotIn("any", values, "nothing of the refused plan may leak through")
+                ran = {s.get("name") for s in self.gate["steps"] if would_run(s, values)}
+                for name in REAL_WORK:
+                    self.assertIn(name, ran)
+
+    def test_a_base_selector_with_every_output_decides(self):
+        """The control: the base copy is used when it speaks this workflow's language."""
+        source = (ci_fast_scope.ROOT / "scripts/ci_fast_scope.py").read_text()
+        marked = source.replace('"tier": ', '"from_base": "yes", "tier": ', 1)
+        self.assertNotEqual(source, marked)
+        code, values = self._run_plan_step(marked)
+        self.assertEqual(code, 0)
+        self.assertEqual(values.get("from_base"), "yes")
 
     def test_the_gate_restores_a_cache_that_main_actually_saves(self):
         """rust-cache keys carry the JOB id unless a shared key is given, and the saving
