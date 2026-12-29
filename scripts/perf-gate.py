@@ -31,11 +31,17 @@
 #   store_bytes_per_triple        2%   auto   integer memory-layout metric — barely moves run-to-run
 #   store_bytes_per_triple_small  2%   auto   second (fixed) scale, catches per-triple-overhead regs
 #   dict_bytes_per_term           2%   auto   integer dictionary memory-layout metric
+#   disk_index_bytes_per_triple   0%   auto   raw saved index, fixed graph
+#   comp_disk_index_bytes_per_triple 0% auto  compressed saved index, same graph
+#   op_allocs_total               1%   auto   one allocation count per operator, summed. Exact on one
+#                                             build, but one more allocation is not a regression
+#   retrieval allocation counts   2%   auto   fixed single-worker operations, checked separately. Small
+#                                             counts, so the engine may change by an allocation or two
 #   wasm_bundle_bytes             2%   auto   browser bundle size — grows only DELIBERATELY (see RAISE)
 #   parse_ns_per_byte            12%   noise  wall-clock-derived; ADVISORY / NON-BLOCKING (a regression
 #                                             WARNS but never fails the gate — shared-runner variance
 #                                             exceeds the band even with best-of-N; see below).
-# The 2% byte metrics are integer-exact at the current scale, so 2% is "integer-exact plus a hair".
+# Per-query readings, peak heap, peak RSS and native CLI size have no floors.
 #
 # auto  = the floor AUTO-RATCHETS DOWN on a genuine improvement (current < floor) and NEVER auto-raises.
 # noise = the floor only ratchets DOWN on a SUSTAINED improvement (a supplied median/percentile of
@@ -82,10 +88,10 @@
 #
 # AUTO-RATCHET-DOWN (the floor only tightens by itself) — see bench.yml "Auto-ratchet" step
 # -----------------------------------------------------------------------------------------
-# On push to main (only), AFTER the gate passes, the workflow runs `perf-gate.py --update-baseline`
+# On main (only), AFTER the gate passes, the workflow runs `perf-gate.py --update-baseline`
 # which lowers any floor a genuine improvement beat, writes bench/perf-baseline.json, and — if it
-# changed — commits it back to main with [skip ci] in the message (anti-loop: the bench workflow
-# ignores pushes that only touch this path / carry [skip ci], so the commit can't re-trigger itself).
+# changed — commits it back to main with [skip ci] in the message (anti-loop: ci/post-merge.toml
+# leaves this path out of the bench suite's paths, so the commit can't start the bench again).
 #
 # RAISE a floor (deliberate regression — e.g. a wasm bump from a new feature) — EXPLICIT ONLY
 # -------------------------------------------------------------------------------------------
@@ -118,17 +124,21 @@ import os
 import sys
 
 if __spec__ and __spec__.parent:
-    from .lib import ratchet
+    from .lib import bench_series, ratchet
 else:
     # Isolated interpreters and file loaders can omit the script directory.
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     try:
-        from lib import ratchet
+        from lib import bench_series, ratchet
     finally:
         sys.path.pop(0)
 
 # Default committed ratchet location (source-of-record floor per deterministic metric).
 DEFAULT_BASELINE = ratchet.baseline_path(__file__, "perf-baseline.json")
+
+RESOURCE_RATCHETS = {"disk_index_bytes_per_triple": 0.0, "comp_disk_index_bytes_per_triple": 0.0,
+                     "op_allocs_total": 0.01,
+                     **dict.fromkeys(bench_series.RETRIEVAL_ALLOCS, 0.02)}
 
 # Fallback per-metric config if a baseline file is absent (first bootstrap). The floor=None means
 # "no floor yet — establish it from the current run" (cannot regress against nothing).
@@ -138,6 +148,8 @@ DEFAULT_METRICS = {
     "dict_bytes_per_term":          {"floor": None, "threshold": 0.02, "mode": "auto"},
     "wasm_bundle_bytes":            {"floor": None, "threshold": 0.02, "mode": "auto"},
     "parse_ns_per_byte":            {"floor": None, "threshold": 0.12, "mode": "noise"},
+    **{name: {"floor": None, "threshold": band, "mode": "auto"}
+       for name, band in RESOURCE_RATCHETS.items()},
 }
 
 # (sq-dzfu) DATA-DRIVEN metric classification — the single source of truth for the
@@ -217,8 +229,21 @@ def _round_floor(v):
 
 def load_current(path, metric_names):
     """Current run: github-action-benchmark customSmallerIsBetter JSON = list of {name,unit,value}."""
-    data = ratchet.load(path)
-    return {b["name"]: float(b["value"]) for b in data if b["name"] in metric_names}
+    current = {}
+    for row in ratchet.load(path):
+        name = row["name"]
+        if name not in metric_names:
+            continue
+        value = row.get("value")
+        # These probes cannot produce a legitimate zero, unlike deficit metrics.
+        # Validate before either the gate or --update-baseline sees the reading.
+        if name in RESOURCE_RATCHETS and (
+            name in current or type(value) not in (int, float)
+            or not (value > 0 and float(value).is_integer())
+        ):
+            raise ValueError(f"{name}: expected one positive integer measurement")
+        current[name] = float(value)
+    return current
 
 
 def _parse_remeasure_stdout(stdout, metric_names):
@@ -833,6 +858,17 @@ def self_test():
     print("  [advisory] timing-only -> exit 0 (WARNING); deterministic -> exit 2; mixed -> exit 2 "
           "(deterministic dominates, timing advisory shown) — parse_ns_per_byte can no longer block a merge")
 
+    for name, band in RESOURCE_RATCHETS.items():
+        cfg = {name: {"floor": 120, "threshold": band, "mode": "auto"}}
+        rc, output = _run_main(cfg, {name: 123})  # outside every band above
+        assert rc == 2 and f"{name} [DETERMINISTIC]" in output, output
+        rc, output = _run_main(cfg, {name: 0})
+        assert rc == 1 and "positive integer" in output, output
+        rc, output = _run_main(cfg, {"load_peak_rss_bytes": 10**12})
+        assert rc == 0 and f"{name}: SKIP" in output, output
+        assert update_baseline({}, cfg) == (cfg, [])
+    print("  [resources] index and allocation regressions fail, invalid readings cannot set floors")
+
     print("perf-gate self-test: ALL ASSERTIONS PASSED")
     return 0
 
@@ -909,6 +945,14 @@ def _split_remeasure_args(argv):
 
 
 def main(argv):
+    try:
+        return run(argv)
+    except (ValueError, OverflowError) as error:
+        print(f"perf-gate: {error}", file=sys.stderr)
+        return 1
+
+
+def run(argv):
     if "--self-test" in argv:
         return self_test()
     if "--update-baseline" in argv:
@@ -947,7 +991,7 @@ def main(argv):
     regressions, lines, _eff = gate_with_remeasure(
         current, baseline, allow=allow, remeasure_fn=remeasure_fn, k=remeasure_k)
     print("perf-gate: metric comparison against best-ever FLOOR (smaller is better; "
-          "DETERMINISTIC byte counts hard-gated, TIMING metrics advisory/non-blocking):")
+          "DETERMINISTIC metrics hard-gated, TIMING metrics advisory/non-blocking):")
     for ln in lines:
         print(ln)
 

@@ -313,13 +313,17 @@ Materialize the authorization view from the access-control documents, then enfor
   `FROM <http://www.w3.org/ns/solid/sparql#union-default-graph>` (the spec-minted
   `UNION_DEFAULT_GRAPH_IRI`), which makes the default graph the union of the authorized named
   graphs **for that request only** (a pure function of the query's dataset clause — no
-  cross-request state leak). An explicit `GRAPH ?g` / `GRAPH <g>` pattern is unaffected either
-  way. Semantics + honest scope:
-  - the reserved IRI is a **signal, never a graph name**: it is stripped from BOTH `FROM`
-    and `FROM NAMED` positions before evaluation and never binds `GRAPH ?g`. In `FROM NAMED`
-    position it is treated as **absent** (stripped, not intersected) so `GRAPH ?g` keeps
-    ranging over the full authorized set (draft: "when only the reserved IRI is given, the
-    named-graph set remains the authorized set");
+  cross-request state leak).
+  - In `FROM NAMED` the reserved IRI is treated as absent, with or without the opt-in: a
+    query that names only this IRI there behaves as if it had no `FROM NAMED` clause. Other
+    listed names still apply.
+  - With the opt-in, another `FROM` adds nothing. Without `FROM NAMED`, `GRAPH` ranges over
+    all readable graphs. With `FROM NAMED`, only the listed readable graphs match, even
+    for `GRAPH <g> { }`. The default graph remains the full readable union.
+  - With the opt-in and multiple `GRAPH ?g` patterns, the rewrite rejects a query if the
+    number of distinct non-reserved `FROM NAMED` names times the number of variable `GRAPH`
+    patterns exceeds 65,536, or the total length of these names times that number exceeds
+    4 MiB. Patterns inside `EXISTS` and subqueries count too.
   - **fail-closed, exact-match**: a near-miss IRI is a normal (absent, per-pod-model) dataset
     reference that contributes nothing and never widens — it does NOT silently enable the
     union default graph. At this string API there is no "malformed opt-in value" (the signal
@@ -330,7 +334,9 @@ Materialize the authorization view from the access-control documents, then enfor
     wrap; the engine view keeps its `Empty` default graph — no `UnionOfVisible` engine mode
     is added, design record §5.4(a)). Default public surface: `UNION_DEFAULT_GRAPH_IRI`
     (const) + `wrap_for_view_opt_in(sparql) -> Result<String, _>` (the spec-conformant
-    read-path rewrite, the differential oracle for the enforcement path).
+    read-path rewrite, the differential oracle for the enforcement path). With the opt-in,
+    `DESCRIBE` yields no triples because the rewrite drops the dataset
+    clause and the view's default graph is empty.
   - **security invariant (preserved by the flip):** empty-by-default is strictly MORE
     conservative than union-always — it can only ever REMOVE a bare pattern's default-graph
     solutions, never add graphs. Both variants evaluate over exactly the session's authorized
@@ -338,12 +344,10 @@ Materialize the authorization view from the access-control documents, then enfor
     default-graph choice changes what the *default graph* sees, never *which* graphs are
     readable, so it cannot widen the readable set.
   - **legacy escape hatch:** the opt-in `legacy-union-default-graph` feature (OFF by default)
-    reinstates the pre-flip union-always default (a bare pattern ranges over the authorized
-    union) for downstream deployments that relied on that idiom and need to migrate on their
-    own schedule; new code should use `GRAPH ?g` or the spec-minted opt-in.
-  - **conformance:** the query-semantics conformance class of the spec is vendored + run in
-    `crates/sparq-solid/tests/conformance_solid_sparql_query.rs` (upstream suite in
-    `jeswr/solid-sparql-query:test-suite/query-semantics/`) and passes all 15 cases.
+    makes `PodStore` reads use a union default and leaves the reserved IRI uninterpreted.
+    Direct calls to `wrap_for_view_opt_in` still interpret it.
+  - The query-semantics runner in `crates/sparq-solid/tests/conformance_solid_sparql_query.rs`
+    runs all 15 vendored cases and passes them.
 - `store.query_as_rewrite(&Session, Mode, sparql)` — the v1 **`FROM NAMED` rewrite**
   portability path: enforces the same policy on any standard SPARQL 1.1 engine (one
   deliberate semantic difference noted in-source: a caller `FROM <g>` can only restrict
@@ -1622,17 +1626,17 @@ status-authority `did:key`/`did:web` DID URL via `VerifyingLiveStatusCheck::with
 authority_did, ..)` (the `did` feature, same binding the admission gate uses). Research-grade, externally
 **UNAUDITED** (`sq-qhy4`): a verified issuer signature, NOT a privacy/unlinkability guarantee.
 
-## Pattern-scoped masking spike — sq-lrtc3.3 (opt-in `pattern-scope`)
+## Pattern-scoped masking (opt-in `pattern-scope`)
 
-Sub-named-graph (triple-pattern / row-level) result masking: an ODRL-style target as a
+Sub-named-graph (triple-pattern / row-level) result masking: a
 set of **allow/deny triple patterns** over a source graph, so a session can be granted
 *"the contacts graph except phone numbers"*. Design record (options analysis, ODRL
-vocabulary, production caching path, follow-up beads):
+vocabulary, caching, updates):
 `research/odrl-pattern-scoped-targets-2026-07.md`. Measured envelope:
 `bench/pattern-scope/` (work-box JSONs, non-canonical).
 
-**Mechanism — masked-subgraph materialization, NOT per-scan filtering.** A scoped graph
-is decoded, filtered, and rebuilt as a physical replica; the engine evaluates a dataset
+**Mechanism — masked-subgraph materialization, NOT per-scan filtering.** The visible
+part of a scoped graph is copied into a physical replica; the engine evaluates a dataset
 in which masked triples are **physically absent**, so equivalence with an oracle store
 (the source with those triples deleted) under SELECT / `OPTIONAL` / `EXISTS` / `MINUS` /
 aggregates / `COUNT` / `ASK` / `GRAPH ?g` holds **by construction** (differential
@@ -1648,10 +1652,34 @@ graph-granular enforcement walk is reused unchanged.
   (explicit-decision assembly: absent from the map = absent from the dataset; a fully
   masked graph is **omitted** — indistinguishable from absent).
 - `store.scoped_dataset(&Session, Mode, &scopes) -> ScopedDataset` — **refinement-only**
-  (a scope can only shrink the session's graph-level accessible set, never widen), then
+  (a scope can only shrink what the session may see, never widen), then
   `ScopedDataset::{query, query_json, ask, view}` on the same `wrap_read`/empty-default
-  path as `query_as`. Build once per (session × scopes), query many; rebuild after any
-  store mutation. READ path only (UPDATE stays graph-granular, record §2.4).
+  path as `query_as`. It is a **snapshot**: after a write, ask for a new one. Asking is
+  cheap, because replicas are cached per (graph, scope), shared between sessions, and
+  rebuilt only when that graph was written.
+- `GraphScope::and(&other)` — what both scopes leave visible.
+
+**From ODRL rules (`odrl-bridge` too, issue #2730).**
+`store.attach_odrl_policy_graph(&policy_document)` attaches a policy whose rules may
+target a `sparq:PatternAsset` (part of one graph; vocabulary in the
+[`usage-control-policy`](../usage-control-policy/SKILL.md) skill). Nothing is written to
+`<urn:sparq:auth>`; the rules are evaluated for the session on every call:
+
+- `query_as`, `query_json_as`, `ask_as` and `query_as_rewrite`, in every `Mode`, answer
+  without the hidden triples. A prohibition holds under any whole-graph allow (WAC, ACP or
+  another policy).
+- `decide`, `accessible`, `view_for` and `wac_allow` answer for whole graphs, so they say
+  **no** to `Read`, `Write` and `Append` on a graph with an applicable pattern prohibition,
+  and a pattern permission grants no mode. A server that wants to serve the visible part of
+  such a graph reads it from `scoped_dataset(&session, Mode::Read, &Default::default())`.
+- **Updates** (`update_as` and its variants) are authorized by the triple. The `WHERE` runs
+  over what the session's queries see, so `DELETE WHERE { GRAPH <g> { ?s ?p ?o } }` deletes
+  the visible triples and keeps the hidden ones. An update that would insert or delete a
+  triple the session may not change is refused whole, with the same answer whether or not
+  the store holds it; a prohibition of reading a pattern covers changing it. Refused on such
+  a graph: `CLEAR`/`DROP`/`CREATE`/`LOAD`/`COPY`/`MOVE`, a request of several operations with a
+  `WHERE` among them, and one that also changes an access-control or group document. Rules
+  and reasoning: §8 of the design record.
 
 ## Related skills
 

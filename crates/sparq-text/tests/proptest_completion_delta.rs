@@ -4,7 +4,7 @@ use oxrdf::{Literal, NamedNode, Term};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use sparq_core::Graph;
-use sparq_text::CompletionIndex;
+use sparq_text::{CompletionIndex, CompletionQuery};
 
 const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 
@@ -12,6 +12,8 @@ const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 struct Step {
     resource: u8,
     insert_label: bool,
+    delete_label: bool,
+    insert_edge: bool,
     delete_edge: bool,
     probe: u8,
 }
@@ -44,10 +46,12 @@ fn history() -> impl Strategy<Value = (Vec<u8>, Vec<Step>)> {
     (
         prop::collection::vec(0u8..24, 0..12),
         prop::collection::vec(
-            (0u8..32, any::<bool>(), any::<bool>(), 0u8..4).prop_map(
-                |(resource, insert_label, delete_edge, probe)| Step {
+            (0u8..32, any::<[bool; 4]>(), 0u8..4).prop_map(
+                |(resource, [insert_label, delete_label, insert_edge, delete_edge], probe)| Step {
                     resource,
                     insert_label,
+                    delete_label,
+                    insert_edge,
                     delete_edge,
                     probe,
                 },
@@ -72,9 +76,12 @@ proptest! {
         let mut incremental = CompletionIndex::build(&graph);
 
         for (round, step) in steps.into_iter().enumerate() {
-            let inserts = step.insert_label.then(|| label_triple(step.resource)).into_iter().collect::<Vec<_>>();
-            let edge = edge_triple(step.resource);
-            let deletes = step.delete_edge.then_some(edge).into_iter().collect::<Vec<_>>();
+            let batch = |label: bool, edge: bool| {
+                let label = label.then(|| label_triple(step.resource));
+                label.into_iter().chain(edge.then(|| edge_triple(step.resource))).collect::<Vec<_>>()
+            };
+            let inserts = batch(step.insert_label, step.insert_edge);
+            let deletes = batch(step.delete_label, step.delete_edge);
 
             graph.apply_delta(&inserts, &deletes).unwrap();
             incremental.apply_delta(&graph, &inserts, &deletes);
@@ -86,13 +93,14 @@ proptest! {
                 _ => "missing",
             };
 
+            prop_assert_eq!(&incremental, &rebuilt, "index differs after batch {}", round);
+            let query = CompletionQuery::new(prefix, usize::MAX);
             prop_assert_eq!(
-                incremental.complete(prefix, usize::MAX, None),
-                rebuilt.complete(prefix, usize::MAX, None),
+                incremental.complete(&graph, &query),
+                rebuilt.complete(&graph, &query),
                 "completion mismatch after generated batch {}",
                 round
             );
-            prop_assert!(incremental.is_consistent_with(&graph));
 
             let before = incremental.clone();
             incremental.apply_delta(&graph, &[], &[]);

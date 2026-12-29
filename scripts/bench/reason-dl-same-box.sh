@@ -67,6 +67,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=scripts/lib/same-box.sh
+source "$HERE/../lib/same-box.sh"
+sb_init reason-dl-same-box
 
 ONLY="${ONLY:-sparq hermit openllet}"
 OUT_DIR="${OUT_DIR:-/tmp/reason-dl-same-box-results}"
@@ -75,9 +78,6 @@ TIMEOUT_S="${TIMEOUT_S:-600}"
 ORE_MAX_ONTOLOGIES="${ORE_MAX_ONTOLOGIES:-25}"
 JENA_VERSION="${JENA_VERSION:-5.4.0}"
 JENA_HOME="${JENA_HOME:-/tmp/jena-riot/apache-jena-$JENA_VERSION}"
-
-log() { printf '[reason-dl-same-box] %s\n' "$*" >&2; }
-want() { [[ " $ONLY " == *" $1 "* ]]; }
 
 # ---- --smoke: the hermetic, sparq-only acceptance path -----------------------
 if [[ "${1:-}" == "--smoke" ]]; then
@@ -101,6 +101,7 @@ CORPUS_ROOT="${ORE_CORPUS_DIR%/}"
 mkdir -p "$OUT_DIR"
 GATHER="${GATHER:-/tmp/reason-dl-gather}"
 mkdir -p "$GATHER"
+sb_scratch reason-dl-same-box 1 "$GATHER"
 GIT_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 # ---- 0. engines --------------------------------------------------------------
@@ -165,13 +166,13 @@ while IFS= read -r OWL; do
     NT="$GATHER/$KEY.nt"
     case "$OWL" in
       *.nt) NT="$OWL" ;;
-      *) [ -f "$NT" ] || "$RIOT" --output=ntriples "$OWL" > "$NT" 2>"$GATHER/$KEY.riot.err" \
+      *) sb_cached_nt "$OWL" "$NT" "$GATHER/$KEY.riot.err" \
            || { log "riot conversion failed (see $GATHER/$KEY.riot.err)"; NT=""; } ;;
     esac
     if [ -n "$NT" ]; then
       log "sparq: consistency $REL (cap ${TIMEOUT_S}s)"
       START="$(now_s)"
-      if timeout "$TIMEOUT_S" "$SPARQ_BIN" "$NT" ntriples > "$GATHER/$KEY.sparq.out" 2>&1; then
+      if sb_timed "$TIMEOUT_S" "$SPARQ_BIN" "$NT" ntriples > "$GATHER/$KEY.sparq.out" 2>&1; then
         END="$(now_s)"; SPARQ_S="$(python3 -c "print(f'{$END-$START:.6f}')")"
         SPARQ_ROW="$(cat "$GATHER/$KEY.sparq.out")"
         SPARQ_VERDICT="$(sed -n 's/.* verdict=\([^ ]*\).*/\1/p' "$GATHER/$KEY.sparq.out" | head -1)"
@@ -197,7 +198,7 @@ while IFS= read -r OWL; do
   if want hermit && [ -f "$HERMIT_JAR" ]; then
     log "hermit: consistency $REL (cap ${TIMEOUT_S}s)"
     START="$(now_s)"
-    if timeout "$TIMEOUT_S" java -jar "$HERMIT_JAR" -k "file://$OWL" \
+    if sb_timed "$TIMEOUT_S" java -jar "$HERMIT_JAR" -k "file://$OWL" \
         > "$GATHER/$KEY.hermit.out" 2>&1; then
       END="$(now_s)"; HERMIT_S="$(python3 -c "print(f'{$END-$START:.6f}')")"
       HERMIT_ROW="$(cat "$GATHER/$KEY.hermit.out")"
@@ -216,7 +217,7 @@ while IFS= read -r OWL; do
   if want openllet && [ -f "$OPENLLET_JAR" ]; then
     log "openllet: consistency $REL (cap ${TIMEOUT_S}s)"
     START="$(now_s)"
-    if timeout "$TIMEOUT_S" java -jar "$OPENLLET_JAR" consistency "$OWL" \
+    if sb_timed "$TIMEOUT_S" java -jar "$OPENLLET_JAR" consistency "$OWL" \
         > "$GATHER/$KEY.openllet.out" 2>&1; then
       END="$(now_s)"; OPENLLET_S="$(python3 -c "print(f'{$END-$START:.6f}')")"
       OPENLLET_ROW="$(cat "$GATHER/$KEY.openllet.out")"

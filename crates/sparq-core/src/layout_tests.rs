@@ -450,7 +450,7 @@ fn compact_syncs_recursive_bases_before_retiring_the_old_tree() {
     let retire = events
         .iter()
         .position(|(step, p)| {
-            step == "remove-entry" && p.starts_with(staging_path(&path, "compact-old"))
+            step == "retire" && *p == staging_path(&path, "compact-old")
         })
         .unwrap();
     assert!(events[swapped + 1..retire]

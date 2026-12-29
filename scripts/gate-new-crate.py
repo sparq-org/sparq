@@ -14,16 +14,13 @@
 #
 # RULE (G1): when a PR ADDS a new `crates/<x>/Cargo.toml`, fail unless the SAME
 # PR also provides, for that crate:
-#   (a) a registered benchmark — a `[[benchmark]]` entry in bench/benchmarks.toml
-#       whose `source` references `crates/<x>` (matching the reactive rule's
-#       `source = crates/<x>` expectation in flow-on-rules.toml); OR the crate is
-#       an intentional stub marked `publish = false` in its Cargo.toml (the
-#       design's documented stub-exemption escape hatch);
+#   (a) a benchmark naming the package in `crates` or a one-line exemption in
+#       bench/benchmarks.toml, checked with the same rules as G3;
 #   (b) a README.md (crates/<x>/README.md) — the template content itself is
 #       separately enforced by check-readme-template.py; G1 only requires its
 #       PRESENCE so a new crate is never undocumented;
 #   (c) a SKILL.md — ONLY if the crate is a PUBLIC surface. A crate is treated as
-#       public iff its Cargo.toml does NOT carry `publish = false`. A public crate
+#       public when its Cargo manifest permits publication. A public crate
 #       must have at least one skills/<surface>/SKILL.md touched in the same PR
 #       (the AGENTS.md public-API → SKILL.md rule applied to a brand-new surface).
 #       A `publish = false` stub is internal-only and exempt from (c) — and, via
@@ -59,6 +56,15 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+if __spec__ and __spec__.parent:
+    from .lib.bench_registry import package_info, registered_crates
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from lib.bench_registry import package_info, registered_crates
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCH_REGISTRY = REPO_ROOT / "bench" / "benchmarks.toml"
@@ -146,35 +152,23 @@ def added_crates(added: list[str]) -> list[str]:
 
 
 def crate_is_stub(crate: str, changed: list[str]) -> bool:
-    """True iff the new crate's Cargo.toml declares `publish = false` (an
-    intentional stub, exempt from bench + SKILL requirements).
-
-    Reads the on-disk Cargo.toml in the worktree (the PR's checkout already has
-    the added file). In hermetic tests the file may not exist on disk; callers
-    pass the stub status explicitly via the fixture, so a missing file is simply
-    treated as NOT a stub (the strict default)."""
+    """A missing manifest cannot exempt a new public package."""
     cargo = REPO_ROOT / "crates" / crate / "Cargo.toml"
     try:
-        text = cargo.read_text(encoding="utf-8")
+        _, publish = package_info(cargo, REPO_ROOT)
+        return not publish
     except OSError:
         return False
-    return re.search(r"^\s*publish\s*=\s*false\b", text, re.MULTILINE) is not None
 
 
 def crate_has_registered_bench(crate: str) -> bool:
-    """True iff bench/benchmarks.toml has a `source` field referencing the crate.
-
-    Mirrors the reactive rule's expectation (`source = crates/<x>`): we match any
-    benchmark whose `source` line contains `crates/<crate>/` or `crates/<crate>"`
-    (end of the path component), so a registered bench for the crate counts."""
+    """G3 also checks the reverse direction, including deleted crates."""
     try:
-        text = BENCH_REGISTRY.read_text(encoding="utf-8")
+        name, _ = package_info(REPO_ROOT / "crates" / crate / "Cargo.toml", REPO_ROOT)
+        covered, _ = registered_crates(BENCH_REGISTRY.read_text(encoding="utf-8"))
+        return name in covered
     except OSError:
         return False
-    needle = re.compile(
-        rf"^\s*source\s*=.*crates/{re.escape(crate)}(?:/|\b)", re.MULTILINE
-    )
-    return needle.search(text) is not None
 
 
 def evaluate(
@@ -215,7 +209,7 @@ def evaluate(
             if not has_bench:
                 missing.append(
                     "a registered benchmark in bench/benchmarks.toml "
-                    f"(a [[benchmark]] whose `source` references crates/{crate}) "
+                    "(name the package in `crates` or document it in [crate_exemptions]) "
                     "— or mark the crate `publish = false` if it is an intentional stub"
                 )
             # (c) SKILL.md — required because the crate is a public surface.

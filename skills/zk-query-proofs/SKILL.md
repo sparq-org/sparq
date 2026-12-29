@@ -170,8 +170,7 @@ graph that merges the credential graphs (`Mapping::VerifiedIssuerGraphs`, the
 only mapping). Only the guest generates the issuer links, after checking the
 credentials. To attribute a claim to an issuer, join `GRAPH ?g` with the issuer
 graph; a default-graph pattern reads all credentials together.
-V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
-commitment encoding. Both the exact and V5 guests use the Appendix A graph
+V5 uses RDFC-1.0 Appendix A for signature inputs. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
 only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
@@ -286,6 +285,9 @@ with a complete package-specific component witness. No general V2 builder is add
 including V2 scan/join members, and every value member by name.
 
 ## Field hex values
+
+For a constraint backend mirroring the native hash, `sparq_zk::poseidon2::parameters()`
+returns the internal diagonal and round constants in permutation order.
 
 Hardening: field-hex values compare by field element, with a canonical serialized form.
 `manifest::FieldHex` accepts short, uppercase and prefix-free spellings without

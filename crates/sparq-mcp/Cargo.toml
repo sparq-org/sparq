@@ -78,7 +78,7 @@ algebra-rewrite = ["sparq-engine/algebra-rewrite"]
 dp-planner = ["sparq-engine/dp-planner"]
 # sq-bvkn6: JSON-LD ingest for the Solid resource_put path. OFF by
 # default; forwarding sparq-core's opt-in parser keeps the lean MCP build free of
-# oxjsonld while allowing application/ld+json pod documents when requested.
+# it while allowing application/ld+json pod documents when requested.
 jsonld = ["sparq-core/jsonld"]
 # sq-jxjgr: the opt-in server-side natural-language tools. OFF by default —
 # it pulls in `sparq-nlq` (and through it the configurable LLM backends), so the default
@@ -97,7 +97,7 @@ citations = ["sparq-nlq?/citations"]
 # sq-u16eq: the opt-in pod-backed server (`SolidMcpServer`) — LDP
 # container/resource CRUD tools (resource_get/container_list, plus gated
 # resource_put/resource_delete/container_create) with WAC/ACP-authorized session-scoped
-# semantics per the MCP-Solid proposal draft (site/specs/mcp-solid.typ §6.4/§7.3/§9.3).
+# semantics per the MCP-Solid proposal draft (site/specs/mcp-solid.typ).
 # OFF by default — it pulls in `sparq-solid` (the access-control library whose PodStore
 # backs the pod dataset + authorization view); the default sparq-mcp build stays the
 # thin single-graph wrapper. (`oxrdf` — sparq-solid's public-API vocabulary — is no

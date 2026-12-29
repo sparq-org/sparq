@@ -247,7 +247,9 @@ impl<'a> Arm<'a> {
                 // subtree can also use the preceding subtree's bindings.
                 let left = self.eval(graph, key, l, sibling);
                 let right = self.eval(graph, key, r, Some(&left));
-                join_bindings(left, right)
+                let out = join_bindings(left, right);
+                budget::charge_intermediate(out.rows.len(), out.vars.len());
+                out
             }
         }
     }
@@ -354,7 +356,7 @@ pub(super) fn try_root(
         })
         || !sip::enabled()
         || trace::enabled()
-        || graph.store().has_overlay()
+        || !ordered_reads_allowed(graph)
         || view::default_is_empty()
         || cfg!(feature = "yannakakis")
         || crate::dp::active().is_none()
@@ -366,10 +368,12 @@ pub(super) fn try_root(
     budget::check(0)?;
     let prepared = prepare_bgp(graph, patterns)?;
     // The smallest mandatory range is empty for both dictionary and index misses.
-    match prepared[goo_seed(&prepared)].est {
-        0 => return Ok(Some(Bindings::unsorted(variables.clone(), vec![]))),
-        1 => {}
-        _ => return Ok(None),
+    let n = prepared[goo_seed(&prepared)].est;
+    if n > 1 || budget::keep_ordinary_plan() {
+        return Ok(None);
+    }
+    if n == 0 {
+        return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
     }
     let prefix = eval_bgp_binary_capped(graph, local, patterns, &[], 1, prepared)?;
     // Nonempty ranges can still be disjoint. Neither arm can add a solution.
@@ -388,6 +392,7 @@ pub(super) fn try_root(
     } else {
         join_bindings(prefix, eval_graph_pattern(graph, local, right)?)
     };
+    budget::check_with_width(joined.rows.len(), joined.vars.len())?;
     let mut b = project_bindings(joined, variables);
     if distinct {
         distinct_bindings(&mut b);

@@ -3,8 +3,8 @@
 # Design of record: research/web-gui-test-program.md §6.2. The per-PR lanes (site-e2e.yml /
 # site-visual.yml / gui.yml) are deliberately SCOPED for speed — chromium-only functional +
 # a11y, key-layout visual, Linux-only tauri smoke, all path-filtered. This lane is the wider,
-# slower net that runs on a SCHEDULE (and on manual dispatch), covering the dimensions the
-# per-PR path intentionally omits:
+# slower net. It runs on main at most once a day, when something merged since its last run
+# (ci/post-merge.toml), and on manual dispatch. It covers what the per-PR path intentionally omits:
 #   • a11y / full-surface sweep — the whole site e2e + axe suite, run UNCONDITIONALLY (no path
 #     filter) and WITH the wasm bundle built, so the engine-gated states the light per-PR lane
 #     SKIPS are exercised too.
@@ -13,7 +13,7 @@
 #   • tauri-driver GUI smoke — the real-IPC launch/round-trip smoke; its permanent home if the
 #     stabilization bead (sq-var9) ever demotes it from the per-PR gui.yml lane.
 #
-# NON-BLOCKING BY CONSTRUCTION. This workflow triggers only on `schedule` + `workflow_dispatch`,
+# NON-BLOCKING BY CONSTRUCTION. This workflow triggers only on `workflow_dispatch`,
 # so it never produces a check-run on a PR (the only required check is `ci-fast`). Every job
 # NAME also carries the whole-word `advisory` token and is DECLARED in
 # .github/advisory-registry.json.
@@ -37,14 +37,10 @@
 #     pinned container and uploads the PNGs for review; commit them in a PR.
 #   • firefox/webkit and the macOS/Windows tauri rows are documented-untested in THIS
 #     environment; the smoke-mode `--list` validation of each was reproduced locally, the full
-#     runs mirror the proven per-PR recipes and are validated on the first scheduled run.
+#     runs mirror the proven per-PR recipes and are validated on the first full run.
 name: nightly-full-sweep
 
 on:
-  schedule:
-    # 05:17 UTC daily — off the top of the hour to dodge the cron thundering herd, and after
-    # the per-PR CI pool has quieted overnight.
-    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -65,18 +61,22 @@ on:
 permissions:
   contents: read
 
-# One nightly per ref; do NOT cancel a run in progress (a scheduled run and a manual dispatch
-# should not evict each other — they are cheap and infrequent).
+# One run per ref; do NOT cancel a run in progress (the daily run and a manual dispatch should
+# not evict each other).
 concurrency:
   group: nightly-full-sweep-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  # Resolve the effective run config once. `schedule` carries no inputs, so it hard-codes the
-  # full path; `workflow_dispatch` honours the dispatch inputs (with defaults).
+  # Resolve the effective run config once. The daily run, which post-merge.yml starts with a
+  # workflow's own token (ci/post-merge.toml), always takes the full path; a person's dispatch
+  # honours the inputs (with defaults).
   config:
     name: resolve nightly run config (advisory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-config', github.run_id) }}
+      queue: max
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.cfg.outputs.mode }}
@@ -85,19 +85,18 @@ jobs:
     steps:
       - id: cfg
         env:
-          EVENT: ${{ github.event_name }}
           IN_MODE: ${{ inputs.mode }}
           IN_FORCE: ${{ inputs.force_fail_categories }}
           IN_VR_REFRESH: ${{ inputs.refresh_visual_baselines }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "schedule" ]; then
+          if [ "$GITHUB_ACTOR" = "github-actions[bot]" ]; then
             {
               echo "mode=full"
               echo "force_fail=none"
               echo "vr_refresh=false"
             } >> "$GITHUB_OUTPUT"
-            echo "scheduled nightly → mode=full vr_refresh=false"
+            echo "daily run → mode=full vr_refresh=false"
           else
             MODE="${IN_MODE:-smoke}"
             VR_REFRESH="${IN_VR_REFRESH:-false}"
@@ -125,6 +124,9 @@ jobs:
     name: a11y full sweep (chromium, advisory)
     needs: config
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-a11y-sweep', github.run_id) }}
+      queue: max
     timeout-minutes: 45
     defaults:
       run:
@@ -197,11 +199,21 @@ jobs:
       - name: Build full-featured wasm bundle (shacl,jsonld,… — the SHACL specs need it)
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:wasm
+      # The federation demo on /capabilities loads its own planner bundle; e2e/federation.spec.ts
+      # skips its live tests without it.
+      - name: Build federation planner wasm bundle
+        if: needs.config.outputs.mode == 'full'
+        run: cd ../js && npm run build:fedplan-wasm
       # /surface/inference loads the tier-b reasoner bundle separately; without it the axe
       # sweep audits the "Reasoner failed to load" state (#6891). Same command as pages.yml.
       - name: Build W-reason wasm bundle
         if: needs.config.outputs.mode == 'full'
         run: cd ../js && npm run build:reason-wasm
+      - name: Provide the policy playground bundle
+        if: needs.config.outputs.mode == 'full'
+        uses: ./.github/actions/wasm-bundle
+        with:
+          bundle: policy
       # The streaming and full-text specs skip without these two; site-e2e.yml does not build them.
       - name: Build W-rsp wasm bundle
         if: needs.config.outputs.mode == 'full'
@@ -259,6 +271,9 @@ jobs:
     name: visual full-surface sweep (container-pinned, advisory)
     needs: config
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-visual-sweep', github.run_id) }}
+      queue: max
     timeout-minutes: 40
     defaults:
       run:
@@ -411,7 +426,7 @@ jobs:
   push-refreshed-baselines:
     name: push refreshed visual baselines to a review branch (dispatch-only)
     needs: [config, visual-sweep]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.config.outputs.vr_refresh == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.refresh_visual_baselines
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -470,6 +485,9 @@ jobs:
     name: cross-browser P1 journeys firefox+webkit (advisory)
     needs: config
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-cross-browser', github.run_id) }}
+      queue: max
     timeout-minutes: 35
     defaults:
       run:
@@ -566,6 +584,9 @@ jobs:
     name: tauri-driver GUI smoke Linux (advisory)
     needs: config
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-tauri-smoke', github.run_id) }}
+      queue: max
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -710,8 +731,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include:
+          - { os: macos-latest, lane: post-merge-lane-mac }
+          - { os: windows-latest, lane: post-merge-lane-9 }
     runs-on: ${{ matrix.os }}
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && matrix.lane || format('{0}-tauri-smoke-other-os-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

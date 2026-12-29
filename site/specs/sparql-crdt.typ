@@ -857,7 +857,137 @@ necessary for claiming a class, not sufficient.
   [`CRDT-SEC`, `CRDT-INTENT`], [@sec-convergence], [precise guarantees and exclusions],
   [`CRDT-CLASS`], [@sec-classes], [replica, delta-relay, and origin-evaluator classes],
   [`CRDT-TEST`], [@sec-tests], [minimum conformance fixture families],
+  [`CRDT-SVC`], [@sec-service], [optional replication feature of a SPARQL service],
 )
+
+= Replication as an optional feature of a SPARQL service <sec-service>
+
+This section lets an existing SPARQL query or update service offer its dataset for replication.
+It is also the text proposed as an amendment to #cite("SOLID-SPARQL-QUERY"); @sec-service-solid lists
+what is specific to that document. No sparq server implements this feature yet. A replicating service
+sees the dataset; if the server is not allowed to, replicas can use Profile BR of #cite("E2EE-SPARQL").
+
+== The feature
+
+#proposal("CRDT-SVC-1")[
+  CRDT replication is #strong[OPTIONAL] for a SPARQL service. A service that does not offer it
+  remains fully conformant to the SPARQL 1.1 Protocol #cite("SPARQL11-PROTOCOL") and to any SPARQL
+  service specification that refers to this section. A #dfn[replicating service] is a SPARQL
+  service that advertises the feature. It #strong[MUST] be a conforming replica and delta-relay, and
+  #strong[MUST] satisfy the other requirements of this section.
+]
+
+#proposal("CRDT-SVC-2")[
+  A replicating service #strong[MUST] advertise the feature in its SPARQL 1.1 Service Description
+  #cite("SPARQL11-SERVICE-DESCRIPTION") with the four properties used below, and a service that does
+  not implement it #strong[MUST NOT] use them. These properties #strong[MUST] be the same for every
+  requester, whether or not that requester may use the endpoint. A client #strong[MUST] treat a
+  description without `crdt:ReplicatedDataset` as meaning that replication is unavailable.
+]
+
+```turtle
+@prefix sd:   <http://www.w3.org/ns/sparql-service-description#> .
+@prefix crdt: <urn:jeswr:w3id:sparql-crdt:draft:2026-12#> .
+
+<https://example.test/sparql> a sd:Service ;
+  sd:endpoint <https://example.test/sparql> ;
+  sd:feature crdt:ReplicatedDataset ;
+  crdt:dataset <https://example.test/datasets/team> ;
+  crdt:deltaFormat "sparq-crdt-delta/1" ;
+  crdt:deltaExchange <https://example.test/sparql/deltas> .
+```
+
+The `crdt:` namespace is a placeholder. `crdt:dataset` is the dataset identifier of the envelopes and
+`crdt:deltaExchange` is the endpoint of the next section.
+
+== Delta exchange endpoint
+
+A #dfn[hello] is the canonical JSON object with exactly the members
+`dataset`, `epoch`, `format` with value `sparq-crdt-hello/1`, and `summary`, which holds a journal
+frontier in `clock`-plus-`cloud` form.
+
+#table(
+  columns: 2,
+  align: (left, left),
+  table.header[Body][Media type],
+  [hello], [`application/vnd.sparq-crdt-hello+json;version=1`],
+  [one envelope], [`application/vnd.sparq-crdt-delta+json;version=1`],
+  [several envelopes, as a JSON text sequence #cite("RFC7464")],
+    [`application/vnd.sparq-crdt-delta+json-seq;version=1`],
+  [snapshot], [`application/vnd.sparq-crdt-snapshot;version=1`],
+)
+
+#proposal("CRDT-SVC-3")[
+  The delta exchange endpoint #strong[MUST] support these requests:
+
+  - `GET` returns the hello of the service.
+  - `POST` of a hello returns envelopes that the service holds and the frontier in the hello does not
+    contain. The service #strong[MAY] return a part of them; the client repeats the request with its new
+    frontier until the frontier contains that of the service. If an envelope needed for this has been
+    pruned, the service #strong[MUST] answer 303 with the location of a snapshot that covers it.
+  - `POST` of one envelope submits it. The service #strong[MUST] answer 204 after it has committed the
+    envelope to its journal, and also when it already holds the same bytes. It #strong[MUST] answer 409
+    when the epoch is not current, when it holds other bytes for the same envelope identity, or when
+    `removes` names a dot that is not in its causal context yet, 403 when the client is not authorised
+    (`CRDT-SVC-4`, `CRDT-SVC-5`), and 400 for any other validation failure. A 409 response
+    #strong[MUST] have a problem details body #cite("RFC9457") whose `type` is, in the order of the three
+    causes, `epoch-not-current`, `envelope-conflict` or `unknown-dot` in the `crdt:` namespace. The client
+    changes its epoch, reports the conflict, or retries after the earlier envelope.
+
+  Envelopes and snapshots #strong[MUST] be transferred as their exact canonical bytes.
+]
+
+#proposal("CRDT-SVC-4")[
+  Envelopes, frontiers and snapshots describe the whole dataset, including graphs that a query by the
+  same client would not show. A service with access control #strong[MUST] answer a request only if the
+  client has a permission to replicate the dataset. That permission #strong[MUST] be granted explicitly
+  and #strong[MUST NOT] be derived from the graphs the client can read when it makes the request. It
+  lets its holder read every graph, including those that access control otherwise hides, and whoever
+  grants it #strong[MUST] be told so. Any other client #strong[MUST] receive 403.
+]
+
+#proposal("CRDT-SVC-5")[
+  A service #strong[MUST] accept an envelope only if all of these hold, and answer 403 otherwise:
+
+  - the client is allowed to change every graph named in `adds` and `removes`;
+  - the service has assigned the envelope's origin to that client;
+  - the replica of every dot in `adds` is that origin; and
+  - no dot in `removes` is live at the service under another quad.
+
+  A dot in `removes` that is not in the service's causal context is a matter of order, not of permission.
+  The service #strong[MUST NOT] accept the envelope either, but answers 409, so that the client can retry
+  after the earlier envelope.
+]
+
+The effect of a removal comes from its dots, not from the graph it names. The last two rules therefore
+stop a client from removing data in a graph it may not change, or data that does not exist yet.
+
+Whoever holds the permission also sees quads that were removed, until the envelopes that contain them are
+pruned. A client cannot submit another replica's envelope, so writes that a lost device had not submitted
+stay lost.
+
+#proposal("CRDT-SVC-6")[
+  Queries #strong[MUST] be answered from the materialised dataset of the service's own replica. If the
+  service accepts SPARQL Update for the dataset, it #strong[MUST] act as a conforming origin-evaluator and
+  #strong[MUST] refuse with a 4xx status every update form outside `CRDT-SCOPE-1`. A successful response
+  #strong[MUST NOT] state or imply that another replica has applied the change.
+]
+
+== Use with SPARQL query over Solid storage <sec-service-solid>
+
+#cite("SOLID-SPARQL-QUERY") defines a read-only query service whose dataset has one named graph for each
+RDF resource that the requester may read, and an empty default graph.
+
+#proposal("CRDT-SVC-7")[
+  When the feature is offered by such a service, the replicated dataset #strong[MUST] be the full set of
+  these named graphs, and an envelope or snapshot with a quad in the default graph #strong[MUST] be
+  rejected. Because that specification is read-only, its services #strong[MUST] refuse the submission of
+  envelopes with 403 unless a separate specification for updates authorises it. The rules on disclosure
+  in service descriptions of that specification apply to the properties of `CRDT-SVC-2`.
+]
+
+Blank nodes of the resources appear in query results as Skolem IRIs (`CRDT-BNODE-2`), which a service
+without the feature would return as blank nodes. The IRIs contain the replica identifier of their origin.
 
 = References
 
@@ -883,6 +1013,20 @@ necessary for claiming a class, not sufficient.
   ("SPARQL11-UPDATE", [Gearon, P.; Passant, A.; Polleres, A. (eds.) #emph[SPARQL 1.1
     Update]. W3C Recommendation, 21 March 2013.
     https://www.w3.org/TR/sparql11-update/.]),
+  ("SPARQL11-PROTOCOL", [Feigenbaum, L.; Williams, G. T.; Clark, K. G.; Torres, E. (eds.) #emph[SPARQL
+    1.1 Protocol]. W3C Recommendation, 21 March 2013.
+    https://www.w3.org/TR/2013/REC-sparql11-protocol-20130321/.]),
+  ("SPARQL11-SERVICE-DESCRIPTION", [Williams, G. T. (ed.) #emph[SPARQL 1.1 Service Description]. W3C
+    Recommendation, 21 March 2013.
+    https://www.w3.org/TR/2013/REC-sparql11-service-description-20130321/.]),
+  ("SOLID-SPARQL-QUERY", [Wright, J. (ed.) #emph[Access-Controlled SPARQL Query over a Solid Pod].
+    Editor's Draft, consulted 24 December 2026. https://jeswr.github.io/solid-sparql-query/.]),
+  ("E2EE-SPARQL", [Wright, J. #emph[E2EE-SPARQL: Querying End-to-End Encrypted RDF on the Client].
+    Unofficial Proposal Draft, the sparq project. `site/specs/e2ee-sparql.typ`.]),
+  ("RFC7464", [Williams, N. #emph[JavaScript Object Notation (JSON) Text Sequences]. RFC 7464, IETF,
+    February 2015. https://www.rfc-editor.org/rfc/rfc7464.]),
+  ("RFC9457", [Nottingham, M.; Wilde, E.; Dalal, S. #emph[Problem Details for HTTP APIs]. RFC 9457,
+    IETF, July 2023. https://www.rfc-editor.org/rfc/rfc9457.]),
   ("SUSET", [Ibáñez, L. D.; Skaf-Molli, H.; Molli, P.; Corby, O. #emph[Live Linked Data:
     Synchronising Semantic Stores with Commutative Replicated Data Types]. International
     Journal of Metadata, Semantics and Ontologies 8(2), 119–133, 2013.
