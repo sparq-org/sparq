@@ -752,7 +752,9 @@ let rows = sparq_engine::query_prepared(&graph, &prepared)?;
   `pruned_inclusion`, `pruned_disjoint` and `skipped_axioms`.
 - **Extraction.** Ignore domain and range declarations on an `owl:AnnotationProperty`
   and subproperty axioms with one on either side, unless the property also has an
-  object or datatype property declaration. Multiple distinct `owl:onProperty` values
+  object or datatype property declaration. If a declared object or datatype property
+  is a subproperty of an annotation-only property, the ignored axiom counts once
+  toward `skipped_axioms`. Multiple distinct `owl:onProperty` values
   or fillers of the same kind make each axiom using the restriction a counted skip.
 - **Consistency.** `TBox::fully_captured()` checks `skipped == 0 && unrecognised_schema == 0`.
   This covers classification of the schema triples, including unrecognised declarations

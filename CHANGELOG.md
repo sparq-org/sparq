@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DataFacts` to prune impossible or redundant disjuncts and inspect the counts.
   QL requires another atom on each `owl:Thing` subject in its branch, ignores annotation-only
   domain, range and subproperty axioms, and skips axioms using ambiguous restrictions.
+  A declared object or datatype subproperty of an annotation-only property now
+  counts as a skipped axiom and triggers the CLI note.
   Rewriting stops at 100,000 distinct CQs per query. Indexed consistency checks apply
   that limit separately to each violation query.
 
