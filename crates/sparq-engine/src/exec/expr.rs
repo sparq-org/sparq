@@ -7,6 +7,16 @@ use super::*;
 /// skipped; otherwise the scalar row path (`apply_filter_scalar`) runs verbatim. When the
 /// feature is OFF this compiles to exactly the scalar body — byte-identical, zero overhead.
 pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, expr: &Expression) -> Result<(), String> {
+    apply_filter_block(graph, local, b, expr, false)
+}
+
+pub(super) fn apply_filter_block(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    expr: &Expression,
+    parallel_tail: bool,
+) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     if exists_join::try_filter(graph, local, b, expr)? {
         return Ok(());
@@ -26,7 +36,7 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
             return Ok(());
         }
     }
-    apply_filter_scalar(graph, local, b, expr)
+    apply_filter_scalar_block(graph, local, b, expr, parallel_tail)
 }
 
 /// Both capped and full BGP evaluation can consume every filter in
@@ -500,7 +510,18 @@ pub(super) fn with_idfast_nonlit_cols<R>(cols: FxHashSet<usize>, f: impl FnOnce(
     f()
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bindings, expr: &Expression) -> Result<(), String> {
+    apply_filter_scalar_block(graph, local, b, expr, false)
+}
+
+fn apply_filter_scalar_block(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    expr: &Expression,
+    _parallel_tail: bool,
+) -> Result<(), String> {
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
     #[cfg_attr(not(feature = "id-filter-fastpath"), allow(unused_mut))]
     let mut compiled = compile_expr(expr, b, local);
@@ -523,7 +544,9 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
     #[cfg(feature = "scalar-program")]
     let compiled = scalar_program::compile(graph, &compiled, b.rows.len());
     #[cfg(feature = "parallel")]
-    let keep: Vec<bool> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    let keep: Vec<bool> = if (_parallel_tail || b.rows.len() >= PAR_THRESHOLD)
+        && !budget::evaluation_capacity_active()
+    {
         use rayon::prelude::*;
         let state = WorkerState::capture();
         let keep = b

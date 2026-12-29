@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Indexed GeoSPARQL joins** use an installed spatial provider for common-point
   relations and bounded metric distances between disconnected groups. The provider
   bounds its tree walk by the target layer size. If the provider declines after
-  evaluation, the join reuses the groups it already scanned. The exact
-  FILTER checks candidates and every pair involving an unindexed value.
+  evaluation, the join reuses the groups it already scanned. Mandatory
+  filters can prune rows as soon as their variables are bound. The exact
+  spatial predicate checks surviving candidates, including pairs with
+  unindexed values.
   `GeoIndex::build_with_predicates` lets layers keep their own serialization
   predicates. Existing providers can decline the new operation by default (#2756).
 

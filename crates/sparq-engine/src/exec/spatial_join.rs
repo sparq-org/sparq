@@ -10,7 +10,8 @@
 //! abort or observe how often they run. Leave captured bindings, checked
 //! operands and proof traces to the ordinary plan. Under these conditions
 //! skipping a non-match and moving a local filter cannot change an answer or
-//! hide a query error. The original residual filters still judge every pair.
+//! hide a query error. A conjunction passes only when every operand is
+//! true, so the same guards let each conjunct run as its inputs arrive.
 
 use super::*;
 use crate::{SpatialJoinQuery, SpatialJoinRelation, SpatialProvider};
@@ -18,10 +19,13 @@ use spargebra::algebra::Function;
 use std::sync::Arc;
 
 const PROBE_BATCH: usize = 64;
+const GROUP: usize = 12;
 const HIT_BATCH: usize = 64 * 1024;
 const INITIAL_FILTER_BATCH: usize = 1024;
 #[cfg(feature = "parallel")]
 const MAX_FILTER_BATCH: usize = PAR_THRESHOLD.next_power_of_two();
+#[cfg(not(feature = "parallel"))]
+const MAX_FILTER_BATCH: usize = INITIAL_FILTER_BATCH;
 
 #[derive(Clone, Copy)]
 struct Edge<'a> {
@@ -156,8 +160,13 @@ pub(crate) fn plan<'a>(
     }
     let (groups, residual) = if mixed {
         (layout.split(patterns, &[]).0, filters.to_vec())
-    } else {
+    } else if budget::working_set_limited() {
+        // Moving a local conjunct can change which candidate first
+        // satisfies LIMIT and how many rows the query must pay for.
         layout.split(patterns, filters)
+    } else {
+        let conjuncts: Vec<_> = filters.iter().flat_map(top_conjuncts).cloned().collect();
+        layout.split(patterns, &conjuncts)
     };
     Some(Plan {
         groups,
@@ -245,29 +254,81 @@ fn execute(
         }
         parts[i] = Some(rows);
     }
+    let reorder = product_fits(parts.iter().flatten());
     let left = parts[plan.left].take().expect("left component");
     let right = parts[plan.right].take().expect("right component");
-    let mut remaining = parts.into_iter().flatten().peekable();
+    let mut remaining: Vec<_> = parts.into_iter().rev().flatten().collect();
+    let residual = if reorder && !remaining.is_empty() && budget::working_set_limited() {
+        plan.residual
+            .iter()
+            .flat_map(top_conjuncts)
+            .cloned()
+            .collect()
+    } else {
+        plan.residual
+    };
     let pair_vars = left.vars.iter().chain(&right.vars).cloned().collect();
-    let (pair_filters, later): (Vec<_>, Vec<_>) = plan
-        .residual
+    let (pair_filters, mut later): (Vec<_>, Vec<_>) = residual
         .into_iter()
         .partition(|f| filter_scope_ok(f, &pair_vars));
-    let pair_cap = if remaining.peek().is_none() {
+    let pair_cap = if remaining.is_empty() {
         cap
     } else {
         usize::MAX
     };
-    let mut out = JoinOutput::new(graph, local, &left, &right, &pair_filters, pair_cap);
-    out.join(index, &plan.indexed, plan.edge, &left, &right)?;
-    let mut joined = out.finish()?;
-    while let Some(next) = remaining.next() {
-        let (filters, cap) = if remaining.peek().is_none() {
-            (&later[..], cap)
+    let mut out = JoinOutput::new(
+        graph,
+        local,
+        &left,
+        &right,
+        &pair_filters,
+        pair_cap,
+        reorder,
+    );
+    let mut joined = if probe(index, &plan.indexed, plan.edge, &left, &right, &mut out)? {
+        trace::component_join("spatial");
+        out.finish()?
+    } else if reorder && !remaining.is_empty() && !later.is_empty() {
+        // No pairs emitted. A small third component can eliminate rows
+        // before the expensive product.
+        later.extend(pair_filters);
+        remaining.extend([left, right]);
+        remaining.sort_by_key(|part| std::cmp::Reverse(part.rows.len()));
+        remaining.pop().unwrap()
+    } else {
+        out.product(&left, &right)?;
+        out.finish()?
+    };
+    while !remaining.is_empty() {
+        let scope = |next: &Bindings| joined.vars.iter().chain(&next.vars).cloned().collect();
+        // Prefer a connected component so we can filter the product immediately.
+        let next = if !reorder || later.is_empty() {
+            remaining.pop().unwrap()
         } else {
-            (&[][..], usize::MAX)
+            let position = remaining
+                .iter()
+                .rposition(|part| {
+                    let vars = scope(part);
+                    later.iter().any(|f| filter_scope_ok(f, &vars))
+                })
+                .unwrap_or(remaining.len() - 1);
+            remaining.remove(position)
         };
-        let mut out = JoinOutput::new(graph, local, &joined, &next, filters, cap);
+        let vars = scope(&next);
+        let last = remaining.is_empty();
+        let (filters, rest): (Vec<_>, Vec<_>) = later
+            .into_iter()
+            .partition(|f| last || (reorder && filter_scope_ok(f, &vars)));
+        later = rest;
+        let mut out = JoinOutput::new(
+            graph,
+            local,
+            &joined,
+            &next,
+            &filters,
+            if last { cap } else { usize::MAX },
+            reorder,
+        );
         out.product(&joined, &next)?;
         joined = out.finish()?;
     }
@@ -321,6 +382,13 @@ fn probe(
     right: &Bindings,
     out: &mut JoinOutput,
 ) -> Result<bool, String> {
+    // A handful of scans costs less than building, sorting and validating
+    // postings for a large layer. Do not forfeit pruning needed by a budget.
+    let (a, b) = (left.rows.len(), right.rows.len());
+    let few = a.min(b) <= PROBE_BATCH && a.max(b) >= 16_384 && out.reorder;
+    if few && a.min(b) <= 4 {
+        return Ok(false);
+    }
     let (Some(lc), Some(rc)) = (left.col(edge.a), right.col(edge.b)) else {
         return Ok(false);
     };
@@ -358,6 +426,7 @@ fn probe(
     } else {
         1
     };
+    let check_density = few && out.cap == usize::MAX;
     let mut push = |l: &Row, r: &Row| {
         if reverse {
             out.push(r, l)
@@ -368,7 +437,6 @@ fn probe(
     // A target can occur in several overlapping windows. Keep a bit per
     // probe so we visit it once per small group and the exact filter can
     // reuse both operands. Repeated provider hits set the same bit.
-    const GROUP: usize = 12;
     let mut masks = FxHashMap::<Id, u16>::default();
     for start in (0..query.probes.len()).step_by(batch_size) {
         budget::check(0)?;
@@ -377,8 +445,13 @@ fn probe(
             .join_candidates(&query, batch.clone())
             .filter(|v| v.len() == batch.len());
         budget::check(0)?;
-        if start == 0 && hits.is_none() {
-            return Ok(false);
+        if start == 0 {
+            let Some(first) = &hits else { return Ok(false) };
+            // With few probes left and no pruning so far, crossing the
+            // inputs saves further tree walks. The exact filter still runs.
+            if check_density && first.iter().all(|row| row.len() == query.targets.len()) {
+                return Ok(false);
+            }
         }
         let ids = &query.probes[batch];
         for (group, chunk) in ids.chunks(GROUP).enumerate() {
@@ -435,6 +508,21 @@ fn probe(
     Ok(true)
 }
 
+// Changing the order can change how many candidates precede a LIMIT
+// match. Keep the charged order unless every intermediate product fits.
+fn product_fits<'a>(parts: impl Iterator<Item = &'a Bindings>) -> bool {
+    if !budget::working_set_limited() {
+        return true;
+    }
+    let mut rows = 1usize;
+    let mut width = 0;
+    for part in parts {
+        rows = rows.saturating_mul(part.rows.len());
+        width += part.vars.len();
+    }
+    budget::fits(rows, width)
+}
+
 /// Each join charges its cumulative candidates at its output width, including
 /// rejected rows. Only survivors and one filter block need to stay in memory.
 struct JoinOutput<'a> {
@@ -446,6 +534,7 @@ struct JoinOutput<'a> {
     kept: Vec<Row>,
     pairs: usize,
     limited: bool,
+    reorder: bool,
     filter_batch: usize,
 }
 
@@ -457,6 +546,7 @@ impl<'a> JoinOutput<'a> {
         right: &Bindings,
         filters: &'a [Expression],
         cap: usize,
+        reorder: bool,
     ) -> Self {
         let vars = left.vars.iter().chain(&right.vars).cloned().collect();
         Self {
@@ -468,40 +558,29 @@ impl<'a> JoinOutput<'a> {
             kept: vec![],
             pairs: 0,
             limited: budget::working_set_limited(),
-            filter_batch: INITIAL_FILTER_BATCH,
-        }
-    }
-
-    fn join(
-        &mut self,
-        index: &dyn SpatialProvider,
-        indexed: &FxHashSet<Id>,
-        edge: Edge,
-        left: &Bindings,
-        right: &Bindings,
-    ) -> Result<(), String> {
-        if probe(index, indexed, edge, left, right, self)? {
-            trace::component_join("spatial");
-            Ok(())
-        } else {
-            self.product(left, right)
+            reorder,
+            filter_batch: if cap == usize::MAX {
+                MAX_FILTER_BATCH
+            } else {
+                cap.min(INITIAL_FILTER_BATCH)
+            },
         }
     }
 
     fn product(&mut self, left: &Bindings, right: &Bindings) -> Result<(), String> {
-        // On a decline the exact number of pairs is known. Avoid a serial
-        // warm-up and split evenly so the last block can use workers too.
-        #[cfg(feature = "parallel")]
-        if self.cap == usize::MAX && !budget::active() {
-            let n = left.rows.len().saturating_mul(right.rows.len());
-            if n >= PAR_THRESHOLD {
-                self.filter_batch = n.div_ceil(n.div_ceil(MAX_FILTER_BATCH)).max(PAR_THRESHOLD);
-            }
-        }
-        for l in &left.rows {
+        // Reuse parsed operands across nearby pairs, as in probe().
+        // Keep capped products in their original order.
+        let group = if self.reorder && self.cap == usize::MAX {
+            GROUP
+        } else {
+            1
+        };
+        for chunk in left.rows.chunks(group) {
             for r in &right.rows {
-                if self.push(l, r)? {
-                    return Ok(());
+                for l in chunk {
+                    if self.push(l, r)? {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -510,21 +589,30 @@ impl<'a> JoinOutput<'a> {
 
     /// Return true once enough rows have passed every residual filter.
     fn push(&mut self, left: &Row, right: &Row) -> Result<bool, String> {
-        self.pairs = self.pairs.saturating_add(1);
-        if self.limited && !budget::fits(self.pairs, self.pending.vars.len()) {
-            budget::check_with_width(self.pairs, self.pending.vars.len())?;
+        let pairs = self.pairs.saturating_add(1);
+        if self.limited && !budget::fits(pairs, self.pending.vars.len()) {
+            // A pending match may already satisfy LIMIT within this budget.
+            if self.cap != usize::MAX {
+                self.flush()?;
+                if self.kept.len() >= self.cap {
+                    return Ok(true);
+                }
+            }
+            budget::check_with_width(pairs, self.pending.vars.len())?;
         }
+        self.pairs = pairs;
         let mut row = left.clone();
         row.extend_from_slice(right);
         self.pending.rows.push(row);
-        if self.pending.rows.len() >= self.filter_batch.min(self.cap - self.kept.len()) {
+        if self.pending.rows.len() >= self.filter_batch {
             self.flush()?;
-            // Let sustained work reach the parallel FILTER path. Keep short
-            // blocks for LIMIT and working-set checks.
-            #[cfg(feature = "parallel")]
-            if self.cap == usize::MAX && !self.limited && self.filter_batch < PAR_THRESHOLD {
-                self.filter_batch = (2 * self.filter_batch).min(MAX_FILTER_BATCH);
-            }
+            // Start LIMIT and ASK with just the requested rows. After a
+            // short run of misses skip the serial ramp to the worker size.
+            self.filter_batch = if self.filter_batch < INITIAL_FILTER_BATCH {
+                (2 * self.filter_batch).min(MAX_FILTER_BATCH)
+            } else {
+                MAX_FILTER_BATCH
+            };
         }
         Ok(self.kept.len() >= self.cap)
     }
@@ -535,8 +623,16 @@ impl<'a> JoinOutput<'a> {
             if self.pending.rows.is_empty() {
                 break;
             }
-            apply_filter(self.graph, self.local, &mut self.pending, f)?;
+            // The threshold applies to the join, even when a short
+            // final block remains. Avoid dispatch for tiny tails.
+            #[cfg(feature = "parallel")]
+            let parallel_tail =
+                self.pairs >= PAR_THRESHOLD && self.pending.rows.len() >= INITIAL_FILTER_BATCH;
+            #[cfg(not(feature = "parallel"))]
+            let parallel_tail = false;
+            apply_filter_block(self.graph, self.local, &mut self.pending, f, parallel_tail)?;
         }
+        self.pending.rows.truncate(self.cap - self.kept.len());
         if self.pending.rows.is_empty() {
             return Ok(());
         }
@@ -598,8 +694,20 @@ pub(super) fn try_paths(
     }
     let l = eval_graph_pattern(graph, local, left)?;
     let r = eval_graph_pattern(graph, local, right)?;
-    let mut out = JoinOutput::new(graph, local, &l, &r, std::slice::from_ref(expr), usize::MAX);
-    out.join(index, &indexed, edge, &l, &r)?;
+    let mut out = JoinOutput::new(
+        graph,
+        local,
+        &l,
+        &r,
+        std::slice::from_ref(expr),
+        usize::MAX,
+        product_fits([&l, &r].into_iter()),
+    );
+    if probe(index, &indexed, edge, &l, &r, &mut out)? {
+        trace::component_join("spatial");
+    } else {
+        out.product(&l, &r)?;
+    }
     out.finish().map(Some)
 }
 

@@ -821,7 +821,7 @@ impl GeoIndex {
         let mut hits = Vec::new();
         // Small layers can ignore unrelated entries altogether. Otherwise
         // stop the walk at the cost of one pass over the target layer.
-        if sorted && targets.len() > self.len() / 8 {
+        if sorted && targets.len() > 64 {
             let mut remaining = targets.len();
             let complete = window.visit(self.tree.root(), &mut remaining, &mut |item| {
                 let e = self.entry_at(item);
@@ -1012,6 +1012,11 @@ mod indexed_ids_tests {
         };
         let all = line.unwrap();
         assert_eq!(run(all, &points[..5]), (points[..5].to_vec(), 0, 5));
+        // A selective layer below one eighth of the tree still uses it.
+        let (hits, visits, direct) = run(points[0], &points[..256]);
+        assert_eq!(hits, [points[0]]);
+        assert!((1..256).contains(&visits));
+        assert_eq!(direct, 0);
         // A dense window exhausts the tree allowance, including branches.
         let targets = &points[..1024];
         assert_eq!(run(all, targets), (targets.to_vec(), 1024, 1024));

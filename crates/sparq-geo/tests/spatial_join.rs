@@ -158,7 +158,7 @@ impl SpatialProvider for Observed {
             return Some(hits);
         }
         for row in &hits {
-            assert!(row.iter().all(|id| q.targets.contains(id)));
+            assert!(row.iter().all(|id| q.targets.binary_search(id).is_ok()));
             assert_eq!(row.iter().collect::<FxHashSet<_>>().len(), row.len());
         }
         self.calls.lock().unwrap().push(Batch {
@@ -741,7 +741,7 @@ fn dense_filters_reach_workers_and_limit_does_not_probe_ahead() {
     let result = run(&q.replace("?l ?r", "(COUNT(*) AS ?n)"));
     assert_eq!(result.rows, [vec![Some(Literal::from(131072).into())]]);
     assert_eq!(calls.swap(0, Ordering::Relaxed), 131072);
-    assert!(worker.swap(0, Ordering::Relaxed) > 0);
+    assert_eq!(worker.swap(0, Ordering::Relaxed), 131072);
     let batches = index.batches();
     assert_eq!(batches.len(), 2, "only the target layer sets the bound");
     assert_eq!(batches.iter().map(|b| b.range.len()).sum::<usize>(), 128);
@@ -757,6 +757,183 @@ fn dense_filters_reach_workers_and_limit_does_not_probe_ahead() {
     assert_eq!(fallback.rows, result.rows);
     assert_eq!(calls.load(Ordering::Relaxed), 131072);
     assert_eq!(worker.load(Ordering::Relaxed), 131072);
+}
+
+#[test]
+fn misses_keep_the_filter_on_workers() {
+    // The point is inside the box but off the diagonal. The last block
+    // has fewer than 50,000 rows even without a cap.
+    let g = layers(
+        &[("LINESTRING(0 0,2 2)", true); 100],
+        &[("POINT(0 1)", true); 1024],
+    );
+    let pairs = 102400;
+    let caller = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let workers = Arc::new(AtomicUsize::new(0));
+    let (all, parallel) = (calls.clone(), workers.clone());
+    let mut reg = FunctionRegistry::new();
+    reg.register(format!("{}sfIntersects", vocab::GEOF_NS), move |_| {
+        all.fetch_add(1, Ordering::Relaxed);
+        if std::thread::current().id() != caller {
+            parallel.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Literal::from(false).into())
+    });
+    let q = select(INTERSECTS);
+    let ask = format!("{PREFIX} ASK {{ {PATTERNS} FILTER({INTERSECTS}) }}");
+    for action in [Action::Normal, Action::Decline] {
+        let index = Observed::new(GeoIndex::build(&g), action);
+        for (query, rows, bytes, capped) in [
+            (q.clone(), None, None, false),
+            (q.clone(), Some(pairs), None, false),
+            (q.clone(), None, Some(pairs * 4 * size_of::<Id>()), false),
+            (ask.clone(), None, None, true),
+            (format!("{q} LIMIT 1"), None, None, true),
+        ] {
+            let budget = QueryBudget {
+                max_rows: rows,
+                max_bytes: bytes,
+                ..QueryBudget::unlimited()
+            };
+            let result = with_functions(&reg, || {
+                with_spatial_index(index.clone(), || query_with_budget(&g, &query, &budget))
+            })
+            .unwrap();
+            assert!(result.rows.is_empty());
+            assert_eq!(index.batches().len(), 1);
+            assert_eq!(calls.swap(0, Ordering::Relaxed), pairs);
+            let on_workers = workers.swap(0, Ordering::Relaxed);
+            if capped {
+                assert!(on_workers * 100 >= 98 * pairs, "{query}: {on_workers}");
+            } else {
+                assert_eq!(on_workers, pairs, "{query}");
+            }
+        }
+    }
+}
+
+#[test]
+fn one_probe_skips_large_postings_and_filters_in_parallel() {
+    let g = layers(&[("POINT(0 0)", true)], &[("POINT(0 0)", true); 60000]);
+    let index = Observed::on(&g);
+    let caller = std::thread::current().id();
+    let workers = Arc::new(AtomicUsize::new(0));
+    let parallel = workers.clone();
+    let mut reg = FunctionRegistry::new();
+    reg.register(format!("{}sfIntersects", vocab::GEOF_NS), move |_| {
+        if std::thread::current().id() != caller {
+            parallel.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Literal::from(true).into())
+    });
+    let q = select(INTERSECTS).replace("?l ?r", "(COUNT(*) AS ?n)");
+    let result =
+        with_functions(&reg, || with_spatial_index(index.clone(), || query(&g, &q))).unwrap();
+    assert_eq!(result.rows, [vec![Some(Literal::from(60000).into())]]);
+    assert_eq!(workers.load(Ordering::Relaxed), 60000);
+    assert!(index.batches().is_empty());
+}
+
+#[test]
+fn a_dense_first_batch_can_only_switch_to_a_product_that_fits() {
+    // Four probes fill the first reply. The last one misses every point.
+    let lines = [
+        ("LINESTRING(-1 0,1 0)", true),
+        ("LINESTRING(-2 0,1 0)", true),
+        ("LINESTRING(-3 0,1 0)", true),
+        ("LINESTRING(-4 0,1 0)", true),
+        ("LINESTRING(-5 1,1 1)", true),
+    ];
+    let points: Vec<_> = (0..16384).map(|i| format!("POINT(0.{i:05} 0)")).collect();
+    let g = layers(
+        &lines,
+        &points
+            .iter()
+            .map(|s| (s.as_str(), true))
+            .collect::<Vec<_>>(),
+    );
+    let index = Observed::on(&g);
+    let q = select(INTERSECTS).replace("?l ?r", "(COUNT(*) AS ?n)");
+    for (limit, batches) in [(None, 1), (Some(65536), 2)] {
+        let budget = QueryBudget {
+            max_rows: limit,
+            ..QueryBudget::unlimited()
+        };
+        let result = with_functions(&geof_registry(), || {
+            with_spatial_index(index.clone(), || query_with_budget(&g, &q, &budget))
+        })
+        .unwrap();
+        assert_eq!(result.rows, [vec![Some(Literal::from(65536).into())]]);
+        assert_eq!(index.batches().len(), batches);
+    }
+}
+
+#[test]
+fn capped_join_checks_pending_rows_at_the_budget_boundary() {
+    let g = layers(
+        &[("POINT(0 0)", true); 2],
+        &[("POINT(1 1)", true), ("POINT(0 0)", true)],
+    );
+    let q = format!("{} LIMIT 1", select(INTERSECTS));
+    let index = Observed::new(GeoIndex::build(&g), Action::Decline);
+    for limit in [
+        QueryBudget {
+            max_rows: Some(2),
+            ..QueryBudget::unlimited()
+        },
+        QueryBudget {
+            max_bytes: Some(2 * size_of::<[Id; 4]>()),
+            ..QueryBudget::unlimited()
+        },
+    ] {
+        let result = with_functions(&geof_registry(), || {
+            with_spatial_index(index.clone(), || query_with_budget(&g, &q, &limit))
+        })
+        .unwrap();
+        assert_eq!(
+            result.rows,
+            [vec![Some(iri("urn:left0")), Some(iri("urn:right1"))]]
+        );
+        assert_eq!(index.batches().len(), 1);
+    }
+}
+
+#[test]
+fn declined_join_prunes_with_the_third_component_first() {
+    let mut g = layers(&[("POINT(0 0)", true); 9], &[("POINT(0 0)", true); 9]);
+    let scores: Vec<_> = (0..9)
+        .map(|i| {
+            [
+                iri(&format!("urn:left{i}")),
+                iri("urn:score"),
+                Literal::from(i).into(),
+            ]
+        })
+        .collect();
+    g.apply_delta(&scores, &[]).unwrap();
+    let q = format!(
+        "{PREFIX} SELECT ?l ?r ?n WHERE {{ {PATTERNS} ?l <urn:score> ?v . ?s <urn:third> ?n .
+        FILTER({INTERSECTS}) FILTER(?v < ?n) }}"
+    );
+    let expected = with_functions(&geof_registry(), || bag(query(&g, &q))).unwrap();
+    let index = Observed::new(GeoIndex::build(&g), Action::Decline);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let mut reg = geof_registry();
+    let name = format!("{}sfIntersects", vocab::GEOF_NS);
+    let exact = reg.get(&name).unwrap().clone();
+    reg.register(name, move |args| {
+        count.fetch_add(1, Ordering::Relaxed);
+        exact(args)
+    });
+    let actual = with_functions(&reg, || {
+        with_spatial_index(index.clone(), || bag(query(&g, &q)))
+    })
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(index.batches().len(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), (1 + 2 + 3) * 9);
 }
 
 #[test]
