@@ -740,6 +740,10 @@ criteria = "safe-to-deploy"
 notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), constant-time utilities. No imported source audit. Reassess on upgrade."
 
 [[exemptions.curve25519-dalek]]
+version = "4.1.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.curve25519-dalek]]
 version = "4.1.4"
 criteria = "safe-to-deploy"
 notes = "The registry release carries the AVX-512 fix. This exemption covers the locked backport only. Exact-version exemption pending source review (#7756)."
@@ -1954,6 +1958,10 @@ criteria = "safe-to-deploy"
 notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): shared perfect-hash functions. Offline screening verified the crates.io archive against Cargo.lock (SHA256 c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.pin-project-lite]]
+version = "0.2.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.pin-project-lite]]
 version = "0.2.19"
 criteria = "safe-to-deploy"
 
@@ -2362,6 +2370,15 @@ version = "4.1.0"
 criteria = "safe-to-run"
 
 [[exemptions.rustix]]
+version = "1.1.4"
+criteria = "safe-to-deploy"
+notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190. Syscall wrappers and tempfile filesystem operations are runtime ownership/FFI/security boundaries with a build script. Preserve Linux/Unix/Windows paths rather than treating this as build-only code. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.rustix]]
+version = "1.1.4"
+criteria = "safe-to-run"
+
+[[exemptions.rustix]]
 version = "1.1.6"
 criteria = "safe-to-deploy"
 notes = "File system dependency of the root, evaluator and proof-methods graphs. This release includes the extended attribute fix. Exact-version exemption pending source review (#7756)."
@@ -2478,6 +2495,10 @@ criteria = "safe-to-deploy"
 notes = "Opt-in sparq-arrow Parquet dependency closure; explicit review backlog exemption for PR #2196 [GPT-5.6]"
 
 [[exemptions.serde]]
+version = "1.0.229"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
 
@@ -2496,12 +2517,29 @@ criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
 
 [[exemptions.serde_core]]
+version = "1.0.229"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde_core]]
 version = "1.0.230"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde_derive]]
+version = "1.0.229"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_derive]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
+
+[[exemptions.serde_json]]
+version = "1.0.151"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde_json]]
+version = "1.0.151"
+criteria = "safe-to-deploy"
+notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14. Host and guest JSON parsing/serialization bind request/result data. The resolved unbounded_depth feature must stay visible: feature presence alone does not disable recursion checks, and accepting this entry does not waive framing/depth limits at callers. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
 [[exemptions.serde_json]]
 version = "1.0.157"
