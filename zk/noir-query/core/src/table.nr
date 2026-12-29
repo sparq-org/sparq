@@ -97,12 +97,17 @@ pub fn check_table<let R: u32, let V: u32>(table: Table<R, V>) {
 
 /// A cell in five fields. The types of the small ones bound them, so that
 /// their sum determines each of them.
-fn packed(cell: TermCell) -> [Field; 5] {
+pub(crate) fn packed(cell: TermCell) -> [Field; 5] {
     [
         cell.bound as Field + cell.kind as Field * 0x2 + cell.key_class as Field * 0x200
             + cell.scope as Field * 0x20000,
         cell.enc, cell.key, cell.dt, cell.lang,
     ]
+}
+
+/// What same_term compares, in two fields.
+pub(crate) fn identity(cell: TermCell) -> [Field; 2] {
+    [cell.enc, cell.bound as Field * 0x10000000000 + cell.kind as Field * 0x100000000 + cell.scope as Field]
 }
 
 /// For each output row the position of an input row, or A for none.
@@ -112,7 +117,7 @@ pub(crate) struct Positions<let A: u32, let R: u32> {
     at: [u16; R],
     hits: [[bool; A]; R],
 }
-fn small<let A: u32, let R: u32>() -> bool { A * R <= 3 * (A + R) }
+pub(crate) fn small<let A: u32, let R: u32>() -> bool { A * R <= 3 * (A + R) }
 
 pub(crate) fn positions<let A: u32, let R: u32>(at: [u16; R]) -> Positions<A, R> {
     std::static_assert(A < 0x4000, "table positions");
@@ -164,7 +169,7 @@ fn assert_payload<let A: u32, let R: u32, let V: u32>(
     }
 }
 
-/// The rows at the given positions, all of which are below A.
+/// The rows at the given positions, and an unbound one for none.
 pub(crate) fn rows_at<let A: u32, let R: u32, let V: u32>(
     rows: [[TermCell; V]; A], at: Positions<A, R>,
 ) -> [[TermCell; V]; R] {
@@ -176,7 +181,9 @@ pub(crate) fn rows_at<let A: u32, let R: u32, let V: u32>(
 
 unconstrained fn gather<let A: u32, let R: u32, let V: u32>(
     rows: [[TermCell; V]; A], at: [u16; R],
-) -> [[TermCell; V]; R] { at.map(|i: u16| rows[i as u32]) }
+) -> [[TermCell; V]; R] {
+    at.map(|i: u16| if i as u32 < A { rows[i as u32] } else { [unbound(); V] })
+}
 
 // Refuse unless a < b for two positions, where required.
 fn assert_rising(a: u16, b: u16, required: bool) {

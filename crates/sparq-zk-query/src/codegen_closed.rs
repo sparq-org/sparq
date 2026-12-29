@@ -1100,7 +1100,6 @@ fn group_source(
         "    let groups_{i} = {group}::partitions(t{input}, t{i}, {columns});"
     )
     .unwrap();
-    let mut per_group = String::new();
     let mut shared = BTreeMap::new();
     let mut extrema = BTreeMap::new();
     let mut results = Vec::new();
@@ -1115,13 +1114,11 @@ fn group_source(
         if id == m {
             writeln!(
                 out,
-                "    let {selection} = {group}::members(t{input}, {columns}, {spec});"
+                "    let {selection} = {group}::members(t{input}, groups_{i}, {spec});"
             )
             .unwrap();
             if a.total() {
                 writeln!(out, "    let {value} = core::ops_number::accumulate(number_{i}_{c}, {selection}, groups_{i});").unwrap();
-            } else if !a.lexical {
-                writeln!(per_group, "        let group_{selection} = {group}::in_group({selection}, groups_{i}[g]);").unwrap();
             }
         }
         results.push(if a.total() {
@@ -1139,11 +1136,13 @@ fn group_source(
             });
             format!("{result}[g]")
         } else {
-            format!("{group}::count_or_sample(t{input}, group_{selection}, {spec})")
+            let function = if a.kind == K::Sample { "samples" } else { "counts" };
+            let name = format!("value_{i}_{m}");
+            writeln!(out, "    let {name} = {group}::{function}(t{input}, groups_{i}, {selection}, {spec});").unwrap();
+            format!("{name}[g]")
         });
     }
     writeln!(out, "    {group}::check_promoted(t{i}, {columns}, |g| {{").unwrap();
-    out.push_str(&per_group);
     writeln!(out, "        {}", array(results)).unwrap();
     writeln!(out, "    }});").unwrap();
 }

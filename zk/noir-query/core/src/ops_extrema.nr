@@ -58,32 +58,25 @@ pub fn joined<let A: u32, let R: u32, let W: u32, let L: u32, let D: u32, let G:
     crate::ops_lexical::gather(source, read(source, order, len), std::mem::zeroed(), table, column, pairs, side).1
 }
 
-// Visit each occurrence in canonical input order. On a complete tie MIN
-// retains the first occurrence and MAX takes the last one. MAX ignores an
-// unbound or failed operand, which leaves MIN without a value.
+// On a complete tie MIN returns the first occurrence and MAX the last one. MAX
+// ignores an unbound or failed operand, which leaves MIN without a value. So
+// an unbound operand is the least of all.
 pub fn extremum<let A: u32, let R: u32>(
     values: [Candidate; A], members: crate::ops_closed_group_plan::Members<A>,
-    groups: [[bool; A]; R], maximum: bool,
+    groups: crate::ops_closed_group_plan::Groups<A, R>, maximum: bool,
 ) -> [TermCell; R] {
-    let mut winners: [Candidate; R] = std::mem::zeroed();
-    let mut failed = [false; R];
+    // A rank is below A, which is below 2^14.
+    let mut merits = [0; A];
+    let mut rows = [[unbound()]; A];
     for i in 0..A {
-        let slot = crate::ops_closed_group_plan::destination(groups, i);
-        let current = winners[slot];
-        let next = values[i];
-        let before = next.rank < current.rank;
-        if members.selected[i] {
-            assert(!next.beyond, "calendar range");
-            if !next.cell.bound {
-                failed[slot] = true;
-            } else if !current.cell.bound | (before != maximum) {
-                winners[slot] = next;
-            }
-        }
+        let value = values[i];
+        assert(!(members.selected[i] & value.beyond), "calendar range");
+        let place = if value.cell.bound { value.rank as Field + 1 } else { 0 } * A as Field + i as Field;
+        let merit = if maximum { place + 1 } else { 0x20000000 - place };
+        merits[i] = members.selected[i] as Field * merit;
+        rows[i] = [value.cell];
     }
-    let mut result = [unbound(); R];
-    for g in 0..R { if maximum | !failed[g] { result[g] = winners[g].cell; } }
-    result
+    crate::table::rows_at(rows, groups.winners(merits)).map(|row: [TermCell; 1]| row[0])
 }
 
 #[test]
@@ -137,11 +130,7 @@ fn joined_extrema_preserve_occurrences_groups_and_ties() {
     let members = crate::ops_closed_group_plan::Members {
         selected: [true, true, true, true, false, false], errors: [false; 6],
     };
-    let groups = [
-        [true, true, false, false, true, false],
-        [false, false, true, true, false, false],
-        [false; 6],
-    ];
+    let groups = crate::ops_closed_group_plan::Groups::new([0, 0, 1, 1, 0, 3], 5);
     let low = extremum(values, members, groups, false);
     let high = extremum(values, members, groups, true);
     assert(crate::table::equal_row(low, [a, a, unbound()]));
@@ -167,7 +156,8 @@ fn beside_a_far_date(selected: bool) -> [TermCell; 1] {
         Candidate { cell: far.0, rank: 0, beyond: far.1 },
     ];
     let members = crate::ops_closed_group_plan::Members { selected: [true, selected], errors: [false; 2] };
-    let result = extremum(values, members, [[true, selected]], true);
+    let groups = crate::ops_closed_group_plan::Groups::new([0; 2], 2);
+    let result: [TermCell; 1] = extremum(values, members, groups, true);
     assert(crate::table::equal_cell(result[0], cell));
     result
 }

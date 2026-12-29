@@ -157,6 +157,27 @@ pub(crate) fn integer(negative: bool, magnitude: Field) -> TermCell {
     if magnitude == 0 { zero } else { computed }
 }
 
+/// The cells of numbers up to A, which count rows. A table of their terms is
+/// cheaper than one hash. It is fixed when the library is compiled.
+pub(crate) fn counts<let A: u32, let R: u32>(numbers: [Field; R]) -> [TermCell; R] {
+    if A < COUNTED {
+        let mut terms = [0; A + 1];
+        for n in 0..A + 1 { terms[n] = COUNTS[n]; }
+        numbers.map(|n: Field| {
+            let mut cell = integer(false, 0);
+            cell.enc = terms[n as u32];
+            cell.key = cell.key + n * 1000000000000000000;
+            cell
+        })
+    } else { numbers.map(|n: Field| integer(false, n)) }
+}
+global COUNTED: u32 = 65;
+global COUNTS: [Field; COUNTED] = {
+    let mut terms = [0; COUNTED];
+    for n in 0..COUNTED { terms[n] = computed_integer(false, n as Field).enc; }
+    terms
+};
+
 fn computed_integer(negative: bool, magnitude: Field) -> TermCell {
     magnitude.assert_max_bit_size::<128>();
     let value = magnitude as u128;
@@ -230,6 +251,18 @@ fn integer_cells_match_their_computed_spelling(magnitude_byte: u8) {
         assert(!crate::table::equal_cell(integer(false, value), one_more));
     }
     assert(crate::table::equal_cell(integer(true, 0), integer(false, 0)));
+}
+
+#[test]
+fn counts_match_their_computed_spelling() {
+    let mut numbers = [0; COUNTED];
+    for n in 0..COUNTED { numbers[n] = n as Field; }
+    let computed = numbers.map(|n: Field| computed_integer(false, n));
+    // One table holds every number, and a larger input has none.
+    for n in 0..COUNTED {
+        assert(crate::table::equal_cell(counts::<COUNTED - 1, 1>([numbers[n]])[0], computed[n]));
+    }
+    assert(crate::table::equal_row(counts::<COUNTED, COUNTED>(numbers), computed));
 }
 
 #[test(should_fail)]

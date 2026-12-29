@@ -614,11 +614,11 @@ fn counter(n: u32) -> Amount {
 // Route in input order, preserving rounding and promotion within each group.
 pub fn accumulate<let A: u32, let L: u32, let R: u32>(
     input: [Parsed<L>; A], members: crate::ops_closed_group_plan::Members<A>,
-    groups: [[bool; A]; R],
+    groups: crate::ops_closed_group_plan::Groups<A, R>,
 ) -> [Total; R] {
     let mut totals = [Total { value: counter(0), count: 0 }; R];
     for i in 0..A {
-        let slot = crate::ops_closed_group_plan::destination(groups, i);
+        let slot = groups.slot[i];
         let mut total = totals[slot];
         // A blank node has no lexical opening but is a bound non-number.
         let present = input[i].cell.bound | input[i].identity;
@@ -643,6 +643,10 @@ pub fn aggregate<let L: u32>(total: Total, average: bool, scales: Scales) -> Ter
     computed::<L>(v, scales)
 }
 
+fn one_group<let A: u32>() -> crate::ops_closed_group_plan::Groups<A, 1> {
+    crate::ops_closed_group_plan::Groups::new([0; A], A)
+}
+
 #[test]
 fn private_total_separates_missing_and_failed_members() {
     let one = Parsed {
@@ -656,19 +660,20 @@ fn private_total_separates_missing_and_failed_members() {
     let mut members = crate::ops_closed_group_plan::Members {
         selected: [true, true], errors: [false, false],
     };
+    let groups: crate::ops_closed_group_plan::Groups<4, 2> = crate::ops_closed_group_plan::Groups::new([1, 0, 0, 1], 4);
     let split = accumulate([one, absent, one, one], crate::ops_closed_group_plan::Members {
         selected: [true; 4], errors: [false, true, false, false],
-    }, [[false, true, true, false], [true, false, false, true]]);
+    }, groups);
     assert(!split[0].value.valid & (split[0].count == 1));
     assert(split[1].value.valid & (split[1].count == 2) & (split[1].value.number.magnitude == 2));
-    let plain = accumulate([one, absent], members, [[true, true]])[0];
+    let plain = accumulate([one, absent], members, one_group())[0];
     assert(plain.value.valid & (plain.count == 1) & (plain.value.number.magnitude == 1));
     members.errors[1] = true;
-    let expression = accumulate([one, absent], members, [[true, true]])[0];
+    let expression = accumulate([one, absent], members, one_group())[0];
     assert(!expression.value.valid);
     let failed = accumulate([absent], crate::ops_closed_group_plan::Members {
         selected: [true], errors: [true],
-    }, [[true]])[0];
+    }, one_group())[0];
     assert(!failed.value.valid & (failed.count == 0));
     let scales = no_scales();
     let zero = aggregate::<1>(failed, true, scales);
@@ -677,10 +682,10 @@ fn private_total_separates_missing_and_failed_members() {
     assert(!aggregate::<1>(expression, true, scales).bound);
     absent.identity = true;
     members.errors[1] = false;
-    let mixed = accumulate([one, absent], members, [[true, true]])[0];
+    let mixed = accumulate([one, absent], members, one_group())[0];
     assert(!mixed.value.valid);
     members.selected = [false; 2];
-    let empty = accumulate([one, absent], members, [[true, true]])[0];
+    let empty = accumulate([one, absent], members, one_group())[0];
     assert(empty.value.valid & (empty.count == 0) & (empty.value.number.magnitude == 0));
 }
 
@@ -774,7 +779,7 @@ fn absolute_value_of_the_least_integer_is_refused() {
 fn total_beyond_the_exact_range_is_refused() {
     let last = long_integer("170141183460469231731687303715884105727".as_bytes())[0];
     let members = crate::ops_closed_group_plan::Members { selected: [true; 2], errors: [false; 2] };
-    let total = accumulate([last, last], members, [[true, true]])[0];
+    let total = accumulate([last, last], members, one_group())[0];
     let _sum = aggregate::<65>(total, false, no_scales());
 }
 
