@@ -27,9 +27,9 @@
 //! calls the seams from the installing thread, so thread-local counters capture the
 //! full per-query activity correctly.
 //!
-//! This module is only compiled when `feature = "vectorized"` is active; the whole
-//! file is a `#[cfg(feature = "vectorized")]` compilation unit (registered in
-//! `lib.rs` under the same gate). When the feature is OFF, zero code from here
+//! Only compiled with the `vectorized` feature.
+//!
+//! It is registered in `lib.rs` under that gate. When the feature is OFF, zero code from here
 //! compiles and the default native + wasm builds are byte-identical.
 
 use std::cell::Cell;

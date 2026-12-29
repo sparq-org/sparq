@@ -188,6 +188,17 @@ impl VcRequirement {
 pub enum VcAdmitError {
     /// The `eddsa-rdfc-2022` Data Integrity proof did not verify over the presented triples.
     Proof(sparq_vc::VcError),
+    /// The proof was made for another purpose than `assertionMethod`.
+    Purpose(String),
+    /// The clock is outside the proof's `created` to `expires` period or the credential's
+    /// validity period, or one of the times is not an `xsd:dateTimeStamp`.
+    Validity(sparq_vc::ValidityError),
+    /// The credential graph holds several `VerifiableCredential` nodes, or its
+    /// `credentialSubject` is not a property of the credential node. Which credential the
+    /// subject, type and issuer belong to would be a guess.
+    AmbiguousCredential,
+    /// The credential does not name exactly the verified signer's DID as its issuer.
+    IssuerMismatch,
     /// The credential graph names no `credentialSubject` IRI, so there is no agent to bind
     /// the holding to.
     NoSubject,
@@ -205,6 +216,16 @@ impl std::fmt::Display for VcAdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             VcAdmitError::Proof(e) => write!(f, "credential proof did not verify: {}", e),
+            VcAdmitError::Purpose(p) => {
+                write!(f, "proof purpose {:?} is not assertionMethod", p)
+            }
+            VcAdmitError::Validity(e) => write!(f, "credential is not valid now: {}", e),
+            VcAdmitError::AmbiguousCredential => {
+                write!(f, "the graph does not describe exactly one credential")
+            }
+            VcAdmitError::IssuerMismatch => {
+                write!(f, "the credential issuer is not the DID that signed it")
+            }
             VcAdmitError::NoSubject => {
                 write!(f, "credential names no <{}> subject", CREDENTIAL_SUBJECT)
             }
@@ -227,9 +248,6 @@ impl std::error::Error for VcAdmitError {}
 /// agent whose `acp:vc` holdings it establishes.
 #[cfg(feature = "acp-vc")]
 pub(crate) const CREDENTIAL_SUBJECT: &str = "https://www.w3.org/2018/credentials#credentialSubject";
-/// `rdf:type`, used to check a requirement's `credential_type`.
-#[cfg(feature = "acp-vc")]
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 #[cfg(feature = "acp-vc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "acp-vc")))]
@@ -242,16 +260,29 @@ impl VerifiedCredentials {
     /// binds to (RDFC-1.0 canonical N-Quads); transforming a JSON-LD credential to RDF is the
     /// caller's job, as it is for [`sparq_vc::verify`] itself. `resolver` resolves the proof's
     /// `verificationMethod` (use [`sparq_vc::did::DidKeyResolver`] for offline `did:key`).
+    /// `now` is the caller's clock as an `xsd:dateTimeStamp`, such as
+    /// `2026-06-01T12:00:00Z`.
     ///
-    /// A requirement is satisfied iff **all** of:
-    /// * the proof verifies over `credential` (Ed25519 over the RDFC-1.0 canonical form);
+    /// The credential is refused unless **all** of:
+    /// * the proof verifies over `credential` (Ed25519 over the RDFC-1.0 canonical form)
+    ///   and its purpose is `assertionMethod`;
+    /// * `now` is within the proof's `created` to `expires` period, and within the
+    ///   credential's `validFrom` to `validUntil` period (or `issuanceDate` to
+    ///   `expirationDate`, the VC 1.1 names). An absent bound does not restrict;
+    /// * the graph holds one `VerifiableCredential` node, whose `issuer` is the signer's DID;
     /// * the credential graph names exactly **one** distinct `credentialSubject` — the proof
     ///   binds to the graph's canonical form, so a credential with two subjects would bind
-    ///   its holding to whichever one was presented first, and is refused instead;
+    ///   its holding to whichever one was presented first, and is refused instead.
+    ///
+    /// A requirement is then satisfied iff **all** of:
     /// * the verified `verificationMethod` is the requirement's `issuer` DID, or a fragment
     ///   of it (`did:key:z6Mk…#z6Mk…`) — i.e. the accepted issuer actually signed;
-    /// * the credential subject carries `rdf:type <credential_type>`;
+    /// * the `VerifiableCredential` node carries `rdf:type <credential_type>`;
     /// * the subject carries every exact-match claim the requirement added.
+    ///
+    /// A graph with no `VerifiableCredential` node is also accepted. The node carrying
+    /// `credentialSubject` is then the credential, an absent `issuer` means the signer, and
+    /// the subject carries `rdf:type <credential_type>`.
     ///
     /// # Honest scope
     ///
@@ -259,13 +290,17 @@ impl VerifiedCredentials {
     /// reveals the whole credential to the verifier and makes **no** privacy,
     /// unlinkability, zero-knowledge or selective-disclosure claim — those would need the ZK
     /// estate, whose external cryptographic audit is still pending (`sq-qhy4`), so no ZK
-    /// backend is wired here. Revocation and credential expiry are **not** checked: this call
-    /// establishes a holding at the instant it is made, and the caller controls its lifetime
-    /// by choosing when to re-materialize (design record §2 open question 3).
+    /// backend is wired here. Revocation is **not** checked, and expiry is checked only at
+    /// `now`: this call establishes a holding at the instant it is made, and the caller
+    /// controls its lifetime by choosing when to re-materialize (design record §2 open
+    /// question 3).
     ///
     /// # Errors
     ///
     /// [`VcAdmitError::Proof`] if the signature/issuer resolution fails,
+    /// [`VcAdmitError::Purpose`], [`VcAdmitError::Validity`],
+    /// [`VcAdmitError::AmbiguousCredential`] or [`VcAdmitError::IssuerMismatch`] if the
+    /// check of that name fails,
     /// [`VcAdmitError::NoSubject`] if the credential names no `credentialSubject` IRI,
     /// [`VcAdmitError::AmbiguousSubject`] if it names more than one distinct
     /// `credentialSubject`, and [`VcAdmitError::ReservedSubject`] if that subject is inside
@@ -278,27 +313,38 @@ impl VerifiedCredentials {
         credential: &[oxrdf::Triple],
         proof: &sparq_vc::DataIntegrityProof,
         resolver: &R,
+        now: &str,
         requirements: &[VcRequirement],
     ) -> Result<Vec<String>, VcAdmitError> {
         let verified =
             sparq_vc::verify(credential, proof, resolver).map_err(VcAdmitError::Proof)?;
+        if verified.config.purpose_term() != Some("assertionMethod") {
+            return Err(VcAdmitError::Purpose(verified.config.proof_purpose));
+        }
+        let config = &verified.config;
+        sparq_vc::check_validity(now, config.created.as_deref(), config.expires.as_deref())
+            .map_err(VcAdmitError::Validity)?;
         let subject = credential_subject(credential)?;
+        let signer = issuer_did(&verified.verification_method);
+        let root = check_credential_node(credential, signer, now)?;
         if !crate::loader::session_value_allowed(&subject) {
             return Err(VcAdmitError::ReservedSubject(subject));
         }
-        let signer = issuer_did(&verified.verification_method);
+        let agent = oxrdf::NamedNode::new_unchecked(&subject).into();
+        let typed = root.unwrap_or(&agent);
         let mut recorded = Vec::new();
         for req in requirements {
             if signer != req.issuer {
                 continue;
             }
-            if !subject_has(credential, &subject, RDF_TYPE, &req.credential_type) {
+            let kind = oxrdf::NamedNode::new_unchecked(&req.credential_type).into();
+            if !has(credential, typed, oxrdf::vocab::rdf::TYPE.as_str(), &kind) {
                 continue;
             }
             if !req
                 .claims
                 .iter()
-                .all(|(p, o)| subject_has_term(credential, &subject, p, o))
+                .all(|(p, o)| has(credential, &agent, p, o))
             {
                 continue;
             }
@@ -307,6 +353,56 @@ impl VerifiedCredentials {
         }
         Ok(recorded)
     }
+}
+
+/// Check the issuer and the validity period stated by the credential's own node, and return
+/// that node if it is typed `VerifiableCredential`. Call after [`credential_subject`].
+#[cfg(feature = "acp-vc")]
+fn check_credential_node<'a>(
+    credential: &'a [oxrdf::Triple],
+    signer: &str,
+    now: &str,
+) -> Result<Option<&'a oxrdf::NamedOrBlankNode>, VcAdmitError> {
+    use sparq_vc::credential::{roots, values};
+    let mut nodes: Vec<_> = credential
+        .iter()
+        .filter(|t| t.predicate.as_str() == CREDENTIAL_SUBJECT)
+        .map(|t| &t.subject)
+        .collect();
+    nodes.dedup();
+    let typed = roots(credential);
+    let node = match (&nodes[..], &typed[..]) {
+        ([node], []) => *node,
+        ([node], [root]) if node == root => *node,
+        _ => return Err(VcAdmitError::AmbiguousCredential),
+    };
+    match values(credential, node, "issuer")[..] {
+        [oxrdf::Term::NamedNode(issuer)] if issuer.as_str() == signer => (),
+        [] if typed.is_empty() => (),
+        _ => return Err(VcAdmitError::IssuerMismatch),
+    }
+    let check = |names: [&str; 2], is_start: bool| {
+        for time in names
+            .into_iter()
+            .flat_map(|name| values(credential, node, name))
+        {
+            // A term that is not a literal is no time and is refused as an invalid one.
+            let time = match time {
+                oxrdf::Term::Literal(time) => time.value(),
+                _ => "",
+            };
+            let (from, until) = if is_start {
+                (Some(time), None)
+            } else {
+                (None, Some(time))
+            };
+            sparq_vc::check_validity(now, from, until).map_err(VcAdmitError::Validity)?;
+        }
+        Ok(())
+    };
+    check(["validFrom", "issuanceDate"], true)?;
+    check(["validUntil", "expirationDate"], false)?;
+    Ok(typed.first().copied())
 }
 
 /// The credential's one `credentialSubject` IRI — refused unless the graph names exactly one
@@ -344,35 +440,17 @@ fn issuer_did(verification_method: &str) -> &str {
     verification_method.split('#').next().unwrap_or(verification_method)
 }
 
-/// Whether `subject` carries `predicate` with the named-node object `object`.
+/// Whether `node` carries `predicate` with exactly the term `object`.
 #[cfg(feature = "acp-vc")]
-fn subject_has(
+fn has(
     credential: &[oxrdf::Triple],
-    subject: &str,
-    predicate: &str,
-    object: &str,
-) -> bool {
-    subject_has_term(
-        credential,
-        subject,
-        predicate,
-        &oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(object)),
-    )
-}
-
-/// Whether `subject` carries `predicate` with exactly the term `object`.
-#[cfg(feature = "acp-vc")]
-fn subject_has_term(
-    credential: &[oxrdf::Triple],
-    subject: &str,
+    node: &oxrdf::NamedOrBlankNode,
     predicate: &str,
     object: &oxrdf::Term,
 ) -> bool {
-    credential.iter().any(|t| {
-        matches!(&t.subject, oxrdf::NamedOrBlankNode::NamedNode(s) if s.as_str() == subject)
-            && t.predicate.as_str() == predicate
-            && &t.object == object
-    })
+    credential
+        .iter()
+        .any(|t| &t.subject == node && t.predicate.as_str() == predicate && &t.object == object)
 }
 
 #[cfg(test)]

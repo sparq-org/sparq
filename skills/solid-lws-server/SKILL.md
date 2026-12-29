@@ -776,7 +776,10 @@ curl -i -X POST \
 collision-resistant child IRI below a container, `PATCH` accepts supported
 Solid/SPARQL patch forms, and `DELETE` removes a resource or an empty
 container. Use `If-Match`, `If-None-Match` and `If-Unmodified-Since` for
-conditional mutations. A concrete tag in `If-Match` or `If-None-Match`
+conditional mutations. One server process runs one LDP mutation at a time, from its
+precondition check to its commit, with or without the `sparql-endpoint` feature. With the
+embedded index, of two overlapping writes that name the same tag one succeeds and the other
+gets `412`. Processes that share an index do not exclude each other. A concrete tag in `If-Match` or `If-None-Match`
 requires the target's read permission (`Control` for an ACL document).
 LDP PUT, POST and DELETE exempt bare `*`: writers without Read can use
 `If-None-Match: *` to create without overwriting, or `If-Match: *` to require
@@ -807,7 +810,15 @@ same bytes.
 
 Use a trailing slash for containers. A resource and container cannot coexist at
 slash-equivalent paths. ACL resources use the sibling `.acl` convention and
-are themselves protected by `acl:Control`. A name ending in `.meta` (any case, %-decoded too)
+are themselves protected by `acl:Control`. A create follows the wider rule `sparq-solid`
+applies, `is_control_document_name` (shared through the dependency-free `sparq-control-name`
+crate): `.acl` and `.acr`, in any case, percent-encoded, or with trailing slashes or dots. A
+`POST` whose `Slug` reads as one is refused for everyone. A `PUT` or `PATCH` to such a name, a
+missing ancestor container of such a name, and a restore from trash to one need `acl:Control`; for
+every spelling but `.acl` that is in addition to the mode the operation needs on any name. Only
+`.acl` itself governs access: what is stored under the other names is read and deleted as an
+ordinary resource. `WAC-Allow` leaves `write` (and, on a document, `append`) out for a caller who may
+not `PUT` such a name, although a holder of `acl:Write` may still delete it. A name ending in `.meta` (any case, %-decoded too)
 is where the LWS surface keeps a resource's linkset record, so the LDP surface answers `404` for
 it on every method a request is routed for (a CORS preflight is answered before routing),
 whichever surfaces are enabled. A container of that name (`X.meta/`) and what lies under it are
@@ -920,13 +931,20 @@ return SPARQL Results JSON; `CONSTRUCT` returns N-Triples. LWS also accepts
 `DESCRIBE` as N-Triples. Solid retains its existing rejection of `DESCRIBE`.
 LWS includes readable containers and non-RDF or malformed RDF resources as
 empty named graphs, so `GRAPH ?g {}` lists them. Service records and linksets
-are absent. LWS Update forms receive `405`. Under sustained writes, queries switch from
+are absent. LWS Update forms receive `405`. In both modes a query answers from one storage
+generation without holding up writes while it evaluates. Under sustained writes, queries switch from
 optimistic attempts to a fair assembly barrier. The barrier covers enumeration,
 authorization and reads; parsing, dataset construction and evaluation run in
-one blocking task after release. `LwsConfig::sparql_barrier_budget`
-defaults to 500 ms for waiting and reads together; set it with
-`SOLID_SERVER_LWS_SPARQL_BARRIER_MS`. Exhaustion returns `503` problem details
-with `Retry-After`. Independent mutations retain shared leases.
+one blocking task after release. Both modes share `SparqlLimits` (`LwsConfig::sparql`,
+`LdpState::set_sparql_limits`) and the `SOLID_SERVER_LWS_SPARQL_*` variables. The request
+timeout bounds the whole query (`504`), and the working limit what collecting the view holds
+in memory (`413`). Setting the working limit also bounds the evaluation and a SELECT response,
+and [disables some query plans](references/query.md#limits). At most one query per processor
+parses and evaluates at a time. LWS also bounds the
+readable resources (`507`), the RDF bytes (`413`) and the `barrier_budget`, which is 500 ms
+for waiting and reads together (`503` with `Retry-After`). Solid has no default for these three:
+a barrier then lasts until the view is collected or the request times out. A listing, authorization check or body that cannot be read fails the
+query instead of leaving a graph out; the server logs which resource. Independent LWS mutations retain shared leases.
 Recovery publishes restored resource visibility through the same generation gate.
 
 See [query requests, access context and bounds](references/query.md) for examples,
@@ -1103,9 +1121,10 @@ cargo run -p sparq-lws-core
 | `SOLID_SERVER_LWS_MOUNT_BASE_PATH` | Native LWS mode only: `1`, `true`, `True`, `TRUE` mount the router at the path in `SOLID_SERVER_BASE_URL`; unset, empty, `0`, `false`, `False`, `FALSE` are off (default, proxy-relative request paths). Whitespace is trimmed; any other value fails startup. See [request mapping](#native-lws-request-mapping). |
 | `SOLID_SERVER_LWS_OWNER` | Agent IRI allowed every action on the storage, and the only one who may list or issue grants. |
 | `SOLID_SERVER_LWS_OPEN` (or `SOLID_SERVER_OPEN_MODE`) | `1` disables authorization entirely and implies `SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH`. Test-suite use only. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000. With `sparql-endpoint`, bounds readable resources assembled by one LWS query; exceeding it returns `507` with problem details. |
-| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB). With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per LWS query; exceeding it returns `413` with problem details. |
-| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` problem details with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES` | Positive integer; default 10000 in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds readable resources assembled by one query; exceeding it returns `507`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_BYTES` | Positive integer bytes; default 67108864 (64 MiB) in LWS mode, no limit in Solid mode. With `sparql-endpoint`, bounds authorized RDF bytes passed to parsers per query; exceeding it returns `413`. |
+| `SOLID_SERVER_LWS_SPARQL_MAX_WORKING_BYTES` | Positive integer bytes; unset by default. With `sparql-endpoint`, bounds what each stage of one query holds in memory, in both modes; exceeding it returns `413`. While unset, only collecting the view is bounded, at 16 GiB, and an evaluation can use any amount of memory until its first check after the deadline. Setting it, to any value, [disables some query plans](references/query.md#limits). The process needs more than this, so set it well below what the host can spare. |
+| `SOLID_SERVER_LWS_SPARQL_BARRIER_MS` | Positive integer milliseconds; default 500 in LWS mode, no limit but the request timeout in Solid mode. Empty means unset. With `sparql-endpoint`, bounds the combined query barrier wait, enumeration, authorization and reads. Expiry releases the barrier and returns `503` with `Retry-After`. Must be less than the mutation admission wait (2000 ms), otherwise startup fails. |
 | `SOLID_SERVER_LWS_PAGE_SIZE` | Container and type-search page size (default 100). |
 | `SOLID_SERVER_LWS_AS_KEY_FILE`, `SOLID_SERVER_LWS_NOTIFY_KEY_FILE` | P-256 private JWKs for access tokens and webhook signatures. A missing file is created with a fresh key (mode 0600); a generated access-token key's `kid` is its RFC 7638 thumbprint (the webhook key's is `notify-key`). Without a file a key lives only for the process. |
 | `SOLID_SERVER_LWS_AS_PREVIOUS_KEY_FILE` | Key rotation: the P-256 JWK (public or private; only the public part is used) the access-token key replaced. It must exist and be a different key from the current one. Keys generated by older builds all carry `kid` `lws-as-1`; when both keys do, the current key goes by its thumbprint instead and the previous key keeps `lws-as-1`, so its tokens still verify. Startup still fails when both files hold the same key, or when the kids collide even after that. It is published in the JWKS, and tokens whose `kid` names it still validate until they expire. To rotate, move the old key file here and point `SOLID_SERVER_LWS_AS_KEY_FILE` at a new path; drop this variable once the token lifetime has passed. |

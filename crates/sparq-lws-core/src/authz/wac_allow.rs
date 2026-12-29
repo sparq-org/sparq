@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use super::mode::AccessMode;
+use super::mode::{write_also_requires_control, AccessMode};
 
 /// The effective access modes over a resource, split by audience: `user` is what the requester may
 /// do; `public` is what an unauthenticated agent may do. Both are computed from the SAME effective
@@ -20,6 +20,28 @@ use super::mode::AccessMode;
 pub struct EffectivePermissions {
     pub user: BTreeSet<AccessMode>,
     pub public: BTreeSet<AccessMode>,
+}
+
+impl EffectivePermissions {
+    /// The permissions to advertise for `iri`. Where writing the name also requires Control
+    /// ([`write_also_requires_control`]), an audience without it may not `PUT` or `PATCH`, so its
+    /// Write and Append are left out. A container still accepts a `POST`, so there they become
+    /// Append.
+    pub fn advertised_for(mut self, iri: &str) -> Self {
+        if write_also_requires_control(iri) {
+            for modes in [&mut self.user, &mut self.public] {
+                if modes.contains(&AccessMode::Control) {
+                    continue;
+                }
+                let writes = modes.remove(&AccessMode::Write);
+                let appends = modes.remove(&AccessMode::Append);
+                if iri.ends_with('/') && (writes || appends) {
+                    modes.insert(AccessMode::Append);
+                }
+            }
+        }
+        self
+    }
 }
 
 /// Canonical mode ordering inside a `WAC-Allow` group.
