@@ -7,11 +7,9 @@
 # the first proof does NOT re-pay the dynamic-import + Barretenberg.new cold start (the
 # prover's `window.__zkProverColdStarts` counter stays at 1).
 #
-# SCOPE: PRs that touch site/** (or this workflow) — a Rust-/docs-only PR skips this lane
-# It is path-
-# scoped, not run on `merge_group`, so the heavy browser-download + real-proving cost is
-# paid only on the PRs that actually change the site (matching js.yml / pages.yml, which
-# are likewise not merge-queue lanes). It re-runs on push to main for post-merge cover.
+# SCOPE: main, after merges that touch the site or what its build bundles
+# (ci/post-merge.toml), so the heavy browser-download + real-proving cost is paid only when
+# those change.
 #
 # What the browser drives is the site's STATIC EXPORT (SPARQ_E2E_EXPORT, site/playwright.config.ts),
 # built once with production React, as it ships, and once with development React for the specs that
@@ -22,31 +20,6 @@
 name: site-e2e
 
 on:
-  # sq-5f1s4 — self-guarding path filter: this lane's `npm ci` resolves the
-  # `site` workspace member from the REPO-ROOT lockfile + manifest (site/ is an npm
-  # workspace member; the per-member lock was dropped — see the install step). A change to
-  # the root `package-lock.json`/`package.json` (e.g. a sibling member bumping a hoisted
-  # dep, or a lock regeneration) can break `npm ci` here, but the old `site/**`-only filter
-  # would NOT re-run the lane to catch it — and BOTH legs here are path-filtered, so there
-  # is no unfiltered main-push catch-all either (unlike js.yml). That is the exact
-  # gui.yml/#1081 blind-spot class, so the root workspace inputs are listed too.
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      # What the site's build bundles: the shared client, and the wrapper's source and wasm recipe.
-      - "packages/sparq-client/**"
-      - "js/src/**"
-      - "js/scripts/**"
-      - "js/package.json"
-      - "crates/sparq-wasm/npm.toml"
-      - "scripts/wasm_bundle.py"
-      - ".github/actions/wasm-bundle/**"
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/site-e2e.yml"
-      # test/e2e-bundle-lanes.test.mjs checks which bundles this workflow builds.
-      - ".github/workflows/nightly-full-sweep.yml"
   workflow_dispatch:
 
 # Least-privilege default (Scorecard TokenPermissions): read-only; this lane never writes.
@@ -63,7 +36,7 @@ jobs:
     name: lint + unit + zk-prewarm smoke
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-site-e2e', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-8' || format('{0}-site-e2e', github.run_id) }}
       queue: max
     timeout-minutes: 20
     defaults:

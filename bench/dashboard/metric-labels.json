@@ -293,6 +293,34 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "build_peak_rss_bytes": {
+      "label": "External build — peak resident memory",
+      "suite": "Memory / Size",
+      "dataset": "synthetic social graph, fixed 200,000 entities, four workers",
+      "query": "peak RSS with dictionary spill and bounded sort runs",
+      "unit": "bytes"
+    },
+    "cli_binary_bytes": {
+      "label": "Release CLI binary size",
+      "suite": "Memory / Size",
+      "dataset": "native release build",
+      "query": "file size of the measured sparq-cli executable",
+      "unit": "bytes"
+    },
+    "comp_disk_index_bytes_per_triple": {
+      "label": "Compressed index on disk — bytes per triple",
+      "suite": "Memory / Size",
+      "dataset": "synthetic social graph, fixed 200,000 entities, four workers",
+      "query": "saved file sizes with compressed permutations per distinct triple",
+      "unit": "bytes"
+    },
+    "comp_store_bytes_per_triple": {
+      "label": "Compressed store in memory — bytes per triple",
+      "suite": "Memory / Size",
+      "dataset": "synthetic (primary SCALE)",
+      "query": "in-memory heap after compression",
+      "unit": "bytes"
+    },
     "dbpsb_h01_count": {
       "label": "DBPSB h01 — HEAVY — co-birthplace pairs (unselective self-join), count",
       "suite": "DBPSB",
@@ -756,6 +784,13 @@
       "query": "term-dictionary memory layout footprint",
       "unit": "bytes"
     },
+    "disk_index_bytes_per_triple": {
+      "label": "Raw index on disk — bytes per triple",
+      "suite": "Memory / Size",
+      "dataset": "synthetic social graph, fixed 200,000 entities, four workers",
+      "query": "saved file sizes divided by distinct triples",
+      "unit": "bytes"
+    },
     "fts_bytes_per_doc": {
       "label": "Full-Text — index bytes per document",
       "suite": "Full-Text",
@@ -835,6 +870,13 @@
       "query": "ntgz_load_s / hdt_load_s on the same triples (ratio survives contention; trend-only)",
       "mode": "ratio",
       "unit": "ratio"
+    },
+    "load_peak_rss_bytes": {
+      "label": "Load — peak resident memory",
+      "suite": "Memory / Size",
+      "dataset": "synthetic social graph, fixed 200,000 entities, four workers",
+      "query": "peak RSS during the in-memory load",
+      "unit": "bytes"
     },
     "load_s": {
       "label": "Load — parse + index build (synthetic)",
@@ -1001,6 +1043,27 @@
       "mode": "count",
       "unit": "count"
     },
+    "op_allocs_total": {
+      "label": "Operator suite — total allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "sum of allocation counts for one call of each query",
+      "unit": "count"
+    },
+    "op_peak_heap_bytes": {
+      "label": "Operator suite — largest peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "maximum additional live heap across operator queries",
+      "unit": "bytes"
+    },
+    "op_q01_bgp_allocs": {
+      "label": "Operator — BGP — single triple pattern, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "BGP — single triple pattern",
+      "unit": "count"
+    },
     "op_q01_bgp_count": {
       "label": "Operator — BGP — single triple pattern, count",
       "suite": "Operators",
@@ -1024,6 +1087,20 @@
       "query": "BGP — single triple pattern",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q01_bgp_peak_heap_bytes": {
+      "label": "Operator — BGP — single triple pattern, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "BGP — single triple pattern",
+      "unit": "bytes"
+    },
+    "op_q02_star3_allocs": {
+      "label": "Operator — star join — 3 patterns sharing the subject, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "star join — 3 patterns sharing the subject",
+      "unit": "count"
     },
     "op_q02_star3_count": {
       "label": "Operator — star join — 3 patterns sharing the subject, count",
@@ -1049,6 +1126,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q02_star3_peak_heap_bytes": {
+      "label": "Operator — star join — 3 patterns sharing the subject, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "star join — 3 patterns sharing the subject",
+      "unit": "bytes"
+    },
+    "op_q03_chain_allocs": {
+      "label": "Operator — chain join — 2-hop follows path, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "chain join — 2-hop follows path",
+      "unit": "count"
+    },
     "op_q03_chain_count": {
       "label": "Operator — chain join — 2-hop follows path, count",
       "suite": "Operators",
@@ -1072,6 +1163,20 @@
       "query": "chain join — 2-hop follows path",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q03_chain_peak_heap_bytes": {
+      "label": "Operator — chain join — 2-hop follows path, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "chain join — 2-hop follows path",
+      "unit": "bytes"
+    },
+    "op_q04_triangle_allocs": {
+      "label": "Operator — cyclic join — directed triangle, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "cyclic join — directed triangle",
+      "unit": "count"
     },
     "op_q04_triangle_count": {
       "label": "Operator — cyclic join — directed triangle, count",
@@ -1097,6 +1202,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q04_triangle_peak_heap_bytes": {
+      "label": "Operator — cyclic join — directed triangle, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "cyclic join — directed triangle",
+      "unit": "bytes"
+    },
+    "op_q05_union_allocs": {
+      "label": "Operator — UNION of two subjects, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "UNION of two subjects",
+      "unit": "count"
+    },
     "op_q05_union_count": {
       "label": "Operator — UNION of two subjects, count",
       "suite": "Operators",
@@ -1120,6 +1239,20 @@
       "query": "UNION of two subjects",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q05_union_peak_heap_bytes": {
+      "label": "Operator — UNION of two subjects, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "UNION of two subjects",
+      "unit": "bytes"
+    },
+    "op_q06_optional_allocs": {
+      "label": "Operator — OPTIONAL (left join) with optional age, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "OPTIONAL (left join) with optional age",
+      "unit": "count"
     },
     "op_q06_optional_count": {
       "label": "Operator — OPTIONAL (left join) with optional age, count",
@@ -1145,6 +1278,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q06_optional_peak_heap_bytes": {
+      "label": "Operator — OPTIONAL (left join) with optional age, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "OPTIONAL (left join) with optional age",
+      "unit": "bytes"
+    },
+    "op_q07_optional_notbound_allocs": {
+      "label": "Operator — negation via OPTIONAL + !BOUND, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "negation via OPTIONAL + !BOUND",
+      "unit": "count"
+    },
     "op_q07_optional_notbound_count": {
       "label": "Operator — negation via OPTIONAL + !BOUND, count",
       "suite": "Operators",
@@ -1168,6 +1315,20 @@
       "query": "negation via OPTIONAL + !BOUND",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q07_optional_notbound_peak_heap_bytes": {
+      "label": "Operator — negation via OPTIONAL + !BOUND, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "negation via OPTIONAL + !BOUND",
+      "unit": "bytes"
+    },
+    "op_q08_minus_allocs": {
+      "label": "Operator — MINUS — set difference, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "MINUS — set difference",
+      "unit": "count"
     },
     "op_q08_minus_count": {
       "label": "Operator — MINUS — set difference, count",
@@ -1193,6 +1354,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q08_minus_peak_heap_bytes": {
+      "label": "Operator — MINUS — set difference, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "MINUS — set difference",
+      "unit": "bytes"
+    },
+    "op_q09_filter_numeric_allocs": {
+      "label": "Operator — FILTER — numeric range, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER — numeric range",
+      "unit": "count"
+    },
     "op_q09_filter_numeric_count": {
       "label": "Operator — FILTER — numeric range, count",
       "suite": "Operators",
@@ -1216,6 +1391,20 @@
       "query": "FILTER — numeric range",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q09_filter_numeric_peak_heap_bytes": {
+      "label": "Operator — FILTER — numeric range, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER — numeric range",
+      "unit": "bytes"
+    },
+    "op_q10_filter_string_allocs": {
+      "label": "Operator — FILTER — regex / CONTAINS on a literal, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER — regex / CONTAINS on a literal",
+      "unit": "count"
     },
     "op_q10_filter_string_count": {
       "label": "Operator — FILTER — regex / CONTAINS on a literal, count",
@@ -1241,6 +1430,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q10_filter_string_peak_heap_bytes": {
+      "label": "Operator — FILTER — regex / CONTAINS on a literal, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER — regex / CONTAINS on a literal",
+      "unit": "bytes"
+    },
+    "op_q11_filter_in_allocs": {
+      "label": "Operator — FILTER IN — membership in a fixed set, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER IN — membership in a fixed set",
+      "unit": "count"
+    },
     "op_q11_filter_in_count": {
       "label": "Operator — FILTER IN — membership in a fixed set, count",
       "suite": "Operators",
@@ -1264,6 +1467,20 @@
       "query": "FILTER IN — membership in a fixed set",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q11_filter_in_peak_heap_bytes": {
+      "label": "Operator — FILTER IN — membership in a fixed set, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER IN — membership in a fixed set",
+      "unit": "bytes"
+    },
+    "op_q12_filter_exists_allocs": {
+      "label": "Operator — FILTER EXISTS, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER EXISTS",
+      "unit": "count"
     },
     "op_q12_filter_exists_count": {
       "label": "Operator — FILTER EXISTS, count",
@@ -1289,6 +1506,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q12_filter_exists_peak_heap_bytes": {
+      "label": "Operator — FILTER EXISTS, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "FILTER EXISTS",
+      "unit": "bytes"
+    },
+    "op_q13_bind_allocs": {
+      "label": "Operator — BIND — computed value, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "BIND — computed value",
+      "unit": "count"
+    },
     "op_q13_bind_count": {
       "label": "Operator — BIND — computed value, count",
       "suite": "Operators",
@@ -1312,6 +1543,20 @@
       "query": "BIND — computed value",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q13_bind_peak_heap_bytes": {
+      "label": "Operator — BIND — computed value, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "BIND — computed value",
+      "unit": "bytes"
+    },
+    "op_q14_values_allocs": {
+      "label": "Operator — VALUES — inline data table join, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "VALUES — inline data table join",
+      "unit": "count"
     },
     "op_q14_values_count": {
       "label": "Operator — VALUES — inline data table join, count",
@@ -1337,6 +1582,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q14_values_peak_heap_bytes": {
+      "label": "Operator — VALUES — inline data table join, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "VALUES — inline data table join",
+      "unit": "bytes"
+    },
+    "op_q15_agg_group_having_allocs": {
+      "label": "Operator — aggregates + GROUP BY + HAVING, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "aggregates + GROUP BY + HAVING",
+      "unit": "count"
+    },
     "op_q15_agg_group_having_count": {
       "label": "Operator — aggregates + GROUP BY + HAVING, count",
       "suite": "Operators",
@@ -1360,6 +1619,20 @@
       "query": "aggregates + GROUP BY + HAVING",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q15_agg_group_having_peak_heap_bytes": {
+      "label": "Operator — aggregates + GROUP BY + HAVING, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "aggregates + GROUP BY + HAVING",
+      "unit": "bytes"
+    },
+    "op_q16_distinct_allocs": {
+      "label": "Operator — DISTINCT, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "DISTINCT",
+      "unit": "count"
     },
     "op_q16_distinct_count": {
       "label": "Operator — DISTINCT, count",
@@ -1385,6 +1658,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q16_distinct_peak_heap_bytes": {
+      "label": "Operator — DISTINCT, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "DISTINCT",
+      "unit": "bytes"
+    },
+    "op_q17_orderby_limit_offset_allocs": {
+      "label": "Operator — ORDER BY + LIMIT + OFFSET, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "ORDER BY + LIMIT + OFFSET",
+      "unit": "count"
+    },
     "op_q17_orderby_limit_offset_count": {
       "label": "Operator — ORDER BY + LIMIT + OFFSET, count",
       "suite": "Operators",
@@ -1408,6 +1695,20 @@
       "query": "ORDER BY + LIMIT + OFFSET",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q17_orderby_limit_offset_peak_heap_bytes": {
+      "label": "Operator — ORDER BY + LIMIT + OFFSET, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "ORDER BY + LIMIT + OFFSET",
+      "unit": "bytes"
+    },
+    "op_q18_path_plus_allocs": {
+      "label": "Operator — property path + (one-or-more), ASK, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path + (one-or-more), ASK",
+      "unit": "count"
     },
     "op_q18_path_plus_count": {
       "label": "Operator — property path + (one-or-more), ASK, count",
@@ -1433,6 +1734,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q18_path_plus_peak_heap_bytes": {
+      "label": "Operator — property path + (one-or-more), ASK, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path + (one-or-more), ASK",
+      "unit": "bytes"
+    },
+    "op_q19_path_star_allocs": {
+      "label": "Operator — property path * (zero-or-more), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path * (zero-or-more)",
+      "unit": "count"
+    },
     "op_q19_path_star_count": {
       "label": "Operator — property path * (zero-or-more), count",
       "suite": "Operators",
@@ -1456,6 +1771,20 @@
       "query": "property path * (zero-or-more)",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q19_path_star_peak_heap_bytes": {
+      "label": "Operator — property path * (zero-or-more), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path * (zero-or-more)",
+      "unit": "bytes"
+    },
+    "op_q20_path_opt_allocs": {
+      "label": "Operator — property path ? (zero-or-one), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path ? (zero-or-one)",
+      "unit": "count"
     },
     "op_q20_path_opt_count": {
       "label": "Operator — property path ? (zero-or-one), count",
@@ -1481,6 +1810,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q20_path_opt_peak_heap_bytes": {
+      "label": "Operator — property path ? (zero-or-one), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path ? (zero-or-one)",
+      "unit": "bytes"
+    },
+    "op_q21_path_seq_allocs": {
+      "label": "Operator — property path sequence (a/b), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path sequence (a/b)",
+      "unit": "count"
+    },
     "op_q21_path_seq_count": {
       "label": "Operator — property path sequence (a/b), count",
       "suite": "Operators",
@@ -1504,6 +1847,20 @@
       "query": "property path sequence (a/b)",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q21_path_seq_peak_heap_bytes": {
+      "label": "Operator — property path sequence (a/b), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path sequence (a/b)",
+      "unit": "bytes"
+    },
+    "op_q22_path_alt_allocs": {
+      "label": "Operator — property path alternative (a|b), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path alternative (a|b)",
+      "unit": "count"
     },
     "op_q22_path_alt_count": {
       "label": "Operator — property path alternative (a|b), count",
@@ -1529,6 +1886,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q22_path_alt_peak_heap_bytes": {
+      "label": "Operator — property path alternative (a|b), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path alternative (a|b)",
+      "unit": "bytes"
+    },
+    "op_q23_path_inverse_allocs": {
+      "label": "Operator — property path inverse (^a), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path inverse (^a)",
+      "unit": "count"
+    },
     "op_q23_path_inverse_count": {
       "label": "Operator — property path inverse (^a), count",
       "suite": "Operators",
@@ -1552,6 +1923,20 @@
       "query": "property path inverse (^a)",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q23_path_inverse_peak_heap_bytes": {
+      "label": "Operator — property path inverse (^a), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path inverse (^a)",
+      "unit": "bytes"
+    },
+    "op_q24_path_negated_pset_allocs": {
+      "label": "Operator — property path negated set !(...), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path negated set !(...)",
+      "unit": "count"
     },
     "op_q24_path_negated_pset_count": {
       "label": "Operator — property path negated set !(...), count",
@@ -1577,6 +1962,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q24_path_negated_pset_peak_heap_bytes": {
+      "label": "Operator — property path negated set !(...), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "property path negated set !(...)",
+      "unit": "bytes"
+    },
+    "op_q25_subquery_allocs": {
+      "label": "Operator — subquery (nested SELECT aggregate), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "subquery (nested SELECT aggregate)",
+      "unit": "count"
+    },
     "op_q25_subquery_count": {
       "label": "Operator — subquery (nested SELECT aggregate), count",
       "suite": "Operators",
@@ -1600,6 +1999,20 @@
       "query": "subquery (nested SELECT aggregate)",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q25_subquery_peak_heap_bytes": {
+      "label": "Operator — subquery (nested SELECT aggregate), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "subquery (nested SELECT aggregate)",
+      "unit": "bytes"
+    },
+    "op_q26_ask_allocs": {
+      "label": "Operator — ASK form, allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "ASK form",
+      "unit": "count"
     },
     "op_q26_ask_count": {
       "label": "Operator — ASK form, count",
@@ -1625,6 +2038,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q26_ask_peak_heap_bytes": {
+      "label": "Operator — ASK form, peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "ASK form",
+      "unit": "bytes"
+    },
+    "op_q27_construct_allocs": {
+      "label": "Operator — CONSTRUCT form (produced triples), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "CONSTRUCT form (produced triples)",
+      "unit": "count"
+    },
     "op_q27_construct_count": {
       "label": "Operator — CONSTRUCT form (produced triples), count",
       "suite": "Operators",
@@ -1649,6 +2076,20 @@
       "mode": "materialize",
       "unit": "µs"
     },
+    "op_q27_construct_peak_heap_bytes": {
+      "label": "Operator — CONSTRUCT form (produced triples), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "CONSTRUCT form (produced triples)",
+      "unit": "bytes"
+    },
+    "op_q28_describe_allocs": {
+      "label": "Operator — DESCRIBE form (produced triples), allocations",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "DESCRIBE form (produced triples)",
+      "unit": "count"
+    },
     "op_q28_describe_count": {
       "label": "Operator — DESCRIBE form (produced triples), count",
       "suite": "Operators",
@@ -1672,6 +2113,13 @@
       "query": "DESCRIBE form (produced triples)",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "op_q28_describe_peak_heap_bytes": {
+      "label": "Operator — DESCRIBE form (produced triples), peak live heap",
+      "suite": "Operators",
+      "dataset": "synthetic social graph, fixed 2,000 entities, one worker",
+      "query": "DESCRIBE form (produced triples)",
+      "unit": "bytes"
     },
     "parse_ns_per_byte": {
       "label": "Parse cost — ns per input byte (fixed corpus)",
@@ -1830,6 +2278,27 @@
       "dataset": "synthetic (SCALE individuals, depth-20 subClassOf chain)",
       "query": "materialize the RDFS closure (rdfs:subClassOf)",
       "unit": "s"
+    },
+    "serve_publish_ns": {
+      "label": "Publish a snapshot",
+      "suite": "Server core",
+      "dataset": "Eight prebuilt graph snapshots, one writer",
+      "query": "Publish and advance one pod epoch",
+      "unit": "ns/publish"
+    },
+    "serve_ring_rebuild_ns": {
+      "label": "Rebuild the generation ring",
+      "suite": "Server core",
+      "dataset": "Eight prebuilt graph snapshots, one writer",
+      "query": "Replay 16 publications with four retained predecessors",
+      "unit": "ns/rebuild"
+    },
+    "server_count_us_per_request": {
+      "label": "Warm COUNT request",
+      "suite": "Server core",
+      "dataset": "40,000 triples, one in-process client",
+      "query": "POST a full-graph COUNT and read the response body",
+      "unit": "µs/request"
     },
     "shacl_cardinality_validate": {
       "label": "SHACL cardinality — sh:minCount/sh:maxCount over ub:FullProfessor (focus enumeration + path counting), validate",
@@ -2500,12 +2969,40 @@
       "query": "compiled sparq-wasm browser bundle size",
       "unit": "bytes"
     },
+    "wasm_load_ntriples_ns_per_triple": {
+      "label": "WebAssembly load — N-Triples",
+      "suite": "WebAssembly",
+      "dataset": "35,000 synthetic N-Triples triples",
+      "query": "Store.load under Node, release-wasm",
+      "unit": "ns/triple"
+    },
+    "wasm_load_turtle_ns_per_triple": {
+      "label": "WebAssembly load — Turtle",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.load under Node, release-wasm",
+      "unit": "ns/triple"
+    },
     "wasm_opt_bundle_bytes": {
       "label": "WASM shipped size (wasm-opt -Oz)",
       "suite": "Memory / Size",
       "dataset": "n/a (build artifact, post wasm-opt -Oz; binaryen — version logged per CI run)",
       "query": "sparq-wasm bundle size after wasm-opt -Oz (trend-only; raw gate is wasm_bundle_bytes)",
       "unit": "bytes"
+    },
+    "wasm_query_filter_age": {
+      "label": "WebAssembly query — age filter",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.query under Node, release-wasm, age filter",
+      "unit": "µs"
+    },
+    "wasm_query_star_3": {
+      "label": "WebAssembly query — three-pattern star",
+      "suite": "WebAssembly",
+      "dataset": "25,000 synthetic Turtle triples",
+      "query": "Store.query under Node, release-wasm, three-pattern star",
+      "unit": "µs"
     },
     "watdiv_sf1000_C1_count": {
       "label": "WatDiv C1 (SF=1000) — complex query, count",
@@ -2986,6 +3483,132 @@
       "query": "star query",
       "mode": "materialize",
       "unit": "µs"
+    },
+    "write_construct_jsonld_ns_per_triple": {
+      "label": "Write CONSTRUCT JSON-LD",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as JSON-LD",
+      "unit": "ns/triple"
+    },
+    "write_construct_nquads_ns_per_triple": {
+      "label": "Write CONSTRUCT N-Quads",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as N-Quads",
+      "unit": "ns/triple"
+    },
+    "write_construct_ntriples_ns_per_triple": {
+      "label": "Write CONSTRUCT N-Triples",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as N-Triples",
+      "unit": "ns/triple"
+    },
+    "write_construct_rdfxml_ns_per_triple": {
+      "label": "Write CONSTRUCT RDF/XML",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as RDF/XML",
+      "unit": "ns/triple"
+    },
+    "write_construct_trig_ns_per_triple": {
+      "label": "Write CONSTRUCT TriG",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as TriG",
+      "unit": "ns/triple"
+    },
+    "write_construct_turtle_ns_per_triple": {
+      "label": "Write CONSTRUCT Turtle",
+      "suite": "Result writing",
+      "dataset": "4,096 triples with blank nodes, directional strings, integers and escaped text",
+      "query": "Serialize a materialized CONSTRUCT graph as Turtle",
+      "unit": "ns/triple"
+    },
+    "write_select_escaped_csv_ns_per_row": {
+      "label": "Write SELECT CSV — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_json_ns_per_row": {
+      "label": "Write SELECT JSON — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_escaped_xml_ns_per_row": {
+      "label": "Write SELECT XML — long escaped text",
+      "suite": "Result writing",
+      "dataset": "1,024 rows with quotes, delimiters, tabs and newlines",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_csv_ns_per_row": {
+      "label": "Write SELECT CSV — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_json_ns_per_row": {
+      "label": "Write SELECT JSON — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_mixed_xml_ns_per_row": {
+      "label": "Write SELECT XML — mixed terms",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_csv_ns_per_row": {
+      "label": "Write SELECT CSV — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as CSV",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_json_ns_per_row": {
+      "label": "Write SELECT JSON — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as JSON",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_tsv_ns_per_row": {
+      "label": "Write SELECT TSV — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as TSV",
+      "unit": "ns/row"
+    },
+    "write_select_sparse_xml_ns_per_row": {
+      "label": "Write SELECT XML — sparse bindings",
+      "suite": "Result writing",
+      "dataset": "4,096 rows with two bound variables out of twelve",
+      "query": "Serialize materialized SELECT rows as XML",
+      "unit": "ns/row"
     },
     "zk_canon_bnode_1024": {
       "label": "sparq-zk RDFC10 canon — bnode graph, 1024 triples",
