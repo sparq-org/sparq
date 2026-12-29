@@ -81,18 +81,8 @@ final-status-level = "flaky"
 default-filter = 'not (package(=sparq-lws-core) & binary(=durable_restart) + package(=sparq-lws-core) & binary(=backup_restore))'
 
 [profile.default-miri]
-# The nightly miri lane (.github/workflows/miri.yml) was cancelled at its 90-minute job
-# ceiling 22 nights running with NO verdict. Under this profile a test that exceeds
-# 20 × 300s = 100 minutes of interpretation is TERMINATED (SIGTERM, then SIGKILL after the
-# grace period) and reported as a NAMED failure — a pathological test now produces a loud,
-# attributable red verdict instead of silently eating the whole shard's ceiling.
-#
-# Cap calibration (work-box measurement, sq-63ups): sparq-core's test set is bimodal under
-# Miri — most tests interpret in ms..seconds (e.g. the store perms test: ~44s), but the
-# heavy end-to-end loader tests run ~50-70+ MINUTES EACH in a fresh interpreter (worst
-# observed still running past 70 min on a near-uncontended core). 100 min sits above the
-# observed heavy band with margin, so a termination signals a genuine hang/livelock (or a
-# new test that must be cfg(miri)-scaled — follow-up bead sq-0s15k), while still
-# guaranteeing the shard reports a verdict inside its 130-minute job ceiling instead of
-# dying verdict-less at it.
-slow-timeout = { period = "300s", terminate-after = 20, grace-period = "30s" }
+# Per-test cap of the nightly Miri lane (.github/workflows/miri.yml). A test over it is
+# terminated and fails its shard by name, instead of running into the job timeout with no
+# verdict. Tests scale their inputs with `miri_or` (crates/sparq-core/src/lib.rs) to stay far
+# below the cap, so reaching it means a hang or a new test that needs scaling.
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "30s" }

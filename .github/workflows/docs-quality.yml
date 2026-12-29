@@ -670,12 +670,9 @@ jobs:
       # OWN step is present, so the seam cannot be un-wired one level up.
       - name: Self-test bench hard-zone WIRING (PR coverage + publish order + no swallow)
         run: python3 scripts/tests/test_bench_hardzone_wiring.py
-      # formal-lanes fix: the nightly miri.yml UB lane's verdict CLASSIFIER
-      # (scripts/miri_classify_verdict.py) decides whether a shard's non-passes are known
-      # per-test-cap TIMEOUTS (cost debt, sq-0s15k — non-fatal) or a GENUINE Miri UB/assertion
-      # failure (always fatal — the finding the lane exists for). A regression here could turn
-      # the UB lane silently green, so its hermetic self-test (timeout-vs-real-failure split +
-      # exit codes) runs on every PR — same stdlib-only, no-deps pattern as the lints above.
+      # scripts/miri_classify_verdict.py decides the verdict of the nightly miri.yml shards: a
+      # Miri finding, a terminated test and an empty run all fail. A regression here could turn
+      # that lane silently green, so its hermetic self-test runs on every PR.
       - name: Self-test Miri verdict classifier (timeout-vs-UB split + exit codes)
         run: python3 scripts/miri_classify_verdict.py --self-test
       # issue #1135 — the crates.io PUBLISHING protections, gated here because
@@ -1057,11 +1054,10 @@ jobs:
       - name: "wasm bundle cache is keyed on everything the build reads"
         run: python3 scripts/tests/test_wasm_bundle.py
       # issue #6349 — HOSTED-RUNNER RESERVATION for the scheduled safety lanes.
-      # miri.yml (24 shards + a doctest job) and kani.yml (per-suite proofs) used to admit
-      # their WHOLE matrices at once, and their jobs are long-lived by construction, so a
-      # nightly burst parked most of the account's standard-runner admissions while current
-      # PR-head checks queued waiting for a runner. Both strategies now declare a bounded
-      # `max-parallel`; this suite reads BOTH workflow files and reds if either cap
+      # miri.yml (shards + a doctest job) and kani.yml (per-suite proofs) once admitted their
+      # WHOLE matrices at once, so a nightly burst parked most of the account's
+      # standard-runner admissions while current PR-head checks queued waiting for a runner.
+      # Both strategies declare a bounded `max-parallel`; this suite reads BOTH workflow files and reds if either cap
       # disappears, if one lane's footprint outgrows its per-lane ceiling, or if the
       # COMBINED footprint eats into the majority of the allowance reserved for PR and
       # merge-group checks. It also pins what the cap must not be paid for with —
