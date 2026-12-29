@@ -419,7 +419,7 @@ impl std::fmt::Debug for HiddenKeyedRows {
 ///   `m == 0 ⇔ keys equal`; for unequal keys `m` is a uniform-random nonzero
 ///   field element, so opening it reveals ONLY the match bit — never either key
 ///   value, never their difference. This is the standard MPC equality-to-zero
-///   test ([`shamir::mul_shares_raw`] + [`shamir::reconstruct_degree`]).
+///   test, opened by [`shamir::open_product`].
 /// - On a match, the DISCLOSED payload columns are emitted (they are disclosed
 ///   by the disclosure-minimisation rule, convention #4 — only the *key* is
 ///   hidden). The keys are NEVER reconstructed.
@@ -457,6 +457,10 @@ impl HiddenValueJoin {
     /// Build a hidden-value join driven by an honest-majority Shamir backend.
     pub fn new(backend: ShamirBackend) -> Self {
         HiddenValueJoin { backend }
+    }
+
+    pub(crate) fn backend(&self) -> &ShamirBackend {
+        &self.backend
     }
 
     /// Securely test whether two secret-shared field values are equal, opening
@@ -514,17 +518,18 @@ impl HiddenValueJoin {
         // Secret-share both keys, then run the shared-input core. The scalar path
         // deals its own shares; the batched path deals a whole key COLUMN up front
         // (a `BatchedShares`) and passes the per-row sharings straight in.
-        let (n, t) = Self::equality_params(source)?;
+        let n = Self::equality_parties(source)?;
         let sa = checked_vss_own_input(source, n, a)?;
         let sb = checked_vss_own_input(source, n, b)?;
-        Self::secure_equal_core(source, n, t, &sa, &sb)
+        Self::secure_equal_core(source, n, &sa, &sb)
     }
 
-    /// Read the source's `(n, t)` ONCE and refuse metadata outside the
+    /// The source's party count `n`, after refusing metadata outside the
     /// honest-majority headroom one multiplication needs (`2t+1 <= n`, checked so
-    /// a misreported `t` cannot wrap past the guard). Every later use of `n` / `t`
-    /// in the equality path is this validated pair, never a re-read.
-    fn equality_params(source: &dyn DistributedRandomness) -> Result<(usize, usize), MpcError> {
+    /// a misreported `t` cannot wrap past the guard), before anything is drawn.
+    /// Every draw here is checked against this `n`; [`shamir::open_product`] checks
+    /// the source's `(n, t)` again for the open.
+    fn equality_parties(source: &dyn DistributedRandomness) -> Result<usize, MpcError> {
         let (n, t) = (source.parties(), source.threshold());
         if t.checked_mul(2)
             .and_then(|v| v.checked_add(1))
@@ -534,7 +539,7 @@ impl HiddenValueJoin {
                 "secure_equal needs n >= 2t+1 (n={n}, t={t})"
             )));
         }
-        Ok((n, t))
+        Ok(n)
     }
 
     /// The match-bit core of the scalar `secure_equal`, over keys that are ALREADY
@@ -544,9 +549,9 @@ impl HiddenValueJoin {
     /// candidate. `sa` / `sb` must be degree-`t` sharings on the dealer's `n`-party
     /// points (exactly what `share` / `share_batch` produce).
     ///
-    /// `m = (a - b)·r` is opened at degree `2t`; `m == 0 ⇔ a == b`, and for unequal
-    /// keys `m` is uniform nonzero — so ONLY the match bit is revealed, never either
-    /// key or their difference.
+    /// `m = (a - b)·r` is opened with [`shamir::open_product`]; `m == 0 ⇔ a == b`, and
+    /// for unequal keys `m` is uniform nonzero — so ONLY the match bit is revealed, never
+    /// either key or their difference.
     ///
     /// **Integrity envelope — DETECT-only, never CORRECT (bead sq-ji5f; decision
     /// = the honest envelope).** The degree-`2t` open routes through
@@ -588,17 +593,16 @@ impl HiddenValueJoin {
         sa: &[Share],
         sb: &[Share],
     ) -> Result<bool, MpcError> {
-        let (n, t) = Self::equality_params(source)?;
-        Self::secure_equal_core(source, n, t, sa, sb)
+        let n = Self::equality_parties(source)?;
+        Self::secure_equal_core(source, n, sa, sb)
     }
 
     /// The masked-product equality core shared by the scalar `secure_equal` and
     /// [`Self::secure_equal_shared`], over the source's already-validated
-    /// `(n, t)` ([`Self::equality_params`]).
+    /// party count ([`Self::equality_parties`]).
     fn secure_equal_core(
         source: &mut dyn DistributedRandomness,
         n: usize,
-        t: usize,
         sa: &[Share],
         sb: &[Share],
     ) -> Result<bool, MpcError> {
@@ -610,10 +614,9 @@ impl HiddenValueJoin {
         let r = checked_shared_nonzero_mask(source, n)?;
         // d = a - b (local, degree t).
         let d = shamir::sub_shares(sa, sb)?;
-        // m = d * r (one multiplication, degree 2t).
-        let m_shares = shamir::mul_shares_raw(&d, &r)?;
-        // Open m at degree 2t. m == 0  <=>  d == 0  <=>  a == b.
-        let m = shamir::reconstruct_degree(&m_shares, 2 * t)?;
+        // m = d * r (one multiplication, degree 2t), opened with a random sharing of
+        // zero added. m == 0  <=>  d == 0  <=>  a == b.
+        let m = shamir::open_product(source, &d, &r)?;
         Ok(m == Fp::zero())
     }
 }
@@ -872,9 +875,9 @@ impl HiddenValueJoin {
     ///   The exact count is NOT hidden from the compute parties on this path: it is
     ///   the all-party output mode, whose tag opens are in every compute party's
     ///   transcript. Keeping the count out of their transcript is the recipient-only
-    ///   mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]); hiding
-    ///   it from the recipient as well is the separate DP-cardinality mode
-    ///   (bead sq-shk5).
+    ///   mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]), or
+    ///   [`Self::dp_batched_join`] for fewer slots than `B`. The recipient learns the
+    ///   count in every mode.
     ///
     /// HONESTY (the gated half — NOT faked). The per-candidate match BIT is still
     /// *opened* by `secure_equal_shared`: deriving a SECRET-shared match bit WITHOUT
@@ -920,14 +923,16 @@ impl HiddenValueJoin {
         self.batched_join_through(&mut self.backend.dealer(), left, right, bound)
     }
 
-    /// [`Self::batched_join`] with the key sharings, the equality masks AND the
-    /// whole oblivious output stage (selector / real-tag / payload-limb sharings
-    /// and the shuffle) drawn through ONE `source`, in that order — where the
+    /// [`Self::batched_join`] with the key sharings, the equality masks, each with the
+    /// sharing of zero for its open ([`shamir::open_product`]), AND the whole oblivious
+    /// output stage (selector / real-tag / payload-limb sharings and the shuffle) drawn through ONE `source`, in that order — where the
     /// output stage previously minted a second dealer from the backend and
     /// restarted the keystream. Refuses a source whose `(n, t)` differs from the
     /// backend's before any draw; every drawn sharing is shape-checked where it is
     /// consumed, and the shuffled column's shape on return. Shape checks only.
-    pub(crate) fn batched_join_through(
+    /// With [`crate::coin_toss::CoinTossRandomness`] no dealer takes part. The security
+    /// model is that of [`Self::batched_join`].
+    pub fn batched_join_through(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
@@ -1033,8 +1038,8 @@ impl HiddenValueJoin {
     /// [`crate::shamir::ShamirDealer::degree_reduce`] round), per candidate pair —
     /// **vastly** more multiplication rounds than `batched_join`'s single masked-open
     /// per pair. The reward is the per-pair confidentiality. This is the LAN,
-    /// `O(L)`-round profile the comparison module documents; the constant-round
-    /// (Rabbit/edaBits) speedup is the same future seam `compare` defers. We do not
+    /// `O(L)`-round profile the comparison module documents; [`crate::low_round`]
+    /// has an equality test with two rounds, which this join does not use. We do not
     /// extrapolate beyond the `secure_equal`/comparison feasibility envelope.
     ///
     /// ## Privacy property enforced (state it precisely — empirical-honesty rule)
@@ -1093,7 +1098,9 @@ impl HiddenValueJoin {
     /// whose `(n, t)` differs from the backend's before any draw; every drawn
     /// sharing is shape-checked where it is consumed, and the shuffled column's
     /// shape on return. Shape checks only.
-    pub(crate) fn fully_oblivious_batched_join_through(
+    /// With [`crate::coin_toss::CoinTossRandomness`] no dealer takes part. The security
+    /// model is that of [`Self::fully_oblivious_batched_join`].
+    pub fn fully_oblivious_batched_join_through(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
@@ -1133,7 +1140,7 @@ impl HiddenValueJoin {
     /// payload row and a SECRET-SHARED match bit that is never opened. Split out so
     /// the candidates (and the payload rows they carry) are reachable without
     /// re-running the output stage.
-    fn fully_oblivious_candidates(
+    pub(crate) fn fully_oblivious_candidates(
         &self,
         source: &mut dyn DistributedRandomness,
         left: &BatchedHiddenInput,
@@ -3013,21 +3020,24 @@ mod randomness_seam_tests {
     //! sq-yyro / issue #6117 — the hidden-value equality path draws its key
     //! sharings and its nonzero equality mask through
     //! [`DistributedRandomness`] instead of the dealer's inherent `share` /
-    //! `draw_nonzero_fp`. These tests pin that the single-dealer simulation draws
-    //! exactly what it drew before the routing, and that a PRSS source drives the
-    //! mask-only core correctly while failing closed on the input-sharing path.
+    //! `draw_nonzero_fp`. These tests pin what the single-dealer simulation draws, and that a
+    //! PRSS source drives the mask-only core correctly while failing closed on the
+    //! input-sharing path.
+    //!
+    //! The pins were first captured before the routing, which left them unchanged. They moved
+    //! once since: each product open now also draws a sharing of zero
+    //! ([`shamir::open_product`]).
     use super::*;
     use crate::prss::PrssRandomness;
     use crate::shamir::ShamirBackend;
 
-    /// Pinned from the PRE-ROUTING code (`dealer.share` + `draw_nonzero_fp` +
-    /// `share` inline). `secure_equal` returns only a bit, so the WITNESS draw
+    /// `secure_equal` returns only a bit, so the WITNESS draw
     /// after the calls is what pins the draw count: it is the next `draw_fp()`
     /// from the same dealer, and it moves if the equality path consumes more or
     /// fewer draws. It does not pin the order of the two key sharings, since
     /// swapping them changes neither the bit nor the count.
     #[test]
-    fn seeded_equality_path_draws_exactly_what_the_dealer_drew_before_the_seam() {
+    fn seeded_equality_path_draws_are_pinned() {
         let backend = ShamirBackend::new_seeded(5, 0x5EED7).unwrap();
         let join = HiddenValueJoin::new(backend.clone());
         let mut dealer = backend.dealer();
@@ -3037,15 +3047,15 @@ mod randomness_seam_tests {
         assert!(!join
             .secure_equal(&mut dealer, Fp::new(42), Fp::new(43))
             .unwrap());
-        assert_eq!(dealer.draw_fp().value(), 13364450358920826);
+        assert_eq!(dealer.draw_fp().value(), 1388396751701323652);
 
         let sa = dealer.share(Fp::new(9));
         let sb = dealer.share(Fp::new(9));
         assert!(join.secure_equal_shared(&mut dealer, &sa, &sb).unwrap());
-        assert_eq!(dealer.draw_fp().value(), 1388396751701323652);
+        assert_eq!(dealer.draw_fp().value(), 1549348945030793123);
     }
 
-    /// `secure_equal_shared` needs ONLY `shared_nonzero_mask` — which PRSS
+    /// `secure_equal_shared` needs only `shared_nonzero_mask` and `shared_zero_2t`, which PRSS
     /// genuinely implements, dealer-lessly — so a PRSS source must decide the
     /// match CORRECTLY over keys that were already shared. PRSS draws from OS
     /// entropy, so this asserts the verdict invariant, not pinned values.
@@ -3270,18 +3280,10 @@ mod randomness_seam_tests {
     /// both unchanged since the pre-routing code (`dealer.share_batch`).
     ///
     /// The two batched joins pin their output and a WITNESS draw from the join's
-    /// own dealer; the witness moves if the keys, the masks or the output stage
-    /// consume more or fewer draws. **Both witnesses moved in #6117 step 6**
-    /// (`1791168067962045003` → `459721877472897114` positional,
-    /// `604506784193922450` → `949282158979249119` keyed) because the oblivious
-    /// output stage now draws from the SAME source instead of minting a second
-    /// dealer: the join consumes 16 more draws on one keystream. The REVEALED
-    /// result and every modelled cost below are byte-identical to the pre-routing
-    /// values, and `seeded_batched_join_transcripts_are_pinned` shows the
-    /// key-and-mask PREFIX of the transcript is unchanged — only the output-stage
-    /// suffix is new.
+    /// own dealer; the witness moves if the keys, the masks, the sharings of zero or
+    /// the output stage consume more or fewer draws.
     #[test]
-    fn seeded_key_dealing_draws_exactly_what_the_dealer_drew_before_the_seam() {
+    fn seeded_key_dealing_and_join_draws_are_pinned() {
         let b = ShamirBackend::new_seeded(5, 0x5EED8).unwrap();
         let l = input(
             "L",
@@ -3342,7 +3344,7 @@ mod randomness_seam_tests {
             ),
             (3, 3, 3, 3, 12, 3)
         );
-        assert_eq!(dealer.draw_fp().value(), 1985712154807401802);
+        assert_eq!(dealer.draw_fp().value(), 1210208579419478567);
 
         let b = ShamirBackend::new_seeded(3, 0xBA7C2).unwrap();
         let join = HiddenValueJoin::new(b.clone());
@@ -3354,7 +3356,7 @@ mod randomness_seam_tests {
             (cost.bound, cost.shuffle.items, cost.shuffle.switches),
             (2, 2, 4)
         );
-        assert_eq!(dealer.draw_fp().value(), 2292455923086310036);
+        assert_eq!(dealer.draw_fp().value(), 402264687544446245);
     }
 
     /// The COMPLETE seam transcript of a batched join — both key columns (left
@@ -3368,18 +3370,11 @@ mod randomness_seam_tests {
     /// stage, the recorded log would stop at the equality masks and this
     /// `assert_eq!` on `methods` would fail.
     ///
-    /// The PREFIX fingerprints are the pre-routing whole-log pins
-    /// (`0x3928_3c3c_85e4_183f` / `0xbd36_3090_bbad_ff3c`, captured on the
-    /// pre-routing code by mapping each logged `share` to `vss_own_input` and each
-    /// `draw_nonzero_fp` + `share` pair to `shared_nonzero_mask`), asserted here
-    /// unchanged: the routing appended an output-stage SUFFIX and moved nothing in
-    /// the key/mask part. The full-log fingerprints are the new pins.
+    /// The PREFIX fingerprints cover the key sharings, then a mask and a sharing of zero for
+    /// each candidate pair.
     ///
-    /// The third case (`B = 5`, padding two pure-dummy slots onto the same three
-    /// candidates) is a NEW fixture: its method list and full-log fingerprint were
-    /// captured on the current code, so they pin today's behaviour forward and
-    /// make no pre-routing claim. Its PREFIX, however, is asserted against the
-    /// same pre-routing pin as the `B = 3` case.
+    /// The third case (`B = 5`) pads the same three candidates with two pure-dummy slots. Its
+    /// prefix is the same as in the `B = 3` case.
     #[test]
     fn seeded_batched_join_transcripts_are_pinned() {
         use crate::randomness::test_sources::{
@@ -3395,7 +3390,7 @@ mod randomness_seam_tests {
             methods,
             [
                 ["vss_own_input"; 6].as_slice(),
-                &["shared_nonzero_mask"; 3],
+                &["shared_nonzero_mask", "shared_zero_2t"].repeat(3),
                 // The output stage: per slot a selector (a PUBLIC bit, lifted
                 // with its own sharing) + a real-tag sharing + `2t + 1 = 5`
                 // tag-reduction re-sharings, then per payload limb the limb
@@ -3406,16 +3401,13 @@ mod randomness_seam_tests {
             ]
             .concat()
         );
-        // Prefix unchanged from the pre-routing pin; suffix is the new output stage.
-        assert_eq!(fingerprint(&rec.log[..9]), 0x3928_3c3c_85e4_183f);
-        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-        // fingerprint is the value the pre-re-randomisation code produced, so only
-        // the shuffle's own output and the draws after it moved.
+        assert_eq!(fingerprint(&rec.log[..12]), 0xea22_d8a1_933f_3d00);
+        // The draws before the shuffle, apart from what the shuffle returns.
         assert_eq!(
             fingerprint(prefix_before_first_shuffle(&rec.log)),
-            0x35e4_8905_57b6_816d
+            0xa987_64dd_be74_3e73
         );
-        assert_eq!(fingerprint(&rec.log), 0xf563_03af_2cc8_0641);
+        assert_eq!(fingerprint(&rec.log), 0xfa80_2ac8_1ef6_c986);
 
         let b = ShamirBackend::new_seeded(3, 0xBA7C2).unwrap();
         let join = HiddenValueJoin::new(b.clone());
@@ -3427,7 +3419,7 @@ mod randomness_seam_tests {
             methods,
             [
                 ["vss_own_input"; 4].as_slice(),
-                &["shared_nonzero_mask"; 2],
+                &["shared_nonzero_mask", "shared_zero_2t"].repeat(2),
                 // At `n = 3`, `t = 1` each reduction re-shares through 3 parties:
                 // per slot the tag costs 2 + 3 = 5 and each of the three limbs
                 // 1 + 3 = 4, so 17 per slot over two slots.
@@ -3436,22 +3428,20 @@ mod randomness_seam_tests {
             ]
             .concat()
         );
-        assert_eq!(fingerprint(&rec.log[..6]), 0xbd36_3090_bbad_ff3c);
-        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-        // fingerprint is the value the pre-re-randomisation code produced, so only
-        // the shuffle's own output and the draws after it moved.
+        assert_eq!(fingerprint(&rec.log[..8]), 0xe34c_3f0e_820d_019a);
+        // The draws before the shuffle, apart from what the shuffle returns.
         assert_eq!(
             fingerprint(prefix_before_first_shuffle(&rec.log)),
-            0x1ac1_763a_ba2c_84a9
+            0x7d7c_f8d5_7d84_fec5
         );
-        assert_eq!(fingerprint(&rec.log), 0x4d93_31c7_2de2_08e0);
+        assert_eq!(fingerprint(&rec.log), 0x0119_5487_494d_5547);
 
         // `B = 5` over the SAME three candidates: the output stage pads with two
         // PURE-DUMMY slots on top of the three real ones. That padding branch is
         // where a regression can hide — a `bound > candidates.len()` special case
         // that fell back to minting a dealer for the output stage would leave this
         // log with only the key/mask prefix. The prefix fingerprint is the SAME pin
-        // as the `B = 3` case above (same backend seed, same first nine draws):
+        // as the `B = 3` case above (same backend seed, same first twelve draws):
         // only the output suffix differs with `B`.
         let b = ShamirBackend::new_seeded(5, 0xBA7C1).unwrap();
         let join = HiddenValueJoin::new(b.clone());
@@ -3463,7 +3453,7 @@ mod randomness_seam_tests {
             methods,
             [
                 ["vss_own_input"; 6].as_slice(),
-                &["shared_nonzero_mask"; 3],
+                &["shared_nonzero_mask", "shared_zero_2t"].repeat(3),
                 // Five slots now, at the same 25 sharings per slot as the
                 // `B = 3` case (75 for three), then one shuffle over all five.
                 &["vss_own_input"; 125],
@@ -3472,15 +3462,13 @@ mod randomness_seam_tests {
             .concat()
         );
         // Same prefix pin as `B = 3`: `B` changes only the output suffix.
-        assert_eq!(fingerprint(&rec.log[..9]), 0x3928_3c3c_85e4_183f);
-        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-        // fingerprint is the value the pre-re-randomisation code produced, so only
-        // the shuffle's own output and the draws after it moved.
+        assert_eq!(fingerprint(&rec.log[..12]), 0xea22_d8a1_933f_3d00);
+        // The draws before the shuffle, apart from what the shuffle returns.
         assert_eq!(
             fingerprint(prefix_before_first_shuffle(&rec.log)),
-            0x33be_42c1_760b_6dbe
+            0x3aeb_f3b2_e8d0_bc24
         );
-        assert_eq!(fingerprint(&rec.log), 0xebc2_32c7_b6b7_cb63);
+        assert_eq!(fingerprint(&rec.log), 0x72d8_0a4f_7f98_4abd);
     }
 
     /// Every key sharing (any row of either column), every equality mask AND every
@@ -3791,6 +3779,33 @@ mod randomness_seam_tests {
             join.batched_join_through(&mut prss, &l, &r, 3),
             Err(MpcError::NotYetImplemented { .. })
         ));
+    }
+
+    /// Both joins without a dealer give the dealer's rows, and make no dealer. The shuffle
+    /// of this source refuses an element above degree `t`, so the runs also show that the
+    /// output stage reduces every selected element, tags included, before it shuffles.
+    #[test]
+    fn joins_without_a_dealer_agree_with_the_dealer_joins() {
+        use crate::coin_toss::CoinTossRandomness;
+        use crate::shamir::dealer_mints;
+        for n in [3, 4, 5] {
+            let join = HiddenValueJoin::new(ShamirBackend::new(n).unwrap());
+            let (l, r) = positional_pair();
+            let (rows, _) = join.batched_join(&l, &r, 4).unwrap();
+            let (oblivious_rows, _) = join.fully_oblivious_batched_join(&l, &r, 4).unwrap();
+            assert!(!rows.rows.is_empty(), "the fixture must have a match");
+            assert!(rows.rows.len() < l.len(), "and a pair that does not match");
+
+            let mut source = CoinTossRandomness::new(n).unwrap();
+            dealer_mints::reset();
+            let (got, _) = join.batched_join_through(&mut source, &l, &r, 4).unwrap();
+            assert_eq!(got, rows, "n = {n}");
+            let (got, _) = join
+                .fully_oblivious_batched_join_through(&mut source, &l, &r, 4)
+                .unwrap();
+            assert_eq!(got, oblivious_rows, "n = {n}");
+            assert_eq!(dealer_mints::count(), 0);
+        }
     }
 
     /// EMPTY inputs on both sides: no key to share and no candidate to compare,

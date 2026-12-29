@@ -160,8 +160,9 @@ pub(crate) fn updated_notification(uri: &str, activity: ActivityType) -> Value {
 pub(crate) struct Subscriptions {
     /// Subscribed topic IRIs, ordered so snapshots and emissions are deterministic.
     topics: BTreeSet<String>,
-    /// Serialized JSON-RPC notification messages awaiting the embedder's drain.
-    pending: Vec<String>,
+    /// Serialized JSON-RPC notification messages awaiting the embedder's drain, each with
+    /// its topic so the server can check read access again before it hands one over.
+    pub(crate) pending: Vec<(String, String)>,
 }
 
 impl Subscriptions {
@@ -191,12 +192,12 @@ impl Subscriptions {
     /// Queue one delivery. Called only AFTER the delivery-time read check passed.
     pub(crate) fn enqueue(&mut self, topic: &str, activity: ActivityType) {
         self.pending
-            .push(updated_notification(topic, activity).to_string());
+            .push((topic.to_string(), updated_notification(topic, activity).to_string()));
     }
 
     /// Drain every queued notification message.
     pub(crate) fn take(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending)
+        std::mem::take(&mut self.pending).into_iter().map(|(_, message)| message).collect()
     }
 }
 

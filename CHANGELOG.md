@@ -7,7 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-28
+
+A patch release that limits what untrusted RDF, SPARQL, SHACL, N3 and geometry input can
+cost, applies query limits on every worker thread, and closes gaps in the ACP, ODRL and MCP
+access checks. Read the ACP and MCP entries before upgrading. It also carries every change
+merged since 0.1.9: the main ones are below, and the compare link at the end of this file
+shows them all. This entry does not mean the release is published: verify the tagged run
+and every registry and release artifact. crates.io publication still waits on the bootstrap.
+
 ### Changed
+
+- **SPARQL:** a query or update is a syntax error if its operators nest more than 512
+  levels (256 in WebAssembly), its groups or function calls more than 128, or if its
+  prefixes and repeated terms expand far beyond its size. Long chains of `||`, `&&`,
+  `UNION` and joined groups stay valid. An ill-typed `xsd:boolean` now sorts after all
+  well-typed literals, in `ORDER BY`, `MIN` and `MAX`. An update template instance that
+  is not an RDF triple is left out.
+
+- **RDF input:** request bodies, and the JSON-LD and RDF/XML loaders of `sparq-core`,
+  refuse documents whose terms or entities expand far beyond their size or that nest
+  too deeply. In JSON-LD, remote contexts through `@import`, empty term IRIs and a list
+  directly in a graph container are refused too. Applications that load other syntaxes
+  from untrusted sources can call `sparq_core::untrusted::check_untrusted`.
+
+- **sparq-engine:** query limits, cancellation and the `SERVICE` policy apply on every
+  worker thread.
+
+- **sparq-solid:** an ACP document closes its resource if it uses matcher attributes,
+  named individuals or modes that sparq does not evaluate, and a write that would leave
+  such a document is refused. Check stored `.acr` documents before upgrading. Each
+  recorded ODRL rule has its own ledger entry.
+
+- **sparq-mcp:** in pod mode, deleting a resource needs write access to its container
+  and removes the resource's own access rules, and an ACP server with an `agent` needs a
+  `client` and an `issuer`.
+
+- **sparq-shacl:** paths, node expressions and brackets of the compact syntax nest at
+  most 64 levels.
+
+- **sparq-geo:** non-finite coordinates, very long arcs, and overlays or buffers whose
+  segments meet too often are ordinary expression errors.
+
+- **sparq-reason:** finite `ClosureLimits::max_join_rows` and `max_total_join_rows`
+  also count the N3 text engine's search work: every backward-rule attempt, facts
+  tried inside a proof, formula matching, data-list walks, regex compilation and
+  search, premise atoms by the size of their operands, and nested closures.
+  `ClosureLimits::deadline` is read during that work as well as between rounds. The
+  default limits count none of it.
 
 - **sparq-server:** `ServerConfig::solid_authz_trust_auto_budget` records automatic
   or explicit combined-budget selection. The default infers it from the existing
@@ -2280,7 +2327,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/sparq-org/sparq/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
