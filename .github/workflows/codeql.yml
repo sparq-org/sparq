@@ -206,7 +206,7 @@ jobs:
       needs.changes.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-analyze-{1}', github.run_id, strategy.job-index) }}
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-analyze-{1}', github.run_id, strategy.job-index) }}
       queue: max
     timeout-minutes: 45
     permissions:

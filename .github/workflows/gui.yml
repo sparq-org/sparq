@@ -113,7 +113,7 @@ jobs:
     name: "operational GUI frontend (build, lint, typecheck, mocked-IPC e2e)"
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-gui-app', github.run_id) }}
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-gui-app', github.run_id) }}
       queue: max
     timeout-minutes: 35
     outputs:

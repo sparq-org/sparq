@@ -119,9 +119,6 @@ jobs:
     # Mirrors bench-ec2.yml's `github.repository == 'sparq-org/sparq'` guard.
     if: github.repository == 'sparq-org/sparq'
     runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-5' || format('{0}-release-plz-pr', github.run_id) }}
-      queue: max
     permissions:
       contents: write       # commit the version bump + changelog onto the Release-PR branch
       pull-requests: write  # open / update the Release-PR
@@ -330,9 +327,6 @@ jobs:
     name: release-plz / tag (handoff to release.yml)
     if: github.repository == 'sparq-org/sparq'
     runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-release-plz-release', github.run_id) }}
-      queue: max
     permissions:
       contents: write  # create + push the v<version> git tag
       actions: read # scripts/main_health.py reads this repository's workflow runs

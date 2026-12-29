@@ -287,11 +287,17 @@ so none can shadow `ci-fast`.
 **Runner lanes.** A push to `main` starts many jobs at once, and GitHub gives runners to the
 oldest job first. So that a new pull request does not wait behind them, each of those jobs
 waits its turn in one of a fixed set of lanes: a job-level concurrency group
-`post-merge-lane-<n>` that all workflows share, with `queue: max` so that nothing waiting is
-cancelled. A lane holds one runner. On every other event the group is the job's own, so
-nothing waits. A job waiting for a lane has no verdict yet. `ci-main` and a few short jobs
-stay outside; `scripts/tests/test_pr_trigger_policy.py` declares the number of lanes, lists
-those exceptions, and fails when a new post-merge job names no lane.
+`post-merge-lane-<n>` that all workflows share. A lane holds one runner, and `queue: max`
+keeps the jobs of a lane from cancelling each other. A new run of the same workflow still
+cancels a waiting job where the workflow itself sets `cancel-in-progress`. A job waiting for
+a lane has no verdict yet. `ci-main` and a few short jobs stay outside;
+`scripts/tests/test_pr_trigger_policy.py` declares the number of lanes, lists those
+exceptions, and fails when a new post-merge job names no lane.
+
+On other events the lanes add no wait of their own. But most workflows run once at a time per
+branch, so a schedule or a dispatch on `main` waits behind a push run of the same workflow,
+which may be waiting for a lane, and the next merge can replace it while it waits. When the
+result matters, dispatch on a branch at that commit.
 
 A pull request therefore no longer shows what only those suites catch: a crate change that
 breaks the receipt verifier, `proof-methods` or a JavaScript package it feeds, the Solid

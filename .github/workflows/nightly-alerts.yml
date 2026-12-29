@@ -84,12 +84,12 @@ jobs:
     if: contains(fromJSON('["schedule", "push"]'), github.event.workflow_run.event)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # On the job, so that skipped runs never enter the group. One group for every alert: two
-    # runs of one lane cannot race to open its issue, and the alerts after a merge hold one
-    # runner between them. `queue: max` keeps every alert that waits; the default would
-    # cancel all but the newest.
+    # On the job, so that skipped runs never enter the group. One group per lane: two runs
+    # of one lane cannot race to open its issue, and lanes do not displace each other.
+    # `queue: max` lets up to 100 alerts of a lane wait; the default would keep only the
+    # newest. One group for all lanes would reach that limit in a burst of merges.
     concurrency:
-      group: nightly-alerts
+      group: nightly-alerts-${{ github.event.workflow_run.workflow_id }}
       queue: max
     permissions:
       contents: read # the script

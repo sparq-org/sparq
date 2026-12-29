@@ -48,8 +48,11 @@ permissions:
   contents: read
 
 concurrency:
+  # Each run compares one merge with its parent and no later run repeats that, so on main
+  # none may be cancelled, running or waiting.
   group: vectorized-feature-off-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -105,7 +108,7 @@ jobs:
     name: artifact-exact-equality (wasm bundle feature-OFF)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-4' || format('{0}-artifact-exact-equality', github.run_id) }}
+      group: ${{ github.event_name == 'push' && 'post-merge-lane-8' || format('{0}-artifact-exact-equality', github.run_id) }}
       queue: max
     permissions:
       contents: read

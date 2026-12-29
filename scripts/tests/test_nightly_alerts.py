@@ -674,9 +674,12 @@ class Wiring(unittest.TestCase):
         self.assertFalse({"ref", "repository"} & set(checkout["with"]))
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertEqual(step["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
-        # One group for every alert, so two of one lane never race. `queue: max` keeps all
-        # that wait; the default would cancel all but the newest and lose their failures.
-        self.assertEqual(alert["concurrency"], {"group": "nightly-alerts", "queue": "max"})
+        # One group per lane, so two alerts of one lane never race and a burst of runs of the
+        # other lanes cannot fill its queue. `queue: max` keeps those that wait; the default
+        # would cancel all but the newest and lose their failures.
+        self.assertEqual(alert["concurrency"], {
+            "group": "nightly-alerts-${{ github.event.workflow_run.workflow_id }}",
+            "queue": "max"})
         self.assertNotIn("${{", step["run"])
         self.assertNotIn("continue-on-error", step)
 

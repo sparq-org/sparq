@@ -527,7 +527,7 @@ class WorkflowTests(unittest.TestCase):
         include:
           - backend: memory
             name: lws touchstone
-            lane: post-merge-lane-4
+            lane: post-merge-lane-6
             timeout: 45
           - backend: durable
             name: lws touchstone durable
