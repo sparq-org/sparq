@@ -5,13 +5,16 @@
 # NON-merge-queue lane modelled on site-e2e.yml / js.yml. It validates the things a dev box
 # without the webview system libraries (webkit2gtk / WebView2 / WKWebView) cannot:
 #   1. the shared framework-agnostic TS client (packages/sparq-client) typechecks and passes its
-#      unit tests, and its tracked wasm d.ts matches a fresh build,
+#      unit tests (js.yml, which runs on every push, checks its tracked wasm d.ts),
 #   2. the operational GUI frontend builds, typechecks and passes its mocked-IPC suite,
 #   3. the Tauri crate (gui/src-tauri) compiles + clippies CLEAN against the real engine, on
 #      EVERY desktop platform the release matrix ships (macOS / Linux x64 + arm64 / Windows).
 #
-# SCOPE: pushes to main that touch what these jobs read (the paths below). The marketing site is not
-# among them: site-e2e.yml lints, typechecks and builds it, and pages.yml builds it on every push.
+# SCOPE: pushes to main that touch the paths below, and every day. The marketing site is not among
+# them: site-e2e.yml lints, typechecks and builds it, and pages.yml builds it on every push. Nor are
+# the engine crates that the desktop app compiles, because they change far more often than it does:
+# an engine change that breaks only the desktop app is found by the daily run or the release gate
+# (scripts/main_health.py), not by the merge itself.
 #
 # BLOCKING vs ADVISORY. None of these jobs is a required check (the one required check is
 # ci-fast); a job is declared advisory in `.github/advisory-registry.json` (#3773 — before that, exclusion was inferred from
@@ -45,20 +48,28 @@ name: gui
 on:
   push:
     branches: [main]
-    # Every input the jobs read: the frontend, the shared client, the npm scripts that build the
-    # wasm bundles, and the root lockfile the workspace installs from.
+    # What the jobs read, except the engine crates and their lock file (see SCOPE): the frontend, the
+    # shared client, the forms fixtures its tests load, the recipe of the wasm bundles, the Rust
+    # workspace settings, and the root lockfile the workspace installs from.
     paths:
       - "gui/**"
       - "packages/sparq-client/**"
+      - "crates/sparq-forms/tests/fixtures/*.golden.json"
+      - "crates/sparq-wasm/npm.toml"
       - "js/package.json"
-      - "js/npm.toml"
       - "js/scripts/**"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
       - "scripts/ci/tauri-driver-drift-tripwire.sh"
       - "scripts/wasm_bundle.py"
       - ".github/actions/wasm-bundle/**"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/gui.yml"
+  # For the engine crates: nightly-alerts files a failure.
+  schedule:
+    - cron: "19 7 * * *"
   # sq-ymr2e.6 — manual flake probe: run the tauri-driver smoke N times in sequence
   # to measure consecutive-green rate. Trigger via "Run workflow" in the GitHub Actions UI.
   # The `probe_runs` input defaults to 20 (the acceptance-criteria bar); the tauri-e2e-probe job
@@ -144,14 +155,6 @@ jobs:
         uses: ./.github/actions/wasm-bundle
         with:
           bundle: web
-
-      # sq-jpki — the package re-exports the wasm-pack GENERATED `Store` surface from the TRACKED
-      # copy `packages/sparq-client/src/generated/sparq_wasm.d.ts`. Assert that copy is
-      # BYTE-IDENTICAL to the bundle's, so a binding change that was not re-synced
-      # (`npm run sync:wasm-types`) fails here instead of drifting from the engine.
-      - name: "@sparq/client tracked wasm d.ts byte-identical to the built one"
-        working-directory: packages/sparq-client
-        run: npm run check:wasm-types
 
       # The GUI's Inference (sq-tp1m), Full-text and Streaming (sq-9ifq4) tools. Each bundle is
       # OPTIONAL at build time (sync-wasm warn-skips when absent), but with them the export runs the
@@ -512,7 +515,16 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
+    env:
+      PROBE_RUNS: ${{ inputs.probe_runs }}
     steps:
+      - name: Check probe_runs
+        run: |
+          if ! [[ "$PROBE_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::probe_runs must be a positive whole number"
+            exit 1
+          fi
+
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Install Tauri system dependencies (+ WebKitWebDriver, xvfb)
@@ -565,17 +577,16 @@ jobs:
       # Run the smoke N times, counting greens. A pass-on-N/N means the lane is stable.
       # Each iteration writes to its own artifacts/probe-run-$i subdir so earlier
       # failure evidence is not overwritten by later runs; all subdirs are uploaded below.
-      - name: Run flake probe (${{ inputs.probe_runs }} consecutive runs)
+      - name: Run flake probe (consecutive runs)
         working-directory: gui/e2e
         env:
           APP_BINARY: ${{ github.workspace }}/gui/src-tauri/target/debug/sparq-gui
           NO_AT_BRIDGE: "1"
         run: |
-          RUNS=${{ inputs.probe_runs }}
           GREENS=0
           FAILS=0
-          for i in $(seq 1 "$RUNS"); do
-            echo "--- probe run $i / $RUNS ---"
+          for i in $(seq 1 "$PROBE_RUNS"); do
+            echo "--- probe run $i / $PROBE_RUNS ---"
             if ARTIFACTS_DIR="${{ github.workspace }}/gui/e2e/artifacts/probe-run-$i" \
                 xvfb-run --auto-servernum dbus-run-session -- npm run test:e2e; then
               GREENS=$((GREENS + 1))
@@ -585,7 +596,7 @@ jobs:
             fi
           done
           echo ""
-          echo "=== FLAKE PROBE RESULT: $GREENS / $RUNS green, $FAILS failures ==="
+          echo "=== FLAKE PROBE RESULT: $GREENS / $PROBE_RUNS green, $FAILS failures ==="
           # Exit 0 regardless — the probe is informational; CI captures the count.
 
       - name: Upload probe failure artifacts

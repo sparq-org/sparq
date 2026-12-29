@@ -39,7 +39,7 @@ on:
       - "js/src/**"
       - "js/scripts/**"
       - "js/package.json"
-      - "js/npm.toml"
+      - "crates/sparq-wasm/npm.toml"
       - "scripts/wasm_bundle.py"
       - ".github/actions/wasm-bundle/**"
       - "package.json"
