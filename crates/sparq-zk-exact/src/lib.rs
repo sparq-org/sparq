@@ -7,6 +7,7 @@ pub mod joint;
 mod plan;
 pub mod pq;
 mod prover;
+mod pseudonym;
 mod r1cs;
 mod relation;
 pub mod service;
@@ -21,7 +22,11 @@ pub use plan::{
     Width, WidthEncoding,
 };
 pub use prover::PROVER;
-pub use status::Snapshot;
+pub use pseudonym::{ChooseUse, Pseudonym};
+pub use status::{
+    signed::{SignedSnapshot, SignedStatus, StatusList},
+    Snapshot,
+};
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v2";
