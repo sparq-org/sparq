@@ -25,8 +25,8 @@
 //!   [`centroid`] — metric measurements and the mathematical centroid, using
 //!   the same local equirectangular frame for geographic geometries.
 //! - the set operations [`intersection`] / [`union`] / [`difference`] /
-//!   [`sym_difference`] — point-set operations over `geo`'s `BooleanOps`
-//!   (polygon overlay) plus directly-implemented line/point cases: point-in/on
+//!   [`sym_difference`] — point-set operations over `i_overlay` (polygon
+//!   overlay) plus directly-implemented line/point cases: point-in/on
 //!   tests, line∩line via `geo`'s `line_intersection`, and the 1-D
 //!   set-subtraction cases (line−line / line−polygon and their symDifference)
 //!   via `i_overlay`'s string-line clip + linear referencing — the gap `geo`'s
@@ -44,16 +44,16 @@
 
 use crate::crossings::{
     check_buffer, check_clip, check_distance, check_overlay, check_relation, planar_distance,
-    ring_lines, sweep,
+    ring_lines, share_near_vertices, sweep, GridRings,
 };
 use crate::literal::{in_range, Crs, GeoGeometry};
 use crate::GeoError;
 use geo::dimensions::Dimensions;
 use geo::relate::IntersectionMatrix;
 use geo::{
-    Area, BooleanOps, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
+    Area, BoundingRect, Buffer, Centroid, Closest, Contains, ConvexHull, CoordsIter,
     Distance, Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate,
+    LineIntersection, MapCoords, Relate, Winding,
 };
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
@@ -830,7 +830,7 @@ fn simplify_path(
 /// - points / multipoints: empty (an empty MULTIPOINT),
 /// - curves: the end points appearing an ODD number of times (mod-2 rule;
 ///   closed curves have an empty boundary),
-/// - surfaces: the exterior + interior rings as a MULTILINESTRING,
+/// - surfaces: the exterior and interior rings as a LINESTRING or MULTILINESTRING,
 /// - geometry collections: unsupported in v1 (heterogeneous boundary).
 pub fn boundary(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     let geometry = boundary_geometry(&g.geometry)?;
@@ -858,7 +858,10 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     }
 
     fn rings(p: &Polygon<f64>) -> impl Iterator<Item = LineString<f64>> + '_ {
-        std::iter::once(p.exterior().clone()).chain(p.interiors().iter().cloned())
+        std::iter::once(p.exterior())
+            .chain(p.interiors())
+            .filter(|ring| !ring.0.is_empty())
+            .cloned()
     }
 
     Ok(match g {
@@ -868,10 +871,8 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
         }
         Geometry::LineString(ls) => curve_boundary(std::iter::once(ls)),
         Geometry::MultiLineString(mls) => curve_boundary(mls.0.iter()),
-        Geometry::Polygon(p) => Geometry::MultiLineString(MultiLineString(rings(p).collect())),
-        Geometry::MultiPolygon(mp) => {
-            Geometry::MultiLineString(MultiLineString(mp.0.iter().flat_map(rings).collect()))
-        }
+        Geometry::Polygon(p) => collect_lines(rings(p).collect()),
+        Geometry::MultiPolygon(mp) => collect_lines(mp.0.iter().flat_map(rings).collect()),
         Geometry::Rect(r) => boundary_geometry(&Geometry::Polygon(r.to_polygon()))?,
         Geometry::Triangle(t) => boundary_geometry(&Geometry::Polygon(t.to_polygon()))?,
         Geometry::GeometryCollection(_) => {
@@ -886,17 +887,14 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
 //
 // GeoSPARQL defines `geof:intersection` / `union` / `difference` /
 // `symDifference` as the set-theoretic operations on the geometries' point
-// sets, returning the result geometry. `geo`'s `BooleanOps` realises this for
-// the POLYGON×POLYGON case (a polygon-overlay algorithm) but does NOT touch
-// 1-D operands — it only nodes/overlays polygons. We fill the 1-D gap with two
-// roll-your-own pieces (see AGENTS.md "Upstream blockers"):
+// sets, returning the result geometry. Polygon overlay keeps collinear nodes so
+// adjacent results can share the vertices along their boundaries. The 1-D
+// operands use two local algorithms:
 //
 //   * line ∩ polygon / line − polygon — a robustly-noded polyline clip via
-//     `i_overlay`'s string-line overlay (`FloatClip::clip_by`). This is the
-//     SAME overlay engine `geo 0.33` itself uses for polygon overlay, exposed
-//     for the open-path (string) case `geo` does not re-export. `invert=false`
-//     keeps the in-polygon portions (intersection); `invert=true` keeps the
-//     out-of-polygon portions (difference).
+//     `i_overlay`'s string-line overlay (`FloatClip::clip_by`). With
+//     `invert=false` it keeps the in-polygon portions for intersection. With
+//     `invert=true` it keeps the out-of-polygon portions for difference.
 //   * line − line / line ∆ line — `i_overlay`'s string overlay clips lines
 //     only against CLOSED shapes, so a genuine line-on-line subtraction is
 //     done here directly: subtract the collinear-overlap parameter intervals of
@@ -912,7 +910,11 @@ use geo::line_intersection::line_intersection;
 use geo::CoordinatePosition;
 use geo_types::Line;
 
-use i_overlay::core::fill_rule::FillRule;
+use geo_overlay::core::fill_rule::FillRule;
+use geo_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
+use geo_overlay::core::overlay_rule::OverlayRule;
+use geo_overlay::i_float::int::point::IntPoint;
+use i_overlay::core::fill_rule::FillRule as ClipFillRule;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::string::clip::ClipRule;
 
@@ -1036,13 +1038,133 @@ fn collect_lines(lines: Vec<LineString<f64>>) -> Geometry<f64> {
     }
 }
 
+fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
+    if polygons.0.len() == 1 {
+        Geometry::Polygon(polygons.0.pop().unwrap())
+    } else {
+        Geometry::MultiPolygon(polygons)
+    }
+}
+
+/// Polygon × polygon set operation on an integer [`Lattice`]. An error if the operands
+/// are above the limits in [`crate::crossings`].
+///
+/// The result is not validated. It can, rarely, be invalid, such as a hole that touches
+/// itself where many edges almost coincide.
+fn polygon_overlay(
+    a: &MultiPolygon<f64>,
+    b: &MultiPolygon<f64>,
+    rule: OverlayRule,
+) -> Result<Geometry<f64>, GeoError> {
+    check_overlay(ring_lines(a).chain(ring_lines(b)).collect())?;
+    let lattice = Lattice::new(a, b);
+    let mut operands = [a, b].map(|operand| -> GridRings {
+        let rings = operand.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
+        // Closing vertices are implicit.
+        rings.map(|ring| ring.0.iter().skip(1).map(|c| lattice.cell(*c)).collect()).collect()
+    });
+    share_near_vertices(&mut operands)?;
+
+    let mut overlay = Overlay::new_custom(
+        operands.iter().flatten().map(Vec::len).sum(),
+        IntOverlayOptions {
+            // A vertex of one part on another part's edge stays a vertex of
+            // both, so the last-digit rounding of `f64` cannot separate them.
+            preserve_output_collinear: true,
+            ogc: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    for (rings, role) in operands.iter().zip([ShapeType::Subject, ShapeType::Clip]) {
+        for ring in rings {
+            let cells = ring.iter().map(|c| IntPoint::new(c.x as i32, c.y as i32));
+            overlay.add_path_iter(cells, role);
+        }
+    }
+    let polygon = |shape: Vec<Vec<IntPoint>>| {
+        let mut rings =
+            shape.into_iter().map(|ring| ring.into_iter().map(|p| lattice.coord(p)).collect());
+        let shell = rings.next().expect("overlay shape has an exterior");
+        let mut polygon = Polygon::new(shell, rings.collect());
+        // The overlay can wind a hole that touches the shell either way.
+        polygon.interiors_mut(|holes| holes.iter_mut().for_each(Winding::make_cw_winding));
+        polygon
+    };
+    let shapes = overlay.overlay(rule, FillRule::EvenOdd);
+    Ok(collect_polygons(shapes.into_iter().map(polygon).collect()))
+}
+
+/// The integer grid of an overlay: `scale` cells per coordinate unit, and the cell in the
+/// middle of the operands, from which the 32-bit cells of `i_overlay` are counted.
+///
+/// Decimal operands get a decimal lattice, if they span less than 2^31 units of their
+/// last decimal place, and the largest ordinate has at most about 15 digits. It holds
+/// each ordinate, and dividing by the scale returns exactly the `f64` that was read.
+/// Other operands get a binary lattice of 2^30 to 2^31 cells per extent, and their
+/// ordinates move by up to half a cell.
+struct Lattice {
+    scale: f64,
+    middle: Coord<f64>,
+}
+
+impl Lattice {
+    fn new(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Self {
+        /// Leaves decimal ordinates some bits of headroom over their `f64` rounding.
+        const DECIMAL_BITS: i32 = 50;
+        const HALF_EXTENT_BITS: i32 = 30;
+        let coords = || a.coords_iter().chain(b.coords_iter());
+        // `None` if both operands are empty.
+        let rect = coords().map(Point).collect::<MultiPoint<f64>>().bounding_rect();
+        let half = rect.map_or(0.0, |r| r.width().max(r.height()) / 2.0);
+        // With all vertices in one place, any scale will do.
+        let half = if half > 0.0 { half } else { 1.0 };
+        let ordinates = || coords().flat_map(|c| [c.x, c.y]);
+        let largest = ordinates().fold(half, |max, v| max.max(v.abs()));
+
+        let mut decimals = 1.0;
+        let is_decimal = ordinates().all(|v| loop {
+            // Powers of ten are exact up to here.
+            if half * decimals >= 2f64.powi(HALF_EXTENT_BITS)
+                || largest * decimals >= 2f64.powi(DECIMAL_BITS)
+                || decimals > 1e22
+            {
+                break false;
+            }
+            if (v * decimals).round() / decimals == v {
+                break true;
+            }
+            decimals *= 10.0;
+        });
+        // The power of two that brings a positive `f64` just below `2^bits`.
+        let fill = |v: f64, bits: i32| bits - 1 - ((v.to_bits() >> 52) as i32 - 1023);
+        let scale = if is_decimal {
+            let by_extent = fill(half * decimals, HALF_EXTENT_BITS);
+            decimals * 2f64.powi(by_extent.min(fill(largest * decimals, DECIMAL_BITS)))
+        } else {
+            2f64.powi(fill(half, HALF_EXTENT_BITS))
+        };
+        let mut lattice = Lattice { scale, middle: Coord::zero() };
+        lattice.middle = rect.map_or(Coord::zero(), |r| lattice.cell(r.center()));
+        lattice
+    }
+
+    fn cell(&self, c: Coord<f64>) -> Coord<f64> {
+        Coord { x: (c.x * self.scale).round(), y: (c.y * self.scale).round() } - self.middle
+    }
+
+    fn coord(&self, cell: IntPoint) -> Coord<f64> {
+        (Coord { x: f64::from(cell.x), y: f64::from(cell.y) } + self.middle) / self.scale
+    }
+}
+
 // ---- intersection -----------------------------------------------------------------
 
 /// `geof:intersection` — the geometry of the points common to `a` and `b`.
 ///
 /// Supported operand combinations (either argument order):
 ///
-/// - polygon ∩ polygon → MULTIPOLYGON (`geo`'s `BooleanOps`),
+/// - polygon ∩ polygon → POLYGON or MULTIPOLYGON (polygon overlay),
 /// - point ∩ anything → the point if it lies on the other geometry, else an
 ///   empty MULTIPOINT (point-in/on test via `CoordinatePosition`),
 /// - line ∩ polygon → the portion(s) of the line inside-or-on the polygon,
@@ -1060,10 +1182,9 @@ pub fn intersection(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, Geo
 }
 
 fn intersection_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
-    // Polygon × polygon: the BooleanOps overlay.
+    // Polygon × polygon: the polygon overlay.
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        check_overlay(ring_lines(&pa).chain(ring_lines(&pb)).collect())?;
-        return Ok(Geometry::MultiPolygon(pa.intersection(&pb)));
+        return polygon_overlay(&pa, &pb, OverlayRule::Intersect);
     }
     match (dimension(a), dimension(b)) {
         // Either operand empty (or a heterogeneous collection): no intersection.
@@ -1282,7 +1403,7 @@ fn clip_line_by_polygon(
             continue;
         }
         let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
-        for piece in path.clip_by(&shapes, FillRule::EvenOdd, rule) {
+        for piece in path.clip_by(&shapes, ClipFillRule::EvenOdd, rule) {
             if piece.len() < 2 {
                 continue;
             }
@@ -1351,7 +1472,7 @@ fn line_minus_lines(
 
 /// `geof:union` — the geometry of the points in `a` OR `b`.
 ///
-/// - polygon ∪ polygon → MULTIPOLYGON (`geo`'s `BooleanOps`),
+/// - polygon ∪ polygon → POLYGON or MULTIPOLYGON (polygon overlay),
 /// - point ∪ point → MULTIPOINT (the union of the coordinate sets),
 /// - line ∪ line → MULTILINESTRING (the constituent curves, concatenated; this
 ///   is a valid OGC union — overlapping curves are NOT dissolved/noded, which
@@ -1365,8 +1486,7 @@ pub fn union(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoError> 
 
 fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        check_overlay(ring_lines(&pa).chain(ring_lines(&pb)).collect())?;
-        return Ok(Geometry::MultiPolygon(pa.union(&pb)));
+        return polygon_overlay(&pa, &pb, OverlayRule::Union);
     }
     match (dimension(a), dimension(b)) {
         // Empty operand: the union is the other operand (cloned).
@@ -1394,7 +1514,7 @@ fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>,
 
 /// `geof:difference` — the geometry of the points in `a` but NOT in `b`.
 ///
-/// - polygon − polygon → MULTIPOLYGON (`geo`'s `BooleanOps`),
+/// - polygon − polygon → POLYGON or MULTIPOLYGON (polygon overlay),
 /// - point − anything → the points of `a` that do NOT lie on `b` (MULTIPOINT),
 /// - point − point (special-cased by the above): exact set subtraction,
 /// - line − polygon → the portions of the line OUTSIDE the polygon, as a
@@ -1411,8 +1531,7 @@ pub fn difference(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoEr
 
 fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        check_overlay(ring_lines(&pa).chain(ring_lines(&pb)).collect())?;
-        return Ok(Geometry::MultiPolygon(pa.difference(&pb)));
+        return polygon_overlay(&pa, &pb, OverlayRule::Difference);
     }
     match (dimension(a), dimension(b)) {
         // Empty `a`: nothing to keep. Empty `b`: `a` unchanged.
@@ -1456,7 +1575,7 @@ fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<
 /// `geof:symDifference` — the geometry of the points in exactly one of `a`, `b`
 /// (i.e. (a−b) ∪ (b−a)).
 ///
-/// - polygon ∆ polygon → MULTIPOLYGON (`geo`'s `BooleanOps`),
+/// - polygon ∆ polygon → POLYGON or MULTIPOLYGON (polygon overlay),
 /// - point ∆ point → MULTIPOINT (the symmetric difference of the coord sets),
 /// - point ∆ line/polygon (either order) → the points of the 0-D operand not on
 ///   the other, unioned with the other operand (a GEOMETRYCOLLECTION when mixed
@@ -1476,8 +1595,7 @@ fn sym_difference_geometry(
     b: &Geometry<f64>,
 ) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        check_overlay(ring_lines(&pa).chain(ring_lines(&pb)).collect())?;
-        return Ok(Geometry::MultiPolygon(pa.xor(&pb)));
+        return polygon_overlay(&pa, &pb, OverlayRule::Xor);
     }
     match (dimension(a), dimension(b)) {
         (None, None) => Ok(empty_of_dimension(0)),
@@ -1511,7 +1629,7 @@ fn sym_difference_geometry(
 /// geometry, as a MULTIPOLYGON (geo 0.33's `Buffer`, rounded joins/caps).
 ///
 /// - Metric units require a geographic CRS: the geometry is projected into a
-///   LOCAL EQUIRECTANGULAR metre frame about its mean latitude, buffered
+///   LOCAL EQUIRECTANGULAR metre frame about its bounding-box centre, buffered
 ///   there, and unprojected — accurate at local scale and increasingly
 ///   distorted for continent-scale geometries or near the poles.
 /// - [`Unit::Degree`] / [`Unit::Radian`] buffer in euclidean coordinate space

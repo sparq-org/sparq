@@ -18,9 +18,17 @@
 //! (O(1) hash check, zero copy) — see [`crate::PodStore::query_as`].
 
 use oxrdf::{NamedNode, Variable};
-use spargebra::algebra::{Expression, GraphPattern, QueryDataset};
+use spargebra::algebra::{
+    AggregateExpression, Expression, GraphPattern, OrderExpression, QueryDataset,
+};
 use spargebra::term::NamedNodePattern;
 use spargebra::{Query, SparqlParser};
+use std::collections::HashSet;
+
+/// Bounds on the copies of the `FROM NAMED` list that [`limit_graph_patterns`] makes for
+/// several `GRAPH ?g` patterns: names, and bytes in those names.
+const MAX_GRAPH_FILTER_ENTRIES: usize = 65_536;
+const MAX_GRAPH_FILTER_BYTES: usize = 4 << 20;
 
 /// Rewrite `sparql` so it can only see `allowed` named graphs. Returns the rewritten
 /// query string (parse → transform → serialize round-trip).
@@ -122,51 +130,127 @@ pub fn wrap_for_view(sparql: &str) -> Result<String, String> {
 /// it appears among a query's default-graph IRIs — a `FROM` clause here (the
 /// `default-graph-uri` protocol parameter is the equivalent signal at the HTTP layer, handled
 /// by the Solid server, not this string API) — the default graph FOR THAT QUERY becomes the
-/// RDF merge of the session's authorized named graphs. In `FROM NAMED` position it "names
-/// nothing" (treated as absent) and never binds `GRAPH ?g`.
+/// RDF merge of the session's authorized named graphs. In `FROM NAMED` it is treated as
+/// absent: it names no graph and, as the only name listed, restricts nothing.
 ///
-/// This is DEFAULT public surface: the spec-conformant empty-default + explicit-union read
-/// path ([`wrap_for_view_opt_in`]) is always on. The opt-in is the ONLY way a bare
-/// default-graph pattern sees anything; without it the standing default graph is empty.
+/// [`wrap_for_view_opt_in`] always interprets this IRI. The `legacy-union-default-graph`
+/// feature switches [`crate::PodStore`] reads to [`wrap_for_view`], which leaves it alone.
 pub const UNION_DEFAULT_GRAPH_IRI: &str = "http://www.w3.org/ns/solid/sparql#union-default-graph";
 
-/// Detect the union-default-graph opt-in and STRIP the reserved IRI from the query's
-/// dataset clause. Returns `true` iff the reserved IRI was present in a **default-graph**
-/// (`FROM`) position (the opt-in signal per the Editor's Draft §"Union default graph mode").
-///
-/// The reserved IRI is a *signal*, never a real graph name, so it is removed from BOTH the
-/// default and named dataset positions before evaluation:
-/// - in `FROM NAMED` position it must be treated as **absent** (draft: "names nothing …
-///   `GRAPH ?g` never binds to it") — leaving it would intersect the view's authorized
-///   named-graph set down to the empty set and wrongly collapse `GRAPH ?g` to zero solutions;
-/// - when stripping empties the whole dataset clause (e.g. the query carried ONLY
-///   `FROM <reserved>`), the clause is dropped so the query round-trips as "no dataset
-///   clause" and the view applies the FULL authorized named-graph set (draft: "when only
-///   the reserved IRI is given, the named-graph set remains the authorized set, so `GRAPH`
-///   patterns stay usable alongside the union default graph").
-///
-/// Matching is EXACT (a near-miss IRI is a normal, absent, per-pod-model dataset reference
-/// that contributes nothing and never widens): an unrecognised value therefore fails
-/// **closed** — it does NOT silently enable the union default graph.
-fn take_union_default_opt_in(q: &mut Query) -> bool {
-    let dataset = match q {
-        Query::Select { dataset, .. }
-        | Query::Construct { dataset, .. }
-        | Query::Describe { dataset, .. }
-        | Query::Ask { dataset, .. } => dataset,
+/// Only an exact `FROM` match opts in. In that case apply any `FROM NAMED` restriction
+/// to the query's own `GRAPH` patterns before dropping the dataset clause. Keeping it
+/// would restrict the fresh wrappers that implement the full readable union too.
+fn take_union_default_opt_in(q: &mut Query) -> Result<bool, String> {
+    let (dataset, pattern) = match q {
+        Query::Select {
+            dataset, pattern, ..
+        }
+        | Query::Construct {
+            dataset, pattern, ..
+        }
+        | Query::Describe {
+            dataset, pattern, ..
+        }
+        | Query::Ask {
+            dataset, pattern, ..
+        } => (dataset, pattern),
     };
-    let Some(d) = dataset.as_mut() else { return false };
+    let Some(d) = dataset.as_mut() else {
+        return Ok(false);
+    };
     let reserved = NamedNode::new_unchecked(UNION_DEFAULT_GRAPH_IRI);
     let opt_in = d.default.contains(&reserved);
     d.default.retain(|g| *g != reserved);
     if let Some(named) = d.named.as_mut() {
         named.retain(|g| *g != reserved);
     }
-    let empty = d.default.is_empty() && d.named.as_ref().is_none_or(|n| n.is_empty());
-    if empty {
+    let named = d.named.as_deref().unwrap_or_default();
+    if opt_in && !named.is_empty() {
+        limit_graph_patterns(pattern, named)?;
+    }
+    // Without the opt-in, only a clause that names nothing else is dropped.
+    if opt_in || (d.default.is_empty() && named.is_empty()) {
         *dataset = None;
     }
-    opt_in
+    Ok(opt_in)
+}
+
+/// Only variable GRAPH patterns need an IN list. A solution always binds the graph
+/// variable, so the filter still works at the end of the serialized group. The view
+/// enforces visibility even for fixed names that need no filter.
+fn limit_graph_patterns(p: &mut GraphPattern, named: &[NamedNode]) -> Result<(), String> {
+    // Borrow the names in first-occurrence order until the expansion check passes.
+    let mut seen = HashSet::new();
+    let names: Vec<_> = named.iter().filter(|&n| seen.insert(n)).collect();
+    let mut patterns = 0;
+    filter_graph_patterns(p, &mut |name| {
+        patterns += usize::from(matches!(name, NamedNodePattern::Variable(_)));
+        None
+    });
+    let bytes: usize = names.iter().map(|n| n.as_str().len()).sum();
+    if patterns > 1
+        && (names.len().saturating_mul(patterns) > MAX_GRAPH_FILTER_ENTRIES
+            || bytes.saturating_mul(patterns) > MAX_GRAPH_FILTER_BYTES)
+    {
+        return Err(format!(
+            "FROM NAMED expansion exceeds limit of {MAX_GRAPH_FILTER_ENTRIES} names or \
+             {MAX_GRAPH_FILTER_BYTES} bytes (distinct names={}, bytes={bytes}, \
+             variable GRAPH patterns={patterns})",
+            names.len()
+        ));
+    }
+    filter_graph_patterns(p, &mut |name| match name {
+        NamedNodePattern::NamedNode(n) if seen.contains(n) => None,
+        NamedNodePattern::NamedNode(_) => Some(Expression::Literal(false.into())),
+        NamedNodePattern::Variable(v) => Some(Expression::In(
+            Box::new(Expression::Variable(v.clone())),
+            names
+                .iter()
+                .map(|&n| Expression::NamedNode(n.clone()))
+                .collect(),
+        )),
+    });
+    Ok(())
+}
+
+/// Visit local GRAPH patterns in postorder so counting and filtering cover the same scopes.
+fn filter_graph_patterns(
+    p: &mut GraphPattern,
+    filter: &mut impl FnMut(&NamedNodePattern) -> Option<Expression>,
+) {
+    visit_exists_of(p, &mut |p| filter_graph_patterns(p, filter));
+    match p {
+        GraphPattern::Graph { name, inner } => {
+            filter_graph_patterns(inner, filter);
+            if let Some(expr) = filter(name) {
+                *p = GraphPattern::Filter {
+                    expr,
+                    inner: Box::new(std::mem::take(p)),
+                };
+            }
+        }
+        GraphPattern::Join { left, right }
+        | GraphPattern::Union { left, right }
+        | GraphPattern::Minus { left, right }
+        | GraphPattern::Lateral { left, right }
+        | GraphPattern::LeftJoin { left, right, .. } => {
+            filter_graph_patterns(left, filter);
+            filter_graph_patterns(right, filter);
+        }
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Group { inner, .. }
+        | GraphPattern::Project { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. } => filter_graph_patterns(inner, filter),
+        // A SERVICE pattern is evaluated over the remote endpoint's own dataset.
+        GraphPattern::Service { .. }
+        | GraphPattern::Bgp { .. }
+        | GraphPattern::Path { .. }
+        | GraphPattern::Values { .. } => {}
+    }
 }
 
 /// sq-gq28y (issue #1546). The **spec-conformant default** read-path rewrite: the
@@ -175,22 +259,22 @@ fn take_union_default_opt_in(q: &mut Query) -> bool {
 /// [`crate::PodStore::query_as`] uses by default (the `legacy-union-default-graph` feature
 /// swaps it back to [`wrap_for_view`] for a union-always escape hatch).
 ///
-/// Detects + strips the reserved [`UNION_DEFAULT_GRAPH_IRI`] from the dataset clause, then:
-/// - **opt-in present** (reserved IRI in a `FROM` clause) → apply the per-pattern GRAPH
-///   wrap ([`wrap_for_view`]'s transformation) so bare default-graph patterns range over
-///   the session's authorized named graphs — the union default graph, emulated at the
-///   query layer (the engine's view keeps its `Empty` default graph; no `UnionOfVisible`
-///   engine mode is needed — design record §5.4(a));
-/// - **opt-in absent** → leave default-graph patterns UNWRAPPED, so they evaluate against
-///   the view's **empty** default graph and yield zero solutions (draft: "The standing
-///   default graph of the queried dataset MUST be empty").
+/// With [`UNION_DEFAULT_GRAPH_IRI`] in `FROM`, default-graph patterns range over all
+/// readable graphs. Other `FROM` clauses add nothing. Without `FROM NAMED`, `GRAPH`
+/// ranges over all readable graphs too. Otherwise it is limited to the readable names
+/// listed. The rewrite drops the dataset clause and wraps default-graph patterns in
+/// `GRAPH`. `DESCRIBE` therefore returns no triples with the opt-in,
+/// because the view's default graph remains empty.
 ///
-/// Per-request only: the choice is a pure function of THIS query's dataset clause, so it
-/// cannot leak across requests (the store/session carry no union-default state).
+/// Without the opt-in, ordinary dataset clauses apply and the standing default graph
+/// is empty. In either mode a `FROM NAMED` clause with the reserved IRI is ignored.
 ///
 /// # Errors
 ///
 /// Returns `Err` for invalid syntax or unsupported/incompatible VERSION announcements.
+/// With the opt-in and multiple variable `GRAPH` patterns, the number of such patterns
+/// times the number of distinct non-reserved `FROM NAMED` names must not exceed 65,536, and
+/// times the total length of these names must not exceed 4 MiB.
 ///
 /// # Examples
 ///
@@ -212,7 +296,7 @@ fn take_union_default_opt_in(q: &mut Query) -> bool {
 /// ```
 pub fn wrap_for_view_opt_in(sparql: &str) -> Result<String, String> {
     let (mut q, versions) = sparq_engine::parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-    if take_union_default_opt_in(&mut q) {
+    if take_union_default_opt_in(&mut q)? {
         wrap_query(&mut q, sparql);
     }
     serialize_with_versions(q, versions)
@@ -259,6 +343,7 @@ fn fresh_graph_var(fresh: &mut Fresh) -> NamedNodePattern {
 /// Recursively wrap default-graph-scoped triple/path patterns in `GRAPH ?fresh { … }`.
 /// `in_graph` = already inside a GRAPH scope (leave those patterns alone).
 fn wrap_in_graph(p: &mut GraphPattern, fresh: &mut Fresh, in_graph: bool) {
+    visit_exists_of(p, &mut |p| wrap_in_graph(p, fresh, in_graph));
     match p {
         GraphPattern::Bgp { patterns } => {
             if in_graph || patterns.is_empty() {
@@ -300,18 +385,12 @@ fn wrap_in_graph(p: &mut GraphPattern, fresh: &mut Fresh, in_graph: bool) {
             wrap_in_graph(left, fresh, in_graph);
             wrap_in_graph(right, fresh, in_graph);
         }
-        GraphPattern::LeftJoin { left, right, expression } => {
+        GraphPattern::LeftJoin { left, right, .. } => {
             wrap_in_graph(left, fresh, in_graph);
             wrap_in_graph(right, fresh, in_graph);
-            if let Some(e) = expression {
-                wrap_expr(e, fresh, in_graph);
-            }
         }
-        GraphPattern::Filter { expr, inner } => {
-            wrap_expr(expr, fresh, in_graph);
-            wrap_in_graph(inner, fresh, in_graph);
-        }
-        GraphPattern::Extend { inner, .. }
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Extend { inner, .. }
         | GraphPattern::OrderBy { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
@@ -323,10 +402,36 @@ fn wrap_in_graph(p: &mut GraphPattern, fresh: &mut Fresh, in_graph: bool) {
     }
 }
 
-/// EXISTS / NOT EXISTS carry nested patterns; wrap those too.
-fn wrap_expr(e: &mut Expression, fresh: &mut Fresh, in_graph: bool) {
+/// Apply `f` to the pattern of each EXISTS / NOT EXISTS in the expressions of `p` itself, not
+/// in those of its child patterns.
+fn visit_exists_of(p: &mut GraphPattern, f: &mut dyn FnMut(&mut GraphPattern)) {
+    match p {
+        GraphPattern::LeftJoin {
+            expression: Some(e),
+            ..
+        }
+        | GraphPattern::Filter { expr: e, .. }
+        | GraphPattern::Extend { expression: e, .. } => visit_exists(e, f),
+        GraphPattern::OrderBy { expression, .. } => {
+            for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
+                visit_exists(e, f);
+            }
+        }
+        GraphPattern::Group { aggregates, .. } => {
+            for (_, aggregate) in aggregates {
+                if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                    visit_exists(expr, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply `f` to the pattern of each EXISTS / NOT EXISTS in `e`.
+fn visit_exists(e: &mut Expression, f: &mut dyn FnMut(&mut GraphPattern)) {
     match e {
-        Expression::Exists(inner) => wrap_in_graph(inner, fresh, in_graph),
+        Expression::Exists(inner) => f(inner),
         Expression::Or(a, b)
         | Expression::And(a, b)
         | Expression::Equal(a, b)
@@ -339,26 +444,26 @@ fn wrap_expr(e: &mut Expression, fresh: &mut Fresh, in_graph: bool) {
         | Expression::Subtract(a, b)
         | Expression::Multiply(a, b)
         | Expression::Divide(a, b) => {
-            wrap_expr(a, fresh, in_graph);
-            wrap_expr(b, fresh, in_graph);
+            visit_exists(a, f);
+            visit_exists(b, f);
         }
         Expression::In(a, list) => {
-            wrap_expr(a, fresh, in_graph);
+            visit_exists(a, f);
             for x in list {
-                wrap_expr(x, fresh, in_graph);
+                visit_exists(x, f);
             }
         }
         Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            wrap_expr(a, fresh, in_graph);
+            visit_exists(a, f);
         }
         Expression::If(a, b, c) => {
-            wrap_expr(a, fresh, in_graph);
-            wrap_expr(b, fresh, in_graph);
-            wrap_expr(c, fresh, in_graph);
+            visit_exists(a, f);
+            visit_exists(b, f);
+            visit_exists(c, f);
         }
         Expression::Coalesce(list) | Expression::FunctionCall(_, list) => {
             for x in list {
-                wrap_expr(x, fresh, in_graph);
+                visit_exists(x, f);
             }
         }
         Expression::Bound(_) | Expression::NamedNode(_) | Expression::Literal(_) | Expression::Variable(_) => {}

@@ -3557,28 +3557,28 @@
     "write_select_mixed_csv_ns_per_row": {
       "label": "Write SELECT CSV — mixed terms",
       "suite": "Result writing",
-      "dataset": "4,096 rows with IRIs, repeated blank nodes, language tags and integers",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
       "query": "Serialize materialized SELECT rows as CSV",
       "unit": "ns/row"
     },
     "write_select_mixed_json_ns_per_row": {
       "label": "Write SELECT JSON — mixed terms",
       "suite": "Result writing",
-      "dataset": "4,096 rows with IRIs, repeated blank nodes, language tags and integers",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
       "query": "Serialize materialized SELECT rows as JSON",
       "unit": "ns/row"
     },
     "write_select_mixed_tsv_ns_per_row": {
       "label": "Write SELECT TSV — mixed terms",
       "suite": "Result writing",
-      "dataset": "4,096 rows with IRIs, repeated blank nodes, language tags and integers",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
       "query": "Serialize materialized SELECT rows as TSV",
       "unit": "ns/row"
     },
     "write_select_mixed_xml_ns_per_row": {
       "label": "Write SELECT XML — mixed terms",
       "suite": "Result writing",
-      "dataset": "4,096 rows with IRIs, repeated blank nodes, language tags and integers",
+      "dataset": "4,096 rows with IRIs, repeated blank nodes, directional strings and integers",
       "query": "Serialize materialized SELECT rows as XML",
       "unit": "ns/row"
     },

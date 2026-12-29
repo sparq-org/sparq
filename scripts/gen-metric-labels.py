@@ -364,7 +364,7 @@ def build():
         sizes = {shape: int(n) for shape, n in
                  (line.split() for line in fh if not line.startswith("#"))}
     for shape, desc, content in (
-        ("mixed", "mixed terms", "IRIs, repeated blank nodes, language tags and integers"),
+        ("mixed", "mixed terms", "IRIs, repeated blank nodes, directional strings and integers"),
         ("escaped", "long escaped text", "quotes, delimiters, tabs and newlines"),
         ("sparse", "sparse bindings", "two bound variables out of twelve"),
     ):

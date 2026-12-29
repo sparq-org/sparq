@@ -3,14 +3,14 @@ use oxrdf::vocab::xsd;
 
 #[test]
 fn select_requires_the_ordered_header_cells_and_rows() {
-    let source = mixed(3, false);
+    let source = mixed(3);
     for (name, format, write) in SELECT {
         let check = |result: &QueryResult| check::select(&source, format, write(result).as_bytes());
         check(&source).unwrap();
-        assert!(check(&mixed(2, false)).is_err(), "{name} dropped a row");
-        assert!(check(&mixed(4, false)).is_err(), "{name} added a row");
+        assert!(check(&mixed(2)).is_err(), "{name} dropped a row");
+        assert!(check(&mixed(4)).is_err(), "{name} added a row");
 
-        let mut damaged = mixed(3, false);
+        let mut damaged = mixed(3);
         damaged.vars.swap(0, 1);
         assert!(check(&damaged).is_err(), "{name} swapped variables");
         damaged.vars.swap(0, 1);
@@ -26,15 +26,15 @@ fn select_requires_the_ordered_header_cells_and_rows() {
 fn only_csv_loses_datatype_language_and_empty_vs_unbound() {
     for (name, format, write) in SELECT {
         let csv = format == QueryResultsFormat::Csv;
-        let source = mixed(1, false);
-        let mut damaged = mixed(1, false);
+        let source = mixed(1);
+        let mut damaged = mixed(1);
         damaged.rows[0][3] = Some(Literal::new_typed_literal("0", xsd::INT).into());
         assert_eq!(
             check::select(&source, format, write(&damaged).as_bytes()).is_ok(),
             csv,
             "{name} datatype"
         );
-        damaged = mixed(1, false);
+        damaged = mixed(1);
         damaged.rows[0][2] = Some(
             Literal::new_language_tagged_literal("مرحبا", "fr")
                 .unwrap()
@@ -63,12 +63,17 @@ fn only_csv_loses_datatype_language_and_empty_vs_unbound() {
 }
 
 #[test]
-fn json_requires_direction() {
-    let source = mixed(1, true);
-    let doc = to_sparql_json(&source);
-    check::select(&source, QueryResultsFormat::Json, doc.as_bytes()).unwrap();
-    let damaged = doc.replace("rtl", "ltr");
-    assert!(check::select(&source, QueryResultsFormat::Json, damaged.as_bytes()).is_err());
+fn only_csv_loses_direction() {
+    for (name, format, write) in SELECT {
+        let source = mixed(1);
+        let mut damaged = mixed(1);
+        damaged.rows[0][2] = Some(label(false).into());
+        assert_eq!(
+            check::select(&source, format, write(&damaged).as_bytes()).is_ok(),
+            format == QueryResultsFormat::Csv,
+            "{name} direction"
+        );
+    }
 }
 
 #[test]
@@ -82,7 +87,7 @@ fn csv_checks_embedded_quotes_and_newlines() {
 
 #[test]
 fn a_boolean_or_a_short_record_cannot_pass_as_a_solution() {
-    let source = mixed(1, false);
+    let source = mixed(1);
     let boolean = br#"{"head":{},"boolean":true}"#;
     assert!(check::select(&source, QueryResultsFormat::Json, boolean).is_err());
     let short = b"item,group,label,rank\r\nhttp://example.org/item/0,head\r\n";
@@ -91,10 +96,10 @@ fn a_boolean_or_a_short_record_cannot_pass_as_a_solution() {
 
 #[test]
 fn blank_renaming_is_one_to_one_across_rows() {
-    let source = mixed(17, false);
+    let source = mixed(17);
     for (name, format, write) in SELECT {
         let check = |doc: &QueryResult| check::select(&source, format, write(doc).as_bytes());
-        let mut renamed = mixed(17, false);
+        let mut renamed = mixed(17);
         renamed.rows[0][1] = Some(blank(42).into());
         assert!(check(&renamed).is_err(), "{name} split a blank node");
         renamed.rows[16][1] = Some(blank(42).into());
@@ -148,13 +153,13 @@ fn bad_last_select_aborts_the_measurement() {
     let mut calls = 0;
     select_series(
         "mixed",
-        &mixed(2, false),
+        &mixed(2),
         "json",
         QueryResultsFormat::Json,
         |source| {
             calls += 1;
             if calls == 6 {
-                to_sparql_json(&mixed(1, false))
+                to_sparql_json(&mixed(1))
             } else {
                 to_sparql_json(source)
             }

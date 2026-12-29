@@ -38,12 +38,12 @@ fn table(columns: &[&str], n: usize, row: impl Fn(usize) -> Vec<Option<Term>>) -
     }
 }
 
-fn mixed(n: usize, directed: bool) -> QueryResult {
+fn mixed(n: usize) -> QueryResult {
     table(&["item", "group", "label", "rank"], n, |i| {
         vec![
             Some(iri(i).into()),
             Some(blank(i % 16).into()),
-            Some(label(directed && i % 2 == 0).into()),
+            Some(label(i % 2 == 0).into()),
             Some(Literal::from(i as i64).into()),
         ]
     })
@@ -166,19 +166,13 @@ fn construct_series(
 }
 
 pub fn run() {
-    eprintln!("note: SELECT XML and TSV lose base direction; using plain language tags for those two writers");
-    let plain = mixed(4096, false);
-    let directed = mixed(4096, true);
+    let mixed = mixed(4096);
     let long = table(&["item", "text"], 1024, |i| {
         vec![Some(iri(i).into()), Some(escaped(i).into())]
     });
     let sparse = sparse(4096);
     for (name, format, write) in SELECT {
-        let mixed = match format {
-            QueryResultsFormat::Xml | QueryResultsFormat::Tsv => &plain,
-            _ => &directed,
-        };
-        for (shape, source) in [("mixed", mixed), ("escaped", &long), ("sparse", &sparse)] {
+        for (shape, source) in [("mixed", &mixed), ("escaped", &long), ("sparse", &sparse)] {
             select_series(shape, source, name, format, write);
         }
     }

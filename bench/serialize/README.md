@@ -69,9 +69,7 @@ pass the [reader checks](../serve-throughput/src/check.rs) outside the timer.
 
 - SELECT covers mixed terms, long escaped literals and sparse bindings.
   `sparesults` checks JSON, XML and TSV for variable order, row order,
-  unbound cells and exact terms. JSON includes directional strings. The
-  XML and TSV writers currently discard base direction, so their mixed
-  fixtures use ordinary language tags and the run prints a notice.
+  unbound cells and exact terms, including the base direction of a string.
 - CSV uses Python's standard CSV reader. It compares lexical values, including
   embedded newlines, with the same empty field for an unbound cell and an
   empty string. It preserves blank-node identity up to consistent renaming.
