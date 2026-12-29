@@ -59,6 +59,17 @@
 //! the backward depth limit in `bounded`), with structural unification through lists and quoted
 //! formulae on both sides.
 //!
+//! A forward premise that declares its own universal, `{ @forAll :x. :x :p :b } => …`,
+//! reads `∀x. x :p :b`. No set of instances proves it; a stored `∀z. z :p :b` does. Each
+//! premise atom is matched against a stored statement as usual, and the match is kept
+//! when `x` met a universal of that statement which no other variable of the atom holds:
+//! the statement holds for every value of `z`, so the atom does for every value of `x`,
+//! with the other variables fixed. `independent_match` states the conditions and the
+//! proof, and `premise_universals_matchable` and `unreachable_by_goals` the placements
+//! that are matched this way. Every other placement is refused with an error. The
+//! compiled engine's store holds ground ids only, so such an atom matches nothing there,
+//! and the incremental engine hands these rules to this one.
+//!
 //! Conclusion blank nodes are EXISTENTIALS instantiated fresh once per
 //! (rule, conclusion-binding) firing — cwm's quant-implies semantics.
 //!
@@ -100,7 +111,7 @@ pub mod parser;
 pub mod serialize;
 // Automatic stratification for store-scoped negation-as-failure (GH #6201, #5756).
 pub(crate) mod bounded;
-mod strata;
+pub(crate) mod strata;
 use bounded::{settle, Bounded, Truncation};
 pub use bounded::ClosureLimits;
 pub use strata::NegationCycles;
@@ -2629,8 +2640,8 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
 ///
 /// A premise's own `@forAll` uses the forward firing's independence check and
 /// placement limits. Only rules in the data document supply evidence for a
-/// quantified implication. Backward rules in either document keep such a
-/// premise unsupported, with the same quantified-antecedent error.
+/// quantified implication. A premise that backward rules of either document can prove
+/// is unsupported, with the same quantified-antecedent error.
 pub fn reason_n3_query_terms(data: &str, query: &str) -> Result<Vec<[Term; 3]>, String> {
     query_terms_in(data, query, Truncation::top_level())
 }
@@ -2640,11 +2651,12 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
     let data_parsed = bounded::parse_n3(data, "", &cuts)?;
     let query_parsed = bounded::parse_n3(query, "", &cuts)?;
     validate_rule_quantifiers(&query_parsed)?;
-    // The query validator covers its own backward rules. Data backward rules also
-    // make a store universal unsafe in a goal, just as in a forward document (GH #6882).
-    if !data_parsed.backward_rules.is_empty()
-        && query_parsed.rules.iter().any(|r| premise_universals(&r.premise).is_some())
-    {
+    // The query validator covers its own backward rules. The data's resolve a query's
+    // goals too (GH #6882).
+    if query_parsed.rules.iter().any(|r| {
+        premise_universals(&r.premise).is_some()
+            && !unreachable_by_goals(&r.premise, &data_parsed.backward_rules)
+    }) {
         return Err(QUANTIFIED_ANTECEDENT.into());
     }
     if query_parsed.rules.is_empty() {
@@ -2714,26 +2726,20 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
     let mut sk_counter = 0usize;
     let mut scratch = FiringScratch::default();
     for (ri, rule) in query_parsed.rules.iter().enumerate() {
-        let premise = order_premise(&rule.premise);
+        let mut premise = order_premise(&rule.premise);
+        // The data closure is this top-level run's store. Nested closures use their
+        // own universal namespace through the same check in the forward loop.
+        let universals = split_premise_universals(&mut premise);
+        let own = serialize::UNIVERSAL_VAR;
         let (concl_blanks, concl_vars) = conclusion_existentials(&rule.conclusion);
         let Some(root) = bw.root_path(ri) else { break };
         let bindings = match_premise(
-            &mut Premise::new(&premise),
+            &mut Premise::of_rule(&premise, universals.as_deref(), own, Some(&concl_vars)),
             &facts,
             JoinMode::All,
             &bw,
             root,
         );
-        // The data closure is this top-level run's store. Nested closures use their
-        // own universal namespace through the same firing check in the forward loop.
-        let universals = premise_universals(&premise);
-        let bindings: Vec<Binding> = match universals.as_deref() {
-            None => bindings,
-            Some(us) => bindings
-                .into_iter()
-                .filter(|b| independent_firing(b, us, serialize::UNIVERSAL_VAR))
-                .collect(),
-        };
         let mut emit = |b: &Binding, sk: Option<&FxHashMap<String, String>>| {
             for c in &rule.conclusion {
                 let c = match sk {
@@ -3839,7 +3845,7 @@ fn run_closure(
 /// [`run_closure`] over a document whose own universals are the variables named with the
 /// prefix `own_universals`: `__ua.` for a document, `__ul.<k>.` for the statements of a
 /// formula closed in the [`formula_closure`] run `k`. Only those can prove a rule
-/// premise's own universal ([`independent_firing`]).
+/// premise's own universal ([`independent_match`]).
 /// `escape` preserves only the input formula's enclosing live names in a nested run;
 /// every run escapes names minted by its own proofs before storing them.
 #[allow(clippy::too_many_arguments)]
@@ -3917,6 +3923,10 @@ fn run_closure_in(
     for r in rules.iter_mut().chain(backward_rules.iter_mut()) {
         r.premise = order_premise(&r.premise);
     }
+    // Each rule's own premise universals (GH #6882): `None` for nearly every rule, whose
+    // firings are then never inspected.
+    let premise_meta: Vec<Option<PremiseUniversals>> =
+        rules.iter_mut().map(|r| split_premise_universals(&mut r.premise)).collect();
     // STRATA (GH #6201, #5756): a rule that store-scope negates / aggregates over a
     // predicate this document derives runs in a later stratum than every rule deriving it.
     // A program with no such negation is ONE stratum and takes exactly the single-pass
@@ -3989,11 +3999,16 @@ fn run_closure_in(
     // of non-monotonic rules do not mint endless new blanks).
     let concl_meta: Vec<(Vec<String>, Vec<String>)> =
         rules.iter().map(|r| conclusion_existentials(&r.conclusion)).collect();
-    // Each rule's own premise universals (GH #6882): `None` for nearly every rule, whose
-    // firings are then never inspected.
-    let premise_meta: Vec<Option<Box<[String]>>> =
-        rules.iter().map(|r| premise_universals(&r.premise)).collect();
-    let mut premises: Vec<_> = rules.iter().map(|r| Premise::new(&r.premise)).collect();
+    let mut premises: Vec<_> = rules
+        .iter()
+        .zip(&premise_meta)
+        .zip(&concl_meta)
+        .map(|((r, us), (_, concl_vars))| {
+            // A recorded proof names the premises, which takes the whole binding.
+            let read = (!record_premises).then_some(&concl_vars[..]);
+            Premise::of_rule(&r.premise, us.as_deref(), own_universals, read)
+        })
+        .collect();
     let mut fired: Vec<FxHashSet<String>> = vec![FxHashSet::default(); rules.len()];
     let mut scratch = FiringScratch::default();
     let mut sk_counter = 0usize;
@@ -4063,7 +4078,7 @@ fn run_closure_in(
     let mut trans_rules: FxHashMap<usize, usize> = FxHashMap::default(); // rule -> state index
     for (ri, rule) in rules.iter().enumerate() {
         let (joins, needs_full) = &rule_meta[ri];
-        // A premise universal must reach the firing check, which the fast path skips.
+        // A premise universal must reach [`Premise::prune`], which the fast path skips.
         if premise_meta[ri].is_some() || joins.len() != 2 {
             continue;
         }
@@ -4368,16 +4383,6 @@ fn run_closure_in(
                     }
                     bs
                 };
-                // A quantified premise holds only where its universals bound this run's
-                // independent store universals (GH #6882).
-                let universals = premise_meta[ri].as_deref();
-                let bindings: Vec<Binding> = match universals {
-                    None => bindings,
-                    Some(us) => bindings
-                        .into_iter()
-                        .filter(|b| independent_firing(b, us, own_universals))
-                        .collect(),
-                };
                 let (concl_blanks, concl_vars) = &concl_meta[ri];
                 // The rule's firings, charged before any conclusion is instantiated.
                 if !bw.work.charge(bindings.len().saturating_mul(rule.conclusion.len()), truncated) {
@@ -4396,7 +4401,7 @@ fn run_closure_in(
                             {
                                 let prem = if record_premises {
                                     supporting_premises(
-                                        rule, b, universals.is_some(), &facts, &bw, escape,
+                                        rule, b, premise_meta[ri].is_some(), &facts, &bw, escape,
                                     )
                                 } else {
                                     Vec::new()
@@ -5008,7 +5013,7 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
 /// **No output depends on iteration order.** Each table is seeded by its own `RandomState`, so
 /// its order was never fixed, before or after this representation. Every reader of a whole
 /// binding is order-free: [`canonical_new_firings`]'s proof-mode tie-break sorts the encoding
-/// it collects, and [`independent_firing`] and the depth check (`bounded::generated`) ask a
+/// it collects, and [`independent_match`] and the depth check (`bounded::generated`) ask a
 /// question of every entry.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Binding {
@@ -5103,6 +5108,25 @@ enum JoinMode<'d> {
 struct Premise<'a> {
     atoms: &'a [[Term; 3]],
     probes: Vec<AtomProbes>,
+    /// For a rule with premise universals (GH #6882).
+    quantified: Option<Quantified<'a>>,
+}
+
+/// What the rows of a premise with universals are checked against after each atom.
+struct Quantified<'a> {
+    universals: &'a [AtomUniversals],
+    /// The prefix of the run's own universals.
+    own: &'a str,
+    /// What reads each variable, or `None` to keep every variable of a row.
+    read: Option<HashMap<String, Readers>>,
+}
+
+/// What reads a variable of a premise.
+#[derive(Default)]
+struct Readers {
+    conclusion: bool,
+    /// The last two atoms.
+    atoms: [Option<usize>; 2],
 }
 
 impl<'a> Premise<'a> {
@@ -5110,7 +5134,80 @@ impl<'a> Premise<'a> {
         Self {
             atoms,
             probes: Vec::new(),
+            quantified: None,
         }
+    }
+
+    /// `read` names the variables that the caller reads from a row, or `None` for all.
+    fn of_rule(
+        atoms: &'a [[Term; 3]],
+        universals: Option<&'a [AtomUniversals]>,
+        own: &'a str,
+        read: Option<&'a [String]>,
+    ) -> Self {
+        // A clause that a variable supplies can read any name of the row.
+        let named = |atom| is_join_atom(atom) || quantified_implication(atom);
+        let quantified = universals.map(|universals| Quantified {
+            universals,
+            own,
+            read: read.filter(|_| atoms.iter().all(named)).map(|conclusion| {
+                let mut readers: HashMap<String, Readers> = HashMap::default();
+                for (at, atom) in atoms.iter().enumerate() {
+                    for v in variables(atom) {
+                        let reader = readers.entry(v).or_default();
+                        reader.atoms = [Some(at), reader.atoms[0]];
+                    }
+                }
+                for v in conclusion {
+                    if let Some(reader) = readers.get_mut(v) {
+                        reader.conclusion = true;
+                    }
+                }
+                readers
+            }),
+        });
+        Self {
+            quantified,
+            ..Self::new(atoms)
+        }
+    }
+
+    /// Drop the rows that atom `at` does not prove for all values of its universals
+    /// ([`independent_match`]), before the next atom multiplies them. Of the others keep only
+    /// the variables that the conclusion or an atom not matched yet reads, once each:
+    /// the matches of one atom are then not paired with those of another. Matched are the
+    /// atoms up to `last` and the atom `seeded`.
+    fn prune(
+        &self,
+        rows: &mut Vec<Binding>,
+        at: usize,
+        last: Option<usize>,
+        seeded: Option<usize>,
+    ) {
+        let Some(q) = &self.quantified else { return };
+        if let Some(atom) = q.universals.iter().find(|u| u.at == at) {
+            rows.retain(|b| independent_match(b, atom, q.own));
+        }
+        let Some(readers) = &q.read else { return };
+        let read = |v: &str| {
+            readers.get(v).is_some_and(|r| {
+                r.conclusion || r.atoms.iter().any(|&atom| atom > last && atom != seeded)
+            })
+        };
+        for b in rows.iter_mut() {
+            b.retain(read);
+        }
+        if rows.len() < 2 {
+            return;
+        }
+        let names: FxHashSet<Rc<str>> = rows.iter().flat_map(|b| b.map.keys().cloned()).collect();
+        let mut seen = FxHashSet::default();
+        let first: Vec<bool> = rows
+            .iter()
+            .map(|b| seen.insert(names.iter().map(|v| b.get(v)).collect::<Vec<_>>()))
+            .collect();
+        let mut first = first.into_iter();
+        rows.retain(|_| first.next().unwrap_or(true));
     }
 }
 
@@ -5202,6 +5299,7 @@ fn match_premise_admitted(
         }) {
             return Vec::new();
         }
+        plan.prune(&mut seeds, k, None, Some(k));
         if seeds.is_empty() {
             return Vec::new();
         }
@@ -5397,6 +5495,7 @@ fn match_premise_admitted(
                 }
             }
             bindings = next;
+            plan.prune(&mut bindings, ai, Some(ai), skip);
             if bindings.is_empty() {
                 break;
             }
@@ -5592,6 +5691,7 @@ fn match_premise_admitted(
                 }
             }
             bindings = next;
+            plan.prune(&mut bindings, ai, Some(ai), skip);
             if bindings.is_empty() {
                 break;
             }
@@ -5755,6 +5855,7 @@ fn match_premise_admitted(
             }
             bindings = next;
         }
+        plan.prune(&mut bindings, ai, Some(ai), skip);
         if bindings.is_empty() {
             break;
         }
@@ -6687,7 +6788,7 @@ pub(crate) fn quoted_universal(v: &str) -> bool {
 /// No matcher may bind a quoted universal or an enclosing parameter. A rule premise's own
 /// universal (`__up.`) binds like a rule variable while its premise is matched;
 /// [`validate_rule_quantifiers`] admits it only where [`premise_universals_matchable`]
-/// holds, and the firing is kept only if [`independent_firing`] accepts its binding.
+/// holds, and a match is kept only if [`independent_match`] accepts its binding.
 fn unbindable_var(v: &str) -> bool {
     quoted_universal(v) || v.starts_with(ENCLOSING_UNIVERSAL)
 }
@@ -6708,8 +6809,9 @@ fn frees_quoted_universal(t: &Term) -> bool {
 }
 
 /// The refusal for a rule antecedent no engine can match soundly (GH #6754). A forward
-/// rule's own premise universals in stored-predicate atoms are supported (GH #6882,
-/// [`premise_universals_matchable`]); every other quantified antecedent is refused.
+/// rule's own premise universals are supported in the atoms
+/// [`premise_universals_matchable`] admits (GH #6882); every other quantified antecedent
+/// is refused.
 const QUANTIFIED_ANTECEDENT: &str = "N3: universally quantified antecedents are unsupported (@forAll in a rule premise or scoped body pattern)";
 
 /// The prefix a backward application mints its renamed variables with.
@@ -7022,12 +7124,14 @@ fn quantified_clause(clause: &Term) -> bool {
 /// by the same walk.
 ///
 /// A FORWARD rule's own premise universals are admitted where
-/// [`premise_universals_matchable`] holds, in a document with no backward rules (GH
-/// #6882): a backward proof would carry a store universal into a goal, where unification
-/// reads it as a variable. Backward rules' premise universals stay refused.
+/// [`premise_universals_matchable`] holds and no backward rule of the document can
+/// conclude what the premise reads ([`unreachable_by_goals`]). Backward rules' premise
+/// universals stay refused.
 pub(crate) fn validate_rule_quantifiers(parsed: &parser::Parsed) -> Result<(), String> {
     let matched = |rule: &Rule| {
-        parsed.backward_rules.is_empty() && premise_universals_matchable(&rule.premise)
+        !rule.premise.iter().flatten().any(|t| mentions_var(t, &premise_universal))
+            || (premise_universals_matchable(&rule.premise)
+                && unreachable_by_goals(&rule.premise, &parsed.backward_rules))
     };
     for rule in &parsed.rules {
         if QuantifierWalk::premise(&rule.premise, matched(rule)) {
@@ -7059,12 +7163,23 @@ fn premise_universal(v: &str) -> bool {
     v.starts_with(serialize::PREMISE_UNIVERSAL)
 }
 
-/// The rule premise's own universals (`__up.<iri>`), each once in first-mention order;
-/// `None` when it has none, the common case, which costs a firing nothing (GH #6882).
-pub(crate) fn premise_universals(premise: &[[Term; 3]]) -> Option<Box<[String]>> {
+/// The universals of a rule premise that one of its atoms mentions, and that atom's other
+/// variables. Each name is there once, in first-mention order.
+#[derive(Debug)]
+pub(crate) struct AtomUniversals {
+    at: usize,
+    names: Vec<String>,
+    others: Vec<String>,
+}
+
+/// One entry per atom that mentions a universal.
+type PremiseUniversals = Box<[AtomUniversals]>;
+
+/// The variables of `atom`, at any depth.
+fn variables(atom: &[Term; 3]) -> Vec<String> {
     fn go(t: &Term, out: &mut Vec<String>) {
         match t {
-            Term::Var(v) if premise_universal(v) && !out.contains(v) => out.push(v.clone()),
+            Term::Var(v) if !out.contains(v) => out.push(v.clone()),
             Term::List(ms) => ms.iter().for_each(|m| go(m, out)),
             Term::Triple(tr) => tr.iter().for_each(|m| go(m, out)),
             Term::Formula(ts) => ts.iter().flatten().for_each(|m| go(m, out)),
@@ -7072,10 +7187,44 @@ pub(crate) fn premise_universals(premise: &[[Term; 3]]) -> Option<Box<[String]>>
         }
     }
     let mut out = Vec::new();
-    premise.iter().flatten().for_each(|t| go(t, &mut out));
+    atom.iter().for_each(|t| go(t, &mut out));
+    out
+}
+
+/// The rule premise's own universals (`__up.<iri>`); `None` when it has none, the common
+/// case, which costs a firing nothing (GH #6882).
+pub(crate) fn premise_universals(premise: &[[Term; 3]]) -> Option<PremiseUniversals> {
+    let quantified = |atom: &[Term; 3]| atom.iter().any(|t| mentions_var(t, &premise_universal));
+    let out: PremiseUniversals = premise
+        .iter()
+        .enumerate()
+        .filter(|(_, atom)| quantified(atom))
+        .map(|(at, atom)| {
+            let (names, others) = variables(atom).into_iter().partition(|v| premise_universal(v));
+            AtomUniversals { at, names, others }
+        })
+        .collect();
     #[cfg(test)]
-    tests::COLLECTED_UNIVERSALS.set(tests::COLLECTED_UNIVERSALS.get() + out.len());
-    (!out.is_empty()).then(|| out.into_boxed_slice())
+    tests::COLLECTED_UNIVERSALS
+        .set(tests::COLLECTED_UNIVERSALS.get() + out.iter().map(|a| a.names.len()).sum::<usize>());
+    (!out.is_empty()).then_some(out)
+}
+
+/// Give each atom its own copy of the premise's universals (`__up.<atom>.<iri>`), so that
+/// each may be proved by a different stored statement: `∀x. A(x) ∧ B(x)` is `∀x. A(x)` and
+/// `∀x. B(x)`, and a statement's universals are bound in that statement alone.
+/// [`independent_match`] has the argument for the ordinary variables the atoms share.
+/// Returns the renamed groups; a premise with no universal is left alone.
+fn split_premise_universals(premise: &mut [[Term; 3]]) -> Option<PremiseUniversals> {
+    premise_universals(premise)?;
+    for (at, atom) in premise.iter_mut().enumerate() {
+        rename_var_prefix(
+            std::slice::from_mut(atom),
+            serialize::PREMISE_UNIVERSAL,
+            &format!("{}{at}.", serialize::PREMISE_UNIVERSAL),
+        );
+    }
+    premise_universals(premise)
 }
 
 /// Read a forward rule as the parser does. The empty premise `{}` is
@@ -7118,11 +7267,17 @@ fn implication_evidence(rules: &[Rule], consumers: &[Rule]) -> Vec<[Term; 3]> {
 
 /// Whether every mention of the premise's own universals (GH #6882) is one the forward
 /// matcher can prove. A [`quantified_implication`] searches only the asserted rules.
-/// Other atoms can match a stored term in the subject or object (including a list or
-/// triple term) with a fixed, ordinary predicate. [`independent_firing`] checks the
-/// resulting binding. A universal anywhere else (a builtin operand, a
-/// scoped or aggregated clause, a quoted formula, a variable predicate, `rdf:first` /
-/// `rdf:rest`) would be evaluated as a term rather than matched, so the rule is refused.
+/// Any other atom must be matched against stored statements, with its universals outside
+/// quoted formulas; [`independent_match`] checks the resulting binding. Refused:
+///
+/// * an operand of a builtin or a scoped or aggregated clause, which would be evaluated
+///   as one opaque term: `:x log:notEqualTo :c` holds of the name and not of every value;
+/// * a mention inside a quoted formula. A derived fact can hold a store universal there
+///   (at the triple level it cannot, see [`ground_triple`]), after a builtin accepted it
+///   as one opaque term, so such a fact need not hold for every value;
+/// * a list term written as the subject of `rdf:first`, `rdf:rest` or a variable
+///   predicate, which is computed over and not matched.
+///
 /// Vacuously true for a premise with none.
 fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
     fn outside_formulae(t: &Term) -> bool {
@@ -7145,7 +7300,7 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
     // A premise blank is a constant only in a rule taken from a formula a closure run
     // closes (a document's premise blanks are variables). It would match that formula's
     // own blank, an existential whose witness may depend on the store universal, without
-    // reaching the binding [`independent_firing`] checks: refused.
+    // reaching the binding [`independent_match`] checks: refused.
     let quantified = premise.iter().flatten().any(|t| mentions_var(t, &premise_universal));
     if quantified && premise.iter().flatten().any(has_blank) {
         return false;
@@ -7155,59 +7310,89 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
         {
             return true;
         }
-        matches!(&atom[1], Term::Iri(_))
-            && matches!(relation(&atom[1]), Relation::Stored)
-            && outside_formulae(&atom[0])
-            && outside_formulae(&atom[2])
+        is_join_atom(atom) && atom.iter().all(outside_formulae)
     })
 }
 
-/// Whether a firing of a rule whose premise binds `universals` (its own premise
-/// universals, [`premise_universals`]) proves the quantified premise (GH #6882). A
-/// premise universal holds for every value only when the stored facts it was matched
-/// against hold for every value of the store universal it bound, so the binding must
-/// send each premise universal to:
+/// Whether no atom of a quantified `premise` can be resolved against the `backward` rules.
+/// A goal's resolution reads a store universal as a variable and may give it a value, so
+/// neither the atoms with the universals nor those binding the other variables may be
+/// goals: every predicate is an IRI no backward rule concludes, and no clause is evaluated
+/// over the store. Vacuously true without backward rules.
+fn unreachable_by_goals(premise: &[[Term; 3]], backward: &[Rule]) -> bool {
+    backward.is_empty()
+        || premise.iter().all(|atom| {
+            quantified_implication(atom)
+                || (matches!(&atom[1], Term::Iri(_))
+                    && relation(&atom[1]).store_read() != StoreRead::Scoped
+                    && !backward.iter().flat_map(|r| &r.conclusion).any(|c| {
+                        c[1] == atom[1] || !matches!(&c[1], Term::Iri(_))
+                    }))
+        })
+}
+
+/// The name of the universal of this run's store that `t` is, if it is one. Those are the
+/// document's `@forAll` and implicit quickvars at top level, and only the lifted formula's
+/// own universals (named with the prefix `own`) inside a closure, where an enclosing
+/// formula's universal is a free parameter and not a universal of the statements.
+fn store_universal<'t>(t: &'t Term, own: &str) -> Option<&'t str> {
+    match t {
+        // Quickvars quantify the outermost document.
+        Term::Var(v)
+            if v.starts_with(own) || (own == serialize::UNIVERSAL_VAR && quickvar(v)) =>
+        {
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a row proves the premise atom `atom` for all values of its universals, once
+/// that atom is matched (GH #6882). The binding must send:
 ///
-/// * a universal of this run's store (document `@forAll` and implicit quickvars at
-///   top level, only the lifted formula's own universals inside a closure). A ground
-///   term proves only its own instance, and an enclosing formula's universal is a free
-///   parameter of the closed formula, not a universal of its statements;
-/// * a DIFFERENT store universal for each premise universal (injective);
-/// * a store universal no other variable of the binding mentions, at any depth: a value
-///   that mentions it depends on it, so the premise was matched for one value only;
-/// * no other variable bound to a value with a blank node in it, at any depth. A blank is
-///   an existential, which N3 scopes inside the universals of its formula (`∀z ∃b`), so
-///   its witness may depend on the store universal: `@forAll :z. :z :p _:b.` does not
-///   prove `{ @forAll :x. :x :p ?y }`. Refusing every blank is conservative.
+/// * each universal of the atom to a [`store_universal`]: a ground term proves one
+///   instance;
+/// * those universals to different store universals: `∀z. z :p z` does not prove
+///   `∀x ∀y. x :p y`;
+/// * the atom's other variables to values that mention none of those store universals, at
+///   any depth: `∀z. z :p z` does not prove `∃y ∀x. x :p y`;
+/// * those other variables to values with no blank node in them. A blank is an
+///   existential, which N3 scopes inside the universals of its formula (`∀z ∃b`), so its
+///   witness may depend on the store universal.
 ///
-/// The check reads the complete binding, so the order the atoms were matched in does not
-/// matter.
-fn independent_firing(b: &Binding, universals: &[String], own: &str) -> bool {
-    // Quickvars quantify the outermost document.
-    let local = |v: &str| v.starts_with(own) || (own == serialize::UNIVERSAL_VAR && quickvar(v));
-    let mut targets: Vec<&str> = Vec::with_capacity(universals.len());
-    for u in universals {
-        match b.get(u) {
-            Some(Term::Var(t)) if local(t) && !targets.contains(&t.as_str()) => {
-                targets.push(t);
-            }
+/// **Why that is sound.** Let the premise be `∀x̄. A₁ ∧ … ∧ Aₙ`, and let atom `Aᵢ` match the
+/// stored statement `Fᵢ` under the binding, with `x̄` sent to the distinct universals `z̄ᵢ`
+/// of `Fᵢ`. `Fᵢ` holds for every value of `z̄ᵢ`. The values of the other variables in `Aᵢ`,
+/// and the text of `Aᵢ`, do not mention `z̄ᵢ`, so `Fᵢ` with any `c̄` for `z̄ᵢ` is `Aᵢ` with
+/// `c̄` for `x̄` and those same values. That holds for each `i` with one common `c̄`, so one
+/// choice of the other variables proves the conjunction for every `c̄`. The names `z̄ᵢ` need
+/// not agree between atoms ([`split_premise_universals`]). Another atom's variable may be
+/// sent to one of `z̄ᵢ`: the binder of `Fᵢ` can be renamed, and that value stays an
+/// arbitrary one.
+///
+/// Each atom is checked by itself, so the order the atoms are matched in does not matter.
+fn independent_match(b: &Binding, atom: &AtomUniversals, own: &str) -> bool {
+    let mut targets: Vec<&str> = Vec::new();
+    for u in &atom.names {
+        match b.get(u).and_then(|t| store_universal(t, own)) {
+            Some(z) if !targets.contains(&z) => targets.push(z),
             _ => return false,
         }
     }
-    fn depends(t: &Term, targets: &[&str]) -> bool {
+    fn mentions(t: &Term, targets: &[&str]) -> bool {
         match t {
             // A parsed rule can encode a shared existential as a premise blank.
             Term::Var(v) => {
                 v.starts_with(serialize::PREMISE_BLANK_VAR) || targets.contains(&v.as_str())
             }
             Term::Blank(_) => true,
-            Term::List(ms) => ms.iter().any(|m| depends(m, targets)),
-            Term::Triple(tr) => tr.iter().any(|m| depends(m, targets)),
-            Term::Formula(ts) => ts.iter().flatten().any(|m| depends(m, targets)),
+            Term::List(ms) => ms.iter().any(|m| mentions(m, targets)),
+            Term::Triple(tr) => tr.iter().any(|m| mentions(m, targets)),
+            Term::Formula(ts) => ts.iter().flatten().any(|m| mentions(m, targets)),
             _ => false,
         }
     }
-    b.iter().filter(|(k, _)| !premise_universal(k)).all(|(_, v)| !depends(v, &targets))
+    !atom.others.iter().filter_map(|v| b.get(v)).any(|v| mentions(v, &targets))
 }
 
 /// [`FormulaMatch::term`] under a fresh [`bounded::StepBudget::unification`]. When the budget
@@ -11281,7 +11466,9 @@ fn epoch_parts<'s>(s: &'s str, pending: &bounded::Pending) -> Option<(i64, i64, 
         }
         tod = hh * 3600 + mi * 60 + ss;
     }
-    Some((days_from_civil(y, m, d), tod - offset, dropped))
+    // `epoch_year` bounds the year, so the day number fits an i64.
+    let days = sparq_core::civil::days_from_civil(y, m as u32, d as u32) as i64;
+    Some((days, tod - offset, dropped))
 }
 
 /// Number of days in month `m` (1-12) of proleptic-Gregorian year `y`; `None` for an
@@ -11295,19 +11482,6 @@ fn days_in_month(y: i64, m: i64) -> Option<i64> {
         2 => 28,
         _ => return None,
     })
-}
-
-/// Days since 1970-01-01 of the civil date y-m-d (Howard Hinnant's algorithm).
-/// Callers validate the date first (see [`days_in_month`]); the formula itself
-/// silently rolls an impossible date over.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
 }
 
 /// Epoch seconds → `YYYY-MM-DDThh:mm:ssZ` (time:inSeconds reverse mode).
@@ -11330,17 +11504,7 @@ fn epoch_len(secs: i64) -> usize {
 fn write_epoch(secs: i64, out: &mut impl std::fmt::Write) -> std::fmt::Result {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
-    // civil_from_days (Hinnant)
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let (y, m, d) = sparq_core::civil::civil_from_days(days);
     write!(
         out,
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",

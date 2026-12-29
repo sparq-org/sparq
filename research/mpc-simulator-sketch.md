@@ -200,15 +200,23 @@ false. **Each carries its own unfilled simulation obligation; none is analyzed h
   generally enough to cover the individual open, but the *composition* for that API — in particular
   the match-graph leakage its `F_join` must carry (§3.5) — is not done here.
   `HiddenValueJoin::join` was removed; see `HiddenValueJoin::batched_join`.
-- **`hidden_distinct.rs::row_key`** — two degree-`t` opens per sort row, inside the in-process
-  simulation.
+- **`hidden_distinct.rs`** — no opens of its own: its output slots are opened in `oblivious_join.rs`.
+- **`shared_table.rs`** — the squares that make random bits, the masked opens of the bit
+  decomposition and the zero test, an overflow bit, and what `accept`, `open_rows` and `open_value`
+  return.
+  `sort_merge_join.rs` opens only through it.
+- **`dp/padding.rs`** and **`dp/output.rs`** — the random point and two values of each padding
+  proof, the noised size, and the shuffled slot bits.
+- **`hidden_path/fixed_schedule.rs`** — the degree-`t` opens of an overflow bit and of the shuffled
+  output rows.
 - **`batched.rs::BatchedShares::reconstruct`** — element-wise opening of a disclosed batched result.
 - **`oblivious_join.rs`** (tag and limb opens at degree `t`) and
   **`oblivious.rs`**'s robust compare-exchange opens.
 - **`transport.rs`** — several degree-`t` / degree-`2t` opens in the star-coordinator measurement
   harness, which §1.3 and §5 O4 already exclude as not a distributed realization.
-- **`low_round.rs`** — the degree-`t` masked openings of the comparisons with few rounds and of
-  `text_match.rs`. `pipeline::run_federated_with` reaches them when its caller asks for them.
+- **`low_round.rs`** — the degree-`t` masked openings of the low-round comparisons.
+  `pipeline::run_federated_with` can select these comparisons. The standalone text tests in
+  `text_match.rs` and `text_regex.rs` also use masked openings.
 - **`auth_compare.rs` / `auth_disclose.rs` / `auth_join.rs`** — the IT-MAC twins (§5 O5). A different
   adversary model with a different (check-then-open) discipline; out of the semi-honest scope.
 
@@ -552,7 +560,8 @@ proposed here.
   functionality.
 - **Its scope is one entry point, not the crate.** `run_federated` in the §2.1 configuration is the
   analyzed protocol. The other production reconstruction surfaces — `reconstruct_disclosed`, the
-  hidden-value and oblivious joins, `hidden_distinct`, batched opens, `transport.rs`, and the
+  hidden-value and oblivious joins, `hidden_distinct`, shared tables, noised sizes, batched opens,
+  `transport.rs`, and the
   IT-MAC twins — are listed in §2.4 as **excluded**, not covered. Nothing here
   should be read as an inventory of "all sparq-mpc opens".
 - **No security claim is made** about any sparq-mpc operator. sparq's MPC estate is

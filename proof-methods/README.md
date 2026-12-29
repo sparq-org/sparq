@@ -16,11 +16,11 @@ request digest and consume the challenge.
 | Crate | Method | Evidence kind |
 |---|---|---|
 | [`answers`](answers/README.md) | `sparq_zk_answers::ProofMethod` | query proof, receipt or authenticated disclosure |
-| `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v1` | disclosed credentials |
+| `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v2` | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
 | [`mpc-input`](../zk/sparql-evaluator/mpc-input/README.md) | what a holder of a three-party MPC run proves about its input | zero-knowledge proof that the shared input follows from signed credentials |
-| `tee` | `urn:sparq:vcq:method:tee-attestation:v1`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
+| `tee` | `urn:sparq:vcq:method:tee-attestation:v2`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 ## One driving licence across issuance methods
 
@@ -151,9 +151,9 @@ attestation service, which checks the VM's AMD SEV or Intel TDX report and the
 measured boot of the Confidential Space image and the container it launches.
 The verifier therefore trusts the hardware vendor, Google's attestation service
 and its signing keys, and the measured image identified by its digest.
-Pinning the digest also pins the image's launch policy, so an approved image
-must leave command override disabled: the verifier does not inspect
-`cmd_override` or `env_override` in the token. As on
+The verifier refuses a token whose launch replaced the command
+(`cmd_override`) or set an environment variable (`env_override`). Approve only
+images whose launch policy allows neither. As on
 Nitro, the evidence is transferable and the proof is not zero-knowledge in the
 cryptographic sense; RS256 is not a post-quantum signature. Tests run the
 verifier against tokens signed with locally generated RSA keys.
@@ -167,16 +167,17 @@ and credential count to the serial console. Entry `answers` goes through the
 challenge each time (a query the method refuses gets one line with its
 refusal); entry `building-block` calls `confidential_space::verify_attested`
 over a model request whose nonce is a counter. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
-musl binary, CA bundle, launch policy allowing log redirect and environment
-overrides of `REPS`, `IMAGE_DIGEST` and `AUDIENCE` only) without a
+musl binary, CA bundle, launch policy allowing log redirect only) without a
 container daemon, pushes it to Artifact Registry and prints the image by
-digest, which is the approved image digest. `tee/gcp/run.sh` runs that image
+digest. That image is for measurement only: never approve its digest in a policy. `REPS` (default 21) is fixed in the
+image at build time. `tee/gcp/run.sh` runs that image
 on one Confidential VM, which Compute Engine deletes after two hours at the
-latest, collects the result lines and deletes the VM:
+latest, collects the result lines, checks the image digest they state and
+deletes the VM:
 
 ```sh
 proof-methods/tee/gcp/build-image.sh            # prints REGISTRY/REPOSITORY@sha256:...
-proof-methods/tee/gcp/run.sh REGISTRY/REPOSITORY@sha256:... 21
+proof-methods/tee/gcp/run.sh REGISTRY/REPOSITORY@sha256:...
 ```
 
 Research prototypes, not externally audited.
@@ -206,6 +207,9 @@ and `Key::BbsAskV3`.
 For integer and timestamp casts of typed constants, use
 `ZkRdfTypedMatches`, `sparq_zkrdf::Profile::TypedMatches.issue` and
 `Key::BbsTypedMatches`. This method also returns `AuthenticatedMatches`.
+For expressions over shown terms and shorter range proofs, use
+`ZkRdfCompactMatches`, `sparq_zkrdf::Profile::CompactMatches.issue` and
+`Key::BbsCompactMatches`.
 A holder can use `ZkRdfMatches.available()` to skip rows missing an
 OPTIONAL witness or a provable operand. Verification uses the original
 offer and only counts positive matches. Selection accounts for envelope

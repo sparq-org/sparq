@@ -3,9 +3,9 @@
 sq-pntvh.8 / sq-v3nel: standalone test suite for
 check-vectorized-feature-off.py.
 
-Covers leg1 (feature-resolution guard) and the RE-DESIGNED leg2 dynamic byte-identity
-check (base-tree vs head-tree feature-OFF wasm, declaration-token gated). No external
-frameworks — stdlib only.
+Covers leg1 (feature-resolution guard), leg2 (poisoned build, run with the real cargo on a
+small workspace) and leg3 (cfg audit). Needs cargo; otherwise stdlib only.
+scripts/tests/test_pr_trigger_policy.py pins the workflow that runs it.
 
 Usage:
     python3 scripts/tests/test_vectorized_feature_off.py
@@ -13,10 +13,14 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 # Locate the script under test relative to this test file.
 _SCRIPT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,68 +43,6 @@ def _leg1_on_dict(meta: dict) -> int:
         return _check.check_leg1(tmp_path)
     finally:
         os.unlink(tmp_path)
-
-
-def _leg2_dynamic(base_bytes: bytes, head_bytes: bytes,
-                  base_decl: dict | None, head_decl: dict | None,
-                  base_decl_names: list[str] | None = None,
-                  head_decl_names: list[str] | None = None) -> int:
-    """Run check_leg2_dynamic on in-memory wasm bytes + declaration dicts via temp files.
-
-    A None declaration writes NO file (missing path) to exercise the fail-safe default
-    (an absent declaration reads change_token as 0).
-
-    base_decl_names / head_decl_names exercise MECHANISM V2 (sq-v3nel-v2): each is a list
-    of file names materialised in a temp declarations directory (e.g. ["1720.json",
-    "README.md"]). None => no directory is passed for that side (V2 disabled).
-    """
-    paths: list[str] = []
-    dirs: list[str] = []
-
-    def _write_bytes(data: bytes) -> str:
-        with tempfile.NamedTemporaryFile(mode="wb", suffix=".wasm", delete=False) as tmp:
-            tmp.write(data)
-            paths.append(tmp.name)
-            return tmp.name
-
-    def _write_decl(data: dict | None) -> str:
-        if data is None:
-            # Return a path that does not exist -> _read_change_token defaults to 0.
-            return os.path.join(tempfile.gettempdir(), "sq-v3nel-nonexistent-decl.json")
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
-            json.dump(data, tmp)
-            paths.append(tmp.name)
-            return tmp.name
-
-    def _mkdir(names: list[str] | None) -> str | None:
-        if names is None:
-            return None
-        d = tempfile.mkdtemp()
-        dirs.append(d)
-        for n in names:
-            with open(os.path.join(d, n), "w") as fh:
-                fh.write("{}")
-        return d
-
-    base_wasm = _write_bytes(base_bytes)
-    head_wasm = _write_bytes(head_bytes)
-    base_decl_p = _write_decl(base_decl)
-    head_decl_p = _write_decl(head_decl)
-    base_dir = _mkdir(base_decl_names)
-    head_dir = _mkdir(head_decl_names)
-    try:
-        return _check.check_leg2_dynamic(base_wasm, head_wasm, base_decl_p, head_decl_p,
-                                         base_dir, head_dir)
-    finally:
-        for p in paths:
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        for d in dirs:
-            for n in os.listdir(d):
-                os.unlink(os.path.join(d, n))
-            os.rmdir(d)
 
 
 # ---------------------------------------------------------------------------
@@ -174,154 +116,279 @@ def test_leg1_accepts_clean_metadata() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Leg 2 (dynamic byte-identity) tests — sq-v3nel
+# Leg 2: poisoned build
 # ---------------------------------------------------------------------------
 
-_BASE = b"\x00asm\x01\x00\x00\x00feature-off-base-bundle"
-_HEAD_DIFF = _BASE + b"X"          # different length + content
-_HEAD_SAME_LEN = b"\x00asm\x01\x00\x00\x00feature-off-Xead-bundle"  # same length, diff content
+_SRC = "crates/sparq-engine/src"
+_LIB, _REDUCE, _CHUNK = f"{_SRC}/lib.rs", f"{_SRC}/reduce.rs", f"{_SRC}/chunk.rs"
+_GATE = '#[cfg(feature = "vectorized")]\n'
+_PACKAGE = '[package]\nname = "{}"\nversion = "0.0.0"\nedition = "2021"\n'
+_HEADER = _check._MARKER + "\n"
+_PACK = "wasm-pack build ../crates/sparq-wasm --profile release-wasm"
+_TREE = {
+    "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n'
+                  '[profile.release-wasm]\ninherits = "release"\n',
+    ".cargo/config.toml": "[build]\nrustflags = []\n",
+    "js/package.json": json.dumps({"scripts": {
+        "build": "npm run build:web && npm run build:lean && npm run build:node",
+        "build:web": f"{_PACK} --target web --features shacl,regex --config npm.toml && npm run copy",
+        "build:lean": f"{_PACK} --target web",
+        "build:node": f"{_PACK} --target nodejs --out-dir node --features shacl,regex --config npm.toml"}}),
+    "crates/sparq-wasm/npm.toml": "[profile.release-wasm]\nstrip = false\n",
+    "crates/sparq-wasm/Cargo.toml": _PACKAGE.format("sparq-wasm") + (
+        '[features]\ndefault = []\nshacl = []\nregex = ["sparq-engine/regex"]\n'
+        '[dependencies]\nsparq-engine = { path = "../sparq-engine", default-features = false }\n'),
+    "crates/sparq-wasm/src/lib.rs": "pub use sparq_engine::eval;\n",
+    "crates/sparq-engine/Cargo.toml": _PACKAGE.format("sparq-engine") + (
+        "[features]\ndefault = []\nregex = []\nvectorized = []\n"),
+    _LIB: (f"#![allow(dead_code)]\npub mod plain;\n{_GATE}pub mod chunk;\n"
+           f"{_GATE}pub(crate) mod reduce;\n"
+           '#[cfg(all(test, feature = "vectorized"))]\nmod seam;\n'
+           f"pub fn eval(x: u32) -> u32 {{\n    {_GATE}"
+           "    if x > 1 {\n        return chunk::columnar() + reduce::sum();\n    }\n    x + 1\n}\n"),
+    f"{_SRC}/plain.rs": "//! Ordinary code.\npub fn row() -> u32 { 3 }\n",
+    _CHUNK: f"//! Kernels.\n//!\n{_HEADER}#![allow(unused)]\nmod inner;\n"
+            "#[cfg(test)]\nmod tests;\npub fn columnar() -> u32 { inner::kernel() } // no newline at the end",
+    f"{_SRC}/chunk/inner.rs": _HEADER + "pub fn kernel() -> u32 { 2 }\n",
+    f"{_SRC}/chunk/tests.rs": "#[test]\nfn kernels() {}\n",
+    _REDUCE: _HEADER + "pub fn sum() -> u32 { 1 }\n",
+    f"{_SRC}/seam.rs": "#[test]\nfn same() {}\n",
+}
+# The fixture has no dependencies, so the host target does and no wasm std is needed.
+_HOST_CHECK = [a for a in _check._CARGO_CHECK if a not in ("--target", "wasm32-unknown-unknown")]
 
 
-def test_leg2_identical_bytes_pass() -> bool:
-    """Byte-identical base/head builds => PASS regardless of declaration token."""
-    rc = _leg2_dynamic(_BASE, _BASE, {"change_token": 0}, {"change_token": 0})
-    if rc == 0:
-        print("  PASS — identical feature-OFF bytes accepted (deterministic, no static pin)")
-        return True
-    print("  FAIL — identical bytes were rejected; false positive")
-    return False
+def _write(root: str, files: dict[str, str]) -> str:
+    for rel, content in files.items():
+        full = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(content)
+    return root
 
 
-def test_leg2_undeclared_change_rejected() -> bool:
-    """Bytes differ + token un-bumped => FAIL (the core tripwire)."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 3}, {"change_token": 3})
-    if rc != 0:
-        print("  PASS — undeclared feature-OFF byte change rejected (token unchanged)")
-        return True
-    print("  FAIL — undeclared change was NOT rejected; the gate is disabled")
-    return False
+def _edit(path: str, old: str, new: str, tree: dict[str, str] | None = None) -> dict[str, str]:
+    """The fixture (or `tree`) with one replacement; the old text must be there once."""
+    tree = dict(tree or _TREE)
+    assert tree[path].count(old) == 1, (path, old)
+    tree[path] = tree[path].replace(old, new)
+    return tree
 
 
-def test_leg2_declared_change_accepted() -> bool:
-    """Bytes differ + token bumped => PASS (declared intentional change)."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 3}, {"change_token": 4})
-    if rc == 0:
-        print("  PASS — declared feature-OFF byte change accepted (token 3 -> 4)")
-        return True
-    print("  FAIL — declared change was rejected; false positive")
-    return False
+def _add(path: str, text: str) -> dict[str, str]:
+    return {**_TREE, path: _TREE.get(path, "") + text}
 
 
-def test_leg2_same_length_content_change_caught() -> bool:
-    """Same length but different content, undeclared => FAIL (byte-for-byte, not size)."""
-    assert len(_HEAD_SAME_LEN) == len(_BASE), "fixture must be equal length"
-    rc = _leg2_dynamic(_BASE, _HEAD_SAME_LEN, {"change_token": 0}, {"change_token": 0})
-    if rc != 0:
-        print("  PASS — same-length content change caught (comparison is byte-for-byte)")
-        return True
-    print("  FAIL — same-length content change slipped through; the comparison is size-only")
-    return False
+def _leg2(tree: dict[str, str], **patches) -> tuple[int, set[str], str]:
+    """check_leg2 on a tree: (exit code, files it says are in the default build, output)."""
+    out = io.StringIO()
+    env = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN")}
+    with (tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(out),
+          mock.patch.dict(os.environ, env, clear=True),
+          mock.patch.multiple(_check, **{"_CARGO_CHECK": _HOST_CHECK, **patches})):
+        rc = _check.check_leg2(_write(root, tree))
+    text = out.getvalue()
+    leaked = {line[4:] for block in text.split("FAIL: vectorized code reached the default build:\n")[1:]
+              for line in block.split("\n  Put whatever")[0].split("\n")}
+    return rc, leaked, text
 
 
-def test_leg2_missing_base_decl_defaults_zero() -> bool:
-    """Absent base declaration file reads token 0; a head bump to 1 => declared => PASS.
-
-    Mirrors THIS PR's own situation: base main has no declaration file yet.
-    """
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, None, {"change_token": 1})
-    if rc == 0:
-        print("  PASS — missing base decl defaults to 0; head token 1 counts as declared")
-        return True
-    print("  FAIL — missing base decl mishandled; false negative")
-    return False
+def _verdict(wrong: dict) -> bool:
+    print(f"  {'FAIL' if wrong else 'PASS'}: wrong: {wrong}")
+    return not wrong
 
 
-def test_leg2_both_decls_missing_undeclared_rejected() -> bool:
-    """Both declaration files absent (both read 0) + bytes differ => FAIL (fail-safe)."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, None, None)
-    if rc != 0:
-        print("  PASS — both decls absent => tokens 0==0 => undeclared change rejected")
-        return True
-    print("  FAIL — absent decls silently passed a byte change; fail-safe broken")
-    return False
+def test_leg2_rejects_every_route_into_the_default_build() -> bool:
+    """Each leak is red and names the file, however the file got there."""
+    everything = {_CHUNK, _REDUCE, f"{_SRC}/chunk/inner.rs"}
+    path = '#[path = "reduce.rs"]\npub mod always;\n'
+    cases = {
+        "second declaration without the gate": (
+            _add(_LIB, '#[cfg(not(feature = "vectorized"))]\npub(crate) mod reduce;\n'), {_REDUCE}),
+        "#[path] to a gated file": (_add(_LIB, path), {_REDUCE}),
+        "#[path] to a child of a gated module": (
+            _add(_LIB, '#[path = "chunk/inner.rs"]\npub mod always;\n'), {f"{_SRC}/chunk/inner.rs"}),
+        "#[path] in the shipped profile only": (
+            _add(_LIB, "#[cfg(not(debug_assertions))]\n" + path), {_REDUCE}),
+        "#[path] in the full bundles only": (
+            _add(_LIB, '#[cfg(feature = "regex")]\n' + path), {_REDUCE}),
+        "#[path] in the lean bundle only": (
+            _add(_LIB, '#[cfg(not(feature = "regex"))]\n' + path), {_REDUCE}),
+        "#[path] from another crate": (
+            _add("crates/sparq-wasm/src/lib.rs",
+                 '#[path = "../../sparq-engine/src/reduce.rs"]\npub mod always;\n'), {_REDUCE}),
+        "include!": (_add(_LIB, 'pub mod always { include!("reduce.rs"); }\n'), {_REDUCE}),
+        "build script that sets the cfg": (
+            _add("crates/sparq-engine/build.rs",
+                 'fn main() { println!("cargo:rustc-cfg=feature=\\"vectorized\\""); }\n'), everything),
+        "cfg passed by the cargo config": (
+            _edit(".cargo/config.toml", "[]", "['--cfg', 'feature=\"vectorized\"']"), everything),
+        "cfg passed by the config of the full bundles": (
+            _add("crates/sparq-wasm/npm.toml",
+                 "[build]\nrustflags = ['--cfg', 'feature=\"vectorized\"']\n"), everything),
+        "feature in the node bundle only": (
+            _edit("js/package.json", "--out-dir node --features ",
+                  "--out-dir node --features sparq-engine/vectorized,"), everything),
+        "feature on by default": (
+            _edit("crates/sparq-wasm/Cargo.toml", "default = []", 'default = ["sparq-engine/vectorized"]'),
+            everything),
+        "one module gate removed": (
+            _edit(_LIB, f"{_GATE}pub(crate) mod reduce;", "pub(crate) mod reduce;"), {_REDUCE}),
+        "every gate removed": ({**_TREE, _LIB: _TREE[_LIB].replace(_GATE, "")}, everything),
+    }
+    wrong = {}
+    for name, (tree, want) in cases.items():
+        rc, leaked, _ = _leg2(tree)
+        if rc != 1 or leaked != want:
+            wrong[name] = (rc, leaked)
+    return _verdict(wrong)
+
+
+def test_leg2_rejects_a_default_build_that_does_not_compile() -> bool:
+    """A gated block that loses its gate names a module that does not exist."""
+    rc, leaked, text = _leg2(_edit(_LIB, f"    {_GATE}    if", "    if"))
+    return _verdict({} if rc == 1 and not leaked and "does not compile" in text else {"got": (rc, text)})
+
+
+def test_leg2_accepts_ordinary_and_gated_changes() -> bool:
+    """Nothing is compared with an earlier commit, so no ordinary change can be red."""
+    cases = {
+        "the fixture": _TREE,
+        "ordinary code": _edit(_LIB, "    x + 1", "\n\n    x + 2"),
+        "ordinary module": {**_edit(_LIB, "pub mod plain;", "pub mod plain;\npub mod more;"),
+                            f"{_SRC}/more.rs": "pub fn more() {}\n"},
+        "gated code": _edit(_REDUCE, "{ 1 }", "{ 9 }"),
+        "a gate over several lines": _edit(
+            _LIB, f"{_GATE}pub mod chunk;", '#[cfg(\n    feature = "vectorized"\n)]\npub mod chunk;'),
+        "a module for builds without the feature": {
+            **_add(_LIB, '#[cfg(not(feature = "vectorized"))]\npub mod scalar_only;\n'),
+            f"{_SRC}/scalar_only.rs":
+                "//! The scalar path, used when the `vectorized` feature is off.\npub fn f() {}\n"},
+        "a header that mentions the feature": _edit(
+            _LIB, "#![allow", '//! See the `vectorized` feature (`feature = "vectorized"`).\n#![allow'),
+        "a comment beside a `mod` in a string": _add(
+            f"{_SRC}/plain.rs", '// `feature = "vectorized"` later\npub const S: &str = "\n  mod x;\n";\n'),
+    }
+    results = {name: _leg2(tree) for name, tree in cases.items()}
+    return _verdict({k: v for k, v in results.items() if v[0] != 0})
+
+
+def test_leg2_proves_that_the_poison_works() -> bool:
+    """A green default build counts only when the build with the feature on stops at the poison."""
+    wrong = {}
+    orphan = {**_TREE, f"{_SRC}/orphan.rs": _HEADER}
+    for name, (tree, feature, missed) in {
+            "the feature is not turned on": (_TREE, "sparq-engine/regex", _REDUCE),
+            "the build stops for another reason": (_TREE, "sparq-engine/nope", _REDUCE),
+            "a file is not compiled at all": (orphan, "sparq-engine/vectorized", "orphan.rs")}.items():
+        rc, leaked, text = _leg2(tree, _FEATURE_ON=("crates/sparq-wasm", ["--features", feature]))
+        verdict = text.rsplit("the poison does not work", 1)
+        if rc != 1 or leaked or len(verdict) != 2 or missed not in verdict[1]:
+            wrong[name] = (rc, text)
+    return _verdict(wrong)
+
+
+def test_leg2_fails_when_the_files_cannot_be_listed() -> bool:
+    """An empty or incomplete list of files is red before anything is built."""
+    lacks = "lacks the marker"
+    cases = {
+        "nothing to poison": ({"crates/a/src/lib.rs": "pub fn f() {}\n"}, "nothing to look for"),
+        "a gated file": (_edit(_REDUCE, _HEADER, "//! Uses the `vectorized` feature.\n"),
+                         f"{_REDUCE}: belongs to the feature"),
+        "a child of a marked file": (_edit(f"{_SRC}/chunk/inner.rs", _HEADER, ""), "inner.rs: belongs"),
+        "a file that gates itself": (
+            _edit(f"{_SRC}/plain.rs", "//! Ordinary code.\n", '#![cfg(feature = "vectorized")]\n'), lacks),
+        "a gate that only some builds have": (
+            _edit(_LIB, f"{_GATE}pub(crate) mod reduce;",
+                  '#[cfg_attr(unix, cfg(feature = "vectorized"))]\npub(crate) mod reduce;'),
+            "a gate inside `cfg_attr`"),
+        "an include in a marked file": (
+            _add(_REDUCE, 'include!("more.rs");\n'), "`include!` cannot be read"),
+        "a gated module has no file": (
+            {k: v for k, v in _TREE.items() if k != _REDUCE}, "module `reduce` cannot be found"),
+        "a gate with a block comment": (
+            _edit(_LIB, f"{_GATE}pub mod chunk;",
+                  '#[cfg( /* why */\n    feature = "vectorized"\n)]\npub mod chunk;'),
+            "module `chunk` cannot be found"),
+        "a module inside a gated block": (
+            _add(_LIB, f"{_GATE}mod block {{\n    mod deep;\n}}\n"), "may belong to the feature"),
+    }
+    wrong = {}
+    for name, (tree, message) in cases.items():
+        rc, _, text = _leg2(tree, _CARGO_CHECK=["false"])
+        if rc != 1 or message not in text or "poisoned" in text:
+            wrong[name] = (rc, text)
+    return _verdict(wrong)
+
+
+def test_leg2_reads_test_only_cfgs() -> bool:
+    """Only a cfg that cannot hold outside tests or proofs excuses a file from the marker."""
+    cases = {
+        'all(test, feature = "vectorized")': True,
+        'all(kani, feature = "vectorized")': True,
+        'any(all(test, feature = "vectorized"), kani)': True,
+        'any(test, feature = "vectorized")': False,
+        'all(not(test), feature = "vectorized")': False,
+        'feature = "vectorized"': False,
+        'all(test': False,
+    }
+    return _verdict({p: want for p, want in cases.items()
+                     if _check._cfg_requires_test(_check._parse_cfg(p)) != want})
+
+
+def test_leg2_reads_the_bundles_from_package_json() -> bool:
+    """Every bundle once, with cargo's own flags; a command it cannot read is an error."""
+    def bundles(*scripts):
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, {"js/package.json": json.dumps({"scripts": dict(enumerate(scripts))})})
+            try:
+                return _check._bundles(root)
+            except ValueError:
+                return "error"
+
+    a = "wasm-pack build ../crates/a --target web"
+    wrong = {
+        "bundles": bundles(f"{a} --features x --config n.toml && npm run y",
+                           "wasm-pack build ../crates/a --target nodejs --features x --config n.toml",
+                           f"npm ci && {a}")
+        != [("crates/a", ["--features", "x", "--config", "n.toml"]), ("crates/a", [])],
+        **{script: bundles(a, script) != "error" for script in (
+            f"{a} --release", f"{a} --release --features x", f"{a} --dev yes", f"X=1 {a}",
+            f"{a} --features=x")},
+        "no bundle": bundles("tsc") != "error",
+    }
+    return _verdict({k: v for k, v in wrong.items() if v})
+
+
+def test_leg2_checks_the_wasm_bundles_of_this_repo() -> bool:
+    root = os.path.dirname(_SCRIPT_DIR)
+    files, problems = _check.vectorized_files(root)
+    bundles = _check._bundles(root)
+    wrong = {
+        "problems": problems,
+        "files": set(files) ^ {f"{_SRC}/{f}.rs" for f in (
+            "chunk", "chunk_select", "reduce", "vec_dispatch")},
+        "command": _check._CARGO_CHECK != [
+            "cargo", "check", "--lib", "--target", "wasm32-unknown-unknown"],
+        "crates": {f"crates/sparq-{c}wasm" for c in ("", "reason-", "rsp-", "text-")}
+        - {crate for crate, _ in bundles},
+        "profile": [b for b in bundles if b[1][:2] != ["--profile", "release-wasm"]],
+    }
+    return _verdict({k: v for k, v in wrong.items() if v})
+
+
+def test_leg2_command_line_reports_the_verdict() -> bool:
+    """What the workflow calls: `--leg2` fails on a tree with nothing to poison."""
+    with tempfile.TemporaryDirectory() as root:
+        _write(root, {"crates/a/src/lib.rs": "pub fn f() {}\n"})
+        done = subprocess.run([sys.executable, _SCRIPT_PATH, "--leg2"], cwd=root,
+                              capture_output=True, text=True)
+    return _verdict({} if done.returncode == 1 and "[leg2] FAIL" in done.stdout else {"got": done})
 
 
 # ---------------------------------------------------------------------------
-# Leg 2 MECHANISM V2 (per-PR declaration files) tests — sq-v3nel-v2
+# Leg 3: cfg audit
 # ---------------------------------------------------------------------------
-
-def test_leg2_v2_new_file_accepted() -> bool:
-    """Bytes differ + head ADDS a per-PR file not in base => PASS (V2 declaration)."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 0}, {"change_token": 0},
-                       base_decl_names=["README.md"],
-                       head_decl_names=["README.md", "1720.json"])
-    if rc == 0:
-        print("  PASS — new per-PR file (1720.json) accepted as a V2 declaration")
-        return True
-    print("  FAIL — V2 file declaration rejected; false positive")
-    return False
-
-
-def test_leg2_v2_no_new_file_rejected() -> bool:
-    """Bytes differ + NO new file (README only, both sides) + token equal => FAIL."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 0}, {"change_token": 0},
-                       base_decl_names=["README.md"],
-                       head_decl_names=["README.md"])
-    if rc != 0:
-        print("  PASS — no new per-PR file => undeclared change rejected (fail-closed)")
-        return True
-    print("  FAIL — undeclared change slipped through V2; the gate is disabled")
-    return False
-
-
-def test_leg2_v2_readme_not_a_declaration() -> bool:
-    """A NEW README.md (not <digits>.json|md) is NOT a declaration => FAIL when undeclared."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 0}, {"change_token": 0},
-                       base_decl_names=[],
-                       head_decl_names=["README.md", ".gitkeep"])
-    if rc != 0:
-        print("  PASS — README.md/.gitkeep are not declarations; change stays rejected")
-        return True
-    print("  FAIL — a non-PR-numbered file was mistaken for a declaration")
-    return False
-
-
-def test_leg2_v2_md_declaration_accepted() -> bool:
-    """A <digits>.md declaration file is also accepted (json or md permitted)."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 0}, {"change_token": 0},
-                       base_decl_names=[],
-                       head_decl_names=["1718.md"])
-    if rc == 0:
-        print("  PASS — <PR-number>.md accepted as a V2 declaration")
-        return True
-    print("  FAIL — .md declaration rejected; false positive")
-    return False
-
-
-def test_leg2_legacy_scalar_still_accepted_in_transition() -> bool:
-    """Transition window: scalar token inequality still declares even with V2 dirs present.
-
-    Mirrors a pre-V2 in-flight branch that bumped the scalar token; head added no new file.
-    """
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 1726}, {"change_token": 1720},
-                       base_decl_names=["README.md"],
-                       head_decl_names=["README.md"])
-    if rc == 0:
-        print("  PASS — legacy scalar inequality still accepted during transition window")
-        return True
-    print("  FAIL — transition window broken; a pre-V2 declared branch would falsely fail")
-    return False
-
-
-def test_leg2_no_dirs_falls_back_to_scalar() -> bool:
-    """No declarations dirs passed at all (None) => V2 disabled, scalar path governs."""
-    rc = _leg2_dynamic(_BASE, _HEAD_DIFF, {"change_token": 0}, {"change_token": 0})
-    if rc != 0:
-        print("  PASS — no dirs + equal scalar token => undeclared change rejected")
-        return True
-    print("  FAIL — missing dirs mishandled")
-    return False
-
 
 def test_leg3_ungated_child_rejected() -> bool:
     """An ungated vectorized reference in an exec/ child module must fail leg 3."""
@@ -489,18 +556,15 @@ def main() -> int:
         ("leg1 rejects vectorized in resolve node", test_leg1_guard_rejects_vectorized_in_resolve),
         ("leg1 rejects vectorized in default features", test_leg1_guard_rejects_vectorized_in_default_features),
         ("leg1 accepts clean metadata (sanity)", test_leg1_accepts_clean_metadata),
-        ("leg2 identical bytes pass (sanity)", test_leg2_identical_bytes_pass),
-        ("leg2 undeclared change rejected (tripwire)", test_leg2_undeclared_change_rejected),
-        ("leg2 declared change accepted (sanity)", test_leg2_declared_change_accepted),
-        ("leg2 same-length content change caught (byte-for-byte)", test_leg2_same_length_content_change_caught),
-        ("leg2 missing base decl defaults to 0", test_leg2_missing_base_decl_defaults_zero),
-        ("leg2 both decls absent => undeclared rejected", test_leg2_both_decls_missing_undeclared_rejected),
-        ("leg2 V2 new per-PR file accepted", test_leg2_v2_new_file_accepted),
-        ("leg2 V2 no new file => undeclared rejected", test_leg2_v2_no_new_file_rejected),
-        ("leg2 V2 README/.gitkeep not a declaration", test_leg2_v2_readme_not_a_declaration),
-        ("leg2 V2 <PR>.md declaration accepted", test_leg2_v2_md_declaration_accepted),
-        ("leg2 legacy scalar accepted in transition window", test_leg2_legacy_scalar_still_accepted_in_transition),
-        ("leg2 no dirs falls back to scalar path", test_leg2_no_dirs_falls_back_to_scalar),
+        ("leg2 rejects every route into the default build", test_leg2_rejects_every_route_into_the_default_build),
+        ("leg2 rejects a default build that does not compile", test_leg2_rejects_a_default_build_that_does_not_compile),
+        ("leg2 accepts ordinary and gated changes", test_leg2_accepts_ordinary_and_gated_changes),
+        ("leg2 proves that the poison works", test_leg2_proves_that_the_poison_works),
+        ("leg2 fails when the files cannot be listed", test_leg2_fails_when_the_files_cannot_be_listed),
+        ("leg2 reads test-only cfgs", test_leg2_reads_test_only_cfgs),
+        ("leg2 reads the bundles from package.json", test_leg2_reads_the_bundles_from_package_json),
+        ("leg2 checks this repo's wasm bundles", test_leg2_checks_the_wasm_bundles_of_this_repo),
+        ("leg2 command line reports the verdict", test_leg2_command_line_reports_the_verdict),
         ("leg3 ungated reference in exec child rejected", test_leg3_ungated_child_rejected),
         ("leg3 unscanned exec child module rejected", test_leg3_unscanned_child_rejected),
         ("leg3 item- and module-level gates accepted", test_leg3_gated_tree_accepted),

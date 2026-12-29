@@ -228,6 +228,222 @@ fn produces(rule: &Rule) -> Vec<Pred<'_>> {
     rule.conclusion.iter().map(atom_pred).collect()
 }
 
+fn consumes(rule: &Rule) -> Vec<Dep<'_>> {
+    let mut deps = Vec::new();
+    premise_deps(&rule.premise, false, &mut deps);
+    deps
+}
+
+/// The bipartite dependency graph of a rule set: rule nodes `0..n_rules`, then one node per
+/// predicate, UNKNOWN included. producer rule → predicate (weight 0) → consumer rule
+/// (weight 1 when negative). An UNKNOWN producer feeds every predicate node; an UNKNOWN
+/// consumer reads every predicate node.
+struct DepGraph<'a> {
+    pred_ix: FxHashMap<Pred<'a>, usize>,
+    /// The nodes of the single `rdf:type` classes.
+    class_nodes: Vec<usize>,
+    edges: FxHashMap<usize, FxHashSet<usize>>,
+    neg_edges: FxHashSet<(usize, usize)>,
+    /// Strongly connected components, dependencies first.
+    sccs: Vec<Vec<usize>>,
+    scc_of: Vec<usize>,
+}
+
+impl<'a> DepGraph<'a> {
+    /// The graph of the rules whose premises consume `deps` and whose conclusions produce
+    /// `prods` (one entry per rule in each).
+    fn new(deps: &[Vec<Dep<'a>>], prods: &[Vec<Pred<'a>>]) -> Self {
+        let n_rules = prods.len();
+        let mut pred_ix: FxHashMap<Pred<'a>, usize> = FxHashMap::default();
+        pred_ix.insert(Pred::Unknown, n_rules);
+        // The any-class `rdf:type` node, which every class node feeds.
+        pred_ix.insert(Pred::Iri(RDF_TYPE), n_rules + 1);
+        for p in prods
+            .iter()
+            .flatten()
+            .chain(deps.iter().flatten().map(|(p, _)| p))
+        {
+            let next = n_rules + pred_ix.len();
+            pred_ix.entry(*p).or_insert(next);
+        }
+        let n = n_rules + pred_ix.len();
+        let mut graph = DepGraph {
+            pred_ix,
+            class_nodes: Vec::new(),
+            edges: FxHashMap::default(),
+            neg_edges: FxHashSet::default(),
+            sccs: Vec::new(),
+            scc_of: vec![0; n],
+        };
+        graph.class_nodes.extend(
+            graph
+                .pred_ix
+                .iter()
+                .filter(|(p, _)| matches!(p, Pred::Class(_)))
+                .map(|(_, &ix)| ix),
+        );
+        for (r, ps) in prods.iter().enumerate() {
+            let fed: FxHashSet<usize> = ps.iter().flat_map(|&p| graph.fed_by(p)).collect();
+            graph.edges.insert(r, fed);
+        }
+        // A consumer reads only its own node (UNKNOWN: every node).
+        for (r, ds) in deps.iter().enumerate() {
+            for &(p, neg) in ds {
+                let sources: Vec<usize> = match p {
+                    Pred::Unknown => graph.pred_ix.values().copied().collect(),
+                    Pred::Iri(_) | Pred::Class(_) => vec![graph.pred_ix[&p]],
+                };
+                for s in sources {
+                    graph.edges.entry(s).or_default().insert(r);
+                    if neg {
+                        graph.neg_edges.insert((s, r));
+                    }
+                }
+            }
+        }
+        graph.sccs = crate::incremental::n3_sccs(n, &graph.edges);
+        for (k, scc) in graph.sccs.iter().enumerate() {
+            for &v in scc {
+                graph.scc_of[v] = k;
+            }
+        }
+        graph
+    }
+
+    /// The predicate nodes a producer of `p` feeds: every node whose atoms can match what it
+    /// derives. A class also feeds the any-class `rdf:type` node, and an any-class
+    /// `rdf:type` every class node.
+    fn fed_by(&self, p: Pred<'a>) -> Vec<usize> {
+        let own = self.pred_ix[&p];
+        match p {
+            Pred::Unknown => self.pred_ix.values().copied().collect(),
+            Pred::Iri(RDF_TYPE) => self.class_nodes.iter().copied().chain([own]).collect(),
+            Pred::Iri(_) => vec![own],
+            Pred::Class(_) => vec![own, self.pred_ix[&Pred::Iri(RDF_TYPE)]],
+        }
+    }
+}
+
+/// One step of an incremental maintenance pass ([`maintenance_order`]).
+pub(crate) struct Component {
+    /// Its rules: one that reads nothing it concludes, or several (or one) that,
+    /// transitively, do.
+    pub(crate) rules: Vec<ComponentRule>,
+    /// The longest chain of components below this one: components of one wave do not read
+    /// one another's conclusions.
+    pub(crate) wave: usize,
+}
+
+/// A rule of a [`Component`].
+pub(crate) struct ComponentRule {
+    /// Its index in the rule set.
+    pub(crate) rule: usize,
+    /// Per conclusion atom: does it feed the component's own rules?
+    pub(crate) feeds_own: Vec<bool>,
+}
+
+/// The order in which a change of the store can be carried through `rules` one component at
+/// a time: everything a component reads, positively or under negation, is final before it is
+/// reached. `Err` says why there is no such order that also keeps apart the facts each
+/// recursive component owns.
+pub(crate) fn maintenance_order(rules: &[Rule]) -> Result<Vec<Component>, String> {
+    let deps: Vec<Vec<Dep<'_>>> = rules.iter().map(consumes).collect();
+    let prods: Vec<Vec<Pred<'_>>> = rules.iter().map(produces).collect();
+    component_order(&deps, &prods).or_else(|_| {
+        // `rdf:type` as one predicate: its facts then never straddle components.
+        fn whole(p: Pred<'_>) -> Pred<'_> {
+            match p {
+                Pred::Class(_) => Pred::Iri(RDF_TYPE),
+                p => p,
+            }
+        }
+        let deps: Vec<Vec<Dep<'_>>> = deps
+            .iter()
+            .map(|ds| ds.iter().map(|&(p, neg)| (whole(p), neg)).collect())
+            .collect();
+        let prods: Vec<Vec<Pred<'_>>> = prods
+            .iter()
+            .map(|ps| ps.iter().copied().map(whole).collect())
+            .collect();
+        component_order(&deps, &prods)
+    })
+}
+
+/// [`maintenance_order`] over each rule's dependencies and conclusions.
+fn component_order<'a>(
+    deps: &[Vec<Dep<'a>>],
+    prods: &[Vec<Pred<'a>>],
+) -> Result<Vec<Component>, String> {
+    let n_rules = prods.len();
+    let graph = DepGraph::new(deps, prods);
+    let scc_of = &graph.scc_of;
+    if graph.neg_edges.iter().any(|&(s, r)| scc_of[s] == scc_of[r]) {
+        return Err("negation over a predicate that depends on the negating rule".into());
+    }
+    let mut wave = vec![0usize; graph.sccs.len()];
+    let mut order = Vec::new();
+    for (k, scc) in graph.sccs.iter().enumerate() {
+        // A component without a rule is one predicate node, which takes no wave.
+        let above = wave[k] + usize::from(scc.iter().any(|&v| v < n_rules));
+        for v in scc.iter().filter_map(|u| graph.edges.get(u)).flatten() {
+            if scc_of[*v] != k {
+                wave[scc_of[*v]] = wave[scc_of[*v]].max(above);
+            }
+        }
+        let own: Vec<ComponentRule> = scc
+            .iter()
+            .filter(|&&v| v < n_rules)
+            .map(|&rule| ComponentRule {
+                rule,
+                feeds_own: prods[rule]
+                    .iter()
+                    .map(|&p| graph.fed_by(p).iter().any(|&v| scc_of[v] == k))
+                    .collect(),
+            })
+            .collect();
+        if !own.is_empty() {
+            order.push(Component {
+                rules: own,
+                wave: wave[k],
+            });
+        }
+    }
+    order.sort_by_key(|c| c.wave);
+    // A recursive component re-derives the facts it owns only when it is reached, so every
+    // other rule that can conclude one of them must have settled by then, and no second
+    // recursive component may own them too. Per predicate node, by position in `order`: who
+    // owns it, and the last component that concludes it without owning it.
+    let mut owner: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut settled: FxHashMap<usize, usize> = FxHashMap::default();
+    let heads = |c: &Component| -> Vec<(Pred<'a>, bool)> {
+        let of = |r: &ComponentRule| prods[r.rule].iter().copied().zip(r.feeds_own.clone());
+        c.rules.iter().flat_map(of).collect()
+    };
+    let mut apart = !prods.iter().flatten().any(|p| *p == Pred::Unknown);
+    for (k, component) in order.iter().enumerate() {
+        for (p, own) in heads(component) {
+            let by = if own { &mut owner } else { &mut settled };
+            let last = by.insert(graph.pred_ix[&p], k);
+            apart &= !own || last.is_none_or(|j| j == k);
+        }
+    }
+    for (k, component) in order.iter().enumerate() {
+        for (p, _) in heads(component).into_iter().filter(|&(_, own)| own) {
+            apart &= graph.fed_by(p).iter().all(|v| {
+                owner.get(v).is_none_or(|&j| j == k) && settled.get(v).is_none_or(|&j| j < k)
+            });
+        }
+    }
+    if !apart {
+        return Err(
+            "a fact of a recursive component can also be concluded by a rule outside \
+                    it that the component does not depend on"
+                .into(),
+        );
+    }
+    Ok(order)
+}
+
 /// Stratify a document's forward `rules`, with its `backward` rules as proof-time
 /// dependencies. See the module docs for the contract.
 ///
@@ -249,14 +465,7 @@ pub(crate) fn stratify(
     let nf = rules.len();
     let all: Vec<&Rule> = rules.iter().chain(backward).collect();
     let n_rules = all.len();
-    let deps: Vec<Vec<Dep<'_>>> = all
-        .iter()
-        .map(|r| {
-            let mut d = Vec::new();
-            premise_deps(&r.premise, false, &mut d);
-            d
-        })
-        .collect();
+    let deps: Vec<Vec<Dep<'_>>> = all.iter().map(|r| consumes(r)).collect();
     let prods: Vec<Vec<Pred<'_>>> = all.iter().map(|r| produces(r)).collect();
 
     // Fast exit: every negated predicate is a base predicate (no rule derives it).
@@ -269,75 +478,15 @@ pub(crate) fn stratify(
         return Ok(Strata::single(None));
     }
 
-    // Bipartite dependency graph: rule nodes `0..n_rules`, then one node per predicate,
-    // UNKNOWN included. producer rule → predicate (weight 0) → consumer rule (weight 1
-    // when negative). An UNKNOWN producer feeds every predicate node; an UNKNOWN consumer
-    // reads every predicate node.
-    let mut pred_ix: FxHashMap<Pred<'_>, usize> = FxHashMap::default();
-    pred_ix.insert(Pred::Unknown, n_rules);
-    // The any-class `rdf:type` node, which every class node feeds.
-    pred_ix.insert(Pred::Iri(RDF_TYPE), n_rules + 1);
-    for p in prods
-        .iter()
-        .flatten()
-        .chain(deps.iter().flatten().map(|(p, _)| p))
-    {
-        let next = n_rules + pred_ix.len();
-        pred_ix.entry(*p).or_insert(next);
-    }
-    let n = n_rules + pred_ix.len();
-    let mut edges: FxHashMap<usize, FxHashSet<usize>> = FxHashMap::default();
-    let mut neg_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
-    let pred_nodes: Vec<usize> = pred_ix.values().copied().collect();
-    let class_nodes: Vec<usize> = pred_ix
-        .iter()
-        .filter(|(p, _)| matches!(p, Pred::Class(_)))
-        .map(|(_, &ix)| ix)
-        .collect();
-    // A producer feeds the node of what it derives, and every node that reads it: a class
-    // also feeds the any-class `rdf:type` node; an any-class `rdf:type` also feeds every
-    // class node. A consumer reads only its own node (UNKNOWN: every node).
-    let any_type = pred_ix[&Pred::Iri(RDF_TYPE)];
-    for (r, ps) in prods.iter().enumerate() {
-        for p in ps {
-            let e = edges.entry(r).or_default();
-            match p {
-                Pred::Unknown => e.extend(pred_nodes.iter().copied()),
-                Pred::Iri(i) => {
-                    e.insert(pred_ix[p]);
-                    if *i == RDF_TYPE {
-                        e.extend(class_nodes.iter().copied());
-                    }
-                }
-                Pred::Class(_) => {
-                    e.insert(pred_ix[p]);
-                    e.insert(any_type);
-                }
-            }
-        }
-    }
-    for (r, ds) in deps.iter().enumerate() {
-        for &(p, neg) in ds {
-            let sources: &[usize] = match p {
-                Pred::Unknown => &pred_nodes,
-                Pred::Iri(_) | Pred::Class(_) => std::slice::from_ref(&pred_ix[&p]),
-            };
-            for &s in sources {
-                edges.entry(s).or_default().insert(r);
-                if neg {
-                    neg_edges.insert((s, r));
-                }
-            }
-        }
-    }
-
-    let sccs = crate::incremental::n3_sccs(n, &edges);
-    let mut scc_of = vec![0usize; n];
-    for (k, scc) in sccs.iter().enumerate() {
-        for &v in scc {
-            scc_of[v] = k;
-        }
-    }
+    let DepGraph {
+        pred_ix,
+        edges,
+        neg_edges,
+        sccs,
+        scc_of,
+        ..
+    } = DepGraph::new(&deps, &prods);
+    let n = scc_of.len();
     // A negative edge inside one strongly-connected component is a cycle through
     // negation. Every node reachable from such a component is TAINTED: no stratum orders
     // it soundly.

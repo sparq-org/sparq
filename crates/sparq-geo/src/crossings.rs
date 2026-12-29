@@ -292,6 +292,8 @@ fn column_pairs(lines: &[Line<f64>], columns: f64) -> Result<usize, GeoError> {
 enum Near {
     /// The pairs that can meet, with [`NEAR_PAIR_WORK`] for each of the columns they share.
     Segments(f64),
+    /// The pairs that can be within this distance, with [`NEAR_PAIR_WORK`].
+    Within(f64),
     /// All pairs with touching bounding boxes, with this work.
     Boxes(usize),
 }
@@ -311,24 +313,28 @@ fn sweep_up_to(
         .flat_map(|l| [l.start.x, l.start.y, l.end.x, l.end.y])
         .fold(0.0, |m: f64, v| m.max(v.abs()));
     let rounding = largest * 1e-15;
+    let margin = match near {
+        Near::Within(distance) => distance,
+        _ => 0.0,
+    };
     let mut spans: Vec<Span> = lines
         .iter()
         .enumerate()
         .map(|(index, l)| {
             let min = Coord {
-                x: l.start.x.min(l.end.x),
-                y: l.start.y.min(l.end.y),
+                x: l.start.x.min(l.end.x) - margin,
+                y: l.start.y.min(l.end.y) - margin,
             };
             let max = Coord {
                 x: l.start.x.max(l.end.x),
                 y: l.start.y.max(l.end.y),
             };
             let (a, b) = match near {
-                Near::Segments(_) => (along(l.start), along(l.end)),
+                Near::Segments(_) | Near::Within(_) => (along(l.start), along(l.end)),
                 Near::Boxes(_) => (along(min), along(max)),
             };
             Span {
-                start: a.min(b) - rounding,
+                start: a.min(b) - rounding - 2.0 * margin,
                 end: a.max(b) + rounding,
                 min,
                 max,
@@ -346,7 +352,7 @@ fn sweep_up_to(
         - left;
     let (pair_work, per_unit) = match near {
         Near::Segments(columns) if width > 0.0 => (NEAR_PAIR_WORK, columns / width),
-        Near::Segments(_) => (NEAR_PAIR_WORK, 0.0),
+        Near::Segments(_) | Near::Within(_) => (NEAR_PAIR_WORK, 0.0),
         Near::Boxes(work) => (work, 0.0),
     };
 
@@ -438,19 +444,131 @@ fn check_up_to(max_crossings: usize, mut lines: Vec<Line<f64>>) -> Result<(), Ge
         y: ((c.y - min.y - half.y) * steps).round(),
     };
     for line in &mut lines {
-        let (a, b) = (snap(line.start), snap(line.end));
-        *line = if (a.x, a.y) <= (b.x, b.y) {
-            Line::new(a, b)
-        } else {
-            Line::new(b, a)
-        };
+        *line = ordered(snap(line.start), snap(line.end));
     }
     // It also merges equal segments before it looks for crossings.
-    let key = |l: &Line<f64>| [l.start.x, l.start.y, l.end.x, l.end.y].map(|v| v as i64);
-    lines.sort_unstable_by_key(key);
+    lines.sort_unstable_by_key(grid_key);
     lines.dedup();
     lines.retain(|l| l.start != l.end);
     overlay_sweep(max_crossings, &lines, |i, j| splits(lines[i], lines[j]))
+}
+
+fn ordered(a: Coord<f64>, b: Coord<f64>) -> Line<f64> {
+    if (a.x, a.y) <= (b.x, b.y) {
+        Line::new(a, b)
+    } else {
+        Line::new(b, a)
+    }
+}
+
+/// The sort key of a segment with grid coordinates.
+fn grid_key(l: &Line<f64>) -> [i64; 4] {
+    [l.start.x, l.start.y, l.end.x, l.end.y].map(|v| v as i64)
+}
+
+/// The rings of an operand, with grid coordinates and no closing vertex.
+pub(crate) type GridRings = Vec<Vec<Coord<f64>>>;
+
+/// The vertices within this many cells of an edge are taken to lie on it.
+const REACH: f64 = 2.0;
+
+/// Makes each edge pass through the vertices of the other operand within [`REACH`] of it,
+/// and checks that the overlay of the result still stays within the limits. Where the
+/// operands touch like this, an edge also passes through such vertices of its own operand.
+///
+/// It makes edges that almost coincide share their vertices. An overlay would otherwise
+/// round the many crossings of such edges to cells that cross again, and return a result
+/// many times larger than its operands.
+pub(crate) fn share_near_vertices(operands: &mut [GridRings; 2]) -> Result<(), GeoError> {
+    fn edges(ring: &[Coord<f64>]) -> impl Iterator<Item = (Coord<f64>, Coord<f64>)> + '_ {
+        let next = ring.iter().cycle().skip(1);
+        ring.iter().zip(next).map(|(a, b)| (*a, *b))
+    }
+    let max = MAX_CROSSINGS + operands.iter().flatten().map(Vec::len).sum::<usize>();
+    let mut tagged = Vec::with_capacity(max - MAX_CROSSINGS);
+    for (operand, rings) in operands.iter().enumerate() {
+        let edges = rings
+            .iter()
+            .flat_map(|ring| edges(ring))
+            .filter(|(a, b)| a != b);
+        tagged.extend(edges.map(|(a, b)| (ordered(a, b), operand)));
+    }
+    tagged.sort_unstable_by_key(|(line, _)| grid_key(line));
+    // The distinct edges, and which operands have each.
+    let (mut lines, mut owners) = (Vec::new(), Vec::new());
+    for (line, operand) in tagged {
+        if lines.last() != Some(&line) {
+            lines.push(line);
+            owners.push([false; 2]);
+        }
+        owners.last_mut().expect("just added")[operand] = true;
+    }
+
+    let mut touches = vec![false; lines.len()];
+    // The vertices near each edge: its index, how far along it they are, themselves, and
+    // the edge that they come from.
+    let mut near: Vec<(usize, f64, Coord<f64>, usize)> = Vec::new();
+    // Two edges with a vertex near the other count as a crossing, as in an overlay.
+    sweep_up_to(max, Near::Within(REACH), &lines, |i, j| {
+        let before = near.len();
+        for (edge, from) in [(i, j), (j, i)] {
+            let other = lines[from];
+            let Line { start, end } = lines[edge];
+            let d = end - start;
+            let squared_length = d.x * d.x + d.y * d.y;
+            for v in [other.start, other.end] {
+                let e = v - start;
+                let along = e.x * d.x + e.y * d.y;
+                let within = cross(d, e).powi(2) <= REACH * REACH * squared_length;
+                if within && along > 0.0 && along < squared_length && v != start && v != end {
+                    near.push((edge, along, v, from));
+                }
+            }
+        }
+        let found = near.len() > before;
+        let (p, q) = (owners[i], owners[j]);
+        if found && (p[0] && q[1] || p[1] && q[0]) {
+            (touches[i], touches[j]) = (true, true);
+        }
+        found
+    })?;
+    near.retain(|(edge, _, _, from)| touches[*edge] && touches[*from]);
+    if near.is_empty() {
+        return Ok(());
+    }
+    near.sort_unstable_by(|(i, s, v, _), (j, t, w, _)| {
+        let place = i.cmp(j).then(s.total_cmp(t));
+        place.then(v.x.total_cmp(&w.x)).then(v.y.total_cmp(&w.y))
+    });
+    near.dedup_by_key(|n| (n.0, n.2));
+    // Each occurrence of an edge gets its vertices, so the total is counted. Without repeats
+    // inside an operand, an edge occurs at most twice.
+    let most = max.max(2 * near.len());
+    let mut added = 0;
+    for ring in operands.iter_mut().flatten() {
+        let mut path = Vec::with_capacity(ring.len());
+        for (a, b) in edges(ring) {
+            path.push(a);
+            let line = ordered(a, b);
+            let Ok(i) = lines.binary_search_by_key(&grid_key(&line), grid_key) else {
+                continue; // It has no length.
+            };
+            let of_line = near.partition_point(|n| n.0 < i)..near.partition_point(|n| n.0 <= i);
+            added += of_line.len();
+            if added > most {
+                return Err(too_complex());
+            }
+            let through = near[of_line].iter().map(|n| n.2);
+            if line.start == a {
+                path.extend(through);
+            } else {
+                path.extend(through.rev());
+            }
+        }
+        *ring = path;
+    }
+    let edges = operands.iter().flatten().flat_map(|ring| edges(ring));
+    check_up_to(max, edges.map(|(a, b)| Line::new(a, b)).collect())
 }
 
 /// Whether two different segments, with grid coordinates and touching bounding boxes,
@@ -798,6 +916,61 @@ mod tests {
             1
         );
         assert_eq!(with(&[(1., 1e-12), (3., 1e-12)]), 1);
+    }
+
+    #[test]
+    fn near_vertices_are_shared_between_operands_that_touch() {
+        let ring = |coords: &[(f64, f64)]| -> Vec<Coord<f64>> {
+            coords.iter().map(|c| Coord::from(*c)).collect()
+        };
+        // Two cells below the top of `b`, and next to one of its own edges.
+        let a = ring(&[
+            (0., 0.),
+            (9000., 0.),
+            (9000., 1000.),
+            (4000., 998.),
+            (0., 1000.),
+        ]);
+        let b = ring(&[(0., 1000.), (9000., 1000.), (9000., 5000.)]);
+        let mut both = [vec![a.clone()], vec![b.clone()]];
+        share_near_vertices(&mut both).unwrap();
+        assert_eq!(both[0][0], a);
+        let through = [b[0], a[3], b[1], b[2]];
+        assert_eq!(both[1], [through.to_vec()]);
+        // The path does not depend on the direction.
+        let reversed: Vec<_> = b.iter().rev().copied().collect();
+        let mut both = [vec![a.clone()], vec![reversed]];
+        share_near_vertices(&mut both).unwrap();
+        assert_eq!(both[1], [through.iter().rev().copied().collect::<Vec<_>>()]);
+        // An operand on its own keeps parts of any thickness.
+        let thin = ring(&[(0., 0.), (9000., 0.), (4000., 1.)]);
+        let mut apart = [vec![thin.clone()], vec![b]];
+        share_near_vertices(&mut apart).unwrap();
+        assert_eq!(apart[0][0], thin);
+    }
+
+    #[test]
+    fn near_vertices_are_limited() {
+        // `n` strokes of one operand next to each other, and `n` vertices of the other
+        // next to all of them.
+        let shared = |n: i32| {
+            let strokes = (0..n).map(|i| (f64::from(i % 2) * 1e9 + f64::from(i), 0.));
+            let along = (0..n).map(|i| (1e6 + f64::from(i) * 1e3, f64::from(i % 2)));
+            let rings = |path: Vec<(f64, f64)>| vec![path.into_iter().map(Coord::from).collect()];
+            share_near_vertices(&mut [rings(strokes.collect()), rings(along.collect())])
+        };
+        assert!(shared(50).is_ok());
+        assert!(shared(600).is_err());
+        // One edge, repeated `n` times, with `n` vertices of the other operand next to it.
+        let repeated = |n: i32| {
+            let there_and_back = (0..2 * n).map(|i| (f64::from(i % 2) * 1e9, 0.));
+            let along = (1..=n).map(|i| (f64::from(i) * 1e5, f64::from(i % 2)));
+            let a = there_and_back.chain([(5e8, -1e9)]).map(Coord::from);
+            let b = along.chain([(5e8, 1e9)]).map(Coord::from);
+            share_near_vertices(&mut [vec![a.collect()], vec![b.collect()]])
+        };
+        assert!(repeated(50).is_ok());
+        assert!(repeated(1_000).is_err());
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod reason_profile;
 // opt-in `tabular` feature; the default CLI build carries none of it.
 #[cfg(feature = "tabular")]
 mod tabular;
+#[cfg(feature = "serialize-rdf")]
+mod jsonld_dump;
 
 // T1.0 scaling lever: replace the system allocator (whose per-thread arena locks contend under
 // rayon's many-worker per-row allocation) with mimalloc (sharded, lock-light). Compile-time;
@@ -386,7 +388,7 @@ fn main() {
         #[cfg(feature = "tabular")]
         Some("tabular") => tabular::cmd_tabular(&args),
         _ => {
-            eprintln!("usage:\n  sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
+            eprintln!("usage:\n  {QUERY_USAGE}\n  sparq-cli bench <data-file> <format> <queries-dir> [iters]\n  sparq-cli memstat <data-file> <format> [compressed]  # deterministic memory-composition breakdown (B/triple) + RSS\n  sparq-cli ingest <file[.gz|.bz2]> [parse|intern|full] [max_millions]\n  sparq-cli save <data-file> <format> <dir> [compressed]  # build + persist indexes to disk\n  sparq-cli recompress <src-dir> <dst-dir>          # re-persist with block-compressed indexes\n  sparq-cli compact <persist-dir>                   # WAL compact/vacuum: physically purge erased data (offline)\n  sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]  # query with indexes MEMORY-MAPPED (out-of-core)\n\n  env SPARQ_STORE_PROFILE=raw|compressed selects the in-RAM store profile on the shared load path (query/bench/reason/scaling); unset=raw; unknown value is a hard error");
             std::process::exit(2);
         }
     }
@@ -879,9 +881,10 @@ fn diff_format(path: &str) -> &'static str {
         Some("nq" | "nquads") => "nquads",
         Some("trig") => "trig",
         Some("jsonld") => "jsonld",
+        Some("rdf" | "owl") => "rdfxml",
         _ => {
             eprintln!(
-                "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, or .jsonld (optionally compressed)"
+                "cannot infer RDF format from `{path}`; expected .nt, .ttl, .nq, .trig, .jsonld, .rdf, or .owl (optionally compressed)"
             );
             std::process::exit(2);
         }
@@ -1264,18 +1267,14 @@ fn load_reasoned(
     Closure { dict, triples }
 }
 
-/// Pull an optional `--reason <profile>` flag (`rdfs` | `owl` | `n3` | `el` |
-/// `datalog:<rules.dlog>`) out of the argument list.
-fn reason_flag(args: &[String]) -> Option<String> {
+/// The query-only QL profile never enters the closure loader.
+fn reason_flag(args: &[String]) -> Option<&str> {
     let i = args.iter().position(|a| a == "--reason")?;
-    Some(
-        args.get(i + 1)
-            .unwrap_or_else(|| {
-                eprintln!("--reason needs a profile (rdfs | owl | n3 | el | datalog:<rules.dlog>)");
-                std::process::exit(2);
-            })
-            .clone(),
-    )
+    let profile = args.get(i + 1).unwrap_or_else(|| {
+        eprintln!("--reason needs a profile (rdfs | owl | n3 | el | ql | datalog:<rules.dlog>)");
+        std::process::exit(2);
+    });
+    Some(profile)
 }
 
 /// Load the closure for the named reasoning profile. `rdfs`/`owl` materialize over the
@@ -1328,7 +1327,7 @@ fn load_with_reasoning(path: &str, format: &str, profile: &str) -> Closure {
     }
     let prof = sparq_reason::Profile::parse(profile).unwrap_or_else(|| {
         eprintln!(
-            "unknown reasoning profile '{profile}' (known: rdfs | owl | n3 | el | datalog:<rules.dlog>)"
+            "unknown reasoning profile '{profile}' (known: rdfs | owl | n3 | el | datalog:<rules.dlog>, plus ql for query)"
         );
         std::process::exit(2);
     });
@@ -1604,11 +1603,15 @@ fn cmd_reason(args: &[String]) {
         (Some(p), Some(f), Some(pr)) => (p.as_str(), f.as_str(), pr.as_str()),
         _ => {
             eprintln!(
-                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]"
+                "usage: sparq-cli reason <data-file> <format> <rdfs|owl|n3|el|datalog:<rules.dlog>> [out.nt] [--profile[=N]]\nFor OWL 2 QL use query --reason ql (no closure)."
             );
             std::process::exit(2);
         }
     };
+    if profile.eq_ignore_ascii_case("ql") {
+        eprintln!("OWL 2 QL rewrites queries and produces no closure. Use query --reason ql.");
+        std::process::exit(2);
+    }
     // N3 proof output (EYE --proof analogue): print each derivation step.
     if rule_costs.is_none()
         && profile.eq_ignore_ascii_case("n3")
@@ -1731,7 +1734,7 @@ fn cmd_query_mmap(args: &[String]) {
     let (dir, sparql) = match (args.get(2), args.get(3)) {
         (Some(d), Some(q)) => (d.as_str(), q.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]");
+            eprintln!("usage: sparq-cli query-mmap <dir> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>]");
             std::process::exit(2);
         }
     };
@@ -1739,6 +1742,7 @@ fn cmd_query_mmap(args: &[String]) {
     // line, `--format` for the SELECT/ASK serialisation (default table).
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
     let t = Instant::now();
     // Read-only (a shared lock): several readers may query one index side by side.
@@ -1755,7 +1759,7 @@ fn cmd_query_mmap(args: &[String]) {
     );
     // The mmap-backed Graph borrows its on-disk permutations for the whole of `g`'s scope;
     // `emit_query_results` takes `&g` and finishes before `g` drops, so the borrow is sound.
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
 }
 
 /// Whether `format` is an RDF serialization this CLI accepts. Kept in lock-step
@@ -1769,6 +1773,11 @@ fn is_known_format(format: &str) -> bool {
     // NOT "known" and a `jsonld` input format errors (exit 2) rather than mis-parsing as Turtle.
     #[cfg(feature = "jsonld")]
     if matches!(format, "jsonld" | "json-ld" | "application/ld+json") {
+        return true;
+    }
+    // RDF/XML likewise: known only when its parser is linked (`rdfxml`, in the default set).
+    #[cfg(feature = "rdfxml")]
+    if matches!(format, "rdfxml" | "rdf-xml" | "application/rdf+xml") {
         return true;
     }
     matches!(
@@ -1796,9 +1805,10 @@ fn die_unknown_format(format: &str) -> ! {
     // (sq-oy1f.4) `jsonld` is named in the default build (the `jsonld` feature is in
     // the CLI default set); a `--no-default-features` build omits it from the list.
     eprintln!(
-        "unknown format '{}' (known: turtle | ntriples | nquads | trig{}{})",
+        "unknown format '{}' (known: turtle | ntriples | nquads | trig{}{}{})",
         format,
         if cfg!(feature = "jsonld") { " | jsonld" } else { "" },
+        if cfg!(feature = "rdfxml") { " | rdfxml" } else { "" },
         if cfg!(feature = "hdt") { " | hdt" } else { "" }
     );
     std::process::exit(2);
@@ -1968,6 +1978,24 @@ fn collect_after_load() {
 /// in `load_quiet_raw`; this wrapper applies the profile and finishes the load.
 fn load_quiet(path: &str, format: &str) -> sparq_core::Graph {
     apply_store_profile(load_quiet_raw(path, format), store_profile_from_env())
+}
+
+/// [`load_quiet`] for a JSON-LD document whose relative IRIs resolve against `base`.
+#[cfg(feature = "serialize-rdf")]
+fn load_jsonld_with_base(path: &str, format: &str, base: &str) -> sparq_core::Graph {
+    if !is_known_format(format) {
+        die_unknown_format(format);
+    }
+    let mut text = String::new();
+    let g = open_reader(path)
+        .and_then(|mut r| r.read_to_string(&mut text))
+        .map_err(|e| e.to_string())
+        .and_then(|_| sparq_core::Graph::load_dataset_with_base(&text, format, base))
+        .unwrap_or_else(|e| {
+            eprintln!("error loading {path}: {e}");
+            std::process::exit(1);
+        });
+    apply_store_profile(g, store_profile_from_env())
 }
 
 /// (sq-7d3dj.32.2.1) The unconditional raw load — format routing + parse + index build,
@@ -2415,27 +2443,23 @@ fn proc_vm_bytes() -> (u64, u64) {
 /// (sq-oy1f.5) `jsonld-compact` (+ `jsonld-compact-pretty`) emit the FULL W3C
 /// JSON-LD 1.1 Compaction Algorithm against a caller `@context` supplied via `--context <file>`
 /// (term definitions / `@vocab` / type-language-`@container` coercion / `@reverse` / aliasing),
-/// not the prefix-only `jsonld-compacted` form. Behind the opt-in `serialize-rdf` cargo feature.
+/// not the prefix-only `jsonld-compacted` form. `jsonld-framed` (+ `-pretty`) selects and shapes
+/// nodes with the frame in `--frame <file>`. [`jsonld_dump`] holds these and the other JSON-LD
+/// options. Behind the opt-in `serialize-rdf` cargo feature.
 #[cfg(feature = "serialize-rdf")]
 fn cmd_dump(args: &[String]) {
     let (path, in_fmt, out_fmt) = match (args.get(2), args.get(3), args.get(4)) {
         (Some(p), Some(i), Some(o)) => (p.as_str(), i.as_str(), o.as_str()),
         _ => {
-            eprintln!("usage: sparq-cli dump <file[.gz|.bz2|.zst]> <in-format> <out-format> [--context <ctx.jsonld>]\n  out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context)");
+            eprintln!("usage: sparq-cli dump <file[.gz|.bz2|.zst]> <in-format> <out-format> [--context <ctx.jsonld>] [--frame <frame.jsonld>] [--jsonld-base <iri>] [--rdf-direction i18n-datatype|compound-literal] [--allow-remote-contexts <host[:port],...>]\n  out-format: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context) | jsonld-framed[-pretty] (needs --frame)");
             std::process::exit(2);
         }
     };
-    // (sq-oy1f.5) `--context <file>`: the JSON-LD `@context` for full 1.1 Compaction.
-    // Scanned from the args (the CLI is positional, not clap); only the `jsonld-compact` out-
-    // formats consult it. A present `--context` with no value is a usage error.
-    let context_path: Option<&str> = match args.iter().position(|a| a == "--context") {
-        None => None,
-        Some(i) => Some(args.get(i + 1).map(String::as_str).unwrap_or_else(|| {
-            eprintln!("--context needs a value (a JSON-LD @context file)");
-            std::process::exit(2);
-        })),
+    let options = jsonld_dump::DumpOptions::parse(&args[5..], in_fmt, out_fmt);
+    let g = match options.input_base(in_fmt) {
+        Some(base) => load_jsonld_with_base(path, in_fmt, base),
+        None => load_quiet(path, in_fmt),
     };
-    let g = load_quiet(path, in_fmt);
     // (sq-0kq6k) The two out-formats that HAVE a streaming writer go straight to
     // stdout instead of through the `serialized` String below, so `dump` never holds the whole
     // rendered document in memory on top of the loaded store. Byte-identical to the buffered
@@ -2447,29 +2471,12 @@ fn cmd_dump(args: &[String]) {
         dump_streaming(&g, out_fmt);
         return;
     }
+    if let Some(document) = options.serialize(&g, out_fmt) {
+        print!("{document}");
+        return;
+    }
     use sparq_engine::serialize::JsonLdForm;
     let serialized = match out_fmt {
-        // (sq-oy1f.5) FULL W3C JSON-LD 1.1 Compaction against the `--context` file.
-        "jsonld-compact" | "json-ld-compact" | "jsonld-compact-pretty" | "json-ld-compact-pretty" => {
-            let ctx_path = context_path.unwrap_or_else(|| {
-                eprintln!("out-format '{out_fmt}' needs a `@context`: pass --context <file.jsonld>");
-                std::process::exit(2);
-            });
-            let ctx_text = std::fs::read_to_string(ctx_path).unwrap_or_else(|e| {
-                eprintln!("error reading context file {ctx_path}: {e}");
-                std::process::exit(1);
-            });
-            let ctx = sparq_engine::serialize::parse_context_json(&ctx_text).unwrap_or_else(|| {
-                eprintln!("context file {ctx_path} is not a JSON object (a JSON-LD @context)");
-                std::process::exit(1);
-            });
-            if out_fmt.ends_with("-pretty") {
-                let opts = sparq_engine::serialize::JsonLdPrettyOptions::default();
-                sparq_engine::serialize::graph_to_jsonld_compact_pretty(&g, &ctx, &opts)
-            } else {
-                sparq_engine::serialize::graph_to_jsonld_compact(&g, &ctx)
-            }
-        }
         // (sq-0kq6k) With `streaming-serialization` on, `turtle` / `ttl` / `trig`
         // NEVER reach here — `dump_streaming` above returned already. Compiling these arms out
         // in that feature state keeps ONE live path per format instead of a silent buffered
@@ -2526,7 +2533,7 @@ fn cmd_dump(args: &[String]) {
             sparq_engine::triples_to_ntriples(&triples)
         }
         other => {
-            eprintln!("unknown out-format '{other}' (known: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context))");
+            eprintln!("unknown out-format '{other}' (known: turtle | turtle-pretty | trig | trig-pretty | nquads | ntriples | jsonld[-expanded|-flattened|-compacted] | jsonld-pretty[-expanded|-flattened|-compacted] | jsonld-compact[-pretty] (needs --context) | jsonld-framed[-pretty] (needs --frame))");
             std::process::exit(2);
         }
     };
@@ -2829,82 +2836,142 @@ fn select_to_table(r: &sparq_engine::QueryResult) -> String {
     out
 }
 
+#[cfg(feature = "ql")]
+mod ql;
+
+const QUERY_USAGE: &str = "sparq-cli query <data-file> <format> <sparql> \
+    [--format <table|tsv|csv|xml|json|ntriples>] [--count] [--shapes <shapes-file>] \
+    [--reason <rdfs|owl|n3|el|ql|datalog:<rules.dlog>>]\n    \
+    --reason ql rewrites conjunctive SELECT/ASK queries (workspace build with --features ql)\n    \
+    QL requires another atom on each owl:Thing subject and permits up to 100,000 distinct CQs.";
+
 fn cmd_query(args: &[String]) {
-    let (path, format, sparql) = match (args.get(2), args.get(3), args.get(4)) {
-        (Some(p), Some(f), Some(q)) => (p, f, q),
-        _ => {
-            eprintln!(
-                "usage: sparq-cli query <data-file> <format> <sparql> [--format <table|tsv|csv|xml|json|ntriples>] [--count]"
-            );
-            std::process::exit(2);
-        }
-    };
-    // (sq-l4ki) `--count` preserves the historical count-only output; otherwise
-    // we emit real results. `--format` selects the SELECT/ASK serialisation (default table).
+    let profile = reason_flag(args);
     let count_only = args.iter().any(|a| a == "--count");
     let out_fmt = out_format_flag(args);
+    let shapes = shapes_flag(args);
 
-    let g = match reason_flag(args) {
-        Some(profile) => {
-            load_with_reasoning(path, format, &profile).into_graph(store_profile_from_env())
+    // Query flags may precede or follow the SPARQL argument.
+    let mut pos = 4;
+    while let Some(flag) = args.get(pos) {
+        pos += match flag.as_str() {
+            "--reason" | "--format" | "--shapes" => 2,
+            "--count" => 1,
+            _ => break,
+        };
+    }
+    let (Some(path), Some(format), Some(sparql)) = (args.get(2), args.get(3), args.get(pos)) else {
+        eprintln!("usage: {QUERY_USAGE}");
+        std::process::exit(2);
+    };
+    let g = match profile {
+        Some(p) if p.eq_ignore_ascii_case("ql") => {
+            #[cfg(feature = "ql")]
+            {
+                if shapes.is_some() {
+                    eprintln!("--shapes has no effect with --reason ql, which rejects SERVICE");
+                    std::process::exit(2);
+                }
+                let g = load(path, format);
+                let prepared = ql::prepare(&g, sparql);
+                return emit_bindings(&g, &prepared, count_only, out_fmt);
+            }
+            #[cfg(not(feature = "ql"))]
+            {
+                eprintln!(
+                    "reasoning profile 'ql' needs the opt-in `ql` cargo feature \
+                     (cargo run -p sparq-cli --features ql -- query ... --reason ql)"
+                );
+                std::process::exit(2);
+            }
         }
+        Some(p) => load_with_reasoning(path, format, p).into_graph(store_profile_from_env()),
         None => load(path, format),
     };
 
-    emit_query_results(&g, sparql, count_only, out_fmt);
+    with_query_services(g, shapes, |g| emit_query_results(g, sparql, count_only, out_fmt));
 }
 
-/// (sq-iwyy) The shared result-emission core used by BOTH `query` and
-/// `query-mmap`, so the two stay at output PARITY by construction. Classifies the parsed
-/// query FORM (SELECT / ASK / CONSTRUCT / DESCRIBE) once and routes each to its executor —
-/// the engine's `query`/`query_json` run SELECT/ASK; the graph-valued forms go through
-/// `construct_or_describe`/`construct_ntriples` (the same path the `bench` runner uses).
-///
-/// `count_only` restores the historical count-only line; `out_fmt` selects the SELECT/ASK
-/// serialisation (CONSTRUCT/DESCRIBE always emit N-Triples). Takes `&Graph` by reference, so
-/// it is agnostic to whether the graph is in-RAM (`query`) or mmap-backed (`query-mmap`).
-fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out_fmt: OutFormat) {
-    // Parse once so we can classify the query FORM (SELECT / ASK / CONSTRUCT / DESCRIBE)
-    // and route it to the matching executor — the engine's `query`/`query_json` only run
-    // SELECT/ASK; the graph-valued forms go through `construct_or_describe` (the same path
-    // the `bench` runner already uses).
-    let prepared = sparq_engine::PreparedQuery::parse(sparql).unwrap_or_else(|e| {
-        eprintln!("query error: {e}");
-        std::process::exit(1);
-    });
-
-    let t = Instant::now();
-
-    // Backward-friendly count-only path (the pre-sq-l4ki behaviour).
-    if count_only {
-        if prepared.is_graph_form() {
-            match sparq_engine::construct_or_describe(g, sparql) {
-                Ok(ts) => println!("{} triples in {:.3}ms", ts.len(), t.elapsed().as_secs_f64() * 1e3),
-                Err(e) => die_query(e),
-            }
-        } else {
-            match sparq_engine::query(g, sparql) {
-                Ok(r) => println!("{} solutions in {:.3}ms", r.len(), t.elapsed().as_secs_f64() * 1e3),
-                Err(e) => die_query(e),
-            }
-        }
-        return;
+/// (sq-lsp7k.2.3) The optional `--shapes <file>` flag of `query` and `query-mmap`.
+/// Exits 2 without a value, or in a build without the `shacl` feature.
+fn shapes_flag(args: &[String]) -> Option<String> {
+    let i = args.iter().position(|a| a == "--shapes")?;
+    let Some(path) = args.get(i + 1) else {
+        eprintln!("--shapes needs a SHACL shapes file");
+        std::process::exit(2);
+    };
+    if !cfg!(feature = "shacl") {
+        eprintln!("--shapes needs the opt-in `shacl` cargo feature (cargo run -p sparq-cli --features shacl -- …)");
+        std::process::exit(2);
     }
+    Some(path.clone())
+}
 
-    // CONSTRUCT / DESCRIBE -> the resulting triples as N-Triples (always; `--format` is a
-    // SELECT/ASK results-format selector and does not apply to the graph forms).
-    if prepared.is_graph_form() {
-        match sparq_engine::construct_ntriples(g, sparql) {
-            Ok(nt) => print!("{nt}"),
-            Err(e) => die_query(e),
-        }
+/// (sq-lsp7k.2.3) Runs `f` over `g`. With the `shacl` feature, the query can read
+/// SHACL validation results of `g` through `SERVICE <urn:sparq:shacl:validate>`.
+#[cfg(feature = "shacl")]
+fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    use std::sync::Arc;
+    let g = Arc::new(g);
+    let mut service = sparq_shacl::service::ValidateService::new(g.clone());
+    if let Some(path) = shapes {
+        // The file name selects the format, as the data's format argument does not apply.
+        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
+        let format = if is_known_format(format) { format } else { "turtle" };
+        service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
+    }
+    let mut services = sparq_engine::LocalServiceRegistry::new();
+    service.register(&mut services);
+    sparq_engine::with_local_services(&services, || f(&g));
+}
+
+#[cfg(not(feature = "shacl"))]
+fn with_query_services(g: sparq_core::Graph, _shapes: Option<String>, f: impl FnOnce(&sparq_core::Graph)) {
+    f(&g);
+}
+
+/// Shared by in-memory and mmap queries. Graph forms keep the N-Triples path.
+fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out_fmt: OutFormat) {
+    let prepared = sparq_engine::PreparedQuery::parse(sparql).unwrap_or_else(|e| die_query(e));
+    if !prepared.is_graph_form() {
+        return emit_bindings(g, &prepared, count_only, out_fmt);
+    }
+    if count_only {
+        let t = Instant::now();
+        let ts = sparq_engine::construct_or_describe(g, sparql).unwrap_or_else(|e| die_query(e));
+        println!(
+            "{} triples in {:.3}ms",
+            ts.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    } else {
+        let nt = sparq_engine::construct_ntriples(g, sparql).unwrap_or_else(|e| die_query(e));
+        print!("{nt}");
+    }
+}
+
+/// Run SELECT and ASK directly from the parsed or rewritten algebra.
+fn emit_bindings(
+    g: &sparq_core::Graph,
+    prepared: &sparq_engine::PreparedQuery,
+    count_only: bool,
+    out_fmt: OutFormat,
+) {
+    if count_only {
+        let t = Instant::now();
+        let rows = sparq_engine::query_prepared(g, prepared).unwrap_or_else(|e| die_query(e));
+        println!(
+            "{} solutions in {:.3}ms",
+            rows.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
         return;
     }
 
     // ASK -> a boolean. (`--format json`/`xml` emit the W3C boolean documents; the other
     // formats fall back to the bare `true`/`false` token.)
     if matches!(prepared.query(), spargebra::Query::Ask { .. }) {
-        let value = match sparq_engine::ask(g, sparql) {
+        let value = match sparq_engine::ask_prepared(g, prepared) {
             Ok(b) => b,
             Err(e) => die_query(e),
         };
@@ -2919,13 +2986,13 @@ fn emit_query_results(g: &sparq_core::Graph, sparql: &str, count_only: bool, out
     // SELECT -> the solution bindings. JSON reuses the engine's fast direct serialiser; the
     // other formats reuse sparq-server's W3C SELECT serialisers over the QueryResult.
     if out_fmt == OutFormat::Json {
-        match sparq_engine::query_json(g, sparql) {
+        match sparq_engine::query_json_prepared(g, prepared) {
             Ok(s) => println!("{s}"),
             Err(e) => die_query(e),
         }
         return;
     }
-    let r = match sparq_engine::query(g, sparql) {
+    let r = match sparq_engine::query_prepared(g, prepared) {
         Ok(r) => r,
         Err(e) => die_query(e),
     };

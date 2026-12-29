@@ -169,8 +169,7 @@ fn check_request(request: &auth::Request, statement: &Statement) -> Result<(), R
     if request.policy.signature_mode != auth::SignatureMode::Hidden {
         return Err(Rejected("signatures have to stay hidden"));
     }
-    if request.policy.mapping != auth::Mapping::VerifiedIssuerGraphs {
-        return Err(Rejected("each credential needs its own graph"));
-    }
+    // The only mapping: each credential has its own graph.
+    let auth::Mapping::VerifiedIssuerGraphs = request.policy.mapping;
     Ok(())
 }

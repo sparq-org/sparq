@@ -24,8 +24,9 @@
 //! Confidential Space on an accepted hardware model, with secure boot, with
 //! debugging disabled since boot and on a production image, that the
 //! container's image digest is one the verifier accepts (the analogue of
-//! PCR0), and that `eat_nonce` binds this statement and request. It needs no
-//! network access.
+//! PCR0), that the launch replaced neither its command nor its environment,
+//! and that `eat_nonce` binds this statement and request. It needs no network
+//! access.
 //!
 //! What the verifier must trust: the token is signed by Google's attestation
 //! service, which checks the Confidential VM's hardware report (AMD SEV or
@@ -263,9 +264,10 @@ pub struct TrustPolicy {
     pub jwks: Jwks,
     /// Required `iss`; [`ISSUER`].
     pub issuer: String,
-    /// Required `aud`.
+    /// Required `aud`: this string, or an array of only this string.
     pub audience: String,
-    /// Accepted `submods.container.image_digest` values (`sha256:<hex>`).
+    /// Accepted `submods.container.image_digest` values: `sha256:` and 64
+    /// lowercase hexadecimal digits.
     pub image_digests: Vec<String>,
     /// Accepted `hwmodel` values; [`HARDWARE_MODELS`] by default.
     pub hardware_models: Vec<String>,
@@ -321,7 +323,8 @@ pub struct Attestation {
 /// another issuer or for another audience, expired, not yet valid or too old,
 /// not from Confidential Space on an accepted hardware model with secure
 /// boot, from the debug image (unless `policy.allow_debug_image`), from a
-/// container image that is not accepted, or whose `eat_nonce` does not bind
+/// container image that is not accepted, from a workload launched with a
+/// replaced command or changed environment, or whose `eat_nonce` does not bind
 /// this statement and request.
 pub fn verify(
     request: &Request,
@@ -408,6 +411,8 @@ struct Submods {
 #[derive(Deserialize)]
 struct Container {
     image_digest: Option<String>,
+    cmd_override: Option<Vec<String>>,
+    env_override: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -474,7 +479,7 @@ pub fn verify_token(
     }
     let audience_matches = match &claims.aud {
         Some(OneOrMany::One(aud)) => *aud == policy.audience,
-        Some(OneOrMany::Many(auds)) => auds.contains(&policy.audience),
+        Some(OneOrMany::Many(auds)) => *auds == [policy.audience.as_str()],
         None => false,
     };
     if !audience_matches {
@@ -522,11 +527,22 @@ pub fn verify_token(
             ));
         }
     }
-    let image_digest = submods
+    let container = submods
         .and_then(|s| s.container)
-        .and_then(|c| c.image_digest)
-        .filter(|digest| policy.image_digests.contains(digest))
-        .ok_or(Rejected("workload image is not accepted"))?;
+        .ok_or(Rejected("attestation does not describe the workload"))?;
+    if container.cmd_override.is_some_and(|args| !args.is_empty()) {
+        return Err(Rejected("workload command was replaced at launch"));
+    }
+    if container.env_override.is_some_and(|env| !env.is_empty()) {
+        return Err(Rejected("workload environment was changed at launch"));
+    }
+    let image_digest = container
+        .image_digest
+        .filter(|digest| is_image_digest(digest))
+        .ok_or(Rejected("malformed workload image digest"))?;
+    if !policy.image_digests.contains(&image_digest) {
+        return Err(Rejected("workload image is not accepted"));
+    }
     let nonces = match claims.eat_nonce {
         Some(OneOrMany::One(nonce)) => vec![nonce],
         Some(OneOrMany::Many(nonces)) => nonces,
@@ -541,6 +557,30 @@ pub fn verify_token(
         },
         nonces,
     ))
+}
+
+/// Whether `text` is `sha256:` followed by 64 lowercase hexadecimal digits.
+pub fn is_image_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The `submods.container.image_digest` a token states, without verifying
+/// anything. For a workload that reports its own digest; a verifier takes its
+/// accepted digests from its own policy.
+///
+/// # Errors
+/// A token without a well-formed image digest.
+pub fn stated_image_digest(token: &[u8]) -> Result<String, Rejected> {
+    std::str::from_utf8(token)
+        .ok()
+        .and_then(|token| token.split('.').nth(1))
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|bytes| serde_json::from_slice::<Claims>(&bytes).ok())
+        .and_then(|claims| claims.submods?.container?.image_digest)
+        .filter(|digest| is_image_digest(digest))
+        .ok_or(Rejected("attestation token states no image digest"))
 }
 
 fn hex(bytes: &[u8]) -> String {

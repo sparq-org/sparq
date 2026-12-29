@@ -1,0 +1,653 @@
+# The suites that run on main after merges, read by scripts/post_merge_batch.py.
+#
+# A merge does not start them. .github/workflows/post-merge.yml looks at this table after each
+# merge and once an hour, and starts a suite on main's newest commit when all of these hold:
+#   * main has moved since the commit of the suite's newest run on main with a verdict (or with
+#     one on its way), and a file that changed in between matches `paths`;
+#   * `hours` have passed since that run started. A first failure does not wait, unless every
+#     change starts the suite (no `paths`, or `**` in them).
+# With no such change the suite does not run, however long ago it last did, unless it has
+# `idle_hours`.
+#
+# `workflow`  a file in .github/workflows. It needs a `workflow_dispatch` trigger and no push
+#             trigger for main. A workflow may have several entries: any of them can start it.
+# `hours`     the shortest time between two runs. Suites with the same number tend to run on
+#             the same commit.
+# `paths`     GitHub's filter syntax: `*`, `**`, and a leading `!` to exclude; the last match
+#             wins. Without it every change counts.
+# `idle_hours`  start the suite also without a change, when its last run is this old: only for one
+#             that tries new inputs in every run.
+# `own_runs_only`  true: a run that a person starts does or can do other work than the one started
+#             from here (it has inputs, or looks at who started it). So it does not count as the
+#             suite's last run, and it neither opens nor clears the suite's alert issue.
+#
+# scripts/tests/test_pr_trigger_policy.py checks this file against the workflows.
+
+[[suite]]
+workflow = "ci-main.yml"
+hours = 1
+
+[[suite]]
+workflow = "js.yml"
+hours = 3
+
+[[suite]]
+workflow = "python.yml"
+hours = 3
+
+[[suite]]
+workflow = "zk-toolchain.yml"
+hours = 24
+paths = [
+  "crates/sparq-merkle-suite/**",
+  "crates/sparq-zk/**",
+  "crates/sparq-zk-compose/**",
+  "crates/sparq-zk-acir/**",
+  "bench/zk-paper/assurance/**",
+  "crates/sparq-zk-query/**",
+  "crates/sparq-zk-query-wasm/**",
+  "js/zk-query/**",
+  "js/zk-shared/**",
+  "zk/noir-query/**",
+  # The only in-tree Noir tree that proves anything: ieee754 and xpath moved out (#1599).
+  "zk/compose/**",
+  "zk/dual-leaf-v2/**",
+  "bench/zk-compose/campaigns/**",
+  "bench/zk-bindings/**",
+  "crates/sparq-conformance/examples/proof_corpus.rs",
+  "zk/sparql-evaluator/model/**",
+  ".github/workflows/zk-toolchain.yml",
+  ".github/actions/noir-toolchain/**",
+  ".github/actions/wasm-bindgen/**",
+  "scripts/zk_query_ci.py",
+  "scripts/check-zk-toolchain-gate.py",
+  "scripts/tests/test_zk_query_ci.py",
+  "scripts/tests/test_zk_query_package_ci.py",
+  "scripts/tests/test_zk_toolchain_gate.py",
+]
+
+# Every other crate it builds.
+[[suite]]
+workflow = "zk-toolchain.yml"
+hours = 24
+paths = ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"]
+
+[[suite]]
+workflow = "zk-exact-evaluator.yml"
+hours = 24
+# Equal to EXACT_PREFIXES and EXACT_FILES in scripts/ci_exact_evaluator_paths.py (a test
+# checks it), so no change that can move this suite's answer is filtered out.
+paths = [
+  "zk/sparql-evaluator/**",
+  "bench/zk-bindings/**",
+  "crates/sparq-core/**",
+  "crates/sparq-engine/**",
+  "crates/sparq-substrate/**",
+  "crates/sparq-canon/**",
+  "crates/sparq-query-protocol/**",
+  "crates/sparq-engine-serialize/**",
+  "crates/sparq-engine-service/**",
+  "crates/sparq-introspect/**",
+  "crates/sparq-jsonld/**",
+  "crates/sparq-vc/**",
+  "crates/sparq-zkrdf/**",
+  "vendor/i_overlay/**",
+  "vendor/smallstr-shim/**",
+  "vendor/spargebra/**",
+  "vendor/spargebra-shim/**",
+  "vendor/zk-sdk/**",
+  ".cargo/**",
+  "rust-toolchain*",
+  ".github/actions/zk-exact-setup/**",
+  ".github/workflows/zk-exact-evaluator.yml",
+  ".github/workflows/zk-toolchain.yml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "bench/differential-divergences.json",
+  "crates/sparq-bench/src/fuzz.rs",
+  "crates/sparq-conformance/examples/proof_corpus.rs",
+  "scripts/ci_exact_evaluator_evidence.py",
+  "scripts/ci_exact_evaluator_paths.py",
+  "scripts/tests/_workflow_trigger_paths.py",
+  "scripts/tests/test_ci_exact_evaluator_evidence.py",
+  "scripts/tests/test_ci_exact_evaluator_paths.py",
+]
+
+[[suite]]
+workflow = "zk-exact-engine.yml"
+hours = 24
+paths = [
+  "crates/sparq-zk-exact/**",
+  "crates/sparq-core/**",
+  "crates/sparq-engine/**",
+  "crates/sparq-substrate/**",
+  "crates/sparq-merkle-suite/**",
+  "crates/sparq-canon/**",
+  "crates/sparq-zk/**",
+  "vendor/spargebra/**",
+  "vendor/spargebra-shim/**",
+  # The JSON exchange and routing examples build the answers adapter.
+  "crates/sparq-jsonld/**",
+  "crates/sparq-query-protocol/**",
+  "crates/sparq-vc/**",
+  "crates/sparq-zk-compose/**",
+  "crates/sparq-zk-query/**",
+  "crates/sparq-zkrdf/**",
+  "zk/sparql-evaluator/model/**",
+  "proof-methods/answers/**",
+  "proof-methods/disclosed/**",
+  "proof-methods/tee/**",
+  "proof-methods/Cargo.toml",
+  "proof-methods/Cargo.lock",
+  "proof-methods/bench-routing.sh",
+  "proof-methods/check_routing.py",
+  "proof-methods/routing-fixtures.json",
+  "proof-methods/routing_output.rs",
+  "scripts/check-exact-tests.py",
+  "scripts/tests/test_exact_json.sh",
+  "scripts/tests/test_exact_blinding.py",
+  "scripts/tests/test_bench_routing.py",
+  "scripts/tests/test_exact_routing.sh",
+  ".cargo/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  ".github/workflows/zk-exact-engine.yml",
+]
+
+[[suite]]
+workflow = "zk-native-composition.yml"
+hours = 3
+# Equal to the inputs in scripts/ci_native_composition_paths.py (a test checks it).
+paths = [
+  "zk/native-composition/**",
+  "crates/sparq-canon/**",
+  "crates/sparq-core/**",
+  "vendor/spargebra/**",
+  ".cargo/**",
+  "rust-toolchain*",
+  ".github/workflows/zk-native-composition.yml",
+  "Cargo.toml",
+  "bench/zk-bindings/corpus.py",
+  "bench/zk-bindings/inventory.json",
+  "bench/zk-bindings/native_ci.py",
+  "bench/zk-bindings/protocol.json",
+  "bench/zk-bindings/run.py",
+  "bench/zk-bindings/test_harness.py",
+  "bench/zk-bindings/test_native_ci.py",
+  "scripts/ci_native_composition_paths.py",
+  "scripts/tests/test_ci_native_composition_paths.py",
+  "supply-chain/config.toml",
+]
+
+[[suite]]
+workflow = "proof-methods.yml"
+hours = 3
+paths = [
+  # The MPC input proof compares its rows with the engine's.
+  "crates/sparq-core/**",
+  "crates/sparq-engine/**",
+  "crates/sparq-substrate/**",
+  "proof-methods/**",
+  "crates/sparq-zk-exact/**",
+  "crates/sparq-merkle-suite/**",
+  "crates/sparq-zk-query/**",
+  "crates/sparq-zkrdf/**",
+  "zk/sparql-evaluator/model/**",
+  "zk/sparql-evaluator/mpc-input/**",
+  "crates/sparq-mpc/**",
+  "crates/sparq-canon/**",
+  "vendor/spargebra/**",
+  "vendor/spargebra-shim/**",
+  ".github/actions/wasm-bindgen/**",
+  ".github/workflows/proof-methods.yml",
+]
+
+[[suite]]
+workflow = "gui.yml"
+hours = 3
+# What its jobs read, except the crates and their lock file (the entry below has those).
+paths = [
+  "gui/**",
+  "packages/sparq-client/**",
+  "crates/sparq-forms/tests/fixtures/*.golden.json",
+  "crates/sparq-wasm/npm.toml",
+  "js/package.json",
+  "js/scripts/**",
+  "Cargo.toml",
+  "rust-toolchain.toml",
+  ".cargo/config.toml",
+  "scripts/ci/tauri-driver-drift-tripwire.sh",
+  "scripts/wasm_bundle.py",
+  ".github/actions/wasm-bundle/**",
+  "package.json",
+  "package-lock.json",
+  ".github/workflows/gui.yml",
+]
+
+# The crates the desktop app compiles change far more often than the app does, and its Mac
+# jobs are scarce, so they start it once a day at most.
+[[suite]]
+workflow = "gui.yml"
+hours = 24
+paths = ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"]
+
+[[suite]]
+workflow = "site-e2e.yml"
+hours = 3
+paths = [
+  "site/**",
+  # What the site's build bundles: the shared client, and the wrapper's source and wasm recipe.
+  "packages/sparq-client/**",
+  "js/src/**",
+  "js/scripts/**",
+  "js/package.json",
+  "crates/sparq-wasm/npm.toml",
+  "crates/sparq-policy-wasm/**",
+  "crates/sparq-policy/**",
+  "scripts/wasm_bundle.py",
+  ".github/actions/wasm-bundle/**",
+  # `npm ci` resolves the site from the lock file at the root (sq-5f1s4).
+  "package.json",
+  "package-lock.json",
+  ".github/workflows/site-e2e.yml",
+  # site/test/e2e-bundle-lanes.test.mjs checks which bundles this workflow builds.
+  ".github/workflows/nightly-full-sweep.yml",
+]
+
+[[suite]]
+workflow = "site-e2e-hero.yml"
+hours = 3
+paths = [
+  "site/**",
+  "package.json",
+  "package-lock.json",
+  "scripts/wasm_bundle.py",
+  ".github/actions/wasm-bundle/**",
+  ".github/workflows/site-e2e-hero.yml",
+]
+
+[[suite]]
+workflow = "site-visual.yml"
+hours = 3
+paths = [
+  "site/**",
+  "package.json",
+  "package-lock.json",
+  "scripts/wasm_bundle.py",
+  ".github/actions/wasm-bundle/**",
+  ".github/workflows/site-visual.yml",
+]
+
+[[suite]]
+workflow = "windows-store.yml"
+hours = 3
+paths = [
+  "crates/sparq-core/**",
+  ".github/workflows/windows-store.yml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+]
+
+[[suite]]
+workflow = "lws-conformance.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/**",
+  "crates/sparq-lws-authn*/**",
+  "crates/sparq-lws-blob-*/**",
+  "crates/sparq-lws-crypt/**",
+  ".github/workflows/lws-conformance.yml",
+]
+
+[[suite]]
+workflow = "lws-flip-drill.yml"
+hours = 3
+paths = [
+  "crates/sparq-lws-core/**",
+  "crates/sparq-lws-blob-fs/**",
+  "crates/sparq-lws-blob-key/**",
+  "crates/sparq-core/src/**",
+  ".github/workflows/lws-flip-drill.yml",
+]
+
+[[suite]]
+workflow = "vectors-aarch64.yml"
+hours = 3
+paths = [
+  "crates/sparq-vectors/**",
+  ".github/workflows/vectors-aarch64.yml",
+  ".config/nextest.toml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "rust-toolchain.toml",
+]
+
+[[suite]]
+workflow = "xpath-differential.yml"
+hours = 3
+paths = [
+  "zk/xpath/**",
+  # The oracle IS the engine's scalar evaluator, so an engine change can move an
+  # expected value. The workflow's drift guard turns that into a RED check on main, which
+  # nightly-alerts files, rather than a silent divergence found a month later.
+  "crates/sparq-engine/**",
+  ".github/workflows/xpath-differential.yml",
+]
+
+# Every other crate its oracle builds.
+[[suite]]
+workflow = "xpath-differential.yml"
+hours = 24
+paths = ["crates/**", "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**"]
+
+[[suite]]
+workflow = "notation3tests.yml"
+hours = 3
+paths = [
+  "crates/sparq-reason/src/n3/**",
+  "crates/sparq-conformance/src/notation3tests.rs",
+  "crates/sparq-conformance/src/bin/notation3tests.rs",
+  ".github/workflows/notation3tests.yml",
+]
+
+[[suite]]
+workflow = "docs.yml"
+hours = 3
+# The guide, every source it embeds and its link preprocessor (sq-5f1s4, sq-im8u, sq-g4h0c). A
+# renamed anchor or a broken example outside book/ breaks the guide too, and mdBook exits 0 on
+# a broken include: only this suite reads its log.
+paths = [
+  "book/**",
+  "scripts/mdbook-rewrite-links.py",
+  "scripts/build-guide.sh",
+  "crates/sparq-engine/examples/quickstart.rs",
+  "README.md",
+  "skills/zk-query-proofs/SKILL.md",
+  "skills/mpc/SKILL.md",
+  ".github/workflows/docs.yml",
+]
+
+[[suite]]
+workflow = "sparql-crdt-lean.yml"
+hours = 3
+paths = [
+  "formal/sparql-crdt-lean/**",
+  ".github/workflows/sparql-crdt-lean.yml",
+]
+
+[[suite]]
+workflow = "zk-sparql-lean.yml"
+hours = 3
+paths = [
+  "formal/zk-sparql-lean/**",
+  ".github/workflows/zk-sparql-lean.yml",
+]
+
+[[suite]]
+workflow = "vc-api-interop.yml"
+hours = 3
+paths = [
+  ".github/workflows/vc-api-interop.yml",
+  "crates/sparq-vc/**",
+]
+
+[[suite]]
+workflow = "pages.yml"
+hours = 3
+
+[[suite]]
+workflow = "docs-quality.yml"
+hours = 3
+
+[[suite]]
+workflow = "supply-chain.yml"
+hours = 3
+
+[[suite]]
+workflow = "bench.yml"
+hours = 3
+# bench.yml itself commits the perf floor, which must not start it again.
+paths = ["**", "!bench/perf-baseline.json"]
+
+[[suite]]
+workflow = "container-scan.yml"
+hours = 3
+paths = [
+  "Dockerfile",
+  ".dockerignore",
+  ".trivyignore",
+  ".hadolint.yaml",
+  ".github/workflows/container-scan.yml",
+]
+
+[[suite]]
+workflow = "actionlint.yml"
+hours = 3
+paths = [
+  ".github/workflows/**",
+  ".github/actions/**",
+  ".github/actionlint.yaml",
+]
+
+[[suite]]
+workflow = "pkg-ingest.yml"
+hours = 3
+paths = [
+  "crates/sparq-kb/ingest/**",
+  "crates/sparq-kb/ontology/**",
+  "crates/sparq-kb/shapes/**",
+  ".beads/**",
+  "skills/**",
+]
+
+[[suite]]
+workflow = "deploy-lint.yml"
+hours = 3
+paths = [
+  "deploy/**",
+  ".github/workflows/deploy-lint.yml",
+]
+
+[[suite]]
+workflow = "deploy-terraform-lint.yml"
+hours = 3
+paths = [
+  "deploy/terraform/**",
+]
+
+[[suite]]
+workflow = "vectorized-feature-off.yml"
+hours = 3
+paths = [
+  "**/*.rs",
+  "**/Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "js/package.json", # the wasm bundles and their features
+  "crates/sparq-wasm/npm.toml",
+  ".github/workflows/vectorized-feature-off.yml",
+  "scripts/check-vectorized-feature-off.py",
+  "scripts/tests/test_vectorized_feature_off.py",
+]
+
+# --- The daily checks: too long to follow each merge, and no release waits for them. They wait
+# in runner lanes of their own (scripts/tests/test_pr_trigger_policy.py). The crates depend on
+# each other, so a change to any of them counts for each check.
+
+# Its tests read files all over the repository.
+[[suite]]
+workflow = "ci.yml"
+hours = 24
+own_runs_only = true
+
+# The same tests with other features.
+[[suite]]
+workflow = "feature-matrix.yml"
+hours = 24
+
+# The site bundles crates, documents and papers.
+[[suite]]
+workflow = "nightly-full-sweep.yml"
+hours = 24
+own_runs_only = true
+
+[[suite]]
+workflow = "kani.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "ci/formal-verification.toml",
+  "scripts/check-fv-manifest.py",
+  "scripts/fv_select.py",
+  ".github/workflows/kani.yml",
+]
+
+[[suite]]
+workflow = "formal-verification.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "ci/formal-verification.toml",
+  "scripts/check-fv-manifest.py",
+  "scripts/fv_select.py",
+  ".github/requirements/docs-quality.txt",
+  ".github/workflows/kani.yml",
+  ".github/workflows/formal-verification.yml",
+]
+
+[[suite]]
+workflow = "asan.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/qlever-olympics/**",
+  "scripts/ci-free-disk.sh",
+  ".github/workflows/asan.yml",
+]
+
+[[suite]]
+workflow = "datalog-souffle.yml"
+hours = 24
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".github/workflows/datalog-souffle.yml",
+]
+
+[[suite]]
+workflow = "shacl-diff-fuzz.yml"
+hours = 24
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  ".github/workflows/shacl-diff-fuzz.yml",
+]
+
+# These four try new random inputs in every run, so a run without a change can still find
+# something: they also start once a week.
+[[suite]]
+workflow = "fuzz.yml"
+hours = 24
+# Under a week: GitHub deletes a cache that nobody read for seven days, and it holds the corpus.
+idle_hours = 144
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "fuzz/**",
+  "bench/differential-divergences.json",
+  "scripts/ci-free-disk.sh",
+  "scripts/ci-fuzz-replay-guard.sh",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/fuzz.yml",
+]
+
+[[suite]]
+workflow = "differential.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/differential-divergences.json",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/differential.yml",
+]
+
+[[suite]]
+workflow = "differential-update.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "bench/differential-divergences.json",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/differential-update.yml",
+]
+
+[[suite]]
+workflow = "metamorph.yml"
+hours = 24
+idle_hours = 168
+own_runs_only = true
+paths = [
+  "crates/**",
+  "vendor/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain*",
+  ".cargo/**",
+  "scripts/ci_report_finding.py",
+  "scripts/lib/bot_issues.py",
+  ".github/workflows/metamorph.yml",
+]
+
+# The largest single claim on the runners, and advisory, so once in four weeks at most.
+# It runs the tests of nearly every crate, and they read files all over the repository.
+[[suite]]
+workflow = "mutants.yml"
+hours = 672

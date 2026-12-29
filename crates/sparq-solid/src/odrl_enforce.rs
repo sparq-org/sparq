@@ -40,15 +40,28 @@
 //! policies with prohibitions naming more than four party collections, are refused at
 //! attach time.
 //!
+//! With `pattern-scope`, a rule may instead target a pattern asset, part of one graph
+//! (`crate::pattern_asset`). A prohibition on one hides its triples from every query and
+//! leaves the session no whole-graph access: `Read`, `Write` and `Append` are all removed
+//! from the graph, since a caller told it may read or write a resource could serve or
+//! replace all of it. A prohibition of a change action on one removes `Write` and `Append`.
+//! A permission on one covers its triples, on the graphs a whole-graph permission could
+//! apply to, and grants no mode on the graph. Updates are authorized by the triple
+//! (`PodStore::pattern_update`).
+//!
 //! Every [`crate::PodStore`] entry point that authorizes a session consults one gate:
 //! the cached set behind `accessible`, the views, queries and `wac_allow`; point
 //! `decide`, `decide_batch` and `decide_create`; and every update.
 
 use crate::authindex::{Mode, Session};
 use oxrdf::NamedNode;
+#[cfg(feature = "pattern-scope")]
+use sparq_policy::ConflictStrategy;
 use sparq_policy::{conflict_admissibility, decide, matched_prohibition, Request, ValidatedPolicy};
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "pattern-scope")]
+use crate::{pattern_asset::PatternAssets, pattern_scope::ScopePattern};
 
 const ODRL_NS: &str = "http://www.w3.org/ns/odrl/2/";
 /// Reserved graph names (the auth view and its bookkeeping) are never ODRL targets.
@@ -145,6 +158,9 @@ pub struct OdrlEnforcement {
     /// `asset -> collections`. A rule's target test only consults the edges of the
     /// request's own target, so a request carries exactly that asset's edges.
     asset_memberships: HashMap<String, Vec<String>>,
+    /// The pattern assets the policies' rules may target.
+    #[cfg(feature = "pattern-scope")]
+    assets: PatternAssets,
 }
 
 impl OdrlEnforcement {
@@ -172,6 +188,35 @@ impl OdrlEnforcement {
         Ok(())
     }
 
+    /// [`OdrlEnforcement::attach`] the policy the document `graph` states, with the pattern
+    /// assets and collection memberships it states for the policy's targets. Refused, with
+    /// nothing attached, when either is malformed.
+    #[cfg(feature = "pattern-scope")]
+    pub(crate) fn attach_graph(&mut self, graph: &sparq_core::Graph) -> Result<(), String> {
+        let policy = sparq_policy::parse_policy(graph)?;
+        let new = PatternAssets::parse(graph)?;
+        // `odrl:invalid` voids a policy whose rules conflict, and conflicts are detected
+        // between rules on one target: a permission on a graph and a prohibition on part of
+        // it would pass undetected.
+        if policy.conflict == Some(ConflictStrategy::Invalid)
+            && !policy.permissions.is_empty()
+            && !policy.prohibitions.is_empty()
+            && new.sources().next().is_some()
+        {
+            return Err("odrl:conflict odrl:invalid is not supported in a policy with pattern \
+                        assets and both permissions and prohibitions"
+                .to_owned());
+        }
+        let members = sparq_policy::target_memberships(&policy, graph)?;
+        let assets = self.assets.merged(new)?;
+        self.attach(policy)?;
+        self.assets = assets;
+        for (asset, collection) in members {
+            self.add_asset_membership(asset, collection);
+        }
+        Ok(())
+    }
+
     pub(crate) fn add_asset_membership(&mut self, asset: String, collection: String) {
         let of = self.asset_memberships.entry(asset).or_default();
         if !of.contains(&collection) {
@@ -192,6 +237,10 @@ impl OdrlEnforcement {
         self.policies.clear();
         self.change_policies.clear();
         self.asset_memberships.clear();
+        #[cfg(feature = "pattern-scope")]
+        {
+            self.assets = PatternAssets::default();
+        }
     }
 
     fn request(&self, action: &str, target: &str, s: &Session) -> Request {
@@ -221,9 +270,19 @@ impl OdrlEnforcement {
             || target.ends_with(".acr"))
     }
 
-    /// Whether an attached prohibition removes `mode` on `target` for `session`. The one
-    /// gate every authorizing entry point of [`crate::PodStore`] goes through.
+    /// Whether an attached prohibition removes `mode` on `target` for `session`, by
+    /// targeting `target` or a pattern asset that is part of it. The one gate every
+    /// authorizing entry point of [`crate::PodStore`] goes through.
     pub(crate) fn denies(&self, s: &Session, mode: Mode, target: &str) -> bool {
+        #[cfg(feature = "pattern-scope")]
+        if !self.denied_patterns(s, mode, target).is_empty() {
+            return true;
+        }
+        self.prohibits(s, mode, target)
+    }
+
+    /// Whether an attached prohibition on `target` as a whole removes `mode`.
+    pub(crate) fn prohibits(&self, s: &Session, mode: Mode, target: &str) -> bool {
         let actions = match mode {
             Mode::Read => READ_ACTIONS,
             Mode::Append | Mode::Write => CHANGE_ACTIONS,
@@ -255,11 +314,23 @@ impl OdrlEnforcement {
         if mode == Mode::Control || !Self::governs(target) || !self.may_grant(target) {
             return false;
         }
-        if mode != Mode::Read
-            && (target.ends_with('/') || crate::decide::is_control_document_name(target))
-        {
+        // A permission on a pattern asset is for its triples, never for a graph of that name.
+        #[cfg(feature = "pattern-scope")]
+        if self.assets.contains(target) {
             return false;
         }
+        Self::grantable(mode, target) && self.permits(s, mode, target)
+    }
+
+    /// Whether `target`'s name allows a permission to grant `mode` on it.
+    fn grantable(mode: Mode, target: &str) -> bool {
+        mode == Mode::Read
+            || !(target.ends_with('/') || crate::is_control_document_name(target))
+    }
+
+    /// Whether some attached policy's [`decide`] permits the actions `mode` stands for (see
+    /// [`OdrlEnforcement::grants`]) on `target`, a graph or a pattern asset.
+    fn permits(&self, s: &Session, mode: Mode, target: &str) -> bool {
         let permits = |p: &ValidatedPolicy, action: &str| {
             permitted(p, &self.request(action, target, s), s.agent)
         };
@@ -300,6 +371,47 @@ impl OdrlEnforcement {
             .iter()
             .flat_map(|p| p.permissions.iter())
             .any(|r| r.target.as_deref().is_none_or(covers))
+    }
+
+    /// The graphs some attached pattern asset is part of.
+    #[cfg(feature = "pattern-scope")]
+    pub(crate) fn pattern_sources(&self) -> impl Iterator<Item = &str> {
+        self.assets.sources()
+    }
+
+    /// The patterns of `source` that attached prohibitions keep from `session` in `mode`:
+    /// those prohibited for a read action, and for `Write` and `Append` those prohibited
+    /// for a change action too.
+    #[cfg(feature = "pattern-scope")]
+    pub(crate) fn denied_patterns(&self, s: &Session, mode: Mode, source: &str) -> Vec<ScopePattern> {
+        let changes = match mode {
+            Mode::Read => &[][..],
+            Mode::Write | Mode::Append => CHANGE_ACTIONS,
+            Mode::Control => return Vec::new(),
+        };
+        let prohibited = |asset: &str| {
+            READ_ACTIONS.iter().chain(changes).any(|a| {
+                let req = self.request(a, asset, s);
+                self.policies.iter().any(|p| prohibited(p, &req, s.agent))
+            })
+        };
+        self.patterns_where(source, prohibited)
+    }
+
+    /// The patterns of `source` that attached permissions grant `session` in `mode`, by the
+    /// rules of [`OdrlEnforcement::grants`]. The caller checks that `source` is eligible.
+    #[cfg(feature = "pattern-scope")]
+    pub(crate) fn granted_patterns(&self, s: &Session, mode: Mode, source: &str) -> Vec<ScopePattern> {
+        if !Self::grantable(mode, source) {
+            return Vec::new();
+        }
+        self.patterns_where(source, |asset| self.permits(s, mode, asset))
+    }
+
+    #[cfg(feature = "pattern-scope")]
+    fn patterns_where(&self, source: &str, holds: impl Fn(&str) -> bool) -> Vec<ScopePattern> {
+        let assets = self.assets.of(source).iter().filter(|a| holds(&a.iri));
+        assets.flat_map(|a| a.patterns.iter().cloned()).collect()
     }
 
     /// The static accessible set `base` minus the graphs [`OdrlEnforcement::denies`]

@@ -12,7 +12,9 @@ use crate::dict::Id;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The six permutations. Each names the order of (subject, predicate, object)
 /// columns as stored.
@@ -171,6 +173,8 @@ impl PermData {
     }
 }
 
+type Projection = std::sync::OnceLock<std::sync::Arc<[[Id; 3]]>>;
+
 /// Pending updates layered over the immutable base indexes (the T17 delta-overlay):
 /// triples INSERTED since the last compaction, and base triples DELETED since then.
 /// Consulted at scan time — the base stays immutable (and mmap-able), and an update
@@ -180,22 +184,36 @@ impl PermData {
 ///
 /// `Clone` because [`TripleStore::fork`] carries the overlay into the forked store
 /// BY VALUE (O(overlay), bounded by the compaction policy) while the base indexes are
-/// shared structurally.
+/// shared structurally along with any initialized projections.
 #[derive(Default, Clone)]
 struct Overlay {
     added: Vec<[Id; 3]>,
     deleted: FxHashSet<[Id; 3]>,
     /// CACHED perm-sorted projections of `added`, indexed by `perm as usize`
     /// (sq-7d3dj.16). See [`Overlay::added_sorted`].
-    added_by_perm: [std::sync::OnceLock<Vec<[Id; 3]>>; 6],
-    /// Lazy deletion projections for range counts (#4246). Keep the
-    /// hash set above for merge membership; even SPO needs its own sorted projection.
-    /// Full use retains up to `BUILT.len()` vectors, each with `deleted.len()`
-    /// twelve-byte rows plus capacity slack, alongside that hash set. The sole
-    /// production in-place mutator is `TripleStore::apply_delta`, which invalidates
-    /// these projections when a tombstone is inserted or removed.
-    #[cfg(feature = "overlay-deleted-projections")]
-    deleted_by_perm: [std::sync::OnceLock<Vec<[Id; 3]>>; 6],
+    added_by_perm: [Projection; 6],
+    /// Unlike additions, even SPO needs a sorted copy for ordered reads.
+    deleted_by_perm: [Projection; 6],
+    passes: [LinearPasses; 6],
+}
+
+#[derive(Default)]
+struct LinearPasses(AtomicU32);
+
+impl Clone for LinearPasses {
+    fn clone(&self) -> Self {
+        Self(AtomicU32::new(self.0.load(Relaxed)))
+    }
+}
+
+// Most point lookups miss both projections after an unrelated update.
+// A disjoint range needs no binary search in either one.
+fn projected_range(rows: &[[Id; 3]], lo: [Id; 3], hi: [Id; 3]) -> &[[Id; 3]] {
+    if rows.first().is_none_or(|row| *row > hi) || rows.last().is_some_and(|row| *row < lo) {
+        return &[];
+    }
+    let tail = &rows[lower_bound(rows, &lo)..];
+    &tail[..upper_bound(tail, &hi)]
 }
 
 impl Overlay {
@@ -218,9 +236,14 @@ impl Overlay {
             return &self.added; // SPO: `added` is already the projection, already sorted
         }
         self.added_by_perm[perm as usize].get_or_init(|| {
-            let mut rows: Vec<[Id; 3]> =
-                self.added.iter().map(|t| [t[order[0]], t[order[1]], t[order[2]]]).collect();
-            rows.sort_unstable();
+            // The iterator knows the final length. Collect into the shared
+            // allocation so the first lookup need not copy the sorted rows.
+            let mut rows: std::sync::Arc<[[Id; 3]]> = self
+                .added
+                .iter()
+                .map(|t| [t[order[0]], t[order[1]], t[order[2]]])
+                .collect();
+            std::sync::Arc::get_mut(&mut rows).unwrap().sort_unstable();
             rows
         })
     }
@@ -233,50 +256,82 @@ impl Overlay {
     }
 
     /// Drops deleted projections only when the tombstone set changed.
-    #[cfg(feature = "overlay-deleted-projections")]
     fn invalidate_deleted(&mut self) {
         for slot in &mut self.deleted_by_perm {
             slot.take();
         }
+        self.passes = Default::default();
     }
 
-    /// Count in-range deletions directly unless sorted projections are enabled.
-    #[cfg(not(feature = "overlay-deleted-projections"))]
-    fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
-        #[cfg(test)]
-        overlay_deleted_tests::DELETIONS_SCANNED.with(|n| n.set(n.get() + self.deleted.len()));
-        let order = perm.order();
-        self.deleted
-            .iter()
-            .filter(|t| {
-                let r = [t[order[0]], t[order[1]], t[order[2]]];
-                r >= lo && r <= hi
-            })
-            .count()
-    }
-
-    /// Counts deletions using a lazily sorted projection (#4246).
-    /// The first request costs O(d log d) and one additional vector; later requests
-    /// use two binary searches. Clone copies initialized vectors by value, and
-    /// apply_delta invalidates only the mutated overlay under exclusive access.
-    /// Concurrent first readers of the same permutation wait for its one sorting
-    /// initializer; the cold sort is serialized for that permutation.
-    #[cfg(feature = "overlay-deleted-projections")]
-    fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+    /// Reserve a linear pass until the permutation has seen enough reads
+    /// to justify sorting. The counter only controls cost. OnceLock publishes
+    /// the rows and synchronizes concurrent builders.
+    fn deleted_projection(&self, perm: Perm) -> Option<&[[Id; 3]]> {
         if self.deleted.is_empty() {
-            return 0;
+            return Some(&[]);
         }
-        let rows = self.deleted_by_perm[perm as usize].get_or_init(|| {
-            let order = perm.order();
-            let mut rows: Vec<[Id; 3]> = self
-                .deleted
-                .iter()
-                .map(|t| [t[order[0]], t[order[1]], t[order[2]]])
-                .collect();
+        let slot = &self.deleted_by_perm[perm as usize];
+        if let Some(rows) = slot.get() {
+            return Some(rows);
+        }
+        if !cfg!(feature = "overlay-deleted-projections")
+            && self.passes[perm as usize].0.fetch_add(1, Relaxed) < self.deleted.len().ilog2()
+        {
+            #[cfg(all(test, not(feature = "overlay-deleted-projections")))]
+            overlay_deleted_tests::DELETIONS_SCANNED.with(|n| n.set(n.get() + self.deleted.len()));
+            return None;
+        }
+        Some(slot.get_or_init(|| {
+            let mut rows: Vec<_> = self.project_deleted(perm).collect();
             rows.sort_unstable();
-            rows
-        });
-        rows.partition_point(|r| *r <= hi) - rows.partition_point(|r| *r < lo)
+            rows.into()
+        }))
+    }
+
+    fn project_deleted(&self, perm: Perm) -> impl Iterator<Item = [Id; 3]> + '_ {
+        let [a, b, c] = perm.order();
+        self.deleted.iter().map(move |t| [t[a], t[b], t[c]])
+    }
+
+    fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+        match self.deleted_projection(perm) {
+            Some(rows) => projected_range(rows, lo, hi).len(),
+            None => self
+                .project_deleted(perm)
+                .filter(|r| lo <= *r && *r <= hi)
+                .count(),
+        }
+    }
+
+    fn deleted_rows(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Cow<'_, [[Id; 3]]> {
+        if let Some(rows) = self.deleted_projection(perm) {
+            return Cow::Borrowed(projected_range(rows, lo, hi));
+        }
+        let mut rows: Vec<_> = self
+            .project_deleted(perm)
+            .filter(|r| lo <= *r && *r <= hi)
+            .collect();
+        if rows.len() == self.deleted.len() {
+            // Even a prefix can cover the entire set. Sort only in the
+            // winning initializer when several readers discover this.
+            return Cow::Borrowed(self.deleted_by_perm[perm as usize].get_or_init(|| {
+                rows.sort_unstable();
+                rows.into()
+            }));
+        }
+        // deleted_projection already charged the linear pass. Charge the
+        // partial sort in the same units, widening the product on 32-bit.
+        let m = rows.len() as u64;
+        if m > 1 {
+            let extra = m * u64::from(m.ilog2()) / self.deleted.len() as u64;
+            if extra != 0 {
+                self.passes[perm as usize]
+                    .0
+                    .fetch_add(extra as u32, Relaxed);
+            }
+        }
+        rows.sort_unstable();
+        Cow::Owned(rows)
     }
 
     /// The `added` triples matching the inclusive `[lo, hi]` key range, as rows in
@@ -284,56 +339,29 @@ impl Overlay {
     /// perm-sorted projection located by two binary searches — O(log k + m) on k
     /// insertions and m matches, and allocation-free.
     fn added_rows(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> &[[Id; 3]] {
-        let rows = self.added_sorted(perm);
-        let start = rows.partition_point(|r| *r < lo);
-        let end = rows.partition_point(|r| *r <= hi);
-        &rows[start..end]
+        projected_range(self.added_sorted(perm), lo, hi)
     }
 
-    /// Merges the (perm-sorted) base rows with the overlay for one scan: base rows whose
-    /// canonical triple is deleted are dropped, and the matching `added` rows are merge-
-    /// interleaved — so the output keeps the permutation's sort order, preserving the
-    /// guarantees downstream merge joins rely on. `added` is disjoint from the base, so
-    /// no duplicate handling is needed.
-    fn merge(&self, base: &[[Id; 3]], perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
+    fn merge<'a>(
+        &self,
+        base: Cow<'a, [[Id; 3]]>,
+        perm: Perm,
+        lo: [Id; 3],
+        hi: [Id; 3],
+    ) -> Cow<'a, [[Id; 3]]> {
         let mut add = self.added_rows(perm, lo, hi);
-        let mut out = Vec::with_capacity(base.len() + add.len());
-        let _ = self.merge_base(base, perm, &mut add, |row| {
-            out.push(row);
+        let deleted = self.deleted_rows(perm, lo, hi);
+        if add.is_empty() && deleted.is_empty() {
+            return base;
+        }
+        let mut out = Vec::with_capacity(base.len().saturating_sub(deleted.len()) + add.len());
+        let mut del = &*deleted;
+        let _ = merge_runs(&base, &mut add, &mut del, |run| {
+            out.extend_from_slice(run);
             ControlFlow::Continue(())
         });
         out.extend_from_slice(add);
-        out
-    }
-
-    /// Every base key, even a deleted one, bounds the insertions we can emit.
-    /// Carry the remaining sorted suffix across block boundaries.
-    fn merge_base(
-        &self,
-        base: &[[Id; 3]],
-        perm: Perm,
-        add: &mut &[[Id; 3]],
-        mut push: impl FnMut([Id; 3]) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
-        let order = perm.order();
-        let check_deleted = !self.deleted.is_empty();
-        for &row in base {
-            while !add.is_empty() && add[0] < row {
-                push(add[0])?;
-                *add = &add[1..];
-            }
-            if check_deleted {
-                let mut spo = [0; 3];
-                spo[order[0]] = row[0];
-                spo[order[1]] = row[1];
-                spo[order[2]] = row[2];
-                if self.deleted.contains(&spo) {
-                    continue;
-                }
-            }
-            push(row)?;
-        }
-        ControlFlow::Continue(())
+        Cow::Owned(out)
     }
 
     /// Exact correction to the base count for the inclusive range in `perm` order.
@@ -353,18 +381,95 @@ impl Overlay {
         let cached: usize = self
             .added_by_perm
             .iter()
+            .chain(&self.deleted_by_perm)
             .filter_map(|slot| slot.get())
-            .map(|rows| rows.capacity() * std::mem::size_of::<[Id; 3]>())
+            .map(|rows| std::mem::size_of_val(rows.as_ref()))
             .sum();
-        #[cfg(feature = "overlay-deleted-projections")]
-        let cached = cached + self.deleted_by_perm.iter()
-            .filter_map(|slot| slot.get())
-            .map(|rows| rows.capacity() * std::mem::size_of::<[Id; 3]>())
-            .sum::<usize>();
         self.added.capacity() * std::mem::size_of::<[Id; 3]>()
             + self.deleted.capacity() * 13
             + cached
     }
+}
+
+const LEND_RUN: usize = 64;
+
+/// First row at or beyond key. Start locally so adjacent changes are cheap.
+fn gallop(rows: &[[Id; 3]], key: &[Id; 3]) -> usize {
+    let mut start = 0;
+    let mut end = 0;
+    while end < rows.len() && rows[end] < *key {
+        start = end + 1;
+        end = 2 * start - 1;
+    }
+    start + lower_bound(&rows[start..end.min(rows.len())], key)
+}
+
+/// Merge one raw range or decoded block. Deletions are a subset of the
+/// base, additions disjoint. Carry both sorted suffixes to the next block.
+/// Empty runs signal a flush boundary for buffered consumers.
+fn merge_runs(
+    mut base: &[[Id; 3]],
+    add: &mut &[[Id; 3]],
+    del: &mut &[[Id; 3]],
+    mut push: impl FnMut(&[[Id; 3]]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    use crate::compress::BLOCK;
+
+    let mut left = BLOCK;
+    while !base.is_empty() {
+        let n = match (add.first(), del.first()) {
+            (Some(a), Some(d)) => gallop(base, a.min(d)),
+            (Some(t), None) | (None, Some(t)) => gallop(base, t),
+            (None, None) => base.len(),
+        };
+        if n > 0 {
+            let run = &base[..n];
+            if n >= LEND_RUN {
+                push(run)?;
+                left = BLOCK;
+            } else if n >= left {
+                push(&run[..left])?;
+                push(&[])?;
+                if n > left {
+                    push(&run[left..])?;
+                }
+                left = BLOCK - (n - left);
+            } else {
+                push(run)?;
+                left -= n;
+            }
+            base = &base[n..];
+            if base.is_empty() {
+                break;
+            }
+        }
+        // Insertions can occur even between consecutive deleted base rows.
+        while !add.is_empty() && add[0] < base[0] {
+            push(&add[..1])?;
+            *add = &add[1..];
+        }
+        // A damaged index can disagree with the overlay. Advance past
+        // missing tombstones and leave an already present row to the base.
+        while !del.is_empty() && del[0] < base[0] {
+            *del = &del[1..];
+        }
+        if add.first() == base.first() {
+            *add = &add[1..];
+        }
+        while !base.is_empty()
+            && del.first() == base.first()
+            && (add.is_empty() || base[0] < add[0])
+        {
+            base = &base[1..];
+            *del = &del[1..];
+            left -= 1;
+            if left == 0 {
+                push(&[])?;
+                left = BLOCK;
+            }
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1328,8 +1433,6 @@ impl TripleStore {
     /// (the derived perms are exact by construction). [sq-dzfzq] each derived perm
     /// now costs one single-column sort instead of a full 12-digit one — on wasm, where there
     /// are no threads to hide the work behind, this is the whole saving.
-    /// The wasm bundle byte count changes from the historical value — declared in
-    /// bench/feature-off-declarations/ and bench/perf-baseline.json feature_off_exact.
     #[cfg(not(feature = "parallel"))]
     fn build_raw_perms(mut triples: Vec<[Id; 3]>) -> [PermData; 6] {
         radix_sort_rows(&mut triples);
@@ -1389,9 +1492,7 @@ impl TripleStore {
             };
             // Fold pending updates into each available order without changing the overlay.
             let rows: std::borrow::Cow<[[Id; 3]]> = match &self.overlay {
-                Some(ov) => {
-                    std::borrow::Cow::Owned(ov.merge(&rows, perm, [Id::MIN; 3], [Id::MAX; 3]))
-                }
+                Some(ov) => ov.merge(rows, perm, [Id::MIN; 3], [Id::MAX; 3]),
                 None => rows,
             };
             if compressed && !rows.is_empty() {
@@ -1619,11 +1720,21 @@ impl TripleStore {
     /// counts for the current store. Only a fresh base with both predicate
     /// orders and no pending changes provides this guarantee.
     pub fn has_exact_pred_stats(&self) -> bool {
+        !self.has_overlay() && self.exact_base_stats()
+    }
+
+    /// Like [`Self::has_exact_pred_stats`], restricted to one predicate.
+    /// Pending updates to other predicates leave its counts exact.
+    pub fn has_exact_pred_stat(&self, predicate: Id) -> bool {
+        self.exact_base_stats() && !self.has_pending(&[None, Some(predicate), None])
+    }
+
+    fn exact_base_stats(&self) -> bool {
         #[cfg(feature = "mmap")]
         if self.reopened {
             return false;
         }
-        !self.has_overlay() && self.has_perm(Perm::Pso)
+        self.has_perm(Perm::Pso)
     }
 
     pub fn len(&self) -> usize {
@@ -1695,22 +1806,17 @@ impl TripleStore {
         // Preserve deletion projections across inserts/no-ops: only actual tombstone
         // changes require another sort. No overlay read occurs before publication.
         ov.invalidate_added();
-        #[cfg(feature = "overlay-deleted-projections")]
         let mut deleted_changed = false;
         for t in deletes {
             if let Ok(i) = ov.added.binary_search(t) {
                 ov.added.remove(i); // retract a pending insertion
             } else if self.base_contains(*t) {
-                #[cfg(feature = "overlay-deleted-projections")]
-                { deleted_changed |= ov.deleted.insert(*t); }
-                #[cfg(not(feature = "overlay-deleted-projections"))]
-                ov.deleted.insert(*t);
+                deleted_changed |= ov.deleted.insert(*t);
             }
         }
         for t in inserts {
             if ov.deleted.remove(t) {
-                #[cfg(feature = "overlay-deleted-projections")]
-                { deleted_changed = true; }
+                deleted_changed = true;
                 continue; // re-insert of a deleted base triple: just undelete
             }
             if self.base_contains(*t) {
@@ -1720,9 +1826,13 @@ impl TripleStore {
                 ov.added.insert(i, *t);
             }
         }
-        #[cfg(feature = "overlay-deleted-projections")]
         if deleted_changed {
             ov.invalidate_deleted();
+            // Linear passes visit buckets, even after a bulk undelete.
+            let capacity = ov.deleted.capacity();
+            if capacity > 1024 && capacity > 4 * ov.deleted.len() {
+                ov.deleted.shrink_to(2 * ov.deleted.len());
+            }
         }
         self.overlay = if ov.is_empty() { None } else { Some(ov) };
     }
@@ -1773,7 +1883,8 @@ impl TripleStore {
     }
 
     /// Heap footprint of the permutation indexes, the overlay and the planner's
-    /// per-predicate statistics map in bytes (for benchmarking). Memory-mapped
+    /// per-predicate statistics map in bytes (for benchmarking). Each holder
+    /// counts shared indexes and cached overlay projections. Memory-mapped
     /// permutations contribute 0 — their resident pages are OS page cache. The stats map
     /// is counted as capacity × (entry + 1 control byte), like `Dict`'s tables (#3115).
     pub fn heap_bytes(&self) -> usize {
@@ -1842,6 +1953,18 @@ impl TripleStore {
         self.choose(pattern)
     }
 
+    /// Whether pending insertions or deletions match this pattern. Uses
+    /// the same order as [`Self::scan`]. A clean raw range can be borrowed.
+    /// The first call after an update can sort pending changes in that order.
+    pub fn has_pending(&self, pattern: &Pattern) -> bool {
+        let Some(overlay) = &self.overlay else {
+            return false;
+        };
+        let (perm, lead) = self.choose(pattern);
+        let (lo, hi) = Self::bounds(pattern, perm, lead);
+        !overlay.added_rows(perm, lo, hi).is_empty() || overlay.deleted_count(perm, lo, hi) != 0
+    }
+
     /// Returns the contiguous slice of rows (in `perm` order) matching the bound
     /// prefix of the pattern, together with the chosen permutation.
     pub fn scan(&self, pattern: &Pattern) -> Scan<'_> {
@@ -1859,21 +1982,43 @@ impl TripleStore {
     /// Visit nonempty borrowed batches in the order of [`Self::scan`] or, with a
     /// preferred sort column, [`Self::scan_sorted`]. A miss never calls `visit`.
     /// Batch sizes are unspecified. Raw ranges can be borrowed whole. Compressed
-    /// blocks and overlay merges use bounded scratch space, reusing the store's
-    /// sorted insertion projection.
+    /// blocks reuse a decode buffer. Merges may sort matching deletions
+    /// until the store caches the full deletion projection.
     /// Returning [`ControlFlow::Break`] stops before decoding the next block.
     pub fn scan_batches(
         &self,
         pattern: &Pattern,
         sort_col: Option<usize>,
-        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+        visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        use crate::compress::BLOCK;
-
         let (perm, lead) = match sort_col {
             Some(c) => self.choose_sorted(pattern, c),
             None => self.choose(pattern),
         };
+        self.batches_with(pattern, perm, lead, visit)
+    }
+
+    /// Visit batches in exactly [`Self::scan_perm`] order. Returns `None`
+    /// without calling the visitor if that scan is unavailable.
+    pub fn scan_perm_batches(
+        &self,
+        pattern: &Pattern,
+        perm: Perm,
+        visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+    ) -> Option<ControlFlow<()>> {
+        let lead = self.prefix_len(pattern, perm)?;
+        Some(self.batches_with(pattern, perm, lead, visit))
+    }
+
+    fn batches_with(
+        &self,
+        pattern: &Pattern,
+        perm: Perm,
+        lead: usize,
+        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        use crate::compress::BLOCK;
+
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = &self.perms[perm as usize];
         let mut emit = |rows: &[[Id; 3]]| {
@@ -1890,25 +2035,30 @@ impl TripleStore {
         };
 
         let mut add = overlay.added_rows(perm, lo, hi);
-        // Tombstones are distinct base triples. If they cover the entire base,
-        // the sorted insertions are the complete result in every permutation.
-        if overlay.deleted.len() == base.len() {
-            return emit(add);
+        // Deletions are checked against SPO. Fresh orders share its rows,
+        // but a separately opened order may lack a deleted row even if
+        // its length agrees. Use an upper bound in that case.
+        let known_deleted = overlay.deleted.len();
+        #[cfg(feature = "mmap")]
+        let known_deleted = if self.reopened && perm != Perm::Spo {
+            0
+        } else {
+            known_deleted
+        };
+        if known_deleted == base.len() {
+            return add.chunks(BLOCK).try_for_each(emit);
         }
-        // An unbound scan intersects every nonempty overlay. Skip the deletion
-        // count there and whenever we already know we must merge insertions.
-        if lead > 0 && add.is_empty() && overlay.deleted_count(perm, lo, hi) == 0 {
+        let deleted = overlay.deleted_rows(perm, lo, hi);
+        let mut del = &*deleted;
+        if add.is_empty() && del.is_empty() {
             return base.visit_range(lo, hi, emit);
         }
-        // Every permutation visits each live triple at most once. Once all
-        // have been delivered, even a full drain can skip a deleted tail.
-        let mut remaining = self.len();
-        let mut flush = |batch: &mut Vec<[Id; 3]>| {
-            // Only count accepted batches so a visitor break on the last
-            // batch remains distinguishable from normal completion.
-            emit(batch)?;
-            remaining -= batch.len();
-            batch.clear();
+        let mut remaining = (base.len() + add.len()).saturating_sub(known_deleted);
+        // Count accepted batches so a visitor break on the last batch
+        // remains distinguishable from normal completion.
+        let mut deliver = |rows: &[[Id; 3]]| {
+            emit(rows)?;
+            remaining = remaining.saturating_sub(rows.len());
             if remaining == 0 {
                 ControlFlow::Break(())
             } else {
@@ -1917,25 +2067,31 @@ impl TripleStore {
         };
         let mut merged = Vec::with_capacity(BLOCK);
         let flow = base.visit_range(lo, hi, |rows| {
-            // Raw ranges arrive whole. Give them the same stopping points as
-            // decoded blocks so deleted runs cannot delay a partial batch.
-            for block in rows.chunks(BLOCK) {
-                overlay.merge_base(block, perm, &mut add, |row| {
-                    merged.push(row);
-                    if merged.len() == BLOCK {
-                        flush(&mut merged)?;
-                    }
-                    ControlFlow::Continue(())
-                })?;
-                flush(&mut merged)?;
-            }
+            merge_runs(rows, &mut add, &mut del, |mut run| {
+                if run.is_empty() || run.len() >= LEND_RUN {
+                    deliver(&merged)?;
+                    merged.clear();
+                    return deliver(run);
+                }
+                let room = BLOCK - merged.len();
+                if run.len() >= room {
+                    merged.extend_from_slice(&run[..room]);
+                    deliver(&merged)?;
+                    merged.clear();
+                    run = &run[room..];
+                }
+                merged.extend_from_slice(run);
+                ControlFlow::Continue(())
+            })?;
+            deliver(&merged)?;
+            merged.clear();
             ControlFlow::Continue(())
         });
         if remaining == 0 {
             return ControlFlow::Continue(());
         }
         flow?;
-        emit(add)
+        add.chunks(BLOCK).try_for_each(emit)
     }
 
     /// (sq-7d3dj.30.4) Scans a SPECIFIC permutation `perm`, for callers that
@@ -1946,6 +2102,11 @@ impl TripleStore {
     /// (so a contiguous range scan is impossible). The returned rows are identical to what
     /// `scan`/`scan_sorted` would yield had they chosen `perm` — only the choice differs.
     pub fn scan_perm(&self, pattern: &Pattern, perm: Perm) -> Option<Scan<'_>> {
+        let lead = self.prefix_len(pattern, perm)?;
+        Some(self.scan_with(pattern, perm, lead))
+    }
+
+    fn prefix_len(&self, pattern: &Pattern, perm: Perm) -> Option<usize> {
         if !self.has_perm(perm) {
             return None;
         }
@@ -1958,10 +2119,7 @@ impl TripleStore {
         }
         // Every bound position must be within the leading prefix, else this permutation
         // cannot answer the pattern with one contiguous range.
-        if lead != total_bound {
-            return None;
-        }
-        Some(self.scan_with(pattern, perm, lead))
+        (lead == total_bound).then_some(lead)
     }
 
     /// The inclusive [lo, hi] key bounds for a pattern's bound prefix in `perm` order.
@@ -1981,34 +2139,18 @@ impl TripleStore {
     fn scan_with(&self, pattern: &Pattern, perm: Perm, lead: usize) -> Scan<'_> {
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = self.perms[perm as usize].rows_in(lo, hi);
-        // The single overlay branch on the scan hot path: with no pending updates the
-        // base range is returned untouched (borrowed, zero copies); with an overlay the
-        // deleted triples are filtered out and the inserted ones merge-interleaved, so
-        // the rows keep the permutation's sort order (merge joins stay valid).
-        //
-        // ZERO-COPY FAST PATH (sq-7d3dj.3): even WITH an overlay, most ranges a small
-        // overlay does not touch. `count_correction` tells us exactly how many
-        // `added`/`deleted` triples fall in this range; when it is `(0, 0)` the
-        // overlay contributes nothing here — no `added` row projects into `[lo, hi]` (so
-        // nothing is interleaved) and no in-range base row is deleted (so nothing is
-        // dropped) — hence `merge` would reproduce `base` verbatim, rows AND sort order.
-        // We therefore return the BORROWED base slice directly, restoring allocation-free
-        // scans for every untouched range (the read-mostly mutated-server common case)
-        // instead of paying the owned merge path — which copies the whole base range into a
-        // fresh `Vec` and merge-interleaves the (separately, already perm-sorted) in-range
-        // `added` rows. It never re-sorts the range; the cost is the copy plus the interleave.
         let rows = match &self.overlay {
             None => base,
-            Some(ov) if ov.count_correction(perm, lo, hi) == (0, 0) => base,
-            Some(ov) => std::borrow::Cow::Owned(ov.merge(&base, perm, lo, hi)),
+            Some(ov) => ov.merge(base, perm, lo, hi),
         };
         Scan { rows, perm }
     }
 
     /// Estimated number of matches for a pattern (the range length) — the cardinality
-    /// estimate used by the greedy planner. Cheap for every storage mode: raw modes
+    /// estimate used by the greedy planner. On the base, raw modes
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
+    /// The first call after an update can sort pending changes in the chosen order.
     pub fn estimate(&self, pattern: &Pattern) -> usize {
         let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
@@ -2017,7 +2159,7 @@ impl TripleStore {
             None => base,
             Some(ov) => {
                 let (add, del) = ov.count_correction(perm, lo, hi);
-                base + add - del
+                (base + add).saturating_sub(del)
             }
         }
     }
@@ -2958,7 +3100,7 @@ mod tests {
         }
     }
 
-    fn assert_scan_batches(
+    pub(super) fn assert_scan_batches(
         store: &TripleStore,
         pattern: &Pattern,
         sort: Option<usize>,
@@ -3482,6 +3624,7 @@ mod tests {
         assert!(!raw.is_compressed());
         for reopened in [&raw, &lazy, &eager] {
             assert!(!reopened.has_exact_pred_stats());
+            assert!(!reopened.has_exact_pred_stat(1));
             assert!(!reopened.fork().has_exact_pred_stats());
         }
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");

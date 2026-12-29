@@ -59,21 +59,6 @@ persistent-stats = []
 # `cross_version_resave_round_trips_losslessly`) drive `save_compressed` in V2 emit mode
 # through the real open/query path. Implies `sparq-core/spqcprm2` (which implies mmap).
 spqcprm2 = ["sparq-core/spqcprm2"]
-# [FABLE-5] (sq-jnb1e) Characteristic-set ANCHOR-INCIDENCE metadata for the DISTINCT
-# predicate-projection semijoin (SP2Bench q09). The default-on anchor+probe block scan
-# (sq-7d3dj.30.10) proves each candidate predicate P relates NO anchor member by clipping
-# and galloping P's join-value block against the anchor set — for q09's value-typed
-# predicates (dc:title, foaf:homepage, rdfs:seeAlso …) that is a large no-hit scan
-# (~250k rows/query touched to answer 4 predicates). This feature precomputes, per anchor
-# join position, the SET of predicates that DO relate an anchor member (one range-restricted
-# scan over the anchor's id window), so a candidate P absent from that set is pruned by an
-# O(1) membership test instead of the block scan. RESULT-IDENTICAL: the set is exact, so it
-# only ever prunes a PROVABLY-EMPTY existence check; a P in the set still takes the exact
-# scan. Conservatively DECLINES on a graph with a pending update overlay (the derived set is
-# built against the base index only — incremental maintenance is out of scope). OPT-IN and
-# OFF by default: the default native build and the wasm bundle carry zero incidence code and
-# pull in ZERO new dependencies. [FABLE-5]
-cs-anchor-incidence = []
 # [FABLE-5] (sq-lk3aw.4) EXACT-candidate spatial pushdown: adds the
 # `SpatialProvider::candidates_exact` certification seam (`SpatialExactQuery`) and
 # teaches the spatial FILTER pushdown, for `geof:sfWithin(?g, REGION)` and
@@ -354,7 +339,7 @@ algebra-rewrite = []
 # collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
 # hash join requires a cross-component equality. Separately, a mandatory residual literal
 # equality can seed indexed scans of one or two patterns. Both paths decline non-total
-# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# filters (function calls), triple-term patterns and an armed zk trace.
 # OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
@@ -412,7 +397,7 @@ required-features = ["vectorized"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.10", default-features = false, features = ["iri-resolution"] }
 # [OPUS-4.8] sq-ev41x + sq-hknqs + sq-vezew (epic sq-qonbz): the shared id-level evaluation
 # substrate — the numeric value tower (`Num` / `Dec` / `as_numeric` + XSD lexical helpers,
 # Phase 2), the four id-tuple join kernels (merge / hash / bind / leapfrog-trie behind the
@@ -430,7 +415,7 @@ oxrdf.workspace = true
 spargebra.workspace = true
 # Relative-IRI resolution for IRI()/URI() against the query's BASE (already in the
 # dependency tree via spargebra/oxrdf).
-oxiri = "0.2"
+oxiri = "=0.2.11"
 rustc-hash.workspace = true
 smallvec.workspace = true
 rayon = { workspace = true, optional = true }

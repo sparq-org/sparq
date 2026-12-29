@@ -55,7 +55,7 @@ standard MCP stdio transport — the same loop `serve_stdio(&mut server)` runs f
 - **`update`** *(gated, OFF by default)* — apply an atomic SPARQL 1.1 Update; neither advertised in `tools/list` nor callable unless `ServerConfig::allow_update` is set.
 - **`template_list` / `template_invoke`** *(feature `templates`, OFF by default)* — named parameterized templates (registered on `ServerConfig::templates`) invoked with **typed, fail-closed** JSON arguments through the #901 injection-safe algebra binding; an UPDATE template stays behind the same `allow_update` gate (sq-lsp7k.10).
 - **`text_search`** *(feature `text`, OFF by default)* — BM25 full-text search over the graph's string literals (`sparq-text`; lazily built, incrementally reconciled).
-- **`complete`** *(feature `text`, OFF by default)* — IRIs whose full IRI, local name or label starts with a prefix; at most 100 candidates, `truncated` when more exist.
+- **`complete`** *(feature `text`, OFF by default)* — Find IRIs used in default graph triples by the start of the IRI, local name or label. Blank nodes are excluded. Returns up to 100 candidates with `truncated` when more exist.
 - **`validate`** *(feature `shacl`, OFF by default)* — read-only validation against caller-supplied shapes; returns `{conforms, results}`, with parse failures as tool errors. sq-lsp7k.22
 - **`describe_form`** *(feature `shacl`, OFF by default)* — derive a shape-aware form for one focus node against caller-supplied shapes via `sparq-forms`; returns the `FormDescription` JSON **verbatim** (fields, widget choices, constraints, current values). Read-only; `mode` `edit`/`view`, optional explicit `shape` IRI. sq-lsp7k.1.6
 
@@ -73,7 +73,7 @@ so a hostile argument is refused rather than rendered. <!-- sq-sjey1 -->
 
 **Pod mode** *(feature `solid`, OFF by default)*: `SolidMcpServer` serves a `sparq-solid`
 `PodStore` (named graph per document, WAC/ACP-authorized, bound to one session) with LDP
-tools per the MCP-Solid proposal draft — session-scoped `query`, `resource_get`,
+tools per the [MCP for Solid proposal draft](../../site/specs/mcp-solid.typ) — session-scoped `query`, `resource_get`,
 `container_list` (containment from stored `ldp:contains` data, never IRI-path guessing; members the session cannot read are omitted),
 `introspect` / `shapes` / `stats` mined from **only the documents the session may read** (all three derive from the same authorized `DatasetView` `query` runs under, so no grants means an empty schema and zero totals — the base server's whole-graph versions would instead hand one principal the classes, predicates and volume of documents it cannot open, an aggregate leak no per-resource check catches; `facets` and `complete` are not offered here for the same reason) <!-- sq-8n6iv -->, and gated `update` / `resource_put` / `resource_delete` / `container_create`. A resource the session cannot read errors **identically to one that does not exist**; `.acl`/`.acr` writes route
 through the pod store's atomic fail-closed ACL write-through. `resource_get` serves

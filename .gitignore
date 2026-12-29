@@ -50,6 +50,9 @@
 /crates/sparq-lws-core/conformance/tls/*.pem
 # Local venv for the Python bindings (crates/sparq-py: maturin develop + pytest).
 /.venv-py/
+# What `maturin develop` leaves in the package folder.
+/crates/sparq-py/python/sparq/*.so
+/crates/sparq-py/python/sparq/*.pyd
 __pycache__/
 # roborev snapshots
 /.roborev/

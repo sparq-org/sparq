@@ -613,9 +613,7 @@ pub(super) fn try_string_scan(
         || !local.correlation.is_empty()
         || trace::enabled()
         || view::default_is_empty()
-        || budget::working_set_limited()
         || budget::evaluation_capacity_active()
-        || store.has_overlay()
         || store.is_compressed()
         || !store.has_perm(Perm::Pso)
     {
@@ -626,14 +624,20 @@ pub(super) fn try_string_scan(
     let Some(p) = pat[1] else {
         return Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], vec![])));
     };
+    if store.has_pending(&pat) {
+        return Ok(None);
+    }
     let scan = store.scan(&pat);
     let n = scan.rows.len();
     let trial = n >= PAR_THRESHOLD && n > k && scan.perm == Perm::Pso;
-    if trial
+    let strings = trial
         && string_sample(&scan.rows, |row| {
             graph.dict().plain_string_value(row[2]).is_some()
-        })
-    {
+        });
+    if budget::working_set_limited() && (!strings || budget::keep_ordinary_plan()) {
+        return Ok(None);
+    }
+    if strings {
         let rows = if desc {
             string_rows(
                 graph,
@@ -674,7 +678,7 @@ pub(super) fn try_string_scan(
     );
     budget::check(0)?;
     if trial {
-        order_general(
+        order_compiled(
             graph,
             local,
             &mut b,
@@ -701,7 +705,7 @@ fn string_rows<'a, K: Ord + Copy>(
         predicate,
         &mut heap,
         |heap, bounds| {
-            budget::check(0)?;
+            budget::check_with_width(heap.len(), 2)?;
             Ok::<_, String>(
                 heap.len() == k && bounds.is_some_and(|b| loses(b, heap.peek().unwrap().0)),
             )
@@ -712,6 +716,9 @@ fn string_rows<'a, K: Ord + Copy>(
             keep_best(heap, k, (key(v), i));
         },
     )?;
+    // Include the last block, even when a mixed column ends the trial.
+    // Each retained position represents the subject and object.
+    budget::check_with_width(heap.len(), 2)?;
     Ok(complete.then(|| {
         heap.into_sorted_vec()
             .into_iter()
@@ -720,7 +727,7 @@ fn string_rows<'a, K: Ord + Copy>(
     }))
 }
 
-fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
+pub(super) fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
     if let Some(scope) = b.bnode_scope.get_mut() {
         scope.remap(keyed.iter().map(|(_, i)| *i));
     }
@@ -785,10 +792,63 @@ pub(super) fn order_bindings(
         }
     }
 
-    order_general(graph, local, b, &compiled_order, row_budget)
+    order_compiled(graph, local, b, &compiled_order, row_budget)
 }
 
-fn order_general(
+fn order_compiled(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &mut Bindings,
+    compiled_order: &[(bool, CompiledExpr)],
+    row_budget: Option<usize>,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if order_keys::try_order_ids(graph, local, b, compiled_order, row_budget)? {
+        return Ok(());
+    }
+    order_general(graph, local, b, compiled_order, row_budget)
+}
+
+/// The sort key of a plain variable's value.
+pub(super) fn id_sort_cell<'g>(graph: &'g Graph, local: &LocalVocab, id: Id) -> SortCell<'g> {
+    if id == NO_ID {
+        return sort_cell_val(Value::Unbound);
+    }
+    if is_local(id) {
+        return sort_cell_val(sort_cell_term(graph, local, id));
+    }
+    if let Some(n) = graph.numeric_value(id) {
+        // sq-rikm7: keep the id so an f64 TIE can be rechecked
+        // exactly (integers > 2^53 / high-precision decimals sharing one f64).
+        return SortCell::Num { f: n, id };
+    }
+    if let Some(key) = temporal_of_id(graph, id) {
+        return SortCell::Temp { id, key };
+    }
+    // sq-7d3dj.30.21 — LAZY STRING-LITERAL key: a plain `xsd:string`
+    // store-literal becomes a zero-allocation `SortCell::StrId(id)` (compared via
+    // the literal's ZERO-COPY `Dict::term_parts` `value` bytes) instead of eagerly
+    // reconstructing a `Literal` (`term_of`) AND allocating a `value_str` collation
+    // key (`sort_cell_val`) for every input row. `plain_string_value` is a single
+    // record probe that returns `Some` for EXACTLY the `LiteralKind::String` set
+    // (datatype `xsd:string`, no lang tag), so the SPARQL value-order is preserved.
+    // The eager `Val{..}` key remains the feature-OFF path (byte-identical order).
+    // This targets the SP2Bench q11 residual: N=17663 keyed, k=60 survive.
+    #[cfg(feature = "topk-lazy-strkey")]
+    if graph.dict().plain_string_value(id).is_some() {
+        return SortCell::StrId(id);
+    }
+    // Neither numeric nor temporal: materialise the term once. For IRI terms,
+    // store the IRI string in SortCell::Iri so comparisons are direct &str
+    // comparisons with no per-comparison allocation. sq-7d3dj.30.2
+    let term = term_of(graph, local, id).expect("bound id resolves");
+    if let Term::NamedNode(n) = &term {
+        return SortCell::Iri(n.as_str().into());
+    }
+    sort_cell_val(Value::Term(term))
+}
+
+pub(super) fn order_general(
     graph: &Graph,
     local: &LocalVocab,
     b: &mut Bindings,
@@ -810,35 +870,7 @@ fn order_general(
         if let CompiledExpr::Var(Some(c)) = e {
             let id = row[*c];
             if id != NO_ID && !is_local(id) {
-                if let Some(n) = graph.numeric_value(id) {
-                    // sq-rikm7: keep the id so an f64 TIE can be rechecked
-                    // exactly (integers > 2^53 / high-precision decimals sharing one f64).
-                    return Ok(SortCell::Num { f: n, id });
-                }
-                if let Some(key) = temporal_of_id(graph, id) {
-                    return Ok(SortCell::Temp { id, key });
-                }
-                // sq-7d3dj.30.21 — LAZY STRING-LITERAL key: a plain `xsd:string`
-                // store-literal becomes a zero-allocation `SortCell::StrId(id)` (compared via
-                // the literal's ZERO-COPY `Dict::term_parts` `value` bytes) instead of eagerly
-                // reconstructing a `Literal` (`term_of`) AND allocating a `value_str` collation
-                // key (`sort_cell_val`) for every input row. `plain_string_value` is a single
-                // record probe that returns `Some` for EXACTLY the `LiteralKind::String` set
-                // (datatype `xsd:string`, no lang tag), so the SPARQL value-order is preserved.
-                // The eager `Val{..}` key remains the feature-OFF path (byte-identical order).
-                // This targets the SP2Bench q11 residual: N=17663 keyed, k=60 survive.
-                #[cfg(feature = "topk-lazy-strkey")]
-                if graph.dict().plain_string_value(id).is_some() {
-                    return Ok(SortCell::StrId(id));
-                }
-                // Neither numeric nor temporal: materialise the term once. For IRI terms,
-                // store the IRI string in SortCell::Iri so comparisons are direct &str
-                // comparisons with no per-comparison allocation. sq-7d3dj.30.2
-                let term = term_of(graph, local, id).expect("bound id resolves");
-                if let Term::NamedNode(n) = &term {
-                    return Ok(SortCell::Iri(n.as_str().into()));
-                }
-                return Ok(sort_cell_val(Value::Term(term)));
+                return Ok(id_sort_cell(graph, local, id));
             }
         }
         // A computed key (arithmetic, a BIND-computed local value, any other expression)
@@ -1010,10 +1042,34 @@ fn string_blocks_match_stable_slices_and_do_not_retry_a_late_miss() {
         max_rows: Some(10),
         ..Default::default()
     };
-    assert!(crate::query_with_budget(&g, q, &limited)
-        .unwrap_err()
-        .contains("max-rows"));
+    let run = || crate::query_with_budget(&g, q, &limited);
+    assert!(crate::with_ordinary_plans(run).unwrap_err().contains("max-rows"));
     assert_eq!(STRING_SCAN_VISITS.take(), 0);
+    if pso {
+        assert_eq!(run().unwrap().rows, crate::query(&g, q).unwrap().rows);
+        STRING_SCAN_VISITS.take();
+        // Visit every block so a cached bound cannot hide a missed poll.
+        let scan = g.store().scan(&[None, Some(p), None]);
+        let select = |k, limit: crate::QueryBudget| {
+            budget::with_budget(&limit, || {
+                string_rows(&g, p, &scan.rows, k, std::convert::identity, |_, _| false)
+            })
+        };
+        // The first block fills the heap. Stop before reading the rest.
+        let small = crate::QueryBudget { max_bytes: Some(7), ..Default::default() };
+        assert!(select(1, small).unwrap_err().contains("max-bytes"));
+        assert!((1..n).contains(&STRING_SCAN_VISITS.take()));
+        // With a heap large enough for every row, only the last partial
+        // block crosses this cap. Check it before returning the rows.
+        let last = crate::QueryBudget { max_rows: Some(n - 1), ..Default::default() };
+        assert!(select(n, last).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n);
+
+        // A late non-string discards the heap and charges the full scan.
+        let mixed = q.replace("urn:p", "urn:mixed");
+        assert!(crate::query_with_budget(&g, &mixed, &limited).unwrap_err().contains("max-rows"));
+        assert_eq!(STRING_SCAN_VISITS.take(), n - 2);
+    }
     g.insert_triple(
         oxrdf::NamedNode::new("urn:extra").unwrap(),
         oxrdf::NamedNode::new("urn:p").unwrap(),
@@ -1077,6 +1133,25 @@ mod string_block_mutations {
         let pso = g.store().has_perm(Perm::Pso);
         assert_eq!(first(g, best), if pso { g.len() } else { 0 });
         check_warm(g, best);
+    }
+
+    #[test]
+    fn pending_string_scan_only_uses_unchanged_ranges() {
+        let g = graph(BEST);
+        for (pending, fresh, related) in pending_cases(
+            &g,
+            r#"<urn:s1> <urn:p> "" ."#,
+            &format!(r#"<urn:s{BEST}> <urn:p> "a" ."#),
+        ) {
+            let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+            let expected = crate::query(&fresh, q).unwrap();
+            STRING_SCAN_VISITS.take();
+            assert_eq!(crate::query(&pending, q).unwrap().rows, expected.rows);
+            assert_eq!(
+                STRING_SCAN_VISITS.take() > 0,
+                !related && g.store().has_perm(Perm::Pso)
+            );
+        }
     }
 
     #[test]

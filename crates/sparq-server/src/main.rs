@@ -7,10 +7,12 @@
 //!                [--persist DIR]
 //!                [--auth-token TOKEN] [--auth-token-read]
 //!                [--query-timeout SECS] [--update-where-timeout SECS] [--max-body-bytes N] [--max-concurrent N]
+//!                [--max-stale-streams N] [--stale-stream-timeout SECS]
 //!                [--max-results N] [--max-query-rows N] [--max-decompress-ratio N]
 //!                [--max-subscriptions N] [--max-subscriptions-per-conn N]
 //!                [--complete]
 //!                [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]
+//!                [--jsonld-document IRI PATH]...
 //!                [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH]
 //!                [--tls-cert FILE --tls-key FILE]
 //!                [--http3 [--http3-addr HOST:PORT]]
@@ -69,7 +71,7 @@
 //!
 //! With no DATA_FILE the server starts with an empty default graph (still answers queries —
 //! they just return no rows). The format defaults to `turtle`; pass `--format ntriples |
-//! nquads | trig` to match the file.
+//! nquads | trig | jsonld | rdfxml` to match the file.
 //!
 //! Hardening flags (T15 + sq-ebii) — defaults in brackets; each flag overrides the matching
 //! `SPARQ_*` environment variable (see crates/sparq-server/README.md and the four-limit
@@ -87,6 +89,11 @@
 //!                             unchanged. [on, env SPARQ_ADAPTIVE_COMMIT=0 to disable]
 //!   --max-body-bytes N        maximum request body in bytes              [1048576, env SPARQ_MAX_BODY_BYTES]
 //!   --max-concurrent N        maximum in-flight requests (429 beyond)    [32, env SPARQ_MAX_CONCURRENT]
+//!   --stale-stream-timeout S  how many SECONDS a client may pause while its streamed SELECT keeps a
+//!                             superseded store generation in memory; a client that keeps accepting bytes
+//!                             is never cut off by it; 0 disables   [60, env SPARQ_STALE_STREAM_TIMEOUT]
+//!   --max-stale-streams N     how many such clients may pause for longer than that
+//!                             (0 = none)                           [4, env SPARQ_MAX_STALE_STREAMS]
 //!   --header-read-timeout S   [sq-2gqr] slow-loris guard: max SECONDS a connection may take
 //!                             to send its complete request-header block (closes the connection +
 //!                             frees the concurrency slot if exceeded), 0 disables
@@ -324,6 +331,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--max-concurrent" => {
                 let n: usize = parse_flag(&mut args, "--max-concurrent")?;
                 config.max_concurrent = n.max(1);
+            }
+            "--max-stale-streams" => {
+                config.max_stale_streams = parse_flag(&mut args, "--max-stale-streams")?
+            }
+            "--stale-stream-timeout" => {
+                let secs: u64 = parse_flag(&mut args, "--stale-stream-timeout")?;
+                config.stale_stream_timeout = (secs > 0).then(|| Duration::from_secs(secs));
             }
             // sq-2gqr: slow-loris connection header-read deadline (seconds); 0 disables
             // it (unbounded header read — the pre-fix behaviour). Default 15s. See
@@ -589,6 +603,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 service_allow_file =
                     Some(args.next().ok_or("--service-allow-file requires a path")?);
             }
+            // A JSON-LD context or frame that requests may name in a Link header. Repeatable.
+            #[cfg(feature = "jsonld")]
+            "--jsonld-document" => {
+                const USAGE: &str = "--jsonld-document requires an IRI and a file path";
+                let (iri, path) = (args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("--jsonld-document {path}: {e}"))?;
+                let added = config.jsonld_documents.add(&iri, text);
+                added.map_err(|e| format!("--jsonld-document: {e}"))?;
+            }
             // sq-o7o0 (ASVS V14.5.3): first-party CORS origin allowlist. Repeatable:
             // each value adds one exact origin (`https://app.example.org`). With NO allowlist
             // (the default) NO CORS headers are emitted (a cross-origin browser read is blocked).
@@ -610,6 +634,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let service = if cfg!(feature = "service") {
                     " [--service-allow HOST|*.SUFFIX]... [--service-allow-file PATH]"
+                } else {
+                    ""
+                };
+                let jsonld = if cfg!(feature = "jsonld") {
+                    " [--jsonld-document IRI PATH]..."
                 } else {
                     ""
                 };
@@ -682,10 +711,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "usage: sparq-server [--addr HOST:PORT] [--allow-remote] [--persist DIR] \
                      [--auth-token TOKEN] [--auth-token-read] [--format FMT] \
                      [--query-timeout SECS] [--update-where-timeout SECS] [--no-adaptive-commit] [--header-read-timeout SECS] \
-                     [--max-body-bytes N] [--max-concurrent N] \
+                     [--max-body-bytes N] [--max-concurrent N] [--max-stale-streams N] [--stale-stream-timeout SECS] \
                      [--max-results N] [--max-query-rows N] [--max-query-bytes N] [--max-decompress-ratio N] \
                      [--max-subscriptions N] \
-                     [--max-subscriptions-per-conn N]{time_travel}{service}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
+                     [--max-subscriptions-per-conn N]{time_travel}{service}{jsonld}{facets}{complete}{brtpf}{shacl}{n3_patch}{terse}{templates}{backup}{change_stream} \
                      [--cors-allow-origin ORIGIN]... [--cors-allow-origin-file PATH] [--verbose] \
                      [--log-full-requests]{slow_query}{http3} [DATA_FILE]\n  \
                      or: sparq-server --health-probe [--health-probe-addr HOST:PORT]\n\n  \
@@ -769,7 +798,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("--shacl-shapes: cannot read {}: {e}", path.display()))?;
         let format = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig", _ => "turtle",
+            "nt" => "ntriples", "nq" => "nquads", "trig" => "trig",
+            "rdf" | "owl" => "rdfxml",
+            _ => "turtle",
         };
         let shapes = Graph::load_str(&text, format)
             .map_err(|e| format!("--shacl-shapes: failed to load {} as {format}: {e}", path.display()))?;
@@ -966,7 +997,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     eprintln!("loaded {} triples", graph.len());
     eprintln!(
-        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-results={} \
+        "guards: query-timeout={} update-where-timeout={} header-read-timeout={} body-read-timeout={} max-body-bytes={} max-concurrent={} max-stale-streams={} stale-stream-timeout={} max-results={} \
          max-query-rows={} max-query-bytes={} max-decompress-ratio={}x max-subscriptions={} \
          max-subscriptions-per-conn={}",
         config
@@ -986,6 +1017,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_or("off".into(), |t| format!("{}s", t.as_secs())),
         config.max_body_bytes,
         config.max_concurrent,
+        config.max_stale_streams,
+        config
+            .stale_stream_timeout
+            .map_or("off".into(), |t| format!("{}s", t.as_secs())),
         config.max_results.map_or("off".into(), |n| n.to_string()),
         // sq-ebii/sq-s5is: memory caps (row + byte) + decompression-ratio cap.
         config

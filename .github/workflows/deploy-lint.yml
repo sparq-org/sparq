@@ -7,31 +7,76 @@
 name: deploy-lint
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "deploy/**"
-      - ".github/workflows/deploy-lint.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per PR or branch and event; a newer push cancels the superseded run.
+# One run at a time per ref; a newer one replaces a waiting one.
 concurrency:
   group: deploy-lint-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  helm-validate:
-    name: Helm lint, render, and schema validation (advisory)
+  confidential-space-recipe:
+    name: Confidential Space recipe (offline)
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.event_name == 'push' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-confidential-space-recipe', github.run_id) }}
       queue: max
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint scripts
+        run: shellcheck deploy/gcp/confidential-space/*.sh
+
+      - name: Test release shim
+        run: python3 deploy/gcp/confidential-space/test_attested_kek.py
+
+      - name: Test scripts
+        run: python3 deploy/gcp/confidential-space/test_scripts.py
+
+  helm-validate:
+    name: Helm lint, render, and schema validation (advisory)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-6' || format('{0}-helm-validate', github.run_id) }}
+      queue: max
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Before the downloads below, so that a failed one cannot skip it.
+      - name: Key-provider policies grant only what the server calls
+        run: |
+          set -euo pipefail
+          # A digest of each whole policy, whatever its layout, so that no grant can widen as
+          # a side effect. On a mismatch, check that the server's identity can still only make
+          # and unwrap data keys (and move them, in the key-change policy), only with an
+          # encryption context, and that the key's administrators cannot use it. Then update
+          # the digest.
+          check_policy() {
+            local digest
+            digest=$(jq -Sc . "$1" | sha256sum | cut -d' ' -f1)
+            [ "${digest}" = "$2" ] || {
+              echo "ERROR: $1 changed. Review its grants, then record ${digest}." >&2
+              return 1
+            }
+          }
+          check_policy deploy/aws/crypt-kms-task-policy.json \
+            7f3bee395a7081fcbeb82f96b492200bcfb5cb185745b41d68a776559a73d812
+          check_policy deploy/aws/crypt-kms-key-policy.json \
+            09ce0f3f9ab280838032a5e312fda0b83e2e4224a6c695b3b96d20ac7ff50ff4
+          check_policy deploy/aws/crypt-kms-key-change-policy.json \
+            21b2b56924a752ffcd472cbc9d3c7e47f1dc6617782e59708b7fce947988f580
+          # Key Vault Crypto Service Encryption User, not the broader Crypto User.
+          bicep=deploy/azure/crypt-key-vault-access.bicep
+          grep -q 'e147488a-f6f5-4113-8e2d-b22465e65bf6' "${bicep}"
+          if grep -q '12338af0-0e69-4776-bea7-57ae8d297424' "${bicep}"; then
+            echo "ERROR: ${bicep} must not assign the broader Crypto User role." >&2
+            exit 1
+          fi
 
       - name: Install checksum-pinned validators
         run: |
@@ -90,27 +135,6 @@ jobs:
                -E "^[[:space:]]*[A-Za-z0-9_.-]*(token|password|passwd|private[_-]?key)[A-Za-z0-9_.-]*[[:space:]]*:[[:space:]]*['\"]?[A-Za-z0-9+/=_-]{24,}['\"]?[[:space:]]*$" \
                deploy/; then
             echo "ERROR: possible plaintext credential in deploy/; use a Secret reference (R4)." >&2
-            exit 1
-          fi
-
-      - name: Key-provider policies grant only what the server calls
-        run: |
-          set -euo pipefail
-          # `ForAllValues` alone also matches a request with no encryption context.
-          for policy in deploy/aws/crypt-kms-task-policy.json deploy/aws/crypt-kms-key-policy.json; do
-            jq -e '
-              [.Statement[] | select(.Effect == "Allow" and (.Action | index("kms:Decrypt")))]
-              | length == 1 and (.[0]
-                | .Action == ["kms:GenerateDataKey", "kms:Decrypt"]
-                and .Condition["ForAllValues:StringEquals"]["kms:EncryptionContextKeys"] == ["pod", "scheme"]
-                and .Condition.Null["kms:EncryptionContextKeys"] == "false")
-            ' "${policy}" >/dev/null || { echo "ERROR: ${policy} has unexpected grants." >&2; exit 1; }
-          done
-          # Key Vault Crypto Service Encryption User, not the broader Crypto User.
-          bicep=deploy/azure/crypt-key-vault-access.bicep
-          grep -q 'e147488a-f6f5-4113-8e2d-b22465e65bf6' "${bicep}"
-          if grep -q '12338af0-0e69-4776-bea7-57ae8d297424' "${bicep}"; then
-            echo "ERROR: ${bicep} must not assign the broader Crypto User role." >&2
             exit 1
           fi
 
