@@ -2861,7 +2861,7 @@ fn with_query_services(g: sparq_core::Graph, shapes: Option<String>, f: impl FnO
     let mut service = sparq_shacl::service::ValidateService::new(g.clone());
     if let Some(path) = shapes {
         // The file name selects the format, as the data's format argument does not apply.
-        let format = split_compression(&path).0.rsplit('.').next().unwrap_or_default();
+        let format = sparq_codec::split_extension(&path).0.rsplit('.').next().unwrap_or_default();
         let format = if is_known_format(format) { format } else { "turtle" };
         service = service.with_shapes(Arc::new(load_quiet_raw(&path, format)));
     }
