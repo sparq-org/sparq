@@ -736,10 +736,14 @@ class Plan(unittest.TestCase):
         self.assertEqual(ci_fast_scope.outputs(docs)["guards"], "false")
         for path in ("scripts/check-nextest-slow-list.py",
                      ".github/workflows/nightly-alerts.yml",
-                     ".github/actions/zk-exact-setup/action.yml"):
+                     ".github/actions/zk-exact-setup/action.yml",
+                     "crates/sparq-policy-new/Cargo.toml"):
             with self.subTest(path):
                 touched = ci_fast_scope.Plan("none", False, "", paths=[path])
                 self.assertEqual(ci_fast_scope.outputs(touched)["guards"], "true")
+        leaf = ci_fast_scope.Plan("quick", True, "", ["sparq-geo"], ["sparq-geo"],
+                                  paths=["crates/sparq-geo/src/lib.rs"])
+        self.assertEqual(ci_fast_scope.outputs(leaf)["guards"], "false")
         full = ci_fast_scope.Plan("full", True, "", ["sparq-core"], ["sparq-core"],
                                   paths=["crates/sparq-core/src/lib.rs"])
         self.assertEqual(ci_fast_scope.outputs(full)["guards"], "true")

@@ -80,6 +80,9 @@ NO_DOCTESTS = {
 GUARD_SUITES = ("scripts.tests.test_ci_fast_scope", "scripts.tests.test_path_ownership",
                 "scripts.tests.test_ci_exact_evaluator_paths")
 _GUARD_INPUTS = ("scripts/", ".github/workflows/", ".github/actions/")
+#: A crate joins the workspace by its directory alone. Its manifest runs the guards, so a
+#: new sensitive crate that is missing from `_FULL_TIER` turns this check red.
+_CRATE_MANIFEST = re.compile(r"crates/[^/]+/Cargo\.toml")
 #: What the unsafe register and its count ratchet are derived from. Checked from the
 #: diff this selector already has, rather than from a second path filter reading a capped
 #: file list out of the API.
@@ -607,7 +610,8 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
         "conformance": str(conformance).lower(),
         # The unsafe register's own inputs, from this diff rather than a second filter.
         "unsafe_register": str(p.touches(_UNSAFE_INPUTS)).lower(),
-        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)).lower(),
+        "guards": str(p.tier == "full" or p.touches(_GUARD_INPUTS)
+                      or any(map(_CRATE_MANIFEST.fullmatch, p.paths))).lower(),
         # The input audit shells out to `cargo metadata`, which with a pinned
         # rust-toolchain.toml is itself a toolchain install — exactly what a diff with no
         # Rust effect may not pay for. It keys on `rust` alone, which costs nothing: the

@@ -131,6 +131,14 @@ class TestSourceIdentity(unittest.TestCase):
                     self.validate()
                 self.write(manifest, original)
 
+    def test_unresolved_member_list_refuses(self):
+        for members in ('["crates/*", "missing/*"]', "[]"):
+            with self.subTest(members=members):
+                self.write("Cargo.toml", f'[workspace]\nmembers = {members}\n'
+                           '[workspace.package]\nversion = "0.1.2"\n')
+                with self.assertRaises(ValueError):
+                    self.validate()
+
     def test_private_implementation_crates_can_version_independently(self):
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n'
                    '[workspace.package]\nversion = "0.1.2"\n')
