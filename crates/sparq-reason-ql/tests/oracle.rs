@@ -94,6 +94,10 @@ fn collect_union<'a>(p: &'a GraphPattern, out: &mut Vec<&'a GraphPattern>) {
 /// Canonicalise a single BGP to a stable string: sorted triple signatures, constants verbatim,
 /// answer variables kept, all other variables → `_`.
 fn canon_bgp(p: &GraphPattern, answer: &[&str]) -> String {
+    // Keep the precise RDF subject guard in the expected disjunct.
+    if let GraphPattern::Filter { expr, inner } = p {
+        return format!("{} FILTER({expr})", canon_bgp(inner, answer));
+    }
     let GraphPattern::Bgp { patterns } = p else {
         return format!("NON-BGP:{p:?}");
     };
@@ -214,7 +218,7 @@ fn oracle_domain_introduces_role() {
 //   TBox:  :worksFor rdfs:range :Company .     (i.e. ∃worksFor⁻ ⊑ Company)
 //   CQ:    SELECT ?y WHERE { ?y a :Company }
 //   By hand: Company(?y) ⇒ via ∃worksFor⁻ ⊑ Company, the surviving bound term is the OBJECT of
-//   worksFor, and the SUBJECT is unbound: worksFor(_, ?y). UCQ = { Company(?y), worksFor(_, ?y) }.
+//   worksFor. The original class subject ?y must still be a resource.
 // ---------------------------------------------------------------------------------------------
 #[test]
 fn oracle_range_introduces_inverse_role() {
@@ -224,7 +228,7 @@ fn oracle_range_introduces_inverse_role() {
     let got = ucq_canonical(&r.query, &["y"]);
     let want = expected(&[
         &format!("?y <{TYPE}> <http://ex/Company>"),
-        "_ <http://ex/worksFor> ?y",
+        "_ <http://ex/worksFor> ?y FILTER(!isLITERAL(?y))",
     ]);
     assert_eq!(got, want, "report = {:?}", r.report);
 }
@@ -372,7 +376,7 @@ fn oracle_inverse_of_role_chain() {
     // manages, reached via worksFor ≡ employs⁻ and manages ⊑ employs, binds (?y,?x) in
     // worksFor's frame: manages(?y, ?x) — the inverse swap.
     assert!(
-        got.iter().any(|d| d.contains("<http://ex/manages>")),
+        got.contains("?y <http://ex/manages> ?x FILTER(!isLITERAL(?x))"),
         "the inverse-of role chain must surface a manages atom; got = {got:?}"
     );
 }

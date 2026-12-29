@@ -20,10 +20,11 @@
 # unrunnable binary a PANIC rather than a skip. Without it a broken install would make
 # every fixture "pass" by not running — the failure mode this lane exists to prevent.
 #
-# TRIGGER — NIGHTLY/HEAVY tier ONLY (schedule + workflow_dispatch), like
-# differential.yml and shacl-diff-fuzz.yml: this workflow never produces a check-run on
-# a PR head commit, so the required `ci-fast` check is unaffected. The per-PR arm for this module is the in-tree `oracle` differential
-# in the ordinary `cargo test --features datalog` run.
+# TRIGGER — HEAVY tier ONLY: on main at most once a day, when a crate changed since its last run
+# (ci/post-merge.toml), and by hand. Like differential.yml and shacl-diff-fuzz.yml: this workflow
+# never produces a check-run on a PR head commit, so the required `ci-fast` check is unaffected.
+# The per-PR arm for this module is the in-tree `oracle` differential in the ordinary
+# `cargo test --features datalog` run.
 #
 # Third-party actions are pinned by full commit SHA (supply-chain hardening); the
 # trailing `# vX.Y.Z` comment is what Dependabot follows to bump the pin. Pins match
@@ -32,10 +33,6 @@ name: datalog-souffle
 
 on:
   workflow_dispatch:
-  # Heavy tier. 04:47 UTC — offset from ci.yml coverage (03:17), differential.yml
-  # (03:53) and fuzz.yml (04:23), per the existing nightly stagger convention.
-  schedule:
-    - cron: "47 4 * * *"
 
 permissions:
   contents: read
@@ -57,6 +54,9 @@ jobs:
     # PINNED to 24.04 (not ubuntu-latest) because the .deb asset below is built per
     # Ubuntu release — a runner-image bump would otherwise install a mismatched build.
     runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-souffle-differential', github.run_id) }}
+      queue: max
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

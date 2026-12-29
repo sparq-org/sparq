@@ -1,7 +1,8 @@
 # formal-verification — Kani proof enforcement for the `pr_gate = true` suites in
 # ci/formal-verification.toml (bead sq-63ups).
 #
-# WHEN: nightly (01:53 UTC) and on manual dispatch. It does not run on pull requests;
+# WHEN: on main at most once a day, when a crate, the manifest or a checker changed since its
+# last run (ci/post-merge.toml), and on manual dispatch. It does not run on pull requests;
 # the one required PR check is ci-fast (docs/branch-protection.md). To re-check proofs
 # on a branch that touches a verified path: `gh workflow run formal-verification.yml
 # --ref <branch>`.
@@ -27,15 +28,13 @@ name: formal-verification
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "53 1 * * *"
 
 permissions:
   contents: read
 
 concurrency:
   group: formal-verification-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -59,6 +58,9 @@ jobs:
   fv-select:
     name: fv-select (change-based test selection) + fv-manifest (proof inventory)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-fv-select', github.run_id) }}
+      queue: max
     permissions:
       contents: read
     outputs:
@@ -80,7 +82,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          # schedule/workflow_dispatch carry no diff pair => every pr_gate suite.
+          # A dispatch carries no diff pair => every pr_gate suite.
           python3 scripts/fv_select.py --event "$EVENT"
 
       # ---- former job: fv-manifest (proof inventory completeness + drift) ----
@@ -108,6 +110,9 @@ jobs:
     needs: fv-select
     if: needs.fv-select.outputs.any == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'post-merge-lane-9' || format('{0}-kani-{1}', github.run_id, strategy.job-index) }}
+      queue: max
     # Cold Kani install + per-harness codegen + the slowest measured suite (the
     # vectorized reducers: slowest harness ~10 min on the work box, six harnesses)
     # need generous headroom; a hung harness is cut by KANI_HARNESS_TIMEOUT long
@@ -116,6 +121,8 @@ jobs:
     strategy:
       # One suite's timeout must not cancel another suite's verdict.
       fail-fast: false
+      # On main one leg at a time asks for the lane: its queue is limited.
+      max-parallel: ${{ github.ref == 'refs/heads/main' && 1 || 256 }}
       matrix:
         suite: ${{ fromJSON(needs.fv-select.outputs.suites) }}
     # PINNED-TOOLCHAIN ESCAPE — REQUIRED here, not belt-and-braces, and this lane
