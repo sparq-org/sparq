@@ -8,6 +8,10 @@ has its own workspace and lock. A missing lock fails its gate.
 benchmarks and other small standalone workspaces. The scheduled monitoring run uses
 it. A lock that no longer matches its manifests fails there too, because the graph
 it describes cannot be checked: run `cargo metadata` on that manifest and commit it.
+
+`locks` checks only that: every lock still fits its manifests. A new dependency of a crate
+under crates/ also changes the lock of each workspace that uses the crate by path. ci-fast
+runs it when a Cargo.toml or Cargo.lock changes. It reads the index and downloads no crate.
 """
 from __future__ import annotations
 
@@ -54,7 +58,9 @@ STANDALONE = (
     Path("research/hardware/wgpu-spike/Cargo.toml"),
     Path("site/scripts/vcq-vectors-gen/Cargo.toml"),
 )
-ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy")
+# Has its own gates (zk-native-composition.yml); only `locks` reads it here.
+NATIVE_COMPOSITION = Path("zk/native-composition/Cargo.toml")
+ACTIONS = ("deny-integrity", "deny-advisories", "watch-advisories", "fetch", "vet", "sbom", "sbom-paths", "patch-policy", "locks")
 SDK_PATCHES = {
     "ark-crypto-primitives": "0.5.0", "ark-relations": "0.5.1",
     "risc0-build": "3.0.6", "risc0-zkos-v1compat": "2.2.3",
@@ -68,6 +74,9 @@ def command(action: str, manifest: Path, root: Path = ROOT) -> list[str]:
     if action in ("deny-integrity", "deny-advisories", "watch-advisories"):
         checks = ["bans", "sources", "licenses"] if action == "deny-integrity" else ["advisories"]
         return [cargo, "deny", "--manifest-path", path, "--config", str(root / "deny.toml"), "--locked", "check", *checks]
+    if action == "locks":
+        # `--dry-run` would hide the refusal that `--locked` gives for a stale lock.
+        return [cargo, "update", "--quiet", "--workspace", "--locked", "--manifest-path", path]
     if action == "fetch":
         return [cargo, "fetch", "--manifest-path", path, "--locked"]
     if action == "vet":
@@ -127,7 +136,12 @@ def sbom_paths(root: Path) -> list[Path]:
 
 def run_graphs(action: str, root: Path = ROOT) -> int:
     failed = False
-    for manifest in MANIFESTS + (STANDALONE if action == "watch-advisories" else ()):
+    manifests = MANIFESTS
+    if action in ("watch-advisories", "locks"):
+        manifests += STANDALONE
+    if action == "locks":
+        manifests += (NATIVE_COMPOSITION,)
+    for manifest in manifests:
         lock = root / manifest.with_name("Cargo.lock")
         try:
             (root / manifest).read_bytes()
@@ -141,6 +155,10 @@ def run_graphs(action: str, root: Path = ROOT) -> int:
             result = subprocess.run(command(action, manifest, root), cwd=root, env=env, check=False)
             if result.returncode != 0:
                 failed = True
+                if action == "locks":
+                    print(f"::error file={lock.relative_to(root)}::this lock no longer fits its manifests: "
+                          f"run `cargo metadata --format-version 1 --manifest-path {manifest} > /dev/null` "
+                          f"and commit the lock", flush=True)
             if lock.read_bytes() != before:
                 raise ValueError(f"dependency operation changed {lock.relative_to(root)}")
         except (OSError, ValueError) as error:

@@ -209,6 +209,62 @@ class GraphCoverage(unittest.TestCase):
             self.assertEqual(read, [*gate.MANIFESTS, *standalone])
             self.assertTrue(all(call.args[0][-2:] == ["check", "advisories"] for call in run.call_args_list))
 
+    def test_the_lock_check_reads_every_lock_that_a_build_here_uses(self):
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", "*Cargo.lock"],
+                                 check=True, capture_output=True, text=True).stdout.split()
+        # Upstream files of vendored packages: no build here resolves them.
+        ours = {lock for lock in tracked
+                if not lock.startswith(("vendor/", "zk/native-composition/vendor"))}
+        read = []
+
+        def record(args, **kwargs):
+            read.append(args)
+            return SimpleNamespace(returncode=0)
+        with patch.object(gate.subprocess, "run", side_effect=record):
+            self.assertEqual(gate.run_graphs("locks", REPO), 0)
+        manifests = [Path(args[args.index("--manifest-path") + 1]) for args in read]
+        self.assertEqual({str(m.with_name("Cargo.lock")) for m in manifests}, ours)
+        for args in read:
+            self.assertIn("--locked", args)
+            self.assertIn("--workspace", args)
+            self.assertNotIn("--dry-run", args)
+
+    def test_cargo_refuses_a_lock_that_a_new_path_dependency_made_stale(self):
+        def package(name, dependencies=""):
+            (self.root / name / "src").mkdir(parents=True, exist_ok=True)
+            (self.root / name / "src/lib.rs").write_text("")
+            (self.root / name / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                f"[workspace]\n[dependencies]\n{dependencies}")
+        package("extra")
+        package("used")
+        package("detached", 'used = { path = "../used" }\n')
+        manifest = Path("detached/Cargo.toml")
+        env = {**gate.os.environ, "CARGO_NET_OFFLINE": "true"}
+        subprocess.run(["cargo", "generate-lockfile", "--manifest-path", str(self.root / manifest)],
+                       check=True, capture_output=True, env=env)
+        check = lambda: subprocess.run(gate.command("locks", manifest, self.root), cwd=self.root,
+                                       capture_output=True, env=env).returncode
+        self.assertEqual(check(), 0)
+        package("used", 'extra = { path = "../extra" }\n')
+        self.assertNotEqual(check(), 0)
+
+    def test_ci_fast_checks_the_locks_whenever_a_manifest_or_a_lock_changes(self):
+        workflow = (REPO / ".github/workflows/ci-fast.yml").read_text()
+        step = workflow.split("- name: Every Cargo.lock fits its manifests\n")[1].split("\n      - ")[0]
+        self.assertNotIn("        if:", step)
+        script = "\n".join(line[10:] for line in step.split("run: |\n")[1].splitlines()
+                           if line.startswith(" " * 10))
+        for listed, checked in [("crates/a/Cargo.toml", True), ("proof-methods/Cargo.lock", True),
+                                ("Cargo.toml", True), ("docs/a.md\ncrates/a/Cargo.toml", True),
+                                (None, True), ("scripts/rust-dependency-graphs.py", True), ("docs/a.md", False), ("docs/Cargo.toml.md", False)]:
+            with self.subTest(listed=listed):
+                git = "return 1" if listed is None else f"printf '%s\\n' '{listed}'"
+                out = subprocess.run(
+                    ["bash", "-c", f"git() {{ {git}; }}\npython3() {{ echo \"RAN $*\"; }}\n{script}"],
+                    capture_output=True, text=True, check=True).stdout
+                self.assertEqual("RAN scripts/rust-dependency-graphs.py locks" in out, checked)
+
 
 if __name__ == "__main__":
     unittest.main()
