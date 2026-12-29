@@ -422,29 +422,20 @@ fn checkpoints_append_layout_changes_and_reopen_wal_only_slots() {
     graph.clear_txn().unwrap();
     let appended = std::fs::read(&path).unwrap();
     assert!(appended.len() > original.len() && appended.starts_with(&original));
-    assert!(
-        !tmp.0.join("named/3").exists(),
-        "the first incarnation was dropped"
-    );
+    assert!(!tmp.0.join("named/3").exists(), "the first incarnation was dropped");
     let files = |slot: &str| {
         std::fs::read_dir(tmp.0.join(NAMED_SUBDIR).join(slot))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect::<BTreeSet<_>>()
     };
-    assert_eq!(
-        files("4"),
-        BTreeSet::from([STORE_MARKER.into(), "wal.log".into()])
-    );
+    assert_eq!(files("4"), BTreeSet::from([STORE_MARKER.into(), "wal.log".into()]));
     assert_eq!(files("5"), BTreeSet::from([STORE_MARKER.into()]));
     graph.close().unwrap();
 
     let reader = Graph::open_read_only(&tmp.0).unwrap();
     assert_eq!(state(&reader), expected(&model));
-    assert_eq!(
-        Graph::open(&tmp.0).err().unwrap().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_eq!(Graph::open(&tmp.0).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
     drop(reader);
     let mut reopened = Graph::open(&tmp.0).unwrap();
     assert_eq!(state(&reopened), expected(&model));
@@ -452,13 +443,10 @@ fn checkpoints_append_layout_changes_and_reopen_wal_only_slots() {
 
     // A WAL-only child can subsequently own an independent transaction.
     let index = reopened.named_graph_index(&name(5)).unwrap();
-    commit(
-        &mut reopened.named[index].1,
-        &[TxnOp::Insert {
-            slot: None,
-            triple: triple(3),
-        }],
-    );
+    commit(&mut reopened.named[index].1, &[TxnOp::Insert {
+        slot: None,
+        triple: triple(3),
+    }]);
     model.get_mut(&5).unwrap().insert(3);
     reopened.compact().unwrap();
     reopened.close().unwrap();
@@ -502,15 +490,8 @@ fn replay_recovers_before_during_and_after_manifest_append() {
         graph.clear_txn().unwrap();
         let path = tmp.0.join(NAMED_MANIFEST);
         let previous = std::fs::metadata(&path).unwrap().len();
-        commit(
-            &mut graph,
-            &resolve(&mut model, &[(2, 1, 0), (5, 4, 2), (0, 5, 3)]),
-        );
-        let cut = if publication == "published" {
-            TxnJournal::path(&tmp.0)
-        } else {
-            path.clone()
-        };
+        commit(&mut graph, &resolve(&mut model, &[(2, 1, 0), (5, 4, 2), (0, 5, 3)]));
+        let cut = if publication == "published" { TxnJournal::path(&tmp.0) } else { path.clone() };
         fault::fail_when(move |step, path| step == "sync-data" && path == cut);
         assert!(graph.clear_txn().is_err());
         assert_eq!(fault::disarm(), 1);
@@ -570,10 +551,7 @@ fn older_manifest_damage_is_rejected_even_with_redo() {
         assert!(!redo.is_empty());
 
         for open in [Graph::open_read_only, Graph::open] {
-            assert_eq!(
-                open(&tmp.0).err().unwrap().kind(),
-                std::io::ErrorKind::InvalidData
-            );
+            assert_eq!(open(&tmp.0).err().unwrap().kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read(&path).unwrap(), damaged);
             assert_eq!(std::fs::read(&journal).unwrap(), redo);
             assert!(tmp.0.join("named/4").is_dir());
@@ -603,10 +581,7 @@ fn manifest_append_repair_requires_the_recorded_redo_range() {
     let redo = std::fs::read(&path_journal).unwrap();
     // A complete frame of the same length, for a different update.
     let unrelated = TxnJournal::new(&tmp.0, true)
-        .frame(&[TxnOp::Insert {
-            slot: Some(name(6)),
-            triple: triple(2),
-        }])
+        .frame(&[TxnOp::Insert { slot: Some(name(6)), triple: triple(2) }])
         .unwrap();
     assert_eq!(unrelated.len(), redo.len());
     std::fs::write(&path_journal, &unrelated).unwrap();
@@ -628,23 +603,14 @@ fn churn_folds_named_manifest_history_without_reusing_slots() {
         .unwrap()
         .into();
     for i in 0..32 {
-        commit(
-            &mut graph,
-            &[
-                TxnOp::Drop(name.clone()),
-                TxnOp::Insert {
-                    slot: Some(name.clone()),
-                    triple: triple(i),
-                },
-            ],
-        );
+        commit(&mut graph, &[
+            TxnOp::Drop(name.clone()),
+            TxnOp::Insert { slot: Some(name.clone()), triple: triple(i) },
+        ]);
         graph.clear_txn().unwrap();
         assert_eq!(graph.named().len(), 1);
         assert!(std::fs::metadata(&path).unwrap().len() < 6 * 1024);
-        assert_eq!(
-            std::fs::read_dir(tmp.0.join(NAMED_SUBDIR)).unwrap().count(),
-            1
-        );
+        assert_eq!(std::fs::read_dir(tmp.0.join(NAMED_SUBDIR)).unwrap().count(), 1);
     }
     let current = read_named_manifest(&tmp.0).unwrap().unwrap();
     assert_eq!(current.next_slot, 32);
@@ -653,10 +619,7 @@ fn churn_folds_named_manifest_history_without_reusing_slots() {
     graph.close().unwrap();
     let mut graph = Graph::open(&tmp.0).unwrap();
     assert_eq!(state(&graph), final_state);
-    commit(
-        &mut graph,
-        &[TxnOp::Drop(name.clone()), TxnOp::Create(name.clone())],
-    );
+    commit(&mut graph, &[TxnOp::Drop(name.clone()), TxnOp::Create(name.clone())]);
     graph.close().unwrap();
     let current = read_named_manifest(&tmp.0).unwrap().unwrap();
     assert_eq!(current.entries, [(32, name)]);
@@ -671,8 +634,7 @@ fn unwritable_manifest_can_be_replaced_on_checkpoint_and_repair() {
     let dir = &tmp.0;
     let (mut graph, mut model) = seed(dir);
     let path = dir.join(NAMED_MANIFEST);
-    let mode =
-        |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
+    let mode = |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
     let deny_write = || {
         mode(0o420); // Owner can read, only group can write.
         assert!(!path.metadata().unwrap().permissions().readonly());
@@ -768,10 +730,7 @@ fn compact_child_logs_require_write_access_at_writable_open() {
                 1,
                 "writable replay must open {path:?} for writing"
             );
-            assert!(
-                matches!(result, Err(e) if e.kind() == PermissionDenied),
-                "{path:?}"
-            );
+            assert!(matches!(result, Err(e) if e.kind() == PermissionDenied), "{path:?}");
             if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
                 assert!(
                     matches!(Graph::open_with_slots(dir), Err(e) if e.kind() == PermissionDenied)
@@ -922,16 +881,10 @@ fn clean_full_image_compacts_eligible_descendants() {
     graph.decompress_indexes();
     graph.compact().unwrap();
     assert!(full.join("dict-meta.bin").is_file());
-    assert_eq!(
-        read_marker(&nested).unwrap().unwrap().base,
-        ChildBase::Packed
-    );
+    assert_eq!(read_marker(&nested).unwrap().unwrap().base, ChildBase::Packed);
     assert!(!nested.join("dict-meta.bin").exists());
     for (path, before) in original_perms {
-        assert!(
-            std::fs::read(&path).unwrap() == before,
-            "{path:?} was re-encoded"
-        );
+        assert!(std::fs::read(&path).unwrap() == before, "{path:?} was re-encoded");
     }
 
     graph.close().unwrap();
@@ -942,33 +895,22 @@ fn clean_full_image_compacts_eligible_descendants() {
     assert_eq!(child.named[0].1.id_of(&name(10)), Some(original_id));
     fault::fail_when(|step, _| step == "create");
     reopened.compact().unwrap();
-    assert_eq!(
-        fault::disarm(),
-        0,
-        "a second clean compaction should skip the swap"
-    );
+    assert_eq!(fault::disarm(), 0, "a second clean compaction should skip the swap");
 }
 
 #[test]
 fn compaction_keeps_small_children_packed_with_stable_ids() {
     let tmp = TempDir::new();
     let (mut graph, mut model) = seed(&tmp.0);
-    commit(
-        &mut graph,
-        &resolve(&mut model, &[(0, 4, 2), (0, 4, 1), (0, 2, 3)]),
-    );
+    commit(&mut graph, &resolve(&mut model, &[(0, 4, 2), (0, 4, 1), (0, 2, 3)]));
     // Keep an unused dictionary entry, a non-IRI object and a nested graph.
     let index = graph.named_graph_index(&name(4)).unwrap();
     let child = &mut graph.named[index].1;
     child.apply_delta(&[], &[triple(2)]).unwrap();
     let other = [name(11), name(102), Term::Literal(oxrdf::Literal::from(42))];
-    child
-        .apply_delta(std::slice::from_ref(&other), &[])
-        .unwrap();
+    child.apply_delta(std::slice::from_ref(&other), &[]).unwrap();
     child.ensure_named(&name(8)).unwrap();
-    let dict_before: Vec<_> = (1..=child.dict.len() as Id)
-        .map(|id| child.dict.term(id))
-        .collect();
+    let dict_before: Vec<_> = (1..=child.dict.len() as Id).map(|id| child.dict.term(id)).collect();
     let before = state(&graph);
 
     graph.compact().unwrap();
@@ -989,20 +931,9 @@ fn compaction_keeps_small_children_packed_with_stable_ids() {
     assert_eq!(state(&graph), before);
     let index = graph.named_graph_index(&name(4)).unwrap();
     let child = &mut graph.named[index].1;
-    assert_eq!(
-        dict_before,
-        (1..=child.dict.len() as Id)
-            .map(|id| child.dict.term(id))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(dict_before, (1..=child.dict.len() as Id).map(|id| child.dict.term(id)).collect::<Vec<_>>());
     assert!(child.named_graph_index(&name(8)).is_some());
-    commit(
-        child,
-        &[TxnOp::Insert {
-            slot: None,
-            triple: triple(4),
-        }],
-    );
+    commit(child, &[TxnOp::Insert { slot: None, triple: triple(4) }]);
     let after = state(&graph);
     graph.close().unwrap();
     assert_eq!(state(&Graph::open(&tmp.0).unwrap()), after);
@@ -1020,21 +951,12 @@ fn compaction_falls_back_for_large_children_and_fresh_saves_use_full_bases() {
     graph.named[0].1.apply_delta(&[large], &[]).unwrap();
     graph.compact().unwrap();
     let named_dir = tmp.0.join(NAMED_SUBDIR);
-    assert_eq!(
-        read_marker(&named_dir.join("0")).unwrap().unwrap().base,
-        ChildBase::Full
-    );
-    assert_eq!(
-        read_marker(&named_dir.join("1")).unwrap().unwrap().base,
-        ChildBase::Packed
-    );
+    assert_eq!(read_marker(&named_dir.join("0")).unwrap().unwrap().base, ChildBase::Full);
+    assert_eq!(read_marker(&named_dir.join("1")).unwrap().unwrap().base, ChildBase::Packed);
     let backup = TempDir::new();
     graph.save(&backup.0).unwrap();
     let copy_dir = backup.0.join(NAMED_SUBDIR);
-    assert_eq!(
-        read_marker(&copy_dir.join("1")).unwrap().unwrap().base,
-        ChildBase::Full
-    );
+    assert_eq!(read_marker(&copy_dir.join("1")).unwrap().unwrap().base, ChildBase::Full);
     assert_eq!(state(&Graph::open(&backup.0).unwrap()), state(&graph));
 }
 

@@ -1,11 +1,11 @@
 //! Bounded RDF ingestion with streaming or bulk admission before exposing a graph.
 use crate::dict::{Dict, Id, NO_ID};
 use crate::meter::{Dim, Ledger, LoadError, TermRef};
+#[cfg(any(feature = "jsonld", feature = "untrusted-rdf"))]
+use sparq_jsonld::rdf_text::TextBudget;
 use crate::Graph;
 use oxrdf::{GraphName, Term};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
-#[cfg(any(feature = "jsonld", feature = "untrusted-rdf"))]
-use sparq_jsonld::rdf_text::TextBudget;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -157,16 +157,7 @@ fn load_counted(
         let (serial, parallel) = paths.get();
         paths.set((serial + 1, parallel));
     });
-    let (groups, _) = load_serial_parts(
-        text,
-        0,
-        format,
-        base,
-        dataset,
-        ledger,
-        HashMap::new(),
-        budget,
-    )?;
+    let (groups, _) = load_serial_parts(text, 0, format, base, dataset, ledger, HashMap::new(), budget)?;
     finish_serial(groups, ledger)
 }
 
@@ -183,11 +174,7 @@ pub(crate) struct SharedTerm {
 
 impl SharedTerm {
     pub(crate) fn new(term: Term) -> Self {
-        Self {
-            term,
-            id: Cell::new(None),
-            group: Cell::new(None),
-        }
+        Self { term, id: Cell::new(None), group: Cell::new(None) }
     }
 
     /// Its id in the dictionary of group `slot`, which `find` looks up unless it is known.
@@ -357,11 +344,7 @@ fn load_serial_parts(
         Ok(())
     };
     let mut push = |(terms, name): Row| {
-        push_ref(
-            terms.map(SharedTerm::new).each_ref(),
-            name.map(Cow::Owned),
-            None,
-        )
+        push_ref(terms.map(SharedTerm::new).each_ref(), name.map(Cow::Owned), None)
     };
     macro_rules! with_base {
         ($parser:expr) => {
@@ -459,13 +442,9 @@ fn load_serial_parts(
         #[cfg(feature = "jsonld")]
         _ if crate::is_jsonld_format(format) => {
             crate::jsonld::for_each_quad(text, base, |terms, name| {
-                push_ref(
-                    terms,
-                    name.map(|name| Cow::Borrowed(&name.term)),
-                    name.map(|name| &name.group),
-                )
+                push_ref(terms, name.map(|name| Cow::Borrowed(&name.term)), name.map(|name| &name.group))
             })?
-            .map_err(LoadError::Parse)?
+                .map_err(LoadError::Parse)?
         }
         #[cfg(feature = "rdfxml")]
         _ if crate::is_rdfxml_format(format) => {
@@ -756,9 +735,7 @@ mod tests {
             let blank = |row: String| {
                 let mut parts = row.split("BlankNode(");
                 let first = parts.next().unwrap().to_string();
-                parts.fold(first, |row, part| {
-                    row + "_" + part.split_once(')').map_or("", |p| p.1)
-                })
+                parts.fold(first, |row, part| row + "_" + part.split_once(')').map_or("", |p| p.1))
             };
             let mut rows: Vec<_> = snapshot(graph).into_iter().map(blank).collect();
             rows.sort();
@@ -766,32 +743,20 @@ mod tests {
         };
         let ordinary = Graph::load_str_with_base(doc, "jsonld", "http://e/d").unwrap();
         let mut ledger = Ledger::new(Limits::default());
-        let metered =
-            Graph::load_metered_with_base(doc, "jsonld", "http://e/d", &mut ledger).unwrap();
+        let metered = Graph::load_metered_with_base(doc, "jsonld", "http://e/d", &mut ledger).unwrap();
         assert_eq!(shape(&metered), shape(&ordinary));
         assert_eq!(ledger.spent(Dim::Facts), ordinary.len());
 
-        let doc = doc
-            .replace("\"s\"", "\"urn:s\"")
-            .replace("\"o\"", "\"urn:o\"");
-        let metered =
-            Graph::load_metered(&doc, "jsonld", &mut Ledger::new(Limits::default())).unwrap();
+        let doc = doc.replace("\"s\"", "\"urn:s\"").replace("\"o\"", "\"urn:o\"");
+        let metered = Graph::load_metered(&doc, "jsonld", &mut Ledger::new(Limits::default())).unwrap();
         assert_eq!(metered.named().len(), 1);
-        assert_eq!(
-            metered.len(),
-            Graph::load_dataset(&doc, "jsonld").unwrap().len()
-        );
+        assert_eq!(metered.len(), Graph::load_dataset(&doc, "jsonld").unwrap().len());
 
-        let error = |doc: &str| {
-            Graph::load_metered(doc, "jsonld", &mut Ledger::new(Limits::default())).err()
-        };
+        let error = |doc: &str| Graph::load_metered(doc, "jsonld", &mut Ledger::new(Limits::default())).err();
         let ordinary = Graph::load_dataset("{", "jsonld").err().unwrap();
         assert!(matches!(error("{"), Some(LoadError::Parse(e)) if e == ordinary));
         for facts in [0, 3] {
-            let mut ledger = Ledger::new(Limits {
-                facts,
-                ..Limits::default()
-            });
+            let mut ledger = Ledger::new(Limits { facts, ..Limits::default() });
             let refused = Graph::load_metered(&doc, "jsonld", &mut ledger);
             assert!(matches!(refused, Err(LoadError::Ledger(e)) if e.dim == Dim::Facts));
             assert_eq!(ledger.spent(Dim::Facts), facts);
@@ -822,10 +787,7 @@ mod tests {
         });
         assert_eq!((read, quads), (Ok(Ok(())), n));
 
-        let mut ledger = Ledger::new(Limits {
-            bytes: 10 * long.len(),
-            ..Limits::default()
-        });
+        let mut ledger = Ledger::new(Limits { bytes: 10 * long.len(), ..Limits::default() });
         let refused = Graph::load_metered(&doc, "jsonld", &mut ledger);
         assert!(matches!(refused, Err(LoadError::Ledger(e)) if e.dim == Dim::Bytes));
         assert!(ledger.spent(Dim::Facts) < 10);
@@ -1312,34 +1274,19 @@ mod tests {
         let refuse = |text: &str, format: &str| {
             let mut ledger = Ledger::new(Limits::default());
             match Graph::load_metered(text, format, &mut ledger) {
-                Err(LoadError::Parse(error)) => {
-                    assert!(crate::untrusted::is_limit(&error), "{format}: {error}")
-                }
+                Err(LoadError::Parse(error)) => assert!(crate::untrusted::is_limit(&error), "{format}: {error}"),
                 other => panic!("{format}: {:?}", other.map(|graph| graph.len())),
             }
             let mut ledger = Ledger::new(Limits::default());
             ledger.open_document();
-            assert!(
-                Graph::load_metered_with_base(text, format, "http://ex/", &mut ledger).is_err()
-            );
+            assert!(Graph::load_metered_with_base(text, format, "http://ex/", &mut ledger).is_err());
         };
-        let nested = format!(
-            "{}<http://ex/o>{} .",
-            "<http://ex/s> <http://ex/p> <<( ".repeat(20_000) + "<http://ex/s> <http://ex/p> ",
-            " )>>".repeat(20_000)
-        );
+        let nested = format!("{}<http://ex/o>{} .", "<http://ex/s> <http://ex/p> <<( ".repeat(20_000) + "<http://ex/s> <http://ex/p> ", " )>>".repeat(20_000));
         for format in ["ntriples", "nquads", "turtle", "trig"] {
             refuse(&nested, format);
         }
         #[cfg(feature = "jsonld")]
-        refuse(
-            &format!(
-                "{}1{}",
-                "{\"http://ex/p\":".repeat(20_000),
-                "}".repeat(20_000)
-            ),
-            "jsonld",
-        );
+        refuse(&format!("{}1{}", "{\"http://ex/p\":".repeat(20_000), "}".repeat(20_000)), "jsonld");
         #[cfg(feature = "rdfxml")]
         refuse(
             &format!(

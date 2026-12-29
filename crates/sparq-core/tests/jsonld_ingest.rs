@@ -20,17 +20,9 @@ fn load(doc: &str) -> BTreeSet<String> {
 }
 
 fn error(doc: &str) -> String {
-    let error = Graph::load_str(doc, "jsonld")
-        .err()
-        .expect("the document is refused");
-    assert_eq!(
-        Graph::load_dataset(doc, "jsonld").err(),
-        Some(error.clone())
-    );
-    assert_eq!(
-        Graph::load_str_with_base(doc, "jsonld", "urn:base").err(),
-        Some(error.clone())
-    );
+    let error = Graph::load_str(doc, "jsonld").err().expect("the document is refused");
+    assert_eq!(Graph::load_dataset(doc, "jsonld").err(), Some(error.clone()));
+    assert_eq!(Graph::load_str_with_base(doc, "jsonld", "urn:base").err(), Some(error.clone()));
     error
 }
 
@@ -64,10 +56,7 @@ fn literals_keep_their_datatype_language_and_direction() {
 fn blank_nodes_keep_valid_labels_and_get_new_ones_otherwise() {
     let doc = r#"[{"@id":"_:a","urn:p":{"@id":"_:not a label"}},
                   {"@id":"_:not a label","urn:q":{"urn:r":1}}]"#;
-    let (first, second) = (
-        Graph::load_str(doc, "jsonld"),
-        Graph::load_str(doc, "jsonld"),
-    );
+    let (first, second) = (Graph::load_str(doc, "jsonld"), Graph::load_str(doc, "jsonld"));
     let blanks = |graph: Result<Graph, String>| -> BTreeSet<String> {
         let graph = graph.unwrap();
         assert_eq!(graph.len(), 3);
@@ -84,11 +73,7 @@ fn blank_nodes_keep_valid_labels_and_get_new_ones_otherwise() {
             .collect()
     };
     let (first, second) = (blanks(first), blanks(second));
-    assert_eq!(
-        first.len(),
-        3,
-        "both uses of an invalid label are one node: {first:?}"
-    );
+    assert_eq!(first.len(), 3, "both uses of an invalid label are one node: {first:?}");
     assert_eq!(
         first.intersection(&second).collect::<Vec<_>>(),
         ["a"],
@@ -102,29 +87,12 @@ fn a_dataset_keeps_its_graphs_apart() {
                   {"@id":"urn:g1","@graph":{"@id":"urn:s","urn:p":"in g1"},"urn:q":"default"},
                   {"@id":"urn:g2","@graph":{"@id":"urn:t","urn:p":"in g2"}}]"#;
     let dataset = Graph::load_dataset(doc, "jsonld").unwrap();
-    assert_eq!(
-        triples(&dataset),
-        [r#"<urn:g1> <urn:q> "default""#.to_string()].into()
-    );
-    let named: Vec<_> = dataset
-        .named()
-        .iter()
-        .map(|(n, g)| (n.to_string(), g.len()))
-        .collect();
-    assert_eq!(
-        named,
-        [("<urn:g2>".to_string(), 3), ("<urn:g1>".to_string(), 1)]
-    );
+    assert_eq!(triples(&dataset), [r#"<urn:g1> <urn:q> "default""#.to_string()].into());
+    let named: Vec<_> = dataset.named().iter().map(|(n, g)| (n.to_string(), g.len())).collect();
+    assert_eq!(named, [("<urn:g2>".to_string(), 3), ("<urn:g1>".to_string(), 1)]);
     let g1 = &dataset.named()[1].1;
-    assert_eq!(
-        triples(g1),
-        [r#"<urn:s> <urn:p> "in g1""#.to_string()].into()
-    );
-    assert_eq!(
-        g1.dict().len(),
-        3,
-        "a graph's dictionary holds its own terms only"
-    );
+    assert_eq!(triples(g1), [r#"<urn:s> <urn:p> "in g1""#.to_string()].into());
+    assert_eq!(g1.dict().len(), 3, "a graph's dictionary holds its own terms only");
     assert_eq!(load(doc).len(), 5, "load_str folds the graphs");
 }
 
@@ -134,22 +102,14 @@ fn invalid_documents_are_errors() {
         ("{ not json", "expected"),
         (r#"{"@id":1}"#, "invalid @id value"),
         (r#"{"@context":"urn:c"}"#, "urn:c"),
-        (
-            r#"{"@context":{"a":"b:x","b":"a:x"}}"#,
-            "cyclic IRI mapping",
-        ),
+        (r#"{"@context":{"a":"b:x","b":"a:x"}}"#, "cyclic IRI mapping"),
     ] {
         let error = error(doc);
         assert!(error.contains(expected), "{doc}: {error}");
     }
-    let error = Graph::load_str_with_base("{}", "jsonld", "not an IRI")
-        .err()
-        .unwrap();
+    let error = Graph::load_str_with_base("{}", "jsonld", "not an IRI").err().unwrap();
     assert!(error.contains("invalid base IRI"), "{error}");
-    assert_eq!(
-        Graph::load_dataset_with_base("{}", "jsonld", "not an IRI").err(),
-        Some(error)
-    );
+    assert_eq!(Graph::load_dataset_with_base("{}", "jsonld", "not an IRI").err(), Some(error));
 }
 
 #[test]
@@ -171,20 +131,16 @@ fn a_byte_order_mark_is_skipped() {
 /// Nesting and definition chains have a limit of their own, on a thread's default stack.
 #[test]
 fn nesting_and_chains_of_definitions_are_limited() {
-    let nested = |depth: usize| format!("{}1{}", r#"{"urn:p":"#.repeat(depth), "}".repeat(depth));
+    let nested = |depth: usize| {
+        format!("{}1{}", r#"{"urn:p":"#.repeat(depth), "}".repeat(depth))
+    };
     assert_eq!(load(&nested(60)).len(), 60);
     let lists = |depth: usize| {
-        format!(
-            r#"{{"urn:p":{}{}}}"#,
-            r#"{"@list":["#.repeat(depth),
-            "]}".repeat(depth)
-        )
+        format!(r#"{{"urn:p":{}{}}}"#, r#"{"@list":["#.repeat(depth), "]}".repeat(depth))
     };
     load(&lists(30));
     let chain = |links: usize| {
-        let terms: String = (0..links)
-            .map(|i| format!(r#""t{i}":"t{}:x","#, i + 1))
-            .collect();
+        let terms: String = (0..links).map(|i| format!(r#""t{i}":"t{}:x","#, i + 1)).collect();
         format!(r#"{{"@context":{{{terms}"t{links}":"urn:"}},"t0":1}}"#)
     };
     assert_eq!(load(&chain(20)).len(), 1);
@@ -200,8 +156,7 @@ fn nesting_and_chains_of_definitions_are_limited() {
 #[test]
 fn many_embedded_contexts_load() {
     let context: String = (0..60).map(|i| format!(r#""t{i}":"urn:t{i}","#)).collect();
-    let node =
-        |i: usize| format!(r#"{{"@context":{{{context}"p":"urn:p"}},"@id":"urn:{i}","p":{i}}}"#);
+    let node = |i: usize| format!(r#"{{"@context":{{{context}"p":"urn:p"}},"@id":"urn:{i}","p":{i}}}"#);
     let n = 80_000;
     let doc = format!("[{}]", (0..n).map(node).collect::<Vec<_>>().join(","));
     assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), n);
@@ -211,9 +166,7 @@ fn many_embedded_contexts_load() {
 #[test]
 fn repeated_contexts_load() {
     let terms = |prefix: &str| -> String {
-        (0..600)
-            .map(|i| format!(r#""{prefix}{i}":"urn:{prefix}:{i}","#))
-            .collect()
+        (0..600).map(|i| format!(r#""{prefix}{i}":"urn:{prefix}:{i}","#)).collect()
     };
     let (outer, inner) = (terms("o"), terms("i"));
     let n = 20_000;
@@ -223,29 +176,13 @@ fn repeated_contexts_load() {
     };
     let typed = nodes(&|i| format!(r#"{{"@id":"urn:{i}","@type":"T","p":{i}}}"#));
     let valued = nodes(&|i| format!(r#"{{"@id":"urn:{i}","p":{i}}}"#));
-    let embedded =
-        nodes(&|i| format!(r#"{{"@context":{{"@language":"en"}},"@id":"urn:{i}","o1":"{i}"}}"#));
+    let embedded = nodes(&|i| format!(r#"{{"@context":{{"@language":"en"}},"@id":"urn:{i}","o1":"{i}"}}"#));
     let own = nodes(&|i| format!(r#"{{"@context":{{"@base":"urn:{i}"}},"@id":"","o1":{i}}}"#));
     for (doc, triples) in [
-        (
-            format!(r#"{{"@context":{},"@graph":[{typed}]}}"#, scoped("T")),
-            2 * n,
-        ),
-        (
-            format!(
-                r#"{{"@context":{},"@id":"urn:s","v":[{valued}]}}"#,
-                scoped("v")
-            ),
-            2 * n,
-        ),
-        (
-            format!(r#"{{"@context":{{{outer}"p":"urn:p"}},"@graph":[{embedded}]}}"#),
-            n,
-        ),
-        (
-            format!(r#"{{"@context":{{{outer}"p":"urn:p"}},"@graph":[{own}]}}"#),
-            n,
-        ),
+        (format!(r#"{{"@context":{},"@graph":[{typed}]}}"#, scoped("T")), 2 * n),
+        (format!(r#"{{"@context":{},"@id":"urn:s","v":[{valued}]}}"#, scoped("v")), 2 * n),
+        (format!(r#"{{"@context":{{{outer}"p":"urn:p"}},"@graph":[{embedded}]}}"#), n),
+        (format!(r#"{{"@context":{{{outer}"p":"urn:p"}},"@graph":[{own}]}}"#), n),
     ] {
         assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), triples);
     }
@@ -272,17 +209,11 @@ fn wide_documents_load() {
             members.join(",")
         )
     };
-    let plain = doc(&|i| format!(r#""t{i}":"p:{i}""#), &|i| {
-        format!(r#""t{i}":1"#)
-    });
+    let plain = doc(&|i| format!(r#""t{i}":"p:{i}""#), &|i| format!(r#""t{i}":1"#));
     assert_eq!(load(&plain).len(), n + 1);
-    let types = doc(&|i| format!(r#""t{i}":"@type""#), &|i| {
-        format!(r#""t{i}":"urn:{i}""#)
-    });
+    let types = doc(&|i| format!(r#""t{i}":"@type""#), &|i| format!(r#""t{i}":"urn:{i}""#));
     assert_eq!(load(&types).len(), n + 1);
-    let nests = doc(&|i| format!(r#""t{i}":"@nest""#), &|i| {
-        format!(r#""t{i}":{{"p:{i}":1}}"#)
-    });
+    let nests = doc(&|i| format!(r#""t{i}":"@nest""#), &|i| format!(r#""t{i}":{{"p:{i}":1}}"#));
     assert_eq!(load(&nests).len(), n + 1);
 }
 
@@ -301,14 +232,8 @@ fn expansion_far_beyond_the_document_is_refused() {
     let keys: Vec<_> = (0..40_000).map(|i| format!(r#""k{i}":null"#)).collect();
     let nodes = vec![r#"{"@id":"a"}"#; 40_000].join(",");
     for doc in [
-        format!(
-            r#"{{"@context":{{"@vocab":"urn:{long}"}},{}}}"#,
-            keys.join(",")
-        ),
-        format!(
-            r#"{{"@context":{{"@vocab":"urn:{long}"}},"@nest":{{{}}}}}"#,
-            keys.join(",")
-        ),
+        format!(r#"{{"@context":{{"@vocab":"urn:{long}"}},{}}}"#, keys.join(",")),
+        format!(r#"{{"@context":{{"@vocab":"urn:{long}"}},"@nest":{{{}}}}}"#, keys.join(",")),
         format!(r#"{{"@context":{{"@base":"http://e/{long}/"}},"@graph":[{nodes}]}}"#),
     ] {
         let error = error(&doc);
@@ -322,48 +247,21 @@ fn long_iris_in_contexts_are_limited() {
     let n = 20_000;
     let repeat = |item: &str| vec![item; n].join(",");
     let long = "v/".repeat(100_000);
-    let terms = |value: &str| {
-        (0..n)
-            .map(|i| format!(r#""t{i}":{value}"#))
-            .collect::<Vec<_>>()
-            .join(",")
-    };
-    let chain: Vec<_> = (1..60)
-        .map(|i| {
-            format!(
-                r#""t{i}":{{"@id":"t{}:{}","@prefix":true}}"#,
-                i - 1,
-                "y".repeat(9_000)
-            )
-        })
-        .collect();
+    let terms = |value: &str| (0..n).map(|i| format!(r#""t{i}":{value}"#)).collect::<Vec<_>>().join(",");
+    let chain: Vec<_> =
+        (1..60).map(|i| format!(r#""t{i}":{{"@id":"t{}:{}","@prefix":true}}"#, i - 1, "y".repeat(9_000))).collect();
     let chained = |i: usize| format!(r#""u{i}":"t59:a""#);
     let chained: Vec<_> = (0..n).map(chained).collect();
     for context in [
-        format!(
-            r#"[{{"@base":"http://e/{long}"}},{}]"#,
-            repeat(r#"{"@base":"a/"}"#)
-        ),
-        format!(
-            r#"[{{"@vocab":"http://e/{long}"}},{}]"#,
-            repeat(r#"{"@vocab":"a"}"#)
-        ),
+        format!(r#"[{{"@base":"http://e/{long}"}},{}]"#, repeat(r#"{"@base":"a/"}"#)),
+        format!(r#"[{{"@vocab":"http://e/{long}"}},{}]"#, repeat(r#"{"@vocab":"a"}"#)),
         format!(r#"{{"@vocab":"urn:{long}",{}}}"#, terms(r#""b""#)),
         format!(r#"{{"@vocab":"urn:{long}",{}}}"#, terms("{}")),
         format!(r#"{{"p":"urn:{long}",{}}}"#, terms(r#""p:b""#)),
-        format!(
-            r#"{{"p":"urn:{long}",{}}}"#,
-            terms(r#"{"@id":"urn:x","@type":"p:b"}"#)
-        ),
-        format!(
-            r#"{{"t0":{{"@id":"urn:","@prefix":true}},{},{}}}"#,
-            chain.join(","),
-            chained.join(",")
-        ),
+        format!(r#"{{"p":"urn:{long}",{}}}"#, terms(r#"{"@id":"urn:x","@type":"p:b"}"#)),
+        format!(r#"{{"t0":{{"@id":"urn:","@prefix":true}},{},{}}}"#, chain.join(","), chained.join(",")),
     ] {
-        let error = error(&format!(
-            r#"{{"@context":{context},"@id":"urn:s","urn:p":1}}"#
-        ));
+        let error = error(&format!(r#"{{"@context":{context},"@id":"urn:s","urn:p":1}}"#));
         assert!(error.contains("work budget"), "{error}");
     }
     for (base, reference) in [
@@ -386,10 +284,7 @@ fn nested_scoped_contexts_load() {
     for _ in 0..30 {
         context = format!(r#"{{"t":{{"@id":"urn:t","@context":{context}}}}}"#);
     }
-    assert_eq!(
-        load(&format!(r#"{{"@context":{context},"@id":"urn:s","t":1}}"#)).len(),
-        1
-    );
+    assert_eq!(load(&format!(r#"{{"@context":{context},"@id":"urn:s","t":1}}"#)).len(), 1);
 }
 
 /// Items that name the same context need it, and its size counts, only once.
@@ -402,17 +297,11 @@ fn a_context_named_by_many_items_is_loaded_once() {
             Ok(RemoteDocument::new(self.0.as_str(), url))
         }
     }
-    let terms: String = (0..600)
-        .map(|i| format!(r#""t{i}":"urn:t:{i}","#))
-        .collect();
-    let loader = Counting(
-        format!(r#"{{"@context":{{{terms}"p":"urn:p"}}}}"#),
-        Cell::new(0),
-    );
+    let terms: String = (0..600).map(|i| format!(r#""t{i}":"urn:t:{i}","#)).collect();
+    let loader = Counting(format!(r#"{{"@context":{{{terms}"p":"urn:p"}}}}"#), Cell::new(0));
     let n = 20_000;
     let plain = |i: usize| format!(r#"{{"@context":"urn:c","@id":"urn:{i}","p":{i}}}"#);
-    let based =
-        |i: usize| format!(r#"{{"@context":["urn:c",{{"@base":"urn:{i}"}}],"@id":"","p":{i}}}"#);
+    let based = |i: usize| format!(r#"{{"@context":["urn:c",{{"@base":"urn:{i}"}}],"@id":"","p":{i}}}"#);
     for item in [&plain as &dyn Fn(usize) -> String, &based] {
         loader.1.set(0);
         let doc = format!("[{}]", (0..n).map(item).collect::<Vec<_>>().join(","));
@@ -421,12 +310,9 @@ fn a_context_named_by_many_items_is_loaded_once() {
     }
 
     // Here each item applies it to another context.
-    let after =
-        |i: usize| format!(r#"{{"@context":[{{"@base":"urn:{i}"}},"urn:c"],"@id":"","p":{i}}}"#);
+    let after = |i: usize| format!(r#"{{"@context":[{{"@base":"urn:{i}"}},"urn:c"],"@id":"","p":{i}}}"#);
     let import = |i: usize| {
-        format!(
-            r#"{{"@context":[{{"@base":"urn:{i}"}},{{"@version":1.1,"@import":"urn:c"}}],"@id":"","p":{i}}}"#
-        )
+        format!(r#"{{"@context":[{{"@base":"urn:{i}"}},{{"@version":1.1,"@import":"urn:c"}}],"@id":"","p":{i}}}"#)
     };
     for item in [&after as &dyn Fn(usize) -> String, &import] {
         loader.1.set(0);
@@ -458,9 +344,7 @@ fn a_loader_supplies_contexts_by_url() {
         load("urn:c", &One).unwrap(),
         ["<http://ex/d/s> <urn:p> <http://ex/d/o>".to_string()].into()
     );
-    assert!(load("urn:other", &One)
-        .unwrap_err()
-        .contains("no urn:other"));
+    assert!(load("urn:other", &One).unwrap_err().contains("no urn:other"));
     assert!(load("urn:c", &NoopLoader).is_err());
     // The document itself is not loaded by URL.
     let string = Graph::load_jsonld_with_loader(r#""urn:c""#, None, &One);
@@ -473,10 +357,7 @@ fn a_dataset_of_more_graphs_than_its_size_allows_is_refused() {
     let dataset = |n: usize| {
         let entries = vec![r#"{"p":1}"#; n].join(",");
         let context = r#"{"p":{"@id":"urn:p","@container":"@graph"}}"#;
-        Graph::load_dataset(
-            &format!(r#"{{"@context":{context},"p":[{entries}]}}"#),
-            "jsonld",
-        )
+        Graph::load_dataset(&format!(r#"{{"@context":{context},"p":[{entries}]}}"#), "jsonld")
     };
     assert_eq!(dataset(1_000).unwrap().named().len(), 1_000);
     let error = dataset(230_000).err().unwrap();
@@ -493,8 +374,7 @@ fn nesting_ends_with_an_error() {
         fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
             let i: usize = url.strip_prefix("urn:c").unwrap().parse().unwrap();
             let next = i + 1;
-            let context =
-                format!(r#"{{"@context":{{"t{i}":{{"@id":"urn:t","@context":"urn:c{next}"}}}}}}"#);
+            let context = format!(r#"{{"@context":{{"t{i}":{{"@id":"urn:t","@context":"urn:c{next}"}}}}}}"#);
             Ok(RemoteDocument::new(context, url))
         }
     }
@@ -512,53 +392,31 @@ fn nesting_ends_with_an_error() {
         assert!(sparq_jsonld::untrusted::is_limit(&error), "{error}");
     };
     // An unoptimised build takes several times the stack.
-    std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(run)
-        .unwrap()
-        .join()
-        .unwrap();
+    std::thread::Builder::new().stack_size(16 << 20).spawn(run).unwrap().join().unwrap();
 }
 
 /// Items can each add a term of their own to a large context.
 #[test]
 fn a_large_context_that_many_items_add_to_loads() {
-    let terms: String = (0..2_000)
-        .map(|i| format!(r#""t{i}":"urn:t:{i}","#))
-        .collect();
+    let terms: String = (0..2_000).map(|i| format!(r#""t{i}":"urn:t:{i}","#)).collect();
     let item = |i: usize| {
         let text = "x".repeat(250);
-        format!(
-            r#"{{"@context":{{"own{i}":"urn:own:{i}"}},"@id":"urn:{i}","own{i}":"{text}","p":"{text}"}}"#
-        )
+        format!(r#"{{"@context":{{"own{i}":"urn:own:{i}"}},"@id":"urn:{i}","own{i}":"{text}","p":"{text}"}}"#)
     };
     let n = 3_000;
     let items = (0..n).map(item).collect::<Vec<_>>().join(",");
-    assert_eq!(
-        load(&format!(
-            r#"{{"@context":{{{terms}"p":"urn:p"}},"@graph":[{items}]}}"#
-        ))
-        .len(),
-        2 * n
-    );
+    assert_eq!(load(&format!(r#"{{"@context":{{{terms}"p":"urn:p"}},"@graph":[{items}]}}"#)).len(), 2 * n);
 }
 
 /// Small items can each apply the large context of a term to a context of their own.
 #[test]
 fn a_large_scoped_context_applies_to_many_small_items() {
-    let terms: String = (0..2_700)
-        .map(|i| format!(r#""term{i}":"urn:t:{i}","#))
-        .collect();
+    let terms: String = (0..2_700).map(|i| format!(r#""term{i}":"urn:t:{i}","#)).collect();
     let item = |i: usize| {
-        format!(
-            r#"{{"@context":{{"@base":"http://e/{i}/"}},"@id":"x","about":{{"term1":"hello","term2":{i}}}}}"#
-        )
+        format!(r#"{{"@context":{{"@base":"http://e/{i}/"}},"@id":"x","about":{{"term1":"hello","term2":{i}}}}}"#)
     };
     let n = 300;
     let items = (0..n).map(item).collect::<Vec<_>>().join(",");
     let context = format!(r#"{{"about":{{"@id":"urn:about","@context":{{{terms}"p":"urn:p"}}}}}}"#);
-    assert_eq!(
-        load(&format!(r#"{{"@context":{context},"@graph":[{items}]}}"#)).len(),
-        3 * n
-    );
+    assert_eq!(load(&format!(r#"{{"@context":{context},"@graph":[{items}]}}"#)).len(), 3 * n);
 }

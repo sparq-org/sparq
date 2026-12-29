@@ -223,9 +223,7 @@ fn graph_key(b: &[u8], i: usize) -> Result<GraphKey, String> {
             let j = blank_label(b, start).map_err(as_nquads_err)?;
             Ok(GraphKey::Blank(str_of(&b[start..j]).to_owned()))
         }
-        _ => Err(format!(
-            "N-Quads: graph name must be an IRI or blank node at byte {i}"
-        )),
+        _ => Err(format!("N-Quads: graph name must be an IRI or blank node at byte {i}")),
     }
 }
 
@@ -297,9 +295,7 @@ fn span_triple_term(b: &[u8], i: usize, depth: usize) -> Result<usize, String> {
     if b.get(j) == Some(&b')') && b.get(j + 1) == Some(&b'>') && b.get(j + 2) == Some(&b'>') {
         Ok(j + 3)
     } else {
-        Err(format!(
-            "N-Quads: expected ')>>' closing triple term at byte {j}"
-        ))
+        Err(format!("N-Quads: expected ')>>' closing triple term at byte {j}"))
     }
 }
 
@@ -406,7 +402,8 @@ pub fn parse_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, String
             if cache_s_id != NO_ID
                 && s_after <= n
                 && bytes[s_start..s_after] == cache_s_buf[..cache_s_len]
-                && (s_after >= n || matches!(bytes[s_after], b' ' | b'\t' | b'\r' | b'\n'))
+                && (s_after >= n
+                    || matches!(bytes[s_after], b' ' | b'\t' | b'\r' | b'\n'))
             {
                 // Cache hit: same raw bytes → same interned id.
                 i = s_after;
@@ -437,7 +434,8 @@ pub fn parse_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, String
             if cache_p_id != NO_ID
                 && p_after <= n
                 && bytes[p_start..p_after] == cache_p_buf[..cache_p_len]
-                && (p_after >= n || matches!(bytes[p_after], b' ' | b'\t' | b'\r' | b'\n'))
+                && (p_after >= n
+                    || matches!(bytes[p_after], b' ' | b'\t' | b'\r' | b'\n'))
             {
                 i = p_after;
                 cache_p_id
@@ -535,11 +533,7 @@ fn validate_chunk_utf8(bytes: &[u8], format: &str) -> Result<(), String> {
     if let Err(e) = std::str::from_utf8(bytes) {
         // Positional `format!` args: the CodeQL `rust/unused-variable` query false-positives on
         // inline captures.
-        return Err(format!(
-            "{}: invalid UTF-8 at byte {}",
-            format,
-            e.valid_up_to()
-        ));
+        return Err(format!("{}: invalid UTF-8 at byte {}", format, e.valid_up_to()));
     }
     Ok(())
 }
@@ -635,12 +629,7 @@ fn object_term(b: &[u8], i: usize, dict: &mut Dict) -> Result<(Id, usize), Strin
 /// pathologically nested `<<( … )>>` chain returns a clean parse error at `MAX_TRIPLE_TERM_DEPTH`
 /// instead of overflowing the stack. `depth` is the number of `<<(` openers already entered above
 /// this call (0 at the top-level object position).
-fn object_term_depth(
-    b: &[u8],
-    i: usize,
-    dict: &mut Dict,
-    depth: usize,
-) -> Result<(Id, usize), String> {
+fn object_term_depth(b: &[u8], i: usize, dict: &mut Dict, depth: usize) -> Result<(Id, usize), String> {
     if b.get(i) == Some(&b'<') && b.get(i + 1) == Some(&b'<') && b.get(i + 2) == Some(&b'(') {
         triple_term(b, i, dict, depth)
     } else {
@@ -676,9 +665,7 @@ fn triple_term(b: &[u8], i: usize, dict: &mut Dict, depth: usize) -> Result<(Id,
     if b.get(j) == Some(&b')') && b.get(j + 1) == Some(&b'>') && b.get(j + 2) == Some(&b'>') {
         Ok((dict.intern_triple_ids([s, p, o]), j + 3))
     } else {
-        Err(format!(
-            "N-Triples: expected ')>>' closing triple term at byte {j}"
-        ))
+        Err(format!("N-Triples: expected ')>>' closing triple term at byte {j}"))
     }
 }
 
@@ -765,16 +752,10 @@ fn scan_string(b: &[u8], open: usize) -> Result<(usize, usize, bool, usize), Str
                 esc = true;
                 j += 2;
             }
-            _ => {
-                return Err(format!(
-                    "N-Triples: raw line break inside a string literal at byte {j}"
-                ))
-            }
+            _ => return Err(format!("N-Triples: raw line break inside a string literal at byte {j}")),
         }
     }
-    Err(format!(
-        "N-Triples: unterminated delimiter from byte {open}"
-    ))
+    Err(format!("N-Triples: unterminated delimiter from byte {open}"))
 }
 
 /// THE lexer for a `STRING_LITERAL_QUOTE` (`'"' ([^#x22#x5C#xA#xD] | ECHAR | UCHAR)* '"'`):
@@ -803,9 +784,7 @@ fn scan_delim(b: &[u8], open: usize, close: u8) -> Result<(usize, usize, bool, u
         j += 1;
     }
     if j >= b.len() {
-        return Err(format!(
-            "N-Triples: unterminated delimiter from byte {open}"
-        ));
+        return Err(format!("N-Triples: unterminated delimiter from byte {open}"));
     }
     Ok((start, j, esc, j + 1))
 }
@@ -851,9 +830,7 @@ fn scan_iri(b: &[u8], open: usize) -> Result<(usize, usize, bool, usize), String
             _ => return Err(format!("N-Triples: invalid IRI character at byte {j}")),
         }
     }
-    Err(format!(
-        "N-Triples: unterminated delimiter from byte {open}"
-    ))
+    Err(format!("N-Triples: unterminated delimiter from byte {open}"))
 }
 
 /// N-Triples / N-Quads IRIs must be absolute: the (decoded) IRI starts with a scheme
@@ -959,13 +936,8 @@ fn blank_label(b: &[u8], start: usize) -> Result<usize, String> {
             0xE0.. => 3,
             _ => 2,
         };
-        let ch = str_of(&b[j..(j + len).min(b.len())])
-            .chars()
-            .next()
-            .unwrap_or('\0');
-        if is_pn_chars_base(ch)
-            || (!first && matches!(ch, '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'))
-        {
+        let ch = str_of(&b[j..(j + len).min(b.len())]).chars().next().unwrap_or('\0');
+        if is_pn_chars_base(ch) || (!first && matches!(ch, '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')) {
             j += len;
             continue;
         }
@@ -975,9 +947,7 @@ fn blank_label(b: &[u8], start: usize) -> Result<usize, String> {
         j -= 1;
     }
     if j == start {
-        Err(format!(
-            "N-Triples: bad or empty blank node label at byte {start}"
-        ))
+        Err(format!("N-Triples: bad or empty blank node label at byte {start}"))
     } else {
         Ok(j)
     }
@@ -1083,11 +1053,7 @@ fn literal(b: &[u8], i: usize, dict: &mut Dict) -> Result<(Id, usize), String> {
             if !valid_lang_tag(raw.as_bytes()) {
                 return Err(format!("N-Triples: invalid language tag at byte {lstart}"));
             }
-            let dt = if raw.contains("--") {
-                RDF_DIR_LANG_STRING
-            } else {
-                RDF_LANG_STRING
-            };
+            let dt = if raw.contains("--") { RDF_DIR_LANG_STRING } else { RDF_LANG_STRING };
             // (sq-langcase / KamiQuasi #1119) NORMALISE the language tag to ASCII
             // lowercase, matching the oxttl/oxrdf paths (`Literal::new_language_tagged_literal`
             // lowercases via `make_ascii_lowercase`; oxttl's Turtle/N-Quads/TriG recognisers call
@@ -1153,10 +1119,7 @@ fn unescape(s: &str) -> Result<String, String> {
 fn hex(it: &mut std::str::Chars<'_>, n: usize) -> Result<char, String> {
     let mut cp = 0u32;
     for _ in 0..n {
-        let d = it
-            .next()
-            .and_then(|c| c.to_digit(16))
-            .ok_or("N-Triples: bad \\u escape")?;
+        let d = it.next().and_then(|c| c.to_digit(16)).ok_or("N-Triples: bad \\u escape")?;
         cp = cp * 16 + d;
     }
     char::from_u32(cp).ok_or_else(|| "N-Triples: invalid code point".into())
@@ -1192,21 +1155,12 @@ mod tests {
             "<http://example/s> <http://example/p> \"string\"@en- .",
         ];
         for doc in bad {
-            assert!(
-                parse_chunk(doc.as_bytes(), &mut Dict::new()).is_err(),
-                "N-Triples accepted {doc}"
-            );
+            assert!(parse_chunk(doc.as_bytes(), &mut Dict::new()).is_err(), "N-Triples accepted {doc}");
             #[cfg(feature = "parallel")]
-            assert!(
-                parse_quads_chunk(doc.as_bytes()).is_err(),
-                "N-Quads accepted {doc}"
-            );
+            assert!(parse_quads_chunk(doc.as_bytes()).is_err(), "N-Quads accepted {doc}");
         }
         #[cfg(feature = "parallel")]
-        assert!(parse_quads_chunk(
-            b"<http://example/s> <http://example/p> <http://example/o> <g>."
-        )
-        .is_err());
+        assert!(parse_quads_chunk(b"<http://example/s> <http://example/p> <http://example/o> <g>.").is_err());
     }
 
     /// #2716 review round: further grammar gaps — a label starting with U+00B7, a raw line
@@ -1244,15 +1198,9 @@ mod tests {
             "<http://example/s> <http://example/p> _:o\u{D7} .",
         ];
         for doc in bad {
-            assert!(
-                parse_chunk(doc.as_bytes(), &mut Dict::new()).is_err(),
-                "N-Triples accepted {doc:?}"
-            );
+            assert!(parse_chunk(doc.as_bytes(), &mut Dict::new()).is_err(), "N-Triples accepted {doc:?}");
             #[cfg(feature = "parallel")]
-            assert!(
-                parse_quads_chunk(doc.as_bytes()).is_err(),
-                "N-Quads accepted {doc:?}"
-            );
+            assert!(parse_quads_chunk(doc.as_bytes()).is_err(), "N-Quads accepted {doc:?}");
         }
     }
 
@@ -1488,20 +1436,14 @@ mod tests {
             points.extend([lo.saturating_sub(1), lo, hi, hi + 1]);
         }
         for cp in points {
-            let Some(c) = char::from_u32(cp) else {
-                continue;
-            };
+            let Some(c) = char::from_u32(cp) else { continue };
             // First position: PN_CHARS_U or [0-9].
             let first_ok = spec_pn_chars_u(cp) || c.is_ascii_digit();
             let doc = format!("_:{c}x <http://example/p> <http://example/o> .\n");
             let got = parse_chunk(doc.as_bytes(), &mut Dict::new()).is_ok();
             assert_eq!(got, first_ok, "first char U+{cp:04X}");
             #[cfg(feature = "parallel")]
-            assert_eq!(
-                parse_quads_chunk(doc.as_bytes()).is_ok(),
-                first_ok,
-                "N-Quads first char U+{cp:04X}"
-            );
+            assert_eq!(parse_quads_chunk(doc.as_bytes()).is_ok(), first_ok, "N-Quads first char U+{cp:04X}");
             // Middle position: PN_CHARS or '.'. A disallowed character ends the label and the
             // rest (`{c}y`) is not a term, so the document is rejected.
             let mid_ok = spec_pn_chars(cp) || c == '.';
@@ -1511,17 +1453,10 @@ mod tests {
             assert_eq!(got.is_ok(), mid_ok, "middle char U+{cp:04X}");
             if mid_ok {
                 let label = format!("x{c}y");
-                assert!(
-                    d.lookup(&Term::BlankNode(BlankNode::new_unchecked(label))) != 0,
-                    "U+{cp:04X} kept in label"
-                );
+                assert!(d.lookup(&Term::BlankNode(BlankNode::new_unchecked(label))) != 0, "U+{cp:04X} kept in label");
             }
             #[cfg(feature = "parallel")]
-            assert_eq!(
-                parse_quads_chunk(doc.as_bytes()).is_ok(),
-                mid_ok,
-                "N-Quads middle char U+{cp:04X}"
-            );
+            assert_eq!(parse_quads_chunk(doc.as_bytes()).is_ok(), mid_ok, "N-Quads middle char U+{cp:04X}");
         }
     }
 
@@ -1530,48 +1465,21 @@ mod tests {
     #[test]
     fn string_escapes_match_grammar_at_boundaries() {
         let cases: &[(&str, bool)] = &[
-            (r"\t", true),
-            (r"\b", true),
-            (r"\n", true),
-            (r"\r", true),
-            (r"\f", true),
-            (r#"\""#, true),
-            (r"\'", true),
-            (r"\\", true),
-            (r"\a", false),
-            (r"\v", false),
-            (r"\/", false),
-            (r"\q", false),
-            (r"\0", false),
-            (r"\u0000", true),
-            (r"퟿", true),
-            (r"\uD800", false),
-            (r"\uDFFF", false),
-            (r"", true),
-            (r"￿", true),
-            (r"\U0010FFFF", true),
-            (r"\U00110000", false),
-            (r"\U0000D800", false),
-            (r"\u12", false),
-            (r"\uGGGG", false),
-            (r"\U0001F6Z0", false),
+            (r"\t", true), (r"\b", true), (r"\n", true), (r"\r", true), (r"\f", true),
+            (r#"\""#, true), (r"\'", true), (r"\\", true),
+            (r"\a", false), (r"\v", false), (r"\/", false), (r"\q", false), (r"\0", false),
+            (r"\u0000", true), (r"퟿", true), (r"\uD800", false), (r"\uDFFF", false),
+            (r"", true), (r"￿", true), (r"\U0010FFFF", true), (r"\U00110000", false),
+            (r"\U0000D800", false), (r"\u12", false), (r"\uGGGG", false), (r"\U0001F6Z0", false),
         ];
         for &(esc, ok) in cases {
             for doc in [
                 format!("<http://example/s> <http://example/p> \"a{esc}b\" .\n"),
                 format!("VERSION \"1.2{esc}\"\n"),
             ] {
-                assert_eq!(
-                    parse_chunk(doc.as_bytes(), &mut Dict::new()).is_ok(),
-                    ok,
-                    "{doc:?}"
-                );
+                assert_eq!(parse_chunk(doc.as_bytes(), &mut Dict::new()).is_ok(), ok, "{doc:?}");
                 #[cfg(feature = "parallel")]
-                assert_eq!(
-                    parse_quads_chunk(doc.as_bytes()).is_ok(),
-                    ok,
-                    "N-Quads {doc:?}"
-                );
+                assert_eq!(parse_quads_chunk(doc.as_bytes()).is_ok(), ok, "N-Quads {doc:?}");
             }
         }
     }
@@ -1588,31 +1496,12 @@ mod tests {
                    <urn:s> <urn:p> \"z\" @en .\n";
         let mut d = Dict::new();
         let t = parse_chunk(doc.as_bytes(), &mut d).expect("valid N-Triples 1.2");
-        assert_eq!(
-            t.len(),
-            6,
-            "the triple after a CR-terminated comment is kept"
-        );
-        let dt_lit = Term::Literal(Literal::new_typed_literal(
-            "x",
-            NamedNode::new_unchecked("urn:dt"),
-        ));
-        assert!(
-            d.lookup(&dt_lit) != 0,
-            "`^^ <dt>` with whitespace keeps its datatype"
-        );
-        assert!(
-            d.lookup(&Term::BlankNode(BlankNode::new_unchecked(
-                "\u{E9}t\u{E9}\u{301}-\u{3042}.\u{10000}_9"
-            ))) != 0
-        );
+        assert_eq!(t.len(), 6, "the triple after a CR-terminated comment is kept");
+        let dt_lit = Term::Literal(Literal::new_typed_literal("x", NamedNode::new_unchecked("urn:dt")));
+        assert!(d.lookup(&dt_lit) != 0, "`^^ <dt>` with whitespace keeps its datatype");
+        assert!(d.lookup(&Term::BlankNode(BlankNode::new_unchecked("\u{E9}t\u{E9}\u{301}-\u{3042}.\u{10000}_9"))) != 0);
         #[cfg(feature = "parallel")]
-        assert_eq!(
-            parse_quads_chunk(doc.as_bytes()).expect("valid N-Quads 1.2")[0]
-                .2
-                .len(),
-            6
-        );
+        assert_eq!(parse_quads_chunk(doc.as_bytes()).expect("valid N-Quads 1.2")[0].2.len(), 6);
     }
 
     /// #2716: a blank-node label ends at the first non-label byte, so it may abut the next term
@@ -1626,19 +1515,11 @@ mod tests {
         let mut d = Dict::new();
         let t = parse_chunk(doc.as_bytes(), &mut d).expect("valid N-Triples");
         assert_eq!(t.len(), 6);
-        assert_eq!(
-            t[0][0], t[1][0],
-            "`_:s` abutting `<` is the same label each time"
-        );
+        assert_eq!(t[0][0], t[1][0], "`_:s` abutting `<` is the same label each time");
         assert!(d.lookup(&Term::BlankNode(BlankNode::new_unchecked("a.b"))) != 0);
         assert!(d.lookup(&iri("http://example/A")) != 0);
         #[cfg(feature = "parallel")]
-        assert_eq!(
-            parse_quads_chunk(doc.as_bytes()).expect("valid N-Quads")[0]
-                .2
-                .len(),
-            6
-        );
+        assert_eq!(parse_quads_chunk(doc.as_bytes()).expect("valid N-Quads")[0].2.len(), 6);
     }
 
     #[test]
@@ -1655,10 +1536,7 @@ mod tests {
         let want = Term::Triple(Box::new(Triple::new(
             NamedNode::new_unchecked("http://ex/alice"),
             NamedNode::new_unchecked("http://ex/age"),
-            Term::Literal(Literal::new_typed_literal(
-                "30",
-                NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
-            )),
+            Term::Literal(Literal::new_typed_literal("30", NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"))),
         )));
         assert_eq!(d.term(o), want);
         // Content-addressed: re-interning the identical term shares the id.
@@ -1688,16 +1566,12 @@ mod tests {
     fn plain_triples_unaffected() {
         // A plain IRI object (`<…>`) must NOT be mistaken for a triple term, and a literal
         // object beginning with `<`-free bytes parses as before.
-        let nt =
-            b"<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/p> \"v\" .\n";
+        let nt = b"<http://ex/s> <http://ex/p> <http://ex/o> .\n<http://ex/s> <http://ex/p> \"v\" .\n";
         let mut d = Dict::new();
         let t = parse_chunk(nt, &mut d).unwrap();
         assert_eq!(t.len(), 2);
         assert_eq!(d.term(t[0][2]), iri("http://ex/o"));
-        assert_eq!(
-            d.term(t[1][2]),
-            Term::Literal(Literal::new_simple_literal("v"))
-        );
+        assert_eq!(d.term(t[1][2]), Term::Literal(Literal::new_simple_literal("v")));
     }
 
     // (sq-langcase / KamiQuasi #1119) The byte-level N-Triples/N-Quads parser
@@ -1714,9 +1588,7 @@ mod tests {
         let t = parse_chunk(nt, &mut d).unwrap();
         assert_eq!(t.len(), 1);
         // The stored term carries the lowercased tag — byte-identical to what oxttl produces.
-        let want = Term::Literal(Literal::new_language_tagged_literal_unchecked(
-            "hi", "en-us",
-        ));
+        let want = Term::Literal(Literal::new_language_tagged_literal_unchecked("hi", "en-us"));
         assert_eq!(d.term(t[0][2]), want);
         // And it equals what the checked oxrdf constructor (which lowercases) yields from the
         // mixed-case tag, i.e. the byte parser and the oxttl/oxrdf paths agree.
@@ -1733,10 +1605,7 @@ mod tests {
         let mut d = Dict::new();
         let t = parse_chunk(nt, &mut d).unwrap();
         assert_eq!(t.len(), 2);
-        assert_eq!(
-            t[0][2], t[1][2],
-            "case-variant language tags must share one dict id"
-        );
+        assert_eq!(t[0][2], t[1][2], "case-variant language tags must share one dict id");
     }
 
     #[test]
@@ -1747,11 +1616,13 @@ mod tests {
         let mut d = Dict::new();
         let t = parse_chunk(nt, &mut d).unwrap();
         assert_eq!(t.len(), 1);
-        let want = Term::Literal(Literal::new_directional_language_tagged_literal_unchecked(
-            "hi",
-            "en-us",
-            oxrdf::BaseDirection::Ltr,
-        ));
+        let want = Term::Literal(
+            Literal::new_directional_language_tagged_literal_unchecked(
+                "hi",
+                "en-us",
+                oxrdf::BaseDirection::Ltr,
+            ),
+        );
         assert_eq!(d.term(t[0][2]), want);
     }
 
@@ -1764,9 +1635,7 @@ mod tests {
         let buckets = parse_quads_chunk(nq).unwrap();
         assert_eq!(buckets.len(), 1);
         let (_g, dict, triples) = &buckets[0];
-        let want = Term::Literal(Literal::new_language_tagged_literal_unchecked(
-            "hi", "en-us",
-        ));
+        let want = Term::Literal(Literal::new_language_tagged_literal_unchecked("hi", "en-us"));
         assert_eq!(dict.term(triples[0][2]), want);
     }
 
@@ -1784,10 +1653,7 @@ mod tests {
     fn unterminated_triple_term_errors() {
         let nt = b"<http://ex/s> <http://ex/p> <<( <http://ex/a> <http://ex/b> <http://ex/c> .\n";
         let mut d = Dict::new();
-        assert!(
-            parse_chunk(nt, &mut d).is_err(),
-            "missing )>> must error, not silently accept"
-        );
+        assert!(parse_chunk(nt, &mut d).is_err(), "missing )>> must error, not silently accept");
     }
 
     #[test]
@@ -1800,26 +1666,16 @@ mod tests {
         // RDF 1.2 dropped.
 
         // Subject position.
-        let subj =
-            b"<<( <http://ex/a> <http://ex/b> <http://ex/c> )>> <http://ex/p> <http://ex/o> .\n";
+        let subj = b"<<( <http://ex/a> <http://ex/b> <http://ex/c> )>> <http://ex/p> <http://ex/o> .\n";
         let mut d = Dict::new();
-        let e = parse_chunk(subj, &mut d)
-            .expect_err("triple term in subject position must be rejected");
-        assert!(
-            e.contains("only valid in OBJECT position"),
-            "message must explain the object-only rule, got: {e}"
-        );
+        let e = parse_chunk(subj, &mut d).expect_err("triple term in subject position must be rejected");
+        assert!(e.contains("only valid in OBJECT position"), "message must explain the object-only rule, got: {e}");
 
         // Predicate position.
-        let pred =
-            b"<http://ex/s> <<( <http://ex/a> <http://ex/b> <http://ex/c> )>> <http://ex/o> .\n";
+        let pred = b"<http://ex/s> <<( <http://ex/a> <http://ex/b> <http://ex/c> )>> <http://ex/o> .\n";
         let mut d = Dict::new();
-        let e = parse_chunk(pred, &mut d)
-            .expect_err("triple term in predicate position must be rejected");
-        assert!(
-            e.contains("only valid in OBJECT position"),
-            "message must explain the object-only rule, got: {e}"
-        );
+        let e = parse_chunk(pred, &mut d).expect_err("triple term in predicate position must be rejected");
+        assert!(e.contains("only valid in OBJECT position"), "message must explain the object-only rule, got: {e}");
 
         // A triple term's OWN subject must also be a plain term (recursion goes through
         // `term`, not `object_term`): a nested `<<( … )>>` in the inner subject is rejected.
@@ -1832,13 +1688,9 @@ mod tests {
 
         // Sanity: the same triple term in OBJECT position parses fine (the rejection is
         // strictly position-driven, not a blanket ban).
-        let obj =
-            b"<http://ex/s> <http://ex/p> <<( <http://ex/a> <http://ex/b> <http://ex/c> )>> .\n";
+        let obj = b"<http://ex/s> <http://ex/p> <<( <http://ex/a> <http://ex/b> <http://ex/c> )>> .\n";
         let mut d = Dict::new();
-        assert!(
-            parse_chunk(obj, &mut d).is_ok(),
-            "the same triple term in object position must parse"
-        );
+        assert!(parse_chunk(obj, &mut d).is_ok(), "the same triple term in object position must parse");
     }
 
     // (sq-53s1, ASVS V5.5.2) Builds one N-Triples line whose OBJECT is `depth` levels
@@ -1863,18 +1715,14 @@ mod tests {
         // (which would abort the whole process); it must return a normal parse `Err`.
         let line = nested_triple_term_line(10_000);
         let mut d = Dict::new();
-        let e = parse_chunk(&line, &mut d)
-            .expect_err("deeply-nested triple terms must be rejected, not overflow the stack");
+        let e = parse_chunk(&line, &mut d).expect_err("deeply-nested triple terms must be rejected, not overflow the stack");
         assert!(
             e.contains("nested more than") && e.contains("levels deep"),
             "must be the depth-limit error, got: {e}"
         );
         // Sanitized per the #241 posture: the error reports the limit and a byte offset, never
         // echoes the (attacker-controlled) offending input.
-        assert!(
-            !e.contains("http://ex/leaf"),
-            "error must not echo the offending input"
-        );
+        assert!(!e.contains("http://ex/leaf"), "error must not echo the offending input");
     }
 
     #[test]
@@ -1934,10 +1782,7 @@ mod tests {
     #[cfg(feature = "parallel")]
     fn quad_graph_keys(line: &[u8]) -> Result<Vec<(Option<GraphKey>, usize)>, String> {
         parse_quads_chunk(line).map(|buckets| {
-            buckets
-                .into_iter()
-                .map(|(g, _dict, triples)| (g, triples.len()))
-                .collect()
+            buckets.into_iter().map(|(g, _dict, triples)| (g, triples.len())).collect()
         })
     }
 
@@ -2017,10 +1862,7 @@ mod tests {
         let mut nt = String::new();
         for i in 0..200 {
             nt.push_str(&format!("<http://ex/n{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Person> .\n", i));
-            nt.push_str(&format!(
-                "<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n",
-                i, i
-            ));
+            nt.push_str(&format!("<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n", i, i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i, i % 37));
             nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % 200));
         }
@@ -2033,15 +1875,8 @@ mod tests {
         let mut d_big = Dict::with_capacity(10_000);
         let t_big = parse_chunk(bytes, &mut d_big).expect("presized parse");
 
-        assert_eq!(
-            t_plain, t_big,
-            "id-triples (and their order) diverge under a capacity hint"
-        );
-        assert_eq!(
-            d_plain.len(),
-            d_big.len(),
-            "distinct-term count diverges under a capacity hint"
-        );
+        assert_eq!(t_plain, t_big, "id-triples (and their order) diverge under a capacity hint");
+        assert_eq!(d_plain.len(), d_big.len(), "distinct-term count diverges under a capacity hint");
         for id in 1..=d_plain.len() as Id {
             assert_eq!(
                 d_plain.term(id),
@@ -2073,10 +1908,7 @@ mod tests {
         assert_eq!(triples.len(), 6);
         // All three triples whose subject is s1 share the same subject id.
         let s1_id = triples[0][0];
-        assert_eq!(
-            triples[1][0], s1_id,
-            "s1 second triple has wrong subject id"
-        );
+        assert_eq!(triples[1][0], s1_id, "s1 second triple has wrong subject id");
         assert_eq!(triples[2][0], s1_id, "s1 third triple has wrong subject id");
         // s2 and s3 have distinct ids from s1 and each other.
         let s2_id = triples[3][0];
@@ -2089,28 +1921,13 @@ mod tests {
         let p1_id_s1 = triples[0][1];
         let p1_id_s2 = triples[3][1];
         let p1_id_s3 = triples[5][1];
-        assert_eq!(
-            p1_id_s1, p1_id_s2,
-            "predicate p1 must have the same id across subjects"
-        );
-        assert_eq!(
-            p1_id_s1, p1_id_s3,
-            "predicate p1 must have the same id across subjects"
-        );
+        assert_eq!(p1_id_s1, p1_id_s2, "predicate p1 must have the same id across subjects");
+        assert_eq!(p1_id_s1, p1_id_s3, "predicate p1 must have the same id across subjects");
         // Verify via dict round-trip.
         use oxrdf::{NamedNode, Term};
-        assert_eq!(
-            d.term(s1_id),
-            Term::NamedNode(NamedNode::new_unchecked("http://ex/s1"))
-        );
-        assert_eq!(
-            d.term(s2_id),
-            Term::NamedNode(NamedNode::new_unchecked("http://ex/s2"))
-        );
-        assert_eq!(
-            d.term(s3_id),
-            Term::NamedNode(NamedNode::new_unchecked("http://ex/s3"))
-        );
+        assert_eq!(d.term(s1_id), Term::NamedNode(NamedNode::new_unchecked("http://ex/s1")));
+        assert_eq!(d.term(s2_id), Term::NamedNode(NamedNode::new_unchecked("http://ex/s2")));
+        assert_eq!(d.term(s3_id), Term::NamedNode(NamedNode::new_unchecked("http://ex/s3")));
     }
 
     /// A blank-node subject run exercises the blank-node boundary check — `_:b0` must NOT
@@ -2129,15 +1946,9 @@ mod tests {
         let b0extra_id = triples[1][0];
         let b0_again_id = triples[2][0];
         // _:b0 and _:b0extra must be distinct.
-        assert_ne!(
-            b0_id, b0extra_id,
-            "_:b0 and _:b0extra must have different ids"
-        );
+        assert_ne!(b0_id, b0extra_id, "_:b0 and _:b0extra must have different ids");
         // The third line (_:b0) must re-use the first line's id (cache hit after eviction).
-        assert_eq!(
-            b0_id, b0_again_id,
-            "_:b0 in third line must share id with first line"
-        );
+        assert_eq!(b0_id, b0_again_id, "_:b0 in third line must share id with first line");
         // Dict round-trip.
         assert_eq!(
             d.term(b0_id),
@@ -2183,18 +1994,10 @@ mod tests {
         let t_shuffled = parse_chunk(shuffled.as_bytes(), &mut d_shuffled).unwrap();
 
         // Both must yield the same number of triples.
-        assert_eq!(
-            t_grouped.len(),
-            t_shuffled.len(),
-            "triple counts must match"
-        );
+        assert_eq!(t_grouped.len(), t_shuffled.len(), "triple counts must match");
 
         // Both dicts must contain the same terms (same count, same term set).
-        assert_eq!(
-            d_grouped.len(),
-            d_shuffled.len(),
-            "distinct-term counts must match"
-        );
+        assert_eq!(d_grouped.len(), d_shuffled.len(), "distinct-term counts must match");
 
         // All nine triples must appear in both outputs (order may differ due to dict internment
         // order, so compare via term reconstruction).
@@ -2217,14 +2020,8 @@ mod tests {
             Term::NamedNode(NamedNode::new_unchecked("http://ex/p2")),
             Term::NamedNode(NamedNode::new_unchecked("http://ex/o12")),
         ];
-        assert!(
-            grouped_set.contains(&triple_s1_p2_o12),
-            "grouped must contain s1/p2/o12"
-        );
-        assert!(
-            shuffled_set.contains(&triple_s1_p2_o12),
-            "shuffled must contain s1/p2/o12"
-        );
+        assert!(grouped_set.contains(&triple_s1_p2_o12), "grouped must contain s1/p2/o12");
+        assert!(shuffled_set.contains(&triple_s1_p2_o12), "shuffled must contain s1/p2/o12");
     }
 
     #[test]
@@ -2286,21 +2083,14 @@ mod tests {
             "<http://ex/𝔄> <http://ex/p> \"→\"^^<http://ex/dt𝔄> .\n",
         );
         let mut dict = Dict::new();
-        let triples =
-            parse_chunk(input.as_bytes(), &mut dict).expect("multi-byte terms must parse");
+        let triples = parse_chunk(input.as_bytes(), &mut dict).expect("multi-byte terms must parse");
         assert_eq!(triples.len(), 3);
         // Reconstruct every term and compare against the exact source text: a mis-cut span
         // would surface as a truncated / replacement-charred string, not just as UB.
         assert_eq!(dict.term(triples[0][0]), iri("http://ex/é"));
         assert_eq!(dict.term(triples[0][1]), iri("http://ex/→"));
-        assert_eq!(
-            dict.term(triples[0][2]),
-            Term::Literal(Literal::new_simple_literal("𝔄"))
-        );
-        assert_eq!(
-            dict.term(triples[1][0]),
-            Term::BlankNode(BlankNode::new_unchecked("é"))
-        );
+        assert_eq!(dict.term(triples[0][2]), Term::Literal(Literal::new_simple_literal("𝔄")));
+        assert_eq!(dict.term(triples[1][0]), Term::BlankNode(BlankNode::new_unchecked("é")));
         assert_eq!(
             dict.term(triples[1][2]),
             Term::Literal(Literal::new_language_tagged_literal_unchecked("é→𝔄", "en"))
@@ -2308,10 +2098,7 @@ mod tests {
         assert_eq!(dict.term(triples[2][0]), iri("http://ex/𝔄"));
         assert_eq!(
             dict.term(triples[2][2]),
-            Term::Literal(Literal::new_typed_literal(
-                "→",
-                NamedNode::new_unchecked("http://ex/dt𝔄")
-            ))
+            Term::Literal(Literal::new_typed_literal("→", NamedNode::new_unchecked("http://ex/dt𝔄")))
         );
     }
 
@@ -2322,8 +2109,7 @@ mod tests {
     fn escaped_and_multibyte_literal_span_round_trips() {
         let input = "<http://ex/s> <http://ex/p> \"caf\\u00E9 → \\\"é\\\"\" .\n";
         let mut dict = Dict::new();
-        let triples = parse_chunk(input.as_bytes(), &mut dict)
-            .expect("escaped multi-byte literal must parse");
+        let triples = parse_chunk(input.as_bytes(), &mut dict).expect("escaped multi-byte literal must parse");
         assert_eq!(
             dict.term(triples[0][2]),
             Term::Literal(Literal::new_simple_literal("café → \"é\""))
@@ -2338,8 +2124,7 @@ mod tests {
     fn language_tag_terminated_by_multibyte_errors_cleanly() {
         let input = "<http://ex/s> <http://ex/p> \"x\"@ené .\n";
         let mut dict = Dict::new();
-        let err = parse_chunk(input.as_bytes(), &mut dict)
-            .expect_err("a non-terminator after @lang must error");
+        let err = parse_chunk(input.as_bytes(), &mut dict).expect_err("a non-terminator after @lang must error");
         assert!(err.contains("expected '.'"), "unexpected error: {}", err);
     }
 
@@ -2354,26 +2139,11 @@ mod tests {
         // `prefix.len()`, derived rather than hand-counted so the cases cannot drift.
         let cases: [(&str, &[u8], u8, &[u8]); 3] = [
             // A byte that is never valid anywhere in UTF-8.
-            (
-                "inside an IRI",
-                b"<http://ex/",
-                0xFF,
-                b"> <http://ex/p> <http://ex/o> .\n",
-            ),
+            ("inside an IRI", b"<http://ex/", 0xFF, b"> <http://ex/p> <http://ex/o> .\n"),
             // A lone continuation byte with no lead byte.
-            (
-                "inside a literal",
-                b"<http://ex/s> <http://ex/p> \"a",
-                0x80,
-                b"b\" .\n",
-            ),
+            ("inside a literal", b"<http://ex/s> <http://ex/p> \"a", 0x80, b"b\" .\n"),
             // A truncated 2-byte sequence, OUTSIDE any term span — the deliberately stricter case.
-            (
-                "inside a comment (outside every term span)",
-                b"# note ",
-                0xC3,
-                b"\n<http://ex/s> <http://ex/p> <http://ex/o> .\n",
-            ),
+            ("inside a comment (outside every term span)", b"# note ", 0xC3, b"\n<http://ex/s> <http://ex/p> <http://ex/o> .\n"),
         ];
         for (label, prefix, bad, suffix) in cases {
             let at = prefix.len();
@@ -2389,11 +2159,7 @@ mod tests {
                 label
             );
             // Nothing may have been interned: validation runs before any byte is scanned.
-            assert!(
-                dict.is_empty(),
-                "chunk rejected for {} must not have interned anything",
-                label
-            );
+            assert!(dict.is_empty(), "chunk rejected for {} must not have interned anything", label);
         }
     }
 
@@ -2419,8 +2185,7 @@ mod tests {
     #[test]
     fn parse_quads_chunk_multibyte_graph_and_terms_round_trip() {
         // (`→` U+2192 is fine in a literal but is not `PN_CHARS`, so the label uses `ā`.)
-        let input =
-            "<http://ex/s> <http://ex/p> \"é\" <http://ex/g𝔄> .\n_:é <http://ex/p> \"→\" _:gā .\n";
+        let input = "<http://ex/s> <http://ex/p> \"é\" <http://ex/g𝔄> .\n_:é <http://ex/p> \"→\" _:gā .\n";
         let buckets = parse_quads_chunk(input.as_bytes()).expect("multi-byte quads must parse");
         let keys: Vec<Option<GraphKey>> = buckets.iter().map(|(g, _, _)| g.clone()).collect();
         assert_eq!(
@@ -2430,14 +2195,8 @@ mod tests {
                 Some(GraphKey::Blank("gā".to_string())),
             ]
         );
-        assert_eq!(
-            buckets[0].1.term(buckets[0].2[0][2]),
-            Term::Literal(Literal::new_simple_literal("é"))
-        );
-        assert_eq!(
-            buckets[1].1.term(buckets[1].2[0][0]),
-            Term::BlankNode(BlankNode::new_unchecked("é"))
-        );
+        assert_eq!(buckets[0].1.term(buckets[0].2[0][2]), Term::Literal(Literal::new_simple_literal("é")));
+        assert_eq!(buckets[1].1.term(buckets[1].2[0][0]), Term::BlankNode(BlankNode::new_unchecked("é")));
     }
 
     /// A `\u` / `\U` escape that decodes to a character the IRIREF production forbids

@@ -94,11 +94,13 @@ fn datatype_family_and_stamp_timezone_are_checked() {
     .unwrap();
     assert_eq!(date.compare(datetime), None);
     assert_eq!(date.compare_total(datetime), Greater);
-    assert!(ExactTemporal::of_lit(
-        "2024-01-01T00:00:00",
-        "http://www.w3.org/2001/XMLSchema#dateTimeStamp"
-    )
-    .is_none());
+    assert!(
+        ExactTemporal::of_lit(
+            "2024-01-01T00:00:00",
+            "http://www.w3.org/2001/XMLSchema#dateTimeStamp"
+        )
+        .is_none()
+    );
     assert!(ExactTimeline::parse_datetime("2024-01-01T24:00:00.000000000000000001Z").is_none());
     assert!(ExactTimeline::parse_datetime("9223372036854775807-01-01T00:00:00Z").is_none());
 }
@@ -128,7 +130,10 @@ fn explicit_year_capacity_preserves_ordinary_lexical_errors() {
             "{value}"
         );
     }
-    for value in ["not a date", "01234-01-01T00:00:00Z"] {
+    for value in [
+        "not a date",
+        "01234-01-01T00:00:00Z",
+    ] {
         assert!(
             year_within_capacity(value, datatype, 1, 1_000_000_000),
             "{value}"

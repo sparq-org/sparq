@@ -173,13 +173,9 @@ fn log_entries_are_synced_before_first_append_returns() {
             graph
                 .apply_delta(std::slice::from_ref(&update), &[])
                 .unwrap();
-            assert!(
-                !trace.take().iter().any(|(step, _)| matches!(
-                    step.as_str(),
-                    "sync-data" | "log-file-synced" | "dir-synced"
-                )),
-                "journal-covered WAL writes defer sync"
-            );
+            assert!(!trace.take().iter().any(|(step, _)|
+                matches!(step.as_str(), "sync-data" | "log-file-synced" | "dir-synced")),
+                "journal-covered WAL writes defer sync");
             graph.clear_txn().unwrap();
             assert_entry_synced(&trace.take(), &slot, "wal.log");
             graph.commit_txn(&[(true, None, later.clone())]).unwrap();
@@ -236,19 +232,11 @@ fn interrupted_replacement_log_append_keeps_acknowledged_data() {
                 );
                 assert!(hits > 0, "log sync crash point was not reached");
                 let pending = if log == "wal.log" {
-                    graph
-                        .wal
-                        .log()
-                        .unwrap()
-                        .needs_entry_sync
+                    graph.wal.log().unwrap().needs_entry_sync
                         .load(std::sync::atomic::Ordering::Acquire)
                 } else {
                     assert!(graph.txn.as_ref().unwrap().poisoned());
-                    graph
-                        .txn
-                        .as_ref()
-                        .unwrap()
-                        .needs_entry_sync
+                    graph.txn.as_ref().unwrap().needs_entry_sync
                         .load(std::sync::atomic::Ordering::Acquire)
                 };
                 assert!(pending, "a failed entry sync must remain pending");
@@ -469,7 +457,9 @@ fn compact_syncs_recursive_bases_before_retiring_the_old_tree() {
         .unwrap();
     let retire = events
         .iter()
-        .position(|(step, p)| step == "retire" && *p == staging_path(&path, "compact-old"))
+        .position(|(step, p)| {
+            step == "retire" && *p == staging_path(&path, "compact-old")
+        })
         .unwrap();
     assert!(events[swapped + 1..retire]
         .iter()
@@ -1676,8 +1666,7 @@ fn journal_size_policy_checkpoints_after_materialization() {
     assert_eq!(std::fs::read(&journal).unwrap(), retained);
 
     let near = [
-        name("near-limit"),
-        name("p"),
+        name("near-limit"), name("p"),
         Literal::new_simple_literal("x".repeat(127 * 1024)).into(),
     ];
     graph.commit_txn(&[(true, None, near.clone())]).unwrap();
@@ -1687,9 +1676,7 @@ fn journal_size_policy_checkpoints_after_materialization() {
     assert!(journal.metadata().unwrap().len() < 128 * 1024);
 
     let triple = [
-        name("large"),
-        name("p"),
-        Literal::new_simple_literal("x".repeat(1024)).into(),
+        name("large"), name("p"), Literal::new_simple_literal("x".repeat(1024)).into(),
     ];
     graph.commit_txn(&[(true, None, triple.clone())]).unwrap();
     graph.apply_delta(&[triple], &[]).unwrap();

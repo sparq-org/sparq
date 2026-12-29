@@ -50,15 +50,13 @@ const TERMS_PER_NAME: u64 = 4;
 const LONGEST_ESCAPE: u64 = 6;
 
 /// The error for a document whose entities expand too far. It quotes nothing from the document.
-pub const EXPANSION_LIMIT_EXCEEDED: &str =
-    "RDF/XML entities expand to too much text for the size of the document";
+pub const EXPANSION_LIMIT_EXCEEDED: &str = "RDF/XML entities expand to too much text for the size of the document";
 
 /// The error for a document whose elements nest too deeply.
 pub const ELEMENTS_TOO_DEEP: &str = "the RDF/XML document nests elements more than 2048 deep";
 
 /// The error for a document with too many attributes or namespaces.
-pub const TOO_MANY_NAMES: &str =
-    "the RDF/XML document has too many attributes on an element or namespace declarations in scope";
+pub const TOO_MANY_NAMES: &str = "the RDF/XML document has too many attributes on an element or namespace declarations in scope";
 
 /// Refuses an RDF/XML document whose entities would add far more text than the document contains, or
 /// that would make the parser gather far more before it yields a triple. Relative IRIs resolve against
@@ -73,9 +71,7 @@ pub const TOO_MANY_NAMES: &str =
 /// [`EXPANSION_LIMIT_EXCEEDED`], [`EXPANDS_TOO_FAR`], [`NESTS_TOO_DEEPLY`], [`ELEMENTS_TOO_DEEP`]
 /// or [`TOO_MANY_NAMES`].
 pub fn check_rdfxml(bytes: &[u8], base_length: usize) -> Result<(), &'static str> {
-    let limit = (bytes.len() as u64)
-        .saturating_mul(EXPANSION_PER_INPUT_BYTE)
-        .saturating_add(EXPANSION_FLOOR);
+    let limit = (bytes.len() as u64).saturating_mul(EXPANSION_PER_INPUT_BYTE).saturating_add(EXPANSION_FLOOR);
     if added_text(bytes, base_length)? > limit {
         return Err(EXPANSION_LIMIT_EXCEEDED);
     }
@@ -97,9 +93,7 @@ fn added_text(bytes: &[u8], base_length: usize) -> Result<u64, &'static str> {
         limit: expansion_limit(bytes.len()) as u64,
         base: base_length as u64,
         total: 0,
-        comparisons: (bytes.len() as u64)
-            .saturating_mul(COMPARISONS_PER_BYTE)
-            .saturating_add(COMPARISONS_FLOOR),
+        comparisons: (bytes.len() as u64).saturating_mul(COMPARISONS_PER_BYTE).saturating_add(COMPARISONS_FLOOR),
         open: Vec::new(),
     };
     let mut started = false;
@@ -117,9 +111,7 @@ fn added_text(bytes: &[u8], base_length: usize) -> Result<u64, &'static str> {
                 started = true;
                 gathered.start(&tag, &entities)?;
                 let outer = in_scope.last().copied().unwrap_or(0);
-                entities
-                    .tag(&tag, outer)
-                    .map(|widest| in_scope.push(widest))
+                entities.tag(&tag, outer).map(|widest| in_scope.push(widest))
             }
             Ok(Event::End(_)) => {
                 in_scope.pop();
@@ -163,16 +155,9 @@ impl Entities {
     /// Reads the definitions in a DOCTYPE as `oxrdfxml` does, and charges the text it stores.
     fn define(&mut self, doctype: &[u8]) -> Result<(), Malformed> {
         let doctype = std::str::from_utf8(doctype).map_err(|_| Malformed)?;
-        for piece in doctype
-            .split('<')
-            .skip(1)
-            .filter_map(|p| p.strip_prefix("!ENTITY"))
-        {
+        for piece in doctype.split('<').skip(1).filter_map(|p| p.strip_prefix("!ENTITY")) {
             let (name, value) = definition(piece).ok_or(Malformed)?;
-            let special = value
-                .bytes()
-                .filter(|b| b.is_ascii_control() || b"<>&'\"\\".contains(b))
-                .count() as u64;
+            let special = value.bytes().filter(|b| b.is_ascii_control() || b"<>&'\"\\".contains(b)).count() as u64;
             // A definition can use the ones before it, itself included when it is a redefinition.
             let length = (value.len() as u64)
                 .saturating_add(special.saturating_mul(LONGEST_ESCAPE - 1))
@@ -265,24 +250,15 @@ struct Element {
 
 impl Gathered {
     fn start(&mut self, tag: &BytesStart, entities: &Entities) -> Result<(), &'static str> {
-        let document = Element {
-            widest: self.base,
-            ..Element::default()
-        };
+        let document = Element { widest: self.base, ..Element::default() };
         let outer = self.open.last().copied().unwrap_or(document);
-        let mut element = Element {
-            gathered: 0,
-            collection: false,
-            literal: false,
-            ..outer
-        };
+        let mut element = Element { gathered: 0, collection: false, literal: false, ..outer };
         let mut names = 1u64;
         let mut ids = 0u64;
         let mut attributes = 0;
         for attribute in tag.attributes().with_checks(false).map_while(Result::ok) {
             let key = attribute.key.as_ref();
-            let value =
-                (attribute.value.len() as u64).saturating_add(entities.growth(&attribute.value));
+            let value = (attribute.value.len() as u64).saturating_add(entities.growth(&attribute.value));
             element.widest = element.widest.max(value);
             attributes += 1;
             if key.starts_with(b"xmlns") {
@@ -317,10 +293,7 @@ impl Gathered {
         let comparisons = square(attributes)
             + names.saturating_mul(element.declared as u64 + 2)
             + if literal { square(element.declared) } else { 0 };
-        self.comparisons = self
-            .comparisons
-            .checked_sub(comparisons)
-            .ok_or(TOO_MANY_NAMES)?;
+        self.comparisons = self.comparisons.checked_sub(comparisons).ok_or(TOO_MANY_NAMES)?;
         if element.triple_terms > MAX_TRIPLE_TERM_NESTING {
             return Err(NESTS_TOO_DEEPLY);
         }
@@ -328,16 +301,10 @@ impl Gathered {
             return Err(ELEMENTS_TOO_DEEP);
         }
         // Its own terms, and the triples that its attributes make at once.
-        element.gathered = names
-            .saturating_add(1)
-            .saturating_mul(TERMS_PER_NAME)
-            .saturating_mul(element.widest);
+        element.gathered = names.saturating_add(1).saturating_mul(TERMS_PER_NAME).saturating_mul(element.widest);
         // The parser remembers each `rdf:ID` for good. A collection keeps the subject of each item,
         // and a literal repeats all namespaces for each element directly inside it.
-        self.total = self
-            .total
-            .saturating_add(element.gathered)
-            .saturating_add(ids.saturating_mul(element.widest));
+        self.total = self.total.saturating_add(element.gathered).saturating_add(ids.saturating_mul(element.widest));
         if let Some(parent) = self.open.last_mut() {
             let mut kept = 0;
             if parent.collection {
@@ -357,9 +324,7 @@ impl Gathered {
     }
 
     fn end(&mut self) {
-        let Some(element) = self.open.pop() else {
-            return;
-        };
+        let Some(element) = self.open.pop() else { return };
         match self.open.last_mut() {
             // A triple term gathers every triple inside it.
             Some(parent) if parent.triple_terms > 0 => {
@@ -373,9 +338,7 @@ impl Gathered {
 /// The name and value of a definition, read as `oxrdfxml` reads it. `piece` follows `<!ENTITY`.
 fn definition(piece: &str) -> Option<(&str, &str)> {
     let piece = piece.trim_start().strip_prefix('%').unwrap_or(piece);
-    let (name, rest) = piece
-        .trim_start()
-        .split_once(|c: char| c.is_ascii_whitespace())?;
+    let (name, rest) = piece.trim_start().split_once(|c: char| c.is_ascii_whitespace())?;
     let (value, rest) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
     rest.trim_start().starts_with('>').then_some((name, value))
 }
@@ -405,10 +368,7 @@ mod tests {
     fn nested_entities(levels: usize) -> String {
         let mut entities = String::from("<!ENTITY e0 \"xxxxxxxxxx\">\n");
         for i in 1..=levels {
-            entities += &format!(
-                "<!ENTITY e{i} \"{}\">\n",
-                format!("&e{};", i - 1).repeat(10)
-            );
+            entities += &format!("<!ENTITY e{i} \"{}\">\n", format!("&e{};", i - 1).repeat(10));
         }
         entities
     }
@@ -424,34 +384,22 @@ mod tests {
             document("", "", &format!("{}{}", open.repeat(n), close.repeat(n)))
         };
         assert!(!refused(&nested(1_000)));
-        assert_eq!(
-            check_rdfxml(nested(1_100).as_bytes(), 0),
-            Err(ELEMENTS_TOO_DEEP)
-        );
+        assert_eq!(check_rdfxml(nested(1_100).as_bytes(), 0), Err(ELEMENTS_TOO_DEEP));
     }
 
     #[test]
     fn nested_definitions_are_refused() {
         let entities = nested_entities(60);
-        assert!(refused(&document(
-            &entities,
-            "",
-            &node("<ex:p>&e60;</ex:p>")
-        )));
+        assert!(refused(&document(&entities, "", &node("<ex:p>&e60;</ex:p>"))));
         // The parser expands definitions that nothing refers to.
         assert!(refused(&document(&entities, "", "")));
         // A parameter entity goes into the same table.
-        assert!(refused(&document(
-            &entities.replace("<!ENTITY", "<!ENTITY %"),
-            "",
-            ""
-        )));
+        assert!(refused(&document(&entities.replace("<!ENTITY", "<!ENTITY %"), "", "")));
     }
 
     #[test]
     fn an_entity_redefined_from_itself_is_refused() {
-        let entities =
-            "<!ENTITY a \"xxxxxxxxxx\">\n".to_owned() + &"<!ENTITY a \"&a;&a;\">\n".repeat(60);
+        let entities = "<!ENTITY a \"xxxxxxxxxx\">\n".to_owned() + &"<!ENTITY a \"&a;&a;\">\n".repeat(60);
         assert!(refused(&document(&entities, "", "")));
     }
 
@@ -459,16 +407,8 @@ mod tests {
     fn a_long_entity_referenced_many_times_is_refused() {
         let references = "&a;".repeat(30_000);
         let entities = long_entity(100_000);
-        assert!(refused(&document(
-            &entities,
-            "",
-            &node(&format!("<ex:p>{references}</ex:p>"))
-        )));
-        assert!(refused(&document(
-            &entities,
-            "",
-            &node(&format!("<ex:p ex:q='{references}'/>"))
-        )));
+        assert!(refused(&document(&entities, "", &node(&format!("<ex:p>{references}</ex:p>")))));
+        assert!(refused(&document(&entities, "", &node(&format!("<ex:p ex:q='{references}'/>")))));
     }
 
     #[test]
@@ -476,31 +416,16 @@ mod tests {
         let value = "&a;".repeat(5_000);
         let children = |tag: &str| tag.repeat(10_000);
         for (root, body) in [
-            (
-                format!(" xmlns:q=\"http://q/{value}\""),
-                node(&children("<q:p/>")),
-            ),
+            (format!(" xmlns:q=\"http://q/{value}\""), node(&children("<q:p/>"))),
             (format!(" xmlns:q = '{value}'"), node(&children("<q:p/>"))),
-            (
-                format!(" xml:base=\"http://b/{value}\""),
-                node(&children("<ex:p rdf:resource=\"\"/>")),
-            ),
-            (
-                format!(" xml:lang=\"{value}\""),
-                node(&children("<ex:p>v</ex:p>")),
-            ),
+            (format!(" xml:base=\"http://b/{value}\""), node(&children("<ex:p rdf:resource=\"\"/>"))),
+            (format!(" xml:lang=\"{value}\""), node(&children("<ex:p>v</ex:p>"))),
             (
                 String::new(),
-                format!(
-                    "<rdf:Description rdf:about=\"{value}\">{}</rdf:Description>",
-                    children("<ex:p/>")
-                ),
+                format!("<rdf:Description rdf:about=\"{value}\">{}</rdf:Description>", children("<ex:p/>")),
             ),
         ] {
-            assert!(
-                refused(&document(&long_entity(100), &root, &body)),
-                "{root:.40}"
-            );
+            assert!(refused(&document(&long_entity(100), &root, &body)), "{root:.40}");
         }
     }
 
@@ -508,11 +433,7 @@ mod tests {
     fn a_reference_split_between_a_namespace_and_a_local_name_is_refused() {
         for (namespace, tag) in [("http://q/&", "<q:a;/>"), ("http://q/&a", "<q:;/>")] {
             let root = format!(" xmlns:q=\"{namespace}\"");
-            assert!(refused(&document(
-                &long_entity(20_000),
-                &root,
-                &node(&tag.repeat(20_000))
-            )));
+            assert!(refused(&document(&long_entity(20_000), &root, &node(&tag.repeat(20_000)))));
         }
     }
 
@@ -522,10 +443,7 @@ mod tests {
         // copies the triple: 24 bytes of output for one of entity text.
         let element = |quote: &str, attributes: &str| {
             let entities = format!("<!ENTITY a \"{}\">\n", quote.repeat(50_000));
-            let body = format!(
-                "<ex:p {attributes} rdf:parseType=\"Literal\">{}</ex:p>",
-                "&a;".repeat(67)
-            );
+            let body = format!("<ex:p {attributes} rdf:parseType=\"Literal\">{}</ex:p>", "&a;".repeat(67));
             document(&entities, "", &node(&body))
         };
         let all = "rdf:ID=\"i\" rdf:annotation=\"http://ex/n\" rdf:annotationNodeID=\"b\"";
@@ -541,16 +459,9 @@ mod tests {
         let attributes: String = (0..9_000).map(|i| format!(" ex:a{i}=\"&a;\"")).collect();
         for error in ["bad", "bad=", "bad=x", "bad=\"&\""] {
             let tag = format!("<rdf:Description{attributes} {error}/>");
-            assert!(
-                refused(&document(&long_entity(100_000), "", &tag)),
-                "{error}"
-            );
+            assert!(refused(&document(&long_entity(100_000), "", &tag)), "{error}");
         }
-        assert!(refused(&document(
-            &nested,
-            "",
-            &node("<ex:p>&e9;</ex:p></wrong>")
-        )));
+        assert!(refused(&document(&nested, "", &node("<ex:p>&e9;</ex:p></wrong>"))));
     }
 
     #[test]
@@ -565,21 +476,10 @@ mod tests {
     #[test]
     fn the_tokenizer_is_the_version_oxrdfxml_uses() {
         // The published crate has no workspace lock file to read.
-        let Ok(lock) =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
-        else {
-            return;
-        };
+        let Ok(lock) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")) else { return };
         let quick_xml = |package: &str| {
-            let entry = lock
-                .split("[[package]]")
-                .find(|p| p.contains(&format!("\nname = \"{package}\"\n")))
-                .unwrap();
-            entry
-                .lines()
-                .find(|l| l.contains("\"quick-xml"))
-                .unwrap()
-                .to_owned()
+            let entry = lock.split("[[package]]").find(|p| p.contains(&format!("\nname = \"{package}\"\n"))).unwrap();
+            entry.lines().find(|l| l.contains("\"quick-xml")).unwrap().to_owned()
         };
         assert_eq!(quick_xml("sparq-core"), quick_xml("oxrdfxml"));
     }
@@ -589,11 +489,7 @@ mod tests {
         // It would redefine what an earlier namespace expands to.
         let late = format!("<!DOCTYPE x [{}]>", long_entity(20_000));
         let root = " xmlns:q=\"http://q/&a;\"";
-        let text = document(
-            "<!ENTITY a \"x\">",
-            root,
-            &format!("{late}{}", node(&"<q:p/>".repeat(1_000))),
-        );
+        let text = document("<!ENTITY a \"x\">", root, &format!("{late}{}", node(&"<q:p/>".repeat(1_000))));
         assert!(refused(&text));
     }
 
@@ -607,10 +503,7 @@ mod tests {
                      <ex:note>1 &lt; 2 &amp; x = 'y'</ex:note></owl:Class>\n";
         let root = " xmlns:owl=\"&owl;\" xmlns:go=\"&go;\" xml:base=\"&obo;go.owl\"";
         for n in [1, 100, 50_000] {
-            assert_eq!(
-                check_rdfxml(document(entities, root, &class.repeat(n)).as_bytes(), 0),
-                Ok(())
-            );
+            assert_eq!(check_rdfxml(document(entities, root, &class.repeat(n)).as_bytes(), 0), Ok(()));
         }
         // Prose, comments and CDATA are not attribute values, whatever quotes they hold.
         let note = "<ex:note>The '=' sign. ='&obo;</ex:note><!-- ='&obo; --><ex:note><![CDATA[='&&obo;]]></ex:note>\n";
@@ -618,33 +511,14 @@ mod tests {
         assert_eq!(check_rdfxml(prose.as_bytes(), 0), Ok(()));
         // A base on every node, and long attributes that nothing repeats.
         let based = "<owl:Class xml:base=\"&obo;\" rdf:about=\"#C\"/>".repeat(5_000);
-        let long = format!(
-            "<owl:Class rdf:about=\"&obo;A\" ex:note=\"{}\"/>",
-            "&obo; ".repeat(1_000)
-        );
-        assert_eq!(
-            check_rdfxml(document(entities, root, &(based + &long)).as_bytes(), 0),
-            Ok(())
-        );
+        let long = format!("<owl:Class rdf:about=\"&obo;A\" ex:note=\"{}\"/>", "&obo; ".repeat(1_000));
+        assert_eq!(check_rdfxml(document(entities, root, &(based + &long)).as_bytes(), 0), Ok(()));
         // Malformed documents are left for the parser to report.
-        for text in [
-            "",
-            "<",
-            "&a;&a;",
-            "<a b=\"&",
-            "<!DOCTYPE a>",
-            "\u{feff}<a/>",
-        ] {
+        for text in ["", "<", "&a;&a;", "<a b=\"&", "<!DOCTYPE a>", "\u{feff}<a/>"] {
             assert_eq!(check_rdfxml(text.as_bytes(), 0), Ok(()));
         }
         // Malformed definitions are left for the parser to report.
-        for text in [
-            "<!ENTITY",
-            "<!ENTITY a",
-            "<!ENTITY a 'x'>",
-            "<!ENTITY a \"x",
-            "<!ENTITY a \"&a\"><b c=\"&",
-        ] {
+        for text in ["<!ENTITY", "<!ENTITY a", "<!ENTITY a 'x'>", "<!ENTITY a \"x", "<!ENTITY a \"&a\"><b c=\"&"] {
             assert_eq!(check_rdfxml(text.as_bytes(), 0), Ok(()));
         }
     }
@@ -656,171 +530,70 @@ mod tests {
         let nested = |text: &str| text.repeat(2_000);
         let cases = [
             // Each element holds its own copy of the subject.
-            node(&format!(
-                "<ex:p><rdf:Description rdf:about=\"http://ex/{long}\">{}",
-                nested("<ex:p rdf:parseType=\"Resource\">")
-            )),
-            format!(
-                "<rdf:Description xml:base=\"http://b/{long}\">{}",
-                nested("<ex:p rdf:parseType=\"Collection\"><ex:C rdf:about=\"\"/>")
-            ),
+            node(&format!("<ex:p><rdf:Description rdf:about=\"http://ex/{long}\">{}", nested("<ex:p rdf:parseType=\"Resource\">"))),
+            format!("<rdf:Description xml:base=\"http://b/{long}\">{}", nested("<ex:p rdf:parseType=\"Collection\"><ex:C rdf:about=\"\"/>")),
             // A collection keeps its items, a literal its namespaces and a triple term its triples.
-            format!(
-                "<ex:C xml:base=\"http://b/{long}\"><ex:p rdf:parseType=\"Collection\">{}",
-                many("<ex:C rdf:about=\"\"/>")
-            ),
-            format!(
-                "<ex:C xmlns:q=\"http://b/{long}\"><ex:p rdf:parseType=\"Literal\">{}",
-                many("<b/>")
-            ),
-            format!(
-                "<ex:C rdf:about=\"http://b/{long}\"><ex:p rdf:parseType=\"Triple\">{}",
-                many("<ex:C/>")
-            ),
+            format!("<ex:C xml:base=\"http://b/{long}\"><ex:p rdf:parseType=\"Collection\">{}", many("<ex:C rdf:about=\"\"/>")),
+            format!("<ex:C xmlns:q=\"http://b/{long}\"><ex:p rdf:parseType=\"Literal\">{}", many("<b/>")),
+            format!("<ex:C rdf:about=\"http://b/{long}\"><ex:p rdf:parseType=\"Triple\">{}", many("<ex:C/>")),
             // The parser remembers every rdf:ID, and yields a tag's triples together.
-            format!(
-                "<ex:C xml:base=\"http://b/{long}\">{}",
-                (0..20_000)
-                    .map(|i| format!("<ex:p rdf:ID=\"i{i}\"/>"))
-                    .collect::<String>()
-            ),
-            format!(
-                "<ex:C rdf:about=\"http://b/{long}\"{}/>",
-                (0..900)
-                    .map(|i| format!(" ex:a{i}=\"\""))
-                    .collect::<String>()
-            ),
+            format!("<ex:C xml:base=\"http://b/{long}\">{}", (0..20_000).map(|i| format!("<ex:p rdf:ID=\"i{i}\"/>")).collect::<String>()),
+            format!("<ex:C rdf:about=\"http://b/{long}\"{}/>", (0..900).map(|i| format!(" ex:a{i}=\"\"")).collect::<String>()),
         ];
         for body in cases {
             let text = document("", "", &body);
-            assert_eq!(
-                check_rdfxml(text.as_bytes(), 0),
-                Err(EXPANDS_TOO_FAR),
-                "{:.80}",
-                body
-            );
-            assert_eq!(
-                check_rdfxml(text.replace(&long, "x").as_bytes(), 0),
-                Ok(()),
-                "{:.80}",
-                body
-            );
+            assert_eq!(check_rdfxml(text.as_bytes(), 0), Err(EXPANDS_TOO_FAR), "{:.80}", body);
+            assert_eq!(check_rdfxml(text.replace(&long, "x").as_bytes(), 0), Ok(()), "{:.80}", body);
         }
     }
 
     #[test]
     fn a_long_base_counts_like_one_in_the_document() {
-        let items = |body: &str| {
-            document(
-                "",
-                "",
-                &node(&format!("<ex:p rdf:parseType=\"Collection\">{body}</ex:p>")),
-            )
-        };
+        let items = |body: &str| document("", "", &node(&format!("<ex:p rdf:parseType=\"Collection\">{body}</ex:p>")));
         let text = items(&"<rdf:Description rdf:about=\"\"/>".repeat(30_000));
         assert_eq!(check_rdfxml(text.as_bytes(), 60_000), Err(EXPANDS_TOO_FAR));
         assert_eq!(check_rdfxml(text.as_bytes(), 60), Ok(()));
         // A base of the document's own replaces it in the parser, but not in the check.
-        assert_eq!(
-            check_rdfxml(
-                items("<rdf:Description xml:base=\"http://b/\"/>").as_bytes(),
-                60_000
-            ),
-            Ok(())
-        );
+        assert_eq!(check_rdfxml(items("<rdf:Description xml:base=\"http://b/\"/>").as_bytes(), 60_000), Ok(()));
     }
 
     #[test]
     fn many_attributes_or_namespaces_are_refused() {
-        let several =
-            |n: usize, write: &dyn Fn(usize) -> String| (0..n).map(write).collect::<String>();
-        let attributes = |n| {
-            node(&format!(
-                "<ex:p{}/>",
-                several(n, &|i| format!(" ex:a{i}=\"\""))
-            ))
-        };
-        let literal = |n| {
-            node(&format!(
-                "<ex:p rdf:parseType=\"Literal\"><a{}/></ex:p>",
-                several(n, &|i| format!(" a{i}=\"\""))
-            ))
-        };
-        for (most, more) in [
-            (attributes(1_000), attributes(1_001)),
-            (literal(1_000), literal(1_001)),
-        ] {
+        let several = |n: usize, write: &dyn Fn(usize) -> String| (0..n).map(write).collect::<String>();
+        let attributes = |n| node(&format!("<ex:p{}/>", several(n, &|i| format!(" ex:a{i}=\"\""))));
+        let literal = |n| node(&format!("<ex:p rdf:parseType=\"Literal\"><a{}/></ex:p>", several(n, &|i| format!(" a{i}=\"\""))));
+        for (most, more) in [(attributes(1_000), attributes(1_001)), (literal(1_000), literal(1_001))] {
             assert_eq!(check_rdfxml(document("", "", &most).as_bytes(), 0), Ok(()));
-            assert_eq!(
-                check_rdfxml(document("", "", &more).as_bytes(), 0),
-                Err(TOO_MANY_NAMES)
-            );
+            assert_eq!(check_rdfxml(document("", "", &more).as_bytes(), 0), Err(TOO_MANY_NAMES));
         }
         let namespaces = |n| several(n, &|i| format!(" xmlns:n{i}=\"u:\""));
         // Two are declared on the root element already.
-        assert_eq!(
-            check_rdfxml(document("", &namespaces(998), "").as_bytes(), 0),
-            Ok(())
-        );
-        assert_eq!(
-            check_rdfxml(document("", &namespaces(999), "").as_bytes(), 0),
-            Err(TOO_MANY_NAMES)
-        );
+        assert_eq!(check_rdfxml(document("", &namespaces(998), "").as_bytes(), 0), Ok(()));
+        assert_eq!(check_rdfxml(document("", &namespaces(999), "").as_bytes(), 0), Err(TOO_MANY_NAMES));
         let nested = format!("<rdf:Description{}>", namespaces(600)).repeat(2);
-        assert_eq!(
-            check_rdfxml(document("", "", &nested).as_bytes(), 0),
-            Err(TOO_MANY_NAMES)
-        );
+        assert_eq!(check_rdfxml(document("", "", &nested).as_bytes(), 0), Err(TOO_MANY_NAMES));
         // They go out of scope with their element.
         let siblings = format!("<rdf:Description{}/>", namespaces(600)).repeat(20);
-        assert_eq!(
-            check_rdfxml(document("", "", &siblings).as_bytes(), 0),
-            Ok(())
-        );
+        assert_eq!(check_rdfxml(document("", "", &siblings).as_bytes(), 0), Ok(()));
         // Fewer than that are too many if a large document uses them throughout.
         let children = |n, unit: &str| document("", &namespaces(n), &unit.repeat(200_000));
         assert_eq!(check_rdfxml(children(900, "<ex:C/>").as_bytes(), 0), Ok(()));
-        assert_eq!(
-            check_rdfxml(children(100, "<ex:C ex:a='' ex:b=''/>").as_bytes(), 0),
-            Ok(())
-        );
-        let copies =
-            children(900, "<a/>").replace("<a/>", "<ex:p rdf:parseType='Literal'><a/></ex:p>");
+        assert_eq!(check_rdfxml(children(100, "<ex:C ex:a='' ex:b=''/>").as_bytes(), 0), Ok(()));
+        let copies = children(900, "<a/>").replace("<a/>", "<ex:p rdf:parseType='Literal'><a/></ex:p>");
         assert_eq!(check_rdfxml(copies.as_bytes(), 0), Err(TOO_MANY_NAMES));
     }
 
     #[test]
     fn deep_triple_terms_are_refused() {
         let nested = |n: usize, attribute: &str| {
-            let open =
-                format!("<rdf:Description rdf:about=\"http://ex/a\"><ex:p {attribute}>").repeat(n);
-            document(
-                "<!ENTITY t \"Triple\">\n<!ENTITY n \"parseType\">\n",
-                "",
-                &(open + &"</ex:p></rdf:Description>".repeat(n)),
-            )
+            let open = format!("<rdf:Description rdf:about=\"http://ex/a\"><ex:p {attribute}>").repeat(n);
+            document("<!ENTITY t \"Triple\">\n<!ENTITY n \"parseType\">\n", "", &(open + &"</ex:p></rdf:Description>".repeat(n)))
         };
-        for attribute in [
-            "rdf:parseType=\"Triple\"",
-            "rdf:parseType='&t;'",
-            "rdf:n;=\"Triple\"",
-            "rdf:parseType=\"Tri&#112;le\"",
-        ] {
-            assert_eq!(
-                check_rdfxml(nested(128, attribute).as_bytes(), 0),
-                Ok(()),
-                "{attribute}"
-            );
-            assert_eq!(
-                check_rdfxml(nested(129, attribute).as_bytes(), 0),
-                Err(NESTS_TOO_DEEPLY),
-                "{attribute}"
-            );
+        for attribute in ["rdf:parseType=\"Triple\"", "rdf:parseType='&t;'", "rdf:n;=\"Triple\"", "rdf:parseType=\"Tri&#112;le\""] {
+            assert_eq!(check_rdfxml(nested(128, attribute).as_bytes(), 0), Ok(()), "{attribute}");
+            assert_eq!(check_rdfxml(nested(129, attribute).as_bytes(), 0), Err(NESTS_TOO_DEEPLY), "{attribute}");
         }
-        assert_eq!(
-            check_rdfxml(nested(1_000, "rdf:parseType=\"Resource\"").as_bytes(), 0),
-            Ok(())
-        );
+        assert_eq!(check_rdfxml(nested(1_000, "rdf:parseType=\"Resource\"").as_bytes(), 0), Ok(()));
     }
 
     /// Whatever the check accepts, the parser turns into a bounded amount of text.
@@ -850,10 +623,7 @@ mod tests {
                         .sum();
                     // A triple holds a few copies: subject, predicate and object, each with a base.
                     let limit = text.len() as u64 * EXPANSION_PER_INPUT_BYTE + EXPANSION_FLOOR;
-                    assert!(
-                        (output as u64) < 6 * limit,
-                        "{entity} {references} {children}: {output}"
-                    );
+                    assert!((output as u64) < 6 * limit, "{entity} {references} {children}: {output}");
                 }
             }
         }

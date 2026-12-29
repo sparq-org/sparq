@@ -100,32 +100,18 @@ fn a_named_graph_cannot_leave_its_store_or_join_another() {
     assert!(before > 0);
     let name = g.named()[0].0.clone();
     assert!(g.take_named().is_err(), "took a store's named graphs out");
-    assert!(
-        g.remove_named(&name).is_err(),
-        "removed a store's named graph in memory only"
-    );
+    assert!(g.remove_named(&name).is_err(), "removed a store's named graph in memory only");
     assert!(g.retain_named(|_, _| false).is_err());
+    assert!(g.set_named(name.clone(), Graph::new()).is_err(), "replaced a store's named graph");
     assert!(
-        g.set_named(name.clone(), Graph::new()).is_err(),
-        "replaced a store's named graph"
-    );
-    assert!(
-        g.add_named(iri("g9"), Graph::open(&other).unwrap())
-            .is_err(),
+        g.add_named(iri("g9"), Graph::open(&other).unwrap()).is_err(),
         "another store's graph joined this store"
     );
-    assert_eq!(
-        g.named().len(),
-        before,
-        "a refused change changed the graph"
-    );
+    assert_eq!(g.named().len(), before, "a refused change changed the graph");
     // Another store's graph joins no graph, in memory or not; its lock stays with it.
     let mut mem = Graph::new();
     let held = Graph::open(&other).unwrap();
-    assert!(
-        mem.add_named(iri("x"), held).is_err(),
-        "a store's graph joined another graph"
-    );
+    assert!(mem.add_named(iri("x"), held).is_err(), "a store's graph joined another graph");
     drop(Graph::open(&other).expect("the refused graph was dropped with its lock"));
     // A fork is an in-memory copy, and may join an in-memory graph.
     mem.add_named(name.clone(), g.named()[0].1.fork()).unwrap();
@@ -140,10 +126,7 @@ fn a_named_graph_cannot_leave_its_store_or_join_another() {
     g.apply_delta_to_named(fresh, &[triple("d")], &[]).unwrap();
     g.compact().unwrap();
     g.drop_named_durable(&iri("g0")).unwrap();
-    assert!(g
-        .named()
-        .iter()
-        .all(|(_, child)| child.is_directory_backed()));
+    assert!(g.named().iter().all(|(_, child)| child.is_directory_backed()));
     assert!(would_block(Graph::open(&dir)), "the root lost its lock");
     drop(g);
     let g = Graph::open(&dir).expect("released with the root");
@@ -515,11 +498,7 @@ fn linked_internals_are_refused() {
         .unwrap()
         .save(&d)
         .unwrap();
-    assert_eq!(
-        std::fs::read(&snapshot).unwrap(),
-        before,
-        "written through the snapshot"
-    );
+    assert_eq!(std::fs::read(&snapshot).unwrap(), before, "written through the snapshot");
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -562,9 +541,7 @@ fn a_rebuilt_graph_keeps_its_dictionarys_lock() {
             "the lock went with the graph the dictionary came from"
         );
         assert!(has(&rebuilt, "a"));
-        let err = rebuilt
-            .save(&dir)
-            .expect_err("saved over the files it maps");
+        let err = rebuilt.save(&dir).expect_err("saved over the files it maps");
         assert_eq!(
             err.kind(),
             std::io::ErrorKind::InvalidInput,
@@ -875,10 +852,7 @@ fn half(at: &Path, id: &str, tag: &str) {
     let mut name = at.file_name().unwrap().to_os_string();
     name.push(".saving");
     let saving = at.with_file_name(name);
-    Graph::load_str(&nt, "ntriples")
-        .unwrap()
-        .save(&saving)
-        .unwrap();
+    Graph::load_str(&nt, "ntriples").unwrap().save(&saving).unwrap();
     std::fs::rename(&saving, at).unwrap();
     std::fs::write(at.join("sparq-store"), format!("root {id}\n")).unwrap();
 }
@@ -925,10 +899,7 @@ fn staging_is_per_store_and_never_claimed_on_its_own() {
     save_dataset(&theirs);
     stage(&theirs, "compact-new", &store_id(&b));
     drop(Graph::open(&a).unwrap());
-    assert!(
-        mine.join("sparq-staging").exists(),
-        "staging at a legacy name was touched"
-    );
+    assert!(mine.join("sparq-staging").exists(), "staging at a legacy name was touched");
     assert!(
         theirs.join("sparq-staging").exists(),
         "another store's staging was touched"
@@ -1085,24 +1056,14 @@ fn a_store_in_a_read_only_parent_opens_and_keeps_one_writer() {
         // Read-only opens share it, and exclude a writer.
         let r1 = Graph::open_read_only(&dir).unwrap();
         let r2 = Graph::open_read_only(&dir).unwrap();
-        assert!(
-            would_block(Graph::open(&dir)),
-            "a writer got in beside readers"
-        );
+        assert!(would_block(Graph::open(&dir)), "a writer got in beside readers");
         drop((r1, r2));
         // One writer, which excludes a second writer and readers.
         let mut g = Graph::open(&dir).unwrap();
-        assert!(
-            dir.join("sparq.lock").is_file(),
-            "upgrade did not create the inside lock"
-        );
+        assert!(dir.join("sparq.lock").is_file(), "upgrade did not create the inside lock");
         assert!(would_block(Graph::open(&dir)), "a second writer got in");
-        assert!(
-            would_block(Graph::open_read_only(&dir)),
-            "a reader got in beside the writer"
-        );
-        g.compact()
-            .expect("a clean compaction needs no outside directory swap");
+        assert!(would_block(Graph::open_read_only(&dir)), "a reader got in beside the writer");
+        g.compact().expect("a clean compaction needs no outside directory swap");
         assert!(dir.join("named/0/dict-meta.bin").is_file());
         g.apply_delta(&[triple("x")], &[]).unwrap();
         for _ in 0..2 {
@@ -1113,8 +1074,7 @@ fn a_store_in_a_read_only_parent_opens_and_keeps_one_writer() {
         let err = g.restore_in_place(Graph::new()).unwrap_err().to_string();
         assert!(err.contains(&parent.display().to_string()), "{err}");
         let slot = g.ensure_named(&iri("fresh")).unwrap();
-        g.apply_delta_to_named(slot, &[triple("named-update")], &[])
-            .unwrap();
+        g.apply_delta_to_named(slot, &[triple("named-update")], &[]).unwrap();
         g.clear_named_durable(&iri("g1")).unwrap();
         g.drop_named_durable(&iri("g0")).unwrap();
         g.apply_delta(&[triple("y")], &[]).unwrap();
@@ -1182,26 +1142,15 @@ fn an_earlier_releases_staging_is_refused_before_a_store_is_created() {
     check("open", Graph::open(&store).err().map(|e| e.to_string()));
     check(
         "open_or_create",
-        Graph::open_or_create(&store, &Graph::new())
-            .err()
-            .map(|e| e.to_string()),
+        Graph::open_or_create(&store, &Graph::new()).err().map(|e| e.to_string()),
     );
-    check(
-        "save",
-        Graph::new().save(&store).err().map(|e| e.to_string()),
-    );
+    check("save", Graph::new().save(&store).err().map(|e| e.to_string()));
     check(
         "build",
         Graph::build_external("".as_bytes(), "ntriples", &store, 1024).err(),
     );
-    assert!(
-        !store.join("dict-meta.bin").exists(),
-        "seeded over the residue"
-    );
-    assert!(
-        residue.join("perm0.bin").exists(),
-        "the residue was touched"
-    );
+    assert!(!store.join("dict-meta.bin").exists(), "seeded over the residue");
+    assert!(residue.join("perm0.bin").exists(), "the residue was touched");
     // Renamed back, it is the store.
     std::fs::remove_dir_all(&store).ok();
     std::fs::rename(&residue, &store).unwrap();
@@ -1222,10 +1171,7 @@ fn a_compaction_refuses_a_store_moved_inside() {
     g.apply_delta(&[triple("z")], &[]).unwrap();
     let err = g.compact().unwrap_err();
     assert!(err.contains("another graph store"), "{err}");
-    assert!(
-        dir.join("other").join("perm0.bin").exists(),
-        "the other store was removed"
-    );
+    assert!(dir.join("other").join("perm0.bin").exists(), "the other store was removed");
     g.apply_delta(&[triple("w")], &[]).unwrap();
     drop(g);
     std::fs::remove_dir_all(&root).ok();
@@ -1291,11 +1237,7 @@ fn a_read_only_open_names_a_named_graph_caught_mid_swap() {
     std::fs::write(aside.join("sparq-staging"), format!("compact-old {id}\n")).unwrap();
     let err = Graph::open_read_only(&dir).err().expect("opened mid-swap");
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
-    assert!(
-        err.to_string()
-            .contains("interrupted swap of a named graph"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("interrupted swap of a named graph"), "{err}");
     // A writable open recovers it.
     assert!(has(sub_graph(&Graph::open(&dir).unwrap(), "g0"), "b"));
     std::fs::remove_dir_all(&root).ok();
@@ -1311,15 +1253,9 @@ fn a_read_only_open_refuses_mixed_case_named_staging() {
     for suffix in ["CoMpAcT-NeW", "COMPACT-OLD", "SpArQ-PaRt"] {
         let staging = dir.join("named").join(format!("0.{suffix}"));
         std::fs::create_dir(&staging).unwrap();
-        let err = Graph::open_read_only(&dir)
-            .err()
-            .expect("opened with named staging");
+        let err = Graph::open_read_only(&dir).err().expect("opened with named staging");
         assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
-        assert!(
-            err.to_string()
-                .contains("interrupted swap of a named graph"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("interrupted swap of a named graph"), "{err}");
         assert!(staging.is_dir(), "read-only open changed staging");
         std::fs::remove_dir(staging).unwrap();
     }
@@ -1342,22 +1278,10 @@ fn reserved_names_match_in_any_case_and_held_files_are_reserved() {
     std::fs::create_dir_all(root.join("data")).unwrap();
     std::fs::create_dir_all(root.join("gK")).unwrap();
     for name in [
-        "ſparq-ſtore",
-        "ſparq-stagıng",
-        "data.locK",
-        "gK.LOCK",
-        "data.LOCK",
-        "data.Lock",
-        "SPARQ-STORE",
-        "SPARQ-STAGING",
-        "Sparq.Lock",
-        "x.Compact-New",
-        "x.COMPACT-OLD",
-        "named.Drop-New",
-        "named.DROP-OLD",
-        ".SPARQ-build-1",
-        "x.SPARQ-PART",
-        "x.COMPACT-NEW.LOCK",
+        "ſparq-ſtore", "ſparq-stagıng", "data.locK", "gK.LOCK",
+        "data.LOCK", "data.Lock", "SPARQ-STORE", "SPARQ-STAGING", "Sparq.Lock",
+        "x.Compact-New", "x.COMPACT-OLD", "named.Drop-New", "named.DROP-OLD",
+        ".SPARQ-build-1", "x.SPARQ-PART", "x.COMPACT-NEW.LOCK",
     ] {
         assert!(is_reserved_store_path(&root.join(name)).unwrap(), "{name}");
     }
@@ -1373,10 +1297,7 @@ fn reserved_names_match_in_any_case_and_held_files_are_reserved() {
     let renamed_lock = root.join("held-file");
     let g = Graph::open(&dir).unwrap();
     std::fs::hard_link(root.join("g.lock"), &renamed_lock).unwrap();
-    assert!(
-        is_reserved_store_path(&renamed_lock).unwrap(),
-        "a held lock file is not reserved"
-    );
+    assert!(is_reserved_store_path(&renamed_lock).unwrap(), "a held lock file is not reserved");
     drop(g);
     assert!(!is_reserved_store_path(&renamed_lock).unwrap());
     std::fs::remove_dir_all(&root).ok();
@@ -1389,17 +1310,9 @@ fn special_files_are_neither_store_directories_nor_lock_targets() {
     use sparq_core::dir_lock::{DirLock, LockLocation};
     let root = scratch("special-files");
     let fifo = root.join("fifo");
-    assert!(std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap()
-        .success());
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     for path in [&fifo, Path::new("/dev/null"), Path::new("/dev/stdout")] {
-        assert!(
-            LockLocation::sibling_of(path).is_err(),
-            "{} was accepted as a directory",
-            path.display()
-        );
+        assert!(LockLocation::sibling_of(path).is_err(), "{} was accepted as a directory", path.display());
         assert!(Graph::open(path).is_err());
         assert!(Graph::open_read_only(path).is_err());
         assert!(Graph::open_or_create(path, &Graph::new()).is_err());
@@ -1410,20 +1323,14 @@ fn special_files_are_neither_store_directories_nor_lock_targets() {
     let dir = root.join("store");
     std::os::unix::fs::symlink("/dev/null", root.join("store.lock")).unwrap();
     let location = LockLocation::sibling_of(&dir).unwrap();
-    assert_eq!(
-        DirLock::acquire(location).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_eq!(DirLock::acquire(location).unwrap_err().kind(), ErrorKind::InvalidInput);
     assert!(Graph::open_or_create(&dir, &Graph::new()).is_err());
     assert!(!dir.exists());
     std::fs::remove_file(root.join("store.lock")).unwrap();
     save_dataset(&dir);
     std::fs::remove_file(dir.join("sparq.lock")).unwrap();
     std::os::unix::fs::symlink("/dev/null", dir.join("sparq.lock")).unwrap();
-    assert_eq!(
-        Graph::open(&dir).err().unwrap().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_eq!(Graph::open(&dir).err().unwrap().kind(), ErrorKind::InvalidInput);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1446,10 +1353,7 @@ fn a_read_only_open_requires_access_to_the_inside_lock() {
     }
     let result = Graph::open_read_only(&dir);
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        result.err().expect("opened without the inside lock").kind(),
-        ErrorKind::PermissionDenied
-    );
+    assert_eq!(result.err().expect("opened without the inside lock").kind(), ErrorKind::PermissionDenied);
     assert!(Graph::open_read_only(&dir).is_ok());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1464,10 +1368,7 @@ fn staging_names_in_another_case_are_not_opened_as_live_stores() {
     std::fs::rename(&dir, &old).unwrap();
     stage(&old, "compact-old", &id);
     for result in [Graph::open(&old), Graph::open_read_only(&old)] {
-        assert_eq!(
-            result.err().expect("opened staging as a live store").kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_eq!(result.err().expect("opened staging as a live store").kind(), ErrorKind::InvalidInput);
     }
     assert!(old.join("sparq-staging").is_file());
     assert!(!dir.exists());
@@ -1496,13 +1397,7 @@ fn store_paths_reject_regular_files_before_creating_locks() {
     let path = root.join("ordinary-file");
     std::fs::write(&path, b"keep").unwrap();
     assert!(sparq_core::dir_lock::LockLocation::sibling_of(&path).is_err());
-    assert_eq!(
-        Graph::open_or_create(&path, &Graph::new())
-            .err()
-            .unwrap()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_eq!(Graph::open_or_create(&path, &Graph::new()).err().unwrap().kind(), ErrorKind::InvalidInput);
     assert!(!root.join("ordinary-file.lock").exists());
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
     std::fs::remove_dir_all(root).unwrap();

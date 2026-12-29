@@ -379,10 +379,7 @@ fn range_reads_after_bulk_reinserts_count_the_remaining_deletions() {
         DECODED_BLOCKS.take();
         assert_eq!(store.estimate(&pat), live.len());
         assert_eq!(DELETIONS_SCANNED.take(), 80);
-        assert!(
-            DECODED_BLOCKS.take() <= 2,
-            "only boundary blocks are needed"
-        );
+        assert!(DECODED_BLOCKS.take() <= 2, "only boundary blocks are needed");
 
         let scan = store.scan(&pat);
         assert!(scan

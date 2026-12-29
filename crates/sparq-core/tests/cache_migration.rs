@@ -1,7 +1,7 @@
 // Legacy derived caches must not override current literal semantics.
 #![cfg(feature = "mmap")]
 
-use oxrdf::{vocab::xsd, Literal, Term};
+use oxrdf::{Literal, Term, vocab::xsd};
 use sparq_core::Graph;
 use std::{
     collections::BTreeMap,
@@ -263,10 +263,7 @@ fn a_v3_temporal_cache_is_recomputed_for_year_zero() {
             xsd::DATE_TIME,
         )))
         .unwrap();
-    assert!(
-        graph.temporal_value(year_zero).is_some(),
-        "XSD 1.1 year zero parses"
-    );
+    assert!(graph.temporal_value(year_zero).is_some(), "XSD 1.1 year zero parses");
     for compressed in [false, true] {
         let scratch = Scratch::new();
         let archive = scratch.0.join("v3");

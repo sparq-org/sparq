@@ -53,9 +53,7 @@ fn sample_graph() -> Graph {
         // `StoredRef` record variant the blob can hold.
         nt.push_str(&format!("<http://example.org/subject/{i}> <http://example.org/p> <http://example.org/object/{i}> .\n"));
         nt.push_str(&format!("<http://example.org/subject/{i}> <http://example.org/label> \"literal value number {i}\" .\n"));
-        nt.push_str(&format!(
-            "<http://example.org/subject/{i}> <http://example.org/lang> \"value {i}\"@en .\n"
-        ));
+        nt.push_str(&format!("<http://example.org/subject/{i}> <http://example.org/lang> \"value {i}\"@en .\n"));
         nt.push_str(&format!("<http://example.org/subject/{i}> <http://example.org/n> \"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"));
     }
     Graph::load_str(&nt, "nt").expect("valid N-Triples")
@@ -85,13 +83,7 @@ fn materialise(g: &Graph) {
 fn exercise(g: &Graph) -> Vec<[String; 3]> {
     let mut dump: Vec<[String; 3]> = g
         .iter_ids()
-        .map(|t| {
-            [
-                g.dict().term(t[0]).to_string(),
-                g.dict().term(t[1]).to_string(),
-                g.dict().term(t[2]).to_string(),
-            ]
-        })
+        .map(|t| [g.dict().term(t[0]).to_string(), g.dict().term(t[1]).to_string(), g.dict().term(t[2]).to_string()])
         .collect();
     dump.sort();
     // Also drive the mmap LOOKUP path (binary search over dict-hash/dict-hid → stored()).
@@ -125,11 +117,10 @@ fn build_store(dir: &Path, mode: SaveMode) -> Vec<[String; 3]> {
         // sq-7d3dj.32.2.7 — force V2 emission on THIS thread only (no env mutation),
         // so the saved perms carry the SPQCPRM2 magic and decode through `decode_block_v2_at`.
         #[cfg(feature = "spqcprm2")]
-        SaveMode::CompressedV2 => {
-            sparq_core::compress::with_emit_format(sparq_core::compress::EmitFormat::V2, || {
-                g.save_compressed(dir).expect("save_compressed V2")
-            })
-        }
+        SaveMode::CompressedV2 => sparq_core::compress::with_emit_format(
+            sparq_core::compress::EmitFormat::V2,
+            || g.save_compressed(dir).expect("save_compressed V2"),
+        ),
     }
     // Reference dump comes from a clean reopen (so it reflects the on-disk decode, not the
     // in-RAM graph) — proves the pristine round-trip works before we corrupt anything.
@@ -143,10 +134,7 @@ fn build_store(dir: &Path, mode: SaveMode) -> Vec<[String; 3]> {
                 .map(|b| b.starts_with(b"SPQCPRM2"))
                 .unwrap_or(false)
         });
-        assert!(
-            saw_v2,
-            "V2 save produced no SPQCPRM2 perm — the V2 oracle arm is vacuous"
-        );
+        assert!(saw_v2, "V2 save produced no SPQCPRM2 perm — the V2 oracle arm is vacuous");
     }
     exercise(&clean)
 }
@@ -228,16 +216,9 @@ impl Scratch {
     fn restore_and_audit(&self, pristine: &Path, swept: &Path, reference: &[[String; 3]]) {
         self.put(swept, &std::fs::read(swept).unwrap());
         let names = |dir: &Path| -> std::collections::BTreeSet<_> {
-            std::fs::read_dir(dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect()
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect()
         };
-        assert_eq!(
-            names(&self.dir),
-            names(pristine),
-            "opening a corrupt store added or removed a file"
-        );
+        assert_eq!(names(&self.dir), names(pristine), "opening a corrupt store added or removed a file");
         for name in names(pristine) {
             assert!(
                 std::fs::read(self.dir.join(&name)).unwrap() == std::fs::read(pristine.join(&name)).unwrap(),
@@ -246,10 +227,7 @@ impl Scratch {
             );
         }
         let restored = Graph::open(&self.dir).expect("the restored store must open");
-        assert!(
-            exercise(&restored) == reference,
-            "the restored store must hold the same graph"
-        );
+        assert!(exercise(&restored) == reference, "the restored store must hold the same graph");
     }
 }
 
@@ -278,10 +256,7 @@ fn corruption_sweep(mode: SaveMode) {
     };
 
     let files = store_files(&pristine);
-    assert!(
-        files.iter().any(|p| p.ends_with("dict-terms.bin")),
-        "the term blob must exist"
-    );
+    assert!(files.iter().any(|p| p.ends_with("dict-terms.bin")), "the term blob must exist");
 
     for file in &files {
         let pristine_bytes = std::fs::read(file).unwrap();
@@ -308,11 +283,7 @@ fn corruption_sweep(mode: SaveMode) {
         };
         for &cut in &cuts {
             scratch.put(file, &pristine_bytes[..cut as usize]);
-            assert_safe(
-                &scratch.dir,
-                &reference,
-                &format!("truncate {name} -> {cut}/{len} (mode={mode_tag})"),
-            );
+            assert_safe(&scratch.dir, &reference, &format!("truncate {name} -> {cut}/{len} (mode={mode_tag})"));
         }
 
         // ---- BYTE-FLIP sweep: every position for small files; a stride for large ones,
@@ -324,11 +295,7 @@ fn corruption_sweep(mode: SaveMode) {
             for xor in [0x80u8, 0xFF, 0x01] {
                 flipped[pos] = pristine_bytes[pos] ^ xor;
                 scratch.put(file, &flipped);
-                assert_safe(
-                    &scratch.dir,
-                    &reference,
-                    &format!("flip {name}@{pos}^{xor:#x} (mode={mode_tag})"),
-                );
+                assert_safe(&scratch.dir, &reference, &format!("flip {name}@{pos}^{xor:#x} (mode={mode_tag})"));
             }
             flipped[pos] = pristine_bytes[pos];
             pos += stride;
@@ -342,9 +309,7 @@ fn corruption_sweep(mode: SaveMode) {
 // Keep the corruption inventory on the current semantic cache version.
 #[test]
 fn current_numeric_sidecar_is_in_corruption_inventory() {
-    for mode in [
-        SaveMode::Raw,
-        SaveMode::CompressedV1,
+    for mode in [SaveMode::Raw, SaveMode::CompressedV1,
         #[cfg(feature = "spqcprm2")]
         SaveMode::CompressedV2,
     ] {
@@ -426,10 +391,7 @@ fn dict_blob_non_utf8_is_rejected_not_ub() {
         }
         pos += 7; // stride so the test stays fast but still hits string payloads
     }
-    assert!(
-        saw_rejection,
-        "no blob corruption was rejected — the oracle is vacuous"
-    );
+    assert!(saw_rejection, "no blob corruption was rejected — the oracle is vacuous");
     scratch.restore_and_audit(&pristine, &blob, &reference);
     std::fs::remove_dir_all(&tmp).unwrap();
 }
@@ -467,10 +429,7 @@ fn quoted_triple_wrong_kind_component_is_safe_not_panic() {
     // Pristine store with triple terms must open and materialise cleanly.
     let clean = Graph::open(&pristine).expect("pristine star store must open");
     let reference = exercise(&clean);
-    assert!(
-        reference.iter().any(|r| r[2].contains("<<")),
-        "the reference dump must contain triple terms"
-    );
+    assert!(reference.iter().any(|r| r[2].contains("<<")), "the reference dump must contain triple terms");
 
     let blob = pristine.join("dict-terms.bin");
     let pristine_bytes = std::fs::read(&blob).unwrap();
@@ -485,11 +444,7 @@ fn quoted_triple_wrong_kind_component_is_safe_not_panic() {
         for xor in [0x01u8, 0x02, 0x03, 0x80, 0xFF] {
             flipped[pos] = pristine_bytes[pos] ^ xor;
             scratch.put(&blob, &flipped);
-            assert_safe(
-                &scratch.dir,
-                &reference,
-                &format!("star-blob flip @{pos}^{xor:#x}"),
-            );
+            assert_safe(&scratch.dir, &reference, &format!("star-blob flip @{pos}^{xor:#x}"));
         }
         flipped[pos] = pristine_bytes[pos];
         pos += 1;
@@ -509,10 +464,7 @@ fn tempdir() -> std::path::PathBuf {
         "sparq-mmap-oracle-{}-{}-{}",
         std::process::id(),
         n,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
     std::fs::create_dir_all(&p).unwrap();
     p

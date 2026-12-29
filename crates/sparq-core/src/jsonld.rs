@@ -22,26 +22,16 @@ const STATEMENT: usize = 64;
 
 impl Text {
     fn of(length: usize) -> Self {
-        Self {
-            left: TextBudget::for_document(length),
-            spent: false,
-        }
+        Self { left: TextBudget::for_document(length), spent: false }
     }
 
     /// `result`, unless this is why the conversion stopped.
     fn or(&self, result: Result<(), String>) -> Result<(), String> {
-        if self.spent {
-            Err(EXPANDS_TOO_FAR.to_owned())
-        } else {
-            result
-        }
+        if self.spent { Err(EXPANDS_TOO_FAR.to_owned()) } else { result }
     }
 
     fn count(&mut self, terms: [usize; 3], graph: Option<usize>) {
-        let bytes = terms
-            .into_iter()
-            .chain(graph)
-            .fold(0, usize::saturating_add);
+        let bytes = terms.into_iter().chain(graph).fold(0, usize::saturating_add);
         self.spent |= self.left.charge(bytes.saturating_sub(STATEMENT)).is_err();
     }
 }
@@ -85,26 +75,16 @@ impl RdfSink for Interner {
     }
 
     fn typed_literal(&mut self, lexical: String, datatype: &str) -> Self::Term {
-        (
-            self.dict.intern_lit(&lexical, datatype, None),
-            lexical.len() + datatype.len(),
-        )
+        (self.dict.intern_lit(&lexical, datatype, None), lexical.len() + datatype.len())
     }
 
     /// A direction makes the string an RDF 1.2 `rdf:dirLangString`.
-    fn language_literal(
-        &mut self,
-        lexical: String,
-        language: String,
-        dir: Option<&str>,
-    ) -> Self::Term {
+    fn language_literal(&mut self, lexical: String, language: String, dir: Option<&str>) -> Self::Term {
         let (datatype, tag) = match dir {
             Some(dir) => (rdf::DIR_LANG_STRING, format!("{language}--{dir}")),
             None => (rdf::LANG_STRING, language),
         };
-        let id = self
-            .dict
-            .intern_lit(&lexical, datatype.as_str(), Some(&tag));
+        let id = self.dict.intern_lit(&lexical, datatype.as_str(), Some(&tag));
         (id, lexical.len() + tag.len())
     }
 
@@ -144,12 +124,8 @@ impl<E, F: FnMut([&SharedTerm; 3], Option<&SharedTerm>) -> Result<(), E>> RdfSin
     }
 
     fn labelled_blank(&mut self, label: &str) -> Shared {
-        let node = BlankNode::new(label).unwrap_or_else(|_| {
-            self.relabelled
-                .entry(label.to_string())
-                .or_default()
-                .clone()
-        });
+        let node = BlankNode::new(label)
+            .unwrap_or_else(|_| self.relabelled.entry(label.to_string()).or_default().clone());
         let length = node.as_str().len();
         shared(node, length)
     }
@@ -162,21 +138,14 @@ impl<E, F: FnMut([&SharedTerm; 3], Option<&SharedTerm>) -> Result<(), E>> RdfSin
 
     fn typed_literal(&mut self, lexical: String, datatype: &str) -> Shared {
         let length = lexical.len() + datatype.len();
-        shared(
-            Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)),
-            length,
-        )
+        shared(Literal::new_typed_literal(lexical, NamedNode::new_unchecked(datatype)), length)
     }
 
     fn language_literal(&mut self, lexical: String, language: String, dir: Option<&str>) -> Shared {
         let length = lexical.len() + language.len();
         let literal = match dir {
             Some(dir) => {
-                let dir = if dir == "rtl" {
-                    BaseDirection::Rtl
-                } else {
-                    BaseDirection::Ltr
-                };
+                let dir = if dir == "rtl" { BaseDirection::Rtl } else { BaseDirection::Ltr };
                 Literal::new_directional_language_tagged_literal_unchecked(lexical, language, dir)
             }
             None => Literal::new_language_tagged_literal_unchecked(lexical, language),
@@ -201,12 +170,7 @@ pub(crate) fn for_each_quad<E>(
     base: Option<&str>,
     push: impl FnMut([&SharedTerm; 3], Option<&SharedTerm>) -> Result<(), E>,
 ) -> Result<Result<(), String>, E> {
-    let mut sink = Terms {
-        text: Text::of(text.len()),
-        relabelled: HashMap::new(),
-        push,
-        refused: None,
-    };
+    let mut sink = Terms { text: Text::of(text.len()), relabelled: HashMap::new(), push, refused: None };
     let result = convert(text.as_bytes(), base, &NoopLoader, &mut sink);
     let result = sink.text.or(result);
     sink.refused.map_or(Ok(result), Err)
@@ -242,10 +206,11 @@ fn convert(
     let mut options = JsonLdOptions::default();
     options.base = base.map(Into::into);
     let limits = ToRdfLimits::for_input_len(text.len());
-    to_rdf_sink_str(text, &options, loader, limits, sink).map_err(|e| match e.limit_message() {
-        Some(limit) => limit.to_owned(),
-        None => format!("invalid JSON-LD: {e}"),
-    })
+    to_rdf_sink_str(text, &options, loader, limits, sink)
+        .map_err(|e| match e.limit_message() {
+            Some(limit) => limit.to_owned(),
+            None => format!("invalid JSON-LD: {e}"),
+        })
 }
 
 /// Parses a document into its dictionary and triples, with named graphs folded.
@@ -270,10 +235,7 @@ pub(crate) fn load_dataset(
 ) -> Result<Graph, String> {
     let Interner { dict, quads, .. } = intern(text.as_bytes(), base, loader)?;
     if quads.iter().all(|(graph, _)| graph.is_none()) {
-        return Ok(Graph::build(
-            dict,
-            quads.into_iter().map(|(_, t)| t).collect(),
-        ));
+        return Ok(Graph::build(dict, quads.into_iter().map(|(_, t)| t).collect()));
     }
     let mut default = Vec::new();
     let mut named: Vec<(Id, Vec<[Id; 3]>)> = Vec::new();
@@ -299,9 +261,7 @@ pub(crate) fn load_dataset(
         let mut own = Dict::new();
         let mut ids: HashMap<Id, Id> = HashMap::new();
         for id in triples.iter_mut().flatten().filter(|id| !is_inline(**id)) {
-            *id = *ids
-                .entry(*id)
-                .or_insert_with(|| own.intern(&dict.term(*id)));
+            *id = *ids.entry(*id).or_insert_with(|| own.intern(&dict.term(*id)));
         }
         Graph::build(own, triples)
     };

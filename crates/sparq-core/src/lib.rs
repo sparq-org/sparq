@@ -6,46 +6,46 @@
 pub mod accept;
 #[path = "accept/specificity.rs"]
 mod accept_specificity;
+pub mod baseenc;
 #[cfg(feature = "mmap")]
 mod backing;
-pub mod baseenc;
 pub mod civil;
 pub mod compress;
 pub mod dict;
+pub mod hex;
 #[cfg(feature = "dict-spill")]
 pub mod dictspill;
-pub mod hex;
 // sq-96hp1 (survey §A2 / research/data-structures.md §B1): the OPT-IN Elias-Fano
 // / Partitioned-Elias-Fano column codecs with compressed `next_geq` seek. OFF by default — it is
 // a MEASUREMENT-GATED prototype plus its A/B harness, deliberately NOT routed as a `PermData`
 // variant and not called by any join, so the shipped store keeps the varint block codec
 // bit-exactly and the lean default / wasm build pays nothing. Pure `std`, no new dependency.
+#[cfg(feature = "elias-fano")]
+pub mod eliasfano;
+#[cfg(feature = "mmap")]
+pub mod dir_lock;
+#[cfg(all(test, feature = "mmap"))]
+mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
 mod child_base;
-#[cfg(all(test, feature = "mmap"))]
-mod crash;
-#[cfg(feature = "mmap")]
-pub mod dir_lock;
-#[cfg(feature = "elias-fano")]
-pub mod eliasfano;
-#[cfg(feature = "mmap")]
-pub mod extsort;
-#[cfg(all(test, feature = "mmap"))]
-mod fault;
-#[cfg(feature = "mmap")]
-mod group;
-#[cfg(all(test, feature = "mmap"))]
-mod journal_tests;
-#[cfg(feature = "mmap")]
-mod named_append;
 #[cfg(feature = "mmap")]
 mod staged_sync;
 #[cfg(feature = "mmap")]
 mod superseded;
+#[cfg(feature = "mmap")]
+mod named_append;
+#[cfg(feature = "mmap")]
+mod group;
+#[cfg(all(test, feature = "mmap"))]
+mod crash;
+#[cfg(all(test, feature = "mmap"))]
+mod journal_tests;
 #[cfg(all(test, feature = "mmap"))]
 mod swap_tests;
+#[cfg(feature = "mmap")]
+pub mod extsort;
 // (sq-7d3dj.18) Prefix-memoized IRI-validation fast path in FRONT of the full
 // `oxiri` RFC-3987 automaton. OPT-IN behind `iri-fast` (OFF by default) so the lean default /
 // wasm build never names `oxiri` as a direct dep and pays nothing; when on, the parallel
@@ -101,10 +101,10 @@ use temporal::Temporal;
 type ChunkPartials = Vec<(Dict, Vec<[Id; 3]>)>;
 // sq-f47w1 (survey §B1): RDF/XML parser is OPT-IN behind the `rdfxml` feature
 // so the default (lean) wasm bundle never links `oxrdfxml` (which pulls `quick-xml`).
-use oxrdf::vocab::xsd;
-use oxrdf::{Literal, NamedNode, Term};
 #[cfg(feature = "rdfxml")]
 use oxrdfxml::RdfXmlParser;
+use oxrdf::vocab::xsd;
+use oxrdf::{Literal, NamedNode, Term};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
 use store::{Pattern, TripleStore};
 
@@ -347,10 +347,7 @@ enum NumData {
     /// `Mapped`'s grow-over-immutable-base shape. Lookup: base first, side map as the
     /// fallback (the side map only ever holds ids the base does not cover).
     /// INVARIANT: the inner cache is never itself `Forked` (fork flattens one level).
-    Forked {
-        base: std::sync::Arc<NumData>,
-        extra: rustc_hash::FxHashMap<Id, f64>,
-    },
+    Forked { base: std::sync::Arc<NumData>, extra: rustc_hash::FxHashMap<Id, f64> },
 }
 
 impl NumData {
@@ -379,7 +376,9 @@ impl NumData {
                 None => extra.get(&id).copied(),
             },
             NumData::Owned(_) => unreachable!("Owned handled by lookup"),
-            NumData::Forked { base, extra } => base.lookup(id).or_else(|| extra.get(&id).copied()),
+            NumData::Forked { base, extra } => {
+                base.lookup(id).or_else(|| extra.get(&id).copied())
+            }
         }
     }
 
@@ -466,10 +465,7 @@ impl NumData {
                     // `fork` never freezes a Forked or Mapped base (invariant above).
                     _ => unreachable!("a forked numeric cache's base is Owned or Sparse"),
                 };
-                NumData::Forked {
-                    base: std::sync::Arc::new(folded),
-                    extra: rustc_hash::FxHashMap::default(),
-                }
+                NumData::Forked { base: std::sync::Arc::new(folded), extra: rustc_hash::FxHashMap::default() }
             }
             other => other,
         }
@@ -554,10 +550,7 @@ enum TempData {
     Sparse(rustc_hash::FxHashMap<Id, Temporal>),
     /// A FORKED graph's cache — see [`NumData::Forked`]: shared immutable base + a
     /// per-fork side map for terms interned after the fork.
-    Forked {
-        base: std::sync::Arc<TempData>,
-        extra: rustc_hash::FxHashMap<Id, Temporal>,
-    },
+    Forked { base: std::sync::Arc<TempData>, extra: rustc_hash::FxHashMap<Id, Temporal> },
 }
 
 /// Dense-cache flag byte of a temporal value: kind + timezone presence. 0 = not temporal.
@@ -579,11 +572,7 @@ fn temp_unflag(flag: u8, instant: f64) -> Option<Temporal> {
         4 => (temporal::TemporalKind::Date, true),
         _ => return None,
     };
-    Some(Temporal {
-        instant,
-        has_tz,
-        kind,
-    })
+    Some(Temporal { instant, has_tz, kind })
 }
 
 impl TempData {
@@ -617,9 +606,7 @@ impl TempData {
         match self {
             TempData::Owned(cells) => {
                 for (index, cell) in cells.iter().enumerate() {
-                    if matches!(cell.flag, 1..=4) {
-                        visit(index as Id + 1);
-                    }
+                    if matches!(cell.flag, 1..=4) { visit(index as Id + 1); }
                 }
             }
             TempData::Sparse(cells) => cells.keys().copied().for_each(visit),
@@ -631,9 +618,7 @@ impl TempData {
             TempData::Mapped(bytes, extra) => {
                 let count = Self::mapped_len(bytes);
                 for (index, flag) in bytes[count * 8..].iter().enumerate() {
-                    if matches!(flag, 1..=4) {
-                        visit(index as Id + 1);
-                    }
+                    if matches!(flag, 1..=4) { visit(index as Id + 1); }
                 }
                 extra.keys().copied().for_each(visit);
             }
@@ -655,14 +640,8 @@ impl TempData {
             let t = temporal_of_id(dict, id);
             match self {
                 TempData::Owned(cells) => cells.push(match t {
-                    Some(t) => TempCell {
-                        instant: t.instant,
-                        flag: temp_flag(t),
-                    },
-                    None => TempCell {
-                        instant: f64::NAN,
-                        flag: 0,
-                    },
+                    Some(t) => TempCell { instant: t.instant, flag: temp_flag(t) },
+                    None => TempCell { instant: f64::NAN, flag: 0 },
                 }),
                 TempData::Sparse(m) => {
                     if let Some(t) = t {
@@ -706,10 +685,7 @@ impl TempData {
                 // SAFETY: instants are `n` little-endian f64 at offset 0 (page-aligned).
                 let instants = unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<f64>(), n) };
                 let cells: Vec<TempCell> = (0..n)
-                    .map(|i| TempCell {
-                        instant: instants[i],
-                        flag: m[n * 8 + i],
-                    })
+                    .map(|i| TempCell { instant: instants[i], flag: m[n * 8 + i] })
                     .collect();
                 TempData::Forked {
                     base: std::sync::Arc::new(TempData::Owned(cells)),
@@ -727,18 +703,9 @@ impl TempData {
                 let folded = match &*base {
                     TempData::Owned(cells) => {
                         let mut cells = cells.clone();
-                        cells.resize(
-                            dict_len,
-                            TempCell {
-                                instant: f64::NAN,
-                                flag: 0,
-                            },
-                        );
+                        cells.resize(dict_len, TempCell { instant: f64::NAN, flag: 0 });
                         for (&id, &t) in &extra {
-                            cells[(id - 1) as usize] = TempCell {
-                                instant: t.instant,
-                                flag: temp_flag(t),
-                            };
+                            cells[(id - 1) as usize] = TempCell { instant: t.instant, flag: temp_flag(t) };
                         }
                         TempData::Owned(cells)
                     }
@@ -749,10 +716,7 @@ impl TempData {
                     }
                     _ => unreachable!("a forked temporal cache's base is Owned or Sparse"),
                 };
-                TempData::Forked {
-                    base: std::sync::Arc::new(folded),
-                    extra: rustc_hash::FxHashMap::default(),
-                }
+                TempData::Forked { base: std::sync::Arc::new(folded), extra: rustc_hash::FxHashMap::default() }
             }
             other => other,
         }
@@ -799,11 +763,7 @@ impl TempData {
 /// (no `Term` materialisation). `None` for non-temporal terms and ill-formed lexicals.
 fn temporal_of_id(dict: &Dict, id: Id) -> Option<Temporal> {
     match dict.term_parts(id) {
-        dict::TermParts::Lit {
-            value,
-            datatype,
-            lang: None,
-        } => Temporal::of_lit(value, datatype),
+        dict::TermParts::Lit { value, datatype, lang: None } => Temporal::of_lit(value, datatype),
         _ => None,
     }
 }
@@ -831,14 +791,8 @@ fn temporals_of(dict: &Dict, build: CacheBuild) -> Vec<TempCell> {
     let n = dict.len();
     let cell = |i: usize| -> TempCell {
         match temporal_of_id(dict, i as Id + 1) {
-            Some(t) => TempCell {
-                instant: t.instant,
-                flag: temp_flag(t),
-            },
-            None => TempCell {
-                instant: f64::NAN,
-                flag: 0,
-            },
+            Some(t) => TempCell { instant: t.instant, flag: temp_flag(t) },
+            None => TempCell { instant: f64::NAN, flag: 0 },
         }
     };
     cells_of(n, build, cell)
@@ -873,12 +827,7 @@ fn write_temporals(path: &std::path::Path, flags: &[u8], instants: &[f64]) -> st
     use std::io::Write;
     let mut f = std::io::BufWriter::new(FreshFile::create(path)?);
     // SAFETY: reinterpret the contiguous f64 column as bytes for writing.
-    let ibytes = unsafe {
-        std::slice::from_raw_parts(
-            instants.as_ptr().cast::<u8>(),
-            std::mem::size_of_val(instants),
-        )
-    };
+    let ibytes = unsafe { std::slice::from_raw_parts(instants.as_ptr().cast::<u8>(), std::mem::size_of_val(instants)) };
     f.write_all(ibytes)?;
     f.write_all(flags)?;
     commit_fresh(f)
@@ -900,12 +849,7 @@ pub fn parse_xsd_f64(v: &str) -> Option<f64> {
         "-INF" => Some(f64::NEG_INFINITY),
         // Only ASCII digits / sign / point / exponent letters reach Rust's parser, which
         // excludes every non-XSD spelling (`inf`/`infinity`/`nan`/hex/`_` separators …).
-        _ if v
-            .bytes()
-            .all(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')) =>
-        {
-            v.parse::<f64>().ok()
-        }
+        _ if v.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')) => v.parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -921,8 +865,7 @@ pub fn exact_numeric_literal_valid(value: &str, datatype: &str) -> bool {
         };
         return !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
     }
-    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype))
-        && numeric_literal_valid(value, datatype)
+    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype)) && numeric_literal_valid(value, datatype)
 }
 
 /// Validates numeric lexical forms and integer subtype facets.
@@ -954,45 +897,19 @@ pub fn numeric_literal_valid(value: &str, datatype: &str) -> bool {
         }
         let zero = body.bytes().all(|b| b == b'0');
         let negative = value.starts_with('-') && !zero;
-        if datatype == xsd::INTEGER.as_str() {
-            return true;
-        }
-        if datatype == xsd::POSITIVE_INTEGER.as_str() {
-            return !negative && !zero;
-        }
-        if datatype == xsd::NON_NEGATIVE_INTEGER.as_str() {
-            return !negative;
-        }
-        if datatype == xsd::NEGATIVE_INTEGER.as_str() {
-            return negative;
-        }
-        if datatype == xsd::NON_POSITIVE_INTEGER.as_str() {
-            return negative || zero;
-        }
-        let Ok(n) = value.parse::<i128>() else {
-            return false;
-        };
-        if datatype == xsd::LONG.as_str() {
-            return i64::try_from(n).is_ok();
-        }
-        if datatype == xsd::INT.as_str() {
-            return i32::try_from(n).is_ok();
-        }
-        if datatype == xsd::SHORT.as_str() {
-            return i16::try_from(n).is_ok();
-        }
-        if datatype == xsd::BYTE.as_str() {
-            return i8::try_from(n).is_ok();
-        }
-        if datatype == xsd::UNSIGNED_LONG.as_str() {
-            return u64::try_from(n).is_ok();
-        }
-        if datatype == xsd::UNSIGNED_INT.as_str() {
-            return u32::try_from(n).is_ok();
-        }
-        if datatype == xsd::UNSIGNED_SHORT.as_str() {
-            return u16::try_from(n).is_ok();
-        }
+        if datatype == xsd::INTEGER.as_str() { return true; }
+        if datatype == xsd::POSITIVE_INTEGER.as_str() { return !negative && !zero; }
+        if datatype == xsd::NON_NEGATIVE_INTEGER.as_str() { return !negative; }
+        if datatype == xsd::NEGATIVE_INTEGER.as_str() { return negative; }
+        if datatype == xsd::NON_POSITIVE_INTEGER.as_str() { return negative || zero; }
+        let Ok(n) = value.parse::<i128>() else { return false };
+        if datatype == xsd::LONG.as_str() { return i64::try_from(n).is_ok(); }
+        if datatype == xsd::INT.as_str() { return i32::try_from(n).is_ok(); }
+        if datatype == xsd::SHORT.as_str() { return i16::try_from(n).is_ok(); }
+        if datatype == xsd::BYTE.as_str() { return i8::try_from(n).is_ok(); }
+        if datatype == xsd::UNSIGNED_LONG.as_str() { return u64::try_from(n).is_ok(); }
+        if datatype == xsd::UNSIGNED_INT.as_str() { return u32::try_from(n).is_ok(); }
+        if datatype == xsd::UNSIGNED_SHORT.as_str() { return u16::try_from(n).is_ok(); }
         return datatype == xsd::UNSIGNED_BYTE.as_str() && u8::try_from(n).is_ok();
     }
     if datatype == xsd::DECIMAL.as_str() {
@@ -1074,9 +991,7 @@ pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
 
 fn numeric_of(term: &Term) -> f64 {
     match term {
-        Term::Literal(l) if is_numeric_dt(l) => {
-            cached_numeric_f64(l.value(), l.datatype().as_str())
-        }
+        Term::Literal(l) if is_numeric_dt(l) => cached_numeric_f64(l.value(), l.datatype().as_str()),
         _ => f64::NAN,
     }
 }
@@ -1325,14 +1240,8 @@ impl Graph {
             }};
         }
         match format {
-            "ntriples"
-            | "n-triples"
-            | "nt"
-            | "application/n-triples"
-            | "nquads"
-            | "n-quads"
-            | "nq"
-            | "application/n-quads" => {
+            "ntriples" | "n-triples" | "nt" | "application/n-triples" | "nquads" | "n-quads"
+            | "nq" | "application/n-quads" => {
                 return Self::parse_to_triples(text, format);
             }
             "trig" | "application/trig" => {
@@ -1472,11 +1381,7 @@ impl Graph {
 
     /// (sq-tonhr.2) [`load_dataset_serial`] with an optional base IRI — the shared
     /// body behind the no-base serial loader and [`load_dataset_with_base`].
-    fn load_dataset_serial_base(
-        text: &str,
-        format: &str,
-        base: Option<&str>,
-    ) -> Result<Graph, String> {
+    fn load_dataset_serial_base(text: &str, format: &str, base: Option<&str>) -> Result<Graph, String> {
         use oxrdf::GraphName;
         use std::collections::HashMap;
         let bytes = text.as_bytes();
@@ -1540,10 +1445,8 @@ impl Graph {
         }
         let build_terms = |triples: &[[Term; 3]]| -> Graph {
             let mut dict = Dict::new();
-            let ids: Vec<[Id; 3]> = triples
-                .iter()
-                .map(|[s, p, o]| [dict.intern(s), dict.intern(p), dict.intern(o)])
-                .collect();
+            let ids: Vec<[Id; 3]> =
+                triples.iter().map(|[s, p, o]| [dict.intern(s), dict.intern(p), dict.intern(o)]).collect();
             Self::build(dict, ids)
         };
         let mut g: Option<Graph> = None;
@@ -1659,10 +1562,7 @@ impl Graph {
         // serially. Otherwise aim for ~4 chunks/thread (the Turtle policy), capped by document size.
         let threads = rayon::current_num_threads().max(1);
         if threads == 1 {
-            return Self::load_dataset_serial(
-                std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
-                "trig",
-            );
+            return Self::load_dataset_serial(std::str::from_utf8(bytes).map_err(|e| e.to_string())?, "trig");
         }
         let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
         Self::load_trig_chunked(bytes, target)
@@ -1687,10 +1587,8 @@ impl Graph {
             _ => return serial(),
         };
         type ChunkBuckets = Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>;
-        let per_chunk: Result<Vec<ChunkBuckets>, String> = chunks
-            .par_iter()
-            .map(|chunk| parse_trig_chunk(chunk))
-            .collect();
+        let per_chunk: Result<Vec<ChunkBuckets>, String> =
+            chunks.par_iter().map(|chunk| parse_trig_chunk(chunk)).collect();
         let per_chunk = match per_chunk {
             Ok(p) => p,
             // An over-eager split produced invalid TriG — redo the whole document serially. This is
@@ -1831,10 +1729,7 @@ impl Graph {
         // re-entered a path that locks the same mutex. The snapshot of matches is taken
         // while the lock is held, so correctness is preserved.
         let matches: Vec<u32> = {
-            let mut guard = self
-                .graph_prefix_index
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner());
             let order: &Vec<u32> = match guard.as_ref() {
                 Some((len, idx)) if *len == n => idx,
                 _ => {
@@ -1923,9 +1818,7 @@ impl Graph {
     /// durable slot id and must not be retained across changes to the named-graph list.
     #[inline]
     pub fn named_graph_index(&self, name: &Term) -> Option<usize> {
-        self.named_index
-            .positions(&self.named, name)
-            .map(|p| p.first)
+        self.named_index.positions(&self.named, name).map(|p| p.first)
     }
 
     /// The named graphs, in their (positional) order: each a self-contained graph (read
@@ -1944,12 +1837,7 @@ impl Graph {
     /// and are never taken out or shifted. In-memory named graphs (a view a caller added) may
     /// be removed as long as no store's named graph comes after them.
     fn check_named_movable_from(&self, from: usize) -> Result<(), String> {
-        match self
-            .named
-            .iter()
-            .skip(from)
-            .find(|(_, g)| g.is_directory_backed())
-        {
+        match self.named.iter().skip(from).find(|(_, g)| g.is_directory_backed()) {
             Some((name, _)) => Err(format!(
                 "{name} is a named graph of this graph's store: it changes only through the \
                  durable methods (apply_delta_to_named, clear_named_durable, drop_named_durable), \
@@ -1974,11 +1862,9 @@ impl Graph {
             );
         }
         if g.is_directory_backed() {
-            return Err(
-                "a directory-backed graph cannot become a named graph of another graph \
+            return Err("a directory-backed graph cannot become a named graph of another graph \
                  (its updates are logged in its own store): fork it for an in-memory copy"
-                    .to_owned(),
-            );
+                .to_owned());
         }
         #[cfg(feature = "mmap")]
         if let Some(d) = &g.detached {
@@ -1994,28 +1880,19 @@ impl Graph {
     /// Bulk membership changes rebuild exact positions and invalidate the prefix order.
     fn named_changed(&mut self) {
         self.named_index = named_index::NamedIndex::from_named(&self.named);
-        *self
-            .graph_prefix_index
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn push_named(&mut self, name: Term, graph: Graph) {
         self.named.push((name, NamedGraph::new(graph)));
         self.named_index.append(&self.named);
-        *self
-            .graph_prefix_index
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn remove_named_at(&mut self, i: usize) -> (Term, NamedGraph) {
         self.named_index.remove(&self.named, i);
         let removed = self.named.remove(i);
-        *self
-            .graph_prefix_index
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         removed
     }
 
@@ -2099,10 +1976,7 @@ impl Graph {
     /// Keeps only the named graphs for which `keep(name, graph)` is true, in order. Refused,
     /// changing nothing, as [`remove_named`](Self::remove_named): when a graph it would drop,
     /// or one after it, is a named graph of this graph's store.
-    pub fn retain_named(
-        &mut self,
-        mut keep: impl FnMut(&Term, &Graph) -> bool,
-    ) -> Result<(), String> {
+    pub fn retain_named(&mut self, mut keep: impl FnMut(&Term, &Graph) -> bool) -> Result<(), String> {
         self.refuse_if_detached()?;
         let keeps: Vec<bool> = self.named.iter().map(|(n, g)| keep(n, g)).collect();
         if let Some(first) = keeps.iter().position(|k| !k) {
@@ -2308,10 +2182,7 @@ impl Graph {
     /// pool, stage 3 (the caller's thread) merges dictionaries — so decode overlaps
     /// parse+merge and streaming ingest approaches max(decode, parse).
     #[cfg(feature = "parallel")]
-    pub fn load_reader_parallel<R: std::io::Read + Send>(
-        reader: R,
-        format: &str,
-    ) -> Result<Graph, String> {
+    pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) -> Result<Graph, String> {
         if !matches!(format, "ntriples" | "n-triples") {
             return Self::load_reader(reader, format);
         }
@@ -2322,10 +2193,7 @@ impl Graph {
     /// as a parameter so tests can exercise the multi-block / boundary-straddling paths
     /// cheaply (production always passes 32 MiB).
     #[cfg(feature = "parallel")]
-    fn load_ntriples_pipelined<R: std::io::Read + Send>(
-        reader: R,
-        block_size: usize,
-    ) -> Result<Graph, String> {
+    fn load_ntriples_pipelined<R: std::io::Read + Send>(reader: R, block_size: usize) -> Result<Graph, String> {
         use std::sync::mpsc::sync_channel;
         // ≥2 rayon threads: ONE sharded dict spans all blocks, so the per-block dict merge
         // — the measured serial `merge_remap` that capped load scaling at ~1.8× on 4
@@ -2377,12 +2245,8 @@ impl Graph {
                 }
             }
             // Join parse first (it feeds stage 3 — surface a parse error), then the producer.
-            parser
-                .join()
-                .map_err(|_| "parse thread panicked".to_string())??;
-            producer
-                .join()
-                .map_err(|_| "read thread panicked".to_string())?
+            parser.join().map_err(|_| "parse thread panicked".to_string())??;
+            producer.join().map_err(|_| "read thread panicked".to_string())?
         })?;
         if sharded {
             let (dict, ids) = finish_sharded(sd, all);
@@ -2533,22 +2397,17 @@ impl Graph {
             return self.save_named(dir, layout);
         }
         write_store_marker(dir, role)?;
-        let full_base = self
-            .wal
-            .log()
-            .filter(|wal| role == Role::Root || wal.full_child);
+        let full_base = self.wal.log().filter(|wal| role == Role::Root || wal.full_child);
         match (layout, full_base) {
             (ImageLayout::Compressed, _) => self.store.save_compressed(dir)?,
-            (ImageLayout::Migrate, Some(wal)) => {
-                self.store.copy_base_permutations(&wal.dir, dir)?
-            }
+            (ImageLayout::Migrate, Some(wal)) => self.store.copy_base_permutations(&wal.dir, dir)?,
             _ => self.store.save(dir)?, // folds any delta-overlay into the persisted permutations
         }
         self.dict.save_mmap(dir)?; // includes appended (delta-overlay) terms
-                                   // (sq-7ph8) STREAM the numeric/temporal caches block-by-block straight from
-                                   // the in-RAM cache instead of materialising a whole-dictionary dense intermediate
-                                   // (`dense_numerics`/`dense_temporals`) first — bounding the finalize RSS peak for a
-                                   // SPARSE/FORKED cache (the common non-numeric/non-temporal case).
+        // (sq-7ph8) STREAM the numeric/temporal caches block-by-block straight from
+        // the in-RAM cache instead of materialising a whole-dictionary dense intermediate
+        // (`dense_numerics`/`dense_temporals`) first — bounding the finalize RSS peak for a
+        // SPARSE/FORKED cache (the common non-numeric/non-temporal case).
         let n = self.dict.len();
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
@@ -2622,7 +2481,11 @@ impl Graph {
     /// sub-graphs behind; when there are none we remove both the subtree and the manifest
     /// so a graph that lost all its named graphs persists as a clean default-only directory.
     #[cfg(feature = "mmap")]
-    fn save_named(&self, dir: &std::path::Path, layout: ImageLayout) -> std::io::Result<()> {
+    fn save_named(
+        &self,
+        dir: &std::path::Path,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
@@ -2665,12 +2528,8 @@ impl Graph {
     ) -> std::io::Result<(Vec<(Term, NamedGraph)>, u32)> {
         let named_dir = dir.join(NAMED_SUBDIR);
         check_named_container(&named_dir)?;
-        let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?.unwrap_or(
-            NamedManifest {
-                entries: Vec::new(),
-                next_slot: 0,
-            },
-        );
+        let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?
+            .unwrap_or(NamedManifest { entries: Vec::new(), next_slot: 0 });
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
@@ -2990,11 +2849,8 @@ impl Graph {
         g.share_tree();
         // WALs may contain prefixes of materialization. Redo the retained journal in order.
         if retained {
-            g.tree
-                .retain_journal(g.txn.as_ref().expect("attached journal"));
-            g.tree
-                .materializing
-                .store(true, std::sync::atomic::Ordering::Release);
+            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
+            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
             for op in txn_ops {
                 if let Err(e) = g.redo_txn_op(op) {
                     g.poison_txn();
@@ -3036,25 +2892,15 @@ impl Graph {
         // before the marker existed (which valued an `xsd:float` lexical at the nearest f64,
         // not its f32 value) — is recomputed from the dictionary.
         let numerics = match std::fs::File::open(&np) {
-            Ok(f)
-                if f.metadata()?.len() as usize
-                    == NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>() =>
+            Ok(f) if f.metadata()?.len() as usize
+                == NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>() =>
             {
-                let m = backing::Backing::open_file(
-                    f,
-                    (NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>()) as u64,
-                )?;
+                let m = backing::Backing::open_file(f, (NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>()) as u64)?;
                 if m[..NUMERICS_MAGIC.len()] == NUMERICS_MAGIC {
                     match m {
-                        backing::Backing::Owned(bytes) => NumData::Owned(
-                            bytes[NUMERICS_MAGIC.len()..]
-                                .chunks_exact(8)
-                                .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
-                                .collect(),
-                        ),
-                        backing::Backing::Mapped(m) => {
-                            NumData::Mapped(m, rustc_hash::FxHashMap::default())
-                        }
+                        backing::Backing::Owned(bytes) => NumData::Owned(bytes[NUMERICS_MAGIC.len()..]
+                            .chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect()),
+                        backing::Backing::Mapped(m) => NumData::Mapped(m, rustc_hash::FxHashMap::default()),
                     }
                 } else {
                     NumData::Owned(numerics_of(&dict, build))
@@ -3069,20 +2915,10 @@ impl Graph {
                 match m {
                     backing::Backing::Owned(bytes) => {
                         let n = bytes.len() / 9;
-                        TempData::Owned(
-                            bytes[..n * 8]
-                                .chunks_exact(8)
-                                .zip(&bytes[n * 8..])
-                                .map(|(b, &flag)| TempCell {
-                                    instant: f64::from_le_bytes(b.try_into().unwrap()),
-                                    flag,
-                                })
-                                .collect(),
-                        )
+                        TempData::Owned(bytes[..n * 8].chunks_exact(8).zip(&bytes[n * 8..])
+                            .map(|(b, &flag)| TempCell { instant: f64::from_le_bytes(b.try_into().unwrap()), flag }).collect())
                     }
-                    backing::Backing::Mapped(m) => {
-                        TempData::Mapped(m, rustc_hash::FxHashMap::default())
-                    }
+                    backing::Backing::Mapped(m) => TempData::Mapped(m, rustc_hash::FxHashMap::default()),
                 }
             }
             // Absent or stale (a graph saved before this cache existed): recompute —
@@ -3314,9 +3150,7 @@ impl Graph {
                     // the running dict), the user-requested "parallelise parsing of the file".
                     // Still bounded-memory: one ~64 MiB buffer + its partials at a time.
                     #[cfg(feature = "parallel")]
-                    build_external_ntriples_parallel(
-                        reader, &mut dict, &mut buf, &mut runs, &tmp, chunk,
-                    )?;
+                    build_external_ntriples_parallel(reader, &mut dict, &mut buf, &mut runs, &tmp, chunk)?;
                     #[cfg(not(feature = "parallel"))]
                     for t in NTriplesParser::new().for_reader(reader) {
                         let t = t.map_err(|e| e.to_string())?;
@@ -3338,12 +3172,7 @@ impl Graph {
             } else {
                 (build_timing::PathKind::Serial, None)
             };
-            build_timing::report(
-                "parse+intern+spill done",
-                kind,
-                cons,
-                _t_build.elapsed().as_secs_f64(),
-            );
+            build_timing::report("parse+intern+spill done", kind, cons, _t_build.elapsed().as_secs_f64());
         }
 
         // Merge the SPO runs into the SPO permutation file (deduplicating).
@@ -3351,10 +3180,7 @@ impl Graph {
         extsort::kway_merge(&runs, &spo_path).map_err(|e| e.to_string())?;
         #[cfg(all(feature = "mmap", feature = "parallel"))]
         if build_timing::enabled() {
-            eprintln!(
-                "[build-timing] kway_merge SPO done | {:.2}s wall to here",
-                _t_build.elapsed().as_secs_f64()
-            );
+            eprintln!("[build-timing] kway_merge SPO done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
         }
         for r in &runs {
             std::fs::remove_file(r).ok();
@@ -3387,8 +3213,7 @@ impl Graph {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
                     .map_err(|e| e.to_string())
             } else {
-                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per)
-                    .map_err(|e| e.to_string())
+                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per).map_err(|e| e.to_string())
             }
         };
         // The sibling sorts are independent — run them CONCURRENTLY (each in its own tmp
@@ -3410,30 +3235,24 @@ impl Graph {
                 .map_err(|e| e.to_string())?;
                 let (tf, ti) = {
                     let cells = temporals_of(dict_ref, CacheBuild::Pooled);
-                    (
-                        cells.iter().map(|c| c.flag).collect::<Vec<u8>>(),
-                        cells.iter().map(|c| c.instant).collect::<Vec<f64>>(),
-                    )
+                    (cells.iter().map(|c| c.flag).collect::<Vec<u8>>(), cells.iter().map(|c| c.instant).collect::<Vec<f64>>())
                 };
-                write_temporals(&dir.join(TEMPORAL_CACHE_FILE), &tf, &ti)
-                    .map_err(|e| e.to_string())?;
+                write_temporals(&dir.join(TEMPORAL_CACHE_FILE), &tf, &ti).map_err(|e| e.to_string())?;
                 Ok(())
             });
             #[cfg(feature = "parallel")]
             {
                 use rayon::prelude::*;
                 let per = (chunk / siblings.len().max(1)).max(1 << 16);
-                siblings.par_iter().try_for_each(|&perm| {
-                    sib_sort(perm, &tmp.join(format!("p{}", perm as usize)), per)
-                })?;
+                siblings
+                    .par_iter()
+                    .try_for_each(|&perm| sib_sort(perm, &tmp.join(format!("p{}", perm as usize)), per))?;
             }
             #[cfg(not(feature = "parallel"))]
             for &perm in &siblings {
                 sib_sort(perm, &tmp, chunk)?;
             }
-            finalize
-                .join()
-                .map_err(|_| "dict-finalize thread panicked".to_string())??;
+            finalize.join().map_err(|_| "dict-finalize thread panicked".to_string())??;
             Ok(())
         })?;
         // memmap2's non-unix stub has no Drop impl; on unix this unmaps the input.
@@ -3441,10 +3260,7 @@ impl Graph {
         drop(map);
         #[cfg(all(feature = "mmap", feature = "parallel"))]
         if build_timing::enabled() {
-            eprintln!(
-                "[build-timing] sibling sorts ∥ dict-save done | {:.2}s wall to here",
-                _t_build.elapsed().as_secs_f64()
-            );
+            eprintln!("[build-timing] sibling sorts ∥ dict-save done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
         }
 
         // sq-vkz7: the siblings are already `SPQCPRM1`; compress SPO LAST, now
@@ -3514,7 +3330,10 @@ impl Graph {
         // did that first and only THEN rejected an unsupported `format`, we would have already
         // destroyed an existing dataset at `dir` (data loss) while returning `Err`. So the
         // format check happens up-front, before `create_dir_all`/`remove_dir_all`.
-        if !matches!(format, "nquads" | "n-quads" | "trig" | "application/trig") {
+        if !matches!(
+            format,
+            "nquads" | "n-quads" | "trig" | "application/trig"
+        ) {
             return Err(format!(
                 "build_external_quads: unsupported quad format {format:?} (expected nquads or trig)"
             ));
@@ -3636,7 +3455,8 @@ impl Graph {
         macro_rules! route {
             ($q:expr) => {{
                 let q = $q.map_err(|e| e.to_string())?;
-                let triple = TripleRef::new(&q.subject, q.predicate.as_ref(), q.object.as_ref());
+                let triple =
+                    TripleRef::new(&q.subject, q.predicate.as_ref(), q.object.as_ref());
                 let slot = match q.graph_name {
                     GraphName::DefaultGraph => {
                         have_default = true;
@@ -3660,8 +3480,7 @@ impl Graph {
                     }
                 };
                 let w = pool.writer(slot)?;
-                ser.serialize_triple(triple, &mut *w)
-                    .map_err(|e| e.to_string())?;
+                ser.serialize_triple(triple, &mut *w).map_err(|e| e.to_string())?;
             }};
         }
 
@@ -3701,8 +3520,7 @@ impl Graph {
             let named_dir = dir.join(NAMED_SUBDIR);
             std::fs::create_dir_all(&named_dir).map_err(|e| e.to_string())?;
             for i in 0..names.len() {
-                let f = std::fs::File::open(spill_dir.join(format!("g{i}.nt")))
-                    .map_err(|e| e.to_string())?;
+                let f = std::fs::File::open(spill_dir.join(format!("g{i}.nt"))).map_err(|e| e.to_string())?;
                 let sub_dir = named_dir.join(i.to_string());
                 std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
                 write_store_marker(&sub_dir, Role::Child).map_err(|e| e.to_string())?;
@@ -3766,8 +3584,8 @@ impl Graph {
         build_timing::reset();
 
         // Stages 1-3: decompress + parallel parse + bounded-cache resolve + stage.
-        let mut interner = dictspill::SpillInterner::new(default_shards(), &tmp, cfg)
-            .map_err(|e| e.to_string())?;
+        let mut interner =
+            dictspill::SpillInterner::new(default_shards(), &tmp, cfg).map_err(|e| e.to_string())?;
         build_external_ntriples_dictspill(reader, &mut interner)?;
         if build_timing::enabled() {
             // [sq-3l43] The spill path's "merge" bucket is the bounded PARALLEL
@@ -3787,10 +3605,7 @@ impl Graph {
         let t_cons = std::time::Instant::now();
         let plan = dictspill::consolidate(interner, dir, &tmp, cfg)?;
         if build_timing::enabled() {
-            eprintln!(
-                "[build-timing] dict consolidate (spilled): {:.2}s",
-                t_cons.elapsed().as_secs_f64()
-            );
+            eprintln!("[build-timing] dict consolidate (spilled): {:.2}s", t_cons.elapsed().as_secs_f64());
         }
 
         // Phase 5: remap the staged triples to final dense ids, spilling SPO-sorted runs.
@@ -3804,10 +3619,7 @@ impl Graph {
         let spo_path = dir.join(format!("perm{}.bin", Perm::Spo as usize));
         extsort::kway_merge(&runs, &spo_path).map_err(|e| e.to_string())?;
         if build_timing::enabled() {
-            eprintln!(
-                "[build-timing] kway_merge SPO done | {:.2}s wall to here",
-                _t_build.elapsed().as_secs_f64()
-            );
+            eprintln!("[build-timing] kway_merge SPO done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
         }
         for r in &runs {
             std::fs::remove_file(r).ok();
@@ -3832,23 +3644,19 @@ impl Graph {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
                     .map_err(|e| e.to_string())
             } else {
-                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per)
-                    .map_err(|e| e.to_string())
+                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per).map_err(|e| e.to_string())
             }
         };
         {
             use rayon::prelude::*;
             let per = (chunk / siblings.len().max(1)).max(1 << 16);
-            siblings.par_iter().try_for_each(|&perm| {
-                sib_sort(perm, &tmp.join(format!("p{}", perm as usize)), per)
-            })?;
+            siblings
+                .par_iter()
+                .try_for_each(|&perm| sib_sort(perm, &tmp.join(format!("p{}", perm as usize)), per))?;
         }
         drop(map);
         if build_timing::enabled() {
-            eprintln!(
-                "[build-timing] sibling sorts done | {:.2}s wall to here",
-                _t_build.elapsed().as_secs_f64()
-            );
+            eprintln!("[build-timing] sibling sorts done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
         }
         // SPO compressed last, now that no sibling sort needs it raw (see `build_external_opts`).
         if compressed {
@@ -3897,12 +3705,7 @@ impl Graph {
         let cells = self.exact_temporals.get_or_init(|| {
             let mut cells = rustc_hash::FxHashMap::default();
             self.temporals.for_each_id(&mut |id| {
-                if let dict::TermParts::Lit {
-                    value,
-                    datatype,
-                    lang: None,
-                } = self.dict.term_parts(id)
-                {
+                if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
                     if let Some(cell) = temporal::ExactCacheCell::of_lit(value, datatype) {
                         cells.insert(id, cell);
                     }
@@ -3930,11 +3733,11 @@ impl Graph {
             return Some((id - dict::INLINE_BASE).to_string());
         }
         match self.dict.term_parts(id) {
-            dict::TermParts::Lit {
-                value,
-                datatype,
-                lang: None,
-            } if exact_numeric_literal_valid(value, datatype) => Some(value.to_string()),
+            dict::TermParts::Lit { value, datatype, lang: None }
+                if exact_numeric_literal_valid(value, datatype) =>
+            {
+                Some(value.to_string())
+            }
             _ => None,
         }
     }
@@ -4023,14 +3826,10 @@ impl Graph {
     /// A rough estimate of the graph's in-memory footprint in bytes (dictionary +
     /// the six permutation indexes and the exact named-graph index), for benchmarking.
     pub fn heap_bytes(&self) -> usize {
-        self.dict.heap_bytes()
-            + self.store.heap_bytes()
-            + self.numerics.heap_bytes()
-            + self.temporals.heap_bytes()
+        self.dict.heap_bytes() + self.store.heap_bytes() + self.numerics.heap_bytes() + self.temporals.heap_bytes()
             + self.named_index.heap_bytes()
             + self.exact_temporals.get().map_or(0, |cells| {
-                cells.capacity()
-                    * (std::mem::size_of::<Id>() + std::mem::size_of::<temporal::ExactCacheCell>())
+                cells.capacity() * (std::mem::size_of::<Id>() + std::mem::size_of::<temporal::ExactCacheCell>())
             })
     }
 
@@ -4114,20 +3913,14 @@ impl Graph {
     /// fall out of run boundaries; for distinct objects use
     /// [`iter_ids_sorted`](Self::iter_ids_sorted)`(2)`.
     pub fn iter_ids(&self) -> TripleIdIter<'_> {
-        TripleIdIter {
-            scan: self.store.scan(&[None, None, None]),
-            i: 0,
-        }
+        TripleIdIter { scan: self.store.scan(&[None, None, None]), i: 0 }
     }
 
     /// [`iter_ids`](Self::iter_ids) sorted by the canonical column `col`
     /// (0 = subject, 1 = predicate, 2 = object) — e.g. `iter_ids_sorted(2)` yields
     /// object-sorted triples so distinct objects are adjacent.
     pub fn iter_ids_sorted(&self, col: usize) -> TripleIdIter<'_> {
-        TripleIdIter {
-            scan: self.store.scan_sorted(&[None, None, None], col),
-            i: 0,
-        }
+        TripleIdIter { scan: self.store.scan_sorted(&[None, None, None], col), i: 0 }
     }
 
     // ---- Structural fork (snapshot generations) --------------------------------------
@@ -4185,8 +3978,7 @@ impl Graph {
     /// When a selected graph is a store's and its slot cannot be opened. Read it first with
     /// [`try_named_graph`](Self::try_named_graph) to get that failure as an error.
     pub fn fork_scoped(&self, names: &[Term]) -> Graph {
-        let mut selected: Vec<usize> = names
-            .iter()
+        let mut selected: Vec<usize> = names.iter()
             .filter_map(|name| self.named_index.positions(&self.named, name))
             .flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
             .collect();
@@ -4233,8 +4025,7 @@ impl Graph {
             // The fork shares values and the precision memo; exact temporal keys stay lazy.
             exact_temporals: std::sync::OnceLock::new(),
             decimal_needs_exact_comparison: std::sync::atomic::AtomicU64::new(
-                self.decimal_needs_exact_comparison
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed),
             ),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named_index: named_index::NamedIndex::from_named(&named),
@@ -4296,11 +4087,7 @@ impl Graph {
     pub fn pending_delta_len(&self) -> usize {
         self.store.overlay_len()
             + self.dict.appended_len()
-            + self
-                .named
-                .iter()
-                .map(|(_, g)| g.pending_delta_len())
-                .sum::<usize>()
+            + self.named.iter().map(|(_, g)| g.pending_delta_len()).sum::<usize>()
     }
 
     // ---- Incremental updates (T17): delta-overlay + WAL durability ------------------
@@ -4314,11 +4101,7 @@ impl Graph {
     /// materialization of a committed journal frame, its WAL sync is deferred until
     /// checkpoint; the journal already covers recovery. Fold the overlay back into the immutable base
     /// periodically with [`compact`](Self::compact).
-    pub fn apply_delta(
-        &mut self,
-        inserts: &[[Term; 3]],
-        deletes: &[[Term; 3]],
-    ) -> Result<(), String> {
+    pub fn apply_delta(&mut self, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> Result<(), String> {
         if inserts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
@@ -4479,8 +4262,7 @@ impl Graph {
             }))
             .map_err(|e| (false, format!("txn journal commit refused: {e}")))?;
             if let Some(j) = &self.txn {
-                tree.prepare_journal(j)
-                    .map_err(|e| (false, e.to_string()))?;
+                tree.prepare_journal(j).map_err(|e| (false, e.to_string()))?;
             }
             // Append errors freeze the shared tree until recovery.
             let appended = match &mut self.txn {
@@ -4493,10 +4275,8 @@ impl Graph {
             }
             if let Some(j) = &self.txn {
                 tree.retain_journal(j);
-                tree.materializing
-                    .store(true, std::sync::atomic::Ordering::Release);
-                tree.checkpoint_on_drop
-                    .store(true, std::sync::atomic::Ordering::Release);
+                tree.materializing.store(true, std::sync::atomic::Ordering::Release);
+                tree.checkpoint_on_drop.store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(());
         }
@@ -4547,9 +4327,7 @@ impl Graph {
             if self.txn.is_some() {
                 self.begin_durable_write()?;
             }
-            self.tree
-                .materializing
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
             if !self.tree.grouping() {
                 self.tree.checkpoint_if_due().map_err(|e| e.to_string())?;
             }
@@ -4567,9 +4345,7 @@ impl Graph {
             if self.txn.is_some() {
                 self.begin_durable_write()?;
             }
-            self.tree
-                .materializing
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
             self.tree.checkpoint().map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -4693,11 +4469,7 @@ impl Graph {
                     .iter()
                     .map(|r| {
                         let spo = scan.to_spo(r);
-                        [
-                            self.dict.term(spo[0]),
-                            self.dict.term(spo[1]),
-                            self.dict.term(spo[2]),
-                        ]
+                        [self.dict.term(spo[0]), self.dict.term(spo[1]), self.dict.term(spo[2])]
                     })
                     .collect()
             };
@@ -4798,14 +4570,10 @@ impl Graph {
         if self.tree.materializing() {
             let child = &self.named[idx].1;
             let named_dir = dir.join(NAMED_SUBDIR);
-            let slot = child
-                .named_slot_in(&named_dir)
-                .ok_or("named graph has no durable slot")?;
+            let slot = child.named_slot_in(&named_dir).ok_or("named graph has no durable slot")?;
             let live_bytes = self.named_index.manifest_entry_bytes
                 - named_append::entry_bytes(&self.named[idx].0);
-            self.tree
-                .defer_drop(dir, slot, live_bytes)
-                .map_err(|e| e.to_string())?;
+            self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
             self.remove_named_at(idx);
             return Ok(true);
         }
@@ -4881,9 +4649,7 @@ impl Graph {
         #[cfg(feature = "mmap")]
         if self.tree.materializing() && self.wal.is_durable() {
             let names: Vec<_> = self.named.iter().map(|(n, _)| n.clone()).collect();
-            for name in names {
-                self.drop_named_durable(&name)?;
-            }
+            for name in names { self.drop_named_durable(&name)?; }
             return Ok(());
         }
         #[cfg(feature = "mmap")]
@@ -4936,14 +4702,7 @@ impl Graph {
                     GraphName::NamedNode(n) => Some(Term::NamedNode(n)),
                     GraphName::BlankNode(b) => Some(Term::BlankNode(b)),
                 };
-                out.push((
-                    slot,
-                    [
-                        subject_term(&q.subject),
-                        Term::NamedNode(q.predicate),
-                        q.object,
-                    ],
-                ));
+                out.push((slot, [subject_term(&q.subject), Term::NamedNode(q.predicate), q.object]));
             }
             Ok(out)
         }
@@ -5168,13 +4927,7 @@ impl Graph {
             .collect();
         let ins_ids: Vec<[Id; 3]> = inserts
             .iter()
-            .map(|[s, p, o]| {
-                [
-                    self.dict.intern(s),
-                    self.dict.intern(p),
-                    self.dict.intern(o),
-                ]
-            })
+            .map(|[s, p, o]| [self.dict.intern(s), self.dict.intern(p), self.dict.intern(o)])
             .collect();
         // Keep the numeric- and temporal-filter caches covering the grown dictionary.
         self.numerics.extend_for(&self.dict, old_len);
@@ -5185,15 +4938,8 @@ impl Graph {
         if let Some(cells) = self.exact_temporals.get_mut() {
             for i in old_len..self.dict.len() {
                 let id = i as Id + 1;
-                if self.temporals.lookup(id).is_none() {
-                    continue;
-                }
-                if let dict::TermParts::Lit {
-                    value,
-                    datatype,
-                    lang: None,
-                } = self.dict.term_parts(id)
-                {
+                if self.temporals.lookup(id).is_none() { continue; }
+                if let dict::TermParts::Lit { value, datatype, lang: None } = self.dict.term_parts(id) {
                     if let Some(cell) = temporal::ExactCacheCell::of_lit(value, datatype) {
                         cells.insert(id, cell);
                     }
@@ -5205,12 +4951,7 @@ impl Graph {
         // exclusive Graph borrow prevents queries from observing a stale safe verdict.
         // Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
         if self.dict.len() != old_len {
-            if self
-                .decimal_needs_exact_comparison
-                .load(std::sync::atomic::Ordering::Relaxed)
-                & 3
-                == 1
-            {
+            if self.decimal_needs_exact_comparison.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
                 self.compute_decimal_needing_exact_comparison();
             }
             let _ = self.float_literal.compare_exchange(
@@ -5317,15 +5058,9 @@ impl Graph {
         if self.dict.is_forked() {
             self.dict = self.dict.compacted();
             let n = self.dict.len();
-            let numerics = std::mem::replace(
-                &mut self.numerics,
-                NumData::Sparse(rustc_hash::FxHashMap::default()),
-            );
+            let numerics = std::mem::replace(&mut self.numerics, NumData::Sparse(rustc_hash::FxHashMap::default()));
             self.numerics = numerics.fold(n);
-            let temporals = std::mem::replace(
-                &mut self.temporals,
-                TempData::Sparse(rustc_hash::FxHashMap::default()),
-            );
+            let temporals = std::mem::replace(&mut self.temporals, TempData::Sparse(rustc_hash::FxHashMap::default()));
             self.temporals = temporals.fold(n);
         }
         // Directory staging serializes the overlay directly. Keep it until publication
@@ -5413,10 +5148,7 @@ impl Graph {
     #[cfg(feature = "mmap")]
     fn tree_has_sparse_slots(&self) -> bool {
         self.next_slot as usize != self.named.len()
-            || self
-                .named
-                .iter()
-                .any(|(_, sub)| sub.tree_has_sparse_slots())
+            || self.named.iter().any(|(_, sub)| sub.tree_has_sparse_slots())
     }
 
     #[cfg(feature = "mmap")]
@@ -5457,10 +5189,8 @@ impl Graph {
         // The shared crash-safe swap, writing `self`'s CURRENT image as the new base, then
         // adopting the re-opened directory-backed graph in place. (sq-ft7u)
         debug_assert_eq!(self.persist_dir().as_deref(), Some(dir));
-        self.publish_staged_base_or_freeze(|this, new_dir, role| {
-            this.save_image(new_dir, role, layout)
-        })
-        .map_err(|e| e.to_string())
+        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_image(new_dir, role, layout))
+            .map_err(|e| e.to_string())
     }
 
     /// (sq-ft7u) PUBLIC crash-safe RESTORE-INTO-DURABLE seam. Atomically REPLACE the
@@ -5552,9 +5282,7 @@ impl Graph {
             Ok(())
         })();
         if validated.is_err() {
-            self.tree
-                .checkpoint_on_drop
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.tree.checkpoint_on_drop.store(false, std::sync::atomic::Ordering::Release);
         }
         validated?;
         self.tree.checkpoint()
@@ -5584,17 +5312,12 @@ impl Graph {
     {
         self.checkpoint_before_base_rewrite()?;
         let dir = self.persist_dir().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the graph is not directory-backed",
-            )
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the graph is not directory-backed")
         })?;
         let lock = self.lock.clone();
         let staged = {
             let this: &Graph = self;
-            stage_new_base(&dir, lock.as_deref(), |new_dir, role| {
-                write_new_base(this, new_dir, role)
-            })
+            stage_new_base(&dir, lock.as_deref(), |new_dir, role| write_new_base(this, new_dir, role))
         };
         let staged = match staged {
             Ok(staged) => staged,
@@ -5916,8 +5639,7 @@ impl Graph {
         #[cfg(feature = "mmap")]
         self.open_all_named().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
-        self.checkpoint_before_base_rewrite()
-            .map_err(|e| e.to_string())?;
+        self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
         // term orphaned by a prior delete/drop is dropped (it is never re-interned).
         let mut fresh = self.reintern_live()?;
@@ -5929,10 +5651,8 @@ impl Graph {
             // its files in the directory before the renames, keeps its lock (the same `Arc`)
             // throughout, and adopts the graph re-opened from the new base with a fresh WAL, so
             // subsequent updates WAL-append to it (`publish_staged_base_or_freeze`).
-            self.publish_staged_base_or_freeze(|_, new_dir, role| {
-                fresh.save_unlocked(new_dir, role)
-            })
-            .map_err(|e| e.to_string())?;
+            self.publish_staged_base_or_freeze(|_, new_dir, role| fresh.save_unlocked(new_dir, role))
+                .map_err(|e| e.to_string())?;
             // What was erased is still in the replaced tree: wait until that is gone.
             tree.removal.wait();
             return Ok(());
@@ -5954,11 +5674,7 @@ impl Graph {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    [
-                        self.dict.term(spo[0]),
-                        self.dict.term(spo[1]),
-                        self.dict.term(spo[2]),
-                    ]
+                    [self.dict.term(spo[0]), self.dict.term(spo[1]), self.dict.term(spo[2])]
                 })
                 .collect()
         };
@@ -6652,11 +6368,7 @@ fn create_staging(
     }
     mark_staging(&scratch, kind, id)?;
     publish_rename(&scratch, staging)?;
-    fsync_dir(
-        staging
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(".")),
-    )
+    fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
 }
 
 /// Makes the directory `new` with the group and permissions of the directory `like`. It is its
@@ -6688,13 +6400,7 @@ fn take_group_and_mode(dir: &std::fs::File, like: &std::fs::Metadata) -> std::io
         let set = |mode| dir.set_permissions(PermissionsExt::from_mode(mode));
         // Some systems and service sandboxes refuse only the setgid bit, and that is no reason
         // to refuse the swap.
-        set(mode).or_else(|e| {
-            if mode & 0o2000 != 0 {
-                set(mode & !0o2000)
-            } else {
-                Err(e)
-            }
-        })?;
+        set(mode).or_else(|e| if mode & 0o2000 != 0 { set(mode & !0o2000) } else { Err(e) })?;
     }
     Ok(())
 }
@@ -6728,12 +6434,7 @@ fn remove_staging_scratch(staging: &std::path::Path, kind: &str) -> std::io::Res
             })
         });
     if !only_a_record {
-        return Err(not_own_staging(
-            &scratch,
-            kind,
-            "holds more than a staging record",
-            None,
-        ));
+        return Err(not_own_staging(&scratch, kind, "holds more than a staging record", None));
     }
     std::fs::remove_dir_all(&scratch)
 }
@@ -7090,9 +6791,7 @@ fn remove_staging_dir(staging: &std::path::Path) -> std::io::Result<()> {
     remove_staging_scratch(staging, "cleanup")?;
     fsync_dir(staging)?;
     publish_rename(staging, &scratch)?;
-    let parent = staging
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = staging.parent().unwrap_or_else(|| std::path::Path::new("."));
     fsync_dir(parent)?;
     fault_point("remove-record", staging)?;
     match std::fs::remove_file(scratch.join(STAGING_MARKER)) {
@@ -7159,12 +6858,7 @@ fn staging_mark(
     live: &std::path::Path,
 ) -> std::io::Result<Option<String>> {
     if !std::fs::symlink_metadata(staging)?.is_dir() {
-        return Err(not_own_staging(
-            staging,
-            kind,
-            "is not a directory",
-            Some(live),
-        ));
+        return Err(not_own_staging(staging, kind, "is not a directory", Some(live)));
     }
     let owner = read_staging_record(staging)?
         .map(|(k, id)| {
@@ -7218,9 +6912,9 @@ fn leftover_record(dir: &std::path::Path, kind: &str, id: Option<&str>) -> std::
     let Some((k, owner)) = read_staging_record(dir)? else {
         return Ok(false);
     };
-    let named_as_staging = dir.file_name().is_some_and(|n| {
-        dir_lock::comparable_name(&n.to_string_lossy()).ends_with(&format!(".{kind}"))
-    });
+    let named_as_staging = dir
+        .file_name()
+        .is_some_and(|n| dir_lock::comparable_name(&n.to_string_lossy()).ends_with(&format!(".{kind}")));
     Ok(k == kind && id == Some(owner.as_str()) && !named_as_staging)
 }
 
@@ -7441,11 +7135,7 @@ fn claim_store(
 /// lock file beside it could be neither opened nor created, because its parent directory is not
 /// writable by this process.
 #[cfg(feature = "mmap")]
-fn needs_outside_lock(
-    dir: &std::path::Path,
-    lock: &dir_lock::DirLock,
-    what: &str,
-) -> std::io::Error {
+fn needs_outside_lock(dir: &std::path::Path, lock: &dir_lock::DirLock, what: &str) -> std::io::Error {
     if dir_lock::is_filesystem_root(dir) {
         return std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -7453,10 +7143,7 @@ fn needs_outside_lock(
                 "{} cannot be {what}: the filesystem root {} has no parent directory for an \
                  outside lock. Its inside lock {} permits ordinary opens and updates; keep \
                  the store in a subdirectory of {} for operations that rename it",
-                dir.display(),
-                dir.display(),
-                lock.location().path().display(),
-                dir.display()
+                dir.display(), dir.display(), lock.location().path().display(), dir.display()
             ),
         );
     }
@@ -7653,9 +7340,7 @@ fn check_store_internals(dir: &std::path::Path) -> std::io::Result<()> {
                 return refused(&path, "is a symbolic link");
             }
             if kind.is_file()
-                && IN_PLACE_FILES.contains(
-                    &dir_lock::comparable_name(&entry.file_name().to_string_lossy()).as_str(),
-                )
+                && IN_PLACE_FILES.contains(&dir_lock::comparable_name(&entry.file_name().to_string_lossy()).as_str())
                 && hard_links(&path, &entry.metadata()?)? > 1
             {
                 return refused(&path, "is written in place and has another hard link");
@@ -7780,8 +7465,7 @@ fn swap_dir_to_new_base<F>(
 where
     F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
 {
-    let (graph, superseded) =
-        stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)?;
+    let (graph, superseded) = stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)?;
     graph.tree.removal.start(superseded);
     Ok(graph)
 }
@@ -7977,8 +7661,7 @@ impl StagedBase {
                 && fsync_dir(parent).is_ok()
                 && clear_staging_mark(dir).is_ok();
             #[cfg(windows)]
-            let rolled_back =
-                rolled_back && root_lock.is_none_or(|lock| lock.lock_inside().is_ok());
+            let rolled_back = rolled_back && root_lock.is_none_or(|lock| lock.lock_inside().is_ok());
             if rolled_back {
                 drop(new_inside);
                 remove_staging_dir(&new_dir).ok();
@@ -8584,9 +8267,7 @@ fn read_named_manifest_inner(
     let prefix = &bytes[..stable.unwrap_or(bytes.len())];
     let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
     let (header_len, entry_bytes, versioned) = match version {
-        NAMED_FORMAT_VERSION | named_append::VERSION => {
-            (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true)
-        }
+        NAMED_FORMAT_VERSION | named_append::VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
         NAMED_FORMAT_VERSION_V1 => (12usize, MIN_MANIFEST_ENTRY_BYTES, false),
         other => {
             return Err(bad(&format!(
@@ -8697,31 +8378,17 @@ fn encode_graph_name(buf: &mut Vec<u8>, name: &Term) -> std::io::Result<()> {
 /// asset, but the loader stays memory-safe under corruption like the rest of `open`).
 #[cfg(feature = "mmap")]
 fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> {
-    let kind = *bytes
-        .get(pos)
-        .ok_or("truncated manifest (missing kind byte)")?;
+    let kind = *bytes.get(pos).ok_or("truncated manifest (missing kind byte)")?;
     let lo = pos + 1;
     let len_end = lo + 4;
-    let len_bytes = bytes
-        .get(lo..len_end)
-        .ok_or("truncated manifest (missing length)")?;
+    let len_bytes = bytes.get(lo..len_end).ok_or("truncated manifest (missing length)")?;
     let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
-    let val_end = len_end
-        .checked_add(len)
-        .ok_or("graph name length overflows")?;
-    let val_bytes = bytes
-        .get(len_end..val_end)
-        .ok_or("truncated manifest (length exceeds buffer)")?;
-    let val = std::str::from_utf8(val_bytes)
-        .map_err(|_| "non-UTF-8 graph name in manifest".to_string())?;
+    let val_end = len_end.checked_add(len).ok_or("graph name length overflows")?;
+    let val_bytes = bytes.get(len_end..val_end).ok_or("truncated manifest (length exceeds buffer)")?;
+    let val = std::str::from_utf8(val_bytes).map_err(|_| "non-UTF-8 graph name in manifest".to_string())?;
     let term = match kind {
-        0 => Term::NamedNode(
-            oxrdf::NamedNode::new(val).map_err(|e| format!("invalid IRI graph name: {e}"))?,
-        ),
-        1 => Term::BlankNode(
-            oxrdf::BlankNode::new(val)
-                .map_err(|e| format!("invalid blank-node graph name: {e}"))?,
-        ),
+        0 => Term::NamedNode(oxrdf::NamedNode::new(val).map_err(|e| format!("invalid IRI graph name: {e}"))?),
+        1 => Term::BlankNode(oxrdf::BlankNode::new(val).map_err(|e| format!("invalid blank-node graph name: {e}"))?),
         k => return Err(format!("unknown graph-name kind byte {k}")),
     };
     Ok((term, val_end))
@@ -8768,10 +8435,7 @@ fn sync_log_data(file: &std::fs::File, path: &std::path::Path) -> std::io::Resul
     fault_point("sync-data", path)?;
     #[cfg(test)]
     if io_fault::sync_fails(path) {
-        return Err(std::io::Error::other(format!(
-            "injected fsync fault for {}",
-            path.display()
-        )));
+        return Err(std::io::Error::other(format!("injected fsync fault for {}", path.display())));
     }
     file.sync_data()?;
     #[cfg(test)]
@@ -8976,11 +8640,7 @@ impl Wal {
         Ok(buf)
     }
 
-    fn write_frame(
-        file: &mut std::fs::File,
-        path: &std::path::Path,
-        buf: &[u8],
-    ) -> std::io::Result<()> {
+    fn write_frame(file: &mut std::fs::File, path: &std::path::Path, buf: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         // Test-only partial-frame append failure.
         #[cfg(test)]
@@ -9687,9 +9347,7 @@ impl TxnJournal {
 
     fn frame(&mut self, records: &[TxnOp]) -> std::io::Result<Vec<u8>> {
         if self.poisoned {
-            return Err(std::io::Error::other(
-                "txn journal refused: reopen the graph",
-            ));
+            return Err(std::io::Error::other("txn journal refused: reopen the graph"));
         }
         if records.is_empty() {
             return Ok(Vec::new());
@@ -9760,7 +9418,9 @@ impl TxnJournal {
         #[cfg(test)]
         if let Some(drop_tail) = io_fault::take(&io_fault::JOURNAL_DROP_TAIL) {
             let keep = buf.len().saturating_sub(drop_tail);
-            let partial = file.write_all(&buf[..keep]).and_then(|()| file.sync_data());
+            let partial = file
+                .write_all(&buf[..keep])
+                .and_then(|()| file.sync_data());
             partial?;
             return Err(std::io::Error::other(
                 "injected txn journal append fault: a partial frame is on disk",
@@ -9941,11 +9601,9 @@ fn numerics_of(dict: &Dict, build: CacheBuild) -> Vec<f64> {
         match dict.term_parts(i as Id + 1) {
             // Cache only raw lexical/facet-valid values within the numeric
             // representation lane; invalid raw whitespace remains a cache miss.
-            dict::TermParts::Lit {
-                value,
-                datatype,
-                lang: None,
-            } if is_numeric_datatype_str(datatype) => cached_numeric_f64(value, datatype),
+            dict::TermParts::Lit { value, datatype, lang: None } if is_numeric_datatype_str(datatype) => {
+                cached_numeric_f64(value, datatype)
+            }
             _ => f64::NAN,
         }
     };
@@ -9967,9 +9625,7 @@ pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM03";
 fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
     use std::io::Write;
     // SAFETY: reinterpret the contiguous f64 cache as bytes for writing.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(nums.as_ptr().cast::<u8>(), std::mem::size_of_val(nums))
-    };
+    let bytes = unsafe { std::slice::from_raw_parts(nums.as_ptr().cast::<u8>(), std::mem::size_of_val(nums)) };
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
     w.write_all(&NUMERICS_MAGIC)?;
     w.write_all(bytes)?;
@@ -10008,9 +9664,7 @@ fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std
         //   native-endian read in `NumData::as_slice`: this cache is rebuilt locally, never shipped
         //   cross-arch, so write-native + read-native round-trips. Byte-identical to the old dense
         //   write (asserted by `streamed_caches_byte_identical_to_dense`).
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(&buf[..]))
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(&buf[..])) };
         w.write_all(bytes)?;
         buf.clear();
         Ok(())
@@ -10039,11 +9693,7 @@ fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std
 /// in a second pass through a small `u8` block. Peak resident memory is the block size, not
 /// the dictionary — matching the streamed dict-spill write. Output bytes are identical.
 #[cfg(feature = "mmap")]
-fn stream_write_temporals(
-    path: &std::path::Path,
-    n: usize,
-    temp: &TempData,
-) -> std::io::Result<()> {
+fn stream_write_temporals(path: &std::path::Path, n: usize, temp: &TempData) -> std::io::Result<()> {
     use std::io::Write;
     let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
     const BLOCK: usize = 1 << 16;
@@ -10060,9 +9710,7 @@ fn stream_write_temporals(
         // (consumed before `buf.clear()`); native-endian, symmetric with the native-endian temporal
         // read path and byte-identical to `write_temporals`. The trailing flag column below is a
         // plain `Vec<u8>` write (no unsafe).
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(&buf[..]))
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), std::mem::size_of_val(&buf[..])) };
         w.write_all(bytes)?;
         buf.clear();
         Ok(())
@@ -10123,10 +9771,7 @@ fn rdfxml_triples<'a>(
             .with_base_iri(base)
             .map_err(|e| format!("invalid base IRI {base:?}: {e}"))?;
     }
-    Ok(sparq_jsonld::untrusted::limited(
-        bytes.len(),
-        parser.for_slice(bytes),
-    ))
+    Ok(sparq_jsonld::untrusted::limited(bytes.len(), parser.for_slice(bytes)))
 }
 
 /// The document that `reader` holds, for a syntax whose limits need all of it.
@@ -10336,12 +9981,7 @@ impl ExactSizeIterator for TripleIdIter<'_> {}
 pub fn bench_remap(n: usize, dict_size: usize, iters: usize) -> f64 {
     // Cheap deterministic LCG scatter (no rand dep, no Date/Random harness restrictions).
     let mut x: u64 = 0x9E3779B97F4A7C15;
-    let mut next = || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        x
-    };
+    let mut next = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
     let ds = dict_size.max(1) as u64;
     let mut triples: Vec<[Id; 3]> = Vec::with_capacity(n);
     for _ in 0..n {
@@ -10360,9 +10000,7 @@ pub fn bench_remap(n: usize, dict_size: usize, iters: usize) -> f64 {
         remap_extend(&mut out, triples.clone(), &remap);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         std::hint::black_box(&out);
-        if ms < best {
-            best = ms;
-        }
+        if ms < best { best = ms; }
     }
     best
 }
@@ -10584,11 +10222,9 @@ fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     match o {
         Term::NamedNode(n) => dict.intern_iri(n.as_str()),
         Term::BlankNode(b) => dict.intern_blank(b.as_str()),
-        Term::Literal(l) => dict.intern_lit(
-            l.value(),
-            l.datatype().as_str(),
-            crate::dict::lang_with_dir(l).as_deref(),
-        ),
+        Term::Literal(l) => {
+            dict.intern_lit(l.value(), l.datatype().as_str(), crate::dict::lang_with_dir(l).as_deref())
+        }
         // RDF 1.2 triple term: rare; fall back to the owned-Term path (handles nesting +
         // content-addressed triple ids identically to the serial parser).
         Term::Triple(_) => dict.intern(o),
@@ -10712,12 +10348,11 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
     // Past the keyword: `PREFIX` is 6 bytes, `BASE` is 4. `is_sparql_directive_start` guarantees
     // one of them matches at `start` followed by whitespace.
-    let kw_len =
-        if bytes[start..].len() >= 6 && bytes[start..start + 6].eq_ignore_ascii_case(b"prefix") {
-            6
-        } else {
-            4 // base
-        };
+    let kw_len = if bytes[start..].len() >= 6 && bytes[start..start + 6].eq_ignore_ascii_case(b"prefix") {
+        6
+    } else {
+        4 // base
+    };
     // Skip whitespace/comments up to the IRIREF (for PREFIX the PNAME_NS sits in between; we
     // don't need to validate it — the only `<` before the directive's own IRIREF is that IRIREF,
     // and oxttl validates the PNAME_NS when it re-parses the snapshot).
@@ -10793,10 +10428,12 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
             (Some(x), Some(y)) => x.min(y),
         };
         match bytes[i] {
-            b'#' => match memchr::memchr(b'\n', &bytes[i..]) {
-                Some(off) => i += off + 1,
-                None => i = n,
-            },
+            b'#' => {
+                match memchr::memchr(b'\n', &bytes[i..]) {
+                    Some(off) => i += off + 1,
+                    None => i = n,
+                }
+            }
             b'<' => {
                 i += 1;
                 // clippy::question_mark (rust-clippy 1.97): an unterminated `<` (no closing
@@ -10814,11 +10451,7 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
                         }
                         if bytes[i] == b'\\' {
                             i += 2;
-                        } else if bytes[i] == q
-                            && i + 2 < n
-                            && bytes[i + 1] == q
-                            && bytes[i + 2] == q
-                        {
+                        } else if bytes[i] == q && i + 2 < n && bytes[i + 1] == q && bytes[i + 2] == q {
                             i += 3;
                             break;
                         } else {
@@ -10836,10 +10469,12 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
                     i += 1;
                 }
             }
-            b'.' => match bytes.get(i + 1) {
-                None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#') => return Some(i + 1),
-                _ => i += 1,
-            },
+            b'.' => {
+                match bytes.get(i + 1) {
+                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'#') => return Some(i + 1),
+                    _ => i += 1,
+                }
+            }
             // PN_LOCAL_ESC (review 1398): a prefixed-name local can contain an
             // escaped reserved char, e.g. `ex:foo\#bar` or `ex:a\.b`. Skip the backslash AND
             // the escaped byte so an escaped `#` is NOT read as a comment start (which would
@@ -11187,7 +10822,9 @@ fn scan_graph_label(bytes: &[u8], start: usize) -> Option<usize> {
         // the precise PN grammar on re-parse — a malformed label makes that chunk fail → serial.)
         b'_' | b':' | b'A'..=b'Z' | b'a'..=b'z' | 0x80..=0xff => {
             let mut i = start;
-            while i < n && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'{' | b'}') {
+            while i < n
+                && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'{' | b'}')
+            {
                 i += 1;
             }
             // A label must be non-empty; the caller checks that a `{` follows (after ws/comments).
@@ -11258,12 +10895,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                     continue;
                 }
                 let end = next_terminator(bytes, j)?;
-                stmts.push(TrigStmt {
-                    start: j,
-                    end,
-                    graph: label,
-                    dirs_before: dirs.len(),
-                });
+                stmts.push(TrigStmt { start: j, end, graph: label, dirs_before: dirs.len() });
                 j = skip_ws_comments(bytes, end);
             }
             // ── Top level: directive, graph block, or a default-graph triple. ─────────────────
@@ -11315,12 +10947,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                             }
                         }
                         let end = next_terminator(bytes, j)?;
-                        stmts.push(TrigStmt {
-                            start: j,
-                            end,
-                            graph: None,
-                            dirs_before: dirs.len(),
-                        });
+                        stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
                     // Any other top-level statement start (a `[` blank-property-list subject, a `(`
@@ -11330,12 +10957,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                     // re-parse and the loader would fall back to serial.)
                     _ => {
                         let end = next_terminator(bytes, j)?;
-                        stmts.push(TrigStmt {
-                            start: j,
-                            end,
-                            graph: None,
-                            dirs_before: dirs.len(),
-                        });
+                        stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
                 }
@@ -11410,10 +11032,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
 fn matches_kw_ws(bytes: &[u8], k: usize, kw: &[u8]) -> bool {
     bytes.len() > k + kw.len()
         && bytes[k..k + kw.len()].eq_ignore_ascii_case(kw)
-        && matches!(
-            bytes.get(k + kw.len()),
-            Some(b' ' | b'\t' | b'\n' | b'\r' | b'#')
-        )
+        && matches!(bytes.get(k + kw.len()), Some(b' ' | b'\t' | b'\n' | b'\r' | b'#'))
 }
 
 /// (sq-ev37) Parse one self-contained TriG chunk into per-graph buckets — the per-chunk
@@ -11425,9 +11044,7 @@ fn matches_kw_ws(bytes: &[u8], k: usize, kw: &[u8]) -> bool {
 /// the loader can redo the document serially.
 #[cfg(feature = "parallel")]
 #[allow(clippy::type_complexity)]
-fn parse_trig_chunk(
-    bytes: &[u8],
-) -> Result<Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>, String> {
+fn parse_trig_chunk(bytes: &[u8]) -> Result<Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>, String> {
     use oxrdf::GraphName;
     use std::collections::HashMap;
     let mut buckets: Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)> = Vec::new();
@@ -11473,8 +11090,8 @@ fn build_external_ntriples_parallel<R: std::io::Read + Send>(
 ) -> Result<(), String> {
     use std::sync::mpsc::sync_channel;
     const BLOCK: usize = 64 << 20; // 64 MiB
-                                   // (review 1357) Cache timing-enabled ONCE; the hot per-block merge/remap loop
-                                   // then takes no `Instant::now()` and no atomic update when SPARQ_BUILD_TIMING is unset.
+    // (review 1357) Cache timing-enabled ONCE; the hot per-block merge/remap loop
+    // then takes no `Instant::now()` and no atomic update when SPARQ_BUILD_TIMING is unset.
     let timing = build_timing::enabled();
     let (tx, rx) = sync_channel::<Vec<u8>>(3);
     // Parsed partials flow parse-thread -> merge (this thread). A small bound keeps memory
@@ -11514,13 +11131,7 @@ fn build_external_ntriples_parallel<R: std::io::Read + Send>(
                 let remap = dict.merge_remap(&pd);
                 build_timing::record(t_merge, &build_timing::MERGE_NS);
                 let t_remap = build_timing::start(timing);
-                let map = |id: Id| {
-                    if id >= dict::INLINE_BASE {
-                        id
-                    } else {
-                        remap[(id - 1) as usize]
-                    }
-                };
+                let map = |id: Id| if id >= dict::INLINE_BASE { id } else { remap[(id - 1) as usize] };
                 // Prefetch the remap gather DIST triples ahead — the large-global-dict gather
                 // is the build-path bottleneck (per-ISA hint, correctness-neutral).
                 let base = remap.as_ptr();
@@ -11543,12 +11154,8 @@ fn build_external_ntriples_parallel<R: std::io::Read + Send>(
             }
         }
         // Join parse first (it feeds stage 3 — surface a parse error), then the producer.
-        parser
-            .join()
-            .map_err(|_| "parse thread panicked".to_string())??;
-        producer
-            .join()
-            .map_err(|_| "decompression thread panicked".to_string())?
+        parser.join().map_err(|_| "parse thread panicked".to_string())??;
+        producer.join().map_err(|_| "decompression thread panicked".to_string())?
     })
 }
 
@@ -11629,16 +11236,10 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
         };
         let fed = feed();
         drop(rtx); // close the channel so stage 4 drains and exits
-        remapper
-            .join()
-            .map_err(|_| "remap thread panicked".to_string())??;
+        remapper.join().map_err(|_| "remap thread panicked".to_string())??;
         fed?;
-        parser
-            .join()
-            .map_err(|_| "parse thread panicked".to_string())??;
-        producer
-            .join()
-            .map_err(|_| "decompression thread panicked".to_string())?
+        parser.join().map_err(|_| "parse thread panicked".to_string())??;
+        producer.join().map_err(|_| "decompression thread panicked".to_string())?
     })
 }
 
@@ -11647,11 +11248,7 @@ fn build_external_ntriples_sharded<R: std::io::Read + Send>(
 /// already-sorted, deduplicated file stays sorted — no re-sort needed.
 #[cfg(all(feature = "mmap", feature = "parallel"))]
 fn remap_perm_file(path: &std::path::Path, base: &[u64], stride: u32) -> Result<(), String> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
     if len == 0 {
         return Ok(());
@@ -11661,11 +11258,9 @@ fn remap_perm_file(path: &std::path::Path, base: &[u64], stride: u32) -> Result<
     // SAFETY: the mmap base is page-aligned (≥ 4-byte u32 align) and the file is a whole
     // number of [u32;3] rows, so `len/4` u32 cells are in-bounds; the `MmapMut` is
     // exclusively owned here and the rayon writes below are disjoint by index. [sq-8wbn]
-    let ids: &mut [u32] =
-        unsafe { std::slice::from_raw_parts_mut(mmap.as_mut_ptr().cast::<u32>(), len / 4) };
+    let ids: &mut [u32] = unsafe { std::slice::from_raw_parts_mut(mmap.as_mut_ptr().cast::<u32>(), len / 4) };
     use rayon::prelude::*;
-    ids.par_iter_mut()
-        .for_each(|id| *id = dict::remap_sharded(*id, base, stride));
+    ids.par_iter_mut().for_each(|id| *id = dict::remap_sharded(*id, base, stride));
     mmap.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -11723,12 +11318,8 @@ fn build_external_ntriples_dictspill<R: std::io::Read + Send>(
             interner.intern_batch(&partials)?;
             build_timing::record(t_merge, &build_timing::MERGE_NS);
         }
-        parser
-            .join()
-            .map_err(|_| "parse thread panicked".to_string())??;
-        producer
-            .join()
-            .map_err(|_| "decompression thread panicked".to_string())?
+        parser.join().map_err(|_| "parse thread panicked".to_string())??;
+        producer.join().map_err(|_| "decompression thread panicked".to_string())?
     })
 }
 
@@ -11878,10 +11469,7 @@ mod build_timing {
     #[inline]
     pub fn record(start: Option<std::time::Instant>, counter: &AtomicU64) {
         if let Some(t) = start {
-            counter.fetch_add(
-                t.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            counter.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
     /// Which interning topology produced the `MERGE_NS`/`REMAP_NS` buckets — they are NOT
@@ -11935,10 +11523,9 @@ mod build_timing {
         // buckets are overlapped per-stage occupancy (see `PathKind`).
         let (merge_lbl, remap_lbl) = match kind {
             PathKind::Serial => ("merge_remap(serial)", "triple-remap(serial)"),
-            PathKind::Pipelined => (
-                "intern(parallel-occupancy)",
-                "triple-remap(pipelined-occupancy)",
-            ),
+            PathKind::Pipelined => {
+                ("intern(parallel-occupancy)", "triple-remap(pipelined-occupancy)")
+            }
         };
         let cons = match consolidate_secs {
             Some(c) => format!(" | dict-consolidate(serial) {c:.2}s"),
@@ -11975,10 +11562,7 @@ mod build_timing {
             let line = format_report("parse+intern+spill done", PathKind::Serial, None, 221.2);
             assert!(line.contains("merge_remap(serial) 137.90s"), "{line}");
             assert!(line.contains("triple-remap(serial) 62.20s"), "{line}");
-            assert!(
-                !line.contains("dict-consolidate"),
-                "serial path folds consolidation into merge_remap: {line}"
-            );
+            assert!(!line.contains("dict-consolidate"), "serial path folds consolidation into merge_remap: {line}");
             assert!(!line.contains("parallel-occupancy"), "{line}");
         }
 
@@ -11994,20 +11578,12 @@ mod build_timing {
             MERGE_NS.store(40_000_000_000, Relaxed); // 40 s intern occupancy
             REMAP_NS.store(60_000_000_000, Relaxed); // 60 s remap occupancy
             PARSE_NS.store(138_000_000_000, Relaxed);
-            let line = format_report(
-                "parse+intern+spill done",
-                PathKind::Pipelined,
-                Some(3.5),
-                150.0,
-            );
+            let line = format_report("parse+intern+spill done", PathKind::Pipelined, Some(3.5), 150.0);
             // The whole point of the bead: the dict-consolidation bucket is the small serial
             // `into_merged` term, distinct from the (overlapped) intern/remap occupancy.
             assert!(line.contains("dict-consolidate(serial) 3.50s"), "{line}");
             assert!(line.contains("intern(parallel-occupancy) 40.00s"), "{line}");
-            assert!(
-                line.contains("triple-remap(pipelined-occupancy) 60.00s"),
-                "{line}"
-            );
+            assert!(line.contains("triple-remap(pipelined-occupancy) 60.00s"), "{line}");
             // Must NOT mislabel the pipelined buckets as additive-serial.
             assert!(!line.contains("merge_remap(serial)"), "{line}");
             assert!(!line.contains("triple-remap(serial)"), "{line}");
@@ -12057,10 +11633,7 @@ mod tests {
         Term::NamedNode(NamedNode::new(s).unwrap())
     }
     fn lit_int(v: &str) -> Term {
-        Term::Literal(oxrdf::Literal::new_typed_literal(
-            v,
-            oxrdf::vocab::xsd::INTEGER,
-        ))
+        Term::Literal(oxrdf::Literal::new_typed_literal(v, oxrdf::vocab::xsd::INTEGER))
     }
     fn lit_str(v: &str) -> Term {
         Term::Literal(oxrdf::Literal::new_simple_literal(v))
@@ -12077,11 +11650,7 @@ mod tests {
                 [iri("http://ex/s"), iri("http://ex/p"), iri("http://ex/o")],
                 [iri("http://ex/s"), iri("http://ex/plain"), lit_str("hi")],
                 [iri("http://ex/s"), iri("http://ex/n"), lit_int("7")], // NON-inline? 7 inlines.
-                [
-                    iri("http://ex/s"),
-                    iri("http://ex/big"),
-                    lit_int("99999999999"),
-                ], // dict literal
+                [iri("http://ex/s"), iri("http://ex/big"), lit_int("99999999999")], // dict literal
                 [iri("http://ex/s"), iri("http://ex/b"), bnode("b0")],
             ],
             &[],
@@ -12089,44 +11658,23 @@ mod tests {
         .unwrap();
         // IRI object -> not a literal.
         let iri_id = g.id_of(&iri("http://ex/o")).unwrap();
-        assert!(
-            !dict::is_literal_id(&g.dict, iri_id),
-            "IRI id is not a literal"
-        );
+        assert!(!dict::is_literal_id(&g.dict, iri_id), "IRI id is not a literal");
         // bnode -> not a literal.
         let bn_id = g.id_of(&bnode("b0")).unwrap();
-        assert!(
-            !dict::is_literal_id(&g.dict, bn_id),
-            "bnode id is not a literal"
-        );
+        assert!(!dict::is_literal_id(&g.dict, bn_id), "bnode id is not a literal");
         // plain string literal -> literal (dictionary record).
         let s_id = g.id_of(&lit_str("hi")).unwrap();
-        assert!(
-            dict::is_literal_id(&g.dict, s_id),
-            "string literal id is a literal"
-        );
+        assert!(dict::is_literal_id(&g.dict, s_id), "string literal id is a literal");
         // inline integer -> literal (tagged-id path).
         let inline_id = g.id_of(&lit_int("7")).unwrap();
         assert!(dict::is_inline(inline_id), "small integer should inline");
-        assert!(
-            dict::is_literal_id(&g.dict, inline_id),
-            "inline integer is a literal"
-        );
+        assert!(dict::is_literal_id(&g.dict, inline_id), "inline integer is a literal");
         // large integer -> dictionary literal.
         let big_id = g.id_of(&lit_int("99999999999")).unwrap();
-        assert!(
-            !dict::is_inline(big_id),
-            "out-of-range integer stays in dict"
-        );
-        assert!(
-            dict::is_literal_id(&g.dict, big_id),
-            "dict integer literal is a literal"
-        );
+        assert!(!dict::is_inline(big_id), "out-of-range integer stays in dict");
+        assert!(dict::is_literal_id(&g.dict, big_id), "dict integer literal is a literal");
         // NO_ID -> not a literal.
-        assert!(
-            !dict::is_literal_id(&g.dict, dict::NO_ID),
-            "NO_ID is not a literal"
-        );
+        assert!(!dict::is_literal_id(&g.dict, dict::NO_ID), "NO_ID is not a literal");
     }
 
     #[test]
@@ -12135,34 +11683,14 @@ mod tests {
         g.apply_delta(
             &[
                 // creator: IRI-only objects (the SP2Bench dc:creator shape).
-                [
-                    iri("http://ex/paper1"),
-                    iri("http://ex/creator"),
-                    iri("http://ex/alice"),
-                ],
-                [
-                    iri("http://ex/paper2"),
-                    iri("http://ex/creator"),
-                    iri("http://ex/bob"),
-                ],
+                [iri("http://ex/paper1"), iri("http://ex/creator"), iri("http://ex/alice")],
+                [iri("http://ex/paper2"), iri("http://ex/creator"), iri("http://ex/bob")],
                 // creator also with a bnode object -> still literal-free.
-                [
-                    iri("http://ex/paper3"),
-                    iri("http://ex/creator"),
-                    bnode("anon"),
-                ],
+                [iri("http://ex/paper3"), iri("http://ex/creator"), bnode("anon")],
                 // title: literal objects.
-                [
-                    iri("http://ex/paper1"),
-                    iri("http://ex/title"),
-                    lit_str("A Paper"),
-                ],
+                [iri("http://ex/paper1"), iri("http://ex/title"), lit_str("A Paper")],
                 // year: inline-integer literal object.
-                [
-                    iri("http://ex/paper1"),
-                    iri("http://ex/year"),
-                    lit_int("2020"),
-                ],
+                [iri("http://ex/paper1"), iri("http://ex/year"), lit_int("2020")],
             ],
             &[],
         )
@@ -12174,24 +11702,12 @@ mod tests {
             !g.predicate_has_literal_object(creator),
             "creator has only IRI/bnode objects -> literal-free"
         );
-        assert!(
-            g.predicate_has_literal_object(title),
-            "title has a string literal object"
-        );
-        assert!(
-            g.predicate_has_literal_object(year),
-            "year has an inline-integer literal object"
-        );
+        assert!(g.predicate_has_literal_object(title), "title has a string literal object");
+        assert!(g.predicate_has_literal_object(year), "year has an inline-integer literal object");
         // An absent predicate id is vacuously literal-free.
-        assert!(
-            !g.predicate_has_literal_object(dict::NO_ID),
-            "NO_ID predicate is literal-free"
-        );
+        assert!(!g.predicate_has_literal_object(dict::NO_ID), "NO_ID predicate is literal-free");
         let absent = g.id_of(&iri("http://ex/creator")).unwrap() + 1_000_000;
-        assert!(
-            !g.predicate_has_literal_object(absent),
-            "unknown predicate has no objects"
-        );
+        assert!(!g.predicate_has_literal_object(absent), "unknown predicate has no objects");
     }
 
     #[test]
@@ -12202,26 +11718,15 @@ mod tests {
         // graph every eval rather than memoising across snapshots.
         let mut g = Graph::from_parts(Dict::new(), Vec::new());
         g.apply_delta(
-            &[[
-                iri("http://ex/paper1"),
-                iri("http://ex/creator"),
-                iri("http://ex/alice"),
-            ]],
+            &[[iri("http://ex/paper1"), iri("http://ex/creator"), iri("http://ex/alice")]],
             &[],
         )
         .unwrap();
         let creator = g.id_of(&iri("http://ex/creator")).unwrap();
-        assert!(
-            !g.predicate_has_literal_object(creator),
-            "literal-free before the update"
-        );
+        assert!(!g.predicate_has_literal_object(creator), "literal-free before the update");
         // UPDATE: insert a literal object for the same predicate.
         g.apply_delta(
-            &[[
-                iri("http://ex/paper2"),
-                iri("http://ex/creator"),
-                lit_str("Anon Author"),
-            ]],
+            &[[iri("http://ex/paper2"), iri("http://ex/creator"), lit_str("Anon Author")]],
             &[],
         )
         .unwrap();
@@ -12258,9 +11763,7 @@ mod tests {
             assert_eq!(g.len(), 3, "{fmt}: subject has three predicates");
             let terms = dump_terms(&g);
             let has = |s: &str, p: &str, o: &str| {
-                terms
-                    .iter()
-                    .any(|(ts, tp, to)| ts == s && tp == p && to == o)
+                terms.iter().any(|(ts, tp, to)| ts == s && tp == p && to == o)
             };
             assert!(
                 has("<http://ex/alice>", "<http://ex/name>", "\"Alice\""),
@@ -12303,11 +11806,9 @@ mod tests {
         let g = Graph::load_str_with_base(doc, "jsonld", "http://base.example/dir/").unwrap();
         let terms = dump_terms(&g);
         assert!(
-            terms
-                .iter()
-                .any(|(s, p, o)| s == "<http://base.example/dir/alice>"
-                    && p == "<http://ex/knows>"
-                    && o == "<http://base.example/dir/bob>"),
+            terms.iter().any(|(s, p, o)| s == "<http://base.example/dir/alice>"
+                && p == "<http://ex/knows>"
+                && o == "<http://base.example/dir/bob>"),
             "relative IRIs must resolve against the base: {terms:?}"
         );
     }
@@ -12353,68 +11854,37 @@ mod tests {
     #[test]
     fn jsonld_over_deep_nesting_is_an_error_from_every_loader() {
         fn nested(depth: usize) -> String {
-            format!(
-                "{}1{}",
-                r#"{"http://ex/p":"#.repeat(depth),
-                "}".repeat(depth)
-            )
+            format!("{}1{}", r#"{"http://ex/p":"#.repeat(depth), "}".repeat(depth))
         }
         let refused = |result: Result<Graph, String>, what: &str| {
-            let err = result
-                .err()
-                .unwrap_or_else(|| panic!("{what}: over-deep JSON-LD loaded"));
-            assert!(
-                err.contains("too deeply") || err.contains("chain more than"),
-                "{what}: {err}"
-            );
+            let err = result.err().unwrap_or_else(|| panic!("{what}: over-deep JSON-LD loaded"));
+            assert!(err.contains("too deeply") || err.contains("chain more than"), "{what}: {err}");
         };
         // A chain of term definitions recurses per link at nesting depth 2.
         let chain = |links: usize| {
-            let terms: String = (0..links)
-                .map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1))
-                .collect();
+            let terms: String = (0..links).map(|i| format!("\"t{i}\":\"t{}:x\",", i + 1)).collect();
             format!("{{\"@context\":{{{terms}\"t{links}\":\"http://ex/\"}},\"t0\":1}}")
         };
         for links in [1_000, 2_000, 10_000] {
             let doc = chain(links);
             refused(Graph::load_str(&doc, "jsonld"), "load_str, term chain");
-            refused(
-                Graph::load_str_with_base(&doc, "jsonld", "http://ex/"),
-                "load_str_with_base, term chain",
-            );
-            refused(
-                Graph::load_dataset(&doc, "jsonld"),
-                "load_dataset, term chain",
-            );
-            refused(
-                Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"),
-                "load_dataset_with_base, term chain",
-            );
-            refused(
-                Graph::load_reader(doc.as_bytes(), "jsonld"),
-                "load_reader, term chain",
-            );
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base, term chain");
+            refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset, term chain");
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base, term chain");
+            refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader, term chain");
         }
         for depth in [900, 1_000, 10_000, 100_000] {
             let doc = nested(depth);
             refused(Graph::load_str(&doc, "jsonld"), "load_str");
-            refused(
-                Graph::load_str_with_base(&doc, "jsonld", "http://ex/"),
-                "load_str_with_base",
-            );
+            refused(Graph::load_str_with_base(&doc, "jsonld", "http://ex/"), "load_str_with_base");
             refused(Graph::load_dataset(&doc, "jsonld"), "load_dataset");
-            refused(
-                Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"),
-                "load_dataset_with_base",
-            );
+            refused(Graph::load_dataset_with_base(&doc, "jsonld", "http://ex/"), "load_dataset_with_base");
             refused(Graph::load_reader(doc.as_bytes(), "jsonld"), "load_reader");
             // A reader that hands the parser one byte at a time is checked across chunk edges.
             struct OneByte<'a>(&'a [u8]);
             impl std::io::Read for OneByte<'_> {
                 fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                    let Some((&first, rest)) = self.0.split_first() else {
-                        return Ok(0);
-                    };
+                    let Some((&first, rest)) = self.0.split_first() else { return Ok(0) };
                     match buf.first_mut() {
                         Some(slot) => {
                             *slot = first;
@@ -12425,10 +11895,7 @@ mod tests {
                     }
                 }
             }
-            refused(
-                Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"),
-                "load_reader, 1-byte chunks",
-            );
+            refused(Graph::load_reader(OneByte(doc.as_bytes()), "jsonld"), "load_reader, 1-byte chunks");
         }
         // Two levels below it every loader still parses (one triple per level). An unoptimised test
         // build spends far more stack per parser level than a release build, so give it room.
@@ -12439,16 +11906,10 @@ mod tests {
                 let doc = nested(bound);
                 assert_eq!(Graph::load_str(&doc, "jsonld").unwrap().len(), bound);
                 assert_eq!(Graph::load_dataset(&doc, "jsonld").unwrap().len(), bound);
-                assert_eq!(
-                    Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(),
-                    bound
-                );
+                assert_eq!(Graph::load_reader(doc.as_bytes(), "jsonld").unwrap().len(), bound);
                 assert!(Graph::load_str(&nested(bound + 3), "jsonld").is_err());
                 // A chain one link short of the bound (the last term is a full IRI) still loads.
-                assert_eq!(
-                    Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(),
-                    1
-                );
+                assert_eq!(Graph::load_str(&chain(bound - 1), "jsonld").unwrap().len(), 1);
             })
             .unwrap()
             .join()
@@ -12480,9 +11941,7 @@ mod tests {
             assert_eq!(g.len(), 3, "{fmt}: subject has three predicates");
             let terms = dump_terms(&g);
             let has = |s: &str, p: &str, o: &str| {
-                terms
-                    .iter()
-                    .any(|(ts, tp, to)| ts == s && tp == p && to == o)
+                terms.iter().any(|(ts, tp, to)| ts == s && tp == p && to == o)
             };
             assert!(
                 has("<http://ex/alice>", "<http://ex/name>", "\"Alice\""),
@@ -12519,11 +11978,9 @@ mod tests {
         let g = Graph::load_str_with_base(doc, "rdfxml", "http://base.example/dir/").unwrap();
         let terms = dump_terms(&g);
         assert!(
-            terms
-                .iter()
-                .any(|(s, p, o)| s == "<http://base.example/dir/alice>"
-                    && p == "<http://ex/knows#knows>"
-                    && o == "<http://base.example/dir/bob>"),
+            terms.iter().any(|(s, p, o)| s == "<http://base.example/dir/alice>"
+                && p == "<http://ex/knows#knows>"
+                && o == "<http://base.example/dir/bob>"),
             "relative IRIs must resolve against the base: {terms:?}"
         );
     }
@@ -12542,21 +11999,15 @@ mod tests {
         for fmt in ["rdfxml", "rdf-xml", "application/rdf+xml"] {
             let expected = dump_terms(&Graph::load_str(doc, fmt).unwrap());
             assert_eq!(expected.len(), 2);
-            assert_eq!(
-                dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()),
-                expected
-            );
+            assert_eq!(dump_terms(&Graph::load_reader(doc.as_bytes(), fmt).unwrap()), expected);
             assert_eq!(
                 dump_terms(&Graph::load_reader_parallel(doc.as_bytes(), fmt).unwrap()),
                 expected
             );
             #[cfg(feature = "mmap")]
             {
-                let dir = std::env::temp_dir().join(format!(
-                    "sparq-rdfxml-build-{}-{}",
-                    std::process::id(),
-                    fmt.len()
-                ));
+                let dir = std::env::temp_dir()
+                    .join(format!("sparq-rdfxml-build-{}-{}", std::process::id(), fmt.len()));
                 let _ = std::fs::remove_dir_all(&dir);
                 Graph::build_external(doc.as_bytes(), fmt, &dir, 256).unwrap();
                 assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), expected);
@@ -12581,18 +12032,14 @@ mod tests {
              <rdf:Description rdf:about=\"http://ex/a\"><ex:p>&e9;</ex:p></rdf:Description></rdf:RDF>"
         );
         let refused = |loaded: Result<(), String>| {
-            assert_eq!(
-                loaded.err().as_deref(),
-                Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED)
-            );
+            assert_eq!(loaded.err().as_deref(), Some(untrusted::rdfxml::EXPANSION_LIMIT_EXCEEDED));
         };
         refused(Graph::load_str(&doc, "rdfxml").map(drop));
         refused(Graph::load_str_with_base(&doc, "rdfxml", "http://ex/").map(drop));
         refused(Graph::load_reader(doc.as_bytes(), "rdfxml").map(drop));
         #[cfg(feature = "mmap")]
         {
-            let dir =
-                std::env::temp_dir().join(format!("sparq-rdfxml-entities-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("sparq-rdfxml-entities-{}", std::process::id()));
             refused(Graph::build_external(doc.as_bytes(), "rdfxml", &dir, 256).map(drop));
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -12651,8 +12098,7 @@ mod tests {
         // Serialise to RDF/XML. An in-memory writer cannot fail, so the `expect`s are inert.
         let mut ser = RdfXmlSerializer::new().for_writer(Vec::new());
         for t in &triples {
-            ser.serialize_triple(t.as_ref())
-                .expect("serialise RDF/XML triple");
+            ser.serialize_triple(t.as_ref()).expect("serialise RDF/XML triple");
         }
         let bytes = ser.finish().expect("finish RDF/XML serialisation");
         let xml = String::from_utf8(bytes).expect("RDF/XML serialiser emits UTF-8");
@@ -12676,10 +12122,7 @@ mod tests {
         .map(|(s, p, o)| (s.to_string(), p.to_string(), o.to_string()))
         .collect();
 
-        assert_eq!(
-            got, want,
-            "RDF/XML serialise→parse must round-trip the triple set"
-        );
+        assert_eq!(got, want, "RDF/XML serialise→parse must round-trip the triple set");
     }
 
     /// (sq-zz8z, gh-51) The graph-IRI prefix RANGE SCAN returns EXACTLY the named graphs
@@ -12705,15 +12148,9 @@ mod tests {
             v
         };
         // a/* = a/1, a/10, a/2 (note a/1 is a prefix of a/10 — both kept).
-        assert_eq!(
-            collect(&g, "http://ex/a/"),
-            ["http://ex/a/1", "http://ex/a/10", "http://ex/a/2"]
-        );
+        assert_eq!(collect(&g, "http://ex/a/"), ["http://ex/a/1", "http://ex/a/10", "http://ex/a/2"]);
         // exact-prefix that is a substring of another IRI: "a/1" matches a/1 AND a/10.
-        assert_eq!(
-            collect(&g, "http://ex/a/1"),
-            ["http://ex/a/1", "http://ex/a/10"]
-        );
+        assert_eq!(collect(&g, "http://ex/a/1"), ["http://ex/a/1", "http://ex/a/10"]);
         // empty prefix matches every graph.
         assert_eq!(collect(&g, "").len(), 4);
         // no match.
@@ -12723,16 +12160,10 @@ mod tests {
 
         // The cache is now populated (built during the queries above). MUTATE the graph set on the
         // SAME object: add a/3 (len changes -> cache must rebuild) and the new graph must appear.
-        g.ensure_named(&Term::NamedNode(NamedNode::new("http://ex/a/3").unwrap()))
-            .unwrap();
+        g.ensure_named(&Term::NamedNode(NamedNode::new("http://ex/a/3").unwrap())).unwrap();
         assert_eq!(
             collect(&g, "http://ex/a/"),
-            [
-                "http://ex/a/1",
-                "http://ex/a/10",
-                "http://ex/a/2",
-                "http://ex/a/3"
-            ]
+            ["http://ex/a/1", "http://ex/a/10", "http://ex/a/2", "http://ex/a/3"]
         );
     }
 
@@ -12895,10 +12326,8 @@ mod tests {
     #[test]
     fn parallel_turtle_matches_serial() {
         let decoded = |d: &Dict, t: &[[Id; 3]]| -> Vec<String> {
-            let mut v: Vec<String> = t
-                .iter()
-                .map(|&[s, p, o]| format!("{}|{}|{}", d.term(s), d.term(p), d.term(o)))
-                .collect();
+            let mut v: Vec<String> =
+                t.iter().map(|&[s, p, o]| format!("{}|{}|{}", d.term(s), d.term(p), d.term(o))).collect();
             v.sort();
             v
         };
@@ -12916,18 +12345,11 @@ mod tests {
             ));
         }
         assert!(cfg!(miri) || ttl.len() > 8192);
-        assert!(
-            turtle_chunks(ttl.as_bytes(), 32).is_some(),
-            "blank-node-free doc should fan out"
-        );
+        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "blank-node-free doc should fan out");
         let (pd, pt) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
-        assert_eq!(
-            decoded(&pd, &pt),
-            decoded(&sd, &st),
-            "parallel split must equal serial"
-        );
+        assert_eq!(decoded(&pd, &pt), decoded(&sd, &st), "parallel split must equal serial");
         assert!(pt.len() >= 3 * miri_n(500));
 
         // Blank-node docs fan out too (the dict merge unifies labels by term equality — see
@@ -12937,10 +12359,7 @@ mod tests {
             "@prefix : <http://ex/> .\n{}",
             ":a :p [ :q :r ] .\n:x :y ( :i1 :i2 ) .\n_:b :z :w .\n".repeat(miri_n(300))
         );
-        assert!(
-            turtle_chunks(bn.as_bytes(), 32).is_some(),
-            "blank nodes must no longer bail to serial"
-        );
+        assert!(turtle_chunks(bn.as_bytes(), 32).is_some(), "blank nodes must no longer bail to serial");
     }
 
     /// (sq-98w7z.1) Regression: the parallel Turtle terminator scan must be LINEAR in
@@ -12966,13 +12385,9 @@ mod tests {
         // shape that triggered the quadratic full-tail re-scan. 20k statements ⇒ ~1 MB, comfortably
         // over the fan-out threshold, and large enough that O(n²) is minutes while O(n) is < 1 s.
         let rows = 20_000usize;
-        let ttl: String = (0..rows)
-            .map(|i| format!("<http://ex/s{}> <http://ex/p> <http://ex/o> .\n", i))
-            .collect();
-        assert!(
-            turtle_chunks(ttl.as_bytes(), 32).is_some(),
-            "quote-free body should fan out"
-        );
+        let ttl: String =
+            (0..rows).map(|i| format!("<http://ex/s{}> <http://ex/p> <http://ex/o> .\n", i)).collect();
+        assert!(turtle_chunks(ttl.as_bytes(), 32).is_some(), "quote-free body should fan out");
         let t = std::time::Instant::now();
         let (_d, triples) = parse_turtle_parallel(ttl.as_bytes()).unwrap();
         let elapsed = t.elapsed();
@@ -13045,17 +12460,11 @@ mod tests {
         }
 
         // Byte-for-byte identical result: same count and same decoded S/P/O for every triple.
-        assert_eq!(
-            presized.len(),
-            reference.len(),
-            "pre-sizing must not change the triple count"
-        );
+        assert_eq!(presized.len(), reference.len(), "pre-sizing must not change the triple count");
         assert_eq!(presized.len(), 6000, "all 3*2000 triples must be emitted");
         let decode = |d: &Dict, t: &[[Id; 3]]| -> Vec<String> {
-            let mut v: Vec<String> = t
-                .iter()
-                .map(|&[s, p, o]| format!("{}|{}|{}", d.term(s), d.term(p), d.term(o)))
-                .collect();
+            let mut v: Vec<String> =
+                t.iter().map(|&[s, p, o]| format!("{}|{}|{}", d.term(s), d.term(p), d.term(o))).collect();
             v.sort();
             v
         };
@@ -13110,8 +12519,7 @@ mod tests {
 
         // (b) A DECIMAL inside the triple term (`3.5`) — the `.` is inside the `<…>`-skipped span,
         //     so it must NOT be read as a statement terminator. Plus a `.`-bearing IRI inside.
-        let mut decimals =
-            String::from("@prefix : <http://ex/> .\n@prefix ex: <http://e.x/foo.bar#> .\n");
+        let mut decimals = String::from("@prefix : <http://ex/> .\n@prefix ex: <http://e.x/foo.bar#> .\n");
         for i in 0..miri_n(400) {
             decimals.push_str(&format!(
                 ":m{i} :stmt <<( ex:r{i} :weight {i}.5 )>> ; :note <<( :a :seeAlso <http://x.y/p.{i}> )>> .\n"
@@ -13125,9 +12533,7 @@ mod tests {
         //     survive chunking identically (anonymous reifier ids canonicalised by position).
         let mut annot = String::from("@prefix : <http://ex/> .\n");
         for i in 0..miri_n(400) {
-            annot.push_str(&format!(
-                ":a{i} :age {i} {{| :certainty {i}.5 ; :by :src{i} |}} .\n"
-            ));
+            annot.push_str(&format!(":a{i} :age {i} {{| :certainty {i}.5 ; :by :src{i} |}} .\n"));
         }
         assert!(cfg!(miri) || annot.len() > 8192);
         differential(&annot, 32, true);
@@ -13146,11 +12552,7 @@ mod tests {
         for i in 0..miri_n(400) {
             boundary.push_str(&format!(":postfix{i} :predicate :object{i} .\n"));
         }
-        assert!(
-            cfg!(miri) || boundary.len() > 8192,
-            "len={}",
-            boundary.len()
-        );
+        assert!(cfg!(miri) || boundary.len() > 8192, "len={}", boundary.len());
         let (p, s) = differential(&boundary, 32, true);
         assert_eq!(p, s);
         assert_eq!(p, 2 * miri_n(400) + 1, "400 pre + 1 quoted + 400 post");
@@ -13179,11 +12581,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        g.dict.term(spo[0]).to_string(),
-                        g.dict.term(spo[1]).to_string(),
-                        g.dict.term(spo[2]).to_string(),
-                    )
+                    (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -13197,79 +12595,43 @@ mod tests {
         )
         .unwrap();
         // The reifier `ex:r` carries `rdf:reifies <<( ex:s ex:p ex:o )>>` and the annotation.
-        let r = g.dict.lookup(&Term::NamedNode(
-            oxrdf::NamedNode::new("http://ex/r").unwrap(),
-        ));
-        let reifies = g
-            .dict
-            .lookup(&Term::NamedNode(oxrdf::NamedNode::new(REIFIES).unwrap()));
+        let r = g.dict.lookup(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r").unwrap()));
+        let reifies = g.dict.lookup(&Term::NamedNode(oxrdf::NamedNode::new(REIFIES).unwrap()));
         let tt_id = g.dict.lookup(&tt);
-        assert!(
-            tt_id != 0,
-            "the triple term `<<( ex:s ex:p ex:o )>>` must be a first-class dict term"
-        );
-        let reifies_rows = g
-            .store
-            .scan(&[Some(r), Some(reifies), Some(tt_id)])
-            .rows
-            .len();
-        assert_eq!(
-            reifies_rows, 1,
-            "named reifier must carry exactly one `rdf:reifies <<( … )>>`"
-        );
+        assert!(tt_id != 0, "the triple term `<<( ex:s ex:p ex:o )>>` must be a first-class dict term");
+        let reifies_rows = g.store.scan(&[Some(r), Some(reifies), Some(tt_id)]).rows.len();
+        assert_eq!(reifies_rows, 1, "named reifier must carry exactly one `rdf:reifies <<( … )>>`");
         // The annotation triple `ex:r ex:certainty 0.9` is present.
-        let cert = g.dict.lookup(&Term::NamedNode(
-            oxrdf::NamedNode::new("http://ex/certainty").unwrap(),
-        ));
-        assert_eq!(
-            g.store.scan(&[Some(r), Some(cert), None]).rows.len(),
-            1,
-            "annotation triple must load"
-        );
+        let cert = g.dict.lookup(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/certainty").unwrap()));
+        assert_eq!(g.store.scan(&[Some(r), Some(cert), None]).rows.len(), 1, "annotation triple must load");
 
         // (2) Annotation block `{| … |}` desugars to: the ASSERTED base triple + a reifier
         //     (anon) `rdf:reifies <<( … )>>` + the annotation triple. The base triple is
         //     asserted (unlike the bare `<< … >>` reifier, which does NOT assert it).
-        let g2 = Graph::load_str(
-            "@prefix ex: <http://ex/> . ex:s ex:p ex:o {| ex:certainty 0.9 |} .",
-            "turtle",
-        )
-        .unwrap();
+        let g2 =
+            Graph::load_str("@prefix ex: <http://ex/> . ex:s ex:p ex:o {| ex:certainty 0.9 |} .", "turtle").unwrap();
         let rows2 = dump(&g2);
         assert!(
-            rows2.iter().any(|(s, p, o)| s == "<http://ex/s>"
-                && p == "<http://ex/p>"
-                && o == "<http://ex/o>"),
+            rows2.iter().any(|(s, p, o)| s == "<http://ex/s>" && p == "<http://ex/p>" && o == "<http://ex/o>"),
             "annotation block must ASSERT the base triple, got {rows2:?}"
         );
         assert!(
             rows2.iter().any(|(_, p, _)| p == &format!("<{REIFIES}>")),
             "annotation block must emit an `rdf:reifies` reifier, got {rows2:?}"
         );
-        assert!(
-            g2.dict.lookup(&tt) != 0,
-            "the annotated base triple must appear as a triple TERM object"
-        );
+        assert!(g2.dict.lookup(&tt) != 0, "the annotated base triple must appear as a triple TERM object");
 
         // (3) reifiedTriple in SUBJECT position `<< s p o >> p2 o2` (a Turtle construct the
         //     legacy custom NT parser cannot express, here handled by the Turtle loader): the
         //     reifier is the SUBJECT of the annotation, the base triple is NOT asserted.
-        let g3 = Graph::load_str(
-            "@prefix ex: <http://ex/> . << ex:s ex:p ex:o >> ex:src ex:doc1 .",
-            "turtle",
-        )
-        .unwrap();
+        let g3 = Graph::load_str("@prefix ex: <http://ex/> . << ex:s ex:p ex:o >> ex:src ex:doc1 .", "turtle").unwrap();
         let rows3 = dump(&g3);
         assert!(
-            !rows3.iter().any(|(s, p, o)| s == "<http://ex/s>"
-                && p == "<http://ex/p>"
-                && o == "<http://ex/o>"),
+            !rows3.iter().any(|(s, p, o)| s == "<http://ex/s>" && p == "<http://ex/p>" && o == "<http://ex/o>"),
             "a bare `<< … >>` reifier must NOT assert the base triple, got {rows3:?}"
         );
         assert!(
-            rows3
-                .iter()
-                .any(|(_, p, o)| p == &format!("<{REIFIES}>") && o.starts_with("<<(")),
+            rows3.iter().any(|(_, p, o)| p == &format!("<{REIFIES}>") && o.starts_with("<<(")),
             "subject-position reifier must carry `rdf:reifies <<( … )>>`, got {rows3:?}"
         );
     }
@@ -13324,11 +12686,7 @@ mod tests {
         //    unify each label to ONE node, exactly like the serial document-scoped parse.
         let mut ttl = String::from("@prefix : <http://ex/> .\n_:shared :starts :here .\n");
         for i in 0..400 {
-            ttl.push_str(&format!(
-                ":s{i} :p :o{i} .\n_:b{} :links _:b{} .\n",
-                i / 3,
-                i / 3 + 1
-            ));
+            ttl.push_str(&format!(":s{i} :p :o{i} .\n_:b{} :links _:b{} .\n", i / 3, i / 3 + 1));
         }
         ttl.push_str("_:shared :ends :here .\n");
         differential(&ttl, 16);
@@ -13439,11 +12797,7 @@ mod tests {
             canon_bnodes(&sd, &st),
             "sharded chunked merge must equal serial up to anonymous bnode ids"
         );
-        assert!(
-            pt.len() >= 4 * miri_n(500),
-            "expected the full triple set, got {}",
-            pt.len()
-        );
+        assert!(pt.len() >= 4 * miri_n(500), "expected the full triple set, got {}", pt.len());
     }
 
     /// Every chunk repeats the directives before it, so a document that alternates directives with
@@ -13452,9 +12806,7 @@ mod tests {
     #[test]
     fn alternating_directives_are_not_repeated_for_every_statement() {
         let document = |n: usize| -> String {
-            (0..n)
-                .map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n"))
-                .collect()
+            (0..n).map(|i| format!("@prefix p{i}: <u:x> .\n<u:s> p{i}: {i} .\n")).collect()
         };
         assert!(turtle_chunks(document(20).as_bytes(), 4).is_some());
         assert!(trig_chunks(document(20).as_bytes(), 4).is_some());
@@ -13486,19 +12838,12 @@ mod tests {
         }
         assert!(clean.len() > 8192);
         // The escaped-`#` doc must still split (no spurious comment-eating of terminators)…
-        assert!(
-            turtle_chunks(clean.as_bytes(), 32).is_some(),
-            "escaped # must not break the split"
-        );
+        assert!(turtle_chunks(clean.as_bytes(), 32).is_some(), "escaped # must not break the split");
         // …and parse identically to the serial parser.
         let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(clean.as_bytes(), &mut sd).unwrap();
-        assert_eq!(
-            canon_bnodes(&pd, &pt),
-            canon_bnodes(&sd, &st),
-            "escaped-# chunked parse must equal serial"
-        );
+        assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
         assert_eq!(pt.len(), 400);
 
         // (b) (T3) An interspersed `@base` AFTER an escaped `#` (with enough
@@ -13508,8 +12853,7 @@ mod tests {
         //     did, the relative IRIs would resolve against the stale `@base <http://first/>`.
         //     The check is the load-bearing one: chunked == serial. The base is also redefined a
         //     second time so the snapshot must carry BOTH `@base`s in order.
-        let mut interspersed =
-            String::from("@prefix ex: <http://ex/> .\n@base <http://first/> .\n");
+        let mut interspersed = String::from("@prefix ex: <http://ex/> .\n@base <http://first/> .\n");
         for i in 0..150 {
             interspersed.push_str(&format!("ex:s{i} ex:p <rel{i}> ; ex:e ex:foo\\#bar{i} .\n"));
         }
@@ -13523,10 +12867,7 @@ mod tests {
         }
         let chunks = turtle_chunks(interspersed.as_bytes(), 32)
             .expect("T3: interspersed @base no longer forces serial");
-        assert!(
-            chunks.len() > 1,
-            "must fan out across the interspersed @base"
-        );
+        assert!(chunks.len() > 1, "must fan out across the interspersed @base");
         let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(interspersed.as_bytes(), &mut sd).unwrap();
@@ -13603,13 +12944,9 @@ mod tests {
         //    resolved against the running base, and prefixes introduced partway through.
         let mut sparql = String::from("PREFIX s: <http://s0/>\nBASE <http://base0/>\n");
         for round in 0..8 {
-            sparql.push_str(&format!(
-                "PREFIX s: <http://s{round}/>\nBASE <http://base{round}/>\n"
-            ));
+            sparql.push_str(&format!("PREFIX s: <http://s{round}/>\nBASE <http://base{round}/>\n"));
             for i in 0..miri_n(120) {
-                sparql.push_str(&format!(
-                    "s:longkey{round}_{i} s:longpred <relative-iri-{i}> .\n"
-                ));
+                sparql.push_str(&format!("s:longkey{round}_{i} s:longpred <relative-iri-{i}> .\n"));
             }
         }
         assert!(cfg!(miri) || sparql.len() > 8192);
@@ -13630,8 +12967,7 @@ mod tests {
         // 6. A `#`-comment containing `<` and `.` sitting BETWEEN the SPARQL keyword and its
         //    IRIREF — the directive delimiter must skip the whole comment line (so the in-comment
         //    `<`/`.` is never mistaken for the IRIREF / a terminator) and find the real IRIREF.
-        let mut commented =
-            String::from("PREFIX p: # a comment with < and . inside\n  <http://c0/>\n");
+        let mut commented = String::from("PREFIX p: # a comment with < and . inside\n  <http://c0/>\n");
         for round in 0..6 {
             commented.push_str(&format!(
                 "PREFIX p: #redef <bogus> .\n <http://c{round}/>\nBASE # base <x> .\n <http://b{round}/>\n"
@@ -13657,13 +12993,7 @@ mod tests {
         fn canon_graph(g: &Graph) -> Vec<[String; 3]> {
             let mut out: Vec<[String; 3]> = g
                 .iter_ids()
-                .map(|[s, p, o]| {
-                    [
-                        g.dict.term(s).to_string(),
-                        g.dict.term(p).to_string(),
-                        g.dict.term(o).to_string(),
-                    ]
-                })
+                .map(|[s, p, o]| [g.dict.term(s).to_string(), g.dict.term(p).to_string(), g.dict.term(o).to_string()])
                 .collect();
             out.sort();
             out
@@ -13689,11 +13019,7 @@ mod tests {
         let differential = |nq: &str, target: usize| {
             // Force >1 newline-aligned range so the per-graph routing is genuinely cross-chunk.
             let bounds = newline_chunk_bounds(nq.as_bytes(), target);
-            assert!(
-                bounds.len() > 1,
-                "doc must split into multiple ranges (len {})",
-                nq.len()
-            );
+            assert!(bounds.len() > 1, "doc must split into multiple ranges (len {})", nq.len());
             let par = Graph::load_nquads_chunked(nq.as_bytes(), target).unwrap();
             let ser = Graph::load_dataset_serial(nq, "nquads").unwrap();
             // Same default-graph length + same named-graph names IN ORDER (the deterministic
@@ -13702,11 +13028,7 @@ mod tests {
             let par_names: Vec<String> = par.named.iter().map(|(n, _)| n.to_string()).collect();
             let ser_names: Vec<String> = ser.named.iter().map(|(n, _)| n.to_string()).collect();
             assert_eq!(par_names, ser_names, "named-graph set/order differs");
-            assert_eq!(
-                canon_dataset(&par),
-                canon_dataset(&ser),
-                "chunked dataset must equal serial"
-            );
+            assert_eq!(canon_dataset(&par), canon_dataset(&ser), "chunked dataset must equal serial");
         };
 
         // 1. Multiple named graphs interleaved with the default graph, ground terms only — the
@@ -13716,9 +13038,7 @@ mod tests {
         for i in 0..miri_n(600) {
             let g = i % 4; // 0 -> default, 1..3 -> named graphs g1..g3
             if g == 0 {
-                multi.push_str(&format!(
-                    "<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"
-                ));
+                multi.push_str(&format!("<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"));
             } else {
                 multi.push_str(&format!(
                     "<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> <http://ex/g{g}> .\n"
@@ -13763,11 +13083,7 @@ mod tests {
         //    oxttl produces, or this differential check fails on the language column.
         let mut lits = String::new();
         for i in 0..miri_n(400) {
-            let g = if i % 3 == 0 {
-                String::new()
-            } else {
-                format!(" <http://g.x/{}.n>", i % 3)
-            };
+            let g = if i % 3 == 0 { String::new() } else { format!(" <http://g.x/{}.n>", i % 3) };
             lits.push_str(&format!(
                 "<http://ex/s{i}> <http://ex/p> \"val.{i} \\\"q\\\" x\"@en-us{g} .\n\
                  <http://ex/s{i}> <http://ex/m> \"mixed.{i}\"@en-US{g} .\n\
@@ -13794,9 +13110,7 @@ mod tests {
         for i in 0..miri_n(400) {
             sparse.push_str("# a comment . with a dot\n\n");
             let g = if i % 2 == 0 { " <http://ex/g7>" } else { "" };
-            sparse.push_str(&format!(
-                "<http://ex/s{i}> <http://ex/p> <http://ex/o{i}>{g} .\n"
-            ));
+            sparse.push_str(&format!("<http://ex/s{i}> <http://ex/p> <http://ex/o{i}>{g} .\n"));
         }
         differential(&sparse, 16);
 
@@ -13833,22 +13147,14 @@ mod tests {
         let differential = |trig: &str, target: usize| {
             let chunks = trig_chunks(trig.as_bytes(), target)
                 .unwrap_or_else(|| panic!("doc must be splittable (len {})", trig.len()));
-            assert!(
-                chunks.len() > 1,
-                "doc must split into multiple chunks (len {})",
-                trig.len()
-            );
+            assert!(chunks.len() > 1, "doc must split into multiple chunks (len {})", trig.len());
             let par = Graph::load_trig_chunked(trig.as_bytes(), target).unwrap();
             let ser = Graph::load_dataset_serial(trig, "trig").unwrap();
             assert_eq!(par.len(), ser.len(), "default-graph triple count differs");
             let par_names: Vec<String> = par.named.iter().map(|(n, _)| n.to_string()).collect();
             let ser_names: Vec<String> = ser.named.iter().map(|(n, _)| n.to_string()).collect();
             assert_eq!(par_names, ser_names, "named-graph set/order differs");
-            assert_eq!(
-                canon_dataset(&par),
-                canon_dataset(&ser),
-                "chunked TriG must equal serial"
-            );
+            assert_eq!(canon_dataset(&par), canon_dataset(&ser), "chunked TriG must equal serial");
         };
 
         // 1. Many `GRAPH g { … }` blocks interleaved with top-level default-graph triples and an
@@ -13858,9 +13164,7 @@ mod tests {
         for i in 0..400 {
             match i % 4 {
                 0 => multi.push_str(&format!(":s{i} :p :o{i} .\n")), // default (top level)
-                1 => multi.push_str(&format!(
-                    "GRAPH :g1 {{ :s{i} :p :o{i} . :s{i} :q :r{i} . }}\n"
-                )),
+                1 => multi.push_str(&format!("GRAPH :g1 {{ :s{i} :p :o{i} . :s{i} :q :r{i} . }}\n")),
                 2 => multi.push_str(&format!(":g2 {{ :s{i} :p :o{i} . }}\n")), // label { … }
                 _ => multi.push_str(&format!("{{ :d{i} :p :o{i} . }}\n")),     // anon default block
             }
@@ -13871,15 +13175,9 @@ mod tests {
         //    the case the `label { … }` re-wrap exists for (a whole block bigger than a chunk). The
         //    same blank-node label `_:b{k}` recurs at the block's start and end and is chained
         //    between adjacent statements, so the per-graph dict merge must unify it across chunks.
-        let mut big = String::from(
-            "@prefix : <http://ex/> .\n:top :p :level .\nGRAPH :big {\n_:shared :starts :here .\n",
-        );
+        let mut big = String::from("@prefix : <http://ex/> .\n:top :p :level .\nGRAPH :big {\n_:shared :starts :here .\n");
         for i in 0..500 {
-            big.push_str(&format!(
-                ":s{i} :p :o{i} .\n_:n{} :next _:n{} .\n",
-                i / 3,
-                i / 3 + 1
-            ));
+            big.push_str(&format!(":s{i} :p :o{i} .\n_:n{} :next _:n{} .\n", i / 3, i / 3 + 1));
         }
         big.push_str("_:shared :ends :here .\n}\n");
         differential(&big, 24);
@@ -13887,8 +13185,7 @@ mod tests {
         // 3. A BLANK-NODE-named graph `_:g { … }` (label replayed verbatim across chunks) plus
         //    same-spelled `_:g` used as a normal subject/object in the default graph — the routing
         //    key must NOT be conflated with the in-graph bnode (mirrors the N-Quads case 3).
-        let mut bgraph =
-            String::from("@prefix : <http://ex/> .\n_:g :is :a-default-subject .\n_:g {\n");
+        let mut bgraph = String::from("@prefix : <http://ex/> .\n_:g :is :a-default-subject .\n_:g {\n");
         for i in 0..400 {
             bgraph.push_str(&format!(":s{i} :p _:x{i} .\n"));
         }
@@ -13898,9 +13195,7 @@ mod tests {
         // 4. The SAME named graph re-opened in non-adjacent blocks (first-occurrence ordering must
         //    survive: g_a, then g_b, then g_a again must keep [g_a, g_b]), plus prefixed names,
         //    typed/lang literals (incl. an interior `.`), and SPARQL-style `PREFIX` directives.
-        let mut reopen = String::from(
-            "PREFIX : <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n",
-        );
+        let mut reopen = String::from("PREFIX : <http://ex/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n");
         for i in 0..300 {
             reopen.push_str(&format!(
                 "GRAPH :g_a {{ :s{i} :p \"v.{i}\"@en . }}\n\
@@ -13918,15 +13213,11 @@ mod tests {
         //    change and replays the in-scope directives verbatim).
         let mut redef = String::from("@prefix p: <http://a/> .\n");
         for i in 0..150 {
-            redef.push_str(&format!(
-                "p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"
-            ));
+            redef.push_str(&format!("p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"));
         }
         redef.push_str("@prefix p: <http://b/> .\n");
         for i in 0..150 {
-            redef.push_str(&format!(
-                "p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"
-            ));
+            redef.push_str(&format!("p:s{i} p:p p:o{i} .\nGRAPH p:g {{ p:s{i} p:p p:o{i} . }}\n"));
         }
         differential(&redef, 24);
 
@@ -13970,10 +13261,7 @@ mod tests {
         // The line-based / trig formats (and their `nt`/`nq` extension aliases) are
         // unaffected — they route to their own parser, not the catch-all.
         assert!(Graph::load_str(ttl, "ntriples").is_ok());
-        assert!(
-            Graph::load_str(ttl, "nt").is_ok(),
-            "nt is an N-Triples alias"
-        );
+        assert!(Graph::load_str(ttl, "nt").is_ok(), "nt is an N-Triples alias");
         assert!(Graph::parse_to_triples(ttl, "application/n-triples").is_ok());
 
         // Unknown / typo'd / unsupported strings now ERROR instead of silently parsing as
@@ -13995,10 +13283,7 @@ mod tests {
                 "with_base path must also reject {bogus:?}"
             );
             // The public `load_str` wrappers propagate the same error.
-            assert!(
-                Graph::load_str(ttl, bogus).is_err(),
-                "load_str must reject {bogus:?}"
-            );
+            assert!(Graph::load_str(ttl, bogus).is_err(), "load_str must reject {bogus:?}");
         }
 
         // sq-f47w1: with the OPT-IN `rdfxml` feature OFF, the RDF/XML aliases are
@@ -14097,11 +13382,7 @@ mod tests {
         let ser = Graph::load_dataset_serial(&trig, "trig").unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
-        assert_eq!(
-            canon_dataset(&pub_g),
-            canon_dataset(&ser),
-            "public load_dataset must equal serial"
-        );
+        assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
     }
 
     /// (sq-tonhr.2) `load_dataset_with_base` — the DATASET companion to
@@ -14122,23 +13403,13 @@ mod tests {
             "relative subject must resolve against the base"
         );
         let gname = Term::NamedNode(oxrdf::NamedNode::new("http://base.example/dir/g").unwrap());
-        let named = g
-            .named_graph(&gname)
-            .expect("named graph resolved against the base");
+        let named = g.named_graph(&gname).expect("named graph resolved against the base");
         assert_eq!(named.len(), 1, "named graph triple count");
         // N-Quads: absolute IRIs only — base has no effect, quads still bucket per graph.
         let nq = "<http://ex/s> <http://ex/p> <http://ex/o> <http://ex/g> .\n";
         let g = Graph::load_dataset_with_base(nq, "nquads", "http://base.example/").unwrap();
-        assert_eq!(
-            g.len(),
-            0,
-            "N-Quads named-graph quad must not land in the default graph"
-        );
-        assert!(g
-            .named_graph(&Term::NamedNode(
-                oxrdf::NamedNode::new("http://ex/g").unwrap()
-            ))
-            .is_some());
+        assert_eq!(g.len(), 0, "N-Quads named-graph quad must not land in the default graph");
+        assert!(g.named_graph(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/g").unwrap())).is_some());
         // An invalid base IRI is a loud error, and a relative-IRI TriG doc with NO usable base
         // (the serial oxttl reference behaviour) stays an error through the with-base entry too.
         assert!(Graph::load_dataset_with_base(trig, "trig", "not a base iri").is_err());
@@ -14172,10 +13443,7 @@ mod tests {
         for src in cases {
             let serial_err = Graph::load_dataset_serial(src, "trig").is_err();
             let public_err = Graph::load_dataset(src, "trig").is_err();
-            assert_eq!(
-                public_err, serial_err,
-                "rejection parity differs for {src:?}"
-            );
+            assert_eq!(public_err, serial_err, "rejection parity differs for {src:?}");
             assert!(serial_err, "case was expected to be invalid TriG: {src:?}");
         }
     }
@@ -14197,11 +13465,7 @@ mod tests {
         let ser = Graph::load_dataset_serial(&nq, "nquads").unwrap();
         assert_eq!(pub_g.len(), ser.len());
         assert_eq!(pub_g.named.len(), ser.named.len(), "named graph count");
-        assert_eq!(
-            canon_dataset(&pub_g),
-            canon_dataset(&ser),
-            "public load_dataset must equal serial"
-        );
+        assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
     }
 
     /// (sq-25r3 / sq-ev37) Loading a small TriG dataset through the public
@@ -14219,11 +13483,7 @@ mod tests {
         let g = Graph::load_dataset(trig, "trig").unwrap();
         assert_eq!(g.len(), 1, "default graph triple");
         let names: Vec<String> = g.named.iter().map(|(n, _)| n.to_string()).collect();
-        assert_eq!(
-            names,
-            vec!["<http://ex/g1>".to_string(), "<http://ex/g2>".to_string()],
-            "named graphs in document order"
-        );
+        assert_eq!(names, vec!["<http://ex/g1>".to_string(), "<http://ex/g2>".to_string()], "named graphs in document order");
         assert_eq!(g.named[0].1.len(), 2, "g1 has 2 triples");
         assert_eq!(g.named[1].1.len(), 1, "g2 has 1 triple");
     }
@@ -14520,11 +13780,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -14557,27 +13813,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         g.save(&dir).unwrap();
         // The manifest + one sub-directory per named graph must exist.
-        assert!(
-            dir.join("named.bin").exists(),
-            "named-graph manifest not persisted"
-        );
+        assert!(dir.join("named.bin").exists(), "named-graph manifest not persisted");
         for i in 0..3 {
-            assert!(
-                dir.join("named")
-                    .join(i.to_string())
-                    .join("perm0.bin")
-                    .exists(),
-                "named sub-graph {i} not persisted"
-            );
+            assert!(dir.join("named").join(i.to_string()).join("perm0.bin").exists(), "named sub-graph {i} not persisted");
         }
 
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.named.len(), 3, "named graphs dropped on reopen");
         let after = dump_dataset(&g2);
-        assert_eq!(
-            before, after,
-            "named-graph dataset not losslessly round-tripped"
-        );
+        assert_eq!(before, after, "named-graph dataset not losslessly round-tripped");
 
         // Every reopened named graph must carry its OWN per-graph WAL (durable updates).
         for (_, sub) in &g2.named {
@@ -14605,10 +13849,7 @@ mod tests {
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.named.len(), 2);
         let named_of = |gg: &Graph, name: &str| {
-            gg.named
-                .iter()
-                .find(|(n, _)| n.to_string() == format!("<{name}>"))
-                .map(|(_, s)| s.len())
+            gg.named.iter().find(|(n, _)| n.to_string() == format!("<{name}>")).map(|(_, s)| s.len())
         };
         assert_eq!(named_of(&g2, "http://res/x"), Some(1));
         assert_eq!(named_of(&g2, "http://res/y"), Some(1));
@@ -14621,20 +13862,13 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn default_only_save_has_no_named_artifacts() {
-        let g =
-            Graph::load_str("<http://ex/s> <http://ex/p> <http://ex/o> .\n", "ntriples").unwrap();
+        let g = Graph::load_str("<http://ex/s> <http://ex/p> <http://ex/o> .\n", "ntriples").unwrap();
         assert!(g.named.is_empty());
         let dir = std::env::temp_dir().join(format!("sparq_default_only_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         g.save(&dir).unwrap();
-        assert!(
-            !dir.join("named.bin").exists(),
-            "default-only save must not write a named manifest"
-        );
-        assert!(
-            !dir.join("named").exists(),
-            "default-only save must not write a named subtree"
-        );
+        assert!(!dir.join("named.bin").exists(), "default-only save must not write a named manifest");
+        assert!(!dir.join("named").exists(), "default-only save must not write a named subtree");
         let g2 = Graph::open(&dir).unwrap();
         assert!(g2.named.is_empty());
         assert_eq!(g2.len(), 1);
@@ -14657,11 +13891,7 @@ mod tests {
         std::fs::write(dir.join("named.bin"), &bytes).unwrap();
         match Graph::open(&dir) {
             Ok(_) => panic!("unknown manifest version must NOT open silently"),
-            Err(e) => assert_eq!(
-                e.kind(),
-                std::io::ErrorKind::InvalidData,
-                "unknown version must be a hard InvalidData error"
-            ),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "unknown version must be a hard InvalidData error"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -14714,34 +13944,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         g.save(&dir).unwrap();
         // The atomic write must leave the canonical manifest and NO leftover temp file.
-        assert!(
-            dir.join("named.bin").exists(),
-            "canonical manifest missing after atomic write"
-        );
-        assert!(
-            !dir.join("named.bin.tmp").exists(),
-            "temp manifest must be renamed away, not left behind"
-        );
+        assert!(dir.join("named.bin").exists(), "canonical manifest missing after atomic write");
+        assert!(!dir.join("named.bin.tmp").exists(), "temp manifest must be renamed away, not left behind");
         // Simulate a crash mid-write of a *previous* attempt: a stale, GARBAGE temp file is on
         // disk. It must be IGNORED on open (only `named.bin` is the commit point) — `open_named`
         // reads `named.bin`, never `named.bin.tmp`, so the torn temp can never be misread.
         std::fs::write(dir.join("named.bin.tmp"), b"torn-garbage-not-a-manifest").unwrap();
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g2.named.len(),
-            2,
-            "stale temp file must not affect the open"
-        );
+        assert_eq!(g2.named.len(), 2, "stale temp file must not affect the open");
         // A fresh atomic write (into a clean dir) must leave NO leftover temp file: the rename
         // consumed it. (We save the in-memory copy to a SEPARATE dir — re-saving an mmap'd
         // graph back over its own source files is unsupported on every save path here.)
         let dir2 = std::env::temp_dir().join(format!("sparq_named_atomic2_{}", std::process::id()));
         std::fs::remove_dir_all(&dir2).ok();
         g.save(&dir2).unwrap();
-        assert!(
-            !dir2.join("named.bin.tmp").exists(),
-            "atomic write must rename the temp file away"
-        );
+        assert!(!dir2.join("named.bin.tmp").exists(), "atomic write must rename the temp file away");
         let g3 = Graph::open(&dir2).unwrap();
         assert_eq!(g3.named.len(), 2, "named graphs lost after atomic write");
         std::fs::remove_dir_all(&dir).ok();
@@ -14763,43 +13980,20 @@ mod tests {
         {
             let mut g = Graph::open(&dir).unwrap();
             // Create a brand-new named graph (auto-created) and add a triple to it.
-            g.apply_delta_nquads(
-                "<http://res/a> <http://ex/p> <http://ex/o1> <http://res/a> .\n",
-                "",
-            )
-            .unwrap();
+            g.apply_delta_nquads("<http://res/a> <http://ex/p> <http://ex/o1> <http://res/a> .\n", "").unwrap();
             // A second batch into the SAME named graph (exercises the per-graph WAL append).
-            g.apply_delta_nquads(
-                "<http://res/a> <http://ex/p> <http://ex/o2> <http://res/a> .\n",
-                "",
-            )
-            .unwrap();
+            g.apply_delta_nquads("<http://res/a> <http://ex/p> <http://ex/o2> <http://res/a> .\n", "").unwrap();
             // A second named graph too.
-            g.apply_delta_nquads(
-                "<http://res/b> <http://ex/p> <http://ex/o3> <http://res/b> .\n",
-                "",
-            )
-            .unwrap();
+            g.apply_delta_nquads("<http://res/b> <http://ex/p> <http://ex/o3> <http://res/b> .\n", "").unwrap();
             // Deliberately DROP `g` WITHOUT save()/compact() — only the WALs are on disk.
         }
         // Reopen: the named graphs + every WAL-logged triple must recover.
         let g2 = Graph::open(&dir).unwrap();
         let named_of = |gg: &Graph, name: &str| {
-            gg.named
-                .iter()
-                .find(|(n, _)| n.to_string() == format!("<{name}>"))
-                .map(|(_, s)| s.len())
+            gg.named.iter().find(|(n, _)| n.to_string() == format!("<{name}>")).map(|(_, s)| s.len())
         };
-        assert_eq!(
-            named_of(&g2, "http://res/a"),
-            Some(2),
-            "named graph a lost a WAL-logged triple"
-        );
-        assert_eq!(
-            named_of(&g2, "http://res/b"),
-            Some(1),
-            "named graph b not recovered from WAL"
-        );
+        assert_eq!(named_of(&g2, "http://res/a"), Some(2), "named graph a lost a WAL-logged triple");
+        assert_eq!(named_of(&g2, "http://res/b"), Some(1), "named graph b not recovered from WAL");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -14813,50 +14007,25 @@ mod tests {
         let ttl = "<http://ex/a> <http://ex/f> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#float> .\n\
                    <http://ex/a> <http://ex/d> \"2.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n";
         let lit = |v: &str, dt: &str| {
-            Term::Literal(Literal::new_typed_literal(
-                v,
-                NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{dt}")),
-            ))
+            Term::Literal(Literal::new_typed_literal(v, NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{dt}"))))
         };
         let g = Graph::load_str(ttl, "turtle").unwrap();
-        let (fid, did) = (
-            g.id_of(&lit("0.1", "float")).unwrap(),
-            g.id_of(&lit("2.5", "decimal")).unwrap(),
-        );
-        let dir =
-            std::env::temp_dir().join(format!("sparq_unversioned_numerics_{}", std::process::id()));
+        let (fid, did) = (g.id_of(&lit("0.1", "float")).unwrap(), g.id_of(&lit("2.5", "decimal")).unwrap());
+        let dir = std::env::temp_dir().join(format!("sparq_unversioned_numerics_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         g.save(&dir).unwrap();
-        assert!(
-            matches!(
-                backing::with_threshold(0, || Graph::open(&dir))
-                    .unwrap()
-                    .numerics,
-                NumData::Mapped(..)
-            ),
-            "a current cache is mapped when forced"
-        );
+        assert!(matches!(backing::with_threshold(0, || Graph::open(&dir)).unwrap().numerics, NumData::Mapped(..)), "a current cache is mapped when forced");
 
         // Rewrite the numerics cache exactly as the pre-header layout stored it: `n` native f64, the
         // float valued at the nearest f64 of its lexical (`0.1`, not `0.1f32`).
         let old: Vec<u8> = (1..=g.dict.len() as Id)
-            .map(|id| {
-                if id == fid {
-                    0.1f64
-                } else {
-                    g.numeric_value(id).unwrap_or(f64::NAN)
-                }
-            })
+            .map(|id| if id == fid { 0.1f64 } else { g.numeric_value(id).unwrap_or(f64::NAN) })
             .flat_map(f64::to_ne_bytes)
             .collect();
         std::fs::write(dir.join(NUMERIC_CACHE_FILE), old).unwrap();
 
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g2.numeric_value(fid),
-            Some(f64::from(0.1f32)),
-            "stale float value mapped from an old cache"
-        );
+        assert_eq!(g2.numeric_value(fid), Some(f64::from(0.1f32)), "stale float value mapped from an old cache");
         assert_eq!(g2.numeric_value(did), Some(2.5));
         // Saving the reopened graph writes the current, mappable format.
         let dir2 = dir.with_extension("resaved");
@@ -14877,8 +14046,7 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn single_triple_mutations_are_wal_durable() {
-        let dir =
-            std::env::temp_dir().join(format!("sparq_single_triple_wal_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_single_triple_wal_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::load_str("", "ntriples").unwrap().save(&dir).unwrap();
         let s = NamedNode::new_unchecked("http://ex/s");
@@ -14894,18 +14062,10 @@ mod tests {
             // Drop WITHOUT save()/compact(): only the WAL records are on disk.
         }
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g2.len(),
-            1,
-            "exactly the un-retracted insert must recover from the WAL"
-        );
+        assert_eq!(g2.len(), 1, "exactly the un-retracted insert must recover from the WAL");
+        assert!(g2.id_of(&keep).is_some(), "the kept triple's object must be present");
         assert!(
-            g2.id_of(&keep).is_some(),
-            "the kept triple's object must be present"
-        );
-        assert!(
-            g2.pattern(Some(&Term::NamedNode(s)), Some(&p), Some(&gone))
-                .is_none()
+            g2.pattern(Some(&Term::NamedNode(s)), Some(&p), Some(&gone)).is_none()
                 || g2.store.scan(&[None, None, None]).rows.len() == 1,
             "the removed triple must not survive the reopen"
         );
@@ -14947,11 +14107,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -14961,52 +14117,30 @@ mod tests {
 
         // The numeric-value cache must round-trip through its memory-mapped form: every
         // numeric literal resolves to the same f64 (and non-numerics to None) as before.
-        assert!(
-            dir.join(NUMERIC_CACHE_FILE).exists(),
-            "numerics cache not persisted"
-        );
-        assert!(
-            matches!(g2.numerics, NumData::Mapped(..)),
-            "numerics not mmap'd on open"
-        );
+        assert!(dir.join(NUMERIC_CACHE_FILE).exists(), "numerics cache not persisted");
+        assert!(matches!(g2.numerics, NumData::Mapped(..)), "numerics not mmap'd on open");
         for v in [0u32, 1, 42, 250, 499] {
             let lit = Term::Literal(Literal::new_typed_literal(v.to_string(), xsd::INTEGER));
             if let Some(id) = g.id_of(&lit) {
                 assert_eq!(g.numeric_value(id), Some(v as f64));
-                assert_eq!(
-                    g2.numeric_value(id),
-                    Some(v as f64),
-                    "mmap'd numeric differs for {v}"
-                );
+                assert_eq!(g2.numeric_value(id), Some(v as f64), "mmap'd numeric differs for {v}");
             }
         }
         // A non-numeric term (the language-tagged literal) must be None in both.
-        if let Some(id) = g.id_of(&Term::Literal(
-            Literal::new_language_tagged_literal("café", "fr").unwrap(),
-        )) {
+        if let Some(id) = g.id_of(&Term::Literal(Literal::new_language_tagged_literal("café", "fr").unwrap())) {
             assert_eq!(g2.numeric_value(id), None);
         }
 
         // The temporal-value cache must round-trip through its memory-mapped form too:
         // every cached cell (instant bits, tz presence, family) identical, and
         // non-temporal terms None in both.
-        assert!(
-            dir.join(TEMPORAL_CACHE_FILE).exists(),
-            "temporals cache not persisted"
-        );
-        assert!(
-            matches!(g2.temporals, TempData::Mapped(..)),
-            "temporals not mmap'd on open"
-        );
+        assert!(dir.join(TEMPORAL_CACHE_FILE).exists(), "temporals cache not persisted");
+        assert!(matches!(g2.temporals, TempData::Mapped(..)), "temporals not mmap'd on open");
         for i in 1..=g.dict.len() as Id {
             match (g.temporal_value(i), g2.temporal_value(i)) {
                 (None, None) => {}
                 (Some(a), Some(b)) => {
-                    assert_eq!(
-                        a.instant.to_bits(),
-                        b.instant.to_bits(),
-                        "mmap'd instant differs for id {i}"
-                    );
+                    assert_eq!(a.instant.to_bits(), b.instant.to_bits(), "mmap'd instant differs for id {i}");
                     assert_eq!(a.has_tz, b.has_tz);
                     assert_eq!(a.kind, b.kind);
                 }
@@ -15015,31 +14149,17 @@ mod tests {
         }
         // The dictionary is memory-mapped (zero resident term storage) and lookup still
         // round-trips: every term resolves to the same id and back to the same term.
-        assert!(
-            dir.join("dict-terms.bin").exists(),
-            "mmap dict not persisted"
-        );
+        assert!(dir.join("dict-terms.bin").exists(), "mmap dict not persisted");
         for s in 0..50u32 {
             let t = Term::NamedNode(NamedNode::new_unchecked(format!("http://ex/n{}", s % 211)));
-            assert_eq!(
-                g.id_of(&t),
-                g2.id_of(&t),
-                "mmap dict lookup differs for {t}"
-            );
+            assert_eq!(g.id_of(&t), g2.id_of(&t), "mmap dict lookup differs for {t}");
         }
         // Per-predicate stats are persisted (no POS/PSO re-scan on open) and identical.
-        assert!(
-            dir.join("predstats.bin").exists(),
-            "pred stats not persisted"
-        );
+        assert!(dir.join("predstats.bin").exists(), "pred stats not persisted");
         for p in 0..13u32 {
             let pred = NamedNode::new_unchecked(format!("http://ex/p{p}"));
             if let Some(pid) = g.id_of(&Term::NamedNode(pred)) {
-                assert_eq!(
-                    g.store.pred_stat(pid),
-                    g2.store.pred_stat(pid),
-                    "pred_stat differs for p{p}"
-                );
+                assert_eq!(g.store.pred_stat(pid), g2.store.pred_stat(pid), "pred_stat differs for p{p}");
             }
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -15054,28 +14174,16 @@ mod tests {
     fn open_falls_back_to_legacy_dict_bin() {
         let mut nt = String::new();
         for i in 0..400u32 {
-            nt.push_str(&format!(
-                "<http://ex/n{}> <http://ex/p{}> <http://ex/o{}> .\n",
-                i % 97,
-                i % 7,
-                i % 53
-            ));
+            nt.push_str(&format!("<http://ex/n{}> <http://ex/p{}> <http://ex/o{}> .\n", i % 97, i % 7, i % 53));
         }
         nt.push_str("<http://ex/n0> <http://ex/name> \"caf\\u00e9\"@fr .\n");
         let g = Graph::load_str(&nt, "ntriples").unwrap();
         // The in-memory build produces an arena dict (base == 0), so `Dict::save` applies.
-        let dir =
-            std::env::temp_dir().join(format!("sparq_legacy_dict_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_legacy_dict_test_{}", std::process::id()));
         g.save(&dir).unwrap();
         // Simulate a LEGACY directory: drop every mmap-dict file and write the single-file
         // `dict.bin` instead. The permutation/numerics/temporals files are left untouched.
-        for f in [
-            "dict-meta.bin",
-            "dict-terms.bin",
-            "dict-offs.bin",
-            "dict-hash.bin",
-            "dict-hid.bin",
-        ] {
+        for f in ["dict-meta.bin", "dict-terms.bin", "dict-offs.bin", "dict-hash.bin", "dict-hid.bin"] {
             std::fs::remove_file(dir.join(f)).ok();
         }
         g.dict.save(&dir.join("dict.bin")).unwrap();
@@ -15092,11 +14200,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -15105,11 +14209,7 @@ mod tests {
         assert_eq!(dump(&g), dump(&g2), "legacy-dict-reopened store differs");
         for s in 0..50u32 {
             let t = Term::NamedNode(NamedNode::new_unchecked(format!("http://ex/n{}", s % 97)));
-            assert_eq!(
-                g.id_of(&t),
-                g2.id_of(&t),
-                "legacy dict lookup differs for {t}"
-            );
+            assert_eq!(g.id_of(&t), g2.id_of(&t), "legacy dict lookup differs for {t}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -15131,17 +14231,9 @@ mod tests {
         }
         let mut g = Graph::load_str(&nt, "ntriples").unwrap();
         // A pending overlay (one delete + one insert) must be folded into the compressed save.
-        let del = [
-            g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/n1")))
-                .unwrap(),
-            g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/p1")))
-                .unwrap(),
-            g.id_of(&Term::Literal(Literal::new_typed_literal(
-                "1",
-                xsd::INTEGER,
-            )))
-            .unwrap(),
-        ];
+        let del = [g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/n1"))).unwrap(),
+                   g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/p1"))).unwrap(),
+                   g.id_of(&Term::Literal(Literal::new_typed_literal("1", xsd::INTEGER))).unwrap()];
         g.store.apply_delta(&[[del[0], del[1], del[0]]], &[del]);
         assert!(g.store.has_overlay());
 
@@ -15159,26 +14251,14 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
             v
         };
-        assert_eq!(
-            g.len(),
-            b.len(),
-            "overlay not folded into the compressed save"
-        );
-        assert_eq!(
-            dump(&a),
-            dump(&b),
-            "compressed graph differs from raw graph"
-        );
+        assert_eq!(g.len(), b.len(), "overlay not folded into the compressed save");
+        assert_eq!(dump(&a), dump(&b), "compressed graph differs from raw graph");
         // Numerics still resolve through the compressed-opened graph.
         let lit = Term::Literal(Literal::new_typed_literal("42", xsd::INTEGER));
         if let Some(id) = b.id_of(&lit) {
@@ -15187,10 +14267,7 @@ mod tests {
         // Load-time decompression: identical content, perms now on the heap.
         let lazy_heap = b.store.heap_bytes();
         b.decompress_indexes();
-        assert!(
-            b.store.heap_bytes() > lazy_heap,
-            "decompress_indexes must move perms to the heap"
-        );
+        assert!(b.store.heap_bytes() > lazy_heap, "decompress_indexes must move perms to the heap");
         assert_eq!(dump(&a), dump(&b), "decompressed graph differs");
         std::fs::remove_dir_all(&base).ok();
     }
@@ -15211,9 +14288,7 @@ mod tests {
             ));
         }
         // A duplicate line (must be deduped) + a non-integer literal with a language tag.
-        nt.push_str(
-            "<http://ex/n0> <http://ex/p0> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
-        );
+        nt.push_str("<http://ex/n0> <http://ex/p0> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n");
         nt.push_str("<http://ex/n0> <http://ex/name> \"caf\\u00e9\"@fr .\n");
 
         let base = std::env::temp_dir().join(format!("sparq_ext_{}", std::process::id()));
@@ -15235,10 +14310,7 @@ mod tests {
             let f = format!("perm{}.bin", perm as usize);
             let a = std::fs::read(mem_dir.join(&f)).unwrap();
             let b = std::fs::read(ext_dir.join(&f)).unwrap();
-            assert_eq!(
-                a, b,
-                "permutation {f} differs between in-memory and external build"
-            );
+            assert_eq!(a, b, "permutation {f} differs between in-memory and external build");
         }
 
         // And the data round-trips through terms.
@@ -15249,11 +14321,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -15314,9 +14382,7 @@ mod tests {
                 // Default-graph quad interleaved (no 4th term).
                 nq.push_str(&format!(
                     "<http://ex/s{}> <http://ex/d{}> \"{}\" .\n",
-                    i % 137,
-                    i % 7,
-                    i % 90
+                    i % 137, i % 7, i % 90
                 ));
             }
         }
@@ -15344,15 +14410,8 @@ mod tests {
             "out-of-core quad build is not lossless vs the in-RAM dataset load"
         );
         // The manifest must exist (there ARE named graphs) and the named-graph set must match.
-        assert!(
-            ext_dir.join("named.bin").exists(),
-            "named manifest not written by quad build"
-        );
-        assert_eq!(
-            ext.named.len(),
-            mem_g.named.len(),
-            "named-graph count differs"
-        );
+        assert!(ext_dir.join("named.bin").exists(), "named manifest not written by quad build");
+        assert_eq!(ext.named.len(), mem_g.named.len(), "named-graph count differs");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15367,10 +14426,7 @@ mod tests {
         for i in 0..1500u32 {
             nq.push_str(&format!(
                 "<http://ex/s{}> <http://ex/p{}> <http://ex/o{}> <http://ex/graph/{}> .\n",
-                i % 97,
-                i % 5,
-                i % 60,
-                i % 4
+                i % 97, i % 5, i % 60, i % 4
             ));
         }
         nq.push_str("<http://ex/x> <http://ex/y> \"z\"@en .\n"); // default-graph quad
@@ -15395,10 +14451,7 @@ mod tests {
         // Named-graph ordering (manifest order = first-occurrence) must match.
         let mem_names: Vec<String> = mem.named.iter().map(|(n, _)| n.to_string()).collect();
         let ext_names: Vec<String> = ext.named.iter().map(|(n, _)| n.to_string()).collect();
-        assert_eq!(
-            mem_names, ext_names,
-            "named-graph manifest ordering differs"
-        );
+        assert_eq!(mem_names, ext_names, "named-graph manifest ordering differs");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15413,21 +14466,11 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sparq_extq_def_{}", std::process::id()));
         let ext_dir = base.join("ext");
         Graph::build_external_quads(nq.as_bytes(), "nquads", &ext_dir, 64).unwrap();
-        assert!(
-            !ext_dir.join("named.bin").exists(),
-            "default-only quad build must not write a manifest"
-        );
-        assert!(
-            !ext_dir.join("named").exists(),
-            "default-only quad build must not write a named subtree"
-        );
+        assert!(!ext_dir.join("named.bin").exists(), "default-only quad build must not write a manifest");
+        assert!(!ext_dir.join("named").exists(), "default-only quad build must not write a named subtree");
         let ext = Graph::open(&ext_dir).unwrap();
         let mem = Graph::load_dataset(nq, "nquads").unwrap();
-        assert_eq!(
-            dump_quads(&mem),
-            dump_quads(&ext),
-            "default-only quad build not lossless"
-        );
+        assert_eq!(dump_quads(&mem), dump_quads(&ext), "default-only quad build not lossless");
         assert!(ext.named.is_empty());
         std::fs::remove_dir_all(&base).ok();
     }
@@ -15447,11 +14490,7 @@ mod tests {
         assert_eq!(ext.len(), 0, "default graph must be empty");
         assert_eq!(ext.named.len(), 2, "two named graphs expected");
         let mem = Graph::load_dataset(nq, "nquads").unwrap();
-        assert_eq!(
-            dump_quads(&mem),
-            dump_quads(&ext),
-            "empty-default quad build not lossless"
-        );
+        assert_eq!(dump_quads(&mem), dump_quads(&ext), "empty-default quad build not lossless");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15471,11 +14510,7 @@ mod tests {
         Graph::build_external_quads(trig.as_bytes(), "trig", &ext_dir, 64).unwrap();
         let ext = Graph::open(&ext_dir).unwrap();
         let mem = Graph::load_dataset(trig, "trig").unwrap();
-        assert_eq!(
-            dump_quads(&mem),
-            dump_quads(&ext),
-            "TriG out-of-core build not lossless"
-        );
+        assert_eq!(dump_quads(&mem), dump_quads(&ext), "TriG out-of-core build not lossless");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15495,14 +14530,8 @@ mod tests {
                   <http://ex/d> <http://ex/e> <http://ex/f> <http://ex/g2> .\n\
                   <http://ex/x> <http://ex/y> <http://ex/z> .\n";
         Graph::build_external_quads(nq.as_bytes(), "nquads", &ext_dir, 64).unwrap();
-        assert!(
-            ext_dir.join("named.bin").exists(),
-            "precondition: manifest present"
-        );
-        assert!(
-            ext_dir.join("named").exists(),
-            "precondition: named subtree present"
-        );
+        assert!(ext_dir.join("named.bin").exists(), "precondition: manifest present");
+        assert!(ext_dir.join("named").exists(), "precondition: named subtree present");
         let before = dump_quads(&Graph::open(&ext_dir).unwrap());
 
         // Now call with an UNSUPPORTED format. It must return Err and leave `dir` untouched.
@@ -15511,26 +14540,14 @@ mod tests {
         assert!(err.contains("unsupported"), "unexpected error: {err}");
 
         // The prior dataset's on-disk artefacts must STILL be present and still open losslessly.
-        assert!(
-            ext_dir.join("named.bin").exists(),
-            "manifest was destroyed before format check"
-        );
-        assert!(
-            ext_dir.join("named").exists(),
-            "named subtree was destroyed before format check"
-        );
-        let leaked = std::fs::read_dir(&ext_dir).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".sparq-")
-        });
+        assert!(ext_dir.join("named.bin").exists(), "manifest was destroyed before format check");
+        assert!(ext_dir.join("named").exists(), "named subtree was destroyed before format check");
+        let leaked = std::fs::read_dir(&ext_dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".sparq-"));
         assert!(!leaked, "a spill dir leaked from the rejected call");
         let after = dump_quads(&Graph::open(&ext_dir).unwrap());
-        assert_eq!(
-            before, after,
-            "existing dataset corrupted by a rejected-format call"
-        );
+        assert_eq!(before, after, "existing dataset corrupted by a rejected-format call");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15592,9 +14609,7 @@ mod tests {
         }
         // Plus some default-graph quads interleaved (the default slot shares the same pool).
         for round in 0..6u32 {
-            nq.push_str(&format!(
-                "<http://ex/d{round}> <http://ex/dp> <http://ex/do> .\n"
-            ));
+            nq.push_str(&format!("<http://ex/d{round}> <http://ex/dp> <http://ex/do> .\n"));
         }
 
         let base = std::env::temp_dir().join(format!("sparq_extq_fd_{}", std::process::id()));
@@ -15616,11 +14631,7 @@ mod tests {
             dump_quads(&ext),
             "bounded-writer-pool build not lossless (a reopen must append, not truncate)"
         );
-        assert_eq!(
-            ext.named.len(),
-            N_GRAPHS as usize,
-            "all named graphs must be present"
-        );
+        assert_eq!(ext.named.len(), N_GRAPHS as usize, "all named graphs must be present");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15666,53 +14677,32 @@ mod tests {
         // SPILLED build with a tiny budget (forces cache eviction/epochs + many sort runs)
         // — drive build_external_spill DIRECTLY with an explicit SpillConfig (no env-var
         // race with parallel tests). disk_floor 0 so it never aborts in CI sandboxes.
-        let cfg = dictspill::SpillConfig {
-            mem_budget: 64 << 10,
-            disk_floor: 0,
-        };
+        let cfg = dictspill::SpillConfig { mem_budget: 64 << 10, disk_floor: 0 };
         Graph::build_external_spill(nt.as_bytes(), "ntriples", &spill_dir, 256, &cfg).unwrap();
 
         let shg = Graph::open(&sharded_dir).unwrap();
         let spg = Graph::open(&spill_dir).unwrap();
-        assert_eq!(
-            shg.len(),
-            spg.len(),
-            "triple count differs (spill vs sharded)"
-        );
-        assert_eq!(
-            shg.dict.len(),
-            spg.dict.len(),
-            "dict size differs (spill vs sharded)"
-        );
+        assert_eq!(shg.len(), spg.len(), "triple count differs (spill vs sharded)");
+        assert_eq!(shg.dict.len(), spg.dict.len(), "dict size differs (spill vs sharded)");
 
         // Every on-disk file the spill path streams must be byte-identical to the sharded
         // path's — the design's central claim.
         let files = [
-            "dict-meta.bin",
-            "dict-terms.bin",
-            "dict-offs.bin",
-            "dict-hash.bin",
-            "dict-hid.bin",
-            NUMERIC_CACHE_FILE,
-            TEMPORAL_CACHE_FILE,
+            "dict-meta.bin", "dict-terms.bin", "dict-offs.bin",
+            "dict-hash.bin", "dict-hid.bin", NUMERIC_CACHE_FILE, TEMPORAL_CACHE_FILE,
         ];
         for f in files {
-            let a =
-                std::fs::read(sharded_dir.join(f)).unwrap_or_else(|e| panic!("sharded {f}: {e}"));
-            let b = std::fs::read(spill_dir.join(f)).unwrap_or_else(|e| panic!("spill {f}: {e}"));
-            assert_eq!(
-                a, b,
-                "dictionary file {f} differs between spill and sharded build"
-            );
+            let a = std::fs::read(sharded_dir.join(f))
+                .unwrap_or_else(|e| panic!("sharded {f}: {e}"));
+            let b = std::fs::read(spill_dir.join(f))
+                .unwrap_or_else(|e| panic!("spill {f}: {e}"));
+            assert_eq!(a, b, "dictionary file {f} differs between spill and sharded build");
         }
         for &perm in BUILT {
             let f = format!("perm{}.bin", perm as usize);
             let a = std::fs::read(sharded_dir.join(&f)).unwrap();
             let b = std::fs::read(spill_dir.join(&f)).unwrap();
-            assert_eq!(
-                a, b,
-                "permutation {f} differs between spill and sharded build"
-            );
+            assert_eq!(a, b, "permutation {f} differs between spill and sharded build");
         }
 
         // And the materialized triples round-trip identically through terms.
@@ -15723,21 +14713,13 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        gg.dict.term(spo[0]).to_string(),
-                        gg.dict.term(spo[1]).to_string(),
-                        gg.dict.term(spo[2]).to_string(),
-                    )
+                    (gg.dict.term(spo[0]).to_string(), gg.dict.term(spo[1]).to_string(), gg.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
             v
         };
-        assert_eq!(
-            dump(&shg),
-            dump(&spg),
-            "spill-built store differs from sharded"
-        );
+        assert_eq!(dump(&shg), dump(&spg), "spill-built store differs from sharded");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -15752,17 +14734,10 @@ mod tests {
     #[test]
     fn dict_spill_rejects_non_ntriples_and_opens_mmap() {
         let dir = std::env::temp_dir().join(format!("sparq_spill_fmt_{}", std::process::id()));
-        let cfg = dictspill::SpillConfig {
-            mem_budget: 1 << 20,
-            disk_floor: 0,
-        };
-        let err =
-            Graph::build_external_spill(b"@prefix : <x> .".as_slice(), "turtle", &dir, 256, &cfg)
-                .expect_err("spill build must reject non-ntriples");
-        assert!(
-            err.contains("N-Triples"),
-            "error must name the restriction: {err}"
-        );
+        let cfg = dictspill::SpillConfig { mem_budget: 1 << 20, disk_floor: 0 };
+        let err = Graph::build_external_spill(b"@prefix : <x> .".as_slice(), "turtle", &dir, 256, &cfg)
+            .expect_err("spill build must reject non-ntriples");
+        assert!(err.contains("N-Triples"), "error must name the restriction: {err}");
 
         // RDF 1.2 triple terms now build through the dict-spill path (sq-jvbr) and open.
         let tt = "<http://ex/r1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
@@ -15778,10 +14753,7 @@ mod tests {
             oxrdf::NamedNode::new("http://ex/b").unwrap(),
             Term::NamedNode(oxrdf::NamedNode::new("http://ex/c").unwrap()),
         )));
-        assert!(
-            tg.id_of(&ttobj).is_some(),
-            "the triple term `<<( a b c )>>` must be a first-class dict term"
-        );
+        assert!(tg.id_of(&ttobj).is_some(), "the triple term `<<( a b c )>>` must be a first-class dict term");
 
         let nt = "<http://ex/a> <http://ex/p> <http://ex/b> .\n\
                   <http://ex/a> <http://ex/p> \"42\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
@@ -15837,29 +14809,17 @@ mod tests {
         // Nested triple term.
         nt.push_str("<http://ex/r3> <http://ex/nested> <<( <http://gamma.example/x> <http://delta.example/q> <<( <http://eps.example/a> <http://zeta.example/b> <http://eta.example/c> )>> )>> .\n");
 
-        let mem =
-            Graph::load_str(&nt, "ntriples").expect("in-memory loader must accept triple terms");
+        let mem = Graph::load_str(&nt, "ntriples").expect("in-memory loader must accept triple terms");
 
         let base = std::env::temp_dir().join(format!("sparq_spill_tt_{}", std::process::id()));
         let spill_dir = base.join("spill");
         // Tiny budget -> epoch resets + many sort runs (exercises the remap windows).
-        let cfg = dictspill::SpillConfig {
-            mem_budget: 64 << 10,
-            disk_floor: 0,
-        };
+        let cfg = dictspill::SpillConfig { mem_budget: 64 << 10, disk_floor: 0 };
         Graph::build_external_spill(nt.as_bytes(), "ntriples", &spill_dir, 256, &cfg)
             .expect("dict-spill build must accept triple terms (sq-jvbr)");
         let sp = Graph::open(&spill_dir).unwrap();
-        assert_eq!(
-            sp.len(),
-            mem.len(),
-            "spill triple count differs from in-memory"
-        );
-        assert_eq!(
-            sp.dict.len(),
-            mem.dict.len(),
-            "spill dict size differs from in-memory"
-        );
+        assert_eq!(sp.len(), mem.len(), "spill triple count differs from in-memory");
+        assert_eq!(sp.dict.len(), mem.dict.len(), "spill dict size differs from in-memory");
 
         let dump = |g: &Graph| {
             let scan = g.store.scan(&[None, None, None]);
@@ -15868,21 +14828,13 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        g.dict.term(spo[0]).to_string(),
-                        g.dict.term(spo[1]).to_string(),
-                        g.dict.term(spo[2]).to_string(),
-                    )
+                    (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
             v
         };
-        assert_eq!(
-            dump(&sp),
-            dump(&mem),
-            "spill-built store differs from in-memory (triple terms)"
-        );
+        assert_eq!(dump(&sp), dump(&mem), "spill-built store differs from in-memory (triple terms)");
 
         // The shared triple term must be ONE dict entry referenced by both reifiers.
         let tt = Term::Triple(Box::new(oxrdf::Triple::new(
@@ -15890,43 +14842,22 @@ mod tests {
             oxrdf::NamedNode::new("http://beta.example/age").unwrap(),
             Term::Literal(Literal::new_typed_literal("30", xsd::INTEGER)),
         )));
-        let tt_id = sp
-            .id_of(&tt)
-            .expect("the shared triple term must be in the spill dict");
-        let r1 = sp
-            .id_of(&Term::NamedNode(
-                oxrdf::NamedNode::new("http://ex/r1").unwrap(),
-            ))
-            .unwrap();
-        let r1b = sp
-            .id_of(&Term::NamedNode(
-                oxrdf::NamedNode::new("http://ex/r1b").unwrap(),
-            ))
-            .unwrap();
+        let tt_id = sp.id_of(&tt).expect("the shared triple term must be in the spill dict");
+        let r1 = sp.id_of(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1").unwrap())).unwrap();
+        let r1b = sp.id_of(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1b").unwrap())).unwrap();
         let obj_of = |s: Id| {
             let scan = sp.store.scan(&[Some(s), None, None]);
-            assert_eq!(
-                scan.rows.len(),
-                1,
-                "reifier must have exactly one statement"
-            );
+            assert_eq!(scan.rows.len(), 1, "reifier must have exactly one statement");
             scan.to_spo(&scan.rows[0])[2]
         };
         assert_eq!(obj_of(r1), tt_id, "<r1>'s object is the shared triple term");
-        assert_eq!(
-            obj_of(r1b),
-            tt_id,
-            "<r1b>'s object is the SAME shared triple-term id"
-        );
+        assert_eq!(obj_of(r1b), tt_id, "<r1b>'s object is the SAME shared triple-term id");
 
         // Sanity: the triple-term-free permutation/dict bytes are still produced (no perm
         // file is empty), proving the staged-triple remap fed every triple through.
         for &perm in BUILT {
             let f = spill_dir.join(format!("perm{}.bin", perm as usize));
-            assert!(
-                std::fs::metadata(&f).map(|m| m.len() > 0).unwrap_or(false),
-                "perm {f:?} must be non-empty"
-            );
+            assert!(std::fs::metadata(&f).map(|m| m.len() > 0).unwrap_or(false), "perm {f:?} must be non-empty");
         }
         std::fs::remove_dir_all(&base).ok();
     }
@@ -15984,8 +14915,7 @@ mod tests {
         // Reference paths: in-memory load (serial `merge_remap` fallback for triple terms)
         // and the SERIAL external build (sharded = false) — both intern triple terms
         // structurally and are byte-compatible with each other.
-        let mem =
-            Graph::load_str(&nt, "ntriples").expect("in-memory loader must accept triple terms");
+        let mem = Graph::load_str(&nt, "ntriples").expect("in-memory loader must accept triple terms");
 
         let base = std::env::temp_dir().join(format!("sparq_ext_tt_{}", std::process::id()));
         let ser_dir = base.join("serial");
@@ -15998,26 +14928,10 @@ mod tests {
 
         let ser = Graph::open(&ser_dir).unwrap();
         let sh = Graph::open(&sh_dir).unwrap();
-        assert_eq!(
-            sh.len(),
-            mem.len(),
-            "sharded external triple count differs from in-memory"
-        );
-        assert_eq!(
-            sh.len(),
-            ser.len(),
-            "sharded external triple count differs from serial"
-        );
-        assert_eq!(
-            sh.dict.len(),
-            mem.dict.len(),
-            "sharded external dict size differs from in-memory"
-        );
-        assert_eq!(
-            sh.dict.len(),
-            ser.dict.len(),
-            "sharded external dict size differs from serial"
-        );
+        assert_eq!(sh.len(), mem.len(), "sharded external triple count differs from in-memory");
+        assert_eq!(sh.len(), ser.len(), "sharded external triple count differs from serial");
+        assert_eq!(sh.dict.len(), mem.dict.len(), "sharded external dict size differs from in-memory");
+        assert_eq!(sh.dict.len(), ser.dict.len(), "sharded external dict size differs from serial");
 
         // Round-trip every stored triple back to its terms (recursively expanding triple
         // terms via `Dict::term`), sort, and compare — id-assignment-order independent. This
@@ -16031,11 +14945,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        g.dict.term(spo[0]).to_string(),
-                        g.dict.term(spo[1]).to_string(),
-                        g.dict.term(spo[2]).to_string(),
-                    )
+                    (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -16044,14 +14954,8 @@ mod tests {
         let d_mem = dump(&mem);
         let d_ser = dump(&ser);
         let d_sh = dump(&sh);
-        assert_eq!(
-            d_sh, d_mem,
-            "sharded external build differs from in-memory load (triple terms)"
-        );
-        assert_eq!(
-            d_sh, d_ser,
-            "sharded external build differs from serial external (triple terms)"
-        );
+        assert_eq!(d_sh, d_mem, "sharded external build differs from in-memory load (triple terms)");
+        assert_eq!(d_sh, d_ser, "sharded external build differs from serial external (triple terms)");
 
         // Cross-shard dedup is OBSERVABLE: the triple term shared by <r1>/<r1b> must be ONE
         // dictionary entry referenced by both statements, i.e. their objects share an id.
@@ -16060,19 +14964,9 @@ mod tests {
             oxrdf::NamedNode::new("http://beta.example/age").unwrap(),
             Term::Literal(Literal::new_typed_literal("30", xsd::INTEGER)),
         )));
-        let tt_id = sh
-            .id_of(&tt)
-            .expect("the shared triple term must be in the sharded dict");
-        let r1 = sh
-            .id_of(&Term::NamedNode(
-                oxrdf::NamedNode::new("http://ex/r1").unwrap(),
-            ))
-            .unwrap();
-        let r1b = sh
-            .id_of(&Term::NamedNode(
-                oxrdf::NamedNode::new("http://ex/r1b").unwrap(),
-            ))
-            .unwrap();
+        let tt_id = sh.id_of(&tt).expect("the shared triple term must be in the sharded dict");
+        let r1 = sh.id_of(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1").unwrap())).unwrap();
+        let r1b = sh.id_of(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1b").unwrap())).unwrap();
         let n_r1 = sh.store.scan(&[Some(r1), None, None]).rows.len();
         let n_r1b = sh.store.scan(&[Some(r1b), None, None]).rows.len();
         assert_eq!(n_r1, 1, "<r1> must have exactly one statement");
@@ -16083,11 +14977,7 @@ mod tests {
             scan.to_spo(&scan.rows[0])[2]
         };
         assert_eq!(obj_of(r1), tt_id, "<r1>'s object is the shared triple term");
-        assert_eq!(
-            obj_of(r1b),
-            tt_id,
-            "<r1b>'s object is the SAME shared triple term id"
-        );
+        assert_eq!(obj_of(r1b), tt_id, "<r1b>'s object is the SAME shared triple term id");
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -16123,11 +15013,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        g.dict.term(spo[0]).to_string(),
-                        g.dict.term(spo[1]).to_string(),
-                        g.dict.term(spo[2]).to_string(),
-                    )
+                    (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -16156,9 +15042,7 @@ mod tests {
         nt.push_str("# a comment line\n");
         nt.push_str("<http://ex/s> <http://other.org/p> \"a \\\"q\\\" b\\nc \\\\ d \\u00e9\" .\n");
         nt.push_str("<http://ex/s> <http://ex/name> \"caf\\u00e9\"@fr .\n");
-        nt.push_str(
-            "<http://ex/s> <http://ex/v> \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
-        );
+        nt.push_str("<http://ex/s> <http://ex/v> \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n");
         nt.push_str("<http://ex/s> <http://ex/plain> \"just a string\" .\n");
         nt.push_str("<http://ex/s> <http://ex/big> \"\\U0001F600 grin\" .\n");
         // (sq-hxgb) RDF 1.2 triple-term objects `<<( s p o )>>` (object-only),
@@ -16181,11 +15065,7 @@ mod tests {
                 .iter()
                 .map(|r| {
                     let spo = scan.to_spo(r);
-                    (
-                        g.dict.term(spo[0]).to_string(),
-                        g.dict.term(spo[1]).to_string(),
-                        g.dict.term(spo[2]).to_string(),
-                    )
+                    (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
                 })
                 .collect();
             v.sort();
@@ -16251,13 +15131,7 @@ mod tests {
         let dump = |dict: &Dict, triples: &[[Id; 3]]| {
             let mut v: Vec<(String, String, String)> = triples
                 .iter()
-                .map(|&[s, p, o]| {
-                    (
-                        dict.term(s).to_string(),
-                        dict.term(p).to_string(),
-                        dict.term(o).to_string(),
-                    )
-                })
+                .map(|&[s, p, o]| (dict.term(s).to_string(), dict.term(p).to_string(), dict.term(o).to_string()))
                 .collect();
             v.sort();
             v
@@ -16276,16 +15150,8 @@ mod tests {
             .unwrap()
             .install(|| merge_partials(parse_block(bytes).unwrap()));
 
-        assert_eq!(
-            sharded.1.len(),
-            serial.1.len(),
-            "sharded triple count differs from serial"
-        );
-        assert_eq!(
-            sharded.0.len(),
-            serial.0.len(),
-            "sharded dict size differs from serial"
-        );
+        assert_eq!(sharded.1.len(), serial.1.len(), "sharded triple count differs from serial");
+        assert_eq!(sharded.0.len(), serial.0.len(), "sharded dict size differs from serial");
         assert_eq!(
             dump(&sharded.0, &sharded.1),
             dump(&serial.0, &serial.1),
@@ -16300,27 +15166,12 @@ mod tests {
             Term::Literal(Literal::new_typed_literal("30", xsd::INTEGER)),
         )));
         let tt_id = sharded.0.lookup(&tt);
-        assert!(
-            tt_id != 0,
-            "the shared triple term must be in the sharded dict"
-        );
-        let r1 = sharded.0.lookup(&Term::NamedNode(
-            oxrdf::NamedNode::new("http://ex/r1").unwrap(),
-        ));
-        let r1b = sharded.0.lookup(&Term::NamedNode(
-            oxrdf::NamedNode::new("http://ex/r1b").unwrap(),
-        ));
+        assert!(tt_id != 0, "the shared triple term must be in the sharded dict");
+        let r1 = sharded.0.lookup(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1").unwrap()));
+        let r1b = sharded.0.lookup(&Term::NamedNode(oxrdf::NamedNode::new("http://ex/r1b").unwrap()));
         let obj_of = |subj: Id| sharded.1.iter().find(|t| t[0] == subj).map(|t| t[2]);
-        assert_eq!(
-            obj_of(r1),
-            Some(tt_id),
-            "<r1>'s object is the shared triple term"
-        );
-        assert_eq!(
-            obj_of(r1b),
-            Some(tt_id),
-            "<r1b>'s object is the SAME shared triple-term id"
-        );
+        assert_eq!(obj_of(r1), Some(tt_id), "<r1>'s object is the shared triple term");
+        assert_eq!(obj_of(r1b), Some(tt_id), "<r1b>'s object is the SAME shared triple-term id");
     }
 
     #[cfg(feature = "parallel")]
@@ -16373,10 +15224,7 @@ mod tests {
         let mut nt = String::new();
         for i in 0..2000u32 {
             nt.push_str(&format!("<http://ex/n{}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex/Person> .\n", i));
-            nt.push_str(&format!(
-                "<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n",
-                i, i
-            ));
+            nt.push_str(&format!("<http://ex/n{}> <http://ex/name> \"name{}\"@en .\n", i, i));
             nt.push_str(&format!("<http://ex/n{}> <http://ex/age> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", i, i % 91));
             nt.push_str(&format!("_:b{} <http://ex/reifies> <<( <http://ex/n{}> <http://ex/knows> <http://ex/n{}> )>> .\n", i, i, (i + 1) % 2000));
         }
@@ -16403,31 +15251,16 @@ mod tests {
 
         // Consolidate BOTH through the identical merge under one fixed thread pool, so the two
         // runs take the same merge branch and differ only by the isolated capacity variable.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
         let (dict_pre, tri_pre) = pool.install(|| merge_partials(build(true)));
         let (dict_plain, tri_plain) = pool.install(|| merge_partials(build(false)));
 
         // (1) Identical id-triples INCLUDING order.
-        assert_eq!(
-            tri_pre, tri_plain,
-            "pre-sizing changed the merged id-triples or their order"
-        );
+        assert_eq!(tri_pre, tri_plain, "pre-sizing changed the merged id-triples or their order");
         // (2) Identical term set + bijection.
-        assert_eq!(
-            dict_pre.len(),
-            dict_plain.len(),
-            "pre-sizing changed the distinct-term count"
-        );
+        assert_eq!(dict_pre.len(), dict_plain.len(), "pre-sizing changed the distinct-term count");
         for id in 1..=dict_pre.len() as Id {
-            assert_eq!(
-                dict_pre.term(id),
-                dict_plain.term(id),
-                "pre-sizing changed the term for id {}",
-                id
-            );
+            assert_eq!(dict_pre.term(id), dict_plain.term(id), "pre-sizing changed the term for id {}", id);
         }
         // (3) Identical FINAL dict footprint — `heap_bytes` counts `capacity()`, so this pins
         // that the partial reservation does NOT reach the ratcheted final dict.
@@ -16472,104 +15305,38 @@ mod tests {
         let seq = Graph::load_reader(nt.as_bytes(), "ntriples").unwrap();
         // 7 B forces hundreds of reads per line; the others land boundaries mid-line.
         for max in [7usize, 1024, 1 << 16] {
-            let par = Graph::load_reader_parallel(
-                ShortReader {
-                    data: nt.as_bytes(),
-                    pos: 0,
-                    max,
-                },
-                "ntriples",
-            )
-            .unwrap();
+            let par = Graph::load_reader_parallel(ShortReader { data: nt.as_bytes(), pos: 0, max }, "ntriples").unwrap();
             assert_eq!(par.len(), seq.len(), "triple count differs at max={max}");
-            assert_eq!(
-                par.dict.len(),
-                seq.dict.len(),
-                "dict size differs at max={max}"
-            );
-            assert_eq!(
-                dump_terms(&par),
-                dump_terms(&seq),
-                "stored triples differ at max={max}"
-            );
+            assert_eq!(par.dict.len(), seq.dict.len(), "dict size differs at max={max}");
+            assert_eq!(dump_terms(&par), dump_terms(&seq), "stored triples differ at max={max}");
         }
         // MULTI-BLOCK: a small block size (vs the production 32 MiB) makes the same
         // document span ~60 blocks, with triple lines (each ~70-100 B, never a multiple
         // of 4096) straddling every block boundary and partial lines carried across
         // pipelined rounds — and the per-block dict merges must still agree.
         for (block, max) in [(4096usize, 997usize), (4096, 1 << 16), (8192, 7)] {
-            let par = Graph::load_ntriples_pipelined(
-                ShortReader {
-                    data: nt.as_bytes(),
-                    pos: 0,
-                    max,
-                },
-                block,
-            )
-            .unwrap();
-            assert_eq!(
-                par.len(),
-                seq.len(),
-                "triple count differs at block={block} max={max}"
-            );
-            assert_eq!(
-                par.dict.len(),
-                seq.dict.len(),
-                "dict size differs at block={block} max={max}"
-            );
-            assert_eq!(
-                dump_terms(&par),
-                dump_terms(&seq),
-                "stored triples differ at block={block} max={max}"
-            );
+            let par = Graph::load_ntriples_pipelined(ShortReader { data: nt.as_bytes(), pos: 0, max }, block).unwrap();
+            assert_eq!(par.len(), seq.len(), "triple count differs at block={block} max={max}");
+            assert_eq!(par.dict.len(), seq.dict.len(), "dict size differs at block={block} max={max}");
+            assert_eq!(dump_terms(&par), dump_terms(&seq), "stored triples differ at block={block} max={max}");
         }
         // A single line LONGER than the block size (carry outgrows the block).
-        let long = format!(
-            "<http://ex/s> <http://ex/p> \"{}\" .\n<http://ex/s2> <http://ex/p> \"x\" .",
-            "y".repeat(20_000)
-        );
+        let long = format!("<http://ex/s> <http://ex/p> \"{}\" .\n<http://ex/s2> <http://ex/p> \"x\" .", "y".repeat(20_000));
         let lseq = Graph::load_reader(long.as_bytes(), "ntriples").unwrap();
-        let lpar = Graph::load_ntriples_pipelined(
-            ShortReader {
-                data: long.as_bytes(),
-                pos: 0,
-                max: 333,
-            },
-            4096,
-        )
-        .unwrap();
+        let lpar = Graph::load_ntriples_pipelined(ShortReader { data: long.as_bytes(), pos: 0, max: 333 }, 4096).unwrap();
         assert_eq!(lpar.len(), lseq.len());
         assert_eq!(dump_terms(&lpar), dump_terms(&lseq));
         // Empty input and input with no final newline at all.
-        let empty = Graph::load_reader_parallel(
-            ShortReader {
-                data: b"",
-                pos: 0,
-                max: 7,
-            },
-            "ntriples",
-        )
-        .unwrap();
+        let empty = Graph::load_reader_parallel(ShortReader { data: b"", pos: 0, max: 7 }, "ntriples").unwrap();
         assert_eq!(empty.len(), 0);
         let one = Graph::load_reader_parallel(
-            ShortReader {
-                data: b"<http://ex/s> <http://ex/p> <http://ex/o> .",
-                pos: 0,
-                max: 3,
-            },
+            ShortReader { data: b"<http://ex/s> <http://ex/p> <http://ex/o> .", pos: 0, max: 3 },
             "ntriples",
         )
         .unwrap();
         assert_eq!(one.len(), 1);
         // A malformed document must surface the parse error, not hang the pipeline.
-        let bad = Graph::load_reader_parallel(
-            ShortReader {
-                data: b"not ntriples\n",
-                pos: 0,
-                max: 5,
-            },
-            "ntriples",
-        );
+        let bad = Graph::load_reader_parallel(ShortReader { data: b"not ntriples\n", pos: 0, max: 5 }, "ntriples");
         assert!(bad.is_err());
     }
 
@@ -16707,17 +15474,10 @@ mod tests {
         // The first block is accepted (sent), then the parser rejects it and hangs up, so
         // every later emit fails; only the empty probes can observe that.
         let mut calls = 0;
-        read_line_blocks(
-            Endless {
-                head: b"!\n",
-                served: 0,
-            },
-            64,
-            |_| {
-                calls += 1;
-                calls == 1
-            },
-        )
+        read_line_blocks(Endless { head: b"!\n", served: 0 }, 64, |_| {
+            calls += 1;
+            calls == 1
+        })
         .unwrap();
         assert_eq!(calls, 2);
     }
@@ -16760,35 +15520,14 @@ mod tests {
             xsd::UNSIGNED_SHORT,
             xsd::UNSIGNED_BYTE,
         ] {
-            assert!(
-                is_integer_datatype(dt.as_str()),
-                "{} must be an integer datatype",
-                dt.as_str()
-            );
+            assert!(is_integer_datatype(dt.as_str()), "{} must be an integer datatype", dt.as_str());
         }
         // Numeric-but-not-integer and non-numeric datatypes are rejected.
-        for dt in [
-            xsd::DECIMAL,
-            xsd::DOUBLE,
-            xsd::FLOAT,
-            xsd::STRING,
-            xsd::BOOLEAN,
-            xsd::DATE_TIME,
-        ] {
-            assert!(
-                !is_integer_datatype(dt.as_str()),
-                "{} must NOT be an integer datatype",
-                dt.as_str()
-            );
+        for dt in [xsd::DECIMAL, xsd::DOUBLE, xsd::FLOAT, xsd::STRING, xsd::BOOLEAN, xsd::DATE_TIME] {
+            assert!(!is_integer_datatype(dt.as_str()), "{} must NOT be an integer datatype", dt.as_str());
         }
-        assert!(
-            !is_integer_datatype("http://ex/custom"),
-            "an unknown IRI is not an integer datatype"
-        );
-        assert!(
-            !is_integer_datatype(""),
-            "the empty datatype is not an integer datatype"
-        );
+        assert!(!is_integer_datatype("http://ex/custom"), "an unknown IRI is not an integer datatype");
+        assert!(!is_integer_datatype(""), "the empty datatype is not an integer datatype");
     }
 
     /// sq-bif — `exact_numeric_lexical` is the disambiguator the engine reaches for
@@ -16820,50 +15559,22 @@ mod tests {
 
         let lexical = |value: &str, dt: oxrdf::NamedNodeRef| -> Option<String> {
             let lit = Term::Literal(Literal::new_typed_literal(value, dt));
-            g.exact_numeric_lexical(
-                g.id_of(&lit)
-                    .unwrap_or_else(|| panic!("{value} not interned")),
-            )
+            g.exact_numeric_lexical(g.id_of(&lit).unwrap_or_else(|| panic!("{value} not interned")))
         };
 
         // Inline integer (small, in range): the inline id formats its value directly.
-        let small_id = g
-            .id_of(&Term::Literal(Literal::new_typed_literal(
-                "42",
-                xsd::INTEGER,
-            )))
-            .unwrap();
+        let small_id = g.id_of(&Term::Literal(Literal::new_typed_literal("42", xsd::INTEGER))).unwrap();
         assert!(dict::is_inline(small_id), "42 is an inline integer");
         assert_eq!(g.exact_numeric_lexical(small_id).as_deref(), Some("42"));
 
         // Big dictionary integers: the EXACT lexical is preserved, disambiguating the f64 tie.
         assert_eq!(lexical(big, xsd::INTEGER).as_deref(), Some(big));
-        assert_eq!(
-            lexical(big_neighbour, xsd::INTEGER).as_deref(),
-            Some(big_neighbour)
-        );
+        assert_eq!(lexical(big_neighbour, xsd::INTEGER).as_deref(), Some(big_neighbour));
         // The two lexicals differ even though they are the same f64 (the whole point).
-        assert_eq!(
-            g.numeric_value(
-                g.id_of(&Term::Literal(Literal::new_typed_literal(
-                    big,
-                    xsd::INTEGER
-                )))
-                .unwrap()
-            ),
-            g.numeric_value(
-                g.id_of(&Term::Literal(Literal::new_typed_literal(
-                    big_neighbour,
-                    xsd::INTEGER
-                )))
-                .unwrap()
-            ),
-            "the two big integers collapse to the same f64"
-        );
-        assert_ne!(
-            lexical(big, xsd::INTEGER),
-            lexical(big_neighbour, xsd::INTEGER)
-        );
+        assert_eq!(g.numeric_value(g.id_of(&Term::Literal(Literal::new_typed_literal(big, xsd::INTEGER))).unwrap()),
+                   g.numeric_value(g.id_of(&Term::Literal(Literal::new_typed_literal(big_neighbour, xsd::INTEGER))).unwrap()),
+                   "the two big integers collapse to the same f64");
+        assert_ne!(lexical(big, xsd::INTEGER), lexical(big_neighbour, xsd::INTEGER));
 
         // An integer SUBTYPE (long) is also exact.
         assert_eq!(lexical("-5", xsd::LONG).as_deref(), Some("-5"));
@@ -16874,30 +15585,13 @@ mod tests {
         assert_eq!(lexical("1.5", xsd::DOUBLE), None);
         assert_eq!(lexical("1.5", xsd::FLOAT), None);
         // None: a plain string and a language-tagged literal are not numeric.
+        assert_eq!(g.exact_numeric_lexical(g.id_of(&Term::Literal(Literal::new_simple_literal("hello"))).unwrap()), None);
         assert_eq!(
-            g.exact_numeric_lexical(
-                g.id_of(&Term::Literal(Literal::new_simple_literal("hello")))
-                    .unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            g.exact_numeric_lexical(
-                g.id_of(&Term::Literal(
-                    Literal::new_language_tagged_literal_unchecked("bonjour", "fr")
-                ))
-                .unwrap()
-            ),
+            g.exact_numeric_lexical(g.id_of(&Term::Literal(Literal::new_language_tagged_literal_unchecked("bonjour", "fr"))).unwrap()),
             None
         );
         // None: an IRI is not numeric.
-        assert_eq!(
-            g.exact_numeric_lexical(
-                g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/s")))
-                    .unwrap()
-            ),
-            None
-        );
+        assert_eq!(g.exact_numeric_lexical(g.id_of(&Term::NamedNode(NamedNode::new_unchecked("http://ex/s"))).unwrap()), None);
     }
 
     #[test]
@@ -16990,20 +15684,10 @@ mod tests {
                 )
                 .unwrap();
                 let id = graph.iter_ids().next().unwrap()[2];
-                assert_eq!(
-                    numeric_cache_value(&lexical, xsd::DECIMAL.as_str()),
-                    expected,
-                    "{lexical}"
-                );
+                assert_eq!(numeric_cache_value(&lexical, xsd::DECIMAL.as_str()), expected, "{lexical}");
                 assert_eq!(graph.numeric_value(id), expected, "{lexical}");
-                assert_eq!(
-                    graph.exact_numeric_lexical(id).as_deref(),
-                    Some(lexical.as_str())
-                );
-                assert_eq!(
-                    graph.has_decimal_needing_exact_comparison(),
-                    expected.is_none()
-                );
+                assert_eq!(graph.exact_numeric_lexical(id).as_deref(), Some(lexical.as_str()));
+                assert_eq!(graph.has_decimal_needing_exact_comparison(), expected.is_none());
             }
         }
         // A zero image is the actual value of an underflowing floating-point literal.
@@ -17068,34 +15752,17 @@ mod tests {
         };
 
         // The bug value: 19-sig-digit decimal collapsing onto f64 1.0.
-        assert!(
-            build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("decimal")))
-                .has_decimal_needing_exact_comparison()
-        );
+        assert!(build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
         // A <1 high-precision decimal.
-        assert!(
-            build(&format!("\"0.1234567890123456789\"^^<{}>", xsd_("decimal")))
-                .has_decimal_needing_exact_comparison()
-        );
+        assert!(build(&format!("\"0.1234567890123456789\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
 
         // NOT flagged: an exactly-representable decimal (<=15 sig digits).
-        assert!(!build(&format!("\"1.5\"^^<{}>", xsd_("decimal")))
-            .has_decimal_needing_exact_comparison());
-        assert!(
-            !build(&format!("\"123456789012345\"^^<{}>", xsd_("decimal")))
-                .has_decimal_needing_exact_comparison(),
-            "15 sig digits round-trips"
-        );
+        assert!(!build(&format!("\"1.5\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison());
+        assert!(!build(&format!("\"123456789012345\"^^<{}>", xsd_("decimal"))).has_decimal_needing_exact_comparison(), "15 sig digits round-trips");
         // NOT flagged: a big integer (constant-side guard's job, not this one).
-        assert!(
-            !build(&format!("\"9007199254740993\"^^<{}>", xsd_("integer")))
-                .has_decimal_needing_exact_comparison()
-        );
+        assert!(!build(&format!("\"9007199254740993\"^^<{}>", xsd_("integer"))).has_decimal_needing_exact_comparison());
         // NOT flagged: a high-precision double — its value IS its f64.
-        assert!(
-            !build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("double")))
-                .has_decimal_needing_exact_comparison()
-        );
+        assert!(!build(&format!("\"1.000000000000000001\"^^<{}>", xsd_("double"))).has_decimal_needing_exact_comparison());
         // NOT flagged: an empty / non-numeric graph.
         assert!(!build("\"hello\"").has_decimal_needing_exact_comparison());
         assert!(!Graph::new().has_decimal_needing_exact_comparison());
@@ -17113,11 +15780,7 @@ mod tests {
             (huge.to_owned(), "nonNegativeInteger", true),
             (format!("-{huge}"), "negativeInteger", true),
             (format!("-{huge}"), "nonPositiveInteger", true),
-            (
-                "0.1234567890123456789012345678901234567890123".to_owned(),
-                "decimal",
-                true,
-            ),
+            ("0.1234567890123456789012345678901234567890123".to_owned(), "decimal", true),
             (format!(" {huge}"), "integer", false),
             (format!("{huge}.5"), "integer", false),
             (huge.to_owned(), "byte", false),
@@ -17128,20 +15791,9 @@ mod tests {
             let data = format!("<http://ex/s> <http://ex/p> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#{datatype}> .");
             let graph = Graph::load_str(&data, "ntriples").unwrap();
             let id = graph.iter_ids().next().unwrap()[2];
-            assert!(
-                graph.numeric_value(id).is_none(),
-                "fixture must miss the numeric cache"
-            );
-            assert_eq!(
-                graph.has_decimal_needing_exact_comparison(),
-                expected,
-                "{value}^^{datatype}"
-            );
-            assert_eq!(
-                graph.has_decimal_needing_exact_comparison(),
-                expected,
-                "memoised {value}^^{datatype}"
-            );
+            assert!(graph.numeric_value(id).is_none(), "fixture must miss the numeric cache");
+            assert_eq!(graph.has_decimal_needing_exact_comparison(), expected, "{value}^^{datatype}");
+            assert_eq!(graph.has_decimal_needing_exact_comparison(), expected, "memoised {value}^^{datatype}");
         }
     }
 
@@ -17149,25 +15801,15 @@ mod tests {
     /// decimal via a delta AFTER the flag was computed as `false` must flip it to `true`.
     #[test]
     fn has_decimal_needing_exact_comparison_memo_survives_delta_insert() {
-        let mut g = Graph::load_str(
-            "<http://ex/s> <http://ex/p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
-            "ntriples",
-        )
-        .unwrap();
+        let mut g = Graph::load_str("<http://ex/s> <http://ex/p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", "ntriples").unwrap();
         // Compute (and memoise) the flag as false over the integer-only graph.
         assert!(!g.has_decimal_needing_exact_comparison());
         // Insert a high-precision decimal; the memo must be invalidated + recomputed to true.
         let s = Term::NamedNode(NamedNode::new_unchecked("http://ex/s"));
         let p = Term::NamedNode(NamedNode::new_unchecked("http://ex/d"));
-        let o = Term::Literal(Literal::new_typed_literal(
-            "2.000000000000000003",
-            xsd::DECIMAL,
-        ));
+        let o = Term::Literal(Literal::new_typed_literal("2.000000000000000003", xsd::DECIMAL));
         g.apply_delta(&[[s, p, o]], &[]).unwrap();
-        assert!(
-            g.has_decimal_needing_exact_comparison(),
-            "delta-inserted inexact decimal must flip the memo"
-        );
+        assert!(g.has_decimal_needing_exact_comparison(), "delta-inserted inexact decimal must flip the memo");
     }
 
     #[test]
@@ -17205,8 +15847,8 @@ mod tests {
         assert_eq!(g.numeric_value(g.id_of(&object).unwrap()), None);
         #[cfg(feature = "mmap")]
         {
-            let directory = std::env::temp_dir()
-                .join(format!("sparq_decimal_magnitude_{}", std::process::id()));
+            let directory =
+                std::env::temp_dir().join(format!("sparq_decimal_magnitude_{}", std::process::id()));
             std::fs::remove_dir_all(&directory).ok();
             g.save(&directory).unwrap();
             let reopened = Graph::open(&directory).unwrap();
@@ -17265,11 +15907,7 @@ mod tests {
             assert!(absent.iter().all(|term| g.id_of(term).is_some()));
             g.apply_delta(&[], &[absent]).unwrap();
             assert_eq!(g.len(), 2);
-            assert_eq!(
-                g.decimal_needs_exact_comparison.load(Relaxed) & 3,
-                1,
-                "absent delete"
-            );
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "absent delete");
             g.apply_delta(&[removed], &[]).unwrap();
             assert_eq!(g.len(), 3);
             assert_eq!(
@@ -17278,20 +15916,12 @@ mod tests {
                 "known reinsertion"
             );
             g.apply_delta(&[], &[]).unwrap();
-            assert_eq!(
-                g.decimal_needs_exact_comparison.load(Relaxed) & 3,
-                1,
-                "empty delta"
-            );
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "empty delta");
             let inline = triple("urn:s", 999999);
             g.apply_delta(std::slice::from_ref(&inline), &[]).unwrap();
             assert_eq!(g.id_of(&inline[2]), Some(dict::INLINE_BASE + 999999));
             assert_eq!(g.dict.len(), d);
-            assert_eq!(
-                g.decimal_needs_exact_comparison.load(Relaxed) & 3,
-                1,
-                "inline integer"
-            );
+            assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 1, "inline integer");
             assert!(!g.has_decimal_needing_exact_comparison());
         }
     }
@@ -17527,11 +16157,7 @@ mod tests {
             .iter()
             .map(|r| {
                 let spo = scan.to_spo(r);
-                (
-                    g.dict.term(spo[0]).to_string(),
-                    g.dict.term(spo[1]).to_string(),
-                    g.dict.term(spo[2]).to_string(),
-                )
+                (g.dict.term(spo[0]).to_string(), g.dict.term(spo[1]).to_string(), g.dict.term(spo[2]).to_string())
             })
             .collect();
         v.sort();
@@ -17562,11 +16188,7 @@ mod tests {
         let mk = |r: &mut dyn FnMut() -> u32| -> [Term; 3] {
             // A small term universe so inserts/deletes collide often (the hard cases:
             // re-insert, delete-of-pending-insert, delete-absent, re-insert-of-deleted).
-            [
-                term_iri(r() % 30, "s"),
-                term_iri(r() % 5, "p"),
-                term_iri(r() % 40, "o"),
-            ]
+            [term_iri(r() % 30, "s"), term_iri(r() % 5, "p"), term_iri(r() % 40, "o")]
         };
         for batch in 0..200 {
             let n_ins = (rng() % 6) as usize;
@@ -17602,19 +16224,11 @@ mod tests {
     fn wal_replay_and_compact_roundtrip() {
         let mut nt = String::new();
         for i in 0..2000u32 {
-            nt.push_str(&format!(
-                "<http://ex/s{}> <http://ex/p{}> <http://ex/o{}> .\n",
-                i % 97,
-                i % 7,
-                i % 311
-            ));
+            nt.push_str(&format!("<http://ex/s{}> <http://ex/p{}> <http://ex/o{}> .\n", i % 97, i % 7, i % 311));
         }
         let dir = std::env::temp_dir().join(format!("sparq_wal_rt_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        Graph::load_str(&nt, "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str(&nt, "ntriples").unwrap().save(&dir).unwrap();
 
         // Open from disk, apply two update batches (one with a NEW term + a numeric
         // literal — exercising dict append + numeric-cache growth), drop WITHOUT compacting.
@@ -17622,57 +16236,32 @@ mod tests {
             let mut g = Graph::open(&dir).unwrap();
             let lit = Term::Literal(Literal::new_typed_literal("31250000000", xsd::INTEGER));
             g.apply_delta(
-                &[
-                    [term_iri(1000, "s"), term_iri(50, "p"), lit.clone()],
-                    [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
-                ],
+                &[[term_iri(1000, "s"), term_iri(50, "p"), lit.clone()], [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]],
                 &[[term_iri(0, "s"), term_iri(0, "p"), term_iri(0, "o")]],
             )
             .unwrap();
-            g.apply_delta(
-                &[],
-                &[[term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]],
-            )
-            .unwrap();
+            g.apply_delta(&[], &[[term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]]).unwrap();
             assert!(g.store.has_overlay());
             // The appended numeric literal must be live in the numeric cache.
             let id = g.id_of(&lit).expect("appended literal must be interned");
             assert_eq!(g.numeric_value(id), Some(31_250_000_000.0));
             dump_terms(&g)
         };
-        assert!(
-            dir.join("wal.log").metadata().unwrap().len() > 0,
-            "WAL must persist the batches"
-        );
+        assert!(dir.join("wal.log").metadata().unwrap().len() > 0, "WAL must persist the batches");
 
         // Re-open: the WAL replays into the overlay — identical state.
         let mut g2 = Graph::open(&dir).unwrap();
-        assert!(
-            g2.store.has_overlay(),
-            "replayed WAL must rebuild the overlay"
-        );
-        assert_eq!(
-            dump_terms(&g2),
-            expected,
-            "WAL replay must restore the exact state"
-        );
+        assert!(g2.store.has_overlay(), "replayed WAL must rebuild the overlay");
+        assert_eq!(dump_terms(&g2), expected, "WAL replay must restore the exact state");
         let lit = Term::Literal(Literal::new_typed_literal("31250000000", xsd::INTEGER));
         let id = g2.id_of(&lit).expect("replayed literal must be interned");
-        assert_eq!(
-            g2.numeric_value(id),
-            Some(31_250_000_000.0),
-            "numeric cache must cover replayed terms"
-        );
+        assert_eq!(g2.numeric_value(id), Some(31_250_000_000.0), "numeric cache must cover replayed terms");
 
         // Compact: overlay folded, base re-persisted atomically, WAL truncated.
         g2.compact().unwrap();
         assert!(!g2.store.has_overlay());
         assert_eq!(dump_terms(&g2), expected);
-        assert_eq!(
-            dir.join("wal.log").metadata().unwrap().len(),
-            0,
-            "compact must truncate the WAL"
-        );
+        assert_eq!(dir.join("wal.log").metadata().unwrap().len(), 0, "compact must truncate the WAL");
         g2.tree.removal.wait();
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
@@ -17716,23 +16305,12 @@ mod tests {
     fn wal_torn_batch_replay() {
         let dir = std::env::temp_dir().join(format!("sparq_wal_torn_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        Graph::load_str("<http://ex/s0> <http://ex/p0> <http://ex/o0> .", "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str("<http://ex/s0> <http://ex/p0> <http://ex/o0> .", "ntriples").unwrap().save(&dir).unwrap();
 
         {
             let mut g = Graph::open(&dir).unwrap();
-            g.apply_delta(
-                &[[term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]],
-                &[],
-            )
-            .unwrap();
-            g.apply_delta(
-                &[[term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")]],
-                &[],
-            )
-            .unwrap();
+            g.apply_delta(&[[term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]], &[]).unwrap();
+            g.apply_delta(&[[term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")]], &[]).unwrap();
         }
         let wal_path = dir.join("wal.log");
         let full = std::fs::read(&wal_path).unwrap();
@@ -17750,11 +16328,7 @@ mod tests {
         assert_eq!(got.len(), 2, "only the first committed batch replays");
         assert!(got.iter().any(|(s, _, _)| s.contains("s1")));
         assert!(!got.iter().any(|(s, _, _)| s.contains("s2")));
-        assert_eq!(
-            std::fs::read(&wal_path).unwrap().len(),
-            first_batch_len,
-            "torn tail truncated to the batch boundary"
-        );
+        assert_eq!(std::fs::read(&wal_path).unwrap().len(), first_batch_len, "torn tail truncated to the batch boundary");
         drop(g);
 
         // (b) Corrupt the FIRST batch's body (flip a byte inside it): the checksum fails, so
@@ -17763,16 +16337,8 @@ mod tests {
         corrupt[14] ^= 0xFF; // a byte inside the first record's body
         std::fs::write(&wal_path, &corrupt).unwrap();
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            dump_terms(&g2).len(),
-            1,
-            "checksum-failing batch must not apply"
-        );
-        assert_eq!(
-            std::fs::read(&wal_path).unwrap().len(),
-            0,
-            "corrupt leading batch truncates the whole log"
-        );
+        assert_eq!(dump_terms(&g2).len(), 1, "checksum-failing batch must not apply");
+        assert_eq!(std::fs::read(&wal_path).unwrap().len(), 0, "corrupt leading batch truncates the whole log");
         drop(g2);
         let expected: Vec<_> = (0..=1)
             .map(|i| {
@@ -17805,10 +16371,7 @@ mod tests {
     fn wal_torn_multi_record_batch_is_all_or_nothing() {
         let dir = std::env::temp_dir().join(format!("sparq_wal_multi_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        Graph::load_str("<http://ex/s0> <http://ex/p0> <http://ex/o0> .", "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str("<http://ex/s0> <http://ex/p0> <http://ex/o0> .", "ntriples").unwrap().save(&dir).unwrap();
         {
             let mut g = Graph::open(&dir).unwrap();
             // ONE batch of three inserts.
@@ -17826,16 +16389,8 @@ mod tests {
         std::fs::write(&wal_path, torn).unwrap();
         let g = Graph::open(&dir).unwrap();
         // NONE of the three records may have applied — only the base triple remains.
-        assert_eq!(
-            dump_terms(&g).len(),
-            1,
-            "uncommitted multi-record batch must apply nothing"
-        );
-        assert_eq!(
-            std::fs::read(&wal_path).unwrap().len(),
-            0,
-            "the torn batch is the whole log → truncated empty"
-        );
+        assert_eq!(dump_terms(&g).len(), 1, "uncommitted multi-record batch must apply nothing");
+        assert_eq!(std::fs::read(&wal_path).unwrap().len(), 0, "the torn batch is the whole log → truncated empty");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -17881,10 +16436,7 @@ mod tests {
         assert!(!g.is_directory_backed());
         assert!(Graph::open(&dir).unwrap().is_directory_backed());
         g.push_named(named("child"), Graph::open(&dir).unwrap());
-        assert!(
-            g.is_directory_backed(),
-            "a durable named graph makes the dataset durable"
-        );
+        assert!(g.is_directory_backed(), "a durable named graph makes the dataset durable");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -19416,25 +17968,16 @@ mod tests {
             .save(&dir)
             .unwrap();
         let mut g = Graph::open(&dir).unwrap();
-        let first: Vec<(bool, Option<Term>, [Term; 3])> = vec![(
-            true,
-            None,
-            [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
-        )];
+        let first: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, None, [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")])];
         g.commit_txn_checked(&first).unwrap();
         g.poison_txn();
         assert!(g.clear_txn().is_err(), "a poisoned journal is not cleared");
-        assert!(
-            !g.commit_txn_checked(&[]).unwrap_err().0,
-            "nor takes an empty frame"
-        );
+        assert!(!g.commit_txn_checked(&[]).unwrap_err().0, "nor takes an empty frame");
         let held = std::fs::read(TxnJournal::path(&dir)).unwrap();
         assert!(!held.is_empty(), "the frame stays for the reopen");
-        let second: Vec<(bool, Option<Term>, [Term; 3])> = vec![(
-            true,
-            None,
-            [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")],
-        )];
+        let second: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, None, [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")])];
         let refused = g.commit_txn_checked(&second).unwrap_err();
         assert!(!refused.0, "refused unwritten");
         assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap(), held);
@@ -19443,10 +17986,7 @@ mod tests {
         drop(g);
         let reopened = Graph::open(&dir).unwrap();
         let nt = format!("{:?}", dump_terms(&reopened));
-        assert!(
-            nt.contains("http://ex/s1"),
-            "the kept frame is redone: {nt}"
-        );
+        assert!(nt.contains("http://ex/s1"), "the kept frame is redone: {nt}");
         assert!(!nt.contains("http://ex/s2"), "the refused one is not: {nt}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -20107,26 +18647,10 @@ mod tests {
         let g = Graph::open(&dir).unwrap();
         // NONE of the journaled records applied: the state equals the pre-frame base, and neither
         // the default `s1` triple nor the named `s2` triple is present.
-        assert_eq!(
-            dump_terms(&g),
-            base,
-            "torn frame must apply nothing to the default graph"
-        );
-        let gnamed = g
-            .named
-            .iter()
-            .find(|(n, _)| n == &named("g"))
-            .map(|(_, sub)| dump_terms(sub));
-        assert_eq!(
-            gnamed,
-            Some(base_named()),
-            "torn frame must apply nothing to the named graph"
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap().len(),
-            0,
-            "torn journal is truncated to empty on open"
-        );
+        assert_eq!(dump_terms(&g), base, "torn frame must apply nothing to the default graph");
+        let gnamed = g.named.iter().find(|(n, _)| n == &named("g")).map(|(_, sub)| dump_terms(sub));
+        assert_eq!(gnamed, Some(base_named()), "torn frame must apply nothing to the named graph");
+        assert_eq!(std::fs::read(&path).unwrap().len(), 0, "torn journal is truncated to empty on open");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20150,16 +18674,12 @@ mod tests {
         let parent = named("parent");
         let child = [
             term_iri(1, "x"),
-            Term::NamedNode(NamedNode::new_unchecked(
-                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-            )),
+            Term::NamedNode(NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
             named("Resource"),
         ];
         let contains = [
             parent.clone(),
-            Term::NamedNode(NamedNode::new_unchecked(
-                "http://www.w3.org/ns/ldp#contains",
-            )),
+            Term::NamedNode(NamedNode::new_unchecked("http://www.w3.org/ns/ldp#contains")),
             r.clone(),
         ];
         let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![
@@ -20169,47 +18689,24 @@ mod tests {
         {
             let mut g = Graph::open(&dir).unwrap();
             g.commit_txn(&records).unwrap(); // THE commit point — NO materialisation follows.
-            assert!(
-                TxnJournal::path(&dir).metadata().unwrap().len() > 0,
-                "frame must be on disk"
-            );
+            assert!(TxnJournal::path(&dir).metadata().unwrap().len() > 0, "frame must be on disk");
             // Drop without materialising: simulates a crash right after the commit fsync.
         }
         // Reopen: the journal redo must reconstruct BOTH slots (child + containment), all-or-nothing.
         let g = Graph::open(&dir).unwrap();
-        let r_sub = g
-            .named
-            .iter()
-            .find(|(n, _)| n == &r)
-            .map(|(_, s)| dump_terms(s));
-        let p_sub = g
-            .named
-            .iter()
-            .find(|(n, _)| n == &parent)
-            .map(|(_, s)| dump_terms(s));
+        let r_sub = g.named.iter().find(|(n, _)| n == &r).map(|(_, s)| dump_terms(s));
+        let p_sub = g.named.iter().find(|(n, _)| n == &parent).map(|(_, s)| dump_terms(s));
         assert_eq!(
             r_sub,
-            Some(vec![(
-                child[0].to_string(),
-                child[1].to_string(),
-                child[2].to_string()
-            )]),
+            Some(vec![(child[0].to_string(), child[1].to_string(), child[2].to_string())]),
             "journal redo must materialise the child graph <r>"
         );
         assert_eq!(
             p_sub,
-            Some(vec![(
-                contains[0].to_string(),
-                contains[1].to_string(),
-                contains[2].to_string()
-            )]),
+            Some(vec![(contains[0].to_string(), contains[1].to_string(), contains[2].to_string())]),
             "journal redo must materialise the containment under <parent>"
         );
-        assert_eq!(
-            std::fs::read(TxnJournal::path(&dir)).unwrap().len(),
-            0,
-            "journal truncated after redo"
-        );
+        assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap().len(), 0, "journal truncated after redo");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20227,56 +18724,33 @@ mod tests {
     fn txn_default_redo_survives_double_restart() {
         let dir = txn_tmp_dir("double_default");
         std::fs::remove_dir_all(&dir).ok();
-        Graph::load_str("<http://ex/base> <http://ex/p> <http://ex/o> .", "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str("<http://ex/base> <http://ex/p> <http://ex/o> .", "ntriples").unwrap().save(&dir).unwrap();
 
         // Two default-graph inserts committed to the journal with NO materialisation, then dropped
         // — simulating a crash right after the journal commit, before any per-graph WAL write.
         let a = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
         let b = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
-        let records: Vec<(bool, Option<Term>, [Term; 3])> =
-            vec![(true, None, a.clone()), (true, None, b.clone())];
+        let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![(true, None, a.clone()), (true, None, b.clone())];
         {
             let mut g = Graph::open(&dir).unwrap();
             g.commit_txn(&records).unwrap(); // THE commit point — NO materialisation follows.
-            assert!(
-                TxnJournal::path(&dir).metadata().unwrap().len() > 0,
-                "frame must be on disk"
-            );
+            assert!(TxnJournal::path(&dir).metadata().unwrap().len() > 0, "frame must be on disk");
         }
 
         let want = |g: &Graph| {
             let d = dump_terms(g);
-            assert!(
-                d.iter().any(|(s, _, _)| s.contains("/s1")),
-                "record a must be present"
-            );
-            assert!(
-                d.iter().any(|(s, _, _)| s.contains("/s2")),
-                "record b must be present"
-            );
-            assert!(
-                d.iter().any(|(s, _, _)| s.contains("/base")),
-                "base must be present"
-            );
+            assert!(d.iter().any(|(s, _, _)| s.contains("/s1")), "record a must be present");
+            assert!(d.iter().any(|(s, _, _)| s.contains("/s2")), "record b must be present");
+            assert!(d.iter().any(|(s, _, _)| s.contains("/base")), "base must be present");
         };
 
         // First reopen: recovery REDOES the frame INTO THE DURABLE WAL, then truncates `txn.log`.
         {
             let g = Graph::open(&dir).unwrap();
             want(&g);
-            assert_eq!(
-                std::fs::read(TxnJournal::path(&dir)).unwrap().len(),
-                0,
-                "journal truncated after redo"
-            );
+            assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap().len(), 0, "journal truncated after redo");
             // The WAL — not the (now empty) journal — must now hold the recovered records.
-            assert!(
-                Wal::path(&dir).metadata().unwrap().len() > 0,
-                "records must be durably in the per-graph WAL"
-            );
+            assert!(Wal::path(&dir).metadata().unwrap().len() > 0, "records must be durably in the per-graph WAL");
         }
         // SECOND reopen: `txn.log` is empty, so the data can ONLY come from the durable WAL. This is
         // the assertion the OLD in-memory-only redo failed.
@@ -20304,58 +18778,33 @@ mod tests {
         let parent = named("parent");
         let child = [
             term_iri(1, "x"),
-            Term::NamedNode(NamedNode::new_unchecked(
-                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-            )),
+            Term::NamedNode(NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")),
             named("Resource"),
         ];
         let contains = [
             parent.clone(),
-            Term::NamedNode(NamedNode::new_unchecked(
-                "http://www.w3.org/ns/ldp#contains",
-            )),
+            Term::NamedNode(NamedNode::new_unchecked("http://www.w3.org/ns/ldp#contains")),
             r.clone(),
         ];
-        let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![
-            (true, Some(r.clone()), child.clone()),
-            (true, Some(parent.clone()), contains.clone()),
-        ];
+        let records: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, Some(r.clone()), child.clone()), (true, Some(parent.clone()), contains.clone())];
         {
             let mut g = Graph::open(&dir).unwrap();
             g.commit_txn(&records).unwrap(); // THE commit point — NO materialisation follows.
-            assert!(
-                TxnJournal::path(&dir).metadata().unwrap().len() > 0,
-                "frame must be on disk"
-            );
+            assert!(TxnJournal::path(&dir).metadata().unwrap().len() > 0, "frame must be on disk");
         }
 
         let want = |g: &Graph| {
-            let r_sub = g
-                .named
-                .iter()
-                .find(|(n, _)| n == &r)
-                .map(|(_, s)| dump_terms(s));
-            let p_sub = g
-                .named
-                .iter()
-                .find(|(n, _)| n == &parent)
-                .map(|(_, s)| dump_terms(s));
+            let r_sub = g.named.iter().find(|(n, _)| n == &r).map(|(_, s)| dump_terms(s));
+            let p_sub = g.named.iter().find(|(n, _)| n == &parent).map(|(_, s)| dump_terms(s));
             assert_eq!(
                 r_sub,
-                Some(vec![(
-                    child[0].to_string(),
-                    child[1].to_string(),
-                    child[2].to_string()
-                )]),
+                Some(vec![(child[0].to_string(), child[1].to_string(), child[2].to_string())]),
                 "child graph <r> must be present"
             );
             assert_eq!(
                 p_sub,
-                Some(vec![(
-                    contains[0].to_string(),
-                    contains[1].to_string(),
-                    contains[2].to_string()
-                )]),
+                Some(vec![(contains[0].to_string(), contains[1].to_string(), contains[2].to_string())]),
                 "containment under <parent> must be present"
             );
         };
@@ -20364,11 +18813,7 @@ mod tests {
         {
             let g = Graph::open(&dir).unwrap();
             want(&g);
-            assert_eq!(
-                std::fs::read(TxnJournal::path(&dir)).unwrap().len(),
-                0,
-                "journal truncated after redo"
-            );
+            assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap().len(), 0, "journal truncated after redo");
         }
         // SECOND reopen: `txn.log` empty → both records must come from the per-graph WALs (durable).
         {
@@ -20386,10 +18831,7 @@ mod tests {
     fn txn_uncommitted_frame_applies_nothing() {
         let dir = txn_tmp_dir("uncommitted");
         std::fs::remove_dir_all(&dir).ok();
-        Graph::load_str("<http://ex/base> <http://ex/p> <http://ex/o> .", "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str("<http://ex/base> <http://ex/p> <http://ex/o> .", "ntriples").unwrap().save(&dir).unwrap();
         let base = dump_terms(&Graph::open(&dir).unwrap());
 
         // A valid frame, then strip JUST the commit trailer (the last 12 bytes) — header + body
@@ -20408,11 +18850,7 @@ mod tests {
 
         let g = Graph::open(&dir).unwrap();
         assert_eq!(dump_terms(&g), base, "uncommitted frame must apply nothing");
-        assert_eq!(
-            std::fs::read(&path).unwrap().len(),
-            0,
-            "uncommitted tail truncated to empty"
-        );
+        assert_eq!(std::fs::read(&path).unwrap().len(), 0, "uncommitted tail truncated to empty");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20436,52 +18874,30 @@ mod tests {
 
         let g_default = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
         let g_named = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
-        let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![
-            (true, None, g_default.clone()),
-            (true, Some(named("g")), g_named.clone()),
-        ];
+        let records: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, None, g_default.clone()), (true, Some(named("g")), g_named.clone())];
         {
             let mut g = Graph::open(&dir).unwrap();
             // Commit the frame AND materialise the SAME records into the per-graph WALs (the
             // crash-free path: both the journal and the per-graph WALs hold the change).
             g.commit_txn(&records).unwrap();
-            g.apply_delta(std::slice::from_ref(&g_default), &[])
-                .unwrap();
+            g.apply_delta(std::slice::from_ref(&g_default), &[]).unwrap();
             let i = g.ensure_named(&named("g")).unwrap();
-            g.named[i]
-                .1
-                .apply_delta(std::slice::from_ref(&g_named), &[])
-                .unwrap();
+            g.named[i].1.apply_delta(std::slice::from_ref(&g_named), &[]).unwrap();
         }
         // Reopen: the per-graph WALs replay the records, THEN the journal redoes the SAME records —
         // set semantics means no duplicates; the committed set is present exactly once.
         let g = Graph::open(&dir).unwrap();
         let mut def = dump_terms(&g);
         def.retain(|(s, _, _)| s.contains("/s1"));
-        assert_eq!(
-            def.len(),
-            1,
-            "the default record is present exactly once (no duplicate)"
-        );
-        let nsub = g
-            .named
-            .iter()
-            .find(|(n, _)| n == &named("g"))
-            .map(|(_, s)| {
-                let mut v = dump_terms(s);
-                v.retain(|(x, _, _)| x.contains("/s2"));
-                v
-            });
-        assert_eq!(
-            nsub.map(|v| v.len()),
-            Some(1),
-            "the named record is present exactly once"
-        );
-        assert_eq!(
-            std::fs::read(TxnJournal::path(&dir)).unwrap().len(),
-            0,
-            "journal truncated after idempotent redo"
-        );
+        assert_eq!(def.len(), 1, "the default record is present exactly once (no duplicate)");
+        let nsub = g.named.iter().find(|(n, _)| n == &named("g")).map(|(_, s)| {
+            let mut v = dump_terms(s);
+            v.retain(|(x, _, _)| x.contains("/s2"));
+            v
+        });
+        assert_eq!(nsub.map(|v| v.len()), Some(1), "the named record is present exactly once");
+        assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap().len(), 0, "journal truncated after idempotent redo");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20567,8 +18983,7 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn compact_swap_crash_recovery() {
-        let base =
-            std::env::temp_dir().join(format!("sparq_compact_recover_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("sparq_compact_recover_{}", std::process::id()));
         let dir = base.join("g");
         // Helper: build a graph dir with one triple naming `tag`.
         // A staging sibling is built by saving to a scratch name and renaming it into place:
@@ -20599,10 +19014,7 @@ mod tests {
         stage(&staging_path(&dir, "compact-new"), "compact-new");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
-        assert!(
-            dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")),
-            "must promote compact-new"
-        );
+        assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")), "must promote compact-new");
         assert!(!staging_path(&dir, "compact-new").exists());
         assert!(!staging_path(&dir, "compact-old").exists());
         drop(g);
@@ -20614,10 +19026,7 @@ mod tests {
         stage(&staging_path(&dir, "compact-old"), "compact-old");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
-        assert!(
-            dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")),
-            "must roll back to compact-old"
-        );
+        assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")), "must roll back to compact-old");
         assert!(!staging_path(&dir, "compact-old").exists());
 
         std::fs::remove_dir_all(&base).ok();
@@ -20631,8 +19040,7 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn restore_into_durable_round_trips_and_is_wal_backed() {
-        let dir =
-            std::env::temp_dir().join(format!("sparq_restore_durable_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_restore_durable_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         // Establish an ORIGINAL durable store with one triple.
         Graph::load_str("<http://ex/orig> <http://ex/p> <http://ex/o> .", "ntriples")
@@ -20658,14 +19066,8 @@ mod tests {
         let restored = Graph::restore_into_durable(&dir, fresh).unwrap();
         // The original triple is GONE; the restored set is present (round-trip of the live set).
         let live = dump_terms(&restored);
-        assert!(
-            !live.iter().any(|(s, _, _)| s.contains("/orig")),
-            "original content replaced"
-        );
-        assert!(
-            live.iter().any(|(s, _, _)| s.contains("/r1")),
-            "restored content present"
-        );
+        assert!(!live.iter().any(|(s, _, _)| s.contains("/orig")), "original content replaced");
+        assert!(live.iter().any(|(s, _, _)| s.contains("/r1")), "restored content present");
         assert_eq!(restored.len(), 2, "two default-graph triples after restore");
         // No sibling leftovers from the swap.
         restored.tree.removal.wait();
@@ -20674,32 +19076,18 @@ mod tests {
 
         // The restored graph is genuinely WAL-backed: a durable update + a fresh reopen sees it.
         let mut g = restored;
-        g.apply_delta_nquads("<http://ex/post> <http://ex/p> <http://ex/v> .", "")
-            .unwrap();
+        g.apply_delta_nquads("<http://ex/post> <http://ex/p> <http://ex/v> .", "").unwrap();
         drop(g);
         let reopened = Graph::open(&dir).unwrap();
         let live2 = dump_terms(&reopened);
-        assert!(
-            live2.iter().any(|(s, _, _)| s.contains("/r1")),
-            "restored content survives reopen"
-        );
-        assert!(
-            live2.iter().any(|(s, _, _)| s.contains("/post")),
-            "post-restore update is WAL-durable"
-        );
-        assert!(
-            !live2.iter().any(|(s, _, _)| s.contains("/orig")),
-            "original never resurrects"
-        );
+        assert!(live2.iter().any(|(s, _, _)| s.contains("/r1")), "restored content survives reopen");
+        assert!(live2.iter().any(|(s, _, _)| s.contains("/post")), "post-restore update is WAL-durable");
+        assert!(!live2.iter().any(|(s, _, _)| s.contains("/orig")), "original never resurrects");
         let g_name = Term::NamedNode(NamedNode::new_unchecked("http://ex/g".to_string()));
         let named = reopened
             .named_graph(&g_name)
             .expect("the restored named graph survives the reopen");
-        assert_eq!(
-            named.len(),
-            1,
-            "the named graph holds its one triple after reopen"
-        );
+        assert_eq!(named.len(), 1, "the named graph holds its one triple after reopen");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -20716,14 +19104,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         let mut nt = String::new();
         for i in 0..20u32 {
-            nt.push_str(&format!(
-                "<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"
-            ));
+            nt.push_str(&format!("<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"));
         }
-        Graph::load_str(&nt, "ntriples")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_str(&nt, "ntriples").unwrap().save(&dir).unwrap();
 
         {
             let mut g = Graph::open(&dir).unwrap();
@@ -20734,11 +19117,7 @@ mod tests {
         }
         // Reopen: the WAL-logged retractions replay, so the graph stays empty.
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            dump_terms(&g2).len(),
-            0,
-            "durable CLEAR must survive the reopen"
-        );
+        assert_eq!(dump_terms(&g2).len(), 0, "durable CLEAR must survive the reopen");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20749,8 +19128,7 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn clear_named_durable_survives_reopen() {
-        let dir =
-            std::env::temp_dir().join(format!("sparq_clear_named_durable_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_clear_named_durable_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::load_dataset(
             "<http://ex/x> <http://ex/q> <http://ex/y> <http://ex/g1> .\n\
@@ -20760,34 +19138,22 @@ mod tests {
         .unwrap()
         .save(&dir)
         .unwrap();
-        let g1 = |g: &Graph| {
-            g.named
-                .iter()
-                .find(|(n, _)| n.to_string().contains("g1"))
-                .map(|(_, s)| s.len())
-        };
+        let g1 = |g: &Graph| g.named.iter().find(|(n, _)| n.to_string().contains("g1")).map(|(_, s)| s.len());
 
         {
             let mut g = Graph::open(&dir).unwrap();
             assert_eq!(g1(&g), Some(2));
-            let cleared = g
-                .clear_named_durable(&Term::NamedNode(NamedNode::new_unchecked("http://ex/g1")))
-                .unwrap();
+            let cleared =
+                g.clear_named_durable(&Term::NamedNode(NamedNode::new_unchecked("http://ex/g1"))).unwrap();
             assert!(cleared, "an existing graph reports cleared = true");
             assert_eq!(g1(&g), Some(0), "cleared in memory, slot kept");
             // A clear of an ABSENT graph is a no-op reporting false (CLEAR no-op-on-absent).
             assert!(!g
-                .clear_named_durable(&Term::NamedNode(NamedNode::new_unchecked(
-                    "http://ex/absent"
-                )))
+                .clear_named_durable(&Term::NamedNode(NamedNode::new_unchecked("http://ex/absent")))
                 .unwrap());
         }
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g1(&g2),
-            Some(0),
-            "durable CLEAR of a named graph survives the reopen (slot present, empty)"
-        );
+        assert_eq!(g1(&g2), Some(0), "durable CLEAR of a named graph survives the reopen (slot present, empty)");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -20808,12 +19174,8 @@ mod tests {
         .save(&dir)
         .unwrap();
         let nn = |s: &str| Term::NamedNode(NamedNode::new_unchecked(s));
-        let count = |g: &Graph, frag: &str| {
-            g.named
-                .iter()
-                .find(|(n, _)| n.to_string().contains(frag))
-                .map(|(_, s)| s.len())
-        };
+        let count =
+            |g: &Graph, frag: &str| g.named.iter().find(|(n, _)| n.to_string().contains(frag)).map(|(_, s)| s.len());
 
         {
             let mut g = Graph::open(&dir).unwrap();
@@ -20842,11 +19204,7 @@ mod tests {
                 "and the manifest names those slots"
             );
             // A post-drop mutation of a survivor proves its WAL was re-indexed correctly.
-            g.apply_delta_nquads(
-                "<http://ex/extra> <http://ex/p> <http://ex/o> <http://ex/g3> .",
-                "",
-            )
-            .unwrap();
+            g.apply_delta_nquads("<http://ex/extra> <http://ex/p> <http://ex/o> <http://ex/g3> .", "").unwrap();
             assert_eq!(count(&g, "g3"), Some(2));
             // Dropping an ABSENT graph is a no-op reporting false (DROP no-op-on-absent).
             assert!(!g.drop_named_durable(&nn("http://ex/absent")).unwrap());
@@ -21715,11 +20073,7 @@ mod tests {
         );
         assert!(!dir.join("named").exists(), "and its sub-tree is gone");
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g2.named.len(),
-            0,
-            "no named graphs resurrected; default graph intact"
-        );
+        assert_eq!(g2.named.len(), 0, "no named graphs resurrected; default graph intact");
         assert_eq!(g2.len(), 1, "the default-graph triple survives");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -21727,8 +20081,7 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn drop_all_named_durable_batch_survives_restart() {
-        let dir =
-            std::env::temp_dir().join(format!("sparq_drop_all_named_batch_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_drop_all_named_batch_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::load_dataset(
             "<http://ex/d> <http://ex/p> <http://ex/e> .\n\
@@ -21743,10 +20096,7 @@ mod tests {
         .unwrap();
         assert!(dir.join("named.bin").exists());
         for i in 0..4 {
-            assert!(
-                dir.join("named").join(i.to_string()).exists(),
-                "sub-dir {i} present before DROP ALL"
-            );
+            assert!(dir.join("named").join(i.to_string()).exists(), "sub-dir {i} present before DROP ALL");
         }
         {
             let mut g = Graph::open(&dir).unwrap();
@@ -21770,23 +20120,14 @@ mod tests {
         );
         assert!(!dir.join("named.drop-new").exists() && !dir.join("named.drop-old").exists());
         let g2 = Graph::open(&dir).unwrap();
-        assert_eq!(
-            g2.named.len(),
-            0,
-            "no named graph resurrected after restart"
-        );
-        assert_eq!(
-            g2.len(),
-            1,
-            "the default-graph triple survives the batch DROP ALL"
-        );
+        assert_eq!(g2.named.len(), 0, "no named graph resurrected after restart");
+        assert_eq!(g2.len(), 1, "the default-graph triple survives the batch DROP ALL");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn load_str_with_base_resolves_relative_iris() {
-        let g =
-            Graph::load_str_with_base("<a> <p> <../up/o> .", "turtle", "http://ex/dir/").unwrap();
+        let g = Graph::load_str_with_base("<a> <p> <../up/o> .", "turtle", "http://ex/dir/").unwrap();
         let scan = g.store.scan(&[None, None, None]);
         let t = scan.to_spo(&scan.rows.as_ref()[0]);
         assert_eq!(g.dict.term(t[0]).to_string(), "<http://ex/dir/a>");
@@ -21794,12 +20135,7 @@ mod tests {
         assert_eq!(g.dict.term(t[2]).to_string(), "<http://ex/up/o>");
 
         // A document's own @base still wins over the parameter (RFC 3986 layering).
-        let g = Graph::load_str_with_base(
-            "@base <http://other/> . <a> <p> <o> .",
-            "turtle",
-            "http://ex/",
-        )
-        .unwrap();
+        let g = Graph::load_str_with_base("@base <http://other/> . <a> <p> <o> .", "turtle", "http://ex/").unwrap();
         let scan = g.store.scan(&[None, None, None]);
         let t = scan.to_spo(&scan.rows.as_ref()[0]);
         assert_eq!(g.dict.term(t[0]).to_string(), "<http://other/a>");
@@ -21809,12 +20145,8 @@ mod tests {
         assert_eq!(g.len(), 1);
 
         // N-Triples has no relative IRIs: base is accepted and ignored.
-        let g = Graph::load_str_with_base(
-            "<http://ex/a> <http://ex/p> <http://ex/o> .",
-            "ntriples",
-            "http://b/",
-        )
-        .unwrap();
+        let g = Graph::load_str_with_base("<http://ex/a> <http://ex/p> <http://ex/o> .", "ntriples", "http://b/")
+            .unwrap();
         assert_eq!(g.len(), 1);
 
         assert!(Graph::load_str_with_base("<a> <p> <o> .", "turtle", "not a iri").is_err());
@@ -21830,16 +20162,9 @@ mod tests {
         )
         .unwrap();
         let d = &g.dict;
-        let items: Vec<(Id, String)> = d
-            .iter()
-            .map(|(id, _)| (id, d.term(id).to_string()))
-            .collect();
+        let items: Vec<(Id, String)> = d.iter().map(|(id, _)| (id, d.term(id).to_string())).collect();
         assert_eq!(items.len(), d.len());
-        assert_eq!(
-            d.iter().len(),
-            d.len(),
-            "ExactSizeIterator must agree with len()"
-        );
+        assert_eq!(d.iter().len(), d.len(), "ExactSizeIterator must agree with len()");
         for (i, (id, _)) in items.iter().enumerate() {
             assert_eq!(*id, (i + 1) as Id, "ids must be dense and 1-based");
         }
@@ -21859,16 +20184,10 @@ mod tests {
         .unwrap();
         let spo: Vec<[Id; 3]> = g.iter_ids().collect();
         assert_eq!(spo.len(), g.len());
-        assert!(
-            spo.windows(2).all(|w| w[0] <= w[1]),
-            "iter_ids must be (S,P,O)-sorted"
-        );
+        assert!(spo.windows(2).all(|w| w[0] <= w[1]), "iter_ids must be (S,P,O)-sorted");
         // Same triple set through the object-sorted order.
         let mut by_obj: Vec<[Id; 3]> = g.iter_ids_sorted(2).collect();
-        assert!(
-            by_obj.windows(2).all(|w| w[0][2] <= w[1][2]),
-            "col 2 must be sorted"
-        );
+        assert!(by_obj.windows(2).all(|w| w[0][2] <= w[1][2]), "col 2 must be sorted");
         let mut spo_sorted = spo.clone();
         spo_sorted.sort_unstable();
         by_obj.sort_unstable();
@@ -21904,15 +20223,9 @@ mod tests {
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.len(), 3);
         // The numeric cache must have round-tripped: 1.5 / 2.5 still resolve.
-        let vals: Vec<f64> = g2
-            .dict
-            .iter()
-            .filter_map(|(id, _)| g2.numeric_value(id))
-            .collect();
-        assert!(
-            vals.contains(&1.5) && vals.contains(&2.5),
-            "numerics must survive: {vals:?}"
-        );
+        let vals: Vec<f64> =
+            g2.dict.iter().filter_map(|(id, _)| g2.numeric_value(id)).collect();
+        assert!(vals.contains(&1.5) && vals.contains(&2.5), "numerics must survive: {vals:?}");
         drop(g2);
         // And save_compressed takes the same path.
         std::fs::remove_dir_all(&dir).ok();
@@ -21966,17 +20279,11 @@ mod tests {
             for compressed in [false, true] {
                 let g = {
                     let g = Graph::load_str(ttl, "turtle").unwrap();
-                    if sparse {
-                        g.into_compressed()
-                    } else {
-                        g
-                    }
+                    if sparse { g.into_compressed() } else { g }
                 };
                 let (want_num, want_temp) = reference(&g.dict);
-                let dir = std::env::temp_dir().join(format!(
-                    "sparq_stream_caches_{}_{sparse}_{compressed}",
-                    std::process::id()
-                ));
+                let dir = std::env::temp_dir()
+                    .join(format!("sparq_stream_caches_{}_{sparse}_{compressed}", std::process::id()));
                 std::fs::remove_dir_all(&dir).ok();
                 if compressed {
                     g.save_compressed(&dir).unwrap();
@@ -21987,47 +20294,19 @@ mod tests {
                 let got_num = std::fs::read(dir.join(NUMERIC_CACHE_FILE)).unwrap();
                 let got_temp = std::fs::read(dir.join(TEMPORAL_CACHE_FILE)).unwrap();
                 let n = g.dict.len();
-                assert_eq!(
-                    got_num.len(),
-                    8 + n * 8,
-                    "numerics-v3.bin size (sparse={sparse} compressed={compressed})"
-                );
-                assert_eq!(
-                    got_temp.len(),
-                    n * 9,
-                    "temporals-v4.bin size (sparse={sparse} compressed={compressed})"
-                );
-                assert_eq!(
-                    got_num, want_num,
-                    "streamed numerics != dense (sparse={sparse} compressed={compressed})"
-                );
-                assert_eq!(
-                    got_temp, want_temp,
-                    "streamed temporals != dense (sparse={sparse} compressed={compressed})"
-                );
+                assert_eq!(got_num.len(), 8 + n * 8, "numerics-v3.bin size (sparse={sparse} compressed={compressed})");
+                assert_eq!(got_temp.len(), n * 9, "temporals-v4.bin size (sparse={sparse} compressed={compressed})");
+                assert_eq!(got_num, want_num, "streamed numerics != dense (sparse={sparse} compressed={compressed})");
+                assert_eq!(got_temp, want_temp, "streamed temporals != dense (sparse={sparse} compressed={compressed})");
 
                 // And the caches still resolve after a re-open (mmap path).
                 let g2 = Graph::open(&dir).unwrap();
                 // 42 is an xsd:integer, inline-encoded into its id (never in numerics-v3.bin); the
                 // decimals 1.5/2.5 are the cache entries that must round-trip.
-                let nums: Vec<f64> = g2
-                    .dict
-                    .iter()
-                    .filter_map(|(id, _)| g2.numeric_value(id))
-                    .collect();
-                assert!(
-                    nums.contains(&1.5) && nums.contains(&2.5),
-                    "numerics survive: {nums:?}"
-                );
-                let temporal_count = g2
-                    .dict
-                    .iter()
-                    .filter(|(id, _)| g2.temporal_value(*id).is_some())
-                    .count();
-                assert_eq!(
-                    temporal_count, 2,
-                    "both temporal literals survive (sparse={sparse} compressed={compressed})"
-                );
+                let nums: Vec<f64> = g2.dict.iter().filter_map(|(id, _)| g2.numeric_value(id)).collect();
+                assert!(nums.contains(&1.5) && nums.contains(&2.5), "numerics survive: {nums:?}");
+                let temporal_count = g2.dict.iter().filter(|(id, _)| g2.temporal_value(*id).is_some()).count();
+                assert_eq!(temporal_count, 2, "both temporal literals survive (sparse={sparse} compressed={compressed})");
                 std::fs::remove_dir_all(&dir).ok();
             }
         }
@@ -22039,21 +20318,15 @@ mod tests {
     #[test]
     fn small_value_caches_are_not_handed_to_the_pool() {
         let me = std::thread::current().id();
-        let on = cells_of(PARALLEL_CELLS - 1, CacheBuild::Pooled, |_| {
-            std::thread::current().id()
-        });
+        let on = cells_of(PARALLEL_CELLS - 1, CacheBuild::Pooled, |_| std::thread::current().id());
         assert!(on.iter().all(|&id| id == me));
         // A deferred slot opens under its lock: whatever its size, it never waits for the pool.
         #[cfg(feature = "mmap")]
         {
-            let on = cells_of(PARALLEL_CELLS, CacheBuild::Serial, |_| {
-                std::thread::current().id()
-            });
+            let on = cells_of(PARALLEL_CELLS, CacheBuild::Serial, |_| std::thread::current().id());
             assert!(on.iter().all(|&id| id == me));
         }
-        assert!(cells_of(PARALLEL_CELLS, CacheBuild::Pooled, |i| i)
-            .into_iter()
-            .eq(0..PARALLEL_CELLS));
+        assert!(cells_of(PARALLEL_CELLS, CacheBuild::Pooled, |i| i).into_iter().eq(0..PARALLEL_CELLS));
     }
 
     /// A small N-Triples document is parsed where it is loaded: its terms keep the order of the
@@ -22097,9 +20370,7 @@ mod tests {
         let dict = &g.dict;
         let n = dict.len();
         // Owned-path reference: the old `numerics_of` logic byte-for-byte.
-        let owned: Vec<f64> = (0..n)
-            .map(|i| numeric_of(&dict.term(i as Id + 1)))
-            .collect();
+        let owned: Vec<f64> = (0..n).map(|i| numeric_of(&dict.term(i as Id + 1))).collect();
         // Borrowed-path: current `numerics_of`.
         let borrowed = numerics_of(dict, CacheBuild::Pooled);
         assert_eq!(owned.len(), borrowed.len(), "length mismatch");
@@ -22107,12 +20378,9 @@ mod tests {
             let id = idx as Id + 1;
             // Compare as bits: NaN == NaN in the cache (we want byte-identical, not IEEE equality).
             assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
+                a.to_bits(), b.to_bits(),
                 "id {}: owned bits {:016x} != borrowed bits {:016x}",
-                id,
-                a.to_bits(),
-                b.to_bits()
+                id, a.to_bits(), b.to_bits()
             );
         }
     }
@@ -22123,31 +20391,16 @@ mod tests {
     /// string constructors preprocess separately). Kept in lock-step with the substrate re-export's own test.
     #[test]
     fn parse_xsd_f64_shared_acceptance_set() {
-        assert_eq!(
-            parse_xsd_f64("NaN").map(f64::to_bits),
-            Some(f64::NAN.to_bits())
-        );
+        assert_eq!(parse_xsd_f64("NaN").map(f64::to_bits), Some(f64::NAN.to_bits()));
         assert_eq!(parse_xsd_f64("INF"), Some(f64::INFINITY));
         assert_eq!(parse_xsd_f64("+INF"), Some(f64::INFINITY));
         assert_eq!(parse_xsd_f64("-INF"), Some(f64::NEG_INFINITY));
         assert_eq!(parse_xsd_f64("6"), Some(6.0));
         assert_eq!(parse_xsd_f64("+1"), Some(1.0));
         assert_eq!(parse_xsd_f64("1.5E2"), Some(150.0));
-        assert_eq!(
-            parse_xsd_f64("-0.0").map(f64::to_bits),
-            Some((-0.0f64).to_bits())
-        );
+        assert_eq!(parse_xsd_f64("-0.0").map(f64::to_bits), Some((-0.0f64).to_bits()));
         // Rust-`FromStr`-only spellings the XSD lexical space forbids: rejected.
-        for bad in [
-            "inf",
-            "+inf",
-            "-inf",
-            "infinity",
-            "-infinity",
-            "Infinity",
-            "nan",
-            "NAN",
-        ] {
+        for bad in ["inf", "+inf", "-inf", "infinity", "-infinity", "Infinity", "nan", "NAN"] {
             // Positional arg (not inline `{bad}`) to dodge the CodeQL false positive.
             assert_eq!(parse_xsd_f64(bad), None, "must reject {:?}", bad);
         }
@@ -22178,26 +20431,20 @@ mod tests {
         assert_eq!(numeric_cache_value("5.5", xi), None); // fraction on an integer
         assert_eq!(numeric_cache_value(".5", xi), None); // no integer part, scale 1
         assert_eq!(numeric_cache_value("1E2", xi), None); // exponent on an integer
-        assert_eq!(
-            numeric_cache_value("9999999999999999999999999999999999999999", xi),
-            None
-        ); // >i128
-           // Decimal cache hits also require a safe round trip.
+        assert_eq!(numeric_cache_value("9999999999999999999999999999999999999999", xi), None); // >i128
+        // Decimal cache hits also require a safe round trip.
         assert_eq!(numeric_cache_value("1.5", xd), Some(1.5));
         assert_eq!(numeric_cache_value(".5", xd), Some(0.5));
         assert_eq!(numeric_cache_value("007.50", xd), Some(7.5));
         assert_eq!(numeric_cache_value("1E2", xd), None); // exponent on a decimal
-        assert_eq!(
-            numeric_cache_value("9999999999999999999999999999999999999999.5", xd),
-            None
-        );
+        assert_eq!(numeric_cache_value("9999999999999999999999999999999999999999.5", xd), None);
         // float/double: XSD doubleRep spellings; genuine NaN reads back as a cache MISS.
         assert_eq!(numeric_cache_value("1.5E2", xdbl), Some(150.0));
         assert_eq!(numeric_cache_value("INF", xdbl), Some(f64::INFINITY));
         assert_eq!(numeric_cache_value("3.0", xf), Some(3.0));
         assert_eq!(numeric_cache_value("inf", xdbl), None); // Rust-only spelling
         assert_eq!(numeric_cache_value("NaN", xdbl), None); // genuine NaN -> sentinel miss
-                                                            // non-numeric datatype: always None.
+        // non-numeric datatype: always None.
         assert_eq!(numeric_cache_value("5", xsd::STRING.as_str()), None);
     }
 
@@ -22234,14 +20481,14 @@ mod tests {
             ("abc", "xsd:integer"),     // not a number -> REJECTED
             ("", "xsd:integer"),        // empty -> REJECTED
             ("1.000000000000000001", "xsd:decimal"), // high-precision decimal
-            ("9007199254740993", "xsd:integer"), // 2^53 + 1
-            ("9007199254740991", "xsd:integer"), // 2^53 - 1
+            ("9007199254740993", "xsd:integer"),     // 2^53 + 1
+            ("9007199254740991", "xsd:integer"),     // 2^53 - 1
             ("3.0", "xsd:float"),       // ordinary float
             ("007.50", "xsd:decimal"),  // leading zeros
             // sq-6b1lj: datatype-ill-formed lexicals -> cache MISS (of_literal type-errors).
-            ("1.5", "xsd:integer"), // fraction on an integer -> REJECTED
-            ("1E2", "xsd:decimal"), // exponent on a decimal -> REJECTED
-            ("1E2", "xsd:integer"), // exponent on an integer -> REJECTED
+            ("1.5", "xsd:integer"),     // fraction on an integer -> REJECTED
+            ("1E2", "xsd:decimal"),     // exponent on a decimal -> REJECTED
+            ("1E2", "xsd:integer"),     // exponent on an integer -> REJECTED
         ];
         let mut ttl = String::from(
             "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n@prefix ex: <http://ex/> .\n",
@@ -22265,14 +20512,7 @@ mod tests {
         let g = Graph::load_str(&ttl, "turtle").unwrap();
         // For each object literal, compare the cache decision to the evaluator model.
         for (id, tp) in g.dict.iter() {
-            let dict::TermParts::Lit {
-                value,
-                datatype,
-                lang: None,
-            } = tp
-            else {
-                continue;
-            };
+            let dict::TermParts::Lit { value, datatype, lang: None } = tp else { continue };
             if !is_numeric_datatype_str(datatype) {
                 continue;
             }
@@ -22312,39 +20552,18 @@ mod tests {
             ex:good ex:v \"INF\"^^xsd:double .";
         let g = Graph::load_str(ttl, "turtle").unwrap();
         let by_val = |needle: &str| -> Option<f64> {
-            g.dict
-                .iter()
-                .find_map(|(id, tp)| match tp {
-                    dict::TermParts::Lit { value, .. } if value == needle => {
-                        Some(g.numeric_value(id))
-                    }
-                    _ => None,
-                })
-                .flatten()
+            g.dict.iter().find_map(|(id, tp)| match tp {
+                dict::TermParts::Lit { value, .. } if value == needle => Some(g.numeric_value(id)),
+                _ => None,
+            }).flatten()
         };
         // Earlier alignment tests wrongly normalized this raw RDF lexical.
-        assert_eq!(
-            by_val(" 7 "),
-            None,
-            "padded raw decimal must miss the cache"
-        );
+        assert_eq!(by_val(" 7 "), None, "padded raw decimal must miss the cache");
         // (b) previously a raw-parse HIT storing inf/NaN, now a MISS (XSD rejects the spelling).
-        assert_eq!(
-            by_val("inf"),
-            None,
-            "'inf'^^xsd:double must NOT hit the cache"
-        );
-        assert_eq!(
-            by_val("nan"),
-            None,
-            "'nan'^^xsd:double must NOT hit the cache"
-        );
+        assert_eq!(by_val("inf"), None, "'inf'^^xsd:double must NOT hit the cache");
+        assert_eq!(by_val("nan"), None, "'nan'^^xsd:double must NOT hit the cache");
         // The genuine XSD spelling still hits with the infinity value.
-        assert_eq!(
-            by_val("INF"),
-            Some(f64::INFINITY),
-            "'INF'^^xsd:double still hits"
-        );
+        assert_eq!(by_val("INF"), Some(f64::INFINITY), "'INF'^^xsd:double still hits");
     }
 
     // Exercise the outlined storage dispatch directly so the coverage
@@ -22413,14 +20632,8 @@ mod tests {
         g0.save(&dir).unwrap();
 
         // The marked secrets are on disk to begin with (dictionary blob holds the literal values).
-        assert!(
-            on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"),
-            "deleted-literal seed must be on disk first"
-        );
-        assert!(
-            on_disk_contains(&dir, b"NAMED-GRAPH-DROP-MARKER"),
-            "dropped-graph seed must be on disk first"
-        );
+        assert!(on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"), "deleted-literal seed must be on disk first");
+        assert!(on_disk_contains(&dir, b"NAMED-GRAPH-DROP-MARKER"), "dropped-graph seed must be on disk first");
 
         {
             let mut g = Graph::open(&dir).unwrap();
@@ -22438,10 +20651,7 @@ mod tests {
 
             // Logically hidden — but the WAL/dict bytes still hold the secrets pre-vacuum.
             assert_eq!(dump_terms(&g).len(), 1, "only the KEEP triple remains live");
-            assert!(
-                on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"),
-                "pre-vacuum: still on disk (logical only)"
-            );
+            assert!(on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"), "pre-vacuum: still on disk (logical only)");
 
             // VACUUM: physically rewrite the store + purge the dictionary.
             g.vacuum().unwrap();
@@ -22454,18 +20664,9 @@ mod tests {
         }
 
         // The KEEP marker survives; the erased data's bytes are PHYSICALLY GONE from disk.
-        assert!(
-            on_disk_contains(&dir, b"KEEP-ME-LIVE-MARKER"),
-            "live data must survive the vacuum"
-        );
-        assert!(
-            !on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"),
-            "DELETED literal value bytes must be physically erased"
-        );
-        assert!(
-            !on_disk_contains(&dir, b"NAMED-GRAPH-DROP-MARKER"),
-            "DROPped-graph data bytes must be physically erased"
-        );
+        assert!(on_disk_contains(&dir, b"KEEP-ME-LIVE-MARKER"), "live data must survive the vacuum");
+        assert!(!on_disk_contains(&dir, b"SECRET-SSN-555-00-1234"), "DELETED literal value bytes must be physically erased");
+        assert!(!on_disk_contains(&dir, b"NAMED-GRAPH-DROP-MARKER"), "DROPped-graph data bytes must be physically erased");
 
         // Durability: a fresh open sees exactly the live triple and nothing resurrects.
         let g2 = Graph::open(&dir).unwrap();
@@ -22480,23 +20681,14 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn vacuum_preserves_live_dataset_exactly() {
-        let dir =
-            std::env::temp_dir().join(format!("sparq_vacuum_roundtrip_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sparq_vacuum_roundtrip_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         let mut nq = String::new();
         for i in 0..40u32 {
-            nq.push_str(&format!(
-                "<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"
-            ));
-            nq.push_str(&format!(
-                "<http://ex/s{i}> <http://ex/q> <http://ex/o{i}> <http://ex/g{}> .\n",
-                i % 3
-            ));
+            nq.push_str(&format!("<http://ex/s{i}> <http://ex/p> <http://ex/o{i}> .\n"));
+            nq.push_str(&format!("<http://ex/s{i}> <http://ex/q> <http://ex/o{i}> <http://ex/g{}> .\n", i % 3));
         }
-        Graph::load_dataset(&nq, "nquads")
-            .unwrap()
-            .save(&dir)
-            .unwrap();
+        Graph::load_dataset(&nq, "nquads").unwrap().save(&dir).unwrap();
 
         let mut g = Graph::open(&dir).unwrap();
         // Mutate (insert + delete + drop a graph) so the overlay is non-trivial before vacuum.
@@ -22518,22 +20710,14 @@ mod tests {
         let before = dump_quads(&g);
         g.vacuum().unwrap();
         let after = dump_quads(&g);
-        assert_eq!(
-            before, after,
-            "vacuum must preserve the live dataset exactly (default + named)"
-        );
+        assert_eq!(before, after, "vacuum must preserve the live dataset exactly (default + named)");
         // The vacuumed graph keeps the directory's lock: a second open is refused while it lives.
-        let second = Graph::open(&dir)
-            .err()
-            .expect("a second open while the vacuumed graph lives");
+        let second = Graph::open(&dir).err().expect("a second open while the vacuumed graph lives");
         assert_eq!(second.kind(), std::io::ErrorKind::WouldBlock, "{second}");
         drop(g);
 
         let reopened = dump_quads(&Graph::open(&dir).unwrap());
-        assert_eq!(
-            before, reopened,
-            "the vacuumed dataset must survive a reopen unchanged"
-        );
+        assert_eq!(before, reopened, "the vacuumed dataset must survive a reopen unchanged");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -22570,10 +20754,7 @@ mod tests {
         let err = g.compact();
         fault::disarm();
         assert!(err.is_err());
-        assert!(
-            g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
-            "a write was accepted"
-        );
+        assert!(g.apply_delta(std::slice::from_ref(&t), &[]).is_err(), "a write was accepted");
         // The graph released its files for the renames and could not re-open the directory
         // (its new base is empty here): it is frozen, empty, and holds its lock.
         assert!(g.is_frozen() && g.named.is_empty());
@@ -22581,12 +20762,7 @@ mod tests {
             matches!(Graph::open(&dir), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
             "the frozen graph lost the directory's lock"
         );
-        assert!(g
-            .apply_delta_nquads(
-                "<http://ex/x> <http://ex/p> <http://ex/o> <http://ex/g9> .",
-                ""
-            )
-            .is_err());
+        assert!(g.apply_delta_nquads("<http://ex/x> <http://ex/p> <http://ex/o> <http://ex/g9> .", "").is_err());
         assert!(g.ensure_named(&named("g9")).is_err());
         assert!(g.commit_txn(&[(true, None, t.clone())]).is_err());
         assert!(g.compact().is_err() && g.vacuum().is_err());
@@ -22696,14 +20872,8 @@ mod tests {
         stage(&staging_path(&dir, "compact-new"), "compact-new");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
-        assert!(
-            dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")),
-            "must promote the new base"
-        );
-        assert!(
-            !staging_path(&dir, "compact-new").exists()
-                && !staging_path(&dir, "compact-old").exists()
-        );
+        assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")), "must promote the new base");
+        assert!(!staging_path(&dir, "compact-new").exists() && !staging_path(&dir, "compact-old").exists());
         drop(g);
         // (b) Crash BEFORE the new base was ready (dir missing, only old present): roll back.
         std::fs::remove_dir_all(&dir).ok();
@@ -22711,10 +20881,7 @@ mod tests {
         stage(&staging_path(&dir, "compact-old"), "compact-old");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
-        assert!(
-            dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")),
-            "must roll back to the old base"
-        );
+        assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")), "must roll back to the old base");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -22758,11 +20925,7 @@ mod tests {
         let pat = g
             .pattern(Some(&Term::NamedNode(s.clone())), Some(&p), Some(&o))
             .expect("all three terms interned");
-        assert_eq!(
-            g.store.scan(&pat).rows.len(),
-            1,
-            "the inserted triple must be queryable"
-        );
+        assert_eq!(g.store.scan(&pat).rows.len(), 1, "the inserted triple must be queryable");
         // Set semantics: re-inserting the identical triple does not grow the graph.
         g.insert_triple(s, p, o).unwrap();
         assert_eq!(g.len(), 1, "re-inserting an existing triple is a no-op");
@@ -22781,17 +20944,10 @@ mod tests {
         assert_eq!(g.len(), 1);
         // Removing an absent triple is a no-op (the object term is not even in the dict).
         g.remove_triple(s.clone(), p.clone(), other).unwrap();
-        assert_eq!(
-            g.len(),
-            1,
-            "removing an absent triple must not change the graph"
-        );
+        assert_eq!(g.len(), 1, "removing an absent triple must not change the graph");
         // Removing the present triple retracts it.
         g.remove_triple(s, p, o).unwrap();
-        assert!(
-            g.is_empty(),
-            "removing the present triple must empty the graph"
-        );
+        assert!(g.is_empty(), "removing the present triple must empty the graph");
     }
 
     /// gh-1122: the load-bearing invariant — a graph built with `Graph::new()` +
@@ -23048,10 +21204,12 @@ mod tests {
         let expected = std::fs::metadata(&journal).unwrap_err().kind();
         assert_ne!(expected, std::io::ErrorKind::NotFound);
         assert_eq!(retained_journal_under(&dir).unwrap_err().kind(), expected);
-        assert!(std::fs::symlink_metadata(&journal)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&journal)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         std::fs::remove_file(&journal).unwrap();
 
         let named = dir.join(NAMED_SUBDIR);
@@ -23079,9 +21237,8 @@ mod tests {
         for bytes in invalid {
             std::fs::write(&meta, &bytes).unwrap();
             let mut journal = TxnJournal::open(&dir).unwrap();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                journal.mark_store_format()
-            }));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| journal.mark_store_format()));
             assert!(
                 matches!(result, Ok(Err(_))),
                 "header length {}",
@@ -23147,10 +21304,7 @@ mod dir_roundtrip_test {
         assert!(g.id_of(&lit("keep")).is_some() && g.id_of(&lit("new")).is_some());
         let named = |g: &crate::Graph, name: &str| {
             let name = Term::NamedNode(NamedNode::new_unchecked(name));
-            g.named
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, sub)| sub.len())
+            g.named.iter().find(|(n, _)| *n == name).map(|(_, sub)| sub.len())
         };
         assert_eq!(named(&g, "http://ex/g1"), Some(1)); // g1-drop out, g1-new in
         assert_eq!(named(&g, "http://ex/g2"), Some(1)); // auto-created
@@ -23159,9 +21313,7 @@ mod dir_roundtrip_test {
 
     #[test]
     fn dir_literal_roundtrip() {
-        let g =
-            crate::Graph::load_str("@prefix : <http://ex/> . :a :p \"abc\"@en--ltr .", "turtle")
-                .unwrap();
+        let g = crate::Graph::load_str("@prefix : <http://ex/> . :a :p \"abc\"@en--ltr .", "turtle").unwrap();
         let scan = g.store.scan(&[None, None, None]);
         let t = scan.to_spo(&scan.rows.as_ref()[0]);
         assert_eq!(g.dict.term(t[2]).to_string(), "\"abc\"@en--ltr");
@@ -23180,27 +21332,12 @@ mod dir_roundtrip_test {
             let t = scan.to_spo(&scan.rows.as_ref()[0]);
             g.dict.term(t[2]).to_string()
         };
-        let nt = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "ntriples")
-            .unwrap();
-        let ttl = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "turtle")
-            .unwrap();
-        let nq = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "nquads")
-            .unwrap();
-        assert_eq!(
-            only_obj(&nt),
-            "\"hi\"@en-us",
-            "N-Triples must lowercase the language tag"
-        );
-        assert_eq!(
-            only_obj(&ttl),
-            "\"hi\"@en-us",
-            "Turtle must lowercase the language tag"
-        );
-        assert_eq!(
-            only_obj(&nq),
-            "\"hi\"@en-us",
-            "N-Quads must lowercase the language tag"
-        );
+        let nt = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "ntriples").unwrap();
+        let ttl = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "turtle").unwrap();
+        let nq = crate::Graph::load_str("<http://ex/s> <http://ex/p> \"hi\"@en-US .\n", "nquads").unwrap();
+        assert_eq!(only_obj(&nt), "\"hi\"@en-us", "N-Triples must lowercase the language tag");
+        assert_eq!(only_obj(&ttl), "\"hi\"@en-us", "Turtle must lowercase the language tag");
+        assert_eq!(only_obj(&nq), "\"hi\"@en-us", "N-Quads must lowercase the language tag");
         // The three load paths agree (the format-dependent split is gone).
         assert_eq!(only_obj(&nt), only_obj(&ttl));
         assert_eq!(only_obj(&nt), only_obj(&nq));
@@ -23216,16 +21353,15 @@ mod dir_roundtrip_test {
         use crate::{Graph, NumData, TempData};
         use oxrdf::vocab::xsd;
         use oxrdf::{Literal, NamedNode, Term};
-        let g =
-            Graph::load_str("@prefix : <http://ex/> . :a :age 30 . :b :p :c .", "turtle").unwrap();
+        let g = Graph::load_str(
+            "@prefix : <http://ex/> . :a :age 30 . :b :p :c .",
+            "turtle",
+        )
+        .unwrap();
         let mut f = g.fork();
         let lit = |v: &str| Term::Literal(Literal::new_typed_literal(v, xsd::DECIMAL));
         let iri = |s: &str| Term::NamedNode(NamedNode::new_unchecked(s));
-        f.apply_delta(
-            &[[iri("http://ex/n"), iri("http://ex/age"), lit("4.5")]],
-            &[],
-        )
-        .unwrap();
+        f.apply_delta(&[[iri("http://ex/n"), iri("http://ex/age"), lit("4.5")]], &[]).unwrap();
         f.compact().unwrap();
         assert_eq!(f.pending_delta_len(), 0);
         // Caches stay in the shareable Forked shape with an EMPTY side map…
@@ -23248,10 +21384,7 @@ mod dir_roundtrip_test {
             }
             _ => false,
         };
-        assert!(
-            same_base,
-            "fork after compact must share the folded cache base"
-        );
+        assert!(same_base, "fork after compact must share the folded cache base");
         assert_eq!(f2.numeric_value(id), Some(4.5));
     }
 }
@@ -23263,10 +21396,7 @@ mod exact_temporal_cache_tests {
     use std::cmp::Ordering;
 
     fn literal(value: &str) -> Term {
-        Term::Literal(oxrdf::Literal::new_typed_literal(
-            value,
-            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#dateTime"),
-        ))
+        Term::Literal(oxrdf::Literal::new_typed_literal(value, oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#dateTime")))
     }
 
     #[test]
@@ -23274,59 +21404,29 @@ mod exact_temporal_cache_tests {
         for compressed in [false, true] {
             let first = "2024-01-01T00:00:00.000000001Z";
             let later = "2024-01-01T00:00:00.000000002Z";
-            let nt = format!(
-                "<http://ex/s> <http://ex/p> {} .\n<http://ex/s> <http://ex/p> {} .",
-                literal(first),
-                literal(later)
-            );
+            let nt = format!("<http://ex/s> <http://ex/p> {} .\n<http://ex/s> <http://ex/p> {} .", literal(first), literal(later));
             let graph = Graph::load_str(&nt, "nt").unwrap();
-            let graph = if compressed {
-                graph.into_compressed()
-            } else {
-                graph
-            };
+            let graph = if compressed { graph.into_compressed() } else { graph };
             let a = graph.id_of(&literal(first)).unwrap();
             let b = graph.id_of(&literal(later)).unwrap();
             assert!(graph.exact_temporals.get().is_none());
             for absent in [dict::NO_ID, dict::INLINE_BASE, Id::MAX] {
                 assert!(graph.exact_temporal_value(absent).is_none());
             }
-            assert_eq!(
-                graph
-                    .exact_temporal_value(a)
-                    .unwrap()
-                    .compare(graph.exact_temporal_value(b).unwrap()),
-                Some(Ordering::Less)
-            );
+            assert_eq!(graph.exact_temporal_value(a).unwrap().compare(graph.exact_temporal_value(b).unwrap()), Some(Ordering::Less));
             let parsed = temporal::EXACT_PARSE_CALLS.with(|calls| calls.get());
             for _ in 0..100 {
-                assert_eq!(
-                    graph
-                        .exact_temporal_value(a)
-                        .unwrap()
-                        .compare(graph.exact_temporal_value(b).unwrap()),
-                    Some(Ordering::Less)
-                );
+                assert_eq!(graph.exact_temporal_value(a).unwrap().compare(graph.exact_temporal_value(b).unwrap()), Some(Ordering::Less));
             }
-            assert_eq!(
-                temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()),
-                parsed,
-                "warm lookups must not reparse dates"
-            );
+            assert_eq!(temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()), parsed, "warm lookups must not reparse dates");
             assert_eq!(graph.exact_temporals.get().unwrap().len(), 2);
         }
     }
 
     fn append_fixture() -> Graph {
-        let source = (2000..2128)
-            .map(|year| {
-                format!(
-                    "<http://ex/s> <http://ex/p> {} .",
-                    literal(&format!("{year}-01-01T00:00:00.000000001Z"))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let source = (2000..2128).map(|year| {
+            format!("<http://ex/s> <http://ex/p> {} .", literal(&format!("{year}-01-01T00:00:00.000000001Z")))
+        }).collect::<Vec<_>>().join("\n");
         Graph::load_str(&source, "nt").unwrap()
     }
 
@@ -23337,52 +21437,27 @@ mod exact_temporal_cache_tests {
         graph.exact_temporal_value(old_id).unwrap();
         let parsed = temporal::EXACT_PARSE_CALLS.with(|calls| calls.get());
         let iri = |s| Term::NamedNode(oxrdf::NamedNode::new_unchecked(s));
-        let ordinary = [
-            iri("http://ex/unrelated"),
-            iri("http://ex/text"),
-            Term::Literal(oxrdf::Literal::new_simple_literal("ordinary new value")),
-        ];
-        graph
-            .apply_delta(std::slice::from_ref(&ordinary), &[])
-            .unwrap();
+        let ordinary = [iri("http://ex/unrelated"), iri("http://ex/text"), Term::Literal(oxrdf::Literal::new_simple_literal("ordinary new value"))];
+        graph.apply_delta(std::slice::from_ref(&ordinary), &[]).unwrap();
         graph.exact_temporal_value(old_id).unwrap();
-        assert_eq!(
-            temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()),
-            parsed,
-            "an unrelated dictionary append must not reparse old temporal values"
-        );
+        assert_eq!(temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()), parsed,
+            "an unrelated dictionary append must not reparse old temporal values");
         let triple = [iri("http://ex/new"), iri("http://ex/p"), later.clone()];
-        graph
-            .apply_delta(std::slice::from_ref(&triple), &[])
-            .unwrap();
+        graph.apply_delta(std::slice::from_ref(&triple), &[]).unwrap();
         let new_id = graph.id_of(&later).unwrap();
-        assert_eq!(
-            graph
-                .exact_temporal_value(old_id)
-                .unwrap()
-                .compare(graph.exact_temporal_value(new_id).unwrap()),
-            Some(Ordering::Less)
-        );
-        assert_eq!(
-            temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()) - parsed,
-            2,
-            "one new temporal value is validated once for each approximate/exact cache"
-        );
+        assert_eq!(graph.exact_temporal_value(old_id).unwrap().compare(graph.exact_temporal_value(new_id).unwrap()), Some(Ordering::Less));
+        assert_eq!(temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()) - parsed, 2,
+            "one new temporal value is validated once for each approximate/exact cache");
         let parsed = temporal::EXACT_PARSE_CALLS.with(|calls| calls.get());
         for _ in 0..8 {
-            graph
-                .apply_delta(std::slice::from_ref(&triple), &[])
-                .unwrap();
+            graph.apply_delta(std::slice::from_ref(&triple), &[]).unwrap();
             graph.exact_temporal_value(old_id).unwrap();
             graph.exact_temporal_value(new_id).unwrap();
         }
         graph.apply_delta(&[], &[ordinary, triple]).unwrap();
         graph.exact_temporal_value(old_id).unwrap();
-        assert_eq!(
-            temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()),
-            parsed,
-            "existing-ID insertions, deletes and warm lookups reuse all parsed cells"
-        );
+        assert_eq!(temporal::EXACT_PARSE_CALLS.with(|calls| calls.get()), parsed,
+            "existing-ID insertions, deletes and warm lookups reuse all parsed cells");
         assert_eq!(graph.exact_temporals.get().unwrap().len(), 129);
     }
 
@@ -23398,21 +21473,14 @@ mod exact_temporal_cache_tests {
         // Compression alone does not select sparse temporal storage:
         // more than three quarters of dictionary terms must be non-temporal.
         let mut graph = append_fixture();
-        let strings: Vec<_> = (0..512)
-            .map(|i| {
-                [
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")),
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/text")),
-                    Term::Literal(oxrdf::Literal::new_simple_literal(format!("ordinary {i}"))),
-                ]
-            })
-            .collect();
+        let strings: Vec<_> = (0..512).map(|i| [
+            Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")),
+            Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/text")),
+            Term::Literal(oxrdf::Literal::new_simple_literal(format!("ordinary {i}"))),
+        ]).collect();
         graph.apply_delta(&strings, &[]).unwrap();
         let sparse = graph.into_compressed();
-        assert!(
-            matches!(sparse.temporals, TempData::Sparse(_)),
-            "fixture must activate sparse backing"
-        );
+        assert!(matches!(sparse.temporals, TempData::Sparse(_)), "fixture must activate sparse backing");
         let fork = sparse.fork();
         assert!(matches!(&fork.temporals, TempData::Forked { base, .. }
             if matches!(base.as_ref(), TempData::Sparse(_))));
@@ -23424,16 +21492,7 @@ mod exact_temporal_cache_tests {
     fn appends_do_not_initialize_an_unused_exact_memo() {
         let mut graph = append_fixture();
         let new = literal("2300-01-01T00:00:00Z");
-        graph
-            .apply_delta(
-                &[[
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")),
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/p")),
-                    new,
-                ]],
-                &[],
-            )
-            .unwrap();
+        graph.apply_delta(&[[Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")), Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/p")), new]], &[]).unwrap();
         assert!(graph.exact_temporals.get().is_none());
     }
 
@@ -23450,47 +21509,20 @@ mod exact_temporal_cache_tests {
     fn exact_cache_tracks_fork_compression_and_dictionary_appends() {
         let old = literal("2024-01-01T00:00:00Z");
         let new = literal("2024-01-01T00:00:00.000000001Z");
-        let mut graph =
-            Graph::load_str(&format!("<http://ex/s> <http://ex/p> {old} ."), "nt").unwrap();
+        let mut graph = Graph::load_str(&format!("<http://ex/s> <http://ex/p> {old} ."), "nt").unwrap();
         let id = graph.id_of(&old).unwrap();
         graph.exact_temporal_value(id).unwrap();
         let fork = graph.fork();
         assert!(fork.exact_temporals.get().is_none());
-        assert_eq!(
-            fork.exact_temporal_value(id)
-                .unwrap()
-                .compare(graph.exact_temporal_value(id).unwrap()),
-            Some(Ordering::Equal)
-        );
-        graph
-            .apply_delta(
-                &[[
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")),
-                    Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/p")),
-                    new.clone(),
-                ]],
-                &[],
-            )
-            .unwrap();
+        assert_eq!(fork.exact_temporal_value(id).unwrap().compare(graph.exact_temporal_value(id).unwrap()), Some(Ordering::Equal));
+        graph.apply_delta(&[[Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/s")), Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/p")), new.clone()]], &[]).unwrap();
         assert_eq!(graph.exact_temporals.get().unwrap().len(), 2);
         let new_id = graph.id_of(&new).unwrap();
-        assert_eq!(
-            graph
-                .exact_temporal_value(id)
-                .unwrap()
-                .compare(graph.exact_temporal_value(new_id).unwrap()),
-            Some(Ordering::Less)
-        );
+        assert_eq!(graph.exact_temporal_value(id).unwrap().compare(graph.exact_temporal_value(new_id).unwrap()), Some(Ordering::Less));
         assert!(fork.id_of(&new).is_none());
         let compressed = graph.into_compressed();
         assert!(compressed.exact_temporals.get().is_none());
-        assert_eq!(
-            compressed
-                .exact_temporal_value(id)
-                .unwrap()
-                .compare(compressed.exact_temporal_value(new_id).unwrap()),
-            Some(Ordering::Less)
-        );
+        assert_eq!(compressed.exact_temporal_value(id).unwrap().compare(compressed.exact_temporal_value(new_id).unwrap()), Some(Ordering::Less));
     }
 
     #[cfg(feature = "mmap")]
@@ -23499,28 +21531,12 @@ mod exact_temporal_cache_tests {
         let dir = std::env::temp_dir().join(format!("sparq_exact_cache_{}", std::process::id()));
         let a = literal("2024-01-01T00:00:00.000000000000000000000000000000001Z");
         let b = literal("2024-01-01T00:00:00.000000000000000000000000000000002Z");
-        let graph = Graph::load_str(
-            &format!("<http://ex/s> <http://ex/p> {a} .\n<http://ex/s> <http://ex/p> {b} ."),
-            "nt",
-        )
-        .unwrap();
-        graph
-            .exact_temporal_value(graph.id_of(&a).unwrap())
-            .unwrap();
+        let graph = Graph::load_str(&format!("<http://ex/s> <http://ex/p> {a} .\n<http://ex/s> <http://ex/p> {b} ."), "nt").unwrap();
+        graph.exact_temporal_value(graph.id_of(&a).unwrap()).unwrap();
         graph.save(&dir).unwrap();
         let reopened = Graph::open(&dir).unwrap();
         assert!(reopened.exact_temporals.get().is_none());
-        assert_eq!(
-            reopened
-                .exact_temporal_value(reopened.id_of(&a).unwrap())
-                .unwrap()
-                .compare(
-                    reopened
-                        .exact_temporal_value(reopened.id_of(&b).unwrap())
-                        .unwrap()
-                ),
-            Some(Ordering::Less)
-        );
+        assert_eq!(reopened.exact_temporal_value(reopened.id_of(&a).unwrap()).unwrap().compare(reopened.exact_temporal_value(reopened.id_of(&b).unwrap()).unwrap()), Some(Ordering::Less));
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }

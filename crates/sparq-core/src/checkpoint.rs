@@ -65,13 +65,7 @@ impl TreeState {
         pending.journals.insert(TxnJournal::path(&journal.dir));
     }
 
-    pub(super) fn defer_create(
-        &self,
-        dir: &Path,
-        slot: u32,
-        name: &Term,
-        live_bytes: u64,
-    ) -> std::io::Result<()> {
+    pub(super) fn defer_create(&self, dir: &Path, slot: u32, name: &Term, live_bytes: u64) -> std::io::Result<()> {
         let mut pending = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         let changes = pending.layout_changes(dir)?;
         changes.added.push((slot, name.clone()));

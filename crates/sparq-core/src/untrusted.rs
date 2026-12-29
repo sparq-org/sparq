@@ -9,8 +9,8 @@
 pub mod rdfxml;
 
 use oxttl::{TriGParser, TurtleParser};
-pub use sparq_jsonld::rdf_text::{check_n3, TextBudget};
 use sparq_jsonld::rdf_text::{check_turtle, EXPANDS_TOO_FAR, NESTS_TOO_DEEPLY};
+pub use sparq_jsonld::rdf_text::{check_n3, TextBudget};
 
 /// Refuses a document in `format`, a name that [`Graph::load_str`](crate::Graph::load_str) takes,
 /// that would take memory out of proportion to its size, or stack, to parse. Relative IRIs resolve
@@ -56,14 +56,7 @@ pub(crate) fn check_shape(
 ) -> Result<Option<TextBudget>, &'static str> {
     let line_based = matches!(
         format,
-        "ntriples"
-            | "n-triples"
-            | "nt"
-            | "application/n-triples"
-            | "nquads"
-            | "n-quads"
-            | "nq"
-            | "application/n-quads"
+        "ntriples" | "n-triples" | "nt" | "application/n-triples" | "nquads" | "n-quads" | "nq" | "application/n-quads"
     );
     if !(line_based || crate::is_turtle_format(format) || crate::is_trig_format(format)) {
         return Ok(None);
@@ -78,14 +71,7 @@ pub(crate) fn check_shape(
 /// quotes nothing from the document.
 #[must_use]
 pub fn is_limit(error: &str) -> bool {
-    [
-        EXPANDS_TOO_FAR,
-        NESTS_TOO_DEEPLY,
-        rdfxml::EXPANSION_LIMIT_EXCEEDED,
-        rdfxml::ELEMENTS_TOO_DEEP,
-        rdfxml::TOO_MANY_NAMES,
-    ]
-    .contains(&error)
+    [EXPANDS_TOO_FAR, NESTS_TOO_DEEPLY, rdfxml::EXPANSION_LIMIT_EXCEEDED, rdfxml::ELEMENTS_TOO_DEEP, rdfxml::TOO_MANY_NAMES].contains(&error)
         || sparq_jsonld::untrusted::is_limit(error)
 }
 
@@ -100,22 +86,8 @@ mod tests {
         let prefix = format!("@prefix q: <http://q/{}> . ", "x".repeat(30_000));
         let mut large = 0;
         for unit in [
-            "q:a,",
-            "q:a;q:a q:a,",
-            "q:a q:a q:a.",
-            "[q:a q:a],",
-            "(q:a),",
-            "()",
-            "(1)(1),",
-            "((1)),",
-            "(1 q:a),",
-            "(-1-1-1),",
-            "(1.1.1),",
-            "(_:a_:b),",
-            "(1q:a),",
-            "('a''b'),",
-            "(<a:b><a:c>),",
-            "[q:a[q:a 1]],",
+            "q:a,", "q:a;q:a q:a,", "q:a q:a q:a.", "[q:a q:a],", "(q:a),", "()", "(1)(1),", "((1)),", "(1 q:a),",
+            "(-1-1-1),", "(1.1.1),", "(_:a_:b),", "(1q:a),", "('a''b'),", "(<a:b><a:c>),", "[q:a[q:a 1]],",
         ] {
             let body = unit.repeat(1_000);
             for document in [
@@ -133,10 +105,7 @@ mod tests {
                 }
                 if written > expansion_limit(document.len()) {
                     large += 1;
-                    assert!(
-                        shape.map_or(true, |s| s.may_expand_too_far),
-                        "{unit}: {written}"
-                    );
+                    assert!(shape.map_or(true, |s| s.may_expand_too_far), "{unit}: {written}");
                 }
             }
         }

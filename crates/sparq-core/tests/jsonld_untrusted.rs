@@ -22,16 +22,11 @@ fn a_list_in_a_graph_container_does_not_panic() {
     let link_only = |document: &str| {
         let graph = Graph::load_dataset(document, "jsonld").expect(document);
         assert_eq!((graph.len(), graph.named().len()), (1, 0), "{document}");
-        assert_eq!(
-            Graph::load_str(document, "jsonld").expect(document).len(),
-            1
-        );
+        assert_eq!(Graph::load_str(document, "jsonld").expect(document).len(), 1);
     };
     link_only(r#"{"@context":{"q":{"@id":"u:q","@container":"@graph"}},"q":{"@list":[1]}}"#);
     link_only(r#"{"@context":{"q":{"@id":"u:q","@container":"@graph"}},"q":{"@set":[1]}}"#);
-    link_only(
-        r#"{"@context":{"l":"@list","q":{"@id":"u:q","@container":"@graph"}},"q":{"l":[1]}}"#,
-    );
+    link_only(r#"{"@context":{"l":"@list","q":{"@id":"u:q","@container":"@graph"}},"q":{"l":[1]}}"#);
     for map in ["@id", "@index"] {
         link_only(&format!(
             r#"{{"@context":{{"q":{{"@id":"u:q","@container":["@graph","{map}"]}}}},"q":{{"u:p":{{"@list":[1]}}}}}}"#
@@ -42,10 +37,7 @@ fn a_list_in_a_graph_container_does_not_panic() {
         "jsonld",
     )
     .err();
-    assert_eq!(
-        error.as_deref(),
-        Some("invalid JSON-LD: invalid value object")
-    );
+    assert_eq!(error.as_deref(), Some("invalid JSON-LD: invalid value object"));
     let graphs = r#"{"@context":{"q":{"@id":"u:q","@container":"@graph"}},"q":[{"u:p":{"@list":[1]}},{"u:p":2}]}"#;
     assert_eq!(Graph::load_dataset(graphs, "jsonld").unwrap().len(), 2);
 }
@@ -60,26 +52,18 @@ fn small_documents_that_expand_to_gigabytes_are_refused() {
     // Nesting by itself does not multiply anything. An unoptimised build takes a deep stack for it.
     let nested = format!("{}[{ones}]{}", r#"{"u:p":"#.repeat(125), "}".repeat(125));
     let load = move || Graph::load_str(&nested, "jsonld").unwrap().len();
-    let deep = std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(load)
-        .unwrap();
+    let deep = std::thread::Builder::new().stack_size(16 << 20).spawn(load).unwrap();
     assert_eq!(deep.join().unwrap(), 125);
     let keys = listed(50_000, |i| format!(r#""/:{i}":1"#));
     refused(&format!(r#"{{"@context":{{"@vocab":"{long}"}},{keys}}}"#));
     let terms = listed(4_000, |i| format!(r#""{i}":null"#));
     let nulls = listed(50_000, |_| r#"{"@context":null}"#.to_owned());
     let error = Graph::load_str(
-        &format!(
-            r#"{{"@context":{{"@protected":true,"@vocab":"u:",{terms}}},"@graph":[{nulls}]}}"#
-        ),
+        &format!(r#"{{"@context":{{"@protected":true,"@vocab":"u:",{terms}}},"@graph":[{nulls}]}}"#),
         "jsonld",
     )
     .err();
-    assert_eq!(
-        error.as_deref(),
-        Some("invalid JSON-LD: invalid context nullification")
-    );
+    assert_eq!(error.as_deref(), Some("invalid JSON-LD: invalid context nullification"));
 }
 
 #[test]
