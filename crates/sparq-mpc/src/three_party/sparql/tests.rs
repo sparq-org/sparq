@@ -475,3 +475,32 @@ fn the_base_of_the_query_holds_for_every_table() {
     let rows = query.rows(&load(&data), &limits).unwrap();
     assert_eq!((rows.registers[0].len(), rows.fact.len()), (1, 1));
 }
+
+#[test]
+fn filters_follow_the_boolean_rules_of_sparql_1_2() {
+    let graph = load(
+        "<urn:a> <urn:x> \"ok\"@en <urn:g> .
+<urn:b> <urn:x> \"abc\"^^<http://www.w3.org/2001/XMLSchema#boolean> <urn:g> .
+<urn:c> <urn:x> \"ok\" <urn:g> .
+<urn:d> <urn:x> \"\" <urn:g> .\n",
+    );
+    // A string with a language tag and an ill-typed boolean have no boolean value.
+    for (filter, expected) in [("?x", "<urn:c>"), ("!?x", "<urn:d>")] {
+        let text = format!("SELECT ?p WHERE {{ GRAPH ?m {{ ?p <urn:x> ?x FILTER({filter}) }} }}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        let result = evaluate(&graph, &query).unwrap();
+        let rows: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| row[0].clone().unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "{filter}");
+        assert_eq!(rows[0].to_string(), expected, "{filter}");
+    }
+    let text =
+        format!("{PREFIX}SELECT (SUM(?v) AS ?t) WHERE {{ {REGISTER} GRAPH ?w {{ ?p :pay ?v }} }}");
+    SumQuery::parse(&format!("VERSION \"1.2\" {text}")).unwrap();
+    for version in ["1.1", "1.2-basic", "2.0"] {
+        assert!(SumQuery::parse(&format!("VERSION \"{version}\" {text}")).is_err());
+    }
+}

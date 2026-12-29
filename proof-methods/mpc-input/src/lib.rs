@@ -11,7 +11,9 @@ use spargebra::{Query, SparqlParser};
 use sparq_mpc::three_party::sparql::{self, Limits, SumQuery};
 use sparq_mpc::three_party::{Layout, Opening as EngineOpening, Output, Plan, Weight};
 use sparq_mpc_input::{Opening, Own, Rejected, Shape, Statement, Table, check_sizes};
-use sparq_proved_evaluator_model::{DatasetAuthority, ProofContract, v3};
+use sparq_proved_evaluator_model::{
+    DatasetAuthority, ProofContract, authenticated_rdf as auth, v3,
+};
 
 /// The graph that the credential relation adds to name the issuers.
 const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
@@ -133,6 +135,8 @@ pub fn statement(
         branches.join(" UNION ")
     );
     let query = with_numbered_blank_nodes(&query);
+    let uncovered = |_| Rejected("the evaluator in the proof does not cover the query");
+    auth::check_dataset_query(&query).map_err(uncovered)?;
     v3::admit(&v3::Request {
         version: v3::VERSION,
         contract: ProofContract::ExactDataset,
@@ -142,7 +146,7 @@ pub fn statement(
         policy: v3::Policy::default(),
         nonce: [1; 32],
     })
-    .map_err(|_| Rejected("the evaluator in the proof does not cover the query"))?;
+    .map_err(uncovered)?;
     Ok(Statement {
         plan: plan.digest(),
         run: *plan.run(),

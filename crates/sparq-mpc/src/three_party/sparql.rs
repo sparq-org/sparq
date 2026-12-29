@@ -43,6 +43,9 @@
 //!
 //! Registers are numbered in text order, but those of EXISTS and NOT EXISTS come after
 //! all others, because a FILTER applies to its whole group. [`SumQuery::table`] shows them.
+//!
+//! Filters take the effective boolean value of SPARQL 1.2, as the proof of a holder's input does. A
+//! `VERSION` other than "1.2" is refused.
 
 use std::collections::{HashMap, HashSet};
 
@@ -54,7 +57,9 @@ use spargebra::algebra::{
 use spargebra::term::NamedNodePattern;
 use spargebra::{Query as Sparql, SparqlParser};
 use sparq_core::Graph;
-use sparq_engine::{query_prepared, PreparedQuery, QueryResult};
+use sparq_engine::{
+    query_prepared_with_budget, EbvSemantics, PreparedQuery, QueryBudget, QueryResult,
+};
 
 use super::party::random_seed;
 use super::{
@@ -137,6 +142,11 @@ impl SumQuery {
         let whole = SparqlParser::new()
             .parse_query(text)
             .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
+        let announced = PreparedQuery::parse(text)
+            .map_err(|e| MpcError::Protocol(format!("the query is not valid: {e}")))?;
+        if announced.versions().iter().any(|version| version != "1.2") {
+            return refuse("the query announces another VERSION than SPARQL 1.2");
+        }
         let Sparql::Select {
             dataset: None,
             pattern,
@@ -528,7 +538,11 @@ fn select(
 }
 
 fn evaluate(graph: &Graph, query: &Sparql) -> Result<QueryResult, MpcError> {
-    query_prepared(graph, &PreparedQuery::from(query.clone()))
+    let budget = QueryBudget {
+        ebv_semantics: Some(EbvSemantics::Draft20260912),
+        ..QueryBudget::default()
+    };
+    query_prepared_with_budget(graph, &PreparedQuery::from(query.clone()), &budget)
         .map_err(|e| MpcError::Protocol(format!("a holder could not evaluate its table: {e}")))
 }
 

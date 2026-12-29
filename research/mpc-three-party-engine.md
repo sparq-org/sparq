@@ -462,6 +462,8 @@ that case and variables shared only with later blocks. Registers are numbered in
 order, with those of EXISTS and NOT EXISTS after all others. The identity register takes
 no extra input. `SumQuery::table` describes its key last on the fact table.
 
+Filters take the effective boolean value of SPARQL 1.2. A `VERSION` other than "1.2" is refused.
+
 **Agreement.** Each holder fixes its rows before it learns the run identifier.
 `SumQuery::rows` records a hash of the exact query bytes and the group terms in
 order. Even white space matters. `SumQuery::plan` puts the same hash in the plan.
