@@ -17,7 +17,8 @@ ONE place decides two things, in this order:
      trigger table unchanged — every other workflow reads it.)
   2. TIER. `full` for the audited `_FULL_TIER` crate list below and for every
      uncertainty; `quick` otherwise. `quick` lints and tests the DIRECTLY CHANGED crates;
-     `full` tests their reverse closure within what this check tests today.
+     `full` tests their reverse closure within the shared suite. Proof suites follow
+     direct changes, the shared inputs marked below and every uncertainty.
 
 EVERY UNCERTAINTY TAKES `everything()`: a constant set that needs no cargo metadata — a
 set narrowed through a dependency graph we have just said we do not trust would be a check
@@ -58,7 +59,8 @@ CORE_CRATES = [
 #: The shared nextest leg covers the core crates plus sparq-reason.
 NEXTEST_TODAY = {*CORE_CRATES, "sparq-reason"}
 #: These crates have their own commands outside the shared nextest and doctest legs.
-DEDICATED = {"sparq-merkle-suite", "sparq-zkrdf", "sparq-zk-exact"}
+PROOF_CRATES = {"sparq-zkrdf", "sparq-zk-exact"}
+DEDICATED = {"sparq-merkle-suite", *PROOF_CRATES}
 #: EVERY crate this check can run anything for. The whole set, as a CONSTANT: every
 #: fallback needs an affected set without asking cargo for the dependency graph — either
 #: because the graph is what failed, or because the change is exactly the case where the
@@ -96,35 +98,36 @@ _UNSAFE_INPUTS = ("crates/", "compliance/memsafety/unsafe-register.md",
                   "bench/unsafe-snapshot.json", "scripts/unsafe-gate.py",
                   ".github/workflows/ci-fast.yml", ".github/workflows/ci-main.yml")
 
-# ---------------------------------------------------------------------------
-# WHAT REDEFINES THE BUILD FOR EVERY CRATE. These files belong to no crate, so no
-# closure can report what they reach: a diff touching ANY of them runs the whole set.
-# Checked over every path of the diff, not the first one that matches something.
-# ---------------------------------------------------------------------------
-_EVERYTHING_PATHS: list[tuple[str, str]] = [
-    ("Cargo.toml", "the workspace manifest: members, shared versions, lints and profiles"),
-    ("rust-toolchain", "the compiler pin affects all codegen"),
-    ("rust-toolchain.toml", "the compiler pin affects all codegen"),
-    (".cargo/**", "global rustflags, registries and build config"),
-    ("clippy.toml", "what the lint step enforces in every crate"),
-    (".clippy.toml", "what the lint step enforces in every crate"),
-    ("vendor/**", "a vendored crate is built into the graph the whole workspace resolves"),
-    # The gate's own definition, the files the plan is made from, and the tables they
-    # read. A diff that reaches one of them changes the deciding, not just the decided.
-    (".github/workflows/ci-fast.yml", "the required check's own definition"),
-    (".github/workflows/ci-main.yml", "the same suite's post-merge definition"),
-    ("scripts/ci_fast_scope.py", "this selector"),
-    ("scripts/ci_select.py", "the affected-set selector underneath"),
-    ("ci/path-ownership.toml", "the ownership map this selection rests on"),
-    ("scripts/ci_audit_inputs.py", "the audit that makes every out-of-crate read declared"),
-    ("scripts/workspace_members.py", "the member list that audit reads"),
-    (".config/nextest.toml", "the test-runner profiles, including the slow list"),
-    # The scripts this job's own steps run, whose legs are keyed on a crate rather than
-    # on the script: a change to one of them is not visible in any closure either.
-    ("scripts/fetch-conformance.sh", "the pinned W3C suite fetch the ratchet reads"),
-    ("scripts/check-exact-tests.py", "the exact proof tests the required job selects"),
-    ("scripts/lib/fetch-retry.sh", "the retry helper that fetch sources"),
-    ("scripts/ci-free-disk.sh", "the disk the full tier's build needs"),
+
+@dataclass(frozen=True)
+class _SharedPath:
+    pattern: str
+    reason: str
+    proofs: bool
+
+
+# No crate owns these inputs, so each selects the whole set. Only changes to how
+# proofs are built or selected also need the dedicated suites before the merge.
+_EVERYTHING_PATHS = [
+    _SharedPath("rust-toolchain", "the compiler pin affects all codegen", proofs=True),
+    _SharedPath("rust-toolchain.toml", "the compiler pin affects all codegen", proofs=True),
+    _SharedPath(".cargo/**", "global rustflags, registries and build config", proofs=True),
+    _SharedPath("vendor/**", "vendored code in the workspace dependency graph", proofs=True),
+    _SharedPath(".github/workflows/ci-fast.yml", "the required check itself", proofs=True),
+    _SharedPath("scripts/ci_fast_scope.py", "this selector", proofs=True),
+    _SharedPath("scripts/check-exact-tests.py", "the exact proof test selection", proofs=True),
+    _SharedPath("Cargo.toml", "the workspace manifest", proofs=False),
+    _SharedPath("clippy.toml", "workspace lint settings", proofs=False),
+    _SharedPath(".clippy.toml", "workspace lint settings", proofs=False),
+    _SharedPath(".config/nextest.toml", "test profiles and the slow list", proofs=False),
+    _SharedPath(".github/workflows/ci-main.yml", "the post-merge check", proofs=False),
+    _SharedPath("scripts/ci_select.py", "the affected crate selector", proofs=False),
+    _SharedPath("ci/path-ownership.toml", "the ownership map", proofs=False),
+    _SharedPath("scripts/ci_audit_inputs.py", "the audit of out-of-crate reads", proofs=False),
+    _SharedPath("scripts/workspace_members.py", "the member list the audit reads", proofs=False),
+    _SharedPath("scripts/fetch-conformance.sh", "the W3C suite fetch", proofs=False),
+    _SharedPath("scripts/lib/fetch-retry.sh", "the fetch retry helper", proofs=False),
+    _SharedPath("scripts/ci-free-disk.sh", "disk space for the full build", proofs=False),
 ]
 
 # ---------------------------------------------------------------------------
@@ -204,31 +207,22 @@ _FULL_TIER: list[tuple[str, str]] = [
 #: is covered, so a new crate in one of those families cannot be forgotten.
 
 
-def _match(path: str, table: list[tuple[str, str]]) -> str | None:
-    """The reason `path` matches `table`, or None. FIRST MATCH WINS.
-
-    `fnmatchcase` (never the case-folding `fnmatch`), whose `*` crosses `/`, so
-    `crates/sparq-zk*/**` covers `crates/sparq-zk-compose/src/lib.rs`.
-    """
-    for pattern, reason in table:
-        if pattern.endswith("/**"):
-            root = pattern[:-3]
-            hit = fnmatch.fnmatchcase(path, root) or fnmatch.fnmatchcase(path, root + "/*")
-        else:
-            hit = fnmatch.fnmatchcase(path, pattern)
-        if hit:
-            return reason
-    return None
+def _matches(path: str, pattern: str) -> bool:
+    """Match case exactly. A directory pattern includes the directory itself."""
+    if pattern.endswith("/**"):
+        root = pattern[:-3]
+        return fnmatch.fnmatchcase(path, root) or fnmatch.fnmatchcase(path, root + "/*")
+    return fnmatch.fnmatchcase(path, pattern)
 
 
 def full_tier_match(path: str) -> str | None:
     """The reason `path` may not run the narrow tier, or None."""
-    return _match(path, _FULL_TIER)
+    return next((why for pattern, why in _FULL_TIER if _matches(path, pattern)), None)
 
 
-def everything_match(path: str) -> str | None:
-    """The reason `path` makes the whole set run, or None."""
-    return _match(path, _EVERYTHING_PATHS)
+def everything_match(path: str) -> _SharedPath | None:
+    """The shared input that makes the whole set run, if any."""
+    return next((rule for rule in _EVERYTHING_PATHS if _matches(path, rule.pattern)), None)
 
 
 def _under(path: str, directory: str) -> bool:
@@ -360,9 +354,9 @@ class Plan:
     reason: str
     changed: list[str] = field(default_factory=list)   # directly changed members
     affected: list[str] = field(default_factory=list)  # their reverse closure
-    #: The diff, or None when there is no trustworthy one (then every step runs).
+    #: None keeps every path-based gate on for the whole set.
     paths: list[str] | None = None
-    fallback: bool = False  # everything(), as distinct from an ordinary full tier
+    all_proofs: bool = False  # Also test proof crates that did not change.
 
     @property
     def scope(self) -> list[str]:
@@ -375,6 +369,20 @@ class Plan:
             return True
         return any(_under(p, x) if x.endswith("/") else p == x
                    for p in self.paths for x in prefixes)
+
+
+def _whole_set(reason: str, names: set[str], touched: set[str], *, proofs: bool) -> Plan:
+    """Keep the same build and ordinary tests regardless of the proof decision."""
+
+    def keep(crates: set[str] | list[str]) -> list[str]:
+        return sorted((set(crates) & names if names else set(crates)) | touched)
+
+    affected = keep(EVERYTHING)
+    if not proofs:
+        deferred = sorted(PROOF_CRATES.intersection(affected) - touched)
+        if deferred:
+            reason += f" (proof suites left to main for {', '.join(deferred)})"
+    return Plan("full", True, reason, keep(NEXTEST_TODAY), affected, all_proofs=proofs)
 
 
 def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
@@ -404,12 +412,7 @@ def everything(reason: str, paths: list[str] | None = None, root: Path = ROOT,
             touched |= _lock_changes(root, base)[0]
         except Exception:
             pass
-    touched &= names
-
-    def keep(crates: set[str] | list[str]) -> list[str]:
-        return sorted((set(crates) & names if names else set(crates)) | touched)
-
-    return Plan("full", True, reason, keep(NEXTEST_TODAY), keep(EVERYTHING), fallback=True)
+    return _whole_set(reason, names, touched & names, proofs=True)
 
 
 def _diff(root: Path, base: str | None = None) -> tuple[str, list[str]]:
@@ -499,11 +502,6 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
         base_rev, paths = _diff(root, base)
         if not paths:
             return everything("empty diff", paths, root)
-        # EVERY path, not the first that matches something: one of these redefines the
-        # build wherever it sits in the diff.
-        for path in paths:
-            if (why := everything_match(path)) is not None:
-                return everything(f"{path}: {why}", paths, root, base_rev)
         ownership = ci_select.load_ownership_map(str(root / "ci/path-ownership.toml"))
         members = _members(root)
         if not members:
@@ -514,7 +512,16 @@ def plan(root: Path = ROOT, base: str | None = None) -> Plan:
             if not same_externals:
                 return everything("Cargo.lock: an external package the base resolved is "
                                   "gone or differs", paths, root, base_rev)
-            changed |= moved  # one that is no member raises below
+            changed |= moved
+        # Resolve crate and lock changes first. A shared path must never hide a
+        # removed crate or an unreadable input. Any match that needs proofs wins.
+        shared = [(path, rule) for path in paths if (rule := everything_match(path))]
+        if shared:
+            names = set(members.values())
+            if not changed <= names:
+                raise ci_select.SelectorError(f"not workspace members: {sorted(changed - names)}")
+            path, rule = next(((p, r) for p, r in shared if r.proofs), shared[0])
+            return _whole_set(f"{path}: {rule.reason}", names, changed, proofs=rule.proofs)
         if not changed:
             # No crate reads any of it, so no Rust build or test here can see it: no
             # toolchain, no cache, no cargo. Not even `cargo metadata`, which under a
@@ -571,9 +578,9 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     # named with `-p` here) and every non-host feature leg (the wasm32-target clippy
     # runs). Every workspace member does build on a plain Linux runner with its default
     # features — that is what ci.yml's `clippy --workspace --all-targets` is.
-    clippy = sorted((set(p.affected) & NEXTEST_TODAY) | set(p.changed)) if p.rust else []
-    if p.tier == "full" and "sparq-zkrdf" in p.affected:
-        clippy = sorted({*clippy, "sparq-zkrdf"})  # its tests stay off below: at least compile it
+    # Compile affected proof crates on the full tier even when their tests wait for main.
+    linted = NEXTEST_TODAY | PROOF_CRATES if p.tier == "full" else NEXTEST_TODAY
+    clippy = sorted((set(p.affected) & linted) | set(p.changed)) if p.rust else []
     # nextest: the closure within today's set on `full`, the changed crates on `quick`.
     # The crates with a command line of their own are left off both.
     tested = set(p.changed) - DEDICATED
@@ -587,12 +594,10 @@ def outputs(p: Plan, root: Path = ROOT) -> dict[str, str]:
     else:
         expression = _filterset(packages)  # profile.quick's default-filter drops the list
     merkle = "sparq-merkle-suite" in scope
-    # Both build the store or the curves on their own, with features no other step uses. A
-    # change to a dependency reaches them after the merge (ci-main.yml, zk-exact-engine.yml).
-    # A fallback uses the whole set, which also accounts for a removed or renamed crate.
-    alone = p.affected if p.fallback else p.changed
-    zkrdf = "sparq-zkrdf" in alone
-    zk_exact = "sparq-zk-exact" in alone
+    # Each suite builds its own features. Dependency changes reach it on main.
+    proofs = p.affected if p.all_proofs else p.changed
+    zkrdf = "sparq-zkrdf" in proofs
+    zk_exact = "sparq-zk-exact" in proofs
     # The W3C ratchet keys on the REVERSE CLOSURE in both tiers, exactly as this check
     # does today, so an engine change still runs it in the quick tier.
     conformance = "sparq-conformance" in set(p.affected)
