@@ -46,6 +46,8 @@
 //! O(n log n) rebuild. Deltas apply to the DEFAULT graph (sparq's
 //! `Graph::apply_delta` semantics); named-graph entries are untouched.
 
+#[cfg(feature = "topology_index")]
+use crate::crossings::{check_prepared, check_relation_of};
 use crate::literal::GeoGeometry;
 use crate::{geof, vocab};
 use geo::{BoundingRect, Intersects};
@@ -79,12 +81,12 @@ pub struct Entry {
     /// spatial-pushdown candidate methods return THIS so the engine can map a
     /// candidate back to a dictionary id by `Term` identity.
     pub literal: Term,
-    /// The build-time dictionary `Id` of [`literal`](Self::literal) in the source
-    /// [`Graph`]'s `dict` — the id the engine's scanned geometry column holds for a
-    /// row bound to this literal. Populated from the `geo:asWKT` OBJECT id at
-    /// extraction (see [`GeoIndex::indexed_ids_for`]); valid only against the SAME
-    /// dict the index was built from (the index's private `dict_ptr` freshness
-    /// token).
+    /// The build-time dictionary `Id` of [`literal`](Self::literal) in the `dict` of
+    /// the graph the entry came from (each named graph has its own) — the id the
+    /// engine's scanned geometry column holds for a row bound to this literal.
+    /// Populated from the `geo:asWKT` OBJECT id at extraction (see
+    /// [`GeoIndex::indexed_ids_for`]); valid only against that SAME dict (for the
+    /// default graph, the one the index's private `dict_ptr` token names).
     pub literal_id: Id,
     /// The named graph the entry came from; `None` for the default graph.
     pub graph: Option<Term>,
@@ -144,7 +146,7 @@ pub struct GeoIndex {
     /// engine uses the per-row `is_indexed` fallback ([`apply_delta`](Self::apply_delta)
     /// sets it to `None` if the graph's dict moved).
     dict_ptr: Option<usize>,
-    /// The set of live `Entry::literal_id`s — the id-level indexed universe,
+    /// The set of live DEFAULT-graph `Entry::literal_id`s — the id-level indexed universe,
     /// maintained in LOCKSTEP with `slots`/`free` (an id enters when its entry is
     /// inserted, leaves when the LAST entry carrying it is dropped). Valid only
     /// against the dict identified by `dict_ptr`.
@@ -267,10 +269,11 @@ impl GeoIndex {
             .map(|(i, e)| TreeItem { idx: i as u32, env: geometry_env(&e.geometry) })
             .collect();
         // The id-level indexed universe: one ref per entry, one set membership per
-        // distinct literal id (features sharing a geometry share its literal id).
+        // distinct literal id (features sharing a geometry share its literal id). A named
+        // graph's ids belong to its own dictionary, where `dict_ptr` does not vouch for them.
         let mut literal_ids: FxHashSet<Id> = FxHashSet::default();
         let mut literal_id_refs: FxHashMap<Id, u32> = FxHashMap::default();
-        for e in &entries {
+        for e in entries.iter().filter(|e| e.graph.is_none()) {
             *literal_id_refs.entry(e.literal_id).or_insert(0) += 1;
             literal_ids.insert(e.literal_id);
         }
@@ -308,10 +311,14 @@ impl GeoIndex {
         self.skipped
     }
 
-    /// The id-level indexed universe — the set of live `geo:asWKT` literal
-    /// dictionary `Id`s this index holds an opinion on — returned ONLY when
+    /// The id-level indexed universe — the dictionary `Id`s of the live geometry
+    /// literals extracted from the DEFAULT graph — returned ONLY when
     /// `dict_ptr` is the address of the SAME `Graph::dict` this index was built
     /// over (`std::ptr::from_ref(graph.dict()) as usize`), else `None`.
+    ///
+    /// A literal extracted only from a named graph is absent: that graph's ids mean
+    /// something else in this dict, and leaving it out only sends the binding to the exact
+    /// FILTER.
     ///
     /// This is the id-level equivalent of the per-`Term` `is_indexed` check: the
     /// spatial pushdown consults it so a row can be judged "the index has no
@@ -631,7 +638,8 @@ impl GeoIndex {
     /// `sfIntersects`, evaluated in long/lat degree space). The argument must
     /// be in a geographic CRS, matching the indexed geometries; its
     /// coordinates are taken as written (no antimeridian wrapping — the
-    /// refinement itself is planar in degree space).
+    /// refinement itself is planar in degree space). It has no limit on the work, which
+    /// can grow with the product of the vertex counts.
     pub fn intersects(&self, geometry: &GeoGeometry) -> Vec<&Term> {
         let rect = match geometry.geometry.bounding_rect() {
             Some(r) => r,
@@ -693,9 +701,9 @@ impl GeoIndex {
 
     /// The distinct geometry LITERALS whose bounding box intersects `geometry`'s bounding
     /// box — a pure R-tree window scan (NO exact refinement), a candidate superset for
-    /// BOTH `geof:sfIntersects(?g, geometry)` and `geof:sfWithin(?g, geometry)` (A within B
-    /// ⟹ A intersects B ⟹ their AABBs intersect). The engine's residual `geof:` FILTER
-    /// does the exact check. Empty for a non-geographic / empty argument.
+    /// every `geof:` relation that needs a common point, in either operand order (A and B
+    /// share a point ⟹ their AABBs intersect). The engine's residual `geof:` FILTER does
+    /// the exact check. Empty for a non-geographic / empty argument.
     pub fn bbox_candidate_literals(&self, geometry: &GeoGeometry) -> Vec<Term> {
         let rect = match geometry.geometry.bounding_rect() {
             Some(r) => r,
@@ -736,6 +744,10 @@ impl GeoIndex {
         // sq-jrdds: prepare the CONSTANT side once per scan. Each
         // candidate still contributes its own geometry graph, but never rebuilds
         // the region's topology graph.
+        // A relation that is an error is not `within`.
+        let Ok(operand) = check_prepared(&region.geometry) else {
+            return Vec::new();
+        };
         let prepared_region = PreparedGeometry::from(region.geometry.clone());
         let window = AABB::from_corners([rect.min().x, rect.min().y], [rect.max().x, rect.max().y]);
         let out = self
@@ -743,12 +755,10 @@ impl GeoIndex {
             .locate_in_envelope_intersecting(window)
             .filter_map(|item| {
                 let entry = self.slots[item.idx as usize].as_ref().expect("live slot");
-                entry
-                    .geometry
-                    .geometry
-                    .relate(&prepared_region)
-                    .is_within()
-                    .then(|| entry.literal.clone())
+                let geometry = &entry.geometry.geometry;
+                (check_relation_of((geometry, None), (&region.geometry, Some(&operand))).is_ok()
+                    && geometry.relate(&prepared_region).is_within())
+                .then(|| entry.literal.clone())
             })
             .collect();
         dedupe(out)
@@ -794,6 +804,22 @@ mod indexed_ids_tests {
             "turtle",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn indexed_ids_for_leaves_out_the_ids_of_named_graphs() {
+        // A named graph's ids belong to its own dictionary, not to the default graph's.
+        let g = Graph::load_dataset(
+            r#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+               @prefix ex:  <http://ex/> .
+               ex:g { ex:a geo:asWKT "POINT(0 0)"^^geo:wktLiteral . }"#,
+            "trig",
+        )
+        .unwrap();
+        let idx = GeoIndex::build(&g);
+        assert_eq!(idx.entries().count(), 1);
+        let dict_ptr = std::ptr::from_ref(g.dict()) as usize;
+        assert!(idx.indexed_ids_for(dict_ptr).unwrap().is_empty());
     }
 
     #[test]

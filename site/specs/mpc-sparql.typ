@@ -372,9 +372,12 @@ relying parties — is testable-now and binds every conformance class.
   revocation-distribution mechanism (revocation binding exists single-prover only, §9.4).
   The design has no trusted dealer: each holder deals Shamir shares of its own inputs (§4.1),
   and the parties generate masks and MAC keys jointly. The reference implementation is not
-  there yet: one #emph[trusted dealer] in the simulation deals every input, mask and MAC key
-  and performs the shuffles, and its guarantees assume that dealer. Replacing it is open
-  (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
+  there yet. By default one #emph[trusted dealer] in the simulation deals every input, mask
+  and MAC key and performs the shuffles, and the guarantees assume that dealer. Without
+  MACs, the threshold verdict, the hidden-key joins and an unsigned federated run can instead
+  use a source in which each holder shares its own inputs and the parties generate masks and
+  shuffles jointly, still inside one process. The other paths, the MAC keys and the transport
+  still need the dealer (tracked as sq-yyro). The trusted key-set K is supplied or agreed by the verifier (§4.4); it is a trust
   #emph[input] to the run, not a protocol output.
 - #strong[What the verifier is trusted for.] The verifier is honest-but-curious (§3.1): it
   is trusted to supply a fresh single-use nonce and to actually run the §9 checks it
@@ -582,7 +585,10 @@ The planner's output #strong[MUST NOT] be trusted for soundness. A conformant fe
 
 #impl-status("implemented")[
   Default-deny privacy-aware source selection, disclosed/hidden operator routing, and
-  leakage-envelope dual ratification are implemented in the reference planner-seam crate.
+  leakage-envelope dual ratification are implemented in the reference planner-seam crate. There,
+  each holder and the verifier can also recompute the plan and put its digest, with a digest of the
+  source descriptors, into the terms of a signed run ("Input commitments and signed outcomes"). That shows which plan the holders
+  accepted, not that they followed it.
 ]
 
 Property-level admissibility policies (for example, an ontology-driven pre-check that a given
@@ -703,8 +709,9 @@ Two join forms are defined:
   field equality, never revealing the keys.
 
 #impl-status("implemented")[Both join forms are implemented and tested. The hidden join's
-current form compares candidate pairs exhaustively; an oblivious sort-merge or circuit-PSI
-join with better asymptotics is an open improvement in the reference estate, not part of this
+current form compares candidate pairs exhaustively. The reference estate also has sort-merge
+joins of secret-shared tables (unique keys on one side, semi, anti, COUNT and SUM), which are
+not yet connected to query evaluation. Neither they nor a circuit-PSI join are part of this
 draft's normative surface.]
 
 == Secure comparison
@@ -783,8 +790,8 @@ Secret sharing hides what a holder put in, from an auditor too. To leave evidenc
 #strong[SHOULD] commit to its inputs, and all holders #strong[SHOULD] sign the outcome together
 with the commitments. A federation that claims this evidence #strong[MUST] proceed as follows.
 `H` is the digest of §9.1, and `Sign` is Ed25519 #cite("RFC8032") over the tag followed by the
-digest. An identifier `id_i` is in UTF-8, and `pk_i` is the 32-byte key of RFC 8032. N and
-`query` are as in §9.1.
+digest. An identifier `id_i` is in UTF-8, and `pk_i` is the 32-byte key of RFC 8032. N is
+the 32-byte challenge of §9.1, and `query` the digest given there.
 
 ```
 terms = H( "sparq-mpc/run-terms/v1\0",
@@ -937,7 +944,8 @@ statement = H( "sparq-mpc/proof-statement/v1\0", N, query, key_set, result )
 
 - `text` is the query in UTF-8 as written, and `a_1` to `a_j` are its public parameters that the
   text does not contain: a number, such as a threshold, as an unsigned 64-bit big-endian
-  integer, and a name, such as the join variable without its question mark, in UTF-8. The
+  integer, a name, such as the join variable without its question mark, in UTF-8, and a digest,
+  such as that of a query plan, as its 32 bytes. The
   parties #strong[MUST] agree beforehand on which parameters there are and on their order. A
   parameter that can change the answer #strong[MUST NOT] be left out.
 - `k_1` to `k_l` are the identifiers in K, sorted by their bytes and without duplicates (§4.4).
@@ -1136,7 +1144,7 @@ draft's proposals for capabilities.
    [Verifier-side authenticated-input attestation gate (v1)],
   [Robust Reed–Solomon reconstruction; IT-MAC authenticated sharing with a MAC-checked
    comparison, threshold verdict, equality test and hidden-value joins, in the trusted-dealer
-   model (tamper-evident; not yet malicious-secure)], [Input sharing, masks, MAC keys and shuffles without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
+   model (tamper-evident; not yet malicious-secure)], [MAC keys, authenticated sharings and transport without a trusted dealer; full honest-majority malicious-with-abort suite;  // privacy-claims-allow: NEGATIVE — states the IT-MAC tier is not yet malicious-secure
    dishonest-majority backend; constant-round WAN family],
   [Domain-separated term→field join-key encoder with fail-closed collision detection],
    [In-circuit encoding-correctness proof for hidden join keys],

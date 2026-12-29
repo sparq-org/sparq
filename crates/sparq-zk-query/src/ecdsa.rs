@@ -6,7 +6,10 @@ use crate::{
     envelope_policy::{canonical_set_membership, trust_leaf},
     interp::{Cell, CredentialCells, EncodeTerm, Word},
     request::{Request, SignatureMode},
-    statement::RevealedInputs,
+    revealed::{
+        check_count, resolve_issuers, RecordIdentifiers, RevealedInputs, Source,
+        DATA_INTEGRITY_RDFC,
+    },
     Error,
 };
 use oxrdf::{NamedNode, Quad, Term};
@@ -34,6 +37,7 @@ pub struct TrustMember {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevealedSignature {
+    pub identifiers: RecordIdentifiers,
     pub key: [u8; 33],
     pub hash_data: [u8; 64],
     pub signature: [u8; 64],
@@ -62,12 +66,16 @@ impl TrustMember {
     }
 }
 
+fn verify(key: &[u8; 33], hash_data: &[u8; 64], sig: &[u8; 64]) -> Result<VerifyingKey, Error> {
+    let key = public_key(key)?;
+    di::verify_p256(&key, hash_data, sig)
+        .map_err(|_| Error::Invalid("ecdsa-rdfc-2019 signature".into()))?;
+    Ok(key)
+}
+
 impl RevealedSignature {
     fn verify(&self) -> Result<VerifyingKey, Error> {
-        let invalid = || Error::Invalid("ecdsa-rdfc-2019 signature".into());
-        let key = public_key(&self.key)?;
-        di::verify_p256(&key, &self.hash_data, &self.signature).map_err(|_| invalid())?;
-        Ok(key)
+        verify(&self.key, &self.hash_data, &self.signature)
     }
     fn content(&self) -> Word {
         self.hash_data[32..].try_into().expect("document SHA-256")
@@ -88,24 +96,38 @@ pub(crate) fn revealed(
     if request.signature_mode() == SignatureMode::Hidden {
         return Ok(None);
     }
-    verify_disclosures(&p.revealed_signatures).map(Some)
+    verify_disclosures(&p.revealed_signatures, &request.ecdsa_members).map(Some)
 }
 
-fn verify_disclosures(signatures: &[RevealedSignature]) -> Result<RevealedInputs, Error> {
-    let mut inputs = RevealedInputs {
-        messages: vec![],
-        keys: vec![],
-    };
+fn verify_disclosures(
+    signatures: &[RevealedSignature],
+    members: &[TrustMember],
+) -> Result<RevealedInputs, Error> {
+    check_count(signatures.len())?;
+    let records: Vec<_> = signatures.iter().map(|s| (&s.identifiers, s.key)).collect();
+    let issuers = resolve_issuers(
+        &records,
+        (DATA_INTEGRITY_RDFC, "ecdsa-rdfc-2019"),
+        Source::Policy,
+        members
+            .iter()
+            .map(|m| (&m.issuer, &m.verification_method, m.key)),
+    )?;
+    let mut inputs = RevealedInputs::default();
     // Identical canonical documents necessarily contain the same unique
     // issuer. The proof binds this public half of hashData to the opening.
     let mut documents = std::collections::BTreeSet::new();
-    for s in signatures {
+    for (s, issuer) in signatures.iter().zip(issuers) {
         let key = s.verify()?;
         if !documents.insert(s.content()) {
             return Err(Error::DuplicateCredential);
         }
-        inputs.messages.push(s.message());
-        inputs.keys.push(suite::field_bytes(key_word(&key)));
+        inputs.push(
+            s.message(),
+            suite::field_bytes(key_word(&key)),
+            &s.identifiers.verification_method,
+            &issuer,
+        )?;
     }
     Ok(inputs)
 }
@@ -165,12 +187,8 @@ pub(crate) struct Opening<'a> {
 impl Credential {
     fn open(&self, limits: EcdsaBounds, leaves: &[Word]) -> Result<Opening<'_>, Error> {
         limits.check(self.document.len(), self.proof_config.len())?;
-        let disclosure = RevealedSignature {
-            key: self.key,
-            signature: self.signature,
-            hash_data: hash_data(&self.document, &self.proof_config),
-        };
-        let key = disclosure.verify()?;
+        let hash_data = hash_data(&self.document, &self.proof_config);
+        let key = verify(&self.key, &hash_data, &self.signature)?;
         // The Noir primitive takes low S. Preserve the original DI bytes for disclosure.
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Invalid("ecdsa-rdfc-2019 signature".into()))?;
@@ -211,6 +229,12 @@ impl Credential {
         let issuer = crate::credential::credential_issuer(&quads)?;
         let leaf = trust_leaf(&issuer, &method, key_word(&key))?;
         let (_, index, siblings) = canonical_set_membership(leaves, leaf)?;
+        let disclosure = RevealedSignature {
+            identifiers: RecordIdentifiers::ecdsa_rdfc(method.clone()),
+            key: self.key,
+            signature: self.signature,
+            hash_data,
+        };
         Ok(Opening {
             credential: self,
             quads,

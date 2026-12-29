@@ -170,7 +170,7 @@ pub(crate) fn release(
             .map_err(|_| Error::Capacity("CONSTRUCT canonicalization".into()))?;
         for n in hints.iter_mut().flatten().filter(|n| **n != 0) {
             let name = labels
-                .get(&format!("b{n}"))
+                .get(&format!("b{}", *n - 1))
                 .ok_or_else(|| Error::Invalid("CONSTRUCT blank label".into()))?;
             *n = canonical_label(name)?;
         }
@@ -179,8 +179,9 @@ pub(crate) fn release(
 }
 
 impl Trace {
-    /// Resolve released terms and prepare the private blank-node correspondence
-    /// before rendering a CONSTRUCT witness. Other forms use ordinary release.
+    /// Resolve the released terms before rendering a witness. This fixes the
+    /// result digest of the statement and, for CONSTRUCT, the private
+    /// blank-node correspondence.
     pub fn release(
         &mut self,
         plan: &Plan,
@@ -199,6 +200,7 @@ impl Trace {
             self.result = answer.encode(encoder)?;
             self.graph_labels = labels;
         }
+        self.result_digest = plan.commitment_hash().digest(&answer.canonical_result()?);
         Ok(answer)
     }
 }

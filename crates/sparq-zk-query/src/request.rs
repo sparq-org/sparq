@@ -75,7 +75,7 @@ pub struct Request {
     issuer_policy: IssuerPolicy,
     issuer_evidence_len: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) ecdsa_members: Vec<[u8; 32]>,
+    pub(crate) ecdsa_members: Vec<crate::ecdsa::TrustMember>,
 }
 
 /// The one trusted plan reconstruction shared by request construction and `Request::plan`.
@@ -311,7 +311,7 @@ impl Request {
             OpeningProfile::EcdsaRdfc2019(bytes),
             table_rows,
         )?;
-        request.ecdsa_members = set.members;
+        request.ecdsa_members = members.to_vec();
         Ok(request)
     }
 
@@ -584,10 +584,23 @@ impl Request {
             if self.issuer_policy == IssuerPolicy::Listed {
                 self.envelope_inputs()?;
             }
+            if mode == SignatureMode::Revealed && !self.names_issuers() {
+                return Err(Error::Invalid(
+                    "revealed signatures require the listed issuers".into(),
+                ));
+            }
             self.signature_mode = mode;
             self.bind_canonical_request(&self.plan()?)?;
         }
         Ok(self)
+    }
+    /// An issuer root alone cannot supply the issuer of a revealed record.
+    fn names_issuers(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.ecdsa_members.is_empty() {
+            return true;
+        }
+        self.envelope_policy.is_some()
     }
     fn bind_canonical_request(&mut self, plan: &Plan) -> Result<(), Error> {
         self.canonical_rdf = canonical_request(self, plan)?;
@@ -618,13 +631,7 @@ impl Request {
         match policy.suite {
             IssuerSuite::HashBased => Ok(None),
             IssuerSuite::MlDsa44 => {
-                for signature in signatures {
-                    let key = sparq_merkle_suite::mldsa::key_word(&signature.key);
-                    if !policy.members.iter().any(|m| m.key_word == key) {
-                        return Err(Error::Invalid("revealed issuer key is untrusted".into()));
-                    }
-                }
-                credential_pq::verify_released(signatures).map(Some)
+                credential_pq::verify_released(signatures, &policy.members).map(Some)
             }
             IssuerSuite::Schnorr => Err(Error::Invalid("credential suite mismatch".into())),
         }
@@ -642,14 +649,15 @@ impl Request {
             SignatureMode::Revealed => {
                 self.check_revealed_count(credentials.len())?;
                 crate::credential::distinct_credentials(credentials)?;
-                crate::statement::RevealedSignature::collect(credentials)
+                crate::statement::RevealedSignature::collect(credentials, &self.issuer_policy)
             }
         }
     }
     /// Check the presentation's mode against this request and verify the disclosed
-    /// signatures before reconstructing public inputs. The proof checks the full
-    /// issuer, verification method and signer key against the stored issuer root
-    /// and checks distinct issuer/content pairs against the opened messages.
+    /// signatures before reconstructing public inputs. Each record's issuer and
+    /// key come from the policy entry with its verification method or, under open
+    /// issuers, from the record. The proof checks that every credential slot has
+    /// exactly these messages, keys, verification methods and issuers.
     pub fn revealed_inputs(
         &self,
         presentation: &crate::presentation::Presentation,
@@ -663,26 +671,16 @@ impl Request {
         if self.signature_mode == SignatureMode::Hidden {
             return Ok(None);
         }
-        if let Some(policy) = &self.envelope_policy {
-            if self.issuer_policy == IssuerPolicy::Open {
-                if !policy
-                    .trust_members
-                    .iter()
-                    .map(|m| m.key)
-                    .eq(signatures.iter().map(|s| s.key))
-                {
-                    return Err(Error::Invalid("open issuer disclosure".into()));
-                }
-            } else if signatures.iter().any(|signature| {
-                !policy
-                    .trust_members
-                    .iter()
-                    .any(|member| member.key == signature.key)
-            }) {
-                return Err(Error::Invalid("revealed issuer key is untrusted".into()));
-            }
-        }
-        crate::statement::RevealedInputs::verify(signatures).map(Some)
+        let policy = self
+            .envelope_policy
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("issuer policy".into()))?;
+        crate::statement::RevealedInputs::verify(
+            signatures,
+            &self.issuer_policy,
+            &policy.trust_members,
+        )
+        .map(Some)
     }
     /// Check presentation mode and slot limits before decoding signature evidence.
     pub fn check_signature_disclosure(&self, mode: u8, count: usize) -> Result<(), Error> {

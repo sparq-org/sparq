@@ -202,22 +202,19 @@ fn random_literals_execute_against_rust_and_engine() {
     };
     assert_compiler(&gate);
     let scratch = Scratch::new();
-    let mut workers = [Vec::new(), Vec::new()];
-    for (i, fixture) in cases::fixtures().into_iter().enumerate() {
-        workers[i % 2].push(fixture);
-    }
+    // Each program has its own directory; a worker takes the next one when it is free.
+    let queue = std::sync::Mutex::new(cases::fixtures().into_iter());
     std::thread::scope(|scope| {
-        for fixtures in workers {
-            let gate_ref = &gate;
-            let root = &scratch.0;
-            scope.spawn(move || {
-                for ((datatype, bucket), inputs) in fixtures {
-                    let path = root.join(format!("{datatype}-{bucket}"));
-                    project(&path, "merkle_keys", &cases::program(&datatype, bucket));
-                    for input in inputs {
-                        prover(&path, &input);
-                        execute(gate_ref, &path);
-                    }
+        for _ in 0..std::thread::available_parallelism().unwrap().get() {
+            scope.spawn(|| loop {
+                let Some(((datatype, bucket), inputs)) = queue.lock().unwrap().next() else {
+                    break;
+                };
+                let path = scratch.0.join(format!("{datatype}-{bucket}"));
+                project(&path, "merkle_keys", &cases::program(&datatype, bucket));
+                for input in inputs {
+                    prover(&path, &input);
+                    execute(&gate, &path);
                 }
             });
         }
